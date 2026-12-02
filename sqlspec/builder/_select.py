@@ -25,20 +25,20 @@ from sqlspec.builder._parsing_utils import (
     _grouping_sets_expression,
     _normalize_dialect,
     _parse_alias_identifier,
+    _parse_order_items,
     _rollup_expression,
     extract_column_name,
     extract_expression,
     extract_sql_object_expression,
     parse_column_expression,
     parse_condition_expression,
-    parse_order_expression,
     parse_table_expression,
     resolve_value_expression,
     sql_named_parameters,
     to_expression,
     unwrap_expression_source,
 )
-from sqlspec.core._ordering import apply_direction, ordered
+from sqlspec.core._ordering import ordered
 from sqlspec.core.parameters._types import ParameterStyle
 from sqlspec.core.query_modifiers import expr_eq, expr_gt, expr_gte, expr_lt, expr_lte, expr_neq, expr_not_like
 from sqlspec.core.statement import SQL
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from sqlglot.dialects.dialect import DialectType
 
+    from sqlspec.core._ordering import NullsPlacement
     from sqlspec.protocols import SQLBuilderProtocol
 
 __all__ = (
@@ -192,14 +193,23 @@ class WindowFunctionBuilder:
         self._partition_by = [_coerce_column(column) for column in columns]
         return self
 
-    def order_by(self, *columns: str | exp.Expr) -> "WindowFunctionBuilder":
-        ordered_columns: list[exp.Ordered] = []
-        for column in columns:
-            if isinstance(column, exp.Ordered):
-                ordered_columns.append(column)
-            else:
-                ordered_columns.append(ordered(exp.column(column, copy=False) if isinstance(column, str) else column))
-        self._order_by = ordered_columns
+    def order_by(
+        self,
+        *columns: Union[
+            str,
+            exp.Ordered,
+            exp.Expr,
+            "Column",
+            "FunctionColumn",
+            "ColumnExpression",
+            "ExpressionWrapper",
+            tuple[Any, ...],
+        ],
+        desc: bool = False,
+        nulls: "NullsPlacement | None" = None,
+    ) -> "WindowFunctionBuilder":
+        parsed_items = _parse_order_items(columns, desc=desc, nulls=nulls)
+        self._order_by = [item if isinstance(item, exp.Ordered) else ordered(item) for item in parsed_items]
         return self
 
     def build(self) -> exp.Window:
@@ -377,23 +387,33 @@ class OrderByClauseMixin:
 
     def order_by(
         self,
-        *items: Union[str, exp.Ordered, exp.Expr, "Column", "FunctionColumn", "ColumnExpression", "ExpressionWrapper"],
+        *items: Union[
+            str,
+            exp.Ordered,
+            exp.Expr,
+            "Column",
+            "FunctionColumn",
+            "ColumnExpression",
+            "ExpressionWrapper",
+            tuple[Any, ...],
+        ],
         desc: bool = False,
+        nulls: "NullsPlacement | None" = None,
     ) -> Self:
+        """Add one or more ORDER BY items to the SELECT statement.
+
+        Supports column/expression strings (with optional inline direction and NULLS
+        placement such as ``"u.name DESC NULLS LAST"``), trailing direction/NULLS
+        modifiers (``order_by("u.name", "desc")``, ``order_by("u.name", "asc", "u.id", "desc")``,
+        ``order_by("u.name", "desc nulls last")``), ``(column, direction)`` or
+        ``(column, direction, nulls)`` tuples, and typed column/expression objects.
+        """
         builder = cast("SQLBuilderProtocol", self)
         select_expr = _ensure_select_expression(builder, error_message="ORDER BY only valid for SELECT.")
+        parsed_items = _parse_order_items(items, dialect=builder.dialect, desc=desc, nulls=nulls)
 
         current_expr = select_expr
-        for item in items:
-            if isinstance(item, str):
-                order_item = apply_direction(parse_order_expression(item), desc)
-            else:
-                extracted_item = extract_expression(item)
-                if isinstance(extracted_item, exp.Alias):
-                    alias_name = (extracted_item.alias or "").lower()
-                    if alias_name in {"asc", "desc"}:
-                        extracted_item = ordered(extracted_item.this, desc=alias_name == "desc")
-                order_item = apply_direction(extracted_item, desc)
+        for order_item in parsed_items:
             current_expr = current_expr.order_by(order_item, copy=False)
         builder.set_expression(current_expr)
         return cast("Self", builder)

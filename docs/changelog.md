@@ -7,6 +7,16 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.74.3 - Query builder ordering ergonomics and clearer boolean projection errors
+
+**Added:**
+
+* Extend `OrderByClauseMixin.order_by()`, `SQL.order_by()`, `WindowFunctionBuilder.order_by()`, and window factory `order_by=` helpers (`count_over()`, `sum_over()`, `avg_over()`, `min_over()`, `max_over()`, `row_number()`, `rank()`, `dense_rank()`, `lag()`, `lead()`) to accept trailing direction and `NULLS` modifiers (`order_by("u.name", "asc")`, `order_by("u.name", "desc")`, `order_by("u.name", "desc nulls last")`, `order_by("u.name", "desc", "u.id", "asc")`), `(column, direction)` and `(column, direction, nulls)` tuples, and an explicit `nulls=` keyword argument (`"first"` or `"last"`). Reject standalone leading direction modifiers and conflicting direction or `NULLS` modifiers with `SQLBuilderError` (`SQLParsingError` on `SQL.order_by()`), and pass the builder dialect into `parse_order_expression()` so dialect-quoted identifiers named `asc` or `desc` remain sortable. ([#944](https://github.com/litestar-org/sqlspec/issues/944))
+
+**Changed:**
+
+* Clarify `SQLBuilderError` messages in `parse_column_expression()` and `parse_order_expression()` when string expressions contain top-level comparisons or `AND`/`OR` predicates, naming the supported `sql.raw(...)` and `CASE WHEN` forms (or `where()` in predicate column positions) while preserving plain errors for subquery and statement nodes. Document boolean projections and `.order_by(...)` forms in `docs/learn/query-builder.md`. ([#943](https://github.com/litestar-org/sqlspec/issues/943))
+
 ### v0.74.2 - Preserved declared T-SQL local variables and dependency updates
 
 **Fixed:**

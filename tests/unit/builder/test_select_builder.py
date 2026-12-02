@@ -630,3 +630,223 @@ def test_join_rejects_multi_statement_on_clause() -> None:
     """Join conditions reject multi-statement strings."""
     with pytest.raises(SQLBuilderError):
         sql.select("*").from_("t").join("u", on="t.id = u.id; DROP TABLE u")
+
+
+@pytest.mark.parametrize(
+    ("order_args", "order_kwargs", "expected_order_clause"),
+    [
+        pytest.param(("u.name", "asc"), {}, 'ORDER BY "u"."name"', id="positional-asc"),
+        pytest.param(("u.name", "desc"), {}, 'ORDER BY "u"."name" DESC', id="positional-desc"),
+        pytest.param(("u.name", "ASC"), {}, 'ORDER BY "u"."name"', id="positional-upper-asc"),
+        pytest.param(("u.name", "DESC"), {}, 'ORDER BY "u"."name" DESC', id="positional-upper-desc"),
+        pytest.param(("u.name", " asc "), {}, 'ORDER BY "u"."name"', id="positional-whitespace-asc"),
+        pytest.param(("u.name", "asc nulls last"), {}, 'ORDER BY "u"."name" NULLS LAST', id="positional-asc-nulls"),
+        pytest.param(
+            ("u.name", "desc nulls first"), {}, 'ORDER BY "u"."name" DESC NULLS FIRST', id="positional-desc-nulls"
+        ),
+        pytest.param(("u.name", "nulls first"), {}, 'ORDER BY "u"."name" NULLS FIRST', id="positional-nulls-first"),
+        pytest.param(("u.name", "desc", "nulls last"), {}, 'ORDER BY "u"."name" DESC NULLS LAST', id="split-dir-nulls"),
+        pytest.param(("u.name DESC", "nulls last"), {}, 'ORDER BY "u"."name" DESC NULLS LAST', id="inline-dir-nulls"),
+        pytest.param(
+            ("u.name NULLS FIRST", "desc"), {}, 'ORDER BY "u"."name" DESC NULLS FIRST', id="inline-nulls-then-dir"
+        ),
+        pytest.param(
+            ("u.name", "desc", "u.id", "asc"), {}, 'ORDER BY "u"."name" DESC, "u"."id"', id="multi-positional-pairs"
+        ),
+        pytest.param(
+            ("u.name", "u.created_at", "desc"),
+            {},
+            'ORDER BY "u"."name", "u"."created_at" DESC',
+            id="trailing-dir-preceding-only",
+        ),
+        pytest.param(
+            (sql.c("name", table="u"), "desc"), {}, 'ORDER BY "u"."name" DESC', id="column-obj-positional-desc"
+        ),
+        pytest.param(
+            (sql.c("name", table="u"), "desc nulls last"),
+            {},
+            'ORDER BY "u"."name" DESC NULLS LAST',
+            id="column-obj-positional-desc-nulls",
+        ),
+        pytest.param((("u.name", "desc"), ("u.id", "asc")), {}, 'ORDER BY "u"."name" DESC, "u"."id"', id="tuple-pairs"),
+        pytest.param((("u.name", "desc", "last"),), {}, 'ORDER BY "u"."name" DESC NULLS LAST', id="tuple-three-part"),
+        pytest.param(
+            (("u.name", "asc", "nulls first"),), {}, 'ORDER BY "u"."name" NULLS FIRST', id="tuple-three-part-nulls"
+        ),
+        pytest.param((("u.name", None, "last"),), {}, 'ORDER BY "u"."name" NULLS LAST', id="tuple-nulls-only"),
+        pytest.param(
+            ("u.name",), {"desc": True, "nulls": "last"}, 'ORDER BY "u"."name" DESC NULLS LAST', id="kwarg-desc-nulls"
+        ),
+        pytest.param(("u.name",), {"nulls": "first"}, 'ORDER BY "u"."name" NULLS FIRST', id="kwarg-nulls-only"),
+        pytest.param(
+            ("u.name", "asc", "u.id"),
+            {"desc": True, "nulls": "last"},
+            'ORDER BY "u"."name" NULLS LAST, "u"."id" DESC NULLS LAST',
+            id="mixed-explicit-and-kwarg-defaults",
+        ),
+        pytest.param(('"asc"',), {}, 'ORDER BY "u"."asc"', id="quoted-asc-column"),
+        pytest.param(('"asc"', "desc"), {}, 'ORDER BY "u"."asc" DESC', id="quoted-asc-column-desc"),
+        pytest.param(("u.asc", "desc"), {}, 'ORDER BY "u"."asc" DESC', id="qualified-asc-column-desc"),
+        pytest.param((sql.c("asc"), "desc"), {}, 'ORDER BY "u"."asc" DESC', id="column-expr-asc-desc"),
+        pytest.param(("first", "last"), {}, 'ORDER BY "u"."first", "u"."last"', id="columns-named-first-last"),
+    ],
+)
+def test_select_order_by_supports_dx_ordering_forms(
+    order_args: tuple[Any, ...], order_kwargs: dict[str, Any], expected_order_clause: str
+) -> None:
+    """Select.order_by accepts inline, positional, tuple, keyword, and quoted ordering forms."""
+    built = sql.select("u.id").from_("users u").order_by(*order_args, **order_kwargs).build(dialect="postgres")
+    assert _normalized_sql(built).endswith(expected_order_clause)
+
+
+def test_select_order_by_positional_asc_sets_explicit_ascending_without_optimization() -> None:
+    """Positional 'asc' sets desc=False on the Ordered AST node and emits ASC when unoptimized."""
+    query = sql.select("u.id").from_("users u").order_by("u.name", "asc")
+    query.enable_optimization = False
+    built = query.build(dialect="postgres")
+    assert _normalized_sql(built).endswith('ORDER BY "u"."name" ASC')
+
+
+@pytest.mark.parametrize(
+    ("dialect", "quoted_col", "expected_suffix"),
+    [
+        pytest.param("mysql", "`asc`", "ORDER BY `t`.`asc` DESC", id="mysql-backtick"),
+        pytest.param("tsql", "[desc]", "ORDER BY [t].[desc] DESC", id="tsql-bracket"),
+    ],
+)
+def test_select_order_by_respects_builder_dialect_for_quoted_direction_names(
+    dialect: str, quoted_col: str, expected_suffix: str
+) -> None:
+    """Builder dialect flows into order parsing so dialect-quoted asc/desc columns stay valid."""
+    built = sql.select("id", dialect=dialect).from_("t").order_by(quoted_col, "desc").build()
+    assert _normalized_sql(built).endswith(expected_suffix)
+
+
+@pytest.mark.parametrize(
+    ("bad_args", "bad_kwargs"),
+    [
+        pytest.param(("asc",), {}, id="leading-asc"),
+        pytest.param(("desc",), {}, id="leading-desc"),
+        pytest.param(("nulls first",), {}, id="leading-nulls-first"),
+        pytest.param(("desc nulls last",), {}, id="leading-desc-nulls-last"),
+        pytest.param(("u.name", "desc", "asc"), {}, id="conflicting-positional-dir"),
+        pytest.param(("u.name DESC", "asc"), {}, id="conflicting-inline-and-positional-dir"),
+        pytest.param(("u.name NULLS FIRST", "nulls last"), {}, id="conflicting-nulls"),
+        pytest.param((("u.name", "bogus"),), {}, id="invalid-tuple-direction"),
+        pytest.param((("u.name",),), {}, id="single-element-tuple"),
+        pytest.param((("u.name", "desc nulls first", "last"),), {}, id="conflicting-tuple-nulls"),
+        pytest.param(("u.name",), {"nulls": "middle"}, id="invalid-nulls-kwarg"),
+    ],
+)
+def test_select_order_by_rejects_invalid_modifiers_without_mutating_builder(
+    bad_args: tuple[Any, ...], bad_kwargs: dict[str, Any]
+) -> None:
+    """Invalid order_by arguments raise SQLBuilderError and leave the builder unmutated."""
+    query = sql.select("u.id").from_("users u")
+    with pytest.raises(SQLBuilderError):
+        query.order_by(*bad_args, **bad_kwargs)
+    expr = query.get_expression()
+    assert expr is not None
+    assert expr.args.get("order") is None
+
+
+def test_select_order_by_does_not_mutate_caller_ordered_expression() -> None:
+    """Applying trailing or keyword NULLS placement leaves caller-owned Ordered nodes unchanged."""
+    name_desc = sql.c("name", table="u").desc()
+    with_nulls = sql.select("u.id").from_("users u").order_by(name_desc, "nulls last").build(dialect="postgres")
+    without_nulls = sql.select("u.id").from_("users u").order_by(name_desc).build(dialect="postgres")
+    assert _normalized_sql(with_nulls).endswith('ORDER BY "u"."name" DESC NULLS LAST')
+    assert _normalized_sql(without_nulls).endswith('ORDER BY "u"."name" DESC')
+
+
+@pytest.mark.parametrize(
+    ("window_expr", "expected_order"),
+    [
+        pytest.param(
+            sql.row_number_.partition_by("dept").order_by("salary", "desc").as_("rn"),
+            "ORDER BY salary DESC",
+            id="window-builder-positional-desc",
+        ),
+        pytest.param(
+            sql.row_number_.partition_by("dept").order_by("salary", "desc nulls last").as_("rn"),
+            "ORDER BY salary DESC NULLS LAST",
+            id="window-builder-positional-desc-nulls",
+        ),
+        pytest.param(
+            sql.row_number_.partition_by("dept").order_by(("salary", "desc"), ("id", "asc")).as_("rn"),
+            "ORDER BY salary DESC, id ASC",
+            id="window-builder-tuples",
+        ),
+        pytest.param(
+            sql.row_number(partition_by="dept", order_by=("salary", "desc")).as_("rn"),
+            "ORDER BY salary DESC",
+            id="factory-tuple-order",
+        ),
+        pytest.param(
+            sql.sum_over("amount", partition_by="dept", order_by=["created_at", "desc", "id", "asc"]).as_("running"),
+            "ORDER BY created_at DESC, id ASC",
+            id="factory-list-positional-pairs",
+        ),
+    ],
+)
+def test_window_order_by_supports_dx_ordering_forms(window_expr: Any, expected_order: str) -> None:
+    """Window builder and factory order_by accept trailing modifiers, inline strings, and tuples."""
+    rendered = (
+        window_expr.sql(dialect="postgres")
+        if hasattr(window_expr, "sql")
+        else window_expr.expression.sql(dialect="postgres")
+    )
+    assert expected_order in rendered
+
+
+@pytest.mark.parametrize(
+    "bad_call",
+    [
+        pytest.param(lambda: sql.row_number_.order_by("desc"), id="window-builder-leading-desc"),
+        pytest.param(lambda: sql.row_number(order_by="asc"), id="factory-leading-asc"),
+        pytest.param(lambda: sql.sum_over("amount", order_by=["salary", "desc", "asc"]), id="factory-conflicting-dir"),
+    ],
+)
+def test_window_order_by_rejects_invalid_modifiers(bad_call: Any) -> None:
+    """Window ordering surfaces reject standalone and conflicting direction modifiers."""
+    with pytest.raises(SQLBuilderError):
+        bad_call()
+
+
+@pytest.mark.parametrize(
+    "boolean_column", ["u.login_count > 0 AS has_logged_in", "(u.is_active AND u.is_verified) AS can_sign_in"]
+)
+def test_select_boolean_projection_error_guides_to_raw_or_case(boolean_column: str) -> None:
+    """select() explains why boolean projection strings fail and names sql.raw and CASE WHEN."""
+    with pytest.raises(SQLBuilderError) as exc_info:
+        sql.select("u.id", boolean_column).from_("users u")
+    message = str(exc_info.value)
+    assert "top-level comparison or AND/OR expression" in message
+    assert f"sql.raw({boolean_column!r})" in message
+    assert "CASE WHEN" in message
+
+
+@pytest.mark.parametrize(
+    ("projection", "expected_fragment"),
+    [
+        pytest.param(
+            sql.raw("u.login_count > 0 AS has_logged_in"),
+            '"u"."login_count" > 0 AS "has_logged_in"',
+            id="raw-comparison",
+        ),
+        pytest.param(
+            sql.raw("(u.is_active AND u.is_verified) AS can_sign_in"),
+            '( "u"."is_active" AND "u"."is_verified" ) AS "can_sign_in"',
+            id="raw-connector",
+        ),
+        pytest.param(
+            "CASE WHEN u.login_count > 0 THEN TRUE ELSE FALSE END AS has_logged_in",
+            'CASE WHEN "u"."login_count" > 0 THEN TRUE ELSE FALSE END AS "has_logged_in"',
+            id="case-when",
+        ),
+    ],
+)
+def test_select_supported_boolean_projections_build(projection: Any, expected_fragment: str) -> None:
+    """Documented boolean projection forms build cleanly on PostgreSQL."""
+    built = sql.select("u.id", projection).from_("users u").build(dialect="postgres")
+    assert expected_fragment in _normalized_sql(built)

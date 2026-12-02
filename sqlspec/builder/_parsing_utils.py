@@ -7,7 +7,7 @@ passed as strings to builder methods.
 import importlib
 import re
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import sqlglot
@@ -19,7 +19,15 @@ from sqlglot.tokens import Tokenizer
 
 from sqlspec.builder._column import Column, ColumnExpression, FunctionColumn
 from sqlspec.builder._expression_wrappers import ExpressionWrapper
-from sqlspec.core._ordering import default_nulls, ordered
+from sqlspec.core._ordering import (
+    apply_direction,
+    apply_order_modifier,
+    default_nulls,
+    ordered,
+    parse_nulls_placement,
+    parse_order_modifier,
+    parse_order_tuple_modifiers,
+)
 from sqlspec.core.parameters._types import ParameterStyle
 from sqlspec.core.parameters._validator import ParameterValidator
 from sqlspec.core.query_modifiers import is_valid_parameter_name, parse_column_for_condition
@@ -31,6 +39,8 @@ from sqlspec.utils.type_guards import has_expression_attr, has_parameter_builder
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
     from sqlglot.tokenizer_core import Token
+
+    from sqlspec.core._ordering import NullsPlacement
 
 __all__ = (
     "extract_expression",
@@ -257,9 +267,9 @@ def parse_column_expression(
             if not allow_alias or not parsed.alias or not isinstance(parsed.this, exp.Expr):
                 msg = f"Invalid column expression: {column_input!r}"
                 raise SQLBuilderError(msg)
-            _validate_scalar_ast_nodes(parsed.this, raw=column_input)
+            _validate_scalar_ast_nodes(parsed.this, raw=column_input, allow_raw_hint=allow_alias)
             return parsed
-        _validate_scalar_ast_nodes(parsed, raw=column_input)
+        _validate_scalar_ast_nodes(parsed, raw=column_input, allow_raw_hint=allow_alias)
         if isinstance(parsed, exp.Binary):
             return exp.Paren(this=parsed)
         return parsed
@@ -407,8 +417,16 @@ def parse_order_expression(order_input: str | exp.Expr, *, dialect: "DialectType
         return order_input
 
     order_value = str(order_input)
-    if not order_value or not order_value.strip() or "\x00" in order_value:
+    stripped = order_value.strip()
+    if not stripped or "\x00" in order_value:
         msg = f"Invalid ORDER BY expression: {order_input!r}"
+        raise SQLBuilderError(msg)
+    if parse_order_modifier(stripped) is not None:
+        msg = (
+            f"Invalid ORDER BY expression {order_input!r}: {stripped!r} specifies a sort direction without a column. "
+            "Pass a column before it (such as order_by('col', 'desc') or order_by('col DESC')), "
+            "or quote the identifier or pass sql.c(...) for a column literally named 'asc' or 'desc'."
+        )
         raise SQLBuilderError(msg)
     parts = order_value.rsplit(None, 1)
     if len(parts) == ALIAS_PARTS_EXPECTED_COUNT and parts[1].lower() in {"asc", "desc"}:
@@ -429,8 +447,8 @@ def parse_order_expression(order_input: str | exp.Expr, *, dialect: "DialectType
         raise with_cause(SQLBuilderError(msg), exc) from exc
     if parsed:
         inner = parsed.this if isinstance(parsed, exp.Ordered) and isinstance(parsed.this, exp.Expr) else parsed
-        _validate_scalar_ast_nodes(inner, raw=order_value)
-        return default_nulls(parsed, order_value)
+        _validate_scalar_ast_nodes(inner, raw=order_value, allow_raw_hint=True, label="ORDER BY")
+        return default_nulls(parsed, order_value, resolved_dialect)
 
     return parse_column_expression(order_value, dialect=resolved_dialect, allow_alias=False)
 
@@ -986,25 +1004,109 @@ def _normalize_partition_by(
     return None
 
 
+def _parse_single_order_target(item: Any, *, dialect: "DialectType | None" = None) -> exp.Expr:
+    """Normalize a single ORDER BY target expression before applying modifiers."""
+    if isinstance(item, str):
+        return parse_order_expression(item, dialect=dialect)
+    extracted_item = extract_expression(item)
+    if isinstance(extracted_item, exp.Alias):
+        alias_name = (extracted_item.alias or "").lower()
+        if alias_name in {"asc", "desc"}:
+            return ordered(extracted_item.this.copy(), desc=alias_name == "desc")
+    return extracted_item.copy()
+
+
+def _parse_order_items(
+    items: "Sequence[Any]",
+    *,
+    dialect: "DialectType | None" = None,
+    desc: bool = False,
+    nulls: "NullsPlacement | None" = None,
+) -> "list[exp.Expr]":
+    """Parse a sequence of ORDER BY targets, trailing modifiers, and tuples.
+
+    Supports inline direction strings (``"col DESC NULLS LAST"``), trailing direction
+    or NULLS modifiers (``("col", "desc")`` passed as separate positional arguments or
+    as tuples), ``(col, direction, nulls)`` tuples, and expression wrappers.
+
+    Args:
+        items: Sequence of ORDER BY items, trailing modifiers, or tuples.
+        dialect: Optional SQL dialect for parsing quoted identifiers and expressions.
+        desc: Apply descending order to items without an explicit direction.
+        nulls: Apply NULL placement to items without explicit NULL placement.
+
+    Returns:
+        Parsed SQLGlot ordering expressions.
+
+    Raises:
+        SQLBuilderError: If an item, modifier, tuple, or NULLS placement is invalid.
+    """
+    try:
+        resolved_nulls = parse_nulls_placement(nulls)
+    except (TypeError, ValueError) as exc:
+        raise with_cause(SQLBuilderError(str(exc)), exc) from exc
+
+    parsed_items: list[exp.Expr] = []
+    for item in items:
+        if isinstance(item, str):
+            modifier = parse_order_modifier(item)
+            if modifier is not None:
+                if not parsed_items:
+                    stripped = item.strip()
+                    msg = (
+                        f"Invalid ORDER BY expression {item!r}: {stripped!r} specifies a sort direction "
+                        "without a preceding column. Pass a column before it (such as order_by('col', 'desc') "
+                        "or order_by('col DESC')), or quote the identifier or pass sql.c(...) for a column "
+                        "literally named 'asc' or 'desc'."
+                    )
+                    raise SQLBuilderError(msg)
+                mod_desc, mod_nulls = modifier
+                try:
+                    parsed_items[-1] = apply_order_modifier(parsed_items[-1], desc=mod_desc, nulls=mod_nulls)
+                except ValueError as exc:
+                    msg = f"Invalid ORDER BY modifier {item!r}: {exc}"
+                    raise with_cause(SQLBuilderError(msg), exc) from exc
+            else:
+                parsed_items.append(parse_order_expression(item, dialect=dialect))
+        elif isinstance(item, tuple):
+            if not item:
+                msg = "ORDER BY tuple must be (column, direction) or (column, direction, nulls)."
+                raise SQLBuilderError(msg)
+            try:
+                mod_desc, mod_nulls = parse_order_tuple_modifiers(item[1:])
+            except (TypeError, ValueError) as exc:
+                raise with_cause(SQLBuilderError(str(exc)), exc) from exc
+            target_expr = _parse_single_order_target(item[0], dialect=dialect)
+            try:
+                parsed_items.append(apply_order_modifier(target_expr, desc=mod_desc, nulls=mod_nulls))
+            except ValueError as exc:
+                msg = f"Invalid ORDER BY tuple {item!r}: {exc}"
+                raise with_cause(SQLBuilderError(msg), exc) from exc
+        else:
+            parsed_items.append(_parse_single_order_target(item, dialect=dialect))
+
+    return [apply_direction(entry, desc, resolved_nulls) for entry in parsed_items]
+
+
 def _normalize_order_by(
-    order_by: str | list[Any] | exp.Expr | Column | FunctionColumn | ColumnExpression | ExpressionWrapper | None,
+    order_by: (
+        str
+        | list[Any]
+        | tuple[Any, ...]
+        | exp.Expr
+        | Column
+        | FunctionColumn
+        | ColumnExpression
+        | ExpressionWrapper
+        | None
+    ),
 ) -> exp.Order | None:
-    if isinstance(order_by, str):
-        return exp.Order(expressions=[ordered(_coerce_column(order_by))])
-    if isinstance(order_by, list):
-        return exp.Order(
-            expressions=[
-                column
-                if isinstance(column, exp.Ordered)
-                else ordered(_coerce_column(column) if isinstance(column, str) else extract_expression(column))
-                for column in order_by
-            ]
-        )
-    if isinstance(order_by, (Column, FunctionColumn, ColumnExpression, ExpressionWrapper)):
-        return exp.Order(expressions=[ordered(extract_expression(order_by))])
-    if isinstance(order_by, exp.Expr):
-        return exp.Order(expressions=[order_by])
-    return None
+    if order_by is None:
+        return None
+    raw_items: Sequence[Any] = order_by if isinstance(order_by, list) else (order_by,)
+    parsed_items = _parse_order_items(raw_items)
+    expressions = [entry if isinstance(entry, exp.Ordered) else ordered(entry) for entry in parsed_items]
+    return exp.Order(expressions=expressions)
 
 
 def _coerce_column(value: str | exp.Expr | Column | FunctionColumn | ColumnExpression | ExpressionWrapper) -> exp.Expr:
@@ -1126,16 +1228,28 @@ def _merge_sql_parameters(sql_obj: Any, builder: Any) -> dict[str, str]:
     return param_mapping
 
 
-def _validate_scalar_ast_nodes(root: exp.Expr, *, raw: str) -> None:
-    """Validate that a parsed scalar column expression contains no statement, subquery, or top-level predicate nodes."""
+def _validate_scalar_ast_nodes(root: exp.Expr, *, raw: str, allow_raw_hint: bool = True, label: str = "column") -> None:
+    """Validate that a parsed scalar expression contains no statement, subquery, or top-level predicate nodes."""
     stack: list[tuple[exp.Expr, bool]] = [(root, False)]
     while stack:
         current, in_condition_slot = stack.pop()
         if isinstance(current, _FORBIDDEN_SCALAR_AST_NODES):
-            msg = f"Invalid column expression: {raw!r}"
+            msg = f"Invalid {label} expression: {raw!r}"
             raise SQLBuilderError(msg)
         if not in_condition_slot and isinstance(current, (exp.Connector, exp.Predicate)):
-            msg = f"Invalid column expression: {raw!r}"
+            if root.find(*_FORBIDDEN_SCALAR_AST_NODES) is not None:
+                msg = f"Invalid {label} expression: {raw!r}"
+                raise SQLBuilderError(msg)
+            if allow_raw_hint:
+                msg = (
+                    f"Invalid {label} expression {raw!r}: {label} text cannot be a top-level comparison or AND/OR "
+                    f"expression. Pass an expression instead, such as sql.raw({raw!r}), or wrap it in CASE WHEN."
+                )
+            else:
+                msg = (
+                    f"Invalid {label} expression {raw!r}: {label} text cannot be a top-level comparison or AND/OR "
+                    "expression. Pass a predicate to where() or wrap it in CASE WHEN."
+                )
             raise SQLBuilderError(msg)
         if isinstance(current, exp.If):
             cond = current.this

@@ -2113,3 +2113,83 @@ def test_statement_config_blocks_bound_method_on_default_hash_and_partial() -> N
     assert (
         StatementConfig(output_transformer=_ValueHashTransformer("v1").transform)._has_uncacheable_transformers is False
     )
+
+
+@pytest.mark.parametrize(
+    ("order_args", "order_kwargs", "expected_sql"),
+    [
+        pytest.param(("name", "asc"), {}, "SELECT id, name FROM users ORDER BY name ASC", id="positional-asc"),
+        pytest.param(("name", "desc"), {}, "SELECT id, name FROM users ORDER BY name DESC", id="positional-desc"),
+        pytest.param(
+            ("name", "desc nulls last"),
+            {},
+            "SELECT id, name FROM users ORDER BY name DESC NULLS LAST",
+            id="positional-desc-nulls-last",
+        ),
+        pytest.param(
+            ("name", "desc", "id", "asc"),
+            {},
+            "SELECT id, name FROM users ORDER BY name DESC, id ASC",
+            id="multi-positional-pairs",
+        ),
+        pytest.param(
+            (("name", "desc"), ("id", "asc")),
+            {},
+            "SELECT id, name FROM users ORDER BY name DESC, id ASC",
+            id="tuple-pairs",
+        ),
+        pytest.param(
+            (("name", "desc", "first"),),
+            {},
+            "SELECT id, name FROM users ORDER BY name DESC NULLS FIRST",
+            id="tuple-three-part",
+        ),
+        pytest.param(
+            ("name",),
+            {"desc": True, "nulls": "last"},
+            "SELECT id, name FROM users ORDER BY name DESC NULLS LAST",
+            id="kwarg-desc-nulls",
+        ),
+        pytest.param(('"asc"', "desc"), {}, 'SELECT id, name FROM users ORDER BY "asc" DESC', id="quoted-asc"),
+        pytest.param((exp.column("asc"), "desc"), {}, "SELECT id, name FROM users ORDER BY asc DESC", id="expr-asc"),
+    ],
+)
+def test_sql_order_by_supports_dx_ordering_forms(
+    order_args: tuple[Any, ...], order_kwargs: dict[str, Any], expected_sql: str
+) -> None:
+    """SQL.order_by supports trailing modifiers, tuples, nulls=, and quoted asc/desc columns."""
+    stmt = SQL("SELECT id, name FROM users", statement_config=StatementConfig(dialect="postgres")).order_by(
+        *order_args, **order_kwargs
+    )
+    compiled_sql, _ = stmt.compile()
+    assert compiled_sql == expected_sql
+
+
+def test_sql_order_by_positional_direction_works_when_parsing_disabled() -> None:
+    """SQL.order_by applies positional direction modifiers even with enable_parsing=False."""
+    config = StatementConfig(parameter_config=DEFAULT_PARAMETER_CONFIG, enable_parsing=False)
+    stmt = SQL("SELECT id, name FROM users", statement_config=config).order_by("name", "desc")
+    assert "ORDER BY name DESC" in stmt.sql
+
+
+@pytest.mark.parametrize("enable_parsing", [True, False])
+@pytest.mark.parametrize(
+    ("bad_args", "bad_kwargs"),
+    [
+        pytest.param(("asc",), {}, id="leading-asc"),
+        pytest.param(("desc",), {}, id="leading-desc"),
+        pytest.param(("nulls last",), {}, id="leading-nulls-last"),
+        pytest.param(("name", "desc", "asc"), {}, id="conflicting-dir"),
+        pytest.param(("name DESC", "asc"), {}, id="conflicting-inline-dir"),
+        pytest.param((("name", "bogus"),), {}, id="invalid-tuple-dir"),
+        pytest.param(("name",), {"nulls": "middle"}, id="invalid-nulls-kwarg"),
+    ],
+)
+def test_sql_order_by_rejects_invalid_modifiers(
+    enable_parsing: bool, bad_args: tuple[Any, ...], bad_kwargs: dict[str, Any]
+) -> None:
+    """SQL.order_by raises SQLParsingError on standalone or conflicting modifiers."""
+    config = StatementConfig(parameter_config=DEFAULT_PARAMETER_CONFIG, enable_parsing=enable_parsing)
+    stmt = SQL("SELECT id, name FROM users", statement_config=config)
+    with pytest.raises(SQLParsingError):
+        stmt.order_by(*bad_args, **bad_kwargs)

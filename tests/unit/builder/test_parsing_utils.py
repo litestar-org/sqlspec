@@ -700,3 +700,102 @@ def test_extract_sql_object_expression_copies_once_without_breaking_sharing() ->
     assert isinstance(extracted, exp.Expr)
     assert extracted is not state.parsed_expression
     assert state.expression_is_shared is True
+
+
+@pytest.mark.parametrize(
+    "boolean_expr",
+    [
+        "u.login_count > 0 AS has_logged_in",
+        "(u.is_active AND u.is_verified) AS can_sign_in",
+        "u.login_count > 0",
+        "u.deleted_at IS NULL AS is_live",
+        "u.status IN ('a', 'b') AS in_set",
+        "u.name LIKE 'a%' AS starts_a",
+        "u.x BETWEEN 1 AND 5 AS in_range",
+        "COALESCE(u.a > 0, FALSE) AS flag",
+        "NOT (u.is_active AND u.is_verified) AS blocked",
+    ],
+)
+def test_parse_column_expression_explains_boolean_projection_rejection(boolean_expr: str) -> None:
+    """Boolean projections in column text report why they failed and point to sql.raw and CASE WHEN."""
+    with pytest.raises(SQLBuilderError) as exc_info:
+        parse_column_expression(boolean_expr)
+    message = str(exc_info.value)
+    assert "Invalid column expression" in message
+    assert "top-level comparison or AND/OR expression" in message
+    assert f"sql.raw({boolean_expr!r})" in message
+    assert "CASE WHEN" in message
+
+
+@pytest.mark.parametrize("predicate_expr", ["u.login_count > 0", "a = 1", "a AND b"])
+def test_parse_column_expression_without_alias_guides_to_where_or_case(predicate_expr: str) -> None:
+    """Predicate column slots do not suggest sql.raw when raw predicates are also disallowed."""
+    with pytest.raises(SQLBuilderError) as exc_info:
+        parse_column_expression(predicate_expr, allow_alias=False)
+    message = str(exc_info.value)
+    assert "top-level comparison or AND/OR expression" in message
+    assert "where()" in message
+    assert "CASE WHEN" in message
+    assert "sql.raw(" not in message
+
+
+@pytest.mark.parametrize("subquery_expr", ["EXISTS (SELECT 1)", "a = (SELECT 1)", "COALESCE(a > 0, (SELECT 1))"])
+def test_parse_column_expression_subquery_predicates_omit_case_when_hint(subquery_expr: str) -> None:
+    """Subquery predicates keep the generic error instead of suggesting CASE WHEN."""
+    with pytest.raises(SQLBuilderError) as exc_info:
+        parse_column_expression(subquery_expr)
+    message = str(exc_info.value)
+    assert "Invalid column expression" in message
+    assert "CASE WHEN" not in message
+
+
+@pytest.mark.parametrize(
+    "bare_modifier",
+    [
+        "asc",
+        "ASC",
+        "desc",
+        "DESC",
+        " asc ",
+        " desc ",
+        "nulls first",
+        "NULLS LAST",
+        "asc nulls last",
+        "DESC NULLS FIRST",
+    ],
+)
+def test_parse_order_expression_rejects_standalone_direction_modifiers(bare_modifier: str) -> None:
+    """parse_order_expression rejects bare direction and NULLS modifiers that lack a column."""
+    with pytest.raises(SQLBuilderError, match="sort direction without a column"):
+        parse_order_expression(bare_modifier)
+
+
+@pytest.mark.parametrize(
+    ("order_text", "dialect", "expected_sql"),
+    [
+        ('"asc"', "postgres", '"asc"'),
+        ('"desc"', "postgres", '"desc"'),
+        ('"asc" DESC', "postgres", '"asc" DESC'),
+        ("`asc`", "mysql", "`asc`"),
+        ("[desc]", "tsql", "[desc]"),
+        ("u.asc", "postgres", "u.asc"),
+        ("u.desc DESC", "postgres", "u.desc DESC"),
+        ("asc DESC", "postgres", "asc DESC"),
+    ],
+)
+def test_parse_order_expression_allows_quoted_qualified_and_directional_asc_desc_columns(
+    order_text: str, dialect: str, expected_sql: str
+) -> None:
+    """Columns literally named asc or desc remain parseable when quoted, qualified, or paired with a direction."""
+    expr = parse_order_expression(order_text, dialect=dialect)
+    assert expr.sql(dialect=dialect) == expected_sql
+
+
+def test_parse_order_expression_explains_predicate_rejection() -> None:
+    """Order expressions containing top-level predicates use the ORDER BY label and guidance."""
+    with pytest.raises(SQLBuilderError) as exc_info:
+        parse_order_expression("u.login_count > 0")
+    message = str(exc_info.value)
+    assert "Invalid ORDER BY expression" in message
+    assert "sql.raw('u.login_count > 0')" in message
+    assert "CASE WHEN" in message

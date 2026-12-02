@@ -87,6 +87,9 @@ BuilderT = TypeVar("BuilderT", bound=QueryBuilder)
 ColumnLike: TypeAlias = Union[
     str, exp.Expr, "ExpressionWrapper", "Case", "Column", "FunctionColumn", "ColumnExpression"
 ]
+OrderBySpec: TypeAlias = Union[
+    str, list[Any], tuple[Any, ...], exp.Expr, "ExpressionWrapper", "Column", "FunctionColumn", "ColumnExpression"
+]
 
 MIN_SQL_LIKE_STRING_LENGTH = 6
 MIN_DECODE_ARGS = 2
@@ -969,7 +972,7 @@ class SQLFactory:
         self,
         column: ColumnLike = "*",
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create a COUNT() OVER() window function for inline total counts.
 
@@ -1004,7 +1007,7 @@ class SQLFactory:
         self,
         column: ColumnLike,
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create a SUM() OVER() window function.
 
@@ -1023,7 +1026,7 @@ class SQLFactory:
         self,
         column: ColumnLike,
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create an AVG() OVER() window function.
 
@@ -1042,7 +1045,7 @@ class SQLFactory:
         self,
         column: ColumnLike,
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create a MAX() OVER() window function.
 
@@ -1061,7 +1064,7 @@ class SQLFactory:
         self,
         column: ColumnLike,
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create a MIN() OVER() window function.
 
@@ -1498,7 +1501,7 @@ class SQLFactory:
         return Case()
 
     def row_number(
-        self, partition_by: str | list[str] | exp.Expr | None = None, order_by: str | list[str] | exp.Expr | None = None
+        self, partition_by: str | list[str] | exp.Expr | None = None, order_by: "OrderBySpec | None" = None
     ) -> FunctionExpression:
         """Create a ROW_NUMBER() window function.
 
@@ -1512,7 +1515,7 @@ class SQLFactory:
         return self._create_window_function("ROW_NUMBER", [], partition_by, order_by)
 
     def rank(
-        self, partition_by: str | list[str] | exp.Expr | None = None, order_by: str | list[str] | exp.Expr | None = None
+        self, partition_by: str | list[str] | exp.Expr | None = None, order_by: "OrderBySpec | None" = None
     ) -> FunctionExpression:
         """Create a RANK() window function.
 
@@ -1526,7 +1529,7 @@ class SQLFactory:
         return self._create_window_function("RANK", [], partition_by, order_by)
 
     def dense_rank(
-        self, partition_by: str | list[str] | exp.Expr | None = None, order_by: str | list[str] | exp.Expr | None = None
+        self, partition_by: str | list[str] | exp.Expr | None = None, order_by: "OrderBySpec | None" = None
     ) -> FunctionExpression:
         """Create a DENSE_RANK() window function.
 
@@ -1545,7 +1548,7 @@ class SQLFactory:
         offset: int = 1,
         default: Any = None,
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create a LAG() window function.
 
@@ -1574,7 +1577,7 @@ class SQLFactory:
         offset: int = 1,
         default: Any = None,
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Create a LEAD() window function.
 
@@ -1706,7 +1709,7 @@ class SQLFactory:
         func_name: str,
         func_args: list[exp.Expr],
         partition_by: str | list[str] | exp.Expr | None = None,
-        order_by: str | list[str] | exp.Expr | None = None,
+        order_by: "OrderBySpec | None" = None,
     ) -> FunctionExpression:
         """Helper to create window function expressions.
 
