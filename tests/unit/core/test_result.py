@@ -1118,7 +1118,7 @@ def test_cached_select_result_and_dml_result_lazy_lists_and_fast_scalar() -> Non
 @pytest.mark.parametrize("return_format", ["table", "batch", "batches", "reader"])
 def test_arrow_result_helpers_work_across_all_return_formats(return_format: str) -> None:
     """ArrowResult helpers work consistently across table, batch, batches, and reader payloads."""
-    batch = pa.record_batch({"amount": [1.0, 2.0], "label": ["a", "b"]})
+    batch = pa.RecordBatch.from_arrays([pa.array([1.0, 2.0]), pa.array(["a", "b"])], names=["amount", "label"])
     payloads: dict[str, Any] = {
         "table": pa.Table.from_batches([batch]),
         "batch": batch,
