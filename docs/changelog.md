@@ -7,7 +7,7 @@ important operational fixes.
 
 ## Recent Updates
 
-### v0.74.3 - Query builder ordering ergonomics and clearer boolean projection errors
+### v0.74.3 - Query builder ordering ergonomics, Arrow return-format coercion, and Oracle Merge fixes
 
 **Added:**
 
@@ -16,6 +16,11 @@ important operational fixes.
 **Changed:**
 
 * Clarify `SQLBuilderError` messages in `parse_column_expression()` and `parse_order_expression()` when string expressions contain top-level comparisons or `AND`/`OR` predicates, naming the supported `sql.raw(...)` and `CASE WHEN` forms (or `where()` in predicate column positions) while preserving plain errors for subquery and statement nodes. Document boolean projections and `.order_by(...)` forms in `docs/learn/query-builder.md`. ([#943](https://github.com/litestar-org/sqlspec/issues/943))
+
+**Fixed:**
+
+* Coerce `pyarrow.RecordBatch`, `list[pyarrow.RecordBatch]` (including empty lists), lazy `RecordBatch` iterables, `pyarrow.RecordBatchReader`, and `__arrow_c_stream__` payloads across `ArrowResult` helpers (`len()`, `iter()`, `column_names`, `num_rows`, `num_columns`, `to_dict()`, `to_pandas()`, `to_polars()`), `coerce_arrow_table()`, and `coerce_arrow_batches()`. Cache the materialized `pyarrow.Table` on `ArrowResult` when consuming reader or batch payloads (closing any attached `stream_close` handler) so repeated reads, coercion calls, and `write_to_storage_*()` reuse the materialized rows. ([#945](https://github.com/litestar-org/sqlspec/issues/945))
+* Infer Oracle `Merge` `JSON_TABLE` `VARCHAR2(4000)` vs. `CLOB` columns by UTF-8 encoded byte length in `_create_oracle_json_source()` and `_infer_oracle_type()`, emit `ERROR ON ERROR` on `JSON_TABLE` so overflow or conversion errors fail explicitly instead of silently projecting `NULL`, and encode top-level Python `bool` column values as `1`/`0` for `NUMBER(1)` projections while leaving nested JSON fields unchanged. ([#946](https://github.com/litestar-org/sqlspec/issues/946))
 
 ### v0.74.2 - Preserved declared T-SQL local variables and dependency updates
 

@@ -42,7 +42,6 @@ from sqlspec.utils.arrow_helpers import (
     coerce_arrow_batches,
     coerce_arrow_table,
     convert_dict_to_arrow,
-    ensure_arrow_table,
 )
 from sqlspec.utils.module_loader import ensure_pandas, ensure_polars
 from sqlspec.utils.schema import to_schema
@@ -1059,7 +1058,7 @@ class ArrowResult(StatementResult):
         schema: Arrow schema information for the result data.
     """
 
-    __slots__ = ("schema",)
+    __slots__ = ("_cached_table", "schema")
 
     def __init__(
         self,
@@ -1075,7 +1074,7 @@ class ArrowResult(StatementResult):
 
         Args:
             statement: The original SQL statement that was executed.
-            data: The Apache Arrow Table containing the result data.
+            data: The Apache Arrow payload (Table, RecordBatch, list of RecordBatch, or RecordBatchReader).
             rows_affected: Number of rows affected by the operation.
             last_inserted_id: Last inserted ID (if applicable).
             execution_time: Time taken to execute the statement in seconds.
@@ -1091,6 +1090,7 @@ class ArrowResult(StatementResult):
             metadata=metadata,
         )
 
+        self._cached_table: ArrowTable | None = None
         self.schema = schema
 
     def __len__(self) -> int:
@@ -1208,6 +1208,16 @@ class ArrowResult(StatementResult):
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         try:
             active_pipeline = pipeline or SyncStoragePipeline()
+            if self._cached_table is not None:
+                return active_pipeline.write_arrow(
+                    self._cached_table,
+                    destination,
+                    format_hint=format_hint,
+                    storage_options=storage_options,
+                    compression=compression,
+                    write_options=write_options,
+                    overwrite=overwrite,
+                )
             if has_arrow_table_stats(self.data) and hasattr(self.data, "combine_chunks"):
                 return active_pipeline.write_arrow(
                     cast("ArrowTable", self.data),
@@ -1294,7 +1304,17 @@ class ArrowResult(StatementResult):
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         try:
             active_pipeline = pipeline or AsyncStoragePipeline()
-            if hasattr(self.data, "__aiter__"):
+            if self._cached_table is not None:
+                telemetry = await active_pipeline.write_arrow(
+                    self._cached_table,
+                    destination,
+                    format_hint=format_hint,
+                    storage_options=storage_options,
+                    compression=compression,
+                    write_options=write_options,
+                    overwrite=overwrite,
+                )
+            elif hasattr(self.data, "__aiter__"):
                 telemetry = await active_pipeline.write_arrow_batches_async(
                     destination,
                     self.data,
@@ -1383,10 +1403,25 @@ class ArrowResult(StatementResult):
         return telemetry
 
     def _as_table(self) -> "ArrowTable":
+        if self._cached_table is not None:
+            return self._cached_table
         if self.data is None:
             msg = "No Arrow table available for this result"
             raise ValueError(msg)
-        return ensure_arrow_table(self.data)
+        if hasattr(self.data, "__aiter__"):
+            msg = "Async Arrow batch sources cannot be materialized synchronously; use write_to_storage_async"
+            raise TypeError(msg)
+        result_metadata = self.metadata
+        stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
+        try:
+            table = coerce_arrow_table(self.data)
+        finally:
+            if callable(stream_close):
+                close_sync_arrow_source(self.data)
+                with contextlib.suppress(Exception):
+                    stream_close()
+        self._cached_table = table
+        return table
 
 
 class EmptyResult(StatementResult):

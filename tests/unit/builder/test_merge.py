@@ -676,10 +676,10 @@ def test_merge_oracle_json_source_golden_sql_and_parameters() -> None:
     source_expr = query.get_expression().args["using"]  # type: ignore[index,union-attr]
 
     assert stmt.parameters == {
-        "json_payload": '[{"id":1,"name":"Widget","price":12.5,"active":true,"meta":{"x":1},"missing":null}]'
+        "json_payload": '[{"id":1,"name":"Widget","price":12.5,"active":1,"meta":{"x":1},"missing":null}]'
     }
     assert source_expr.sql(dialect="oracle") == (
-        "(SELECT id, name, price, active, meta, missing FROM JSON_TABLE(:json_payload, '$[*]' "
+        "(SELECT id, name, price, active, meta, missing FROM JSON_TABLE(:json_payload, '$[*]' ERROR ON ERROR "
         "COLUMNS(id NUMBER PATH '$.id', name VARCHAR2(4000) PATH '$.name', price NUMBER PATH '$.price', "
         "active NUMBER(1) PATH '$.active', meta JSON PATH '$.meta', missing VARCHAR2(4000) PATH '$.missing'))) src"
     )
@@ -694,7 +694,7 @@ USING (
     active,
     meta,
     missing
-  FROM JSON_TABLE(:json_payload, '$[*]' COLUMNS(
+  FROM JSON_TABLE(:json_payload, '$[*]' ERROR ON ERROR COLUMNS(
     id NUMBER PATH '$.id',
     name VARCHAR2(4000) PATH '$.name',
     price NUMBER PATH '$.price',
@@ -1260,3 +1260,47 @@ def test_merge_rejects_multi_statement_conditions_and_invalid_aliases() -> None:
         sql.merge(dialect="postgres").into("t", alias="t; DROP TABLE x")
     with pytest.raises(SQLBuilderError):
         sql.merge(dialect="postgres").into("t").using("s", alias="s").on("t.id = s.id; DROP TABLE t")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_type"),
+    [
+        pytest.param("a" * 4000, "VARCHAR2(4000)", id="ascii-4000-bytes"),
+        pytest.param("a" * 4001, "CLOB", id="ascii-4001-bytes"),
+        pytest.param("é" * 2000, "VARCHAR2(4000)", id="utf8-2byte-4000-bytes"),
+        pytest.param("é" * 2001, "CLOB", id="utf8-2byte-4002-bytes"),
+        pytest.param("é" * 2500, "CLOB", id="utf8-2byte-5000-bytes"),
+        pytest.param("\U0001f600" * 1000, "VARCHAR2(4000)", id="utf8-4byte-4000-bytes"),
+        pytest.param("\U0001f600" * 1001, "CLOB", id="utf8-4byte-4004-bytes"),
+    ],
+)
+def test_merge_oracle_type_inference_uses_utf8_byte_length(value: str, expected_type: str) -> None:
+    """Oracle JSON_TABLE VARCHAR2 vs CLOB inference measures UTF-8 byte length rather than char count."""
+    builder = sql.merge(dialect="oracle")
+    assert builder._infer_oracle_type(value) == expected_type  # pyright: ignore[reportPrivateUsage]
+
+
+def test_merge_oracle_json_table_promotes_multibyte_clob_over_longer_ascii_row_and_emits_error_on_error() -> None:
+    """Oracle JSON_TABLE selects sample by UTF-8 bytes, emits ERROR ON ERROR, and converts top-level bools."""
+    rows = [
+        {"id": 1, "notes": "a" * 3000, "active": False, "meta": {"nested": True}},
+        {"id": 2, "notes": "é" * 2500, "active": True, "meta": {"nested": False}},
+    ]
+    stmt = (
+        sql
+        .merge(dialect="oracle")
+        .into("target", alias="t")
+        .using(rows, alias="s")
+        .on("t.id = s.id")
+        .when_matched_then_update(notes=sql.raw("s.notes"), active=sql.raw("s.active"))
+        .when_not_matched_then_insert(id=sql.raw("s.id"), notes=sql.raw("s.notes"), active=sql.raw("s.active"))
+        .build()
+    )
+
+    assert "FROM JSON_TABLE(:json_payload, '$[*]' ERROR ON ERROR COLUMNS(" in stmt.sql
+    assert "notes CLOB PATH '$.notes'" in stmt.sql
+    assert "active NUMBER(1) PATH '$.active'" in stmt.sql
+    assert '"active":0' in stmt.parameters["json_payload"]
+    assert '"active":1' in stmt.parameters["json_payload"]
+    assert '"nested":true' in stmt.parameters["json_payload"]
+    assert '"nested":false' in stmt.parameters["json_payload"]
