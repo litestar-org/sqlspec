@@ -12,10 +12,11 @@ import pytest
 import sqlspec.core as core_module
 import sqlspec.core.result as result_package
 import sqlspec.core.result._base as result_base
-from sqlspec.core import SQL, ArrowResult, OperationType, SQLResult, StackResult, create_sql_result
+from sqlspec.core import SQL, ArrowResult, OperationType, SQLResult, StackResult, create_arrow_result, create_sql_result
 from sqlspec.core.result import build_arrow_result_from_reader
 from sqlspec.exceptions import MultipleResultsFoundError
 from sqlspec.typing import PYARROW_INSTALLED
+from sqlspec.utils.arrow_helpers import coerce_arrow_table
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -1111,3 +1112,100 @@ def test_cached_select_result_and_dml_result_lazy_lists_and_fast_scalar() -> Non
     assert dml.is_success() is True
     assert dml._errors is None
     assert dml.errors == []
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+@pytest.mark.parametrize("return_format", ["table", "batch", "batches", "reader"])
+def test_arrow_result_helpers_work_across_all_return_formats(return_format: str) -> None:
+    """ArrowResult helpers work consistently across table, batch, batches, and reader payloads."""
+    batch = pa.RecordBatch.from_arrays([pa.array([1.0, 2.0]), pa.array(["a", "b"])], names=["amount", "label"])
+    payloads: dict[str, Any] = {
+        "table": pa.Table.from_batches([batch]),
+        "batch": batch,
+        "batches": [batch],
+        "reader": pa.RecordBatchReader.from_batches(batch.schema, [batch]),
+    }
+    res = create_arrow_result(SQL("SELECT 1"), payloads[return_format])
+
+    assert len(res) == 2
+    assert res.num_rows == 2
+    assert res.num_columns == 2
+    assert res.column_names == ["amount", "label"]
+    expected_rows = [{"amount": 1.0, "label": "a"}, {"amount": 2.0, "label": "b"}]
+    assert res.to_dict() == expected_rows
+    assert list(res) == expected_rows
+    assert coerce_arrow_table(res).to_pylist() == expected_rows
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+def test_arrow_result_helpers_handle_empty_batches_list() -> None:
+    """ArrowResult backed by an empty batch list returns zero rows without error."""
+    res = create_arrow_result(SQL("SELECT 1 WHERE 1=0"), [])
+
+    assert len(res) == 0
+    assert res.num_rows == 0
+    assert res.num_columns == 0
+    assert res.column_names == []
+    assert res.to_dict() == []
+    assert list(res) == []
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+@pytest.mark.parametrize("return_format", ["batch", "batches", "reader"])
+def test_arrow_result_dataframe_exports_work_for_non_table_formats(return_format: str) -> None:
+    """to_pandas and to_polars work for batch, batches, and reader payloads."""
+    pandas = pytest.importorskip("pandas")
+    polars = pytest.importorskip("polars")
+
+    batch = pa.record_batch({"amount": [1.0, 2.0]})
+    payloads: dict[str, Any] = {
+        "batch": batch,
+        "batches": [batch],
+        "reader": pa.RecordBatchReader.from_batches(batch.schema, [batch]),
+    }
+    res = create_arrow_result(SQL("SELECT 1"), payloads[return_format])
+
+    pdf = res.to_pandas()
+    pldf = res.to_polars()
+    assert isinstance(pdf, pandas.DataFrame)
+    assert isinstance(pldf, polars.DataFrame)
+    assert pdf["amount"].tolist() == [1.0, 2.0]
+    assert pldf["amount"].to_list() == [1.0, 2.0]
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_arrow_result_reader_caches_for_repeated_reads_and_storage_writes(tmp_path: Path, is_async: bool) -> None:
+    """Materializing a reader-backed ArrowResult closes stream_close and preserves rows for storage writes."""
+    import pyarrow.parquet as pq
+
+    closed: list[bool] = []
+    batch = pa.record_batch({"id": [1, 2]})
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    res = create_arrow_result(
+        SQL("SELECT 1"), reader, rows_affected=-1, metadata={"stream_close": lambda: closed.append(True)}
+    )
+
+    assert len(res) == 2
+    assert closed == [True]
+    assert res.to_dict() == [{"id": 1}, {"id": 2}]
+
+    destination = tmp_path / "cached_reader.parquet"
+    if is_async:
+        await res.write_to_storage_async(destination, format_hint="parquet")
+    else:
+        res.write_to_storage_sync(destination, format_hint="parquet")
+    assert pq.read_table(destination).to_pylist() == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+def test_arrow_result_async_generator_rejects_sync_table_materialization() -> None:
+    """Async batch iterators raise TypeError on synchronous ArrowResult helper access."""
+
+    async def _async_batches() -> Any:
+        yield pa.record_batch({"id": [1]})
+
+    res = create_arrow_result(SQL("SELECT 1"), _async_batches())
+    with pytest.raises(TypeError, match="Async Arrow batch sources"):
+        len(res)

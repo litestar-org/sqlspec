@@ -15,7 +15,15 @@ from sqlglot.errors import ParseError, TokenError
 import sqlspec.core._operators  # noqa: F401 - register SQLGlot operator rendering before any SQL is generated
 import sqlspec.exceptions
 from sqlspec.core import _pipeline as pipeline
-from sqlspec.core._ordering import apply_direction, default_nulls, ordered
+from sqlspec.core._ordering import (
+    apply_direction,
+    apply_order_modifier,
+    default_nulls,
+    ordered,
+    parse_nulls_placement,
+    parse_order_modifier,
+    parse_order_tuple_modifiers,
+)
 from sqlspec.core._pool import get_processed_state_pool, get_sql_pool
 from sqlspec.core.cache import FiltersView
 from sqlspec.core.compiler import OperationProfile, OperationType
@@ -66,6 +74,7 @@ if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
     from sqlspec.builder._base import QueryBuilder
+    from sqlspec.core._ordering import NullsPlacement
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.parameters._declared import ParameterDeclaration
 
@@ -972,29 +981,89 @@ class SQL:
         new_sql._named_parameters[high_param] = high
         return new_sql
 
-    def order_by(self, *items: "str | exp.Expr", desc: bool = False) -> "SQL":
+    def order_by(
+        self, *items: "str | exp.Expr | tuple[Any, ...]", desc: bool = False, nulls: "NullsPlacement | None" = None
+    ) -> "SQL":
         """Add ORDER BY clause to the SQL statement.
 
+        Accepts column/expression strings (with optional inline direction or NULLS
+        placement such as ``"name DESC NULLS LAST"``), trailing direction modifiers
+        (``order_by("name", "desc")``, ``order_by("name", "desc nulls last")``,
+        ``order_by("name", "desc", "id", "asc")``), ``(column, direction)`` or
+        ``(column, direction, nulls)`` tuples, and SQLGlot expressions.
+
         Args:
-            *items: ORDER BY expressions as strings or SQLGlot expressions
-            desc: Apply descending order to each item
+            *items: ORDER BY expressions, trailing modifiers, or tuples.
+            desc: Apply descending order to items without an explicit direction.
+            nulls: Apply NULL placement (``"first"`` or ``"last"``) to items without
+                explicit NULL placement.
 
         Returns:
-            New SQL instance with ORDER BY applied
+            New SQL instance with ORDER BY applied.
+
+        Raises:
+            SQLParsingError: If an item, modifier, tuple, or NULLS placement is invalid.
         """
         if not items:
             return self
 
-        current_expr = self._current_expression()
+        try:
+            resolved_nulls = parse_nulls_placement(nulls)
+        except (TypeError, ValueError) as exc:
+            raise with_cause(sqlspec.exceptions.SQLParsingError(str(exc)), exc) from exc
 
-        new_expr: exp.Expr = current_expr
         dialect = self._dialect
         enable_parsing = self._statement_config.enable_parsing
+        parsed_items: list[exp.Expr] = []
         for item in items:
             if isinstance(item, str):
-                order_expr = apply_direction(_parse_order_item(item, dialect, enable_parsing), desc)
+                modifier = parse_order_modifier(item)
+                if modifier is not None:
+                    if not parsed_items:
+                        stripped = item.strip()
+                        msg = (
+                            f"Invalid ORDER BY expression {item!r}: {stripped!r} specifies a sort direction "
+                            "without a preceding column. Pass a column before it (such as order_by('col', 'desc') "
+                            "or order_by('col DESC')), or quote the identifier or pass an expression for a column "
+                            "literally named 'asc' or 'desc'."
+                        )
+                        raise sqlspec.exceptions.SQLParsingError(msg)
+                    mod_desc, mod_nulls = modifier
+                    try:
+                        parsed_items[-1] = apply_order_modifier(parsed_items[-1], desc=mod_desc, nulls=mod_nulls)
+                    except ValueError as exc:
+                        msg = f"Invalid ORDER BY modifier {item!r}: {exc}"
+                        raise with_cause(sqlspec.exceptions.SQLParsingError(msg), exc) from exc
+                else:
+                    parsed_items.append(_parse_order_item(item, dialect, enable_parsing))
+            elif isinstance(item, tuple):
+                if not item:
+                    msg = "ORDER BY tuple must be (column, direction) or (column, direction, nulls)."
+                    raise sqlspec.exceptions.SQLParsingError(msg)
+                target = item[0]
+                try:
+                    mod_desc, mod_nulls = parse_order_tuple_modifiers(item[1:])
+                except (TypeError, ValueError) as exc:
+                    raise with_cause(sqlspec.exceptions.SQLParsingError(str(exc)), exc) from exc
+                if isinstance(target, str):
+                    target_expr = _parse_order_item(target, dialect, enable_parsing)
+                elif isinstance(target, exp.Expr):
+                    target_expr = target.copy()
+                else:
+                    msg = f"Invalid ORDER BY expression: {target!r}"
+                    raise sqlspec.exceptions.SQLParsingError(msg)
+                try:
+                    parsed_items.append(apply_order_modifier(target_expr, desc=mod_desc, nulls=mod_nulls))
+                except ValueError as exc:
+                    msg = f"Invalid ORDER BY tuple {item!r}: {exc}"
+                    raise with_cause(sqlspec.exceptions.SQLParsingError(msg), exc) from exc
             else:
-                order_expr = apply_direction(item, desc)
+                parsed_items.append(item.copy())
+
+        current_expr = self._current_expression()
+        new_expr: exp.Expr = current_expr
+        for parsed_item in parsed_items:
+            order_expr = apply_direction(parsed_item, desc, resolved_nulls)
             if isinstance(new_expr, (exp.Select, exp.SetOperation)):
                 new_expr = new_expr.order_by(order_expr, copy=False)
             else:
@@ -2184,6 +2253,13 @@ def _parse_order_item(order_item: str, dialect: "str | None", enable_parsing: bo
     normalized = order_item.strip()
     if not normalized:
         return exp.column(order_item, copy=False)
+    if parse_order_modifier(normalized) is not None:
+        msg = (
+            f"Invalid ORDER BY expression {order_item!r}: {normalized!r} specifies a sort direction without a column. "
+            "Pass a column before it (such as order_by('col', 'desc') or order_by('col DESC')), "
+            "or quote the identifier or pass an expression for a column literally named 'asc' or 'desc'."
+        )
+        raise sqlspec.exceptions.SQLParsingError(msg)
 
     if enable_parsing:
         try:

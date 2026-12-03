@@ -8,7 +8,16 @@ from sqlglot import exp, parse_one
 from sqlspec import sql
 from sqlspec.builder import Column, FunctionExpression
 from sqlspec.core import SQL, OrderByFilter, StatementConfig
-from sqlspec.core._ordering import NullsPlacement, apply_direction, default_nulls, ordered
+from sqlspec.core._ordering import (
+    NullsPlacement,
+    apply_direction,
+    apply_order_modifier,
+    default_nulls,
+    ordered,
+    parse_nulls_placement,
+    parse_order_modifier,
+    parse_order_tuple_modifiers,
+)
 from sqlspec.core.hashing import hash_expression
 
 DIALECTS = ["postgres", "mysql", "oracle", "tsql", "sqlite", "duckdb"]
@@ -215,3 +224,62 @@ def test_explicit_postgres_placement_survives_compatible_servers(
     untouched = exp.Ordered(this=exp.column("id"), desc=desc, nulls_first=nulls == "first")
     assert hash_expression(item) != hash_expression(untouched)
     assert untouched.sql(dialect="postgres") == ("id DESC" if desc else "id ASC")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("asc", (False, None)),
+        ("DESC", (True, None)),
+        (" asc ", (False, None)),
+        ("nulls first", (None, "first")),
+        ("NULLS LAST", (None, "last")),
+        ("asc nulls last", (False, "last")),
+        ("DESC NULLS FIRST", (True, "first")),
+        ('"asc"', None),
+        ("u.desc", None),
+        ("first", None),
+        ("last", None),
+        ("id DESC", None),
+    ],
+)
+def test_parse_order_modifier(text: str, expected: tuple[bool | None, NullsPlacement | None] | None) -> None:
+    """parse_order_modifier matches standalone ordering tokens and ignores column names."""
+    assert parse_order_modifier(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, None), ("first", "first"), ("LAST", "last"), ("nulls first", "first"), ("NULLS   LAST", "last")],
+)
+def test_parse_nulls_placement(raw: str | None, expected: NullsPlacement | None) -> None:
+    """parse_nulls_placement normalizes valid NULLS placement inputs."""
+    assert parse_nulls_placement(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("modifiers", "expected"),
+    [
+        (("desc",), (True, None)),
+        (("asc nulls last",), (False, "last")),
+        ((None,), (None, None)),
+        (("desc", "first"), (True, "first")),
+        (("asc", "nulls last"), (False, "last")),
+        ((None, "last"), (None, "last")),
+    ],
+)
+def test_parse_order_tuple_modifiers(
+    modifiers: tuple[object, ...], expected: tuple[bool | None, NullsPlacement | None]
+) -> None:
+    """parse_order_tuple_modifiers normalizes 2- and 3-element tuple modifier tails."""
+    assert parse_order_tuple_modifiers(modifiers) == expected
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_apply_order_modifier_and_direction_nulls_cross_dialect(dialect: str) -> None:
+    """Positional and keyword NULLS placement match explicit ordered() rendering per dialect."""
+    expected = ordered(exp.column("id"), desc=True, nulls="first").sql(dialect=dialect)
+    via_modifier = apply_order_modifier(ordered(exp.column("id")), desc=True, nulls="first")
+    via_direction = apply_direction(ordered(exp.column("id")), True, "first")
+    assert via_modifier.sql(dialect=dialect) == expected
+    assert via_direction.sql(dialect=dialect) == expected

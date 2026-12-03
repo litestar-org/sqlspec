@@ -692,33 +692,21 @@ def records_to_arrow_table(
 
 
 def coerce_arrow_table(source: "ArrowResult | Any") -> "ArrowTable":
-    """Coerce various sources to a PyArrow Table."""
+    """Coerce various sources to a PyArrow Table.
+
+    Accepts ``ArrowResult`` (any ``ArrowReturnFormat`` payload), ``pyarrow.Table``,
+    ``pyarrow.RecordBatch``, ``pyarrow.RecordBatchReader``, ``__arrow_c_stream__``
+    providers, sequences/iterables of ``pyarrow.RecordBatch``, column mappings,
+    and row-dict iterables.
+    """
     ensure_pyarrow()
 
+    as_table = getattr(source, "_as_table", None)
+    if callable(as_table):
+        return cast("ArrowTable", as_table())
     if has_get_data(source):
-        table = source.get_data()
-        coercer = _get_arrow_table_coercer().get(table)
-        if coercer is not None:
-            return cast("ArrowTable", coercer(table))
-        msg = "ArrowResult did not return a pyarrow.Table instance"
-        raise TypeError(msg)
-    coercer = _get_arrow_table_coercer().get(source)
-    if coercer is not None:
-        return cast("ArrowTable", coercer(source))
-    if hasattr(source, "__arrow_c_stream__"):
-        import pyarrow as pa
-
-        return pa.RecordBatchReader.from_stream(cast("Any", source)).read_all()
-    if isinstance(source, Mapping):
-        import pyarrow as pa
-
-        return pa.Table.from_pydict(source)
-    if isinstance(source, Iterable):
-        import pyarrow as pa
-
-        return pa.Table.from_pylist(list(source))
-    msg = f"Unsupported Arrow source type: {type(source).__name__}"
-    raise TypeError(msg)
+        return _coerce_arrow_table_value(source.get_data())
+    return _coerce_arrow_table_value(source)
 
 
 def coerce_arrow_batches(
@@ -726,11 +714,13 @@ def coerce_arrow_batches(
 ) -> "tuple[list[str], Iterator[ArrowRecordBatch]]":
     """Coerce an Arrow source into column names and a lazy RecordBatch iterator.
 
-    Streams ``pyarrow.RecordBatchReader`` and ``__arrow_c_stream__`` sources one
-    batch at a time without materializing the full table into memory.
+    Streams ``pyarrow.RecordBatchReader``, ``__arrow_c_stream__``, and
+    ``pyarrow.RecordBatch`` sequences/iterables without materializing a full
+    table into memory.
 
     Args:
-        source: ArrowResult, RecordBatchReader, RecordBatch, Table, C stream, or dict/row iterable.
+        source: ArrowResult, RecordBatchReader, RecordBatch, Table, RecordBatch
+            sequence/iterable, C stream, or dict/row iterable.
         batch_size: Maximum rows per batch when splitting an in-memory Table.
 
     Returns:
@@ -739,6 +729,9 @@ def coerce_arrow_batches(
     ensure_pyarrow()
     import pyarrow as pa
 
+    cached_table = getattr(source, "_cached_table", None)
+    if cached_table is not None:
+        return list(cached_table.schema.names), iter(cached_table.to_batches(max_chunksize=batch_size))
     unwrapped = source.get_data() if has_get_data(source) else source
     if isinstance(unwrapped, pa.RecordBatchReader):
         return list(unwrapped.schema.names), iter(unwrapped)
@@ -749,7 +742,25 @@ def coerce_arrow_batches(
     if hasattr(unwrapped, "__arrow_c_stream__"):
         reader = pa.RecordBatchReader.from_stream(cast("Any", unwrapped))
         return list(reader.schema.names), iter(reader)
-    table = coerce_arrow_table(unwrapped)
+    if isinstance(unwrapped, Sequence) and not isinstance(unwrapped, (str, bytes, bytearray)):
+        if not unwrapped:
+            return [], iter(())
+        if isinstance(unwrapped[0], pa.RecordBatch):
+            if not all(isinstance(item, pa.RecordBatch) for item in unwrapped):
+                msg = "RecordBatch sequence must contain only pyarrow.RecordBatch instances"
+                raise TypeError(msg)
+            return list(unwrapped[0].schema.names), iter(unwrapped)
+    elif isinstance(unwrapped, Iterable) and not isinstance(unwrapped, (Mapping, str, bytes, bytearray)):
+        iterator = iter(unwrapped)
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return [], iter(())
+        if isinstance(first, pa.RecordBatch):
+            return list(first.schema.names), _iter_validated_record_batches(first, iterator)
+        table = pa.Table.from_pylist([first, *iterator])
+        return list(table.schema.names), iter(table.to_batches(max_chunksize=batch_size))
+    table = _coerce_arrow_table_value(unwrapped)
     return list(table.schema.names), iter(table.to_batches(max_chunksize=batch_size))
 
 
@@ -1870,6 +1881,53 @@ class _AsyncRowBatchIterator:
         if not self._closed:
             self._closed = True
             await _aclose_async_rows(self._rows)
+
+
+def _coerce_arrow_table_value(value: Any) -> "ArrowTable":
+    coercer = _get_arrow_table_coercer().get(value)
+    if coercer is not None:
+        return cast("ArrowTable", coercer(value))
+    if hasattr(value, "__arrow_c_stream__"):
+        import pyarrow as pa
+
+        return pa.RecordBatchReader.from_stream(cast("Any", value)).read_all()
+    if isinstance(value, Mapping):
+        import pyarrow as pa
+
+        return pa.Table.from_pydict(value)
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray)):
+        import pyarrow as pa
+
+        items = list(value)
+        if not items:
+            return pa.Table.from_pylist([])
+        if isinstance(items[0], pa.RecordBatch):
+            if not all(isinstance(item, pa.RecordBatch) for item in items):
+                msg = "RecordBatch iterable must contain only pyarrow.RecordBatch instances"
+                raise TypeError(msg)
+            return pa.Table.from_batches(items)
+        return pa.Table.from_pylist(items)
+    msg = f"Unsupported Arrow source type: {type(value).__name__}"
+    raise TypeError(msg)
+
+
+def _iter_validated_record_batches(
+    first: "ArrowRecordBatch", iterator: "Iterator[Any]"
+) -> "Iterator[ArrowRecordBatch]":
+    import pyarrow as pa
+
+    try:
+        yield first
+        for item in iterator:
+            if not isinstance(item, pa.RecordBatch):
+                msg = "RecordBatch iterable must contain only pyarrow.RecordBatch instances"
+                raise TypeError(msg)
+            yield item
+    finally:
+        close_fn = getattr(iterator, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
 
 
 def _coerce_arrow_table_identity(source: Any) -> Any:

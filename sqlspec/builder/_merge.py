@@ -60,6 +60,7 @@ _ORACLE_TYPE_DISPATCHER.register(dict, "JSON")
 _ORACLE_TYPE_DISPATCHER.register(list, "JSON")
 _ORACLE_TYPE_DISPATCHER.register(datetime, "TIMESTAMP")
 
+_ORACLE_VARCHAR2_MAX_BYTES: Final[int] = 4000
 _TERADATA_DECIMAL_MAX_PRECISION: Final[int] = 38
 _TERADATA_VARBYTE_MAX_LENGTH: Final[int] = 64000
 _TERADATA_VARCHAR_MAX_LENGTH: Final[int] = 32000
@@ -225,7 +226,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
 
         Uses JSON-based approach for type-safe bulk operations:
             - PostgreSQL: json_populate_recordset(NULL::table_name, $1::jsonb)
-            - Oracle: JSON_TABLE(:payload, '$[*]' COLUMNS (...))
+            - Oracle: JSON_TABLE(:payload, '$[*]' ERROR ON ERROR COLUMNS (...))
             - Db2: SELECT of CAST parameter markers per row, joined with UNION ALL
             - Others: Fall back to SELECT with parameterized values
 
@@ -359,28 +360,42 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
     def _create_oracle_json_source(
         self, data: "list[dict[str, Any]]", columns: "list[str]", alias: "str | None"
     ) -> "exp.Expr":
-        """Create Oracle JSON_TABLE source (production-proven pattern from oracledb-vertexai-demo)."""
-        json_value = to_json(data)
-        _, json_param_name = cast("QueryBuilder", self).create_placeholder(json_value, "json_payload")
-
+        """Create Oracle JSON_TABLE source with UTF-8 byte type inference and ERROR ON ERROR."""
         sample_values: dict[str, Any] = {}
+        sample_byte_lengths: dict[str, int] = {}
+        has_bool_value = False
         for record in data:
             for column, value in record.items():
                 if value is None:
                     continue
+                if isinstance(value, bool):
+                    has_bool_value = True
                 existing = sample_values.get(column)
-                if existing is None or (
-                    _ORACLE_TYPE_DISPATCHER.get(existing) is None
-                    and _ORACLE_TYPE_DISPATCHER.get(value) is None
-                    and len(str(value)) > len(str(existing))
-                ):
+                if existing is None:
                     sample_values[column] = value
+                    if _ORACLE_TYPE_DISPATCHER.get(value) is None:
+                        sample_byte_lengths[column] = _oracle_utf8_byte_length(value)
+                    continue
+                if _ORACLE_TYPE_DISPATCHER.get(existing) is None and _ORACLE_TYPE_DISPATCHER.get(value) is None:
+                    byte_len = _oracle_utf8_byte_length(value)
+                    if byte_len > sample_byte_lengths.get(column, 0):
+                        sample_values[column] = value
+                        sample_byte_lengths[column] = byte_len
+
+        payload_rows = (
+            [{col: (int(val) if isinstance(val, bool) else val) for col, val in record.items()} for record in data]
+            if has_bool_value
+            else data
+        )
+        json_value = to_json(payload_rows)
+        _, json_param_name = cast("QueryBuilder", self).create_placeholder(json_value, "json_payload")
 
         alias_name = alias or "src"
         json_table = exp.Table(
             this=exp.JSONTable(
                 this=exp.Placeholder(this=json_param_name),
                 path=exp.Literal.string("$[*]"),
+                error_handling="ERROR ON ERROR",
                 schema=exp.JSONSchema(
                     expressions=[
                         exp.JSONColumnDef(
@@ -417,15 +432,13 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         return "TEXT"
 
     def _infer_oracle_type(self, value: "Any") -> str:
-        """Infer Oracle column type for JSON_TABLE projection."""
-        varchar2_max = 4000
-
+        """Infer Oracle column type for JSON_TABLE projection using UTF-8 byte length."""
         resolved_type = _ORACLE_TYPE_DISPATCHER.get(value)
         if resolved_type is not None:
             return resolved_type
-        if value is not None and len(str(value)) > varchar2_max:
+        if value is not None and _oracle_utf8_byte_length(value) > _ORACLE_VARCHAR2_MAX_BYTES:
             return "CLOB"
-        return f"VARCHAR2({varchar2_max})"
+        return f"VARCHAR2({_ORACLE_VARCHAR2_MAX_BYTES})"
 
     def _infer_db2_type(self, value: "Any") -> str:
         """Infer the Db2 type used to CAST a USING-source parameter marker.
@@ -1037,6 +1050,14 @@ def _parse_merge_condition(
         return condition
     msg = f"Unsupported condition type for {clause_label} clause: {type(condition)}"
     raise SQLBuilderError(msg)
+
+
+def _oracle_utf8_byte_length(value: Any) -> int:
+    """Return UTF-8 encoded byte length for an Oracle VARCHAR2/CLOB candidate."""
+    text = value if isinstance(value, str) else str(value)
+    if text.isascii():
+        return len(text)
+    return len(text.encode("utf-8"))
 
 
 def _teradata_single_row_table() -> exp.Expr:

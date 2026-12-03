@@ -56,6 +56,24 @@ series_q = sql.select("*").from_(sql.func("generate_series", 1, 3), alias="g")
 # Parameters: {}
 ```
 
+Column strings passed to `sql.select(...)` accept scalar and function expressions and reject top-level comparisons or `AND`/`OR` expressions. For boolean projections, pass `sql.raw(...)` or wrap the predicate in `CASE WHEN`:
+
+```python
+from sqlspec import sql
+
+flags = sql.select(
+    "u.id",
+    sql.raw("u.login_count > 0 AS has_logged_in"),
+    "CASE WHEN u.is_active THEN TRUE ELSE FALSE END AS active_flag",
+).from_("users", alias="u")
+# SQL: SELECT u.id, u.login_count > 0 AS has_logged_in,
+# SQL: CASE WHEN u.is_active THEN TRUE ELSE FALSE END AS active_flag
+# SQL: FROM users AS u
+# Parameters: {}
+```
+
+`.order_by(...)` accepts inline SQL ordering strings (`"u.name DESC NULLS LAST"`), trailing direction or `NULLS` modifiers (`order_by("u.name", "desc", "u.id", "asc")`, `order_by("u.name", "desc nulls last")`), `(column, direction)` / `(column, direction, nulls)` tuples, `desc=` / `nulls=` keyword defaults, and typed column expressions (`u_name.desc(nulls="last")`). To sort by a column literally named `asc` or `desc`, quote the identifier (`'"asc"'`) or pass `sql.c("asc")`.
+
 Values compared through `Column` operators bind as generated parameters (`:where_param_1`, `:where_param_2`, ...):
 
 | Category | Python Syntax | Compiled SQL |

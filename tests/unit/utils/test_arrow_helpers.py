@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import pytest
 
+from sqlspec.core import SQL, create_arrow_result
 from sqlspec.exceptions import MissingDependencyError, SQLBuilderError
 from sqlspec.typing import PYARROW_INSTALLED
 from sqlspec.utils.arrow_helpers import (
@@ -15,6 +16,7 @@ from sqlspec.utils.arrow_helpers import (
     arrow_batches_from_rows,
     arrow_table_to_return_format,
     arrow_type_from_token,
+    coerce_arrow_batches,
     coerce_arrow_table,
     convert_dict_to_arrow,
     convert_dict_to_arrow_with_schema,
@@ -889,3 +891,146 @@ def test_sql_type_from_arrow_type_snowflake(dialect: str) -> None:
     assert sql_type_from_arrow_type(pa.timestamp("us", tz="UTC"), dialect) == "TIMESTAMP_TZ"
     with pytest.raises(SQLBuilderError, match="precision"):
         sql_type_for_category("decimal", dialect, precision=39, scale=0)
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "expected_rows", "expected_columns"),
+    [
+        pytest.param(
+            "batch_list", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="list-of-batches"
+        ),
+        pytest.param(
+            "batch_tuple", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="tuple-of-batches"
+        ),
+        pytest.param(
+            "batch_iter", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="iter-of-batches"
+        ),
+        pytest.param("empty_list", [], [], id="empty-list"),
+        pytest.param(
+            "result_table", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="result-table"
+        ),
+        pytest.param("result_batch", [{"amount": 1.0}, {"amount": 2.0}], ["amount"], id="result-batch"),
+        pytest.param(
+            "result_batches", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="result-batches"
+        ),
+        pytest.param(
+            "result_reader", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="result-reader"
+        ),
+        pytest.param("result_empty_batches", [], [], id="result-empty-batches"),
+    ],
+)
+def test_coerce_arrow_table_handles_record_batch_collections_and_all_arrow_results(
+    source_kind: str, expected_rows: list[dict[str, Any]], expected_columns: list[str]
+) -> None:
+    """coerce_arrow_table handles RecordBatch collections and all ArrowResult return_format payloads."""
+    import pyarrow as pa
+
+    b1 = pa.record_batch({"amount": [1.0, 2.0]})
+    b2 = pa.record_batch({"amount": [3.0]})
+    sources: dict[str, Any] = {
+        "batch_list": [b1, b2],
+        "batch_tuple": (b1, b2),
+        "batch_iter": iter([b1, b2]),
+        "empty_list": [],
+        "result_table": create_arrow_result(SQL("SELECT 1"), pa.Table.from_batches([b1, b2])),
+        "result_batch": create_arrow_result(SQL("SELECT 1"), b1),
+        "result_batches": create_arrow_result(SQL("SELECT 1"), [b1, b2]),
+        "result_reader": create_arrow_result(SQL("SELECT 1"), pa.RecordBatchReader.from_batches(b1.schema, [b1, b2])),
+        "result_empty_batches": create_arrow_result(SQL("SELECT 1"), []),
+    }
+
+    table = coerce_arrow_table(sources[source_kind])
+
+    assert table.column_names == expected_columns
+    assert table.to_pylist() == expected_rows
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "expected_counts", "expected_columns"),
+    [
+        pytest.param("batch_list", [2, 1], ["amount"], id="list-of-batches"),
+        pytest.param("batch_iter", [2, 1], ["amount"], id="iter-of-batches"),
+        pytest.param("empty_list", [], [], id="empty-list"),
+        pytest.param("result_batch", [2], ["amount"], id="result-batch"),
+        pytest.param("result_batches", [2, 1], ["amount"], id="result-batches"),
+        pytest.param("result_reader", [2, 1], ["amount"], id="result-reader"),
+        pytest.param("result_empty_batches", [], [], id="result-empty-batches"),
+    ],
+)
+def test_coerce_arrow_batches_handles_record_batch_collections_and_all_arrow_results(
+    source_kind: str, expected_counts: list[int], expected_columns: list[str]
+) -> None:
+    """coerce_arrow_batches streams RecordBatch collections and all ArrowResult return_format payloads."""
+    import pyarrow as pa
+
+    b1 = pa.record_batch({"amount": [1.0, 2.0]})
+    b2 = pa.record_batch({"amount": [3.0]})
+    sources: dict[str, Any] = {
+        "batch_list": [b1, b2],
+        "batch_iter": (batch for batch in (b1, b2)),
+        "empty_list": [],
+        "result_batch": create_arrow_result(SQL("SELECT 1"), b1),
+        "result_batches": create_arrow_result(SQL("SELECT 1"), [b1, b2]),
+        "result_reader": create_arrow_result(SQL("SELECT 1"), pa.RecordBatchReader.from_batches(b1.schema, [b1, b2])),
+        "result_empty_batches": create_arrow_result(SQL("SELECT 1"), []),
+    }
+
+    columns, batch_iter = coerce_arrow_batches(sources[source_kind])
+
+    assert columns == expected_columns
+    assert [batch.num_rows for batch in batch_iter] == expected_counts
+
+
+def test_coerce_arrow_batches_streams_record_batch_generator_lazily() -> None:
+    """coerce_arrow_batches peeks only the first RecordBatch from a lazy generator."""
+    import pyarrow as pa
+
+    yielded: list[int] = []
+
+    def _gen() -> Iterator[Any]:
+        for idx in range(3):
+            yielded.append(idx)
+            yield pa.record_batch({"id": pa.array([idx], type=pa.int64())})
+
+    columns, batch_iter = coerce_arrow_batches(_gen())
+
+    assert columns == ["id"]
+    assert yielded == [0]
+    assert [batch.column("id").to_pylist() for batch in batch_iter] == [[0], [1], [2]]
+    assert yielded == [0, 1, 2]
+
+
+def test_coerce_arrow_batches_reuses_cached_table_after_arrow_result_materialization() -> None:
+    """Calling len(result) on a reader-backed ArrowResult does not exhaust subsequent coerce_arrow_batches()."""
+    import pyarrow as pa
+
+    batch = pa.record_batch({"amount": [1.0, 2.0]})
+    result = create_arrow_result(SQL("SELECT 1"), pa.RecordBatchReader.from_batches(batch.schema, [batch]))
+
+    assert len(result) == 2
+    columns, batch_iter = coerce_arrow_batches(result)
+
+    assert columns == ["amount"]
+    assert [b.to_pylist() for b in batch_iter] == [[{"amount": 1.0}, {"amount": 2.0}]]
+
+
+@pytest.mark.parametrize("bad_source", ["not-arrow", b"bytes", 123])
+def test_coerce_arrow_table_and_batches_reject_unsupported_scalar_and_string_sources(bad_source: Any) -> None:
+    """Strings, bytes, and scalars raise TypeError instead of AttributeError."""
+    with pytest.raises(TypeError, match="Unsupported Arrow source type"):
+        coerce_arrow_table(bad_source)
+    with pytest.raises(TypeError, match="Unsupported Arrow source type"):
+        coerce_arrow_batches(bad_source)
+
+
+def test_coerce_arrow_rejects_mixed_record_batch_collections() -> None:
+    """Mixed RecordBatch and mapping collections fail with TypeError."""
+    import pyarrow as pa
+
+    batch = pa.record_batch({"id": [1]})
+    with pytest.raises(TypeError, match="RecordBatch"):
+        coerce_arrow_table([batch, {"id": 2}])
+    with pytest.raises(TypeError, match="RecordBatch"):
+        coerce_arrow_batches([batch, {"id": 2}])
+    with pytest.raises(TypeError, match="RecordBatch"):
+        list(coerce_arrow_batches(iter([batch, {"id": 2}]))[1])
