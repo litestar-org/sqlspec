@@ -64,18 +64,8 @@ UNCONDITIONAL_BUILTIN_RECONCILE_ADAPTERS: frozenset[str] = frozenset({
     "sybase",
     "teradata",
     "db2",
+    "pydrda",
 })
-
-
-def _validate_migration_mode_value(value: object, *, extension_name: str) -> ExtensionMigrationMode:
-    """Validate a single migration_mode setting and return its typed value."""
-    if isinstance(value, bool) or not isinstance(value, str) or value not in VALID_EXTENSION_MIGRATION_MODES:
-        msg = (
-            f"Extension '{extension_name}' configured invalid migration_mode {value!r}; "
-            "expected 'versioned' or 'reconcile'."
-        )
-        raise MigrationError(msg)
-    return cast("ExtensionMigrationMode", value)
 
 
 def resolve_extension_migration_mode(
@@ -359,6 +349,17 @@ def resolve_extension_migrations_path(ext_name: str, spec: "str | Path") -> "Pat
         raise MigrationError(msg)
 
     return candidate if candidate.is_dir() else None
+
+
+def _validate_migration_mode_value(value: object, *, extension_name: str) -> ExtensionMigrationMode:
+    """Validate a single migration_mode setting and return its typed value."""
+    if isinstance(value, bool) or not isinstance(value, str) or value not in VALID_EXTENSION_MIGRATION_MODES:
+        msg = (
+            f"Extension '{extension_name}' configured invalid migration_mode {value!r}; "
+            "expected 'versioned' or 'reconcile'."
+        )
+        raise MigrationError(msg)
+    return cast("ExtensionMigrationMode", value)
 
 
 def _resolve_migrations_spec(ext_name: str, spec: str) -> "Path":

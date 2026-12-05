@@ -357,6 +357,8 @@ SESSION_CONTEXTS = (
     ("psqlpy._typing", "PsqlpySessionContext", True),
     ("psycopg._typing", "PsycopgSyncSessionContext", False),
     ("psycopg._typing", "PsycopgAsyncSessionContext", True),
+    ("pydrda._typing", "PydrdaSyncSessionContext", False),
+    ("pydrda._typing", "PydrdaAsyncSessionContext", True),
     ("pymssql._typing", "PymssqlSessionContext", False),
     ("pymysql._typing", "PyMysqlSessionContext", False),
     ("snowflake._typing", "SnowflakeSessionContext", False),

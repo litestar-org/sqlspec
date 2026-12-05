@@ -73,6 +73,7 @@ prometheus = ["prometheus-client>=0.20.0"]
 psqlpy = ["psqlpy>=0.12.1"]
 psycopg = ["psycopg[binary,pool]>=3.2.0"]
 pydantic = ["pydantic>=2.7.0", "pydantic-extra-types>=2.7.0"]
+pydrda = ["pydrda>=0.6.4"]
 pymssql = ["pymssql>=2.3.0"]
 pymysql = ["pymysql>=1.1.1"]
 sanic = ["sanic>=23.12.0"]
@@ -513,6 +514,7 @@ markers = [
   "oracledb: marks tests using oracledb",
   "psycopg: marks tests using psycopg",
   "mssql_python: marks tests using the mssql-python driver",
+  "pydrda: marks tests using pydrda",
   "pymssql: marks tests using pymssql",
   "mysql_connector: marks tests using mysql-connector",
   "pymysql: marks tests using pymysql",
@@ -578,6 +580,8 @@ module = [
   "snowflake.*",
   "sqlglot",
   "sqlglot.*",
+  "drda",
+  "drda.*",
 ]
 
 [[tool.mypy.overrides]]

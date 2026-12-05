@@ -65,6 +65,7 @@ __all__ = (
     "PROMETHEUS_INSTALLED",
     "PYARROW_INSTALLED",
     "PYDANTIC_INSTALLED",
+    "PYDRDA_INSTALLED",
     "UNSET",
     "UNSET_STUB",
     "UUID_UTILS_INSTALLED",
@@ -699,6 +700,7 @@ POLARS_INSTALLED = dependency_flag("polars")
 PROMETHEUS_INSTALLED = dependency_flag("prometheus_client")
 PYARROW_INSTALLED = dependency_flag("pyarrow")
 PYDANTIC_INSTALLED = dependency_flag("pydantic")
+PYDRDA_INSTALLED = dependency_flag("drda")
 ALLOYDB_CONNECTOR_INSTALLED = dependency_flag("google.cloud.alloydb.connector")
 NANOID_INSTALLED = dependency_flag("fastnanoid")
 UUID_UTILS_INSTALLED = dependency_flag("uuid_utils")

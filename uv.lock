@@ -19,33 +19,6 @@ resolution-markers = [
     "python_full_version < '3.11.5' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
-[options]
-exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
-exclude-newer-span = "P7D"
-
-[options.exclude-newer-package]
-advanced-alchemy = false
-google-adk = false
-litestar = false
-litestar-asyncapi = false
-litestar-asyncpg = false
-litestar-autowire = false
-litestar-email = false
-litestar-granian = false
-litestar-htmx = false
-litestar-mcp = false
-litestar-oracledb = false
-litestar-queues = false
-litestar-saq = false
-litestar-security = false
-litestar-vite = false
-mypy-extensions = false
-polyfactory = false
-pytest-databases = false
-rich-click = false
-sqlglot = false
-sqlglotc = false
-
 [manifest]
 constraints = [{ name = "opentelemetry-sdk", specifier = ">=1.45.2" }]
 overrides = [
@@ -5055,6 +5028,21 @@ wheels = [
 ]
 
 [[package]]
+name = "pydes"
+version = "2.0.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/5e/0075a35ea5d307a182b0963900298b209ea2f363ccdd5a27e8cb04c58410/pyDes-2.0.1.tar.gz", hash = "sha256:e2ab8e21d2b83e90d90dbfdcb6fb8ac0000b813238b7ecaede04f8435c389012", size = 9878, upload-time = "2016-05-06T22:37:27.59Z" }
+
+[[package]]
+name = "pydrda"
+version = "0.6.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydes" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/97/87/983caf64612e07708bec44191b3edfb6e93a719e8f8329397301ceb06654/pydrda-0.6.4.tar.gz", hash = "sha256:511dc8d6e23d03cac2f8de18aec1449f56c862148c1e3129af31c82e4ff5a053", size = 26956, upload-time = "2026-09-19T06:39:26.57Z" }
+
+[[package]]
 name = "pygments"
 version = "2.21.0"
 source = { registry = "https://pypi.org/simple" }
@@ -6111,6 +6099,9 @@ pydantic = [
     { name = "pydantic" },
     { name = "pydantic-extra-types" },
 ]
+pydrda = [
+    { name = "pydrda" },
+]
 pymssql = [
     { name = "pymssql" },
 ]
@@ -6328,6 +6319,7 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1" },
     { name = "pydantic", marker = "extra == 'pydantic'", specifier = ">=2.7.0" },
     { name = "pydantic-extra-types", marker = "extra == 'pydantic'", specifier = ">=2.7.0" },
+    { name = "pydrda", marker = "extra == 'pydrda'", specifier = ">=0.6.4" },
     { name = "pymssql", marker = "extra == 'pymssql'", specifier = ">=2.3.0" },
     { name = "pymssql", marker = "extra == 'sybase'", specifier = ">=2.3.0" },
     { name = "pymysql", marker = "extra == 'pymysql'", specifier = ">=1.1.1" },
@@ -6343,7 +6335,7 @@ requires-dist = [
     { name = "typing-extensions" },
     { name = "uuid-utils", marker = "extra == 'uuid'", specifier = ">=0.17.0" },
 ]
-provides-extras = ["adbc", "adk", "aiomysql", "aiosqlite", "alloydb", "arrow-odbc", "asyncmy", "asyncpg", "attrs", "bigquery", "cloud-sql", "cockroachdb", "db2", "duckdb", "fastapi", "flask", "fsspec", "litestar", "msgspec", "mssql-python", "mypyc", "mysql-connector", "nanoid", "obstore", "opentelemetry", "oracledb", "orjson", "pandas", "performance", "polars", "prometheus", "psqlpy", "psycopg", "pydantic", "pymssql", "pymysql", "sanic", "snowflake", "spanner", "sqlanywhere", "starlette", "sybase", "teradata", "uuid"]
+provides-extras = ["adbc", "adk", "aiomysql", "aiosqlite", "alloydb", "arrow-odbc", "asyncmy", "asyncpg", "attrs", "bigquery", "cloud-sql", "cockroachdb", "db2", "duckdb", "fastapi", "flask", "fsspec", "litestar", "msgspec", "mssql-python", "mypyc", "mysql-connector", "nanoid", "obstore", "opentelemetry", "oracledb", "orjson", "pandas", "performance", "polars", "prometheus", "psqlpy", "psycopg", "pydantic", "pydrda", "pymssql", "pymysql", "sanic", "snowflake", "spanner", "sqlanywhere", "starlette", "sybase", "teradata", "uuid"]
 
 [package.metadata.requires-dev]
 benchmarks = [
