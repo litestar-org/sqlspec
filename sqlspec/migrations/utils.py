@@ -60,6 +60,7 @@ UNCONDITIONAL_BUILTIN_RECONCILE_ADAPTERS: frozenset[str] = frozenset({
     "spanner",
     "snowflake",
     "bigquery",
+    "databricks",
     "sqlanywhere",
     "sybase",
     "teradata",

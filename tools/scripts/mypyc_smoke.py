@@ -177,6 +177,7 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
             ("asyncpg", "asyncpg"),
             ("cockroach_asyncpg", "asyncpg"),
             ("cockroach_psycopg", "psycopg"),
+            ("databricks", "databricks.sql"),
             ("mssql_python", "mssql_python"),
             ("oracledb", "oracledb"),
             ("psqlpy", "psqlpy"),
@@ -203,6 +204,12 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     ),
     SmokeImport(
         "snowflake_core", "sqlspec.adapters.snowflake.core", "normalize_connection_params", True, "snowflake.connector"
+    ),
+    SmokeImport(
+        "databricks_pool", "sqlspec.adapters.databricks.pool", "DatabricksConnectionPool", True, "databricks.sql"
+    ),
+    SmokeImport(
+        "databricks_core", "sqlspec.adapters.databricks.core", "normalize_connection_params", True, "databricks.sql"
     ),
     SmokeImport("data_dictionary_registry", "sqlspec.data_dictionary._registry", "get_dialect_config", True),
     SmokeImport("data_dictionary_loader", "sqlspec.data_dictionary._loader", "DataDictionaryLoader", True),
@@ -238,6 +245,13 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("sanic_state", "sqlspec.extensions.sanic._state", "SanicConfigState", True, "sanic"),
     SmokeImport("sanic_utils", "sqlspec.extensions.sanic._utils", "get_or_create_db_session", True, "sanic"),
     SmokeImport(
+        "databricks_migrations",
+        "sqlspec.adapters.databricks.migrations",
+        "DatabricksSyncMigrationTracker",
+        True,
+        "databricks.sql",
+    ),
+    SmokeImport(
         "snowflake_migrations",
         "sqlspec.adapters.snowflake.migrations",
         "SnowflakeSyncMigrationTracker",
@@ -264,6 +278,7 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
             ("bigquery", "google"),
             ("cockroach_asyncpg", "asyncpg"),
             ("cockroach_psycopg", "psycopg"),
+            ("databricks", "databricks.sql"),
             ("db2", "ibm_db"),
             ("duckdb", "duckdb"),
             ("mssql_python", "mssql_python"),

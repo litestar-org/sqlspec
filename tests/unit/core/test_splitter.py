@@ -20,6 +20,7 @@ PUBLIC_DIALECT_CONFIGS = (
     splitter_module.SQLiteDialectConfig,
     splitter_module.DuckDBDialectConfig,
     splitter_module.BigQueryDialectConfig,
+    splitter_module.DatabricksDialectConfig,
     splitter_module.SnowflakeDialectConfig,
 )
 
@@ -32,6 +33,7 @@ DIALECT_DEFAULTS: dict[type[Any], tuple[str, set[str], set[str], set[str], set[s
     splitter_module.SQLiteDialectConfig: ("sqlite", {"BEGIN", "CASE"}, {"END"}, {";"}, set(), set()),
     splitter_module.DuckDBDialectConfig: ("duckdb", {"BEGIN", "CASE"}, {"END"}, {";"}, set(), set()),
     splitter_module.BigQueryDialectConfig: ("bigquery", {"BEGIN", "CASE"}, {"END"}, {";"}, set(), set()),
+    splitter_module.DatabricksDialectConfig: ("databricks", {"BEGIN", "CASE"}, {"END"}, {";"}, set(), set()),
     splitter_module.SnowflakeDialectConfig: ("snowflake", {"BEGIN", "DECLARE", "CASE"}, {"END"}, {";"}, set(), set()),
 }
 
@@ -66,11 +68,12 @@ def test_dialect_class_map_contains_expected_aliases() -> None:
         "spanner": splitter_module.BigQueryDialectConfig,
         "spangres": splitter_module.PostgreSQLDialectConfig,
         "db2": splitter_module.Db2DialectConfig,
+        "databricks": splitter_module.DatabricksDialectConfig,
         "snowflake": splitter_module.SnowflakeDialectConfig,
     }
 
 
-@pytest.mark.parametrize("dialect", ["mysql", "bigquery", "spanner"])
+@pytest.mark.parametrize("dialect", ["mysql", "bigquery", "spanner", "databricks"])
 def test_split_sql_script_keeps_terminators_inside_backtick_identifiers(dialect: str) -> None:
     """Backtick-quoted identifiers, including doubled-backtick escapes, never end a statement."""
     script = "SELECT `a;b`, `c``;d` FROM t; SELECT 2"

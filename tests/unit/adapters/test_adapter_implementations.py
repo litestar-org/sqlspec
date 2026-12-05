@@ -571,6 +571,7 @@ ADAPTER_CONFIG_MODULES = (
     "sqlspec.adapters.bigquery.config",
     "sqlspec.adapters.cockroach_asyncpg.config",
     "sqlspec.adapters.cockroach_psycopg.config",
+    "sqlspec.adapters.databricks.config",
     "sqlspec.adapters.db2.config",
     "sqlspec.adapters.duckdb.config",
     "sqlspec.adapters.mssql_python.config",
@@ -604,7 +605,7 @@ def test_every_config_declares_type_coercion_capabilities() -> None:
             ):
                 concrete_configs.append(obj)
 
-    assert len(concrete_configs) == 29
+    assert len(concrete_configs) == 30
 
     for config_cls in concrete_configs:
         assert "type_coercion_capabilities" in config_cls.__dict__, (
@@ -678,6 +679,7 @@ LITESTAR_RENEWAL_STORE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("sqlspec.adapters.teradata.litestar.store", "TeradataStore", "sync_tuple_cursor"),
     ("sqlspec.adapters.duckdb.litestar.store", "DuckDBStore", "duckdb_conn"),
     ("sqlspec.adapters.arrow_odbc.litestar.store", "ArrowOdbcStore", "arrow_odbc_session"),
+    ("sqlspec.adapters.databricks.litestar.store", "DatabricksStore", "sync_session"),
 )
 
 

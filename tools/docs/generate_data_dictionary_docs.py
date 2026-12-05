@@ -183,6 +183,14 @@ DIALECT_SPECS: tuple[DialectDocSpec, ...] = (
         ),
     ),
     DialectDocSpec(
+        dialect="databricks",
+        title="Databricks SQL",
+        ddl_strategy="Native `SHOW CREATE TABLE` and `system.information_schema` with `SHOW`/`DESCRIBE` fallback",
+        guide_link="../../../databases/databricks.md",
+        summary="Queries Unity Catalog `system.information_schema` views (`tables`, `columns`, `table_constraints`, `key_column_usage`, `views`, `routines`, `schemata`) with 3-part `catalog.schema.table` qualification and `SHOW TABLES`/`DESCRIBE TABLE` fallback.",
+        adapter_classes=("sqlspec.adapters.databricks.data_dictionary.DatabricksSyncDataDictionary",),
+    ),
+    DialectDocSpec(
         dialect="db2",
         title="IBM Db2",
         ddl_strategy="AST synthesis + `SYSCAT` catalog text definitions",

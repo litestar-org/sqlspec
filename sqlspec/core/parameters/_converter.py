@@ -32,6 +32,7 @@ _BINARY_LITERAL_TEMPLATES: Final[dict[str | None, str]] = {
     "mysql": "X'{}'",
     "sqlite": "X'{}'",
     "snowflake": "X'{}'",
+    "databricks": "X'{}'",
     "postgres": "decode('{}', 'hex')",
     "pgvector": "decode('{}', 'hex')",
     "paradedb": "decode('{}', 'hex')",

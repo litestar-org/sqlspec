@@ -68,6 +68,7 @@ _ALL_ADAPTER_SPECS: list[tuple[str, str, dict[str, Any], bool, bool]] = [
     ("bigquery", "BigQueryConfig", {}, False, True),
     ("cockroach_asyncpg", "CockroachAsyncpgConfig", {}, True, False),
     ("cockroach_psycopg", "CockroachPsycopgSyncConfig", {}, False, False),
+    ("databricks", "DatabricksConfig", {}, False, True),
     ("db2", "Db2SyncConfig", {}, True, False),
     ("duckdb", "DuckDBConfig", {}, True, False),
     ("mssql_python", "MssqlPythonConfig", {}, False, False),
@@ -429,7 +430,7 @@ async def test_all_24_adapters_manual_mode_rollback_and_explicit_commit_contract
 
     if is_client_tx_exception:
         conn = MagicMock()
-        if adapter == "bigquery":
+        if adapter in {"bigquery", "databricks"}:
             raw_session = build_db_session(config, conn, "manual")
             assert raw_session._auto_begin_on_write is False
             raw_session.rollback()
