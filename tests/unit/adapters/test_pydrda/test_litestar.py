@@ -334,17 +334,22 @@ async def test_delete_and_delete_all_commit(
     pydrda_mode: PydrdaDriverMode, fake_drda: tuple[FakeDrdaModule, FakeDrdaAioModule]
 ) -> None:
     """Deletes bind the session key and commit their unit of work."""
-    store, _, connection = _make_store(pydrda_mode, fake_drda)
+    store, _, _ = _make_store(pydrda_mode, fake_drda)
 
     await store.delete("session-1")
     await store.delete_all()
 
-    (delete_sql, delete_params), (delete_all_sql, delete_all_params) = connection.executed
+    drda_module, aio_module = fake_drda
+    connections: list[Any] = list(aio_module.connections if pydrda_mode.is_async else drda_module.connections)
+    executed = [stmt for conn in connections for stmt in conn.executed]
+    commits = sum(conn.commits for conn in connections)
+
+    (delete_sql, delete_params), (delete_all_sql, delete_all_params) = executed
     assert delete_sql == "DELETE FROM litestar_session WHERE session_id = ?"
     assert delete_params == ("session-1",)
     assert delete_all_sql == "DELETE FROM litestar_session"
     assert not delete_all_params
-    assert connection.commits == 2
+    assert commits == 2
 
 
 @pytest.mark.parametrize(("rows", "expected"), [([(1,)], True), ([], False)])

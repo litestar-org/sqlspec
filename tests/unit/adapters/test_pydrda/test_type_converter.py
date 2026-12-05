@@ -124,7 +124,7 @@ def test_coerce_pydrda_value_scalars_and_buffers(value: Any, expected: Any, expe
         (b"\x00\x01\x02", "BLOB", b"\x00\x01\x02"),
         (b"\x00\x01\x02", None, b"\x00\x01\x02"),
         (bytearray(b"\xfe\xff"), "BLOB", b"\xfe\xff"),
-        ("caf\u00e9".encode(), "CLOB", "caf\u00e9"),
+        ("clob-\u00e9-utf8".encode(), "CLOB", "clob-\u00e9-utf8"),
         (b"dbclob-text", "DBCLOB", "dbclob-text"),
         (b'{"k":1}', "JSON", '{"k":1}'),
         (b"<root/>", "XML", "<root/>"),
@@ -158,7 +158,7 @@ def test_coerce_pydrda_row_coerces_buffers_lobs_and_lists() -> None:
         ("blob_col", "BLOB", None, None, None, None, True),
         ("clob_col", 409, None, None, None, None, True),
     )
-    row = (memoryview(b"raw"), _FakeLob(b"\x01\x02"), _FakeLob(b"hello"), "extra")
+    row: Any = (memoryview(b"raw"), _FakeLob(b"\x01\x02"), _FakeLob(b"hello"), "extra")
     result = type_converter.coerce_pydrda_row(row, description=description)
 
     assert result == (b"raw", b"\x01\x02", "hello", "extra")

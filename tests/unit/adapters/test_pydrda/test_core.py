@@ -418,9 +418,11 @@ def test_execute_cache_hit_async_supports_awaitable_cursor_and_sync_close() -> N
 def test_fake_drda_fixture_patches_typing_and_aio(fake_drda: tuple[FakeDrdaModule, FakeDrdaAioModule]) -> None:
     """Verify ``fake_drda`` monkeypatches both ``_typing.drda`` and ``drda.aio``."""
     drda_mod, aio_mod = fake_drda
-    assert typing_module.drda is drda_mod
-    assert typing_module.drda.aio is aio_mod
-    assert real_drda.aio is aio_mod
+    patched_drda: Any = typing_module.drda
+    patched_real_drda: Any = real_drda
+    assert patched_drda is drda_mod
+    assert patched_drda.aio is aio_mod
+    assert patched_real_drda.aio is aio_mod
 
 
 def test_force_close_sync_connection_closes_socket_when_protocol_close_raises() -> None:

@@ -287,7 +287,7 @@ async def test_pydrda_async_select_to_arrow(pydrda_async_session: PydrdaAsyncDri
             NotNullViolationError,
             "23502",
         ),
-        ("SELECT * FROMM TEST_PYDRDA_ITEMS", None, SQLParsingError, "42601"),
+        ("SELECT * INVALID_FROM TEST_PYDRDA_ITEMS", None, SQLParsingError, "42601"),
     ],
     ids=["unique-23505", "not-null-23502", "syntax-42601"],
 )
@@ -327,7 +327,7 @@ def test_pydrda_sync_exception_mapping(
             NotNullViolationError,
             "23502",
         ),
-        ("SELECT * FROMM TEST_PYDRDA_ITEMS", None, SQLParsingError, "42601"),
+        ("SELECT * INVALID_FROM TEST_PYDRDA_ITEMS", None, SQLParsingError, "42601"),
     ],
     ids=["unique-23505", "not-null-23502", "syntax-42601"],
 )
