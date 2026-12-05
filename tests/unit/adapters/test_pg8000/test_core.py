@@ -1,0 +1,623 @@
+"""Unit tests for pg8000 parameter profile, feature defaults, percent escaping, row helpers, cache hits, and streaming."""
+
+import datetime as dt
+import inspect
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from sqlspec.adapters.pg8000 import core as pg8000_core
+from sqlspec.adapters.pg8000._typing import PG8000_DRIVER_ERRORS, Pg8000InterfaceError
+from sqlspec.adapters.pg8000.core import (
+    DEFAULT_CONNECTOR_RETRY_COUNT,
+    DEFAULT_CONNECTOR_RETRY_DELAY,
+    DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
+    Pg8000StreamSource,
+    apply_driver_features,
+    build_profile,
+    build_statement_config,
+    collect_rows,
+    create_mapped_exception,
+    default_statement_config,
+    driver_profile,
+    escape_literal_percent,
+    execute_cache_hit,
+    execute_with_optional_parameters,
+    resolve_many_rowcount,
+    resolve_rowcount,
+    source_uses_pyformat,
+)
+from sqlspec.adapters.pg8000.type_converter import resolve_column_types
+from sqlspec.core import (
+    SQL,
+    OperationProfile,
+    OperationType,
+    ParameterInfo,
+    ParameterProfile,
+    ParameterStyle,
+    ProcessedState,
+    StatementConfig,
+)
+from sqlspec.core.cache import CachedQuery
+from sqlspec.core.parameters._validator import ParameterValidator
+from sqlspec.core.result import DMLResult, SQLResult
+from sqlspec.driver._stream import SyncRowStream
+from sqlspec.exceptions import (
+    ConnectionTimeoutError,
+    DatabaseConnectionError,
+    ImproperConfigurationError,
+    UniqueViolationError,
+)
+from sqlspec.typing import PGVECTOR_INSTALLED
+from sqlspec.utils.serializers import from_json, to_json
+from tests.unit.adapters.test_pg8000._fakes import FakePg8000Connection, FakePg8000Cursor, make_pg_database_error
+
+__all__ = ()
+
+
+def test_driver_profile_and_default_statement_config_contract() -> None:
+    """Verify pg8000 DriverParameterProfile and module singletons."""
+    profile = build_profile()
+
+    assert profile.name == "pg8000"
+    assert profile.default_style == ParameterStyle.NUMERIC
+    assert profile.supported_styles == {
+        ParameterStyle.NUMERIC,
+        ParameterStyle.NAMED_COLON,
+        ParameterStyle.POSITIONAL_PYFORMAT,
+    }
+    assert profile.default_execution_style == ParameterStyle.POSITIONAL_PYFORMAT
+    assert profile.supported_execution_styles == {ParameterStyle.POSITIONAL_PYFORMAT}
+    assert profile.has_native_list_expansion is True
+    assert profile.preserve_parameter_format is True
+    assert profile.needs_static_script_compilation is False
+    assert profile.allow_mixed_parameter_styles is False
+    assert profile.preserve_original_params_for_many is False
+    assert profile.json_serializer_strategy == "helper"
+    assert profile.default_dialect == "postgres"
+    assert driver_profile.name == "pg8000"
+    assert default_statement_config.dialect == "postgres"
+    assert (
+        default_statement_config.parameter_config.default_execution_parameter_style
+        == ParameterStyle.POSITIONAL_PYFORMAT
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "positional", "named", "expected_sql", "expected_params"),
+    [
+        (
+            "SELECT * FROM items WHERE id = $1 AND active = $2",
+            (42, True),
+            {},
+            "SELECT * FROM items WHERE id = %s AND active = %s",
+            [42, True],
+        ),
+        (
+            "SELECT * FROM items WHERE tag = :tag AND owner_id = :owner_id",
+            (),
+            {"tag": "alpha", "owner_id": 7},
+            "SELECT * FROM items WHERE tag = %s AND owner_id = %s",
+            ["alpha", 7],
+        ),
+        ("SELECT * FROM items WHERE id = %s", (9,), {}, "SELECT * FROM items WHERE id = %s", [9]),
+    ],
+)
+def test_default_statement_config_compiles_supported_styles_to_pyformat(
+    raw_sql: str, positional: tuple[Any, ...], named: dict[str, Any], expected_sql: str, expected_params: list[Any]
+) -> None:
+    """Verify numeric, named-colon, and positional-pyformat SQL compile to %s under postgres dialect."""
+    statement = SQL(raw_sql, *positional, statement_config=default_statement_config, **named)
+    compiled_sql, params = statement.compile()
+
+    assert compiled_sql == expected_sql
+    assert list(params) == expected_params
+
+
+def test_default_statement_config_preserves_native_uuid_and_temporal_types() -> None:
+    """Verify UUID, datetime, date, and time pass through unchanged while dict lists/tuples serialize to JSON."""
+    uid = UUID("12345678-1234-5678-1234-567812345678")
+    ts = dt.datetime(2026, 5, 1, 12, 30, 0, tzinfo=dt.UTC)
+    day = dt.date(2026, 5, 1)
+    clock = dt.time(12, 30, 0)
+
+    statement = SQL(
+        "INSERT INTO events (id, ts, day, clock, meta) VALUES ($1, $2, $3, $4, $5)",
+        uid,
+        ts,
+        day,
+        clock,
+        [{"k": 1}],
+        statement_config=default_statement_config,
+    )
+    compiled_sql, params = statement.compile()
+
+    assert compiled_sql == "INSERT INTO events (id, ts, day, clock, meta) VALUES (%s, %s, %s, %s, %s)"
+    assert params[0] is uid
+    assert params[1] is ts
+    assert params[2] is day
+    assert params[3] is clock
+    assert params[4] == '[{"k":1}]'
+
+
+def test_build_statement_config_custom_json_codecs() -> None:
+    """Verify build_statement_config wires custom JSON serializer and deserializer into type coercions."""
+    serialized_calls: list[Any] = []
+
+    def custom_serializer(value: Any) -> str:
+        serialized_calls.append(value)
+        return f"custom:{to_json(value)}"
+
+    def custom_deserializer(value: str) -> Any:
+        return from_json(value)
+
+    config = build_statement_config(json_serializer=custom_serializer, json_deserializer=custom_deserializer)
+    list_converter = config.parameter_config.type_coercion_map[list]
+    tuple_converter = config.parameter_config.type_coercion_map[tuple]
+
+    assert config.parameter_config.json_serializer is custom_serializer
+    assert config.parameter_config.json_deserializer is custom_deserializer
+    assert list_converter([{"a": 1}]) == 'custom:[{"a":1}]'
+    assert tuple_converter(({"b": 2},)) == 'custom:[{"b":2}]'
+    assert len(serialized_calls) == 2
+
+
+def test_apply_driver_features_signature_and_defaults() -> None:
+    """Verify uniform apply_driver_features signature, defaults, AlloyDB parity keys, and custom key preservation."""
+    signature = inspect.signature(apply_driver_features)
+    assert tuple(signature.parameters) == ("statement_config", "driver_features")
+
+    updated_config, features = apply_driver_features(StatementConfig(), {"custom": "v", "pooler_mode": "auto"})
+
+    assert isinstance(updated_config, StatementConfig)
+    assert isinstance(features, dict)
+    assert features["custom"] == "v"
+    assert features["json_serializer"] is to_json
+    assert features["json_deserializer"] is from_json
+    assert features["enable_pgvector"] is PGVECTOR_INSTALLED
+    assert features["enable_paradedb"] is True
+    assert features["enable_pg_textsearch"] is True
+    assert features["reset_session_on_release"] is False
+    assert features["direct_dsn"] is None
+    assert features["pooler_mode"] == "session"
+    assert features["enable_cloud_sql"] is False
+    assert features["cloud_sql_enable_iam_auth"] is False
+    assert features["cloud_sql_ip_type"] == "PRIVATE"
+    assert features["enable_alloydb"] is False
+    assert features["enable_alloydb_iam_auth"] is False
+    assert features["enable_alloydb_columnar"] is False
+    assert features["alloydb_ip_type"] == "PRIVATE"
+    assert features["connector_retry_count"] == DEFAULT_CONNECTOR_RETRY_COUNT
+    assert features["connector_retry_delay"] == DEFAULT_CONNECTOR_RETRY_DELAY
+    assert features["connector_retry_max_delay"] == DEFAULT_CONNECTOR_RETRY_MAX_DELAY
+    assert updated_config.parameter_config.default_execution_parameter_style == ParameterStyle.POSITIONAL_PYFORMAT
+
+
+@pytest.mark.parametrize(
+    ("raw_mode", "expected_mode"),
+    [
+        (None, "session"),
+        ("auto", "session"),
+        ("AUTO", "session"),
+        ("session", "session"),
+        ("transaction", "transaction"),
+        ("TRANSACTION", "transaction"),
+        ("statement", "statement"),
+    ],
+)
+def test_apply_driver_features_pooler_mode_normalization(raw_mode: str | None, expected_mode: str) -> None:
+    """Verify supported pooler modes normalize consistently."""
+    _, features = apply_driver_features(StatementConfig(), {"pooler_mode": raw_mode})
+    assert features["pooler_mode"] == expected_mode
+
+
+@pytest.mark.parametrize("bad_mode", ["bad", "pooled", "", 42])
+def test_apply_driver_features_rejects_invalid_pooler_mode(bad_mode: Any) -> None:
+    """Verify unsupported pooler_mode values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="Invalid pooler_mode"):
+        apply_driver_features(StatementConfig(), {"pooler_mode": bad_mode})
+
+
+def test_apply_driver_features_preserves_explicit_cloud_sql_and_alloydb_overrides() -> None:
+    """Verify explicit AlloyDB, Cloud SQL, and custom JSON codec overrides are preserved."""
+    uri = "projects/p/locations/us-central1/clusters/c/instances/i"
+
+    def custom_ser(val: Any) -> str:
+        return to_json(val)
+
+    def custom_deser(val: str) -> Any:
+        return from_json(val)
+
+    updated_config, features = apply_driver_features(
+        StatementConfig(),
+        {
+            "json_serializer": custom_ser,
+            "json_deserializer": custom_deser,
+            "enable_alloydb": True,
+            "enable_alloydb_iam_auth": True,
+            "enable_alloydb_columnar": True,
+            "alloydb_instance_uri": uri,
+            "alloydb_ip_type": "PUBLIC",
+            "cloud_sql_instance": "proj:reg:inst",
+            "cloud_sql_ip_type": "PSC",
+        },
+    )
+
+    assert features["enable_alloydb"] is True
+    assert features["enable_alloydb_iam_auth"] is True
+    assert features["enable_alloydb_columnar"] is True
+    assert features["alloydb_instance_uri"] == uri
+    assert features["alloydb_ip_type"] == "PUBLIC"
+    assert features["cloud_sql_instance"] == "proj:reg:inst"
+    assert features["cloud_sql_ip_type"] == "PSC"
+    assert updated_config.parameter_config.json_serializer is custom_ser
+    assert updated_config.parameter_config.json_deserializer is custom_deser
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected"),
+    [
+        ("SELECT * FROM t WHERE id = %s", True),
+        ("SELECT * FROM t WHERE id = %(id)s", True),
+        ("SELECT * FROM t WHERE id = $1", False),
+        ("SELECT * FROM t WHERE id = :id", False),
+        ("SELECT * FROM t WHERE name LIKE '%sale%'", False),
+        ("SELECT 1", False),
+    ],
+)
+def test_source_uses_pyformat(raw_sql: str, expected: bool) -> None:
+    """Verify source_uses_pyformat detects pyformat placeholders outside literals."""
+    validator = ParameterValidator()
+    assert source_uses_pyformat(raw_sql, validator) is expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "parameters", "preserve", "expected"),
+    [
+        (
+            "SELECT * FROM t WHERE name LIKE 'a%b' AND id = %s",
+            (1,),
+            False,
+            "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
+        ),
+        (
+            "SELECT * FROM t WHERE name ILIKE '%bar%' AND id = %s",
+            (1,),
+            False,
+            "SELECT * FROM t WHERE name ILIKE '%%bar%%' AND id = %s",
+        ),
+        (
+            "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
+            (1,),
+            True,
+            "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
+        ),
+        (
+            "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
+            (1,),
+            False,
+            "SELECT * FROM t WHERE name LIKE 'a%%%%b' AND id = %s",
+        ),
+        ("SELECT * FROM t WHERE name LIKE 'a%b'", (), False, "SELECT * FROM t WHERE name LIKE 'a%b'"),
+        ("SELECT * FROM t WHERE id = %s", (1,), False, "SELECT * FROM t WHERE id = %s"),
+    ],
+)
+def test_escape_literal_percent(sql: str, parameters: Any, preserve: bool, expected: str) -> None:
+    """Verify literal percent signs escape to %% while preserving %s placeholders."""
+    validator = ParameterValidator()
+    result = escape_literal_percent(sql, parameters, validator, preserve_percent_escapes=preserve)
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("fetched_data", "description", "expected_rows", "expected_cols"),
+    [
+        (
+            [(1, "alice"), (2, "bob")],
+            [("id", 23, None, None, None, None, None), ("name", 25, None, None, None, None, None)],
+            [(1, "alice"), (2, "bob")],
+            ["id", "name"],
+        ),
+        ([(10,)], [SimpleNamespace(name="total", type_code=20)], [(10,)], ["total"]),
+        (None, [("id", 23, None, None, None, None, None)], [], ["id"]),
+        ([(1,)], None, [], []),
+        ([(1,)], [], [], []),
+    ],
+)
+def test_collect_rows(
+    fetched_data: list[Any] | None, description: list[Any] | None, expected_rows: list[Any], expected_cols: list[str]
+) -> None:
+    """Verify collect_rows handles 7-tuple descriptions, attribute objects, and empty descriptions."""
+    rows, cols = collect_rows(fetched_data, description)
+    assert rows == expected_rows
+    assert cols == expected_cols
+
+
+@pytest.mark.parametrize(
+    ("cursor", "expected"),
+    [
+        (SimpleNamespace(rowcount=5), 5),
+        (SimpleNamespace(rowcount=0), 0),
+        (SimpleNamespace(rowcount=-1), 0),
+        (SimpleNamespace(rowcount=None), 0),
+        (SimpleNamespace(rowcount=True), 0),
+        (SimpleNamespace(), 0),
+    ],
+)
+def test_resolve_rowcount(cursor: Any, expected: int) -> None:
+    """Verify resolve_rowcount returns positive integer rowcounts or 0."""
+    assert resolve_rowcount(cursor) == expected
+
+
+@pytest.mark.parametrize(
+    ("cursor", "parameters", "fallback_count", "expected"),
+    [
+        (SimpleNamespace(rowcount=4), [(1,), (2,), (3,)], None, 4),
+        (SimpleNamespace(rowcount=-1), [(1,), (2,), (3,)], None, 3),
+        (SimpleNamespace(rowcount=-1), [(1,), (2,), (3,)], 7, 7),
+        (SimpleNamespace(rowcount=-1), [], None, 0),
+        (SimpleNamespace(rowcount=0), [], None, 0),
+        (SimpleNamespace(), [(1,), (2,)], None, 2),
+        (SimpleNamespace(rowcount=-1), iter([(1,)]), None, 0),
+    ],
+)
+def test_resolve_many_rowcount(cursor: Any, parameters: Any, fallback_count: int | None, expected: int) -> None:
+    """Verify resolve_many_rowcount handles executemany -1 fallback and empty batches."""
+    assert resolve_many_rowcount(cursor, parameters, fallback_count=fallback_count) == expected
+
+
+def test_resolve_many_rowcount_with_fake_pg8000_executemany() -> None:
+    """Verify resolve_many_rowcount works end-to-end with FakePg8000Cursor.executemany semantics."""
+    conn = FakePg8000Connection()
+    cursor = conn.cursor()
+    cursor.executemany("INSERT INTO t (v) VALUES (%s)", [(1,), (2,), (3,)])
+
+    assert cursor.rowcount == -1
+    assert resolve_many_rowcount(cursor, [(1,), (2,), (3,)]) == 3
+
+    cursor.executemany("INSERT INTO t (v) VALUES (%s)", [])
+    assert resolve_many_rowcount(cursor, []) == 0
+
+
+def test_execute_with_optional_parameters() -> None:
+    """Verify execute_with_optional_parameters omits empty parameters and forwards truthy ones."""
+    conn = FakePg8000Connection()
+    cursor = FakePg8000Cursor(conn)
+
+    execute_with_optional_parameters(cursor, "SELECT 1", None)
+    execute_with_optional_parameters(cursor, "SELECT 2", ())
+    execute_with_optional_parameters(cursor, "SELECT %s", (42,))
+
+    assert cursor.executed == [("SELECT 1", (), None), ("SELECT 2", (), None), ("SELECT %s", (42,), None)]
+
+
+def test_execute_cache_hit_select() -> None:
+    """Verify execute_cache_hit builds SQLResult with 7-tuple column names and closes cursor."""
+    conn = FakePg8000Connection()
+    conn.queue_result(rows=[(1, "alice"), (2, "bob")], columns=[("id", 23), ("name", 25)], rowcount=2)
+    cached = _make_cached_query("SELECT id, name FROM users WHERE org_id = %s", param_count=1)
+
+    result = execute_cache_hit(
+        conn, "SELECT id, name FROM users WHERE org_id = $1", (10,), cached, default_statement_config, None
+    )
+
+    assert isinstance(result, SQLResult)
+    assert result.column_names == ["id", "name"]
+    assert result.data == [(1, "alice"), (2, "bob")]
+    assert result.rows_affected == 2
+    assert conn.cursor_calls == 1
+    assert conn.cursor_close_calls == 1
+
+
+def test_execute_cache_hit_dml() -> None:
+    """Verify execute_cache_hit returns DMLResult for non-row-returning statements and closes cursor."""
+    conn = FakePg8000Connection()
+    conn.queue_result(rows=[], columns=None, rowcount=3)
+    cached = _make_cached_query(
+        "UPDATE users SET active = %s", param_count=1, operation_type="UPDATE", returns_rows=False
+    )
+
+    result = execute_cache_hit(conn, "UPDATE users SET active = $1", (False,), cached, default_statement_config, None)
+
+    assert isinstance(result, DMLResult)
+    assert result.rows_affected == 3
+    assert conn.cursor_close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("compiled_sql", "param_count", "params"),
+    [("SELECT * FROM t WHERE name LIKE 'a%b' AND id = %s", 1, (1,)), ("SELECT * FROM t WHERE name LIKE '100%'", 0, ())],
+)
+def test_execute_cache_hit_declines_extra_literal_percent(compiled_sql: str, param_count: int, params: Any) -> None:
+    """Verify execute_cache_hit declines statements with extra literal percent characters."""
+    conn = FakePg8000Connection()
+    cached = _make_cached_query(compiled_sql, param_count=param_count)
+
+    result = execute_cache_hit(conn, compiled_sql, params, cached, default_statement_config, None)
+
+    assert result is None
+    assert conn.cursor_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("driver_error", "expected_exc"),
+    [
+        (make_pg_database_error("23505", "duplicate key"), UniqueViolationError),
+        (Pg8000InterfaceError("broken socket"), DatabaseConnectionError),
+        (TimeoutError("timed out"), ConnectionTimeoutError),
+    ],
+)
+def test_execute_cache_hit_maps_errors_and_closes_cursor(
+    driver_error: BaseException, expected_exc: type[Exception]
+) -> None:
+    """Verify execute_cache_hit maps PG8000_DRIVER_ERRORS and always closes the cursor."""
+    conn = FakePg8000Connection()
+    conn.queue_error(driver_error)
+    cached = _make_cached_query("SELECT %s", param_count=1)
+
+    with pytest.raises(expected_exc) as exc_info:
+        execute_cache_hit(conn, "SELECT $1", (1,), cached, default_statement_config, None)
+
+    assert exc_info.value.__cause__ is driver_error
+    assert conn.cursor_calls == 1
+    assert conn.cursor_close_calls == 1
+
+
+def test_pg8000_stream_source_multi_chunk_and_column_types() -> None:
+    """Verify Pg8000StreamSource streams chunks of dicts, sets column_types, and closes idempotently."""
+    conn = FakePg8000Connection()
+    rows = [(idx, f"user-{idx}") for idx in range(1, 6)]
+    conn.queue_result(rows=rows, columns=[("id", 23), ("name", 25)], rowcount=5)
+    driver = _FakeStreamDriver(conn)
+    source = Pg8000StreamSource(
+        driver, "SELECT id, name FROM users WHERE org_id = %s", (7,), 2, column_types_resolver=resolve_column_types
+    )
+
+    source.start()
+    assert source.column_types == {"id": "int32", "name": "string"}
+    assert source.fetch_chunk() == [{"id": 1, "name": "user-1"}, {"id": 2, "name": "user-2"}]
+    assert source.fetch_chunk() == [{"id": 3, "name": "user-3"}, {"id": 4, "name": "user-4"}]
+    assert source.fetch_chunk() == [{"id": 5, "name": "user-5"}]
+    assert source.fetch_chunk() == []
+
+    source.close()
+    source.close()
+
+    assert conn.cursor_calls == 1
+    assert conn.cursor_close_calls == 1
+    assert source.fetch_chunk() == []
+
+
+def test_pg8000_stream_source_early_close_via_sync_row_stream() -> None:
+    """Verify early close via SyncRowStream stops iteration and closes cursor cleanly."""
+    conn = FakePg8000Connection()
+    rows = [(idx, f"item-{idx}") for idx in range(1, 6)]
+    conn.queue_result(rows=rows, columns=[("id", 23), ("label", 25)], rowcount=5)
+    driver = _FakeStreamDriver(conn)
+    source = Pg8000StreamSource(driver, "SELECT id, label FROM items", None, 2)
+
+    with SyncRowStream(source) as stream:
+        first = next(stream)
+        assert first == {"id": 1, "label": "item-1"}
+
+    assert conn.cursor_close_calls == 1
+
+
+def test_pg8000_stream_source_close_skips_when_connection_detached() -> None:
+    """Verify close does not close cursor if the driver connection was already released or replaced."""
+    conn = FakePg8000Connection()
+    conn.queue_result(rows=[(1,)], columns=[("id", 23)], rowcount=1)
+    driver = _FakeStreamDriver(conn)
+    source = Pg8000StreamSource(driver, "SELECT id FROM items", None, 2)
+    source.start()
+
+    driver.connection = None
+    source.close()
+
+    assert conn.cursor_close_calls == 0
+
+
+def test_pg8000_stream_source_maps_start_and_fetch_errors_and_closes_cursor() -> None:
+    """Verify errors during start close the opened cursor and surface mapped SQLSpecError."""
+    conn = FakePg8000Connection()
+    conn.queue_error(make_pg_database_error("23505", "unique conflict"))
+    driver = _FakeStreamDriver(conn)
+    source = Pg8000StreamSource(driver, "SELECT 1", None, 2)
+
+    with pytest.raises(UniqueViolationError):
+        source.start()
+
+    assert conn.cursor_calls == 1
+    assert conn.cursor_close_calls == 1
+
+
+def test_core_module_exports_are_complete_and_sorted() -> None:
+    """Verify __all__ in sqlspec.adapters.pg8000.core contains all expected t03 and t04 public symbols."""
+    expected_symbols = {
+        "DEFAULT_CONNECTOR_RETRY_COUNT",
+        "DEFAULT_CONNECTOR_RETRY_DELAY",
+        "DEFAULT_CONNECTOR_RETRY_MAX_DELAY",
+        "Pg8000StreamSource",
+        "apply_driver_features",
+        "build_connection_config",
+        "build_postgres_storage_params_sql",
+        "build_profile",
+        "build_statement_config",
+        "calculate_connector_backoff_seconds",
+        "collect_rows",
+        "create_mapped_exception",
+        "default_statement_config",
+        "driver_profile",
+        "escape_literal_percent",
+        "execute_cache_hit",
+        "execute_with_optional_parameters",
+        "extract_error_response",
+        "is_transient_connector_error",
+        "merge_derive_overrides",
+        "parse_pg8000_dsn",
+        "parse_pg8000_replica_shorthand",
+        "resolve_many_rowcount",
+        "resolve_rowcount",
+        "source_uses_pyformat",
+    }
+    assert set(pg8000_core.__all__) == expected_symbols
+    for symbol in expected_symbols:
+        assert hasattr(pg8000_core, symbol)
+
+
+class _FakeExceptionHandler:
+    def __init__(self) -> None:
+        self.pending_exception: Exception | None = None
+
+    def handle(self, exc: BaseException) -> None:
+        if isinstance(exc, PG8000_DRIVER_ERRORS):
+            self.pending_exception = create_mapped_exception(exc)
+
+
+class _FakeStreamDriver:
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+
+    def handle_database_exceptions(self) -> _FakeExceptionHandler:
+        return _FakeExceptionHandler()
+
+    def _run_with_exception_handler(
+        self, handler: _FakeExceptionHandler, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        try:
+            return func(*args, **kwargs)
+        except PG8000_DRIVER_ERRORS as exc:
+            handler.handle(exc)
+            return None
+
+    def _check_pending_exception(self, handler: _FakeExceptionHandler) -> None:
+        if handler.pending_exception is not None:
+            raise handler.pending_exception
+
+
+def _make_cached_query(
+    compiled_sql: str, *, param_count: int = 0, operation_type: OperationType = "SELECT", returns_rows: bool = True
+) -> CachedQuery:
+    parameters = tuple(
+        ParameterInfo(
+            name=None, style=ParameterStyle.POSITIONAL_PYFORMAT, position=idx, ordinal=idx, placeholder_text="%s"
+        )
+        for idx in range(param_count)
+    )
+    parameter_profile = ParameterProfile(parameters)
+    operation_profile = OperationProfile(returns_rows=returns_rows, modifies_rows=not returns_rows)
+    processed_state = ProcessedState(compiled_sql=compiled_sql, execution_parameters=[], operation_type=operation_type)
+    return CachedQuery(
+        compiled_sql=compiled_sql,
+        parameter_profile=parameter_profile,
+        input_named_parameters=(),
+        applied_wrap_types=False,
+        parameter_casts={},
+        operation_type=operation_type,
+        operation_profile=operation_profile,
+        param_count=param_count,
+        processed_state=processed_state,
+    )

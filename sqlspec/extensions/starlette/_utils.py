@@ -37,6 +37,7 @@ _LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = frozenset({
     "cockroach_asyncpg",
     "db2",
     "duckdb",
+    "pg8000",
     "psqlpy",
     "pydrda",
     "snowflake",

@@ -55,12 +55,13 @@ DIALECT_SPECS: tuple[DialectDocSpec, ...] = (
         title="PostgreSQL",
         ddl_strategy="AST synthesis + `pg_get_*def` catalog functions",
         guide_link="../../../databases/postgres/index.md",
-        summary="Introspects `pg_catalog` (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_proc`, `pg_type`, `pg_extension`) and `information_schema` across `asyncpg`, `psycopg`, and `psqlpy`.",
+        summary="Introspects `pg_catalog` (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_proc`, `pg_type`, `pg_extension`) and `information_schema` across `asyncpg`, `psycopg`, `psqlpy`, and `pg8000`.",
         adapter_classes=(
             "sqlspec.adapters.asyncpg.data_dictionary.AsyncpgDataDictionary",
             "sqlspec.adapters.psycopg.data_dictionary.PsycopgSyncDataDictionary",
             "sqlspec.adapters.psycopg.data_dictionary.PsycopgAsyncDataDictionary",
             "sqlspec.adapters.psqlpy.data_dictionary.PsqlpyDataDictionary",
+            "sqlspec.adapters.pg8000.data_dictionary.Pg8000DataDictionary",
         ),
     ),
     DialectDocSpec(

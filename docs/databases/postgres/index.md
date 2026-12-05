@@ -1,6 +1,6 @@
 # PostgreSQL and AlloyDB Overview
 
-SQLSpec provides three dedicated PostgreSQL adapters—[`asyncpg`](asyncpg.md), [`psycopg`](psycopg.md), and [`psqlpy`](psqlpy.md)—plus columnar [`adbc`](../adbc.md) and [`arrow_odbc`](../arrow-odbc.md) bridges. For distributed CockroachDB clusters, see the standalone [CockroachDB](../cockroachdb.md) guide. All three PostgreSQL adapters share catalog reflection, `LISTEN/NOTIFY` event hubs, and vector/BM25 search extensions.
+SQLSpec provides four dedicated PostgreSQL adapters—[`asyncpg`](asyncpg.md), [`psycopg`](psycopg.md), [`psqlpy`](psqlpy.md), and [`pg8000`](pg8000.md)—plus columnar [`adbc`](../adbc.md) and [`arrow_odbc`](../arrow-odbc.md) bridges. For distributed CockroachDB clusters, see the standalone [CockroachDB](../cockroachdb.md) guide. All four PostgreSQL adapters share catalog reflection and vector/BM25 search extensions; `asyncpg`, `psycopg`, and `psqlpy` also provide `LISTEN/NOTIFY` event hubs while `pg8000` uses `poll_queue`.
 
 ## Overview & Capabilities
 
@@ -9,13 +9,14 @@ SQLSpec provides three dedicated PostgreSQL adapters—[`asyncpg`](asyncpg.md), 
 | [`AsyncpgConfig`](asyncpg.md) | `sqlspec[asyncpg]` | Async | `asyncpg.Pool` (binary protocol) | Lowest-latency pure `asyncio` OLTP services using PostgreSQL's binary wire protocol. |
 | [`PsycopgAsyncConfig` / `PsycopgSyncConfig`](psycopg.md) | `sqlspec[psycopg]` | Sync & Async | `psycopg_pool` (`ConnectionPool` / `AsyncConnectionPool` / `NullConnectionPool`) | Services mixing sync and `asyncio` pools, libpq parity, serverless `NullConnectionPool`, or streaming `COPY`. |
 | [`PsqlpyConfig`](psqlpy.md) | `sqlspec[psqlpy]` | Async | Rust Tokio `ConnectionPool` | High-concurrency `asyncio` workloads that benefit from a Rust connection pool and native `PgVector` bindings. |
+| [`Pg8000Config`](pg8000.md) | `sqlspec[pg8000]` | Sync | `Pg8000ConnectionPool` | Pure-Python `libpq`-free runtimes, Google Cloud SQL Python Connector, and AlloyDB Python Connector. |
 
 For Google Cloud Managed Databases, add `sqlspec[cloud-sql]` (`cloud-sql-python-connector`) or `sqlspec[alloydb]` (`google-cloud-alloydb-connector`).
 
 ## Installation & Quickstart
 
 Install the driver you chose using its guide: [asyncpg](asyncpg.md#installation-quickstart),
-[psycopg](psycopg.md#installation-quickstart), or [psqlpy](psqlpy.md#installation-quickstart).
+[psycopg](psycopg.md#installation-quickstart), [psqlpy](psqlpy.md#installation-quickstart), or [pg8000](pg8000.md#installation-quickstart).
 
 === "asyncpg (Async)"
 
@@ -70,9 +71,26 @@ Install the driver you chose using its guide: [asyncpg](asyncpg.md#installation-
     )
     ```
 
+=== "pg8000 (Sync Pure-Python)"
+
+    ```python
+    from sqlspec import SQLSpec
+    from sqlspec.adapters.pg8000 import Pg8000Config
+
+    spec = SQLSpec()
+    config = spec.add_config(
+        Pg8000Config(
+            connection_config={
+                "dsn": "postgresql://app:secret@localhost:5432/prod",
+                "max_size": 10,
+            }
+        )
+    )
+    ```
+
 ## Connection & Pool Configuration
 
-All three PostgreSQL adapters separate connection/pool parameters (`connection_config`) from SQLSpec runtime capabilities (`driver_features`):
+All four PostgreSQL adapters separate connection/pool parameters (`connection_config`) from SQLSpec runtime capabilities (`driver_features`):
 
 | Setting | Location | Type | Description |
 | --- | --- | --- | --- |
@@ -87,7 +105,7 @@ All three PostgreSQL adapters separate connection/pool parameters (`connection_c
 
 ### Cloud IAM Authentication with auth_token_provider
 
-Pass `auth_token_provider` inside `connection_config` on `AsyncpgConfig`, `PsycopgSyncConfig`, `PsycopgAsyncConfig`, or `PsqlpyConfig` to inject rotating IAM tokens on every new physical connection:
+Pass `auth_token_provider` inside `connection_config` on `AsyncpgConfig`, `PsycopgSyncConfig`, `PsycopgAsyncConfig`, `PsqlpyConfig`, or `Pg8000Config` to inject rotating IAM tokens on every new physical connection:
 
 ```python
 from sqlspec.adapters.asyncpg import AsyncpgConfig
@@ -132,21 +150,21 @@ With both settings active, HTTP traffic uses PgBouncer safely without prepared-s
 
 ## Session Reset on Release
 
-Set `driver_features["reset_session_on_release"] = True` on the asyncpg, psycopg, psqlpy, and CockroachDB configs to clear temporary tables, session settings, session-level locks, and listeners when a connection returns to the pool. See [Session Reset on Release](../../learn/configuration.md#session-reset-on-release).
+Set `driver_features["reset_session_on_release"] = True` on the asyncpg, psycopg, psqlpy, pg8000, and CockroachDB configs to clear temporary tables, session settings, session-level locks, and listeners when a connection returns to the pool. See [Session Reset on Release](../../learn/configuration.md#session-reset-on-release).
 
 ## Type Mappings & Dialect Notes
 
 | Database Type | Python Type | Notes / Feature Flag |
 | --- | --- | --- |
 | `JSON` / `JSONB` | `dict` / `list` | Encoded and decoded automatically via `json_serializer` and `json_deserializer` (`msgspec` by default). |
-| `UUID` | `uuid.UUID` / `str` | Native binary/text UUID coercion across all three PostgreSQL drivers. |
+| `UUID` | `uuid.UUID` / `str` | Native binary/text UUID coercion across all four PostgreSQL drivers. |
 | `VECTOR` (`pgvector`) | `list[float]` / `numpy.ndarray` | Enabled automatically when `enable_pgvector=True` and `pgvector` is installed (`PgVector` native in `psqlpy`). |
 | `ARRAY` | `list[T]` | Native PostgreSQL multi-dimensional and typed array binding. |
 | `TSRANGE` / `TSTZRANGE` / `DATERANGE` | `Range` / `tuple` | Native range codecs on `asyncpg` and `psycopg`. |
 | `BYTEA` | `bytes` / `bytearray` | Binary wire transport without hex-encoding overhead. |
 | `NUMERIC` / `DECIMAL` | `decimal.Decimal` | Exact arbitrary-precision decimal arithmetic. |
 
-- **Parameter Translation**: Write `:named` parameters in SQL or `.sql` files; SQLSpec compiles them to `$1, $2` for `asyncpg`/`psqlpy` and `%s` / `%(name)s` for `psycopg` while preserving PostgreSQL `::type` casts.
+- **Parameter Translation**: Write `:named` parameters in SQL or `.sql` files; SQLSpec compiles them to `$1, $2` for `asyncpg`/`psqlpy` and `%s` / `%(name)s` for `psycopg` and `pg8000` while preserving PostgreSQL `::type` casts.
 - **JSONB Key Existence Operator**: Prefer `jsonb_exists(payload, :key)` or named `:key` placeholders when checking key existence so `?` is never ambiguous with positional qmark parameter styles.
 - **Exception Hierarchy**: SQLSTATE codes `23505`, `23503`, `23502`, `23514`, `40P01`, `40001`, and `42501` map consistently to `UniqueViolationError`, `ForeignKeyViolationError`, `NotNullViolationError`, `CheckViolationError`, `DeadlockError`, `SerializationConflictError`, and `PermissionDeniedError`. `57014` (query canceled) maps to `QueryTimeoutError` when the server reports a statement timeout and to `OperationCancelledError` otherwise.
 
@@ -155,7 +173,9 @@ Set `driver_features["reset_session_on_release"] = True` on the asyncpg, psycopg
 - [PostgreSQL — asyncpg Guide](asyncpg.md)
 - [PostgreSQL — psycopg Guide](psycopg.md)
 - [PostgreSQL — psqlpy Guide](psqlpy.md)
+- [PostgreSQL — pg8000 Guide](pg8000.md)
 - [AsyncPG API Reference](/reference/adapters/asyncpg/)
 - [Psycopg API Reference](/reference/adapters/psycopg/)
 - [Psqlpy API Reference](/reference/adapters/psqlpy/)
+- [pg8000 API Reference](/reference/adapters/pg8000/)
 - [PostgreSQL & ParadeDB Dialect Reference](/reference/data-dictionary/dialects/postgres/)

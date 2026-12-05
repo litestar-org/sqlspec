@@ -79,6 +79,7 @@ ADAPTER_CORE_MODULES = (
     "sqlspec.adapters.mssql_python.core",
     "sqlspec.adapters.mysqlconnector.core",
     "sqlspec.adapters.oracledb.core",
+    "sqlspec.adapters.pg8000.core",
     "sqlspec.adapters.psqlpy.core",
     "sqlspec.adapters.psycopg.core",
     "sqlspec.adapters.pydrda.core",
@@ -577,6 +578,7 @@ ADAPTER_CONFIG_MODULES = (
     "sqlspec.adapters.mssql_python.config",
     "sqlspec.adapters.mysqlconnector.config",
     "sqlspec.adapters.oracledb.config",
+    "sqlspec.adapters.pg8000.config",
     "sqlspec.adapters.psqlpy.config",
     "sqlspec.adapters.psycopg.config",
     "sqlspec.adapters.pydrda.config",
@@ -605,7 +607,7 @@ def test_every_config_declares_type_coercion_capabilities() -> None:
             ):
                 concrete_configs.append(obj)
 
-    assert len(concrete_configs) == 30
+    assert len(concrete_configs) == 31
 
     for config_cls in concrete_configs:
         assert "type_coercion_capabilities" in config_cls.__dict__, (
@@ -654,6 +656,7 @@ LITESTAR_RENEWAL_STORE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("sqlspec.adapters.psycopg.litestar.store", "PsycopgAsyncStore", "async_dict_cursor"),
     ("sqlspec.adapters.psycopg.litestar.store", "PsycopgSyncStore", "sync_dict_cursor"),
     ("sqlspec.adapters.psqlpy.litestar.store", "PsqlpyStore", "async_fetch"),
+    ("sqlspec.adapters.pg8000.litestar.store", "Pg8000Store", "sync_tuple_cursor"),
     ("sqlspec.adapters.cockroach_asyncpg.litestar.store", "CockroachAsyncpgStore", "async_fetch"),
     ("sqlspec.adapters.cockroach_psycopg.litestar.store", "CockroachPsycopgAsyncStore", "async_dict_cursor"),
     ("sqlspec.adapters.cockroach_psycopg.litestar.store", "CockroachPsycopgSyncStore", "sync_dict_cursor"),

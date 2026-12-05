@@ -214,6 +214,7 @@ ADAPTER_DRIVERS: dict[str, tuple[str, ...]] = {
     "mssql_python": ("mssql_python",),
     "mysqlconnector": ("mysql.connector",),
     "oracledb": ("oracledb",),
+    "pg8000": ("pg8000",),
     "psqlpy": ("psqlpy",),
     "psycopg": ("psycopg",),
     "pydrda": ("drda",),

@@ -44,6 +44,7 @@ _FIXTURE_DRIVER_REQUIREMENTS: dict[str, tuple[tuple[str, ...], ...]] = {
     "mysql": (("aiomysql",), ("asyncmy",), ("mysql.connector",), ("pymysql",)),
     "oracle": (("oracledb",),),
     "oracle_events": (("oracledb",),),
+    "pg8000": (("pg8000",),),
     "postgres": (("adbc_driver_manager", "pyarrow"), ("asyncpg",), ("psqlpy",), ("psycopg", "psycopg_pool")),
     "pydrda": (("drda",),),
     "snowflake": (("snowflake.connector",),),
