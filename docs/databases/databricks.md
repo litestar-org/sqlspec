@@ -116,7 +116,7 @@ Read credentials from your environment or secret manager.
         }
     )
     ```
-    `credentials_provider` accepts any zero-argument callable compatible with `databricks-sdk` `Config.authenticate`, enabling unified workspace profiles and cloud identity federation (AWS IAM, Azure Managed Identity, or GCP service accounts).
+    `credentials_provider` accepts any zero-argument callable compatible with `databricks-sdk` `Config.authenticate`, enabling unified workspace profiles and cloud identity federation (AWS IAM, Azure Managed Identity, or Google Cloud service accounts).
 === "Session settings and query tags"
 
     ```python
