@@ -63,7 +63,7 @@ _SQL_REDACT_DQ_STRING_ANSI_PATTERN: Final[re.Pattern[str]] = re.compile(
     + r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^']+|'')*(?:'|\Z))"
     + _NUMERIC_LITERAL_PATTERN
 )
-_DQUOTE_STRING_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery"})
+_DQUOTE_STRING_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "databricks"})
 
 _DB_SYSTEM_MAP: "tuple[tuple[str, str], ...]" = (
     ("sqlanywhere", "sqlanywhere"),
@@ -87,6 +87,7 @@ _DB_SYSTEM_MAP: "tuple[tuple[str, str], ...]" = (
     ("oracle", "oracle"),
     ("oracledb", "oracle"),
     ("db2", "db2"),
+    ("databricks", "databricks"),
     ("snowflake", "snowflake"),
     ("teradata", "teradata"),
     ("vantage", "teradata"),
@@ -194,9 +195,9 @@ def redact_sql_literals(sql: str, *, dialect: str | None = None) -> str:
 
     Args:
         sql: SQL text to redact.
-        dialect: Optional dialect, adapter, or db system name. For MySQL, MariaDB, and BigQuery,
-            double-quoted spans are string literals and are masked; otherwise they stay visible
-            as identifiers.
+        dialect: Optional dialect, adapter, or db system name. For MySQL, MariaDB, BigQuery,
+            and Databricks, double-quoted spans are string literals and are masked; otherwise
+            they stay visible as identifiers.
 
     Returns:
         SQL text with literal values masked.

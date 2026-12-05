@@ -48,6 +48,7 @@ bigquery = [
 ]
 cloud-sql = ["cloud-sql-python-connector>=1.12.0"]
 cockroachdb = ["psycopg[binary,pool]>=3.2.0", "asyncpg>=0.30.0"]
+databricks = ["databricks-sql-connector>=4.0.0", "pyarrow>=14.0.1"]
 db2 = ["ibm_db>=3.3.0"]
 duckdb = ["duckdb>=1.1.0", "pytz>=2023.3", "pyarrow>=14.0.1"]
 fastapi = ["fastapi>=0.115.3"]
@@ -311,6 +312,7 @@ include = [
   "sqlspec/adapters/**/driver.py",                 # Adapter compiled drivers
   "sqlspec/adapters/**/type_converter.py",         # All adapters type converters
   "sqlspec/adapters/**/tenant.py",                 # Adapter tenant strategies and leases
+  "sqlspec/adapters/databricks/migrations.py",     # Databricks compiled migration tracker
   "sqlspec/adapters/snowflake/migrations.py",      # Snowflake compiled migration tracker
   "sqlspec/adapters/teradata/migrations.py",       # Teradata compiled migration tracker
   "sqlspec/adapters/asyncpg/events/_hub.py",       # Native event listener runtimes
@@ -498,6 +500,8 @@ markers = [
   "spanner: marks tests specific to Google Cloud Spanner",
   "snowflake: marks tests specific to Snowflake",
   "snowflake_connector: marks tests using snowflake-connector-python",
+  "databricks: marks tests specific to Databricks",
+  "databricks_connector: marks tests using databricks-sql-connector",
   "mssql: marks tests specific to Microsoft SQL Server",
   # Driver markers
   "adbc: marks tests using ADBC drivers",
@@ -578,6 +582,8 @@ module = [
   "snowflake.*",
   "sqlglot",
   "sqlglot.*",
+  "databricks",
+  "databricks.*",
 ]
 
 [[tool.mypy.overrides]]

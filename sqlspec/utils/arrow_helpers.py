@@ -93,7 +93,12 @@ _PLAIN_CATEGORY_TYPES: "dict[str, str]" = {
     "time": "TIME",
     "interval": "INTERVAL",
 }
-_NAIVE_TIMESTAMP_TYPES: "dict[str, str]" = {"mssql": "DATETIME2(6)", "bigquery": "DATETIME", "sybase": "BIGDATETIME"}
+_NAIVE_TIMESTAMP_TYPES: "dict[str, str]" = {
+    "mssql": "DATETIME2(6)",
+    "bigquery": "DATETIME",
+    "sybase": "BIGDATETIME",
+    "databricks": "TIMESTAMP_NTZ",
+}
 _AWARE_TIMESTAMP_TYPES: "dict[str, str]" = {
     "postgres": "TIMESTAMP WITH TIME ZONE",
     "cockroachdb": "TIMESTAMPTZ",
@@ -119,6 +124,7 @@ _KEY_TEXT_LENGTH = 255
 _DEFAULT_DECIMAL_PRECISION = 38
 _DEFAULT_DECIMAL_SCALE = 9
 _DECIMAL_MAX_PRECISION: "dict[str, int]" = {
+    "databricks": 38,
     "snowflake": 38,
     "sybase": 38,
     "sqlanywhere": 127,
@@ -351,7 +357,7 @@ def sql_type_for_category(
             return config.get_optimal_type("varchar", length=_KEY_TEXT_LENGTH)
         return config.get_optimal_type("text") if config is not None else "TEXT"
     if category == "double":
-        if name in {"duckdb", "mysql", "mariadb"}:
+        if name in {"databricks", "duckdb", "mysql", "mariadb"}:
             return "DOUBLE"
         if name in {"bigquery", "spanner"} and config is not None:
             return config.get_optimal_type("float")

@@ -208,6 +208,7 @@ ADAPTER_DRIVERS: dict[str, tuple[str, ...]] = {
     "bigquery": ("google.cloud.bigquery",),
     "cockroach_asyncpg": ("asyncpg",),
     "cockroach_psycopg": ("psycopg",),
+    "databricks": ("databricks.sql",),
     "db2": ("ibm_db", "ibm_db_dbi"),
     "duckdb": ("duckdb",),
     "mssql_python": ("mssql_python",),
@@ -226,7 +227,10 @@ ADAPTER_DRIVERS: dict[str, tuple[str, ...]] = {
 }
 """Driver module(s) each adapter imports; every package under ``sqlspec/adapters/`` must be registered."""
 
-LAZY_ADAPTER_CONFIGS: dict[str, tuple[str, str]] = {"snowflake": ("SnowflakeConfig", "snowflake-connector-python")}
+LAZY_ADAPTER_CONFIGS: dict[str, tuple[str, str]] = {
+    "databricks": ("DatabricksConfig", "databricks-sql-connector"),
+    "snowflake": ("SnowflakeConfig", "snowflake-connector-python"),
+}
 """Adapters that report optional SDK availability when opening a physical connection."""
 
 DRIVER_PACKAGE_DEPENDENCIES: dict[str, tuple[str, ...]] = {"aiomysql": ("pymysql",)}
@@ -261,6 +265,7 @@ DRIVER_OWNED_OPTIONAL_IMPORTS: dict[str, frozenset[str]] = {
 DIALECT_DICTIONARY_LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
     "bigquery": ("BigQueryAsyncDataDictionary", "BigQueryMetadataScope", "BigQuerySyncDataDictionary"),
     "cockroachdb": ("CockroachDBAsyncDataDictionary", "CockroachDBSyncDataDictionary"),
+    "databricks": ("DatabricksSyncDataDictionary",),
     "db2": (
         "Db2AsyncDataDictionary",
         "Db2SyncDataDictionary",
