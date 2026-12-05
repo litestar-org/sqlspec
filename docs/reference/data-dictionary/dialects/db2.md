@@ -40,6 +40,8 @@ Introspects IBM Db2 `SYSCAT` views (`SYSCAT.TABLES`, `SYSCAT.COLUMNS`, `SYSCAT.I
 
 - [`Db2SyncDataDictionary`](../../adapters/db2.md)
 - [`Db2AsyncDataDictionary`](../../adapters/db2.md)
+- [`PydrdaSyncDataDictionary`](../../adapters/pydrda.md)
+- [`PydrdaAsyncDataDictionary`](../../adapters/pydrda.md)
 
 ## Catalog SQL Queries
 

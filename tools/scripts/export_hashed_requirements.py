@@ -59,14 +59,16 @@ REQUIREMENT_PROFILES: dict[str, tuple[str, ...]] = {
         "pymysql",
     ),
     "drivers-db2": ("ibm-db",),
+    "drivers-pydrda": ("pydrda",),
+    "drivers-pydrda-build": ("setuptools",),
     "drivers-sqlanywhere": ("sqlanydb",),
     "drivers-sqlanywhere-build": ("setuptools",),
 }
 """Root distributions exported per requirement profile.
 
 ``drivers`` holds SDKs with a binary wheel for every Linux wheel-test target. ``ibm-db`` ships Linux
-wheels for x86_64 only, so it has its own profile. ``sqlanydb`` ships as a source distribution, so it
-has its own profile and ``drivers-sqlanywhere-build`` pins the backend that builds it.
+wheels for x86_64 only, so it has its own profile. ``pydrda`` and ``sqlanydb`` ship as source
+distributions, so each has its own profile and ``-build`` profile pinning the backend that builds it.
 """
 
 

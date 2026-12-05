@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from sqlspec.adapters.db2.pool import Db2SyncConnectionPool
+from sqlspec.adapters.pydrda.pool import PydrdaSyncConnectionPool
 from sqlspec.adapters.pymssql.pool import PymssqlConnectionPool
 from sqlspec.adapters.pymysql.pool import PyMysqlConnectionPool
 from sqlspec.adapters.sqlanywhere.pool import SqlanywhereConnectionPool
@@ -30,6 +31,17 @@ POOLS: "dict[str, tuple[type[Any], dict[str, Any]]]" = {
             "hostname": "localhost",
             "port": 50000,
             "username": "user",
+            "password": "secret",
+            "autocommit": False,
+        },
+    ),
+    "pydrda": (
+        PydrdaSyncConnectionPool,
+        {
+            "database": "db",
+            "host": "localhost",
+            "port": 50000,
+            "user": "user",
             "password": "secret",
             "autocommit": False,
         },
