@@ -1276,8 +1276,17 @@ def test_merge_rejects_multi_statement_conditions_and_invalid_aliases() -> None:
 )
 def test_merge_oracle_type_inference_uses_utf8_byte_length(value: str, expected_type: str) -> None:
     """Oracle JSON_TABLE VARCHAR2 vs CLOB inference measures UTF-8 byte length rather than char count."""
-    builder = sql.merge(dialect="oracle")
-    assert builder._infer_oracle_type(value) == expected_type  # pyright: ignore[reportPrivateUsage]
+    stmt = (
+        sql
+        .merge(dialect="oracle")
+        .into("target", alias="t")
+        .using([{"id": 1, "notes": value}], alias="s")
+        .on("t.id = s.id")
+        .when_matched_then_update(notes=sql.raw("s.notes"))
+        .build()
+    )
+
+    assert f"notes {expected_type} PATH '$.notes'" in stmt.sql
 
 
 def test_merge_oracle_json_table_promotes_multibyte_clob_over_longer_ascii_row_and_emits_error_on_error() -> None:

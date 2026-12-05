@@ -126,19 +126,19 @@ def parse_nulls_placement(value: "str | None") -> "NullsPlacement | None":
         Normalized ``"first"`` or ``"last"``, or None.
 
     Raises:
+        TypeError: If the value is not a string.
         ValueError: If the value is not a recognized NULLS placement.
     """
     if value is None:
         return None
+    msg = f"Invalid NULLS placement {value!r}: expected 'first' or 'last'."
     if not isinstance(value, str):
-        msg = f"Invalid NULLS placement {value!r}: expected 'first' or 'last'."
         raise TypeError(msg)
     normalized = " ".join(value.strip().lower().split())
     if normalized in {"first", "nulls first"}:
         return "first"
     if normalized in {"last", "nulls last"}:
         return "last"
-    msg = f"Invalid NULLS placement {value!r}: expected 'first' or 'last'."
     raise ValueError(msg)
 
 
@@ -178,24 +178,21 @@ def parse_order_tuple_modifiers(modifiers: "tuple[Any, ...]") -> "tuple[bool | N
         Normalized ``(desc, nulls)`` pair.
 
     Raises:
+        TypeError: If a direction or NULLS modifier is not a string.
         ValueError: If tuple length or modifier values are invalid.
     """
     if len(modifiers) == 1:
         spec = modifiers[0]
         if spec is None:
             return None, None
+        msg = (
+            f"Invalid ORDER BY direction {spec!r}: expected 'asc', 'desc', 'nulls first', "
+            "'nulls last', or a combination such as 'desc nulls last'."
+        )
         if not isinstance(spec, str):
-            msg = (
-                f"Invalid ORDER BY direction {spec!r}: expected 'asc', 'desc', 'nulls first', "
-                "'nulls last', or a combination such as 'desc nulls last'."
-            )
             raise TypeError(msg)
         parsed = parse_order_modifier(spec)
         if parsed is None:
-            msg = (
-                f"Invalid ORDER BY direction {spec!r}: expected 'asc', 'desc', 'nulls first', "
-                "'nulls last', or a combination such as 'desc nulls last'."
-            )
             raise ValueError(msg)
         return parsed
 
@@ -204,12 +201,11 @@ def parse_order_tuple_modifiers(modifiers: "tuple[Any, ...]") -> "tuple[bool | N
         parsed_desc: bool | None = None
         parsed_nulls: NullsPlacement | None = None
         if direction_spec is not None:
+            msg = f"Invalid ORDER BY direction {direction_spec!r}: expected 'asc' or 'desc'."
             if not isinstance(direction_spec, str):
-                msg = f"Invalid ORDER BY direction {direction_spec!r}: expected 'asc' or 'desc'."
                 raise TypeError(msg)
             parsed_dir = parse_order_modifier(direction_spec)
             if parsed_dir is None:
-                msg = f"Invalid ORDER BY direction {direction_spec!r}: expected 'asc' or 'desc'."
                 raise ValueError(msg)
             parsed_desc, parsed_nulls = parsed_dir
         explicit_nulls = parse_nulls_placement(nulls_spec)
@@ -227,12 +223,12 @@ def apply_order_modifier(
 ) -> exp.Expr:
     """Attach an explicit per-item sort direction or NULLS placement to an ORDER BY item.
 
-    Copies an existing ``exp.Ordered`` node before mutating it so caller-owned AST nodes
-    stay unchanged, and raises if the item already declares a direction or NULL placement
-    being overwritten.
+    Mutates an existing ``exp.Ordered`` node in place, so callers pass a node they own
+    (freshly parsed or copied). Raises before mutating if the item already declares the
+    direction or NULL placement being set.
 
     Args:
-        item: Parsed ORDER BY target expression.
+        item: Parsed ORDER BY target expression owned by the caller.
         desc: Explicit descending flag, ascending flag, or None.
         nulls: Explicit NULL placement, or None.
 
@@ -246,22 +242,21 @@ def apply_order_modifier(
         return item
     if not isinstance(item, exp.Ordered):
         return ordered(item, desc=desc, nulls=nulls)
-    node = item.copy()
-    if desc is not None and node.args.get("desc") is not None:
+    if desc is not None and item.args.get("desc") is not None:
         msg = "ORDER BY item already specifies a sort direction."
         raise ValueError(msg)
-    if nulls is not None and has_explicit_nulls(node):
+    if nulls is not None and has_explicit_nulls(item):
         msg = "ORDER BY item already specifies NULL placement."
         raise ValueError(msg)
     if desc is not None:
-        node.set("desc", desc)
-        if nulls is None and has_default_nulls(node):
-            node.set("nulls_first", not desc)
+        item.set("desc", desc)
+        if nulls is None and has_default_nulls(item):
+            item.set("nulls_first", not desc)
     if nulls is not None:
-        node.set("nulls_first", nulls == "first")
-        node.meta.pop(_DEFAULT_NULLS_ARG, None)
-        node.meta[_EXPLICIT_NULLS_ARG] = True
-    return node
+        item.set("nulls_first", nulls == "first")
+        item.meta.pop(_DEFAULT_NULLS_ARG, None)
+        item.meta[_EXPLICIT_NULLS_ARG] = True
+    return item
 
 
 def apply_direction(item: exp.Expr, desc: bool, nulls: "NullsPlacement | None" = None) -> exp.Expr:

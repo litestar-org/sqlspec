@@ -64,6 +64,27 @@ def test_load_from_arrow_registers_record_batch_reader() -> None:
         assert result.get_data() == [{"id": 10, "name": "ten"}, {"id": 11, "name": "eleven"}]
 
 
+@pytest.mark.parametrize(
+    "inspect",
+    [
+        pytest.param(lambda result: None, id="untouched"),
+        pytest.param(len, id="len"),
+        pytest.param(lambda result: result.column_names, id="column-names"),
+        pytest.param(lambda result: result.to_dict(), id="to-dict"),
+    ],
+)
+def test_load_from_arrow_loads_every_row_of_an_inspected_reader_result(inspect: Any) -> None:
+    """Inspecting a reader-format result before loading it must not drop rows from the load."""
+    with _seed_driver() as driver:
+        driver.execute("CREATE OR REPLACE TABLE inspected_target (id INTEGER, name VARCHAR)")
+        source = driver.select_to_arrow("SELECT id, name FROM arrow_streaming ORDER BY id", return_format="reader")
+
+        inspect(source)
+        driver.load_from_arrow("inspected_target", source)
+
+        assert driver.select_value("SELECT count(*) FROM inspected_target") == 5
+
+
 def test_execute_many_uses_bulk_insert_fast_path() -> None:
     with _seed_driver() as driver:
         driver.execute("CREATE OR REPLACE TABLE bulk_target (id INTEGER, name VARCHAR)")

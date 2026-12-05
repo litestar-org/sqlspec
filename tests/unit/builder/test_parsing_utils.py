@@ -259,6 +259,83 @@ def test_parse_order_expression_directional_identifier_avoids_parser(monkeypatch
     assert expr.sql() == "users.name ASC"
 
 
+@pytest.mark.parametrize("order_input", ["name", "users.name", "db.users.name", "col$1", "  name  ", "key", "values"])
+def test_parse_order_expression_bare_identifier_avoids_parser(
+    monkeypatch: pytest.MonkeyPatch, order_input: str
+) -> None:
+    """Bare ORDER BY identifiers build the ordering node without sqlglot parsing."""
+    expected = parsing_utils.maybe_parse(order_input.strip(), into=exp.Ordered)
+    calls = 0
+    original = parsing_utils.maybe_parse
+
+    def recorder(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(parsing_utils, "maybe_parse", recorder)
+
+    expr = parse_order_expression(order_input)
+
+    assert calls == 0
+    assert isinstance(expr, exp.Ordered)
+    assert expr.args.get("desc") is None
+    assert expr.sql() == expected.sql() == order_input.strip()
+
+
+@pytest.mark.parametrize(
+    ("order_input", "dialect", "expected_sql"),
+    [
+        pytest.param("key", "mysql", "`key`", id="mysql-reserved-key"),
+        pytest.param("key desc", "mysql", "`key` DESC", id="mysql-reserved-key-desc"),
+        pytest.param("values", "oracle", '"values"', id="oracle-reserved-values"),
+    ],
+)
+def test_parse_order_expression_reserved_word_columns_match_directional_form(
+    order_input: str, dialect: str, expected_sql: str
+) -> None:
+    """Bare and directional reserved-word columns both resolve to an identifier the dialect can quote."""
+    expr = parse_order_expression(order_input, dialect=dialect)
+    assert isinstance(expr, exp.Ordered)
+    assert isinstance(expr.this, exp.Column)
+    assert expr.sql(dialect=dialect, identify=True) == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("keyword", "dialect", "expected_sql"),
+    [
+        pytest.param("sysdate", "oracle", "SYSDATE", id="oracle-sysdate"),
+        pytest.param("systimestamp", "oracle", "SYSTIMESTAMP", id="oracle-systimestamp"),
+        pytest.param("current_schema", "postgres", "CURRENT_SCHEMA", id="postgres-current-schema"),
+        pytest.param("current_catalog", "postgres", "CURRENT_CATALOG", id="postgres-current-catalog"),
+        pytest.param("current_datetime", "bigquery", "CURRENT_DATETIME()", id="bigquery-current-datetime"),
+        pytest.param("system_user", "tsql", "CURRENT_USER()", id="tsql-system-user"),
+    ],
+)
+def test_niladic_function_keywords_parse_as_functions_in_column_and_order_positions(
+    keyword: str, dialect: str, expected_sql: str
+) -> None:
+    """Dialect functions called without parentheses stay functions in bare, directional, and column positions."""
+    column = parse_column_expression(keyword, dialect=dialect)
+    bare = parse_order_expression(keyword, dialect=dialect)
+    directional = parse_order_expression(f"{keyword} desc", dialect=dialect)
+
+    assert not isinstance(column, exp.Column)
+    assert column.sql(dialect=dialect) == expected_sql
+    assert bare.sql(dialect=dialect) == expected_sql
+    assert directional.sql(dialect=dialect) == f"{expected_sql} DESC"
+
+
+def test_niladic_function_keywords_remain_columns_without_a_dialect_function() -> None:
+    """A keyword that is only a function in other dialects still resolves to a column."""
+    column = parse_column_expression("sysdate", dialect="postgres")
+    ordering = parse_order_expression("sysdate", dialect="postgres")
+
+    assert isinstance(column, exp.Column)
+    assert isinstance(ordering.this, exp.Column)
+    assert ordering.sql(dialect="postgres") == "sysdate"
+
+
 def test_parse_column_expression_sqlglot_passthrough() -> None:
     """Test that parse_column_expression passes through SQLGlot expressions."""
     original_expr = exp.column("test")

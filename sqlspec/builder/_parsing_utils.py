@@ -20,6 +20,7 @@ from sqlglot.tokens import Tokenizer
 from sqlspec.builder._column import Column, ColumnExpression, FunctionColumn
 from sqlspec.builder._expression_wrappers import ExpressionWrapper
 from sqlspec.core._ordering import (
+    NullsPlacement,
     apply_direction,
     apply_order_modifier,
     default_nulls,
@@ -39,8 +40,6 @@ from sqlspec.utils.type_guards import has_expression_attr, has_parameter_builder
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
     from sqlglot.tokenizer_core import Token
-
-    from sqlspec.core._ordering import NullsPlacement
 
 __all__ = (
     "extract_expression",
@@ -88,10 +87,16 @@ _BARE_KEYWORDS: Final[frozenset[str]] = frozenset({
     "asc",
     "between",
     "case",
+    "curdate",
+    "current_catalog",
     "current_date",
+    "current_date_utc",
+    "current_datetime",
+    "current_schema",
     "current_time",
     "current_timestamp",
     "current_user",
+    "current_user_id",
     "default",
     "delete",
     "desc",
@@ -113,9 +118,15 @@ _BARE_KEYWORDS: Final[frozenset[str]] = frozenset({
     "select",
     "session_user",
     "some",
+    "sysdate",
+    "system_user",
+    "systimestamp",
     "true",
     "update",
     "user",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
     "where",
 })
 _PARAMETER_VALIDATOR = ParameterValidator()
@@ -428,6 +439,8 @@ def parse_order_expression(order_input: str | exp.Expr, *, dialect: "DialectType
             "or quote the identifier or pass sql.c(...) for a column literally named 'asc' or 'desc'."
         )
         raise SQLBuilderError(msg)
+    if _is_simple_identifier(stripped):
+        return ordered(_simple_column_expression(stripped))
     parts = order_value.rsplit(None, 1)
     if len(parts) == ALIAS_PARTS_EXPECTED_COUNT and parts[1].lower() in {"asc", "desc"}:
         base, direction = parts
@@ -1008,6 +1021,12 @@ def _parse_single_order_target(item: Any, *, dialect: "DialectType | None" = Non
     """Normalize a single ORDER BY target expression before applying modifiers."""
     if isinstance(item, str):
         return parse_order_expression(item, dialect=dialect)
+    if isinstance(item, list):
+        msg = (
+            f"Invalid ORDER BY expression {item!r}: pass each column as a separate argument "
+            "or as a (column, direction) tuple instead of a list."
+        )
+        raise SQLBuilderError(msg)
     extracted_item = extract_expression(item)
     if isinstance(extracted_item, exp.Alias):
         alias_name = (extracted_item.alias or "").lower()

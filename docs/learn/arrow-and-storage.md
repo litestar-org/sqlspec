@@ -58,6 +58,8 @@ Convert an `ArrowResult` to DataFrame libraries in one call:
 - `arrow_result.to_polars()`: Converts to a `polars.DataFrame` (requires the `polars` extra).
 - `arrow_result.to_pandas()`: Converts to a `pandas.DataFrame` (requires the `pandas` extra).
 
+A `return_format="reader"` payload can be read once. The row helpers (`len()`, iteration, `to_dict()`, `to_pandas()`, `to_polars()`) read it once and keep the rows, after which `get_data()` returns a new reader over those rows. Once `get_data()` or a storage write has handed the live reader out, the row helpers raise `ValueError` instead of reporting an empty result.
+
 ### Empty Results and Explicit Schemas
 
 Row-based drivers keep column names when a query has no rows. Without adapter type hints, each empty column has the Arrow `null` type. Set `arrow_schema=` to choose each column's type. This example requires PyArrow:

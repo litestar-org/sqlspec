@@ -6,8 +6,8 @@ The following versions of SQLSpec currently receive security updates:
 
 | Version | Supported |
 | --- | --- |
-| `0.72.x` | Yes |
-| `< 0.72` | No |
+| `0.74.x` | Yes |
+| `< 0.74` | No |
 
 ## Reporting a Vulnerability
 

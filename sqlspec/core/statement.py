@@ -16,6 +16,7 @@ import sqlspec.core._operators  # noqa: F401 - register SQLGlot operator renderi
 import sqlspec.exceptions
 from sqlspec.core import _pipeline as pipeline
 from sqlspec.core._ordering import (
+    NullsPlacement,
     apply_direction,
     apply_order_modifier,
     default_nulls,
@@ -74,7 +75,6 @@ if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
     from sqlspec.builder._base import QueryBuilder
-    from sqlspec.core._ordering import NullsPlacement
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.parameters._declared import ParameterDeclaration
 
@@ -1057,8 +1057,11 @@ class SQL:
                 except ValueError as exc:
                     msg = f"Invalid ORDER BY tuple {item!r}: {exc}"
                     raise with_cause(sqlspec.exceptions.SQLParsingError(msg), exc) from exc
-            else:
+            elif isinstance(item, exp.Expr):
                 parsed_items.append(item.copy())
+            else:
+                msg = f"Invalid ORDER BY expression: {item!r}"
+                raise sqlspec.exceptions.SQLParsingError(msg)
 
         current_expr = self._current_expression()
         new_expr: exp.Expr = current_expr
@@ -2275,7 +2278,7 @@ def _parse_order_item(order_item: str, dialect: "str | None", enable_parsing: bo
     parts = normalized.rsplit(None, 1)
     if len(parts) == _ORDER_PARTS_COUNT and parts[1].lower() in {"asc", "desc"}:
         base_expr = exp.column(parts[0], copy=False) if parts[0] else exp.column(normalized, copy=False)
-        return ordered(base_expr, desc=True if parts[1].lower() == "desc" else None)
+        return ordered(base_expr, desc=parts[1].lower() == "desc")
 
     return exp.column(normalized, copy=False)
 

@@ -108,7 +108,7 @@ patch_upd = (
 | `sql.merge(table, dialect=...)` | `postgres` (15+), `oracle`, `bigquery`, `db2`, `tsql` | Full `MERGE INTO` with `WHEN MATCHED` / `NOT MATCHED` clauses; raises `DialectNotSupportedError` on `sqlite` and `mysql` |
 | `sql.upsert(table, dialect=...)` | All dialects | Returns `Merge` on `postgres`, `oracle`, `bigquery`, and `db2`, and `Insert` on every other dialect |
 
-When `Merge.using(rows, alias="src")` receives a Python `dict` or `list[dict]`, SQLSpec expands it into a dialect-native row source: `jsonb_to_recordset(CAST(:json_data AS JSONB))` bound to the row list on PostgreSQL, `JSON_TABLE(:json_payload, '$[*]' COLUMNS (...))` bound to a JSON string on Oracle, and typed `SELECT CAST(:id AS BIGINT) ... FROM SYSIBM.SYSDUMMY1` rows on Db2:
+When `Merge.using(rows, alias="src")` receives a Python `dict` or `list[dict]`, SQLSpec expands it into a dialect-native row source: `jsonb_to_recordset(CAST(:json_data AS JSONB))` bound to the row list on PostgreSQL, `JSON_TABLE(:json_payload, '$[*]' ERROR ON ERROR COLUMNS (...))` bound to a JSON string on Oracle, and typed `SELECT CAST(:id AS BIGINT) ... FROM SYSIBM.SYSDUMMY1` rows on Db2. On Oracle, a value that overflows or cannot convert to its projected column fails the statement, and top-level Python `bool` values are sent as `1`/`0`:
 
 ```python
 from sqlspec import sql

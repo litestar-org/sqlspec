@@ -74,6 +74,8 @@ flags = sql.select(
 
 `.order_by(...)` accepts inline SQL ordering strings (`"u.name DESC NULLS LAST"`), trailing direction or `NULLS` modifiers (`order_by("u.name", "desc", "u.id", "asc")`, `order_by("u.name", "desc nulls last")`), `(column, direction)` / `(column, direction, nulls)` tuples, `desc=` / `nulls=` keyword defaults, and typed column expressions (`u_name.desc(nulls="last")`). To sort by a column literally named `asc` or `desc`, quote the identifier (`'"asc"'`) or pass `sql.c("asc")`.
 
+Ordering strings are parsed as SQL expressions, both on `.order_by(...)` and on the window `order_by=` arguments, so `"LOWER(u.name)"` sorts by a function call and `"a-b"` sorts by a subtraction. For a column whose name is not a plain identifier, pass `sql.c("a-b")` or a quoted identifier (`'"a-b"'`). Map sort keys that come from a request to known columns before passing them. Pass each ordering item as its own argument or tuple; a list is accepted only by the window `order_by=` arguments.
+
 Values compared through `Column` operators bind as generated parameters (`:where_param_1`, `:where_param_2`, ...):
 
 | Category | Python Syntax | Compiled SQL |

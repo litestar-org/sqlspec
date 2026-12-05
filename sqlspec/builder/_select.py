@@ -38,7 +38,7 @@ from sqlspec.builder._parsing_utils import (
     to_expression,
     unwrap_expression_source,
 )
-from sqlspec.core._ordering import ordered
+from sqlspec.core._ordering import NullsPlacement, ordered
 from sqlspec.core.parameters._types import ParameterStyle
 from sqlspec.core.query_modifiers import expr_eq, expr_gt, expr_gte, expr_lt, expr_lte, expr_neq, expr_not_like
 from sqlspec.core.statement import SQL
@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 
     from sqlglot.dialects.dialect import DialectType
 
-    from sqlspec.core._ordering import NullsPlacement
     from sqlspec.protocols import SQLBuilderProtocol
 
 __all__ = (

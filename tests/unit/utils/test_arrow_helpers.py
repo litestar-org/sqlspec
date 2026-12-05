@@ -906,23 +906,12 @@ def test_sql_type_from_arrow_type_snowflake(dialect: str) -> None:
             "batch_iter", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="iter-of-batches"
         ),
         pytest.param("empty_list", [], [], id="empty-list"),
-        pytest.param(
-            "result_table", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="result-table"
-        ),
-        pytest.param("result_batch", [{"amount": 1.0}, {"amount": 2.0}], ["amount"], id="result-batch"),
-        pytest.param(
-            "result_batches", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="result-batches"
-        ),
-        pytest.param(
-            "result_reader", [{"amount": 1.0}, {"amount": 2.0}, {"amount": 3.0}], ["amount"], id="result-reader"
-        ),
-        pytest.param("result_empty_batches", [], [], id="result-empty-batches"),
     ],
 )
-def test_coerce_arrow_table_handles_record_batch_collections_and_all_arrow_results(
+def test_coerce_arrow_table_handles_record_batch_collections(
     source_kind: str, expected_rows: list[dict[str, Any]], expected_columns: list[str]
 ) -> None:
-    """coerce_arrow_table handles RecordBatch collections and all ArrowResult return_format payloads."""
+    """coerce_arrow_table handles RecordBatch lists, tuples, iterators, and empty lists."""
     import pyarrow as pa
 
     b1 = pa.record_batch({"amount": [1.0, 2.0]})
@@ -932,11 +921,6 @@ def test_coerce_arrow_table_handles_record_batch_collections_and_all_arrow_resul
         "batch_tuple": (b1, b2),
         "batch_iter": iter([b1, b2]),
         "empty_list": [],
-        "result_table": create_arrow_result(SQL("SELECT 1"), pa.Table.from_batches([b1, b2])),
-        "result_batch": create_arrow_result(SQL("SELECT 1"), b1),
-        "result_batches": create_arrow_result(SQL("SELECT 1"), [b1, b2]),
-        "result_reader": create_arrow_result(SQL("SELECT 1"), pa.RecordBatchReader.from_batches(b1.schema, [b1, b2])),
-        "result_empty_batches": create_arrow_result(SQL("SELECT 1"), []),
     }
 
     table = coerce_arrow_table(sources[source_kind])
@@ -1014,9 +998,18 @@ def test_coerce_arrow_batches_reuses_cached_table_after_arrow_result_materializa
     assert [b.to_pylist() for b in batch_iter] == [[{"amount": 1.0}, {"amount": 2.0}]]
 
 
-@pytest.mark.parametrize("bad_source", ["not-arrow", b"bytes", 123])
+class _TableLookalike:
+    """Object exposing ArrowResult-private names without being an Arrow source."""
+
+    _cached_table = "not-a-table"
+
+    def _as_table(self) -> str:
+        return "not-a-table"
+
+
+@pytest.mark.parametrize("bad_source", ["not-arrow", b"bytes", 123, _TableLookalike()])
 def test_coerce_arrow_table_and_batches_reject_unsupported_scalar_and_string_sources(bad_source: Any) -> None:
-    """Strings, bytes, and scalars raise TypeError instead of AttributeError."""
+    """Strings, bytes, scalars, and non-Arrow objects raise TypeError instead of being returned or iterated."""
     with pytest.raises(TypeError, match="Unsupported Arrow source type"):
         coerce_arrow_table(bad_source)
     with pytest.raises(TypeError, match="Unsupported Arrow source type"):

@@ -12,7 +12,7 @@ Classes:
 import asyncio
 import contextlib
 from abc import abstractmethod
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, final, overload
 
 from mypy_extensions import mypyc_attr
@@ -48,8 +48,6 @@ from sqlspec.utils.schema import to_schema
 from sqlspec.utils.type_guards import has_arrow_table_stats
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from sqlspec.core.compiler import OperationType
     from sqlspec.core.statement import StatementConfig
     from sqlspec.typing import ArrowReturnFormat, ArrowTable, PandasDataFrame, PolarsDataFrame, SchemaT
@@ -1058,7 +1056,7 @@ class ArrowResult(StatementResult):
         schema: Arrow schema information for the result data.
     """
 
-    __slots__ = ("_cached_table", "schema")
+    __slots__ = ("_cached_table", "_source_consumed", "schema")
 
     def __init__(
         self,
@@ -1091,6 +1089,7 @@ class ArrowResult(StatementResult):
         )
 
         self._cached_table: ArrowTable | None = None
+        self._source_consumed = False
         self.schema = schema
 
     def __len__(self) -> int:
@@ -1154,12 +1153,23 @@ class ArrowResult(StatementResult):
         for ``'reader'``, a single ``pa.RecordBatch`` for ``'batch'``, or a
         ``list[pa.RecordBatch]`` for ``'batches'``.
 
+        A single-pass payload (a ``pa.RecordBatchReader``, a C stream, or a batch
+        iterator) is handed out as the live stream, after which the row helpers
+        raise instead of reading a stream the caller may have advanced. Once a row
+        helper has materialized a single-pass payload, each call returns a new
+        ``pa.RecordBatchReader`` over the materialized rows.
+
         Raises:
             ValueError: If no Arrow data is available.
         """
         if self.data is None:
             msg = "No Arrow data available for this result"
             raise ValueError(msg)
+        if not self._is_single_pass():
+            return self.data
+        if self._cached_table is not None:
+            return arrow_table_to_return_format(self._cached_table, "reader")
+        self._source_consumed = True
         return self.data
 
     def to_pandas(self) -> "PandasDataFrame":
@@ -1206,21 +1216,14 @@ class ArrowResult(StatementResult):
         batch_iter: Any = None
         result_metadata = self.metadata
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
+        table_data = self.data if self._cached_table is None else self._cached_table
+        if self._cached_table is None and self._is_single_pass():
+            self._source_consumed = True
         try:
             active_pipeline = pipeline or SyncStoragePipeline()
-            if self._cached_table is not None:
+            if has_arrow_table_stats(table_data) and hasattr(table_data, "combine_chunks"):
                 return active_pipeline.write_arrow(
-                    self._cached_table,
-                    destination,
-                    format_hint=format_hint,
-                    storage_options=storage_options,
-                    compression=compression,
-                    write_options=write_options,
-                    overwrite=overwrite,
-                )
-            if has_arrow_table_stats(self.data) and hasattr(self.data, "combine_chunks"):
-                return active_pipeline.write_arrow(
-                    cast("ArrowTable", self.data),
+                    cast("ArrowTable", table_data),
                     destination,
                     format_hint=format_hint,
                     storage_options=storage_options,
@@ -1302,19 +1305,12 @@ class ArrowResult(StatementResult):
         result_metadata = self.metadata
         stream_aclose = result_metadata.get("stream_aclose") if isinstance(result_metadata, dict) else None
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
+        table_data = self.data if self._cached_table is None else self._cached_table
+        if self._cached_table is None and self._is_single_pass():
+            self._source_consumed = True
         try:
             active_pipeline = pipeline or AsyncStoragePipeline()
-            if self._cached_table is not None:
-                telemetry = await active_pipeline.write_arrow(
-                    self._cached_table,
-                    destination,
-                    format_hint=format_hint,
-                    storage_options=storage_options,
-                    compression=compression,
-                    write_options=write_options,
-                    overwrite=overwrite,
-                )
-            elif hasattr(self.data, "__aiter__"):
+            if hasattr(self.data, "__aiter__"):
                 telemetry = await active_pipeline.write_arrow_batches_async(
                     destination,
                     self.data,
@@ -1324,9 +1320,9 @@ class ArrowResult(StatementResult):
                     storage_options=storage_options,
                     overwrite=overwrite,
                 )
-            elif has_arrow_table_stats(self.data) and hasattr(self.data, "combine_chunks"):
+            elif has_arrow_table_stats(table_data) and hasattr(table_data, "combine_chunks"):
                 telemetry = await active_pipeline.write_arrow(
-                    cast("ArrowTable", self.data),
+                    cast("ArrowTable", table_data),
                     destination,
                     format_hint=format_hint,
                     storage_options=storage_options,
@@ -1411,6 +1407,12 @@ class ArrowResult(StatementResult):
         if hasattr(self.data, "__aiter__"):
             msg = "Async Arrow batch sources cannot be materialized synchronously; use write_to_storage_async"
             raise TypeError(msg)
+        if self._source_consumed:
+            msg = (
+                "Arrow stream for this result was already handed out by get_data() or written to storage; "
+                "call the row helpers first to keep the rows available"
+            )
+            raise ValueError(msg)
         result_metadata = self.metadata
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         try:
@@ -1422,6 +1424,10 @@ class ArrowResult(StatementResult):
                     stream_close()
         self._cached_table = table
         return table
+
+    def _is_single_pass(self) -> bool:
+        data = self.data
+        return not (has_arrow_table_stats(data) or isinstance(data, (Sequence, Mapping)))
 
 
 class EmptyResult(StatementResult):
