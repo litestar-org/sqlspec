@@ -482,3 +482,84 @@ def test_get_object_ddl_empty_and_unsupported_types() -> None:
 
     unsupported = dictionary.get_object_ddl(driver, "trg_orders", object_type="trigger")
     assert unsupported.status == MetadataSupport.UNSUPPORTED
+
+
+def test_databricks_catalog_sql_matches_unity_catalog_schema() -> None:
+    """Verify Databricks SQL templates use valid Unity Catalog columns and table types."""
+    dictionary = databricks_adapter_dictionary.DatabricksSyncDataDictionary()
+
+    routines_sql = dictionary.get_query("routines", "by_schema").raw_sql.lower()
+    assert "routine_owner" not in routines_sql
+    assert "created_by as owner_name" in routines_sql
+    assert "external_language" in routines_sql
+
+    tables_sql = dictionary.get_query("tables", "by_schema").raw_sql.upper()
+    assert "MANAGED_SHALLOW_CLONE" in tables_sql
+    assert "EXTERNAL_SHALLOW_CLONE" in tables_sql
+
+    fk_sql = dictionary.get_query("foreign_keys", "by_schema").raw_sql.lower()
+    assert "coalesce(fk.position_in_unique_constraint, fk.ordinal_position) = pk.ordinal_position" in fk_sql
+
+    schemas_sql = dictionary.get_query("schemas", "list").raw_sql.lower()
+    assert "__databricks_internal" in schemas_sql
+    assert "information_schema" in schemas_sql
+
+
+@pytest.mark.parametrize(
+    "fallback_error",
+    [
+        PermissionDeniedError("INSUFFICIENT_PRIVILEGES on system.information_schema"),
+        OperationalError("INSUFFICIENT_PRIVILEGES: cannot read system.information_schema"),
+    ],
+)
+def test_objects_views_and_routines_fall_back_on_privilege_errors_and_hive_metastore(fallback_error: Exception) -> None:
+    """get_objects, get_views, and get_routines fall back cleanly on privilege errors and hive_metastore."""
+    driver = _RecordingSyncDriver()
+    driver.on_select(lambda sql, _params: "system.information_schema." in sql.lower(), fallback_error)
+    driver.on_select(
+        lambda sql, _params: sql == "SHOW TABLES IN `prod`.`analytics`",
+        [{"database": "analytics", "tableName": "orders", "isTemporary": False}],
+    )
+    driver.on_select(
+        lambda sql, _params: sql == "SHOW VIEWS IN `prod`.`analytics`",
+        [
+            {"namespace": "analytics", "viewName": "v_orders", "isTemporary": False},
+            {"namespace": "", "viewName": "tmp_session", "isTemporary": True},
+        ],
+    )
+    dictionary = databricks_adapter_dictionary.DatabricksSyncDataDictionary()
+
+    objects = dictionary.get_objects(driver, schema="prod.analytics")
+    object_items = cast("tuple[dict[str, Any], ...]", objects.items)
+    assert [item["object_name"] for item in object_items] == ["orders"]
+
+    views = dictionary.get_views(driver, schema="prod.analytics")
+    view_items = cast("tuple[dict[str, Any], ...]", views.items)
+    assert [item["view_name"] for item in view_items] == ["v_orders"]
+
+    routines = dictionary.get_routines(driver, schema="prod.analytics")
+    assert routines.items == ()
+
+    hive_driver = _RecordingSyncDriver()
+    hive_driver.on_select(
+        lambda sql, _params: sql == "SHOW TABLES IN `hive_metastore`.`legacy`",
+        [{"database": "legacy", "tableName": "events", "isTemporary": False}],
+    )
+    hive_driver.on_select(
+        lambda sql, _params: sql == "SHOW VIEWS IN `hive_metastore`.`legacy`",
+        [{"namespace": "legacy", "viewName": "v_events", "isTemporary": False}],
+    )
+    assert [
+        item["object_name"]
+        for item in cast(
+            "tuple[dict[str, Any], ...]", dictionary.get_objects(hive_driver, schema="hive_metastore.legacy").items
+        )
+    ] == ["events"]
+    assert [
+        item["view_name"]
+        for item in cast(
+            "tuple[dict[str, Any], ...]", dictionary.get_views(hive_driver, schema="hive_metastore.legacy").items
+        )
+    ] == ["v_events"]
+    assert dictionary.get_routines(hive_driver, schema="hive_metastore.legacy").items == ()
+    assert all("system.information_schema" not in call[0].lower() for call in hive_driver.calls)

@@ -9,7 +9,16 @@ SELECT
     0 AS dependency_level,
     0 AS level
 FROM system.information_schema.tables
-WHERE UPPER(table_type) IN ('MANAGED', 'EXTERNAL', 'STREAMING_TABLE', 'FOREIGN', 'BASE TABLE', 'TABLE')
+WHERE UPPER(table_type) IN (
+    'MANAGED',
+    'EXTERNAL',
+    'STREAMING_TABLE',
+    'FOREIGN',
+    'MANAGED_SHALLOW_CLONE',
+    'EXTERNAL_SHALLOW_CLONE',
+    'BASE TABLE',
+    'TABLE'
+)
   AND LOWER(table_catalog) = LOWER(COALESCE(:catalog_name, current_catalog()))
   AND LOWER(table_schema) = LOWER(COALESCE(:schema_name, current_schema()))
 ORDER BY table_schema, table_name;
@@ -25,7 +34,16 @@ SELECT
     0 AS dependency_level,
     0 AS level
 FROM system.information_schema.tables
-WHERE UPPER(table_type) IN ('MANAGED', 'EXTERNAL', 'STREAMING_TABLE', 'FOREIGN', 'BASE TABLE', 'TABLE')
+WHERE UPPER(table_type) IN (
+    'MANAGED',
+    'EXTERNAL',
+    'STREAMING_TABLE',
+    'FOREIGN',
+    'MANAGED_SHALLOW_CLONE',
+    'EXTERNAL_SHALLOW_CLONE',
+    'BASE TABLE',
+    'TABLE'
+)
   AND LOWER(table_catalog) = LOWER(COALESCE(:catalog_name, current_catalog()))
   AND LOWER(table_schema) = LOWER(COALESCE(:schema_name, current_schema()))
   AND LOWER(table_name) = LOWER(:table_name)

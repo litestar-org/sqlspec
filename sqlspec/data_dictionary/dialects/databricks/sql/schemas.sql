@@ -7,6 +7,7 @@ SELECT
     comment
 FROM system.information_schema.schemata
 WHERE LOWER(catalog_name) = LOWER(COALESCE(:catalog_name, current_catalog()))
+  AND LOWER(catalog_name) <> '__databricks_internal'
   AND LOWER(schema_name) <> 'information_schema'
 ORDER BY schema_name;
 

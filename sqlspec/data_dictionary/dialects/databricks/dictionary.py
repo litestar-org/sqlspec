@@ -48,15 +48,26 @@ _SUPPORTED: Final[frozenset[str]] = frozenset({
     "ddl",
 })
 _UNSUPPORTED_DOMAINS: Final[frozenset[str]] = frozenset({"indexes", "sequences", "privileges", "dependencies"})
-_DDL_OBJECT_TYPES: Final[frozenset[str]] = frozenset({"table", "base table", "view"})
+_DDL_OBJECT_TYPES: Final[frozenset[str]] = frozenset({
+    "table",
+    "base table",
+    "view",
+    "materialized_view",
+    "materialized view",
+    "streaming_table",
+    "streaming table",
+})
 _FALLBACK_ERROR_MARKERS: Final[tuple[str, ...]] = (
     "system.information_schema",
     "information_schema",
     "table_or_view_not_found",
     "insufficient_permissions",
+    "insufficient_privileges",
+    "permission_denied",
     "uc_not_enabled",
     "hive_metastore",
 )
+_TRUTHY_STRINGS: Final[frozenset[str]] = frozenset({"1", "t", "true", "y", "yes"})
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
@@ -121,8 +132,24 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         return MetadataResult("schemas", capability=_capability("schemas"), items=tuple(rows))
 
     def get_objects(self, driver: Any, schema: str | None = None) -> MetadataResult:
-        """List Unity Catalog objects in a schema."""
-        return self._metadata(driver, "objects", schema)
+        """List Unity Catalog objects in a schema with SHOW TABLES fallback."""
+        catalog_name, schema_name, _ = self._catalog_scope(driver, schema, None, operation="objects")
+        if _is_hive_metastore(catalog_name):
+            items = self._show_objects(driver, catalog_name=catalog_name, schema_name=schema_name)
+            return MetadataResult("objects", capability=_capability("objects"), items=tuple(items))
+        should_fallback = False
+        rows: list[Any] = []
+        try:
+            rows = driver.select(
+                self.get_query("objects", "by_schema"), catalog_name=catalog_name, schema_name=schema_name
+            )
+        except Exception as exc:
+            if not _should_fallback_to_show(exc):
+                raise
+            should_fallback = True
+        if should_fallback:
+            rows = self._show_objects(driver, catalog_name=catalog_name, schema_name=schema_name)
+        return MetadataResult("objects", capability=_capability("objects"), items=tuple(rows))
 
     def get_tables(self, driver: Any, schema: str | None = None) -> list[TableMetadata]:
         """List tables from system.information_schema with SHOW TABLES fallback."""
@@ -246,12 +273,43 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         )
 
     def get_views(self, driver: Any, schema: str | None = None) -> MetadataResult:
-        """List Unity Catalog view definitions in a schema."""
-        return self._metadata(driver, "views", schema)
+        """List Unity Catalog view definitions in a schema with SHOW VIEWS fallback."""
+        catalog_name, schema_name, _ = self._catalog_scope(driver, schema, None, operation="views")
+        if _is_hive_metastore(catalog_name):
+            items = self._show_views(driver, catalog_name=catalog_name, schema_name=schema_name)
+            return MetadataResult("views", capability=_capability("views"), items=tuple(items))
+        should_fallback = False
+        rows: list[Any] = []
+        try:
+            rows = driver.select(
+                self.get_query("views", "by_schema"), catalog_name=catalog_name, schema_name=schema_name
+            )
+        except Exception as exc:
+            if not _should_fallback_to_show(exc):
+                raise
+            should_fallback = True
+        if should_fallback:
+            rows = self._show_views(driver, catalog_name=catalog_name, schema_name=schema_name)
+        return MetadataResult("views", capability=_capability("views"), items=tuple(rows))
 
     def get_routines(self, driver: Any, schema: str | None = None) -> MetadataResult:
-        """List Unity Catalog routines in a schema."""
-        return self._metadata(driver, "routines", schema)
+        """List Unity Catalog routines in a schema, returning empty on legacy or restricted catalogs."""
+        catalog_name, schema_name, _ = self._catalog_scope(driver, schema, None, operation="routines")
+        if _is_hive_metastore(catalog_name):
+            return MetadataResult("routines", capability=_capability("routines"), items=())
+        should_fallback = False
+        rows: list[Any] = []
+        try:
+            rows = driver.select(
+                self.get_query("routines", "by_schema"), catalog_name=catalog_name, schema_name=schema_name
+            )
+        except Exception as exc:
+            if not _should_fallback_to_show(exc):
+                raise
+            should_fallback = True
+        if should_fallback:
+            return MetadataResult("routines", capability=_capability("routines"), items=())
+        return MetadataResult("routines", capability=_capability("routines"), items=tuple(rows))
 
     def resolve_ddl_object_name(self, driver: Any, object_name: str, schema: str | None) -> tuple[str, str | None]:
         """Resolve 1-, 2-, and 3-part Databricks identifiers into exact table and schema qualifiers."""
@@ -297,14 +355,27 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         else:
             self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation=operation)
 
-    def _metadata(self, driver: Any, domain: str, schema: str | None = None) -> MetadataResult:
-        catalog_name, schema_name, _ = self._catalog_scope(driver, schema, None, operation=domain)
-        rows = driver.select(self.get_query(domain, "by_schema"), catalog_name=catalog_name, schema_name=schema_name)
-        return MetadataResult(domain, capability=_capability(domain), items=tuple(rows))
-
     def _show_tables(self, driver: Any, *, catalog_name: str | None, schema_name: str | None) -> list[TableMetadata]:
         rows = driver.select(_format_show_tables_sql(catalog_name, schema_name))
         return parse_databricks_show_tables(rows, catalog_name=catalog_name, schema_name=schema_name)
+
+    def _show_objects(self, driver: Any, *, catalog_name: str | None, schema_name: str | None) -> list[dict[str, Any]]:
+        tables = self._show_tables(driver, catalog_name=catalog_name, schema_name=schema_name)
+        return [
+            {
+                "catalog_name": entry.get("table_catalog", catalog_name),
+                "schema_name": entry.get("schema_name", schema_name),
+                "object_name": entry.get("table_name", ""),
+                "object_type": entry.get("table_type", "TABLE"),
+                "owner_name": None,
+                "comment": None,
+            }
+            for entry in tables
+        ]
+
+    def _show_views(self, driver: Any, *, catalog_name: str | None, schema_name: str | None) -> list[dict[str, Any]]:
+        rows = driver.select(_format_show_views_sql(catalog_name, schema_name))
+        return _parse_show_views(rows, catalog_name=catalog_name, schema_name=schema_name)
 
     def _describe_columns(
         self, driver: Any, *, catalog_name: str | None, schema_name: str | None, table_name: str | None
@@ -414,6 +485,14 @@ def _format_show_tables_sql(catalog_name: str | None, schema_name: str | None) -
     return "SHOW TABLES"
 
 
+def _format_show_views_sql(catalog_name: str | None, schema_name: str | None) -> str:
+    if catalog_name is not None and schema_name is not None:
+        return f"SHOW VIEWS IN {quote_databricks_identifier(catalog_name)}.{quote_databricks_identifier(schema_name)}"
+    if schema_name is not None:
+        return f"SHOW VIEWS IN {quote_databricks_identifier(schema_name)}"
+    return "SHOW VIEWS"
+
+
 def _format_schema_scope(catalog_name: str | None, schema_name: str | None) -> str | None:
     if catalog_name is not None and schema_name is not None:
         return f"{quote_databricks_identifier(catalog_name)}.{quote_databricks_identifier(schema_name)}"
@@ -448,6 +527,49 @@ def _parse_show_schemas(rows: Sequence[Mapping[str, Any]], *, catalog_name: str 
             "comment": row.get("comment"),
         })
     return schemas
+
+
+def _parse_show_views(
+    rows: Sequence[Mapping[str, Any]], *, catalog_name: str | None, schema_name: str | None
+) -> list[dict[str, Any]]:
+    views: list[dict[str, Any]] = []
+    for source in rows:
+        row = {str(key).lower(): value for key, value in source.items()}
+        raw_temp = row.get("istemporary")
+        if raw_temp is None:
+            raw_temp = row.get("is_temporary")
+        if _is_truthy(raw_temp):
+            continue
+        raw_name = row.get("viewname")
+        if raw_name is None:
+            raw_name = row.get("view_name")
+        if raw_name is None:
+            raw_name = row.get("tablename")
+        view_name = str(raw_name).strip() if raw_name is not None else ""
+        if not view_name:
+            continue
+        raw_ns = row.get("namespace")
+        if raw_ns is None:
+            raw_ns = row.get("database")
+        resolved_schema = str(raw_ns).strip() if raw_ns is not None and str(raw_ns).strip() else schema_name
+        views.append({
+            "catalog_name": catalog_name,
+            "schema_name": resolved_schema,
+            "view_name": view_name,
+            "view_definition": None,
+            "definition": None,
+            "check_option": "NONE",
+            "is_updatable": "NO",
+        })
+    return views
+
+
+def _is_truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in _TRUTHY_STRINGS
 
 
 def _extract_show_create_table_ddl(rows: Sequence[Any]) -> str | None:

@@ -61,7 +61,10 @@ DATABRICKS_SQL_DIR = (
             "foreign_keys.sql",
             "by_table",
             {"catalog_name", "schema_name", "table_name"},
-            ("position_in_unique_constraint = pk.ordinal_position", "LOWER(fk.table_name) = LOWER(:table_name)"),
+            (
+                "COALESCE(fk.position_in_unique_constraint, fk.ordinal_position) = pk.ordinal_position",
+                "LOWER(fk.table_name) = LOWER(:table_name)",
+            ),
         ),
     ],
 )

@@ -15,6 +15,8 @@ SELECT
     numeric_scale,
     datetime_precision,
     CASE WHEN UPPER(COALESCE(is_identity, 'NO')) = 'YES' THEN TRUE ELSE FALSE END AS is_identity,
+    CASE WHEN UPPER(COALESCE(is_generated, 'NEVER')) <> 'NEVER' THEN TRUE ELSE FALSE END AS is_generated,
+    partition_index,
     identity_start,
     identity_increment,
     comment AS column_comment
@@ -40,6 +42,8 @@ SELECT
     numeric_scale,
     datetime_precision,
     CASE WHEN UPPER(COALESCE(is_identity, 'NO')) = 'YES' THEN TRUE ELSE FALSE END AS is_identity,
+    CASE WHEN UPPER(COALESCE(is_generated, 'NEVER')) <> 'NEVER' THEN TRUE ELSE FALSE END AS is_generated,
+    partition_index,
     identity_start,
     identity_increment,
     comment AS column_comment

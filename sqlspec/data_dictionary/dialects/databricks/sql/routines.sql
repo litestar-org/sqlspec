@@ -5,9 +5,13 @@ SELECT
     routine_schema AS schema_name,
     routine_name,
     routine_type,
+    routine_body,
+    external_language,
     data_type,
+    is_deterministic,
+    security_type,
     routine_definition,
-    routine_owner AS owner_name,
+    created_by AS owner_name,
     comment
 FROM system.information_schema.routines
 WHERE LOWER(routine_catalog) = LOWER(COALESCE(:catalog_name, current_catalog()))
@@ -21,9 +25,13 @@ SELECT
     routine_schema AS schema_name,
     routine_name,
     routine_type,
+    routine_body,
+    external_language,
     data_type,
+    is_deterministic,
+    security_type,
     routine_definition,
-    routine_owner AS owner_name,
+    created_by AS owner_name,
     comment
 FROM system.information_schema.routines
 WHERE LOWER(routine_catalog) = LOWER(COALESCE(:catalog_name, current_catalog()))

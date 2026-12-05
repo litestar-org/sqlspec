@@ -22,7 +22,7 @@ JOIN system.information_schema.key_column_usage pk
     ON rc.unique_constraint_catalog = pk.constraint_catalog
    AND rc.unique_constraint_schema = pk.constraint_schema
    AND rc.unique_constraint_name = pk.constraint_name
-   AND fk.position_in_unique_constraint = pk.ordinal_position
+   AND COALESCE(fk.position_in_unique_constraint, fk.ordinal_position) = pk.ordinal_position
 WHERE LOWER(fk.table_catalog) = LOWER(COALESCE(:catalog_name, current_catalog()))
   AND LOWER(fk.table_schema) = LOWER(COALESCE(:schema_name, current_schema()))
 ORDER BY fk.table_name, rc.constraint_name, fk.ordinal_position;
@@ -51,7 +51,7 @@ JOIN system.information_schema.key_column_usage pk
     ON rc.unique_constraint_catalog = pk.constraint_catalog
    AND rc.unique_constraint_schema = pk.constraint_schema
    AND rc.unique_constraint_name = pk.constraint_name
-   AND fk.position_in_unique_constraint = pk.ordinal_position
+   AND COALESCE(fk.position_in_unique_constraint, fk.ordinal_position) = pk.ordinal_position
 WHERE LOWER(fk.table_catalog) = LOWER(COALESCE(:catalog_name, current_catalog()))
   AND LOWER(fk.table_schema) = LOWER(COALESCE(:schema_name, current_schema()))
   AND LOWER(fk.table_name) = LOWER(:table_name)
