@@ -30,6 +30,8 @@ DIALECT_ALIASES: dict[str, str] = {
     "sa": "sqlanywhere",
     "sf": "snowflake",
     "vantage": "teradata",
+    "dbx": "databricks",
+    "databricks_sql": "databricks",
 }
 
 ADAPTER_DIALECT_ALIASES: dict[str, str] = {

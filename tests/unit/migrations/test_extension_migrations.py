@@ -356,6 +356,7 @@ def test_validate_builtin_reconcile_adapter_supported_matrix() -> None:
         "spanner",
         "snowflake",
         "bigquery",
+        "databricks",
         "sqlanywhere",
         "sybase",
         "db2",

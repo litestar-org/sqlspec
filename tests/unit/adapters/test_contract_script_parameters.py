@@ -77,6 +77,7 @@ def _recording_cursor() -> MagicMock:
 
 
 DRIVERS = [
+    ("databricks", "DatabricksDriver"),
     ("db2", "Db2SyncDriver"),
     ("pymssql", "PymssqlDriver"),
     ("sybase", "SybaseDriver"),
@@ -112,8 +113,13 @@ def test_script_positional_parameters_slice_by_scanner(adapter: str, class_name:
 
 @pytest.mark.parametrize(
     ("adapter", "class_name"),
-    [("db2", "Db2SyncDriver"), ("oracledb", "OracleSyncDriver"), ("snowflake", "SnowflakeDriver")],
-    ids=["db2", "oracledb", "snowflake"],
+    [
+        ("databricks", "DatabricksDriver"),
+        ("db2", "Db2SyncDriver"),
+        ("oracledb", "OracleSyncDriver"),
+        ("snowflake", "SnowflakeDriver"),
+    ],
+    ids=["databricks", "db2", "oracledb", "snowflake"],
 )
 def test_script_inlines_non_dml_pieces(adapter: str, class_name: str) -> None:
     driver, config = _driver(adapter, class_name)

@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SHARED_DIALECT_PACKAGES: tuple[str, ...] = (
     "bigquery",
     "cockroachdb",
+    "databricks",
     "db2",
     "duckdb",
     "mariadb",
@@ -55,6 +56,7 @@ SHARED_DIALECT_BASE_CLASSES: tuple[tuple[str, str, str], ...] = (
     ("spanner", "SpannerAsyncDataDictionary", "spanner"),
     ("db2", "Db2SyncDataDictionary", "db2"),
     ("db2", "Db2AsyncDataDictionary", "db2"),
+    ("databricks", "DatabricksSyncDataDictionary", "databricks"),
     ("snowflake", "SnowflakeSyncDataDictionary", "snowflake"),
     ("sybase", "SybaseSyncDataDictionary", "sybase"),
     ("sqlanywhere", "SqlanywhereSyncDataDictionary", "sqlanywhere"),
@@ -142,6 +144,7 @@ ADAPTER_DICTIONARY_SUBCLASSES: tuple[tuple[str, str, str, str, str, str | None],
     ),
     ("db2", "Db2SyncDataDictionary", "db2", "Db2SyncDataDictionary", "db2", "ibm_db"),
     ("db2", "Db2AsyncDataDictionary", "db2", "Db2AsyncDataDictionary", "db2", "ibm_db"),
+    ("databricks", "DatabricksSyncDataDictionary", "databricks", "DatabricksSyncDataDictionary", "databricks", None),
     ("snowflake", "SnowflakeSyncDataDictionary", "snowflake", "SnowflakeSyncDataDictionary", "snowflake", None),
     ("sybase", "SybaseSyncDataDictionary", "sybase", "SybaseSyncDataDictionary", "sybase", "pymssql"),
     (
@@ -205,6 +208,7 @@ ADAPTER_DICTIONARY_EXPORTS: tuple[tuple[str, tuple[str, ...], str | None], ...] 
         ),
         "ibm_db",
     ),
+    ("databricks", ("DatabricksSyncDataDictionary",), None),
     ("snowflake", ("SnowflakeSyncDataDictionary",), None),
     (
         "sybase",
@@ -314,6 +318,35 @@ def test_snowflake_dialect_types(category: str, expected: str) -> None:
     config = get_dialect_config("snowflake")
     assert config.get_optimal_type(category) == expected
     assert config.default_schema is None
+    assert config.parameter_style == "qmark"
+    assert config.get_feature_flag("supports_time_travel") is True
+    assert config.get_feature_flag("supports_returning") is False
+
+
+@pytest.mark.parametrize(
+    ("category", "expected"),
+    [
+        ("json", "STRING"),
+        ("varchar", "STRING"),
+        ("text", "STRING"),
+        ("uuid", "STRING"),
+        ("integer", "INT"),
+        ("bigint", "BIGINT"),
+        ("float", "DOUBLE"),
+        ("double", "DOUBLE"),
+        ("binary", "BINARY"),
+        ("boolean", "BOOLEAN"),
+        ("timestamp", "TIMESTAMP_NTZ"),
+        ("timestamptz", "TIMESTAMP"),
+        ("datetime", "TIMESTAMP"),
+    ],
+)
+def test_databricks_dialect_types(category: str, expected: str) -> None:
+    """Databricks catalog configuration exposes native Delta Lake logical types and aliases."""
+    config = get_dialect_config("databricks")
+    assert config.get_optimal_type(category) == expected
+    assert get_dialect_config("dbx") is config
+    assert get_dialect_config("databricks_sql") is config
     assert config.parameter_style == "qmark"
     assert config.get_feature_flag("supports_time_travel") is True
     assert config.get_feature_flag("supports_returning") is False

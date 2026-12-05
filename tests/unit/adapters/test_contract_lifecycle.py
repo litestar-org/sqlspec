@@ -135,6 +135,7 @@ _DETACH_SESSION_CONTEXTS: tuple[tuple[str, str, bool], ...] = (
     ("sqlspec.adapters.spanner._typing", "SpannerSyncSessionContext", False),
     ("sqlspec.adapters.spanner._typing", "SpannerAsyncSessionContext", True),
     ("sqlspec.adapters.snowflake._typing", "SnowflakeSessionContext", False),
+    ("sqlspec.adapters.databricks._typing", "DatabricksSessionContext", False),
     ("sqlspec.adapters.teradata._typing", "TeradataSessionContext", False),
     ("sqlspec.adapters.duckdb._typing", "DuckDBSessionContext", False),
     ("sqlspec.adapters.adbc._typing", "AdbcSessionContext", False),
@@ -153,6 +154,7 @@ _SYNC_ENTER_FAILURE_CONTEXTS = (
     ("sqlspec.adapters.oracledb._typing", "OracleSyncSessionContext"),
     ("sqlspec.adapters.db2._typing", "Db2SyncSessionContext"),
     ("sqlspec.adapters.snowflake._typing", "SnowflakeSessionContext"),
+    ("sqlspec.adapters.databricks._typing", "DatabricksSessionContext"),
     ("sqlspec.adapters.teradata._typing", "TeradataSessionContext"),
     ("sqlspec.adapters.adbc._typing", "AdbcSessionContext"),
 )
@@ -210,7 +212,7 @@ def test_detach_contract_covers_every_session_context() -> None:
     }
     registered = {(module_name, context_name) for module_name, context_name, _ in _DETACH_SESSION_CONTEXTS}
 
-    assert len(registered) == 30
+    assert len(registered) == 31
     assert discovered == registered
 
 

@@ -227,6 +227,14 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "hard_block",
         "reason": "Cross-module data-dictionary inheritance stays interpreted to avoid mypyc segfaults.",
     },
+    "sqlspec/data_dictionary/dialects/databricks/config.py": {
+        "classification": "compile_now",
+        "reason": "Shared Databricks Unity Catalog configuration, identifier quoting, and SHOW/DESCRIBE parsers.",
+    },
+    "sqlspec/data_dictionary/dialects/databricks/dictionary.py": {
+        "classification": "hard_block",
+        "reason": "Cross-module data-dictionary inheritance stays interpreted to avoid mypyc segfaults.",
+    },
     "sqlspec/data_dictionary/dialects/snowflake/config.py": {
         "classification": "compile_now",
         "reason": "Shared native and ADBC Snowflake catalog configuration and SHOW KEYS parsers.",
@@ -459,6 +467,34 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "helper_split_first",
         "reason": "Snowflake configuration retains interpreted lifecycle and factory methods.",
     },
+    "sqlspec/adapters/databricks/core.py": {
+        "classification": "compile_now",
+        "reason": "Databricks connection normalization, parameter, and exception mapping helpers compile with the adapter core surface.",
+    },
+    "sqlspec/adapters/databricks/pool.py": {
+        "classification": "compile_now",
+        "reason": "Databricks bounded synchronous connection pool runtime.",
+    },
+    "sqlspec/adapters/databricks/type_converter.py": {
+        "classification": "compile_now",
+        "reason": "Databricks parameter and result conversion helpers.",
+    },
+    "sqlspec/adapters/databricks/driver.py": {
+        "classification": "compile_now",
+        "reason": "Databricks driver compiles cleanly with allow_interpreted_subclasses=True and deferred pyarrow helpers.",
+    },
+    "sqlspec/adapters/databricks/config.py": {
+        "classification": "helper_split_first",
+        "reason": "Databricks configuration retains interpreted lifecycle and factory methods.",
+    },
+    "sqlspec/adapters/databricks/data_dictionary.py": {
+        "classification": "hard_block",
+        "reason": "Cross-module data dictionary inheritance stays interpreted.",
+    },
+    "sqlspec/adapters/databricks/migrations.py": {
+        "classification": "compile_now",
+        "reason": "Databricks single-inheritance migration tracker compiles with allow_interpreted_subclasses=True.",
+    },
     "sqlspec/adapters/snowflake/data_dictionary.py": {
         "classification": "hard_block",
         "reason": "Cross-module data dictionary inheritance stays interpreted.",
@@ -509,6 +545,7 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
             "cockroach_asyncpg",
             "db2",
             "cockroach_psycopg",
+            "databricks",
             "mssql_python",
             "oracledb",
             "psqlpy",
@@ -732,7 +769,7 @@ def build_inventory(root: Path | None = None) -> dict[str, Any]:
             "modules": adapter_drivers,
             "status": "compiled",
             "classification": "compile_now",
-            "reason": "All 24 adapter driver shells compile directly with single inheritance, allow_interpreted_subclasses=True, and direct submodule imports.",
+            "reason": "All 25 adapter driver shells compile directly with single inheritance, allow_interpreted_subclasses=True, and direct submodule imports.",
         },
         "adapter_pool_runtimes": {
             "count": len(adapter_pools),

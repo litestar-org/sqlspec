@@ -346,6 +346,7 @@ SESSION_CONTEXTS = (
     ("cockroach_asyncpg._typing", "CockroachAsyncpgSessionContext", True),
     ("cockroach_psycopg._typing", "CockroachPsycopgSyncSessionContext", False),
     ("cockroach_psycopg._typing", "CockroachPsycopgAsyncSessionContext", True),
+    ("databricks._typing", "DatabricksSessionContext", False),
     ("db2._typing", "Db2SyncSessionContext", False),
     ("db2._typing", "Db2AsyncSessionContext", True),
     ("duckdb._typing", "DuckDBSessionContext", False),
