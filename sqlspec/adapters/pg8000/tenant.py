@@ -90,7 +90,7 @@ class Pg8000TenantLease(SyncTenantLease):
         if pool is None:
             return
         try:
-            pool.discard(connection)
+            pool.discard(connection, raise_on_close_error=True)
         except BaseException as close_error:
             try:
                 pool.close()

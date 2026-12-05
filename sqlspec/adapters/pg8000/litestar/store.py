@@ -1,5 +1,6 @@
 """Pg8000 session store for Litestar integration."""
 
+import contextlib
 import datetime as dt
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NotRequired
@@ -10,11 +11,14 @@ from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from sqlspec.adapters.pg8000.config import Pg8000Config
 
 __all__ = ("Pg8000LitestarConfig", "Pg8000Store")
 
 _UNDEFINED_TABLE_SQLSTATE: Final[str] = "42P01"
+_LITESTAR_SAVEPOINT_NAME: Final[str] = "sqlspec_litestar_store"
 
 
 class Pg8000LitestarConfig(LitestarConfig):
@@ -187,27 +191,27 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             conn = store_connection.connection
             cur = conn.cursor()
             try:
-                cur.execute(sql, (key,))
-                row = cur.fetchone()
-                if row is None:
-                    return None
+                with _undefined_table_savepoint(cur, conn, owned=store_connection.owned):
+                    cur.execute(sql, (key,))
+                    row = cur.fetchone()
+                    if row is None:
+                        return None
 
-                data, expires_at = row[0], row[1]
-                if self._is_renewal_requested(renew_for) and expires_at is not None:
-                    new_expires_at = self._calculate_expires_at(renew_for)
-                    if new_expires_at is not None:
-                        update_sql = f"""
-                        UPDATE {self._table_name}
-                        SET expires_at = %s, updated_at = CURRENT_TIMESTAMP
-                        WHERE session_id = %s
-                        """
-                        cur.execute(update_sql, (new_expires_at, key))
-                        if store_connection.owned:
-                            conn.commit()
-                return bytes(data)
+                    data, expires_at = row[0], row[1]
+                    if self._is_renewal_requested(renew_for) and expires_at is not None:
+                        new_expires_at = self._calculate_expires_at(renew_for)
+                        if new_expires_at is not None:
+                            update_sql = f"""
+                            UPDATE {self._table_name}
+                            SET expires_at = %s, updated_at = CURRENT_TIMESTAMP
+                            WHERE session_id = %s
+                            """
+                            cur.execute(update_sql, (new_expires_at, key))
+                            if store_connection.owned and not getattr(conn, "autocommit", False):
+                                conn.commit()
+                    return bytes(data)
             except Pg8000Error as exc:
                 if _is_undefined_table_error(exc):
-                    _rollback_if_owned(conn, store_connection.owned)
                     return None
                 raise
             finally:
@@ -232,7 +236,7 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(sql, (key, data, expires_at))
-                if store_connection.owned:
+                if store_connection.owned and not getattr(conn, "autocommit", False):
                     conn.commit()
             finally:
                 cur.close()
@@ -244,12 +248,12 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             conn = store_connection.connection
             cur = conn.cursor()
             try:
-                cur.execute(sql, (key,))
-                if store_connection.owned:
-                    conn.commit()
+                with _undefined_table_savepoint(cur, conn, owned=store_connection.owned):
+                    cur.execute(sql, (key,))
+                    if store_connection.owned and not getattr(conn, "autocommit", False):
+                        conn.commit()
             except Pg8000Error as exc:
                 if _is_undefined_table_error(exc):
-                    _rollback_if_owned(conn, store_connection.owned)
                     return
                 raise
             finally:
@@ -262,12 +266,12 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             conn = store_connection.connection
             cur = conn.cursor()
             try:
-                cur.execute(sql)
-                if store_connection.owned:
-                    conn.commit()
+                with _undefined_table_savepoint(cur, conn, owned=store_connection.owned):
+                    cur.execute(sql)
+                    if store_connection.owned and not getattr(conn, "autocommit", False):
+                        conn.commit()
             except Pg8000Error as exc:
                 if _is_undefined_table_error(exc):
-                    _rollback_if_owned(conn, store_connection.owned)
                     return
                 raise
             finally:
@@ -285,11 +289,11 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             conn = store_connection.connection
             cur = conn.cursor()
             try:
-                cur.execute(sql, (key,))
-                return cur.fetchone() is not None
+                with _undefined_table_savepoint(cur, conn, owned=store_connection.owned):
+                    cur.execute(sql, (key,))
+                    return cur.fetchone() is not None
             except Pg8000Error as exc:
                 if _is_undefined_table_error(exc):
-                    _rollback_if_owned(conn, store_connection.owned)
                     return False
                 raise
             finally:
@@ -305,11 +309,11 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             conn = store_connection.connection
             cur = conn.cursor()
             try:
-                cur.execute(sql, (key,))
-                row = cur.fetchone()
+                with _undefined_table_savepoint(cur, conn, owned=store_connection.owned):
+                    cur.execute(sql, (key,))
+                    row = cur.fetchone()
             except Pg8000Error as exc:
                 if _is_undefined_table_error(exc):
-                    _rollback_if_owned(conn, store_connection.owned)
                     return None
                 raise
             finally:
@@ -335,13 +339,13 @@ class Pg8000Store(BaseSQLSpecStore["Pg8000Config"]):
             conn = store_connection.connection
             cur = conn.cursor()
             try:
-                cur.execute(sql)
-                count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-                if store_connection.owned:
-                    conn.commit()
+                with _undefined_table_savepoint(cur, conn, owned=store_connection.owned):
+                    cur.execute(sql)
+                    count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                    if store_connection.owned and not getattr(conn, "autocommit", False):
+                        conn.commit()
             except Pg8000Error as exc:
                 if _is_undefined_table_error(exc):
-                    _rollback_if_owned(conn, store_connection.owned)
                     return 0
                 raise
             finally:
@@ -367,3 +371,35 @@ def _rollback_if_owned(conn: Any, owned: bool) -> None:
     """Roll back a failed owned transaction when autocommit is disabled."""
     if owned and not getattr(conn, "autocommit", False):
         conn.rollback()
+
+
+@contextlib.contextmanager
+def _undefined_table_savepoint(cur: Any, conn: Any, *, owned: bool) -> "Iterator[None]":
+    """Guard 42P01-handled statements with a savepoint on borrowed active transactions.
+
+    Args:
+        cur: Active pg8000 cursor instance.
+        conn: Active pg8000 connection instance.
+        owned: Whether the store owns the connection lifecycle.
+
+    Yields:
+        Control to the 42P01-guarded database operation.
+    """
+    use_savepoint = (
+        not owned and not getattr(conn, "autocommit", False) and bool(getattr(conn, "_in_transaction", False))
+    )
+    if use_savepoint:
+        cur.execute(f"SAVEPOINT {_LITESTAR_SAVEPOINT_NAME}")
+    try:
+        yield
+    except Pg8000Error as exc:
+        if _is_undefined_table_error(exc):
+            if use_savepoint:
+                cur.execute(f"ROLLBACK TO SAVEPOINT {_LITESTAR_SAVEPOINT_NAME}")
+                cur.execute(f"RELEASE SAVEPOINT {_LITESTAR_SAVEPOINT_NAME}")
+            else:
+                _rollback_if_owned(conn, owned)
+        raise
+    else:
+        if use_savepoint:
+            cur.execute(f"RELEASE SAVEPOINT {_LITESTAR_SAVEPOINT_NAME}")

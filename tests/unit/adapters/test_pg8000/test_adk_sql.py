@@ -21,7 +21,6 @@ from sqlspec.adapters.pg8000.adk._sql import (
     events_query,
     events_table_ddl,
     format_ddl_identifier,
-    format_ddl_index_name,
     format_dml_identifier,
     is_undefined_table_error,
     memory_table_ddl,
@@ -128,7 +127,8 @@ def test_pg8000_adk_config_keys_and_extraction() -> None:
 def test_identifier_formatting(table_name: str, expected_ddl: str, expected_dml: str, expected_idx: str) -> None:
     assert format_ddl_identifier(table_name) == expected_ddl
     assert format_dml_identifier(table_name) == expected_dml
-    assert format_ddl_index_name(table_name, "app_user") == expected_idx
+    statements = postgres_session_index_statements(table_name)
+    assert statements[0] == f"CREATE INDEX IF NOT EXISTS {expected_idx} ON {expected_ddl}(app_name, user_id);"
 
 
 @pytest.mark.parametrize(

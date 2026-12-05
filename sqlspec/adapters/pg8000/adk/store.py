@@ -8,6 +8,7 @@ from sqlspec.adapters.pg8000.adk._sql import (
     Pg8000ADKConfig,
     adk_config_from,
     app_states_table_ddl,
+    atomic_write,
     decode_json_state,
     decode_postgres_vector,
     encode_jsonb,
@@ -137,16 +138,12 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
         row: Any = None
         resolved_app: dict[str, Any] | None = None
         resolved_user: dict[str, Any] | None = None
-        with self._config.provide_connection() as conn:
+        with self._config.provide_connection() as conn, atomic_write(conn):
             cur = conn.cursor()
             try:
                 row, resolved_app, resolved_user = self._execute_create_session(
                     cur, query, params, app_name, user_id, app_state_delta, user_state_delta
                 )
-                conn.commit()
-            except Exception:
-                rollback_if_needed(conn)
-                raise
             finally:
                 cur.close()
 
@@ -199,7 +196,7 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             try:
                 cur.execute(query, params)
                 row = cur.fetchone()
-                if should_touch:
+                if should_touch and not getattr(conn, "autocommit", False):
                     conn.commit()
             except Exception as exc:
                 rollback_if_needed(conn)
@@ -234,7 +231,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(query, (encode_jsonb(state), app_name, user_id, session_id))
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
             except Exception:
                 rollback_if_needed(conn)
                 raise
@@ -302,7 +300,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(query, (app_name, user_id, session_id))
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
             except Exception:
                 rollback_if_needed(conn)
                 raise
@@ -352,7 +351,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
                 cur.execute(query, params)
                 if not cur.rowcount or cur.rowcount <= 0:
                     _raise_session_not_found(session_id, app_name, user_id)
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
             except Exception:
                 rollback_if_needed(conn)
                 raise
@@ -410,7 +410,7 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
         """
         event_data_json = encode_jsonb(event_record["event_data"])
 
-        with self._config.provide_connection() as conn:
+        with self._config.provide_connection() as conn, atomic_write(conn):
             cur = conn.cursor()
             try:
                 row, merged_app, merged_user = self._execute_append_event_and_update_state(
@@ -426,10 +426,6 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
                     app_state_delta,
                     user_state_delta,
                 )
-                conn.commit()
-            except Exception:
-                rollback_if_needed(conn)
-                raise
             finally:
                 cur.close()
 
@@ -549,7 +545,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(query, (app_name, encode_jsonb(state)))
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
             except Exception:
                 rollback_if_needed(conn)
                 raise
@@ -571,7 +568,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(query, (app_name, user_id, encode_jsonb(state)))
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
             except Exception:
                 rollback_if_needed(conn)
                 raise
@@ -611,7 +609,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(query, (key, value))
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
             except Exception:
                 rollback_if_needed(conn)
                 raise
@@ -632,7 +631,8 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(query, params)
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
                 deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             except Exception as exc:
                 rollback_if_needed(conn)
@@ -658,12 +658,14 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
         resolved_app = (
             self._apply_app_state_delta(cur, app_name, app_state_delta)
             if app_state_delta
-            else self._select_app_state(cur, app_name)
+            else self._select_state(cur, table=self._app_state_table, key_columns=("app_name",), key_values=(app_name,))
         )
         resolved_user = (
             self._apply_user_state_delta(cur, app_name, user_id, user_state_delta)
             if user_state_delta
-            else self._select_user_state(cur, app_name, user_id)
+            else self._select_state(
+                cur, table=self._user_state_table, key_columns=("app_name", "user_id"), key_values=(app_name, user_id)
+            )
         )
         return row, resolved_app, resolved_user
 
@@ -702,14 +704,6 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
             self._apply_user_state_delta(cur, app_name, user_id, user_state_delta) if user_state_delta else None
         )
         return row, merged_app, merged_user
-
-    def _select_app_state(self, cur: Any, app_name: str) -> "dict[str, Any] | None":
-        return self._select_state(cur, table=self._app_state_table, key_columns=("app_name",), key_values=(app_name,))
-
-    def _select_user_state(self, cur: Any, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        return self._select_state(
-            cur, table=self._user_state_table, key_columns=("app_name", "user_id"), key_values=(app_name, user_id)
-        )
 
     def _select_state(
         self, cur: Any, *, table: str, key_columns: "tuple[str, ...]", key_values: "tuple[Any, ...]"

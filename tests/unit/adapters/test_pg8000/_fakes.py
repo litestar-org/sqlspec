@@ -1,5 +1,6 @@
 """Shared offline pg8000.dbapi test doubles for unit suites."""
 
+import io
 from collections import deque
 from collections.abc import Callable, Sequence
 from typing import Any, Self
@@ -14,6 +15,7 @@ from sqlspec.adapters.pg8000._typing import (
     Pg8000NotSupportedError,
     Pg8000OperationalError,
     Pg8000ProgrammingError,
+    pg8000_dbapi,
 )
 
 __all__ = ("FakePg8000Connection", "FakePg8000Cursor", "FakePg8000Module", "make_pg_database_error")
@@ -61,6 +63,7 @@ class FakePg8000Cursor:
         self.arraysize: int = 1
         self.closed: bool = False
         self.executed: list[tuple[str, Any, Any]] = []
+        self.wire_executed: list[tuple[str, Any, Any]] = []
         self.executemany_calls: list[tuple[str, list[Any]]] = []
         self._rows: list[tuple[Any, ...]] = []
         self._row_index: int = 0
@@ -82,9 +85,18 @@ class FakePg8000Cursor:
 
         if not self.connection._in_transaction and not self.connection.autocommit:
             self.connection._in_transaction = True
+            self.connection._transaction_status = b"T"
+
+        effective_args = () if args is None else args
+        if len(effective_args) == 0 and stream is None:
+            wire_sql, wire_args = operation, effective_args
+        else:
+            wire_sql, wire_args = pg8000_dbapi.convert_paramstyle("format", operation, effective_args)
 
         self.executed.append((operation, args, stream))
         self.connection.executed.append((operation, args, stream))
+        self.wire_executed.append((wire_sql, wire_args, stream))
+        self.connection.wire_executed.append((wire_sql, wire_args, stream))
 
         if stream is not None:
             self._handle_copy_stream(operation, stream)
@@ -96,6 +108,8 @@ class FakePg8000Cursor:
             outcome = self.connection._queued_results.popleft()
 
         if isinstance(outcome, BaseException):
+            if self.connection._in_transaction:
+                self.connection._transaction_status = b"E"
             raise outcome
 
         if outcome is None:
@@ -180,7 +194,9 @@ class FakePg8000Cursor:
             if chunks:
                 first = chunks[0]
                 payload: bytes | str = b"".join(chunks) if isinstance(first, bytes) else "".join(chunks)
-                self.connection.copy_in_payloads.append(payload)
+            else:
+                payload = "" if isinstance(stream, io.TextIOBase) else b""
+            self.connection.copy_in_payloads.append(payload)
 
 
 class FakePg8000Connection:
@@ -195,6 +211,7 @@ class FakePg8000Connection:
     ) -> None:
         self.autocommit: bool = autocommit
         self._in_transaction: bool = False
+        self._transaction_status: bytes = b"I"
         self._usock: object | None = object()
         self._sock: object | None = object()
         self.closed: bool = False
@@ -204,6 +221,8 @@ class FakePg8000Connection:
         self.cursor_calls: int = 0
         self.cursor_close_calls: int = 0
         self.executed: list[tuple[str, Any, Any]] = []
+        self.wire_executed: list[tuple[str, Any, Any]] = []
+        self.simple_executed: list[str] = []
         self.executemany_calls: list[tuple[str, list[Any]]] = []
         self.connect_kwargs: dict[str, Any] = dict(connect_kwargs) if connect_kwargs else {}
         self.pg_types: dict[int, Callable[..., Any]] = {}
@@ -226,6 +245,38 @@ class FakePg8000Connection:
         self.cursor_calls += 1
         return FakePg8000Cursor(self)
 
+    def execute_simple(self, statement: str) -> Any:
+        """Execute a simple-query statement directly on the connection."""
+        if self._usock is None:
+            msg = "connection is closed"
+            raise Pg8000InterfaceError(msg)
+        self.simple_executed.append(statement)
+        self.executed.append((statement, (), None))
+        self.wire_executed.append((statement, (), None))
+
+        outcome: Any = None
+        if self.execute_handler is not None:
+            outcome = self.execute_handler(statement, (), None)
+        elif self._queued_results:
+            outcome = self._queued_results.popleft()
+
+        if isinstance(outcome, BaseException):
+            if self._in_transaction:
+                self._transaction_status = b"E"
+            raise outcome
+
+        upper = statement.strip().upper()
+        if upper.startswith("BEGIN"):
+            self._in_transaction = True
+            self._transaction_status = b"T"
+        elif upper.startswith(("COMMIT", "ROLLBACK")):
+            self._in_transaction = False
+            self._transaction_status = b"I"
+        elif not self.autocommit and not self._in_transaction:
+            self._in_transaction = True
+            self._transaction_status = b"T"
+        return outcome
+
     def commit(self) -> None:
         """Commit the active transaction."""
         if self._usock is None:
@@ -235,6 +286,7 @@ class FakePg8000Connection:
             raise self.raise_on_commit
         self.commit_calls += 1
         self._in_transaction = False
+        self._transaction_status = b"I"
 
     def rollback(self) -> None:
         """Roll back the active transaction."""
@@ -245,6 +297,7 @@ class FakePg8000Connection:
             raise self.raise_on_rollback
         self.rollback_calls += 1
         self._in_transaction = False
+        self._transaction_status = b"I"
 
     def close(self) -> None:
         """Close the connection, raising InterfaceError on repeated calls."""
@@ -256,6 +309,7 @@ class FakePg8000Connection:
         self._sock = None
         self.closed = True
         self._in_transaction = False
+        self._transaction_status = b"I"
         if self.raise_on_close is not None:
             raise self.raise_on_close
 

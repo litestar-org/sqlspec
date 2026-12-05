@@ -96,20 +96,22 @@ def test_exception_handler_ignores_non_driver_exceptions() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sql", "args", "kwargs", "expected_wire_sql", "expected_params"),
+    ("sql", "args", "kwargs", "expected_cursor_sql", "expected_wire_sql", "expected_params"),
     [
         (
             "SELECT id, name FROM items WHERE name LIKE 'a%b' AND id = $1",
             (7,),
             {},
-            "SELECT id, name FROM items WHERE name LIKE 'a%%b' AND id = %s",
+            "SELECT id, name FROM items WHERE name LIKE 'a%b' AND id = %s",
+            "SELECT id, name FROM items WHERE name LIKE 'a%b' AND id = $1",
             [7],
         ),
         (
             "SELECT id, name FROM items WHERE name LIKE 'a%b' AND id = :item_id",
             (),
             {"item_id": 11},
-            "SELECT id, name FROM items WHERE name LIKE 'a%%b' AND id = %s",
+            "SELECT id, name FROM items WHERE name LIKE 'a%b' AND id = %s",
+            "SELECT id, name FROM items WHERE name LIKE 'a%b' AND id = $1",
             [11],
         ),
         (
@@ -117,21 +119,44 @@ def test_exception_handler_ignores_non_driver_exceptions() -> None:
             (13,),
             {},
             "SELECT id, name FROM items WHERE name LIKE 'a%%b' AND id = %s",
+            "SELECT id, name FROM items WHERE name LIKE 'a%%b' AND id = $1",
             [13],
+        ),
+        (
+            "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 % 3 FROM items WHERE id = $1 -- 50%\n/* 50% */",
+            (19,),
+            {},
+            "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 %% 3 FROM items WHERE id = %s -- 50%\n/* 50% */",
+            "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 % 3 FROM items WHERE id = $1 -- 50%\n/* 50% */",
+            [19],
+        ),
+        (
+            "SELECT 10 %% 3 FROM items WHERE id = %s",
+            (23,),
+            {},
+            "SELECT 10 %% 3 FROM items WHERE id = %s",
+            "SELECT 10 % 3 FROM items WHERE id = $1",
+            [23],
         ),
     ],
 )
 def test_dispatch_execute_select_escapes_literal_percent_and_captures_column_types(
-    sql: str, args: tuple[Any, ...], kwargs: dict[str, Any], expected_wire_sql: str, expected_params: list[Any]
+    sql: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    expected_cursor_sql: str,
+    expected_wire_sql: str,
+    expected_params: list[Any],
 ) -> None:
-    """Verify SELECT execution escapes literal percents, builds rows, and stores OID column_types."""
+    """Verify SELECT execution escapes bare percents outside literals, preserves quotes/comments, and sets column_types."""
     driver, conn = _make_driver()
     conn.queue_result(rows=[(7, "alpha_beta")], columns=[("id", 23), ("name", 25)], rowcount=1)
 
     result = driver.execute(sql, *args, **kwargs)
 
     assert len(conn.executed) == 1
-    assert conn.executed[0][0] == expected_wire_sql
+    assert conn.executed[0][0] == expected_cursor_sql
+    assert conn.wire_executed[0][0] == expected_wire_sql
     assert list(conn.executed[0][1]) == expected_params
     assert conn.executed[0][2] is None
     assert result.get_data() == [{"id": 7, "name": "alpha_beta"}]
@@ -186,29 +211,49 @@ def test_dispatch_execute_script_runs_statements_and_emits_observer_events() -> 
     conn.queue_result(rows=None, columns=None, rowcount=1)
     conn.queue_result(rows=None, columns=None, rowcount=2)
 
-    result = driver.execute_script("UPDATE items SET tag = '50%' WHERE id = $1; DELETE FROM items WHERE id = $1;", (5,))
+    result = driver.execute_script(
+        "UPDATE items SET tag = '50%', mod_val = 10 % 3 WHERE id = $1; DELETE FROM items WHERE id = $1;", (5,)
+    )
 
     assert result.total_statements == 2
     assert result.successful_statements == 2
     assert len(conn.executed) == 2
-    assert conn.executed[0][0] == "UPDATE items SET tag = '50%%' WHERE id = %s"
+    assert conn.executed[0][0] == "UPDATE items SET tag = '50%', mod_val = 10 %% 3 WHERE id = %s"
+    assert conn.wire_executed[0][0] == "UPDATE items SET tag = '50%', mod_val = 10 % 3 WHERE id = $1"
     assert len(events) >= 2
 
 
 def test_execute_cache_hit_falls_back_when_compiled_sql_has_literal_percent() -> None:
-    """Verify cached queries with literal percents fall back to percent-escaped execution."""
+    """Verify cached queries with percents fall back cleanly for both quoted literals and bare modulo operators."""
     driver, conn = _make_driver(enable_caching=True)
-    sql = "SELECT id FROM items WHERE note LIKE '100%ok' AND id = $1"
+    sql = "SELECT id, 10 % 3 FROM items WHERE note LIKE '100%ok' AND id = $1"
 
-    conn.queue_result(rows=[(1,)], columns=[("id", 23)], rowcount=1)
+    conn.queue_result(rows=[(1, 1)], columns=[("id", 23), ("mod_val", 23)], rowcount=1)
     first = driver.execute(sql, 1)
-    conn.queue_result(rows=[(2,)], columns=[("id", 23)], rowcount=1)
+    conn.queue_result(rows=[(2, 1)], columns=[("id", 23), ("mod_val", 23)], rowcount=1)
     second = driver.execute(sql, 2)
 
-    assert first.get_data() == [{"id": 1}]
-    assert second.get_data() == [{"id": 2}]
-    assert conn.executed[0][0] == "SELECT id FROM items WHERE note LIKE '100%%ok' AND id = %s"
-    assert conn.executed[1][0] == "SELECT id FROM items WHERE note LIKE '100%%ok' AND id = %s"
+    assert first.get_data() == [{"id": 1, "mod_val": 1}]
+    assert second.get_data() == [{"id": 2, "mod_val": 1}]
+    assert conn.executed[0][0] == "SELECT id, 10 %% 3 FROM items WHERE note LIKE '100%ok' AND id = %s"
+    assert conn.executed[1][0] == "SELECT id, 10 %% 3 FROM items WHERE note LIKE '100%ok' AND id = %s"
+    assert conn.wire_executed[0][0] == "SELECT id, 10 % 3 FROM items WHERE note LIKE '100%ok' AND id = $1"
+    assert conn.wire_executed[1][0] == "SELECT id, 10 % 3 FROM items WHERE note LIKE '100%ok' AND id = $1"
+
+
+def test_select_to_arrow_cached_empty_result_preserves_oid_schema() -> None:
+    """Verify cached zero-row select_to_arrow preserves PostgreSQL OID schema on cache hits."""
+    driver, conn = _make_driver(enable_caching=True)
+    sql = "SELECT id, name FROM items WHERE id = $1"
+
+    conn.queue_result(rows=[], columns=[("id", 23), ("name", 25)], rowcount=0)
+    first = driver.select_to_arrow(sql, 1)
+    conn.queue_result(rows=[], columns=[("id", 23), ("name", 25)], rowcount=0)
+    second = driver.select_to_arrow(sql, 2)
+
+    expected_schema = pa.schema([("id", pa.int32()), ("name", pa.string())])
+    assert cast("pa.Table", first.data).schema == expected_schema
+    assert cast("pa.Table", second.data).schema == expected_schema
 
 
 def test_execute_cache_hit_uses_fast_path_for_plain_queries() -> None:
@@ -237,10 +282,13 @@ def test_execute_cache_hit_uses_fast_path_for_plain_queries() -> None:
         (bytearray(b"3,gamma\n"), b"3,gamma\n"),
         (io.BytesIO(b"4,delta\n"), b"4,delta\n"),
         (io.StringIO("5,epsilon\n"), "5,epsilon\n"),
+        (None, b""),
+        ([], b""),
+        ((), b""),
     ],
 )
 def test_copy_from_stdin_streams_payloads(payload: Any, expected_captured: bytes | str) -> None:
-    """Verify COPY FROM STDIN forwards readable streams directly and wraps text/bytes in BytesIO."""
+    """Verify COPY FROM STDIN forwards readable streams directly and normalizes empty/buffer payloads."""
     driver, conn = _make_driver()
     conn.queue_result(rows=None, columns=None, rowcount=2)
 
@@ -255,6 +303,19 @@ def test_copy_from_stdin_streams_payloads(payload: Any, expected_captured: bytes
     assert stream_arg is not None
     if isinstance(payload, (io.BytesIO, io.StringIO)):
         assert stream_arg is payload
+
+
+def test_copy_stream_escapes_outside_percent_only() -> None:
+    """Verify COPY stream operations escape bare % tokens while preserving quoted percents."""
+    driver, conn = _make_driver()
+    conn.copy_out_chunks = [b"50%,1\n"]
+    conn.queue_result(rows=None, columns=None, rowcount=1)
+
+    result = driver.execute("COPY (SELECT '50%', 10 % 3) TO STDOUT WITH (FORMAT CSV)")
+
+    assert result.get_data() == [{"copy_output": "50%,1\n"}]
+    assert conn.executed[0][0] == "COPY (SELECT '50%', 10 %% 3) TO STDOUT WITH (FORMAT CSV)"
+    assert conn.wire_executed[0][0] == "COPY (SELECT '50%', 10 % 3) TO STDOUT WITH (FORMAT CSV)"
 
 
 def test_copy_to_stdout_collects_utf8_stream() -> None:
@@ -381,7 +442,8 @@ def test_transactions_and_savepoints_restore_autocommit(initial_autocommit: bool
     driver.begin()
     assert conn.autocommit is False
     assert conn._in_transaction is True
-    assert conn.executed[0][0] == "BEGIN"
+    assert conn.simple_executed == ["BEGIN"]
+    assert conn.cursor_calls == 0
 
     driver.begin()
     assert len(conn.executed) == 1
@@ -400,6 +462,87 @@ def test_transactions_and_savepoints_restore_autocommit(initial_autocommit: bool
         assert conn.rollback_calls == 1
     executed_sql = [entry[0] for entry in conn.executed]
     assert executed_sql == ["BEGIN", "SAVEPOINT sp1", "ROLLBACK TO SAVEPOINT sp1", "RELEASE SAVEPOINT sp1"]
+
+
+@pytest.mark.parametrize("already_tracked_active", [False, True])
+def test_begin_recovers_from_failed_transaction_status(already_tracked_active: bool) -> None:
+    """Verify begin() rolls back IN_FAILED_TRANSACTION (b'E') before starting a fresh transaction."""
+    conn = FakePg8000Connection(autocommit=True)
+    conn._in_transaction = True
+    conn._transaction_status = b"E"
+    driver, _ = _make_driver(conn)
+    driver._transaction_active = already_tracked_active
+    driver._restore_autocommit = already_tracked_active
+
+    driver.begin()
+
+    assert conn.rollback_calls == 1
+    assert conn.autocommit is False
+    assert conn._in_transaction is True
+    assert conn._transaction_status == b"T"
+    assert conn.simple_executed == ["BEGIN"]
+
+
+def test_begin_falls_back_to_cursor_when_execute_simple_is_absent() -> None:
+    """Verify begin() falls back to cursor.execute('BEGIN') for test doubles lacking execute_simple."""
+
+    class _MinimalCursor:
+        def __init__(self, owner: "_MinimalConn") -> None:
+            self._owner = owner
+
+        def execute(self, sql: str) -> None:
+            self._owner.executed.append(sql)
+            self._owner._in_transaction = True
+
+        def close(self) -> None:
+            return None
+
+    class _MinimalConn:
+        def __init__(self) -> None:
+            self.autocommit = False
+            self._in_transaction = False
+            self.executed: list[str] = []
+
+        def cursor(self) -> _MinimalCursor:
+            return _MinimalCursor(self)
+
+        def commit(self) -> None:
+            self._in_transaction = False
+
+        def rollback(self) -> None:
+            self._in_transaction = False
+
+    conn = _MinimalConn()
+    driver = Pg8000Driver(connection=cast("Pg8000Connection", conn), statement_config=default_statement_config)
+    driver.begin()
+    assert conn.executed == ["BEGIN"]
+
+
+@pytest.mark.parametrize(
+    ("enable_columnar", "pooler_mode", "expect_set_local"),
+    [
+        pytest.param(True, "transaction", True, id="columnar-transaction-mode"),
+        pytest.param(True, "statement", True, id="columnar-statement-mode"),
+        pytest.param(True, "session", False, id="columnar-session-mode"),
+        pytest.param(True, "auto", False, id="columnar-auto-mode"),
+        pytest.param(False, "transaction", False, id="disabled-transaction-mode"),
+    ],
+)
+def test_begin_emits_set_local_columnar_for_transaction_and_statement_poolers(
+    enable_columnar: bool, pooler_mode: str, expect_set_local: bool
+) -> None:
+    """Verify begin() emits SET LOCAL google_columnar_engine.enable_columnar_scan = 'on' under pooled modes."""
+    driver, conn = _make_driver(
+        driver_features={"enable_alloydb_columnar": enable_columnar, "pooler_mode": pooler_mode}
+    )
+
+    driver.begin()
+
+    expected_sql = "SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'"
+    if expect_set_local:
+        assert conn.simple_executed == ["BEGIN", expected_sql]
+    else:
+        assert conn.simple_executed == ["BEGIN"]
 
 
 def test_begin_restores_autocommit_and_maps_error_on_failure() -> None:

@@ -5,7 +5,6 @@ import datetime as dt
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal, Self, cast
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -73,6 +72,20 @@ class _RecordingConnection:
 
     def rollback(self) -> None:
         return None
+
+
+class _RecordingDriver:
+    """Fake sync driver recording execute_script and commit calls."""
+
+    def __init__(self) -> None:
+        self.scripts: list[str] = []
+        self.commit_calls = 0
+
+    def execute_script(self, script: str) -> None:
+        self.scripts.append(script)
+
+    def commit(self) -> None:
+        self.commit_calls += 1
 
 
 @pytest.mark.parametrize(
@@ -170,17 +183,17 @@ def test_adk_session_ddl_companions_and_drops_match(adk_ext: dict[str, Any]) -> 
     assert _normalized_list(psycopg_store._drop_tables_sql()) == _normalized_list(pg8000_store._drop_tables_sql())
     assert psycopg_store.downgrade_drops() == pg8000_store.downgrade_drops()
 
-    psycopg_driver = MagicMock()
-    pg8000_driver = MagicMock()
+    psycopg_driver = _RecordingDriver()
+    pg8000_driver = _RecordingDriver()
     psycopg_store.reconcile_companion_objects_sync(psycopg_driver)
     pg8000_store.reconcile_companion_objects_sync(pg8000_driver)
 
-    psycopg_companions = _normalized_list([str(call.args[0]) for call in psycopg_driver.execute_script.call_args_list])
-    pg8000_companions = _normalized_list([str(call.args[0]) for call in pg8000_driver.execute_script.call_args_list])
+    psycopg_companions = _normalized_list(psycopg_driver.scripts)
+    pg8000_companions = _normalized_list(pg8000_driver.scripts)
     assert psycopg_companions == pg8000_companions
     assert len(psycopg_companions) >= 5
-    assert psycopg_driver.commit.call_count == 0
-    assert pg8000_driver.commit.call_count == 0
+    assert psycopg_driver.commit_calls == 0
+    assert pg8000_driver.commit_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -208,17 +221,17 @@ def test_adk_memory_ddl_companions_and_drops_match(adk_ext: dict[str, Any]) -> N
     )
     assert psycopg_store.downgrade_drops() == pg8000_store.downgrade_drops()
 
-    psycopg_driver = MagicMock()
-    pg8000_driver = MagicMock()
+    psycopg_driver = _RecordingDriver()
+    pg8000_driver = _RecordingDriver()
     psycopg_store.reconcile_companion_objects_sync(psycopg_driver)
     pg8000_store.reconcile_companion_objects_sync(pg8000_driver)
 
-    psycopg_companions = _normalized_list([str(call.args[0]) for call in psycopg_driver.execute_script.call_args_list])
-    pg8000_companions = _normalized_list([str(call.args[0]) for call in pg8000_driver.execute_script.call_args_list])
+    psycopg_companions = _normalized_list(psycopg_driver.scripts)
+    pg8000_companions = _normalized_list(pg8000_driver.scripts)
     assert psycopg_companions == pg8000_companions
     assert len(psycopg_companions) >= 4
-    assert psycopg_driver.commit.call_count == 0
-    assert pg8000_driver.commit.call_count == 0
+    assert psycopg_driver.commit_calls == 0
+    assert pg8000_driver.commit_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -453,12 +466,14 @@ def test_adk_memory_search_query_parity(
 
     psycopg_cfg = PsycopgSyncConfig(extension_config={"adk": adk_ext})
     pg8000_cfg = Pg8000Config(extension_config={"adk": adk_ext})
+    psycopg_store = PsycopgSyncADKMemoryStore(psycopg_cfg)
+    pg8000_store = Pg8000ADKMemoryStore(pg8000_cfg)
     if adk_ext.get("enable_bm25"):
-        monkeypatch.setattr(psycopg_cfg, "_pg_textsearch_available", True)
-        monkeypatch.setattr(pg8000_cfg, "_pg_textsearch_available", True)
+        psycopg_store.finalize_reconcile_sync(_RecordingDriver())
+        pg8000_store.finalize_reconcile_sync(_RecordingDriver())
 
-    PsycopgSyncADKMemoryStore(psycopg_cfg).search_entries(**search_kwargs)
-    Pg8000ADKMemoryStore(pg8000_cfg).search_entries(**search_kwargs)
+    psycopg_store.search_entries(**search_kwargs)
+    pg8000_store.search_entries(**search_kwargs)
 
     assert len(psycopg_cursor.calls) == 1
     assert len(pg8000_cursor.calls) == 1

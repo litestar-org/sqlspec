@@ -436,46 +436,149 @@ async def test_delete_expired_rowcount_and_logging(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["set", "get_renew", "delete", "delete_all", "delete_expired"])
-async def test_owned_vs_borrowed_connection_commit_gating(operation: str) -> None:
+@pytest.mark.parametrize("is_borrowed", [pytest.param(False, id="owned"), pytest.param(True, id="borrowed")])
+async def test_owned_vs_borrowed_connection_commit_gating(operation: str, is_borrowed: bool) -> None:
     """Verify mutations commit on owned connections and defer commits on borrowed request sessions."""
-    owned_store, owned_conn = _make_store_and_connection()
-    borrowed_store, _unused_conn = _make_store_and_connection()
-    borrowed_conn = FakePg8000Connection()
-    borrowed_session = _BorrowedSyncSession(borrowed_conn)
+    target_store, owned_conn = _make_store_and_connection()
+    target_conn = FakePg8000Connection() if is_borrowed else owned_conn
+    borrowed_session = _BorrowedSyncSession(target_conn)
     future = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)
 
-    for target_store, target_conn, is_borrowed in [
-        (owned_store, owned_conn, False),
-        (borrowed_store, borrowed_conn, True),
-    ]:
-        if operation == "get_renew":
-            target_conn.queue_result(rows=[(b"payload", future)])
+    if operation == "get_renew":
+        target_conn.queue_result(rows=[(b"payload", future)])
+    elif operation == "delete_expired":
+        target_conn.queue_result(rows=[], rowcount=2)
+
+    async def _invoke(store_obj: Pg8000Store) -> None:
+        if operation == "set":
+            await store_obj.set("sess-1", b"val", expires_in=60)
+        elif operation == "get_renew":
+            assert await store_obj.get("sess-1", renew_for=60) == b"payload"
+        elif operation == "delete":
+            await store_obj.delete("sess-1")
+        elif operation == "delete_all":
+            await store_obj.delete_all()
         elif operation == "delete_expired":
-            target_conn.queue_result(rows=[], rowcount=2)
+            assert await store_obj.delete_expired() == 2
 
-        async def _invoke(store_obj: Pg8000Store) -> None:
-            if operation == "set":
-                await store_obj.set("sess-1", b"val", expires_in=60)
-            elif operation == "get_renew":
-                assert await store_obj.get("sess-1", renew_for=60) == b"payload"
-            elif operation == "delete":
-                await store_obj.delete("sess-1")
-            elif operation == "delete_all":
-                await store_obj.delete_all()
-            elif operation == "delete_expired":
-                assert await store_obj.delete_expired() == 2
-
-        if is_borrowed:
-            with request_session_scope():
-                publish_request_session(target_store.config, borrowed_session)
-                await _invoke(target_store)
-        else:
+    if is_borrowed:
+        with request_session_scope():
+            publish_request_session(target_store.config, borrowed_session)
             await _invoke(target_store)
+    else:
+        await _invoke(target_store)
 
-    assert owned_conn.commit_calls == 1
-    assert borrowed_conn.commit_calls == 0
-    assert owned_conn.cursor_calls == owned_conn.cursor_close_calls
-    assert borrowed_conn.cursor_calls == borrowed_conn.cursor_close_calls
+    assert target_conn.commit_calls == (0 if is_borrowed else 1)
+    assert target_conn.cursor_calls == target_conn.cursor_close_calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["set", "get_renew", "delete", "delete_all", "delete_expired"])
+async def test_owned_autocommit_connection_skips_commit(operation: str) -> None:
+    """Verify owned connections with autocommit=True do not send redundant COMMIT."""
+    store, conn = _make_store_and_connection(autocommit=True)
+    future = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)
+
+    if operation == "get_renew":
+        conn.queue_result(rows=[(b"payload", future)])
+    elif operation == "delete_expired":
+        conn.queue_result(rows=[], rowcount=2)
+
+    if operation == "set":
+        await store.set("sess-1", b"val", expires_in=60)
+    elif operation == "get_renew":
+        assert await store.get("sess-1", renew_for=60) == b"payload"
+    elif operation == "delete":
+        await store.delete("sess-1")
+    elif operation == "delete_all":
+        await store.delete_all()
+    elif operation == "delete_expired":
+        assert await store.delete_expired() == 2
+
+    assert conn.commit_calls == 0
+    assert conn.autocommit is True
+    assert conn.cursor_calls == conn.cursor_close_calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operation", "expected_result"),
+    [
+        pytest.param("get", None, id="get"),
+        pytest.param("delete", None, id="delete"),
+        pytest.param("delete_all", None, id="delete_all"),
+        pytest.param("exists", False, id="exists"),
+        pytest.param("expires_in", None, id="expires_in"),
+        pytest.param("delete_expired", 0, id="delete_expired"),
+    ],
+)
+async def test_borrowed_in_transaction_42p01_uses_savepoint_and_rollback_to_savepoint(
+    operation: str, expected_result: Any
+) -> None:
+    """Verify borrowed active transactions wrap 42P01-guarded queries in SAVEPOINT and roll back on 42P01."""
+    store, _unused = _make_store_and_connection()
+    err = make_pg_database_error(
+        "42P01", 'relation "litestar_session" does not exist', error_cls=Pg8000ProgrammingError
+    )
+
+    def _handler(sql: str, _args: Any, _stream: Any) -> Any:
+        if sql.startswith(("SAVEPOINT ", "ROLLBACK TO SAVEPOINT ", "RELEASE SAVEPOINT ")):
+            return None
+        return err
+
+    active_conn = FakePg8000Connection(autocommit=False, execute_handler=_handler)
+    active_conn._in_transaction = True
+    borrowed_session = _BorrowedSyncSession(active_conn)
+
+    with request_session_scope():
+        publish_request_session(store.config, borrowed_session)
+        if operation == "get":
+            result: Any = await store.get("sess-1", renew_for=30)
+        elif operation == "delete":
+            result = await store.delete("sess-1")
+        elif operation == "delete_all":
+            result = await store.delete_all()
+        elif operation == "exists":
+            result = await store.exists("sess-1")
+        elif operation == "expires_in":
+            result = await store.expires_in("sess-1")
+        else:
+            result = await store.delete_expired()
+
+    assert result == expected_result
+    executed_sql = [sql for sql, _, _ in active_conn.executed]
+    assert executed_sql[0] == "SAVEPOINT sqlspec_litestar_store"
+    assert executed_sql[-2:] == [
+        "ROLLBACK TO SAVEPOINT sqlspec_litestar_store",
+        "RELEASE SAVEPOINT sqlspec_litestar_store",
+    ]
+    assert active_conn.rollback_calls == 0
+    assert active_conn.commit_calls == 0
+    assert active_conn.cursor_calls == active_conn.cursor_close_calls == 1
+
+
+@pytest.mark.anyio
+async def test_borrowed_in_transaction_success_releases_savepoint() -> None:
+    """Verify borrowed active transactions release the savepoint cleanly when no 42P01 occurs."""
+    store, _unused = _make_store_and_connection()
+
+    def _handler(sql: str, _args: Any, _stream: Any) -> Any:
+        if sql.startswith(("SAVEPOINT ", "RELEASE SAVEPOINT ")):
+            return None
+        return ([(1,)], None, 1)
+
+    active_conn = FakePg8000Connection(autocommit=False, execute_handler=_handler)
+    active_conn._in_transaction = True
+    borrowed_session = _BorrowedSyncSession(active_conn)
+
+    with request_session_scope():
+        publish_request_session(store.config, borrowed_session)
+        assert await store.exists("sess-1") is True
+
+    executed_sql = [sql for sql, _, _ in active_conn.executed]
+    assert executed_sql[0] == "SAVEPOINT sqlspec_litestar_store"
+    assert executed_sql[-1] == "RELEASE SAVEPOINT sqlspec_litestar_store"
+    assert not any(sql.startswith("ROLLBACK TO SAVEPOINT") for sql in executed_sql)
 
 
 @pytest.mark.anyio

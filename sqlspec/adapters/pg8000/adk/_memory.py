@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from sqlspec.adapters.pg8000.adk._sql import (
+    atomic_write,
     decode_json_state,
     decode_postgres_vector,
     encode_jsonb,
@@ -67,7 +68,7 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
 
         with self._config.provide_session() as driver:
             if self._enable_bm25:
-                self._ensure_pg_textsearch_available()
+                self._ensure_pg_textsearch_available(self._config)
             driver.execute_script(self._memory_table_ddl())
             driver.commit()
 
@@ -175,20 +176,14 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             """
 
         inserted_count = 0
-        with self._config.provide_connection() as conn:
+        include_owner = bool(self._owner_id_column_name)
+        with self._config.provide_connection() as conn, atomic_write(conn):
             cur = conn.cursor()
             try:
                 for entry in entries:
-                    if self._owner_id_column_name:
-                        cur.execute(query, _build_insert_params_with_owner(entry, owner_id))
-                    else:
-                        cur.execute(query, _build_insert_params(entry))
+                    cur.execute(query, _build_insert_params(entry, include_owner=include_owner, owner_id=owner_id))
                     if cur.rowcount and cur.rowcount > 0:
                         inserted_count += cur.rowcount
-                conn.commit()
-            except Exception:
-                rollback_if_needed(conn)
-                raise
             finally:
                 cur.close()
 
@@ -278,7 +273,8 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(sql, params)
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
                 deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             except Exception:
                 rollback_if_needed(conn)
@@ -327,7 +323,8 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             cur = conn.cursor()
             try:
                 cur.execute(sql, tuple(params))
-                conn.commit()
+                if not getattr(conn, "autocommit", False):
+                    conn.commit()
                 deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             except Exception:
                 rollback_if_needed(conn)
@@ -353,18 +350,37 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         """Get PostgreSQL DROP TABLE SQL statements."""
         return [f"DROP TABLE IF EXISTS {format_ddl_identifier(self._memory_table)}"]
 
-    def _ensure_pg_textsearch_available(self) -> None:
-        ensure_fn = getattr(self._config, "_ensure_pg_textsearch_available", None)
+    def _ensure_pg_textsearch_available(self, config: "Pg8000Config | None" = None) -> None:
+        target_config = self._config if config is None else config
+        ensure_fn = getattr(target_config, "_ensure_pg_textsearch_available", None)
         if callable(ensure_fn):
             ensure_fn()
             return
-        driver_features = getattr(self._config, "driver_features", {})
+        driver_features = getattr(target_config, "driver_features", {})
         if isinstance(driver_features, Mapping) and is_postgres_extension_active(
             dict(driver_features), "pg_textsearch"
         ):
             return
         msg = "ADK memory enable_bm25 requires the pg_textsearch PostgreSQL extension"
         raise ImproperConfigurationError(msg)
+
+    def _execute_search(
+        self, sql: str, params: "tuple[Any, ...]", *, read: bool, require_pg_textsearch: bool = False
+    ) -> "list[StoredMemory]":
+        target_config = self._read_config if (read and self._read_config is not None) else self._config
+        with self._provide_replica_connection(primary=not read) as conn:
+            if require_pg_textsearch:
+                self._ensure_pg_textsearch_available(target_config)
+            cur = conn.cursor()
+            try:
+                cur.execute(sql, params)
+                rows = _rows_from_cursor(cur)
+            except Exception:
+                rollback_if_needed(conn)
+                raise
+            finally:
+                cur.close()
+        return [self._decode_row(row) for row in rows]
 
     def _search_entries_hybrid(
         self,
@@ -403,18 +419,7 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         """
         embedding_param = [float(v) for v in embedding]
         params = (embedding_param, *scope_params, candidate_limit, query, *scope_params, candidate_limit, limit)
-        with self._provide_replica_connection(primary=not read) as conn:
-            self._ensure_pg_textsearch_available()
-            cur = conn.cursor()
-            try:
-                cur.execute(sql, params)
-                rows = _rows_from_cursor(cur)
-            except Exception:
-                rollback_if_needed(conn)
-                raise
-            finally:
-                cur.close()
-        return _rows_to_records(rows)
+        return self._execute_search(sql, params, read=read, require_pg_textsearch=True)
 
     def _search_entries_vector(
         self,
@@ -436,17 +441,7 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         """
         embedding_param = [float(v) for v in embedding]
         params = (*scope_params, embedding_param, limit)
-        with self._provide_replica_connection(primary=not read) as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(sql, params)
-                rows = _rows_from_cursor(cur)
-            except Exception:
-                rollback_if_needed(conn)
-                raise
-            finally:
-                cur.close()
-        return _rows_to_records(rows)
+        return self._execute_search(sql, params, read=read)
 
     def _search_entries_fts(
         self,
@@ -471,17 +466,7 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             LIMIT %s
         """
         params = (query, *scope_params, query, limit)
-        with self._provide_replica_connection(primary=not read) as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(sql, params)
-                rows = _rows_from_cursor(cur)
-            except Exception:
-                rollback_if_needed(conn)
-                raise
-            finally:
-                cur.close()
-        return _rows_to_records(rows)
+        return self._execute_search(sql, params, read=read)
 
     def _search_entries_simple(
         self,
@@ -506,22 +491,30 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         """
         pattern = f"%{query}%"
         params = (*scope_params, pattern, limit)
-        with self._provide_replica_connection(primary=not read) as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(sql, params)
-                rows = _rows_from_cursor(cur)
-            except Exception:
-                rollback_if_needed(conn)
-                raise
-            finally:
-                cur.close()
-        return _rows_to_records(rows)
+        return self._execute_search(sql, params, read=read)
 
     @staticmethod
     def _decode_row(row: "Mapping[str, Any]") -> "StoredMemory":
         """Decode a single pg8000 row mapping into a ``StoredMemory`` record."""
-        return _decode_row(row)
+        raw_content = row["content_json"]
+        content_json = decode_json_state(raw_content) if isinstance(raw_content, str) else raw_content
+        raw_metadata = row["metadata_json"]
+        metadata_json = decode_json_state(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "app_name": row["app_name"],
+            "user_id": row["user_id"],
+            "scope": row.get("scope", "user"),
+            "event_id": row["event_id"],
+            "author": row["author"],
+            "timestamp": row["timestamp"],
+            "content_json": content_json,
+            "content_text": row["content_text"],
+            "metadata_json": metadata_json,
+            "inserted_at": row["inserted_at"],
+            "embedding": decode_postgres_vector(row.get("embedding")),
+        }
 
 
 def _rows_from_cursor(cur: Any) -> "list[dict[str, Any]]":
@@ -538,10 +531,12 @@ def _rows_from_cursor(cur: Any) -> "list[dict[str, Any]]":
     return [dict(zip(columns, row, strict=False)) for row in rows]
 
 
-def _build_insert_params(entry: "StoredMemory") -> "tuple[object, ...]":
+def _build_insert_params(
+    entry: "StoredMemory", *, include_owner: bool = False, owner_id: Any = None
+) -> "tuple[object, ...]":
     raw_embedding = entry.get("embedding")
     embedding_val = [float(v) for v in raw_embedding] if raw_embedding is not None else None
-    return (
+    prefix: tuple[object, ...] = (
         entry["id"],
         entry["session_id"],
         entry["app_name"],
@@ -549,27 +544,11 @@ def _build_insert_params(entry: "StoredMemory") -> "tuple[object, ...]":
         entry.get("scope", "user"),
         entry["event_id"],
         entry.get("author"),
-        entry["timestamp"],
-        embedding_val,
-        encode_jsonb(entry["content_json"]),
-        entry["content_text"],
-        encode_jsonb(entry.get("metadata_json")),
-        entry["inserted_at"],
     )
-
-
-def _build_insert_params_with_owner(entry: "StoredMemory", owner_id: "object | None") -> "tuple[object, ...]":
-    raw_embedding = entry.get("embedding")
-    embedding_val = [float(v) for v in raw_embedding] if raw_embedding is not None else None
+    if include_owner:
+        prefix = (*prefix, owner_id)
     return (
-        entry["id"],
-        entry["session_id"],
-        entry["app_name"],
-        entry["user_id"],
-        entry.get("scope", "user"),
-        entry["event_id"],
-        entry.get("author"),
-        owner_id,
+        *prefix,
         entry["timestamp"],
         embedding_val,
         encode_jsonb(entry["content_json"]),
@@ -577,29 +556,3 @@ def _build_insert_params_with_owner(entry: "StoredMemory", owner_id: "object | N
         encode_jsonb(entry.get("metadata_json")),
         entry["inserted_at"],
     )
-
-
-def _decode_row(row: "Mapping[str, Any]") -> "StoredMemory":
-    raw_content = row["content_json"]
-    content_json = decode_json_state(raw_content) if isinstance(raw_content, str) else raw_content
-    raw_metadata = row["metadata_json"]
-    metadata_json = decode_json_state(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
-    return {
-        "id": row["id"],
-        "session_id": row["session_id"],
-        "app_name": row["app_name"],
-        "user_id": row["user_id"],
-        "scope": row.get("scope", "user"),
-        "event_id": row["event_id"],
-        "author": row["author"],
-        "timestamp": row["timestamp"],
-        "content_json": content_json,
-        "content_text": row["content_text"],
-        "metadata_json": metadata_json,
-        "inserted_at": row["inserted_at"],
-        "embedding": decode_postgres_vector(row.get("embedding")),
-    }
-
-
-def _rows_to_records(rows: "Sequence[Mapping[str, Any]]") -> "list[StoredMemory]":
-    return [_decode_row(row) for row in rows]

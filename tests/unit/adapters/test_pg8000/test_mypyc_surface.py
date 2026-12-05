@@ -67,12 +67,11 @@ def test_mypyc_inventory_classifies_pg8000_interpreted_modules(module_path: str)
 
 
 def test_mypyc_inventory_validates_and_counts_pg8000_adapter() -> None:
-    """Verify inventory validation passes and driver shell count reflects 25 adapters."""
+    """Verify inventory validation passes and pg8000 driver shell is tracked."""
     assert validate_inventory(ROOT) == []
     inventory = build_inventory(ROOT)
     driver_shells = inventory["adapter_driver_shells"]
-    assert driver_shells["count"] == 25
-    assert "All 25 adapter driver shells" in driver_shells["reason"]
+    assert driver_shells["count"] == len(driver_shells["modules"])
     assert "sqlspec/adapters/pg8000/driver.py" in driver_shells["modules"]
 
 

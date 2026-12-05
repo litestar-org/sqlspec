@@ -16,19 +16,19 @@ from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 
 if TYPE_CHECKING:
     import datetime as dt
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 __all__ = (
     "Pg8000ADKConfig",
     "adk_config_from",
     "app_states_table_ddl",
+    "atomic_write",
     "decode_json_state",
     "decode_postgres_vector",
     "encode_jsonb",
     "events_query",
     "events_table_ddl",
     "format_ddl_identifier",
-    "format_ddl_index_name",
     "format_dml_identifier",
     "is_undefined_table_error",
     "memory_table_ddl",
@@ -208,21 +208,6 @@ def format_dml_identifier(table_name: str) -> str:
     return ".".join(quote_identifier(part) for part in parts)
 
 
-def format_ddl_index_name(table_name: str, suffix: str) -> str:
-    """Format a safe companion index name derived from a potentially qualified table name.
-
-    Args:
-        table_name: Unqualified or schema-qualified PostgreSQL table name.
-        suffix: Index suffix describing the indexed columns or purpose.
-
-    Returns:
-        Index identifier formatted as ``idx_{slug}_{suffix}`` following PostgreSQL folding rules.
-    """
-    parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=False)
-    slug = "_".join(parts) if parts else table_name.replace(".", "_")
-    return _format_identifier_part(f"idx_{slug}_{suffix}")
-
-
 def encode_jsonb(value: Any) -> "str | None":
     """Serialize a Python value for binding into a PostgreSQL ``%s::jsonb`` parameter.
 
@@ -332,6 +317,34 @@ def rollback_if_needed(conn: Any) -> None:
     if callable(rollback):
         with contextlib.suppress(Exception):
             rollback()
+
+
+@contextlib.contextmanager
+def atomic_write(conn: Any) -> "Iterator[None]":
+    """Execute multi-statement writes atomically, temporarily suspending autocommit if enabled.
+
+    When ``conn.autocommit`` is ``True``, disables autocommit for the block, commits on
+    normal exit, rolls back on exception, and restores ``conn.autocommit = True`` on exit.
+    When ``conn.autocommit`` is ``False``, commits on normal exit and rolls back on exception.
+
+    Args:
+        conn: pg8000 connection instance or compatible test double.
+
+    Yields:
+        Control to the multi-statement write block inside the transaction.
+    """
+    was_autocommit = bool(getattr(conn, "autocommit", False))
+    if was_autocommit:
+        conn.autocommit = False
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        rollback_if_needed(conn)
+        raise
+    finally:
+        if was_autocommit:
+            conn.autocommit = True
 
 
 def adk_config_from(config: Any) -> Pg8000ADKConfig:
@@ -486,9 +499,9 @@ def postgres_session_index_statements(session_table: str) -> list[str]:
         List of ``CREATE INDEX IF NOT EXISTS`` statements.
     """
     session_sql = format_ddl_identifier(session_table)
-    idx_app_user = format_ddl_index_name(session_table, "app_user")
-    idx_update_time = format_ddl_index_name(session_table, "update_time")
-    idx_state = format_ddl_index_name(session_table, "state")
+    idx_app_user = _format_ddl_index_name(session_table, "app_user")
+    idx_update_time = _format_ddl_index_name(session_table, "update_time")
+    idx_state = _format_ddl_index_name(session_table, "state")
     return [
         f"CREATE INDEX IF NOT EXISTS {idx_app_user} ON {session_sql}(app_name, user_id);",
         f"CREATE INDEX IF NOT EXISTS {idx_update_time} ON {session_sql}(update_time DESC);",
@@ -508,15 +521,15 @@ def postgres_event_index_statements(adk_config: Pg8000ADKConfig, events_table: s
     """
     _, covering_columns = _postgres_event_ddl_options(adk_config)
     events_sql = format_ddl_identifier(events_table)
-    idx_session = format_ddl_index_name(events_table, "session")
-    idx_app_timestamp = format_ddl_index_name(events_table, "app_timestamp")
+    idx_session = _format_ddl_index_name(events_table, "session")
+    idx_app_timestamp = _format_ddl_index_name(events_table, "app_timestamp")
     indexes = [
         f"CREATE INDEX IF NOT EXISTS {idx_session} ON {events_sql}(session_id, timestamp ASC){covering_columns};",
         f"CREATE INDEX IF NOT EXISTS {idx_app_timestamp} ON {events_sql}(app_name, timestamp ASC);",
     ]
     if adk_config.get("enable_event_generated_columns", False):
-        idx_author_gc = format_ddl_index_name(events_table, "author_gc")
-        idx_node_path_gc = format_ddl_index_name(events_table, "node_path_gc")
+        idx_author_gc = _format_ddl_index_name(events_table, "author_gc")
+        idx_node_path_gc = _format_ddl_index_name(events_table, "node_path_gc")
         indexes.extend([
             f"CREATE INDEX IF NOT EXISTS {idx_author_gc} ON {events_sql}(session_id, author_gc, timestamp ASC);",
             f"CREATE INDEX IF NOT EXISTS {idx_node_path_gc} ON {events_sql}(session_id, node_path_gc, timestamp ASC);",
@@ -550,9 +563,9 @@ def postgres_memory_index_statements(
             or ``scann_quantizer`` is invalid.
     """
     memory_sql = format_ddl_identifier(memory_table)
-    idx_app_scope = format_ddl_index_name(memory_table, "app_scope_user_time")
-    idx_scope = format_ddl_index_name(memory_table, "scope")
-    idx_session = format_ddl_index_name(memory_table, "session")
+    idx_app_scope = _format_ddl_index_name(memory_table, "app_scope_user_time")
+    idx_scope = _format_ddl_index_name(memory_table, "scope")
+    idx_session = _format_ddl_index_name(memory_table, "session")
     indexes: list[str] = [
         f"CREATE INDEX IF NOT EXISTS {idx_app_scope} ON {memory_sql}(app_name, scope, user_id, timestamp DESC);",
         f"CREATE INDEX IF NOT EXISTS {idx_scope} ON {memory_sql}(app_name, scope);",
@@ -560,13 +573,13 @@ def postgres_memory_index_statements(
     ]
 
     if use_fts:
-        idx_fts = format_ddl_index_name(memory_table, "fts")
+        idx_fts = _format_ddl_index_name(memory_table, "fts")
         indexes.append(
             f"CREATE INDEX IF NOT EXISTS {idx_fts} ON {memory_sql} USING GIN (to_tsvector('english', content_text));"
         )
 
     if enable_bm25:
-        idx_bm25 = format_ddl_index_name(memory_table, "bm25")
+        idx_bm25 = _format_ddl_index_name(memory_table, "bm25")
         indexes.append(
             f"CREATE INDEX IF NOT EXISTS {idx_bm25} ON {memory_sql} USING bm25 (content_text) WITH (text_config='english');"
         )
@@ -578,17 +591,17 @@ def postgres_memory_index_statements(
         if scann_quantizer not in {"SQ8", "FP32"}:
             msg = "extension_config['adk']['scann_quantizer'] must be 'SQ8' or 'FP32'"
             raise ImproperConfigurationError(msg)
-        idx_scann = format_ddl_index_name(memory_table, "scann")
+        idx_scann = _format_ddl_index_name(memory_table, "scann")
         indexes.append(
             f"CREATE INDEX IF NOT EXISTS {idx_scann} ON {memory_sql} USING scann (embedding) WITH (num_leaves = {scann_num_leaves}, quantizer = '{scann_quantizer}');"
         )
     elif vector_index_type == "ivfflat":
-        idx_ivfflat = format_ddl_index_name(memory_table, "ivfflat")
+        idx_ivfflat = _format_ddl_index_name(memory_table, "ivfflat")
         indexes.append(
             f"CREATE INDEX IF NOT EXISTS {idx_ivfflat} ON {memory_sql} USING ivfflat (embedding vector_cosine_ops);"
         )
     elif vector_index_type == "hnsw":
-        idx_hnsw = format_ddl_index_name(memory_table, "hnsw")
+        idx_hnsw = _format_ddl_index_name(memory_table, "hnsw")
         indexes.append(
             f"CREATE INDEX IF NOT EXISTS {idx_hnsw} ON {memory_sql} USING hnsw (embedding vector_cosine_ops);"
         )
@@ -797,6 +810,12 @@ def scope_where_clause(
     if scope_filter == "user":
         return "app_name = %s AND scope = 'user' AND user_id = %s", (app_name, user_id)
     return "app_name = %s AND scope = 'app'", (app_name,)
+
+
+def _format_ddl_index_name(table_name: str, suffix: str) -> str:
+    parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=False)
+    slug = "_".join(parts) if parts else table_name.replace(".", "_")
+    return _format_identifier_part(f"idx_{slug}_{suffix}")
 
 
 def _format_identifier_part(part: str) -> str:

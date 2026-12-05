@@ -13,6 +13,7 @@ from sqlspec.adapters.pg8000.adk import Pg8000ADKConfig, Pg8000ADKMemoryStore, P
 from sqlspec.adapters.pg8000.adk import __all__ as adk_pkg_all
 from sqlspec.adapters.pg8000.adk import store as adk_store_module
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions.adk import store as adk_base_store
 from sqlspec.extensions.adk._config_utils import resolve_adk_config, resolve_adk_store_class
 from tests.unit.adapters.test_pg8000._fakes import FakePg8000Connection, make_pg_database_error
 
@@ -166,12 +167,32 @@ def test_create_tables_runs_five_ddl_scripts_and_commits() -> None:
 def test_create_tables_delegates_to_reconcile_when_create_schema_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     config, _, fake_driver = _make_config(adk_config={"create_schema": False})
     store = Pg8000ADKStore(config)
-    reconcile_calls: list[Pg8000ADKStore] = []
-    monkeypatch.setattr(Pg8000ADKStore, "reconcile_schema", lambda self: reconcile_calls.append(self))
+    reconcile_calls: list[tuple[Any, list[str], bool, bool, bool]] = []
+
+    def _fake_ensure_schema_sync(
+        driver: Any, targets: Any, *, manage_schema: bool, create_schema: bool, assume_existing: bool
+    ) -> None:
+        reconcile_calls.append((
+            driver,
+            [target.table_name for target in targets],
+            manage_schema,
+            create_schema,
+            assume_existing,
+        ))
+
+    monkeypatch.setattr(adk_base_store, "ensure_schema_sync", _fake_ensure_schema_sync)
 
     store.create_tables()
 
-    assert reconcile_calls == [store]
+    assert reconcile_calls == [
+        (
+            fake_driver,
+            ["adk_session", "adk_event", "adk_app_state", "adk_user_state", "adk_internal_metadata"],
+            True,
+            False,
+            False,
+        )
+    ]
     assert fake_driver.scripts == []
     assert fake_driver.commit_calls == 0
 
@@ -598,3 +619,90 @@ def test_undefined_table_42p01_recovers_and_non_42p01_propagates(action: Any, ex
         action(store)
     assert fake_conn.rollback_calls == 2
     assert fake_conn.cursor_close_calls == 2
+
+
+@pytest.mark.parametrize("operation", ["create_session", "append_event_and_update_state"])
+def test_multi_statement_autocommit_atomic_commit_and_rollback(operation: str) -> None:
+    observed_autocommit: list[bool] = []
+    call_index = 0
+
+    def _success_handler(op: str, _args: Any, _stream: Any) -> Any:
+        nonlocal call_index
+        call_index += 1
+        observed_autocommit.append(fake_conn.autocommit)
+        if call_index == 1:
+            return ([_session_row(state='{"local": 1}')], None, 1)
+        return ([], None, 1)
+
+    fake_conn = FakePg8000Connection(autocommit=True, execute_handler=_success_handler)
+    config, _, _ = _make_config(conn=fake_conn)
+    store = Pg8000ADKStore(config)
+
+    if operation == "create_session":
+        session = store.create_session("sess-1", "app-1", "user-1", {"local": 1}, app_state_delta={"app:a": 1})
+    else:
+        session = store.append_event_and_update_state(
+            _sample_event(), "app-1", "user-1", "sess-1", {"local": 1}, app_state_delta={"app:a": 1}
+        )
+
+    assert session["state"] == {"local": 1, "app:a": 1}
+    assert observed_autocommit
+    assert all(flag is False for flag in observed_autocommit)
+    assert fake_conn.autocommit is True
+    assert fake_conn.commit_calls == 1
+    assert fake_conn.rollback_calls == 0
+
+    observed_autocommit.clear()
+    call_index = 0
+
+    def _fail_handler(op: str, _args: Any, _stream: Any) -> Any:
+        nonlocal call_index
+        call_index += 1
+        observed_autocommit.append(fake_conn.autocommit)
+        if call_index == 1:
+            return ([_session_row()], None, 1)
+        raise make_pg_database_error("23505", "conflict failure")
+
+    fake_conn.execute_handler = _fail_handler
+    with pytest.raises(Exception, match="conflict failure"):
+        if operation == "create_session":
+            store.create_session("sess-1", "app-1", "user-1", {"k": 1}, app_state_delta={"app:a": 1})
+        else:
+            store.append_event_and_update_state(
+                _sample_event(), "app-1", "user-1", "sess-1", {"k": 1}, app_state_delta={"app:a": 1}
+            )
+
+    assert all(flag is False for flag in observed_autocommit)
+    assert fake_conn.autocommit is True
+    assert fake_conn.commit_calls == 1
+    assert fake_conn.rollback_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("action", "queued_rows", "queued_rowcount"),
+    [
+        (lambda s: s.get_session("app-1", "user-1", "sess-1", renew_for=30), [_session_row()], -1),
+        (lambda s: s.update_session_state("app-1", "user-1", "sess-1", {"a": 1}), None, 1),
+        (lambda s: s.delete_session("app-1", "user-1", "sess-1"), None, 1),
+        (lambda s: s.append_event(_sample_event()), None, 1),
+        (lambda s: s.upsert_app_state("app-1", {"a": 1}), None, 1),
+        (lambda s: s.upsert_user_state("app-1", "user-1", {"u": 1}), None, 1),
+        (lambda s: s.set_metadata("k", "v"), None, 1),
+        (lambda s: s.delete_expired_events(dt.datetime(2026, 6, 1, tzinfo=dt.UTC)), None, 1),
+        (lambda s: s.delete_idle_sessions(dt.datetime(2026, 6, 1, tzinfo=dt.UTC)), None, 1),
+        (lambda s: s.delete_idle_user_states(dt.datetime(2026, 6, 1, tzinfo=dt.UTC)), None, 1),
+    ],
+)
+def test_single_statement_writes_skip_commit_when_autocommit_enabled(
+    action: Any, queued_rows: list[tuple[Any, ...]] | None, queued_rowcount: int
+) -> None:
+    fake_conn = FakePg8000Connection(autocommit=True)
+    fake_conn.queue_result(rows=queued_rows, rowcount=queued_rowcount)
+    config, _, _ = _make_config(conn=fake_conn)
+    store = Pg8000ADKStore(config)
+
+    action(store)
+
+    assert len(fake_conn.executed) == 1
+    assert fake_conn.commit_calls == 0
+    assert fake_conn.autocommit is True

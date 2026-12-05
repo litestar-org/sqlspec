@@ -1,10 +1,12 @@
 """Unit tests for pg8000 session-level RLS tenant strategy and fail-closed lease."""
 
+import threading
 from typing import Any, cast
 
 import pytest
 
 from sqlspec.adapters.pg8000._typing import Pg8000Connection
+from sqlspec.adapters.pg8000.pool import Pg8000ConnectionPool
 from sqlspec.adapters.pg8000.tenant import Pg8000RLSStrategy, Pg8000TenantLease, validate_pg8000_tenant_config
 from sqlspec.core.tenant import TenantLeaseState
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
@@ -85,7 +87,8 @@ class FakePg8000Pool:
             raise self.raise_on_release
         self.released.append(connection)
 
-    def discard(self, connection: FakePg8000Connection) -> None:
+    def discard(self, connection: FakePg8000Connection, *, raise_on_close_error: bool = False) -> None:
+        _ = raise_on_close_error
         if self.raise_on_discard is not None:
             raise self.raise_on_discard
         self.discarded.append(connection)
@@ -438,6 +441,59 @@ def test_tenant_lease_bypass_skips_rls_queries() -> None:
     assert connection.executed == []
     assert pool.released == [connection]
     assert pool.discarded == []
+
+
+def test_tenant_lease_quarantines_real_pool_when_connection_close_fails() -> None:
+    """Real Pg8000ConnectionPool propagates close error on invalidate, triggers pool.close() quarantine, and raises TenantCleanupError."""
+    connection, simulator = _make_guc_connection()
+    connection.raise_on_close = OSError("physical close failed")
+    bystander, _ = _make_guc_connection()
+
+    pool = Pg8000ConnectionPool(
+        {"host": "localhost"},
+        max_size=2,
+        health_check_interval=3600.0,
+        connection_factory=cast("Any", lambda: connection),
+    )
+
+    bystander_ready = threading.Event()
+    bystander_release = threading.Event()
+
+    def hold_bystander() -> None:
+        with pool._registry_lock:
+            pool._connection_registry.add(cast("Pg8000Connection", bystander))
+        bystander_ready.set()
+        bystander_release.wait(timeout=5.0)
+
+    thread = threading.Thread(target=hold_bystander)
+    thread.start()
+    bystander_ready.wait(timeout=5.0)
+
+    class _PoolConfig:
+        def provide_pool(self) -> Pg8000ConnectionPool:
+            return pool
+
+    generation_before = pool._generation
+
+    lease = Pg8000TenantLease(_PoolConfig(), Pg8000RLSStrategy())
+    try:
+        with TenantContext.scope("tenant-a"):
+            acquired = lease.acquire()
+        assert acquired is connection
+        assert pool.checked_out() == 1
+
+        simulator.corrupt_checkin = True
+        with pytest.raises(TenantCleanupError) as caught:
+            lease.release()
+
+        assert pool._generation == generation_before + 1
+        assert pool.checked_out() == 0
+        assert pool.size() == 0
+        assert bystander.closed is True
+        assert any("physical close failed" in note for note in caught.value.__notes__)
+    finally:
+        bystander_release.set()
+        thread.join(timeout=5.0)
 
 
 def _make_guc_connection(

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.adapters.pg8000._typing import Pg8000Connection, Pg8000InterfaceError, pg8000_dbapi
+from sqlspec.adapters.pg8000._typing import Pg8000Connection, pg8000_dbapi
 from sqlspec.exceptions import ConnectionTimeoutError, ImproperConfigurationError
 from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
@@ -280,14 +280,14 @@ class Pg8000ConnectionPool:
         try:
             if outermost:
                 if holder.closed or _is_connection_closed(connection):
-                    self._discard_checkout(connection, holder)
+                    self._close_holder_connection(holder)
                     return
 
                 if not _is_autocommit_enabled(connection):
                     try:
                         connection.rollback()
                     except BaseException:
-                        self._discard_checkout(connection, holder)
+                        self._close_holder_connection(holder)
                         raise
 
                 if self._reset_session_on_release:
@@ -305,7 +305,7 @@ class Pg8000ConnectionPool:
                         )
                         reset_done = False
                     if not reset_done:
-                        self._discard_checkout(connection, holder)
+                        self._close_holder_connection(holder)
         finally:
             with self._registry_lock:
                 self._checked_out = max(0, self._checked_out - 1)
@@ -313,11 +313,13 @@ class Pg8000ConnectionPool:
                 self._finish_detached_holder(holder)
                 self._release_permit(holder)
 
-    def discard(self, connection: Pg8000Connection) -> None:
+    def discard(self, connection: Pg8000Connection, *, raise_on_close_error: bool = False) -> None:
         """Detach and close a broken or poisoned connection instead of reusing it.
 
         Args:
             connection: Connection handle to remove from pool tracking and close.
+            raise_on_close_error: Re-raise exceptions raised while closing ``connection``
+                after registry cleanup, holder detachment, and permit release complete.
         """
         holder = self._holder_for_connection(connection)
         if holder is not None:
@@ -330,15 +332,17 @@ class Pg8000ConnectionPool:
             if depth > 0:
                 with self._registry_lock:
                     self._checked_out = max(0, self._checked_out - depth)
-            self._retire_connection(connection)
-            self._release_permit(holder)
+            try:
+                self._retire_connection(connection, raise_on_close_error=raise_on_close_error)
+            finally:
+                self._release_permit(holder)
             return
-        self._retire_connection(connection)
+        self._retire_connection(connection, raise_on_close_error=raise_on_close_error)
 
     def close(self) -> None:
         """Close every connection this pool opened, on any thread or task."""
         self._check_fork()
-        self._close_thread_connection()
+        self._close_holder_connection(self._current_holder())
         with self._registry_lock:
             orphaned = list(self._connection_registry)
             holders = list(self._connection_holders.values())
@@ -428,13 +432,6 @@ class Pg8000ConnectionPool:
                 connection.autocommit = original_autocommit
         self._initialize_connection(connection)
         return True
-
-    def _discard_checkout(self, connection: Pg8000Connection, holder: "_TaskConnectionHolder | None") -> None:
-        """Close a released connection that cannot be reused, detaching it from its holder."""
-        if holder is not None:
-            self._close_holder_connection(holder)
-        else:
-            self._retire_connection(connection)
 
     def _release_permit(self, holder: "_TaskConnectionHolder") -> None:
         if not holder.has_permit:
@@ -579,32 +576,16 @@ class Pg8000ConnectionPool:
         return True
 
     def _get_thread_connection(self, holder: "_TaskConnectionHolder") -> Pg8000Connection:
-        if (
-            holder.depth > 0
-            and holder.connection is not None
-            and not holder.closed
-            and not _is_connection_closed(holder.connection)
-        ):
+        if holder.depth > 0 and holder.connection is not None:
             holder.last_used = time.time()
             return holder.connection
 
         if holder.connection is None and not self._claim_idle_connection(holder):
-            holder.connection = self._create_connection(holder)
-            now = time.time()
-            holder.created_at = now
-            holder.last_used = now
-            holder.closed = False
-            return holder.connection
+            return self._replace_holder_connection(holder)
 
         connection = cast("Pg8000Connection", holder.connection)
         if holder.closed or _is_connection_closed(connection):
-            self._retire_connection(connection)
-            holder.connection = self._create_connection(holder)
-            now = time.time()
-            holder.created_at = now
-            holder.last_used = now
-            holder.closed = False
-            return holder.connection
+            return self._replace_holder_connection(holder)
 
         now = time.time()
         if self._recycle_seconds > 0 and now - holder.created_at > self._recycle_seconds:
@@ -618,13 +599,7 @@ class Pg8000ConnectionPool:
                 recycle_seconds=self._recycle_seconds,
                 reason="exceeded_recycle_time",
             )
-            self._retire_connection(connection)
-            holder.connection = self._create_connection(holder)
-            now = time.time()
-            holder.created_at = now
-            holder.last_used = now
-            holder.closed = False
-            return holder.connection
+            return self._replace_holder_connection(holder)
 
         idle_time = now - holder.last_used
         if idle_time > self._health_check_interval and not self._is_connection_alive(connection):
@@ -638,16 +613,28 @@ class Pg8000ConnectionPool:
                 idle_seconds=round(idle_time, 1),
                 reason="failed_health_check",
             )
-            self._retire_connection(connection)
-            holder.connection = self._create_connection(holder)
-            now = time.time()
-            holder.created_at = now
-            holder.closed = False
+            return self._replace_holder_connection(holder)
 
         holder.last_used = time.time()
-        return cast("Pg8000Connection", holder.connection)
+        return connection
 
-    def _retire_connection(self, connection: Pg8000Connection) -> None:
+    def _replace_holder_connection(self, holder: "_TaskConnectionHolder") -> Pg8000Connection:
+        stale = holder.connection
+        holder.connection = None
+        holder.closed = False
+        holder.created_at = 0.0
+        holder.last_used = 0.0
+        if stale is not None:
+            self._retire_connection(stale)
+        connection = self._create_connection(holder)
+        now = time.time()
+        holder.connection = connection
+        holder.created_at = now
+        holder.last_used = now
+        holder.closed = False
+        return connection
+
+    def _retire_connection(self, connection: Pg8000Connection, *, raise_on_close_error: bool = False) -> None:
         """Close a pool-owned connection and drop it from all internal registries."""
         with self._registry_lock:
             self._connection_registry.discard(connection)
@@ -658,11 +645,7 @@ class Pg8000ConnectionPool:
                 self._idle_task_connections = [
                     entry for entry in self._idle_task_connections if entry[0] is not connection
                 ]
-        _safe_close(connection)
-
-    def _close_thread_connection(self) -> None:
-        """Close and detach the calling task's or thread's dedicated connection."""
-        self._close_holder_connection(self._current_holder())
+        _safe_close(connection, raise_on_error=raise_on_close_error)
 
     def _close_holder_connection(self, holder: "_TaskConnectionHolder") -> None:
         """Close and detach the connection owned by ``holder``."""
@@ -730,9 +713,12 @@ def _is_in_transaction(connection: Any) -> bool:
     return bool(getattr(connection, "_in_transaction", getattr(connection, "in_transaction", False)))
 
 
-def _safe_close(connection: Any) -> None:
-    """Close a connection at most once, suppressing pg8000 double-close InterfaceError."""
+def _safe_close(connection: Any, *, raise_on_error: bool = False) -> None:
+    """Close a connection at most once, suppressing close errors unless requested."""
     if _is_connection_closed(connection):
         return
-    with contextlib.suppress(Pg8000InterfaceError, Exception):
+    if raise_on_error:
+        connection.close()
+        return
+    with contextlib.suppress(Exception):
         connection.close()

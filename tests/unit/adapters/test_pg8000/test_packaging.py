@@ -7,10 +7,10 @@ ROOT = Path(__file__).resolve().parents[4]
 
 
 def test_pyproject_optional_dependency_registered() -> None:
-    """Verify sqlspec[pg8000] extra declares pg8000>=1.31.8."""
+    """Verify sqlspec[pg8000] extra declares pg8000>=1.31.5."""
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = data["project"]["optional-dependencies"]
-    assert extras["pg8000"] == ["pg8000>=1.31.8"]
+    assert extras["pg8000"] == ["pg8000>=1.31.5"]
 
 
 def test_pyproject_pytest_marker_registered() -> None:

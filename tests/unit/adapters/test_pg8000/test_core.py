@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
+import pg8000.dbapi
 import pytest
 
 from sqlspec.adapters.pg8000 import core as pg8000_core
@@ -281,13 +282,13 @@ def test_source_uses_pyformat(raw_sql: str, expected: bool) -> None:
             "SELECT * FROM t WHERE name LIKE 'a%b' AND id = %s",
             (1,),
             False,
-            "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
+            "SELECT * FROM t WHERE name LIKE 'a%b' AND id = %s",
         ),
         (
             "SELECT * FROM t WHERE name ILIKE '%bar%' AND id = %s",
             (1,),
             False,
-            "SELECT * FROM t WHERE name ILIKE '%%bar%%' AND id = %s",
+            "SELECT * FROM t WHERE name ILIKE '%bar%' AND id = %s",
         ),
         (
             "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
@@ -299,17 +300,45 @@ def test_source_uses_pyformat(raw_sql: str, expected: bool) -> None:
             "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
             (1,),
             False,
-            "SELECT * FROM t WHERE name LIKE 'a%%%%b' AND id = %s",
+            "SELECT * FROM t WHERE name LIKE 'a%%b' AND id = %s",
         ),
+        (
+            "SELECT '50%', E'50%', E'it\\'s 50%', $$50%$$, $tag$50%$tag$, \"col%\" WHERE id = %s -- 50%\n/* 50% */",
+            (1,),
+            False,
+            "SELECT '50%', E'50%', E'it\\'s 50%', $$50%$$, $tag$50%$tag$, \"col%\" WHERE id = %s -- 50%\n/* 50% */",
+        ),
+        (
+            "SELECT /* /* nested % */ 50% */ '50%', 10 % 3 WHERE id = %s",
+            (1,),
+            False,
+            "SELECT /* /* nested % */ 50% */ '50%', 10 %% 3 WHERE id = %s",
+        ),
+        ("SELECT 10 %% 3, 20 % 3 WHERE id = %s", (1,), True, "SELECT 10 %% 3, 20 %% 3 WHERE id = %s"),
+        ("SELECT 10 %% 3 WHERE id = %s", (1,), False, "SELECT 10 %%%% 3 WHERE id = %s"),
         ("SELECT * FROM t WHERE name LIKE 'a%b'", (), False, "SELECT * FROM t WHERE name LIKE 'a%b'"),
+        ("SELECT 10 % 3", (), False, "SELECT 10 % 3"),
         ("SELECT * FROM t WHERE id = %s", (1,), False, "SELECT * FROM t WHERE id = %s"),
     ],
 )
 def test_escape_literal_percent(sql: str, parameters: Any, preserve: bool, expected: str) -> None:
-    """Verify literal percent signs escape to %% while preserving %s placeholders."""
+    """Verify SQL-aware percent escaping preserves literals/comments and doubles bare % outside quotes."""
     validator = ParameterValidator()
     result = escape_literal_percent(sql, parameters, validator, preserve_percent_escapes=preserve)
     assert result == expected
+    if parameters:
+        wire_sql, _ = pg8000.dbapi.convert_paramstyle("format", result, parameters)
+        assert "$" in wire_sql
+
+
+def test_escape_literal_percent_force_for_empty_parameters() -> None:
+    """Verify force=True escapes unquoted % even when parameters are empty (COPY stream path)."""
+    validator = ParameterValidator()
+    sql = "COPY (SELECT '50%', 10 % 3) TO STDOUT"
+    escaped = escape_literal_percent(sql, (), validator, force=True)
+    assert escaped == "COPY (SELECT '50%', 10 %% 3) TO STDOUT"
+    wire_sql, _ = pg8000.dbapi.convert_paramstyle("format", escaped, ())
+    assert wire_sql == "COPY (SELECT '50%', 10 % 3) TO STDOUT"
 
 
 @pytest.mark.parametrize(
@@ -410,6 +439,22 @@ def test_execute_cache_hit_select() -> None:
     assert result.rows_affected == 2
     assert conn.cursor_calls == 1
     assert conn.cursor_close_calls == 1
+
+
+def test_execute_cache_hit_empty_select_attaches_column_types() -> None:
+    """Verify execute_cache_hit attaches OID column_types metadata for zero-row cached selects."""
+    conn = FakePg8000Connection()
+    conn.queue_result(rows=[], columns=[("id", 23), ("name", 25)], rowcount=0)
+    cached = _make_cached_query("SELECT id, name FROM users WHERE org_id = %s", param_count=1)
+
+    result = execute_cache_hit(
+        conn, "SELECT id, name FROM users WHERE org_id = $1", (10,), cached, default_statement_config, None
+    )
+
+    assert isinstance(result, SQLResult)
+    assert result.data == []
+    assert result.column_names == ["id", "name"]
+    assert result.get_metadata("column_types") == {"id": "int32", "name": "string"}
 
 
 def test_execute_cache_hit_dml() -> None:

@@ -530,17 +530,18 @@ def test_dead_thread_connection_pruned_on_size(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.anyio
-async def test_asyncio_task_parking_cap_and_in_transaction_retirement(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_asyncio_task_parking_cap_and_in_transaction_retirement() -> None:
     """Finished task connections park up to 8 and reuse; in-transaction handles retire instead of parking."""
     created: list[FakePg8000Connection] = []
 
-    def make_conn(_self: Any) -> FakePg8000Connection:
+    def make_conn() -> FakePg8000Connection:
         conn = FakePg8000Connection(autocommit=True)
         created.append(conn)
         return conn
 
-    monkeypatch.setattr(Pg8000ConnectionPool, "new_connection", make_conn)
-    pool = Pg8000ConnectionPool({"host": "localhost"}, health_check_interval=3600.0)
+    pool = Pg8000ConnectionPool(
+        {"host": "localhost"}, health_check_interval=3600.0, connection_factory=cast("Any", make_conn)
+    )
 
     barrier = asyncio.Event()
     arrived = 0
@@ -645,4 +646,88 @@ async def test_parked_handle_outlives_finished_loop_thread(monkeypatch: pytest.M
 
     assert await asyncio.create_task(reuse()) is created[0]
     assert not created[0].closed
+    pool.close()
+
+
+def test_reentrant_mid_lease_closed_connection_preserves_permit_accounting() -> None:
+    """Nested acquire on a closed mid-lease connection returns it until outer release retires and frees permit."""
+    created: list[FakePg8000Connection] = []
+
+    def make_conn() -> FakePg8000Connection:
+        conn = FakePg8000Connection(autocommit=True)
+        created.append(conn)
+        return conn
+
+    pool = Pg8000ConnectionPool(
+        {"host": "localhost"},
+        max_size=1,
+        acquire_timeout=0.05,
+        health_check_interval=3600.0,
+        connection_factory=cast("Any", make_conn),
+    )
+
+    outer = cast("FakePg8000Connection", pool.acquire())
+    assert pool.checked_out() == 1
+    outer.close()
+
+    inner = cast("FakePg8000Connection", pool.acquire())
+    assert inner is outer
+    assert len(created) == 1
+    assert pool.checked_out() == 2
+
+    pool.release(cast("Any", inner))
+    assert pool.checked_out() == 1
+    assert pool.size() == 1
+
+    pool.release(cast("Any", outer))
+    assert outer.closed is True
+    assert pool.checked_out() == 0
+    assert pool.size() == 0
+
+    replacement = cast("FakePg8000Connection", pool.acquire())
+    assert replacement is not outer
+    assert len(created) == 2
+    pool.release(cast("Any", replacement))
+    pool.close()
+
+
+def test_replace_holder_clears_connection_before_create_failure() -> None:
+    """Failed _create_connection during replacement leaves holder.connection as None and frees permit."""
+    created: list[FakePg8000Connection] = []
+    should_fail = False
+
+    def make_conn() -> FakePg8000Connection:
+        if should_fail:
+            msg = "reconnect failed"
+            raise OSError(msg)
+        conn = FakePg8000Connection(autocommit=True)
+        created.append(conn)
+        return conn
+
+    pool = Pg8000ConnectionPool(
+        {"host": "localhost"},
+        max_size=1,
+        acquire_timeout=0.05,
+        health_check_interval=3600.0,
+        connection_factory=cast("Any", make_conn),
+    )
+
+    first = cast("FakePg8000Connection", pool.acquire())
+    pool.release(cast("Any", first))
+    first.close()
+    should_fail = True
+
+    with pytest.raises(OSError, match="reconnect failed"):
+        pool.acquire()
+
+    assert first.closed is True
+    assert pool._current_holder().connection is None
+    assert pool.size() == 0
+    assert pool.checked_out() == 0
+
+    should_fail = False
+    second = cast("FakePg8000Connection", pool.acquire())
+    assert second is not first
+    assert len(created) == 2
+    pool.release(cast("Any", second))
     pool.close()

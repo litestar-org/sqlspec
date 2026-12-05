@@ -13,6 +13,7 @@ pytest.importorskip("pg8000")
 from sqlspec.adapters.pg8000 import Pg8000Config
 from sqlspec.adapters.pg8000.adk._memory import Pg8000ADKMemoryStore
 from sqlspec.exceptions import ImproperConfigurationError, MigrationError, SQLSpecError
+from sqlspec.extensions.adk import store as adk_base_store
 from tests.unit.adapters.test_pg8000._fakes import FakePg8000Connection, make_pg_database_error
 
 if TYPE_CHECKING:
@@ -208,13 +209,23 @@ def test_disabled_memory_store_noops_and_errors() -> None:
 def test_create_tables_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     config, _, driver = _make_config(adk_config={"create_schema": False})
     store = Pg8000ADKMemoryStore(config)
-    reconcile_calls: list[bool] = []
-    monkeypatch.setattr(
-        Pg8000ADKMemoryStore, "reconcile_schema", lambda self, *, assume_existing=False: reconcile_calls.append(True)
-    )
+    reconcile_calls: list[tuple[Any, list[str], bool, bool, bool]] = []
+
+    def _fake_ensure_schema_sync(
+        target_driver: Any, targets: Any, *, manage_schema: bool, create_schema: bool, assume_existing: bool
+    ) -> None:
+        reconcile_calls.append((
+            target_driver,
+            [target.table_name for target in targets],
+            manage_schema,
+            create_schema,
+            assume_existing,
+        ))
+
+    monkeypatch.setattr(adk_base_store, "ensure_schema_sync", _fake_ensure_schema_sync)
 
     store.create_tables()
-    assert reconcile_calls == [True]
+    assert reconcile_calls == [(driver, ["adk_memory"], True, False, False)]
     assert driver.scripts == []
 
     config_ok, _, driver_ok = _make_config(adk_config={"enable_bm25": True}, pg_textsearch_available=True)
@@ -586,3 +597,69 @@ def test_decode_row_normalizes_json_and_vector() -> None:
     assert decoded["content_json"] == {"parts": [{"text": "decoded"}]}
     assert decoded["metadata_json"] == {"tag": "x"}
     assert decoded["embedding"] == [0.1, 0.2, 0.3]
+
+
+def test_insert_memory_entries_autocommit_atomic_commit_and_rollback() -> None:
+    observed_autocommit: list[bool] = []
+    call_index = 0
+
+    def _handler(_op: str, _args: Any, _stream: Any) -> Any:
+        nonlocal call_index
+        call_index += 1
+        observed_autocommit.append(conn.autocommit)
+        if call_index == 3:
+            raise RuntimeError("mid-batch failure")
+        return ([], None, 1)
+
+    conn = FakePg8000Connection(autocommit=True, execute_handler=_handler)
+    config, _, _ = _make_config(conn=conn)
+    store = Pg8000ADKMemoryStore(config)
+
+    inserted = store.insert_memory_entries([
+        _sample_entry(entry_id="mem-1", event_id="evt-1"),
+        _sample_entry(entry_id="mem-2", event_id="evt-2"),
+    ])
+    assert inserted == 2
+    assert observed_autocommit == [False, False]
+    assert conn.autocommit is True
+    assert conn.commit_calls == 1
+    assert conn.rollback_calls == 0
+
+    observed_autocommit.clear()
+    with pytest.raises(RuntimeError, match="mid-batch failure"):
+        store.insert_memory_entries([
+            _sample_entry(entry_id="mem-3", event_id="evt-3"),
+            _sample_entry(entry_id="mem-4", event_id="evt-4"),
+        ])
+    assert observed_autocommit == [False]
+    assert conn.autocommit is True
+    assert conn.commit_calls == 1
+    assert conn.rollback_calls == 1
+
+
+@pytest.mark.parametrize(
+    "action",
+    [lambda s: s.delete_entries_by_session("sess-1", "app-1", "user-1"), lambda s: s.delete_entries_older_than(7)],
+)
+def test_single_statement_memory_deletes_skip_commit_when_autocommit_enabled(action: Any) -> None:
+    config, conn, _ = _make_config(conn=FakePg8000Connection(autocommit=True))
+    conn.queue_result(rowcount=2)
+    store = Pg8000ADKMemoryStore(config)
+
+    assert action(store) == 2
+    assert conn.commit_calls == 0
+    assert conn.autocommit is True
+
+
+def test_search_entries_hybrid_uses_read_config_probe_when_primary_unprobed() -> None:
+    primary_config, primary_conn, _ = _make_config(adk_config={"enable_bm25": True}, pg_textsearch_available=None)
+    read_config, read_conn, _ = _make_config(adk_config={"enable_bm25": True}, pg_textsearch_available=True)
+    read_conn.queue_result(rows=[_sample_row_tuple()], columns=_MEMORY_COLUMNS, rowcount=1)
+
+    store = Pg8000ADKMemoryStore(primary_config, read_config=read_config)
+    results = store.search_entries("memory", "app-1", "user-1", embedding=[0.25, 0.5])
+
+    assert len(results) == 1
+    assert results[0]["id"] == "mem-1"
+    assert primary_conn.executed == []
+    assert len(read_conn.executed) == 1

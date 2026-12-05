@@ -20,6 +20,7 @@ from sqlspec.adapters.pg8000._typing import (
     Pg8000OperationalError,
     Pg8000ProgrammingError,
 )
+from sqlspec.adapters.pg8000.type_converter import resolve_column_types
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
@@ -223,6 +224,13 @@ _ALLOYDB_EXCEPTION_MODULES: Final[tuple[str, ...]] = (
 )
 _PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = ("ClosedConnectorError", "IPTypeNotFoundError")
 _VALID_POOLER_MODES: Final[frozenset[str]] = frozenset({"session", "transaction", "statement", "auto"})
+_SQL_OUTSIDE: Final[int] = 0
+_SQL_INSIDE_SQ: Final[int] = 1
+_SQL_INSIDE_QI: Final[int] = 2
+_SQL_INSIDE_ES: Final[int] = 3
+_SQL_INSIDE_CO: Final[int] = 4
+_SQL_INSIDE_DQ: Final[int] = 5
+_SQL_INSIDE_BQ: Final[int] = 6
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -385,12 +393,10 @@ def build_statement_config(
     """Construct the pg8000 statement configuration with optional JSON codecs."""
     serializer = json_serializer or to_json
     deserializer = json_deserializer or from_json
-    profile = driver_profile
-    parameter_config = _parameter_config(profile, serializer, deserializer)
     base_config = build_statement_config_from_profile(
-        profile, json_serializer=serializer, json_deserializer=deserializer
+        driver_profile, json_serializer=serializer, json_deserializer=deserializer
     )
-    return base_config.replace(parameter_config=parameter_config)
+    return base_config.replace(parameter_config=_parameter_config(base_config.parameter_config, serializer))
 
 
 def apply_driver_features(
@@ -441,7 +447,10 @@ def apply_driver_features(
             raise ImproperConfigurationError(msg)
         features["pooler_mode"] = "session" if normalized_mode == "auto" else normalized_mode
 
-    parameter_config = _parameter_config(driver_profile, serializer, deserializer)
+    base_config = build_statement_config_from_profile(
+        driver_profile, json_serializer=serializer, json_deserializer=deserializer
+    )
+    parameter_config = _parameter_config(base_config.parameter_config, serializer)
     statement_config = statement_config.replace(parameter_config=parameter_config)
 
     return statement_config, features
@@ -466,37 +475,86 @@ def source_uses_pyformat(raw_sql: str, validator: "ParameterValidator") -> bool:
 
 
 def escape_literal_percent(
-    sql: str, parameters: Any, validator: "ParameterValidator", *, preserve_percent_escapes: bool = False
+    sql: str,
+    parameters: Any,
+    validator: "ParameterValidator",
+    *,
+    preserve_percent_escapes: bool = False,
+    force: bool = False,
 ) -> str:
-    """Escape literal percent characters while preserving ``%s`` placeholder positions.
+    """Escape literal percent characters in unquoted SQL outside literals and comments.
+
+    Matches ``pg8000.dbapi.convert_paramstyle("format", ...)`` lexical states so
+    percent signs inside single-quoted strings, ``E'...'`` escaped strings,
+    dollar-quoted strings, double-quoted identifiers, line comments, and nested
+    block comments remain untouched while bare ``%`` tokens outside quotes and
+    comments are doubled to ``%%``.
 
     Args:
         sql: Compiled SQL text using ``%s`` placeholders.
-        parameters: Prepared parameters payload; no escaping happens without parameters.
-        validator: Parameter validator used to locate placeholders.
+        parameters: Prepared parameters payload; no escaping happens without parameters
+            unless ``force`` is ``True``.
+        validator: Parameter validator used to locate ``%s`` placeholders.
         preserve_percent_escapes: Keep existing ``%%`` escapes unchanged when caller SQL
             already used pyformat placeholders and escaped literal percents itself.
+        force: Escape literal percent tokens even when ``parameters`` is empty, used
+            for stream-based ``COPY`` calls where pg8000 still parses format tokens.
 
     Returns:
-        SQL text with literal percent characters escaped to ``%%``.
+        SQL text with unquoted literal percent characters escaped to ``%%``.
     """
-    if not parameters or "%" not in sql:
+    if (not parameters and not force) or "%" not in sql:
         return sql
     keep = {info.position for info in validator.extract_parameters(sql, dialect="postgres")}
     segments: list[str] = []
     copied = 0
-    index = sql.find("%")
-    while index != -1:
-        if preserve_percent_escapes and sql.startswith("%%", index):
-            index += 2
-        elif index in keep:
-            index += 1
-        else:
-            segments.append(sql[copied:index])
-            segments.append("%%")
-            index += 1
-            copied = index
-        index = sql.find("%", index)
+    state = _SQL_OUTSIDE
+    in_quote_escape = False
+    in_param_escape = False
+    dq_tags: list[str] = []
+    dq_tag: str | None = None
+    bq_depth = 0
+    prev_c: str | None = None
+    length = len(sql)
+
+    for index, char in enumerate(sql):
+        next_c = sql[index + 1] if index + 1 < length else None
+
+        if state == _SQL_OUTSIDE:
+            if char == "%":
+                if in_param_escape:
+                    in_param_escape = False
+                elif preserve_percent_escapes and next_c == "%":
+                    in_param_escape = True
+                elif index not in keep:
+                    segments.append(sql[copied:index])
+                    segments.append("%%")
+                    copied = index + 1
+            else:
+                state = _enter_sql_state(char, prev_c)
+                if state == _SQL_INSIDE_BQ:
+                    bq_depth = 1
+                elif state == _SQL_INSIDE_DQ:
+                    dq_tags = []
+                    dq_tag = ""
+        elif state == _SQL_INSIDE_SQ:
+            state, in_quote_escape = _advance_single_quote(char, next_c, in_quote_escape)
+        elif state == _SQL_INSIDE_QI:
+            if char == '"':
+                state = _SQL_OUTSIDE
+        elif state == _SQL_INSIDE_ES:
+            state, in_quote_escape = _advance_escaped_quote(char, in_quote_escape)
+        elif state == _SQL_INSIDE_DQ:
+            exited, dq_tag = _advance_dollar_quote(char, dq_tags, dq_tag)
+            if exited:
+                state = _SQL_OUTSIDE
+        elif state == _SQL_INSIDE_BQ:
+            state, bq_depth = _advance_block_comment(char, prev_c, bq_depth)
+        elif state == _SQL_INSIDE_CO and char == "\n":
+            state = _SQL_OUTSIDE
+
+        prev_c = char
+
     if not segments:
         return sql
     segments.append(sql[copied:])
@@ -612,8 +670,9 @@ def execute_cache_hit(
             return DMLResult(cached.operation_type, resolve_rowcount(cursor))
         fetched = cursor.fetchall()
         data: list[Any] = fetched or []
-        column_names = _extract_column_names(cursor.description)
-        return SQLResult.create_cached_select(
+        description = cursor.description
+        column_names = _extract_column_names(description)
+        result = SQLResult.create_cached_select(
             sql,
             statement_config,
             cached.processed_state,
@@ -625,10 +684,16 @@ def execute_cache_hit(
             resolve_row_format(data),
             None,
         )
+        if not data:
+            column_types = resolve_column_types(description)
+            if column_types:
+                result.set_metadata("column_types", column_types)
     except PG8000_DRIVER_ERRORS as exc:
         mapped_error = create_mapped_exception(exc)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
+    else:
+        return result
     finally:
         if cursor is not None:
             with contextlib.suppress(Exception):
@@ -988,6 +1053,59 @@ def calculate_connector_backoff_seconds(attempt: int, base_delay_seconds: float,
     return _SYSTEM_RANDOM.uniform(capped / 2.0, capped)
 
 
+def _enter_sql_state(char: str, prev_c: str | None) -> int:
+    if char == "'":
+        return _SQL_INSIDE_ES if prev_c is not None and prev_c in "Ee" else _SQL_INSIDE_SQ
+    if char == '"':
+        return _SQL_INSIDE_QI
+    if char == "-" and prev_c == "-":
+        return _SQL_INSIDE_CO
+    if char == "*" and prev_c == "/":
+        return _SQL_INSIDE_BQ
+    if char == "$":
+        return _SQL_INSIDE_DQ
+    return _SQL_OUTSIDE
+
+
+def _advance_single_quote(char: str, next_c: str | None, in_quote_escape: bool) -> "tuple[int, bool]":
+    if char == "'":
+        if in_quote_escape:
+            return _SQL_INSIDE_SQ, False
+        if next_c == "'":
+            return _SQL_INSIDE_SQ, True
+        return _SQL_OUTSIDE, False
+    return _SQL_INSIDE_SQ, in_quote_escape
+
+
+def _advance_escaped_quote(char: str, in_quote_escape: bool) -> "tuple[int, bool]":
+    if in_quote_escape:
+        return _SQL_INSIDE_ES, False
+    next_escape = char == "\\"
+    next_state = _SQL_OUTSIDE if char == "'" else _SQL_INSIDE_ES
+    return next_state, next_escape
+
+
+def _advance_dollar_quote(char: str, dq_tags: "list[str]", dq_tag: str | None) -> "tuple[bool, str | None]":
+    if char != "$":
+        return False, dq_tag + char if dq_tag is not None else None
+    if dq_tag is None:
+        return False, ""
+    if dq_tag in dq_tags:
+        del dq_tags[dq_tags.index(dq_tag) :]
+        return not dq_tags, None
+    dq_tags.append(dq_tag)
+    return False, None
+
+
+def _advance_block_comment(char: str, prev_c: str | None, bq_depth: int) -> "tuple[int, int]":
+    if char == "/" and prev_c == "*":
+        next_depth = bq_depth - 1
+        return (_SQL_OUTSIDE if next_depth == 0 else _SQL_INSIDE_BQ), next_depth
+    if char == "*" and prev_c == "/":
+        return _SQL_INSIDE_BQ, bq_depth + 1
+    return _SQL_INSIDE_BQ, bq_depth
+
+
 def _parse_dsn_timeout(param_name: str, raw_value: str) -> float:
     try:
         timeout = float(raw_value)
@@ -1174,12 +1292,8 @@ def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
 
 
 def _parameter_config(
-    profile: "DriverParameterProfile", serializer: "Callable[[Any], str]", deserializer: "Callable[[str], Any]"
+    base_config: "ParameterStyleConfig", serializer: "Callable[[Any], str]"
 ) -> "ParameterStyleConfig":
-    base_config = build_statement_config_from_profile(
-        profile, json_serializer=serializer, json_deserializer=deserializer
-    ).parameter_config
-
     updated_type_map = dict(base_config.type_coercion_map)
     updated_type_map[list] = build_json_list_converter(serializer)
     updated_type_map[tuple] = build_json_tuple_converter(serializer)

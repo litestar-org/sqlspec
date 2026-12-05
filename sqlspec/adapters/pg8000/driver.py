@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sized
 from contextlib import suppress
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -205,15 +205,12 @@ class Pg8000Driver(SyncDriverAdapterBase):
         last_cursor = cursor
         runtime = self._observability
         has_observers = runtime is not None and runtime.has_statement_observers
+        validator = self.statement_config.parameter_validator
+        preserve_percent_escapes = source_uses_pyformat(statement.raw_sql, validator)
 
         for idx, stmt in enumerate(statements):
             stmt_sql = escape_literal_percent(
-                stmt,
-                prepared_parameters,
-                self.statement_config.parameter_validator,
-                preserve_percent_escapes=source_uses_pyformat(
-                    statement.raw_sql, self.statement_config.parameter_validator
-                ),
+                stmt, prepared_parameters, validator, preserve_percent_escapes=preserve_percent_escapes
             )
             stmt_started = perf_counter() if has_observers else 0.0
             self._pending_statement_profile = None
@@ -260,10 +257,20 @@ class Pg8000Driver(SyncDriverAdapterBase):
             copy_data = copy_data[0]
 
         if is_copy_from_operation(operation_type) and _COPY_FROM_STDIN_RE.search(sql) is not None:
+            validator = self.statement_config.parameter_validator
+            sql = escape_literal_percent(
+                sql,
+                None,
+                validator,
+                preserve_percent_escapes=source_uses_pyformat(statement.raw_sql, validator),
+                force=True,
+            )
             if is_readable(copy_data):
                 cursor.execute(sql, stream=copy_data)
             else:
-                if isinstance(copy_data, bytes):
+                if copy_data is None or (isinstance(copy_data, (list, tuple)) and not copy_data):
+                    payload = b""
+                elif isinstance(copy_data, bytes):
                     payload = copy_data
                 elif isinstance(copy_data, (bytearray, memoryview)):
                     payload = bytes(copy_data)
@@ -271,7 +278,8 @@ class Pg8000Driver(SyncDriverAdapterBase):
                     payload = copy_data.encode("utf-8")
                 else:
                     payload = str(copy_data).encode("utf-8")
-                cursor.execute(sql, stream=io.BytesIO(payload))
+                with io.BytesIO(payload) as stream_buffer:
+                    cursor.execute(sql, stream=stream_buffer)
 
             return SQLResult(
                 data=None,
@@ -281,9 +289,17 @@ class Pg8000Driver(SyncDriverAdapterBase):
             )
 
         if is_copy_to_operation(operation_type) and _COPY_TO_STDOUT_RE.search(sql) is not None:
-            output_buffer = io.BytesIO()
-            cursor.execute(sql, stream=output_buffer)
-            exported_data = output_buffer.getvalue().decode("utf-8")
+            validator = self.statement_config.parameter_validator
+            sql = escape_literal_percent(
+                sql,
+                None,
+                validator,
+                preserve_percent_escapes=source_uses_pyformat(statement.raw_sql, validator),
+                force=True,
+            )
+            with io.BytesIO() as output_buffer:
+                cursor.execute(sql, stream=output_buffer)
+                exported_data = output_buffer.getvalue().decode("utf-8")
 
             return SQLResult(
                 data=[{"copy_output": exported_data}],
@@ -302,6 +318,8 @@ class Pg8000Driver(SyncDriverAdapterBase):
 
     def begin(self) -> None:
         """Begin a database transaction on the current connection."""
+        if getattr(self.connection, "_transaction_status", None) == b"E":
+            self.rollback()
         if self._connection_in_transaction():
             return
         restore_autocommit = False
@@ -309,8 +327,9 @@ class Pg8000Driver(SyncDriverAdapterBase):
             restore_autocommit = bool(getattr(self.connection, "autocommit", False))
             if restore_autocommit:
                 self.connection.autocommit = False
-            with self.with_cursor(self.connection) as cursor:
-                cursor.execute("BEGIN")
+            self._execute_transaction_control("BEGIN")
+            if self._should_set_local_columnar():
+                self._execute_transaction_control("SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'")
         except PG8000_DRIVER_ERRORS as e:
             if getattr(self.connection, "_in_transaction", False):
                 with suppress(Exception):
@@ -318,14 +337,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
             if restore_autocommit:
                 with suppress(Exception):
                     self.connection.autocommit = True
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to begin transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
-            raise error from e
+            _raise_driver_error(e, "begin transaction")
         self._restore_autocommit = restore_autocommit
         self._transaction_active = True
 
@@ -334,14 +346,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
         try:
             self.connection.commit()
         except PG8000_DRIVER_ERRORS as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to commit transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
-            raise error from e
+            _raise_driver_error(e, "commit transaction")
         self._transaction_active = False
         self._restore_original_autocommit()
 
@@ -350,14 +355,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
         try:
             self.connection.rollback()
         except PG8000_DRIVER_ERRORS as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to rollback transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
-            raise error from e
+            _raise_driver_error(e, "rollback transaction")
         self._transaction_active = False
         self._restore_original_autocommit()
 
@@ -408,11 +406,8 @@ class Pg8000Driver(SyncDriverAdapterBase):
 
     def current_wal_lsn(self) -> str:
         """Return the primary server's current write-ahead-log location."""
-        row = None
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT pg_current_wal_lsn()::text")
-            row = cursor.fetchone()
+        row = self._run_with_exception_handler(handler, self._fetch_single_row, "SELECT pg_current_wal_lsn()::text")
         self._check_pending_exception(handler)
         value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
         if value is None:
@@ -425,11 +420,13 @@ class Pg8000Driver(SyncDriverAdapterBase):
         if not isinstance(lsn, str) or not lsn.strip():
             msg = "WAL location must be a nonempty string"
             raise ImproperConfigurationError(msg)
-        row = None
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT COALESCE(pg_last_wal_replay_lsn() >= %s::pg_lsn, NOT pg_is_in_recovery())", (lsn,))
-            row = cursor.fetchone()
+        row = self._run_with_exception_handler(
+            handler,
+            self._fetch_single_row,
+            "SELECT COALESCE(pg_last_wal_replay_lsn() >= %s::pg_lsn, NOT pg_is_in_recovery())",
+            (lsn,),
+        )
         self._check_pending_exception(handler)
         value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
         return bool(value)
@@ -495,14 +492,35 @@ class Pg8000Driver(SyncDriverAdapterBase):
         try:
             self.connection.autocommit = True
         except PG8000_DRIVER_ERRORS as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to restore autocommit: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
-            raise error from e
+            _raise_driver_error(e, "restore autocommit")
+
+    def _should_set_local_columnar(self) -> bool:
+        if not self.driver_features.get("enable_alloydb_columnar"):
+            return False
+        return self.driver_features.get("pooler_mode") in {"transaction", "statement"}
+
+    def _execute_transaction_control(self, sql: str) -> None:
+        if hasattr(self.connection, "execute_simple"):
+            self.connection.execute_simple(sql)
+            return
+        with self.with_cursor(self.connection) as cursor:
+            cursor.execute(sql)
+
+    def _fetch_single_row(self, sql: str, params: "tuple[Any, ...] | None" = None) -> Any:
+        with self.with_cursor(self.connection) as cursor:
+            execute_with_optional_parameters(cursor, sql, params)
+            return cursor.fetchone()
+
+
+def _raise_driver_error(exc: BaseException, action: str) -> NoReturn:
+    mapped = create_mapped_exception(exc)
+    if type(mapped) is not SQLSpecError:
+        mapped.__cause__ = exc
+        raise mapped from exc
+    msg = f"Failed to {action}: {exc}"
+    error = SQLSpecError(msg)
+    error.__cause__ = exc
+    raise error from exc
 
 
 register_driver_profile("pg8000", driver_profile)

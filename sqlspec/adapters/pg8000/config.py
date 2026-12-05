@@ -216,7 +216,7 @@ class Pg8000DriverFeatures(TypedDict):
     enable_alloydb_iam_auth: NotRequired[bool]
     """Use IAM database authentication with the AlloyDB Python Connector (defaults to ``False``)."""
     enable_alloydb_columnar: NotRequired[bool]
-    """Execute ``SET google_columnar_engine.enabled = on`` on new connections outside transaction pooler mode (defaults to ``False``)."""
+    """Enable ``google_columnar_engine.enable_columnar_scan = 'on'`` on new connections outside transaction/statement pooler modes or via per-transaction ``SET LOCAL``."""
     connector_retry_count: NotRequired[int]
     """Maximum retry attempts on transient Cloud SQL or AlloyDB connector errors (defaults to ``3``; ``0`` disables retries)."""
     connector_retry_delay: NotRequired[float]
@@ -225,12 +225,30 @@ class Pg8000DriverFeatures(TypedDict):
     """Upper bound in seconds on the delay between connector retry attempts (defaults to ``5.0``)."""
 
 
-class _Pg8000CloudSqlConnector:
-    __slots__ = ("_auth_token_provider", "_config", "_database", "_driver_kwargs", "_password", "_user")
+class _Pg8000CloudConnector:
+    __slots__ = (
+        "_auth_token_provider",
+        "_config",
+        "_connector_attr",
+        "_connector_name",
+        "_database",
+        "_driver_kwargs",
+        "_iam_auth_key",
+        "_instance_key",
+        "_ip_type_key",
+        "_password",
+        "_user",
+    )
 
     def __init__(
         self,
         config: "Pg8000Config",
+        *,
+        connector_name: str,
+        connector_attr: str,
+        instance_key: str,
+        iam_auth_key: str,
+        ip_type_key: str,
         user: str | None,
         password: str | None,
         database: str | None,
@@ -238,6 +256,11 @@ class _Pg8000CloudSqlConnector:
         auth_token_provider: "Callable[[], str] | None" = None,
     ) -> None:
         self._config = config
+        self._connector_name = connector_name
+        self._connector_attr = connector_attr
+        self._instance_key = instance_key
+        self._iam_auth_key = iam_auth_key
+        self._ip_type_key = ip_type_key
         self._user = user
         self._password = password
         self._database = database
@@ -245,85 +268,35 @@ class _Pg8000CloudSqlConnector:
         self._auth_token_provider = auth_token_provider
 
     def __call__(self) -> Pg8000Connection:
-        connector = self._config._get_cloud_sql_connector()
+        connector = getattr(self._config, self._connector_attr, None)
         if connector is None:
-            msg = "Cloud SQL connector is not initialized"
+            label = "Cloud SQL" if self._connector_name == "cloud_sql" else "AlloyDB"
+            msg = f"{label} connector is not initialized"
             raise ImproperConfigurationError(msg)
 
-        instance = str(self._config.driver_features["cloud_sql_instance"])
-        enable_iam_auth = bool(self._config.driver_features.get("cloud_sql_enable_iam_auth", False))
-        ip_type = str(self._config.driver_features.get("cloud_sql_ip_type", "PRIVATE"))
+        features = self._config.driver_features
+        instance_target = str(features[self._instance_key])
+        enable_iam_auth = bool(features.get(self._iam_auth_key, False))
+        ip_type = str(features.get(self._ip_type_key, "PRIVATE"))
         conn_kwargs: dict[str, Any] = {**self._driver_kwargs, "enable_iam_auth": enable_iam_auth, "ip_type": ip_type}
         if self._user is not None:
             conn_kwargs["user"] = self._user
-        if self._auth_token_provider is not None and not enable_iam_auth:
-            conn_kwargs["password"] = str(self._auth_token_provider())
-        elif self._password is not None:
-            conn_kwargs["password"] = self._password
+        if not enable_iam_auth:
+            if self._auth_token_provider is not None:
+                conn_kwargs["password"] = str(self._auth_token_provider())
+            elif self._password is not None:
+                conn_kwargs["password"] = self._password
         if self._database is not None:
             conn_kwargs["db"] = self._database
 
         return _connect_with_retry(
             connector.connect,
-            instance,
+            instance_target,
             conn_kwargs,
-            connector_name="cloud_sql",
-            max_retries=int(self._config.driver_features.get("connector_retry_count", DEFAULT_CONNECTOR_RETRY_COUNT)),
-            base_delay=float(self._config.driver_features.get("connector_retry_delay", DEFAULT_CONNECTOR_RETRY_DELAY)),
-            max_delay=float(
-                self._config.driver_features.get("connector_retry_max_delay", DEFAULT_CONNECTOR_RETRY_MAX_DELAY)
-            ),
-        )
-
-
-class _Pg8000AlloyDbConnector:
-    __slots__ = ("_auth_token_provider", "_config", "_database", "_driver_kwargs", "_password", "_user")
-
-    def __init__(
-        self,
-        config: "Pg8000Config",
-        user: str | None,
-        password: str | None,
-        database: str | None,
-        driver_kwargs: "dict[str, Any]",
-        auth_token_provider: "Callable[[], str] | None" = None,
-    ) -> None:
-        self._config = config
-        self._user = user
-        self._password = password
-        self._database = database
-        self._driver_kwargs = driver_kwargs
-        self._auth_token_provider = auth_token_provider
-
-    def __call__(self) -> Pg8000Connection:
-        connector = self._config._get_alloydb_connector()
-        if connector is None:
-            msg = "AlloyDB connector is not initialized"
-            raise ImproperConfigurationError(msg)
-
-        instance_uri = str(self._config.driver_features["alloydb_instance_uri"])
-        enable_iam_auth = bool(self._config.driver_features.get("enable_alloydb_iam_auth", False))
-        ip_type = str(self._config.driver_features.get("alloydb_ip_type", "PRIVATE"))
-        conn_kwargs: dict[str, Any] = {**self._driver_kwargs, "enable_iam_auth": enable_iam_auth, "ip_type": ip_type}
-        if self._user is not None:
-            conn_kwargs["user"] = self._user
-        if self._auth_token_provider is not None and not enable_iam_auth:
-            conn_kwargs["password"] = str(self._auth_token_provider())
-        elif self._password is not None:
-            conn_kwargs["password"] = self._password
-        if self._database is not None:
-            conn_kwargs["db"] = self._database
-
-        return _connect_with_retry(
-            connector.connect,
-            instance_uri,
-            conn_kwargs,
-            connector_name="alloydb",
-            max_retries=int(self._config.driver_features.get("connector_retry_count", DEFAULT_CONNECTOR_RETRY_COUNT)),
-            base_delay=float(self._config.driver_features.get("connector_retry_delay", DEFAULT_CONNECTOR_RETRY_DELAY)),
-            max_delay=float(
-                self._config.driver_features.get("connector_retry_max_delay", DEFAULT_CONNECTOR_RETRY_MAX_DELAY)
-            ),
+            connector_name=self._connector_name,
+            max_retries=int(features.get("connector_retry_count", DEFAULT_CONNECTOR_RETRY_COUNT)),
+            base_delay=float(features.get("connector_retry_delay", DEFAULT_CONNECTOR_RETRY_DELAY)),
+            max_delay=float(features.get("connector_retry_max_delay", DEFAULT_CONNECTOR_RETRY_MAX_DELAY)),
         )
 
 
@@ -412,11 +385,10 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
         statement_config = statement_config or default_statement_config
         statement_config, normalized_features = apply_driver_features(statement_config, driver_features)
 
-        features_dict = dict(normalized_features)
-        self._user_connection_hook: Callable[[Pg8000Connection], None] | None = features_dict.pop(
+        self._user_connection_hook: Callable[[Pg8000Connection], None] | None = normalized_features.pop(
             "on_connection_create", None
         )
-        replica_read_only = features_dict.pop("_replica_read_only", None)
+        replica_read_only = normalized_features.pop("_replica_read_only", None)
         self._read_only: bool = (
             bool(kwargs.get("is_replica", False)) if replica_read_only is None else bool(replica_read_only)
         )
@@ -433,7 +405,7 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
             connection_instance=connection_instance,
             migration_config=migration_config,
             statement_config=statement_config,
-            driver_features=features_dict,
+            driver_features=normalized_features,
             bind_key=bind_key,
             extension_config=extension_config,
             observability_config=observability_config,
@@ -542,9 +514,11 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
         features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
         features["pooler_mode"] = "session"
         features["direct_dsn"] = None
+        features["enable_cloud_sql"] = False
+        features["enable_alloydb"] = False
         if self._user_connection_hook is not None:
             features["on_connection_create"] = self._user_connection_hook
-        return type(self)(
+        derived = type(self)(
             connection_config=conn_cfg,
             migration_config=dict(self.migration_config) if self.migration_config else None,
             statement_config=self.statement_config,
@@ -553,6 +527,8 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
             extension_config=dict(self.extension_config) if self.extension_config else None,
             observability_config=self.observability_config,
         )
+        derived._tenant_key = self._tenant_key
+        return derived
 
     def get_signature_namespace(self) -> "dict[str, Any]":
         """Return the signature namespace exposing all pg8000 adapter types."""
@@ -608,12 +584,6 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
         forwarded["driver_features_overrides"] = driver_features_overrides
         forwarded["connection_config_overrides"] = connection
         return forwarded
-
-    def _get_cloud_sql_connector(self) -> Any | None:
-        return self._cloud_sql_connector
-
-    def _get_alloydb_connector(self) -> Any | None:
-        return self._alloydb_connector
 
     def _validate_connector_config(self) -> None:
         raw_retry_count = self.driver_features.get("connector_retry_count", DEFAULT_CONNECTOR_RETRY_COUNT)
@@ -698,13 +668,23 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
                     )
                     raise ImproperConfigurationError(msg)
 
-    def _setup_cloud_sql_connector(
-        self, config: "dict[str, Any]", *, auth_token_provider: "Callable[[], str] | None" = None
-    ) -> _Pg8000CloudSqlConnector:
-        if self._cloud_sql_connector is not None:
+    def _build_cloud_connector_factory(
+        self,
+        config: "dict[str, Any]",
+        *,
+        connector_name: str,
+        connector_attr: str,
+        connector_builder: "Callable[[], Any]",
+        instance_key: str,
+        iam_auth_key: str,
+        ip_type_key: str,
+        auth_token_provider: "Callable[[], str] | None" = None,
+    ) -> _Pg8000CloudConnector:
+        existing = getattr(self, connector_attr, None)
+        if existing is not None:
             with contextlib.suppress(Exception):
-                self._cloud_sql_connector.close()
-        self._cloud_sql_connector = CloudSqlConnector()
+                existing.close()
+        setattr(self, connector_attr, connector_builder())
 
         user = cast("str | None", config.get("user"))
         password = cast("str | None", config.get("password"))
@@ -715,29 +695,18 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
             for key, value in config.items()
             if key not in _CLOUD_SQL_DIRECT_CONNECTION_KEYS and key not in _CONNECTOR_STRIPPED_EXTRA_KEYS
         }
-        return _Pg8000CloudSqlConnector(
-            self, user, password, database, driver_kwargs, auth_token_provider=auth_token_provider
-        )
-
-    def _setup_alloydb_connector(
-        self, config: "dict[str, Any]", *, auth_token_provider: "Callable[[], str] | None" = None
-    ) -> _Pg8000AlloyDbConnector:
-        if self._alloydb_connector is not None:
-            with contextlib.suppress(Exception):
-                self._alloydb_connector.close()
-        self._alloydb_connector = _create_alloydb_connector()
-
-        user = cast("str | None", config.get("user"))
-        password = cast("str | None", config.get("password"))
-        database = cast("str | None", config.get("database"))
-
-        driver_kwargs = {
-            key: value
-            for key, value in config.items()
-            if key not in _CLOUD_SQL_DIRECT_CONNECTION_KEYS and key not in _CONNECTOR_STRIPPED_EXTRA_KEYS
-        }
-        return _Pg8000AlloyDbConnector(
-            self, user, password, database, driver_kwargs, auth_token_provider=auth_token_provider
+        return _Pg8000CloudConnector(
+            self,
+            connector_name=connector_name,
+            connector_attr=connector_attr,
+            instance_key=instance_key,
+            iam_auth_key=iam_auth_key,
+            ip_type_key=ip_type_key,
+            user=user,
+            password=password,
+            database=database,
+            driver_kwargs=driver_kwargs,
+            auth_token_provider=auth_token_provider,
         )
 
     def _create_pool(self) -> Pg8000ConnectionPool:
@@ -752,10 +721,28 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
         connection_factory: Callable[[], Pg8000Connection] | None = connection_creator
         pool_auth_token_provider = auth_token_provider
         if self.driver_features.get("enable_cloud_sql", False):
-            connection_factory = self._setup_cloud_sql_connector(config, auth_token_provider=auth_token_provider)
+            connection_factory = self._build_cloud_connector_factory(
+                config,
+                connector_name="cloud_sql",
+                connector_attr="_cloud_sql_connector",
+                connector_builder=CloudSqlConnector,
+                instance_key="cloud_sql_instance",
+                iam_auth_key="cloud_sql_enable_iam_auth",
+                ip_type_key="cloud_sql_ip_type",
+                auth_token_provider=auth_token_provider,
+            )
             pool_auth_token_provider = None
         elif self.driver_features.get("enable_alloydb", False):
-            connection_factory = self._setup_alloydb_connector(config, auth_token_provider=auth_token_provider)
+            connection_factory = self._build_cloud_connector_factory(
+                config,
+                connector_name="alloydb",
+                connector_attr="_alloydb_connector",
+                connector_builder=_create_alloydb_connector,
+                instance_key="alloydb_instance_uri",
+                iam_auth_key="enable_alloydb_iam_auth",
+                ip_type_key="alloydb_ip_type",
+                auth_token_provider=auth_token_provider,
+            )
             pool_auth_token_provider = None
 
         try:
@@ -828,7 +815,7 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
             "pooler_mode", "session"
         ) not in {"transaction", "statement"}:
             with Pg8000Cursor(conn) as cursor:
-                cursor.execute("SET google_columnar_engine.enabled = on")
+                cursor.execute("SET google_columnar_engine.enable_columnar_scan = 'on'")
             if not getattr(conn, "autocommit", False):
                 conn.commit()
 

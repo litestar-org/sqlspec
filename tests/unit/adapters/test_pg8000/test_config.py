@@ -478,7 +478,7 @@ def test_alloydb_closes_connector_on_pool_init_failure(monkeypatch: pytest.Monke
 def test_alloydb_columnar_engine_session_setting(
     enable_columnar: bool, pooler_mode: str, expect_columnar_set: bool
 ) -> None:
-    """AlloyDB columnar setting executes SET google_columnar_engine.enabled = on only outside transaction pooler mode."""
+    """AlloyDB columnar setting executes SET google_columnar_engine.enable_columnar_scan = 'on' outside transaction pooler mode."""
     conn = FakePg8000Connection()
     config = Pg8000Config(
         connection_config={"connection_creator": lambda: conn},  # type: ignore[typeddict-item]
@@ -496,11 +496,11 @@ def test_alloydb_columnar_engine_session_setting(
 
     executed_sql = [sql for sql, _, _ in conn.executed]
     if expect_columnar_set:
-        assert "SET google_columnar_engine.enabled = on" in executed_sql
+        assert "SET google_columnar_engine.enable_columnar_scan = 'on'" in executed_sql
         assert conn.commit_calls == 1
         assert conn._in_transaction is False
     else:
-        assert "SET google_columnar_engine.enabled = on" not in executed_sql
+        assert "SET google_columnar_engine.enable_columnar_scan = 'on'" not in executed_sql
 
 
 @pytest.mark.parametrize(
@@ -714,6 +714,167 @@ def test_derive_direct_config_switches_to_session_mode_and_preserves_hook(
     assert derived._user_connection_hook is hook
 
     assert derived.derive_direct_config() is derived
+
+
+@pytest.mark.parametrize(
+    ("connector_flag", "extra_features"),
+    [
+        pytest.param("enable_cloud_sql", {"cloud_sql_instance": _VALID_CLOUD_SQL_INSTANCE}, id="cloud-sql"),
+        pytest.param("enable_alloydb", {"alloydb_instance_uri": _VALID_ALLOYDB_URI}, id="alloydb"),
+    ],
+)
+def test_derive_direct_config_disables_cloud_connectors_and_preserves_tenant_key(
+    monkeypatch: pytest.MonkeyPatch, connector_flag: str, extra_features: dict[str, Any]
+) -> None:
+    """derive_direct_config disables Cloud SQL/AlloyDB connectors and preserves _tenant_key."""
+    monkeypatch.setattr(pg8000_config_module, "CLOUD_SQL_CONNECTOR_INSTALLED", True)
+    monkeypatch.setattr(pg8000_config_module, "ALLOYDB_CONNECTOR_INSTALLED", True)
+
+    config = Pg8000Config(
+        connection_config={"host": "pooler.internal", "database": "pool_db"},
+        driver_features={
+            connector_flag: True,
+            **extra_features,
+            "tenant_strategy": "rls",
+            "direct_dsn": "postgresql://direct_u:test-token-placeholder@direct.internal:5432/direct_db",
+        },
+    )
+
+    derived = config.derive_direct_config()
+    assert derived.driver_features["enable_cloud_sql"] is False
+    assert derived.driver_features["enable_alloydb"] is False
+    assert derived._tenant_key is config._tenant_key
+
+
+def test_alloydb_iam_auth_skips_token_provider_and_static_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When enable_alloydb_iam_auth is True, neither auth_token_provider nor static password is sent."""
+    monkeypatch.setattr(pg8000_config_module, "ALLOYDB_CONNECTOR_INSTALLED", True)
+    conn = FakePg8000Connection()
+    fake_connector = _FakeCloudConnector(outcomes=[conn])
+    monkeypatch.setattr(pg8000_config_module, "_create_alloydb_connector", lambda: fake_connector)
+
+    token_calls = 0
+
+    def _token_provider() -> str:
+        nonlocal token_calls
+        token_calls += 1
+        return "test-token-placeholder"
+
+    config = Pg8000Config(
+        connection_config={
+            "user": "iam@proj.iam",
+            "password": "static-password",
+            "database": "analytics",
+            "auth_token_provider": _token_provider,
+        },
+        driver_features={
+            "enable_alloydb": True,
+            "alloydb_instance_uri": _VALID_ALLOYDB_URI,
+            "enable_alloydb_iam_auth": True,
+            "enable_pgvector": False,
+            "enable_paradedb": False,
+            "enable_pg_textsearch": False,
+        },
+    )
+
+    with config.provide_connection() as acquired:
+        assert acquired is conn
+
+    assert token_calls == 0
+    _, kwargs = fake_connector.connect_calls[0]
+    assert kwargs["enable_iam_auth"] is True
+    assert "password" not in kwargs
+    config.close_pool()
+
+
+def test_cloud_sql_iam_auth_skips_static_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When cloud_sql_enable_iam_auth is True, static password is omitted even without auth_token_provider."""
+    monkeypatch.setattr(pg8000_config_module, "CLOUD_SQL_CONNECTOR_INSTALLED", True)
+    conn = FakePg8000Connection()
+    fake_connector = _FakeCloudConnector(outcomes=[conn])
+    monkeypatch.setattr(pg8000_config_module, "CloudSqlConnector", lambda: fake_connector)
+
+    config = Pg8000Config(
+        connection_config={"user": "iam@proj.iam", "password": "static-password", "database": "app_db"},
+        driver_features={
+            "enable_cloud_sql": True,
+            "cloud_sql_instance": _VALID_CLOUD_SQL_INSTANCE,
+            "cloud_sql_enable_iam_auth": True,
+            "enable_pgvector": False,
+            "enable_paradedb": False,
+            "enable_pg_textsearch": False,
+        },
+    )
+
+    with config.provide_connection() as acquired:
+        assert acquired is conn
+
+    _, kwargs = fake_connector.connect_calls[0]
+    assert kwargs["enable_iam_auth"] is True
+    assert "password" not in kwargs
+    config.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("retry_count", "outcomes", "expected_exc", "expected_attempts", "expected_sleeps"),
+    [
+        pytest.param(
+            2,
+            [TimeoutError("blip 1"), TimeoutError("blip 2"), TimeoutError("blip 3")],
+            TimeoutError,
+            3,
+            2,
+            id="transient-retry-exhaustion",
+        ),
+        pytest.param(
+            3,
+            [ValueError("bad instance config"), TimeoutError("never reached")],
+            ValueError,
+            1,
+            0,
+            id="permanent-error-fail-fast",
+        ),
+        pytest.param(
+            0, [TimeoutError("blip"), FakePg8000Connection()], TimeoutError, 1, 0, id="zero-retries-disables-retry"
+        ),
+    ],
+)
+def test_connector_retry_policies(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_count: int,
+    outcomes: list[Any],
+    expected_exc: type[BaseException],
+    expected_attempts: int,
+    expected_sleeps: int,
+) -> None:
+    """Connector retries exhaust on transient errors, fail fast on permanent errors, and respect retry_count=0."""
+    monkeypatch.setattr(pg8000_config_module, "CLOUD_SQL_CONNECTOR_INSTALLED", True)
+    fake_connector = _FakeCloudConnector(outcomes=outcomes)
+    monkeypatch.setattr(pg8000_config_module, "CloudSqlConnector", lambda: fake_connector)
+
+    sleep_delays: list[float] = []
+    monkeypatch.setattr(pg8000_config_module.time, "sleep", sleep_delays.append)
+
+    config = Pg8000Config(
+        connection_config={"user": "app_user", "database": "app_db"},
+        driver_features={
+            "enable_cloud_sql": True,
+            "cloud_sql_instance": _VALID_CLOUD_SQL_INSTANCE,
+            "connector_retry_count": retry_count,
+            "connector_retry_delay": 0.05,
+            "connector_retry_max_delay": 0.2,
+            "enable_pgvector": False,
+            "enable_paradedb": False,
+            "enable_pg_textsearch": False,
+        },
+    )
+
+    with pytest.raises(expected_exc), config.provide_connection():
+        pass
+
+    assert len(fake_connector.connect_calls) == expected_attempts
+    assert len(sleep_delays) == expected_sleeps
+    config.close_pool()
 
 
 def test_session_end_to_end_with_fake_connection_and_driver_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
