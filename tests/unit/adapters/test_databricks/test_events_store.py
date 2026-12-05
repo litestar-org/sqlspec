@@ -1,10 +1,9 @@
 """Databricks lock-free event queue store and runtime hint contracts."""
 
 import datetime as dt
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from typing import Any
-from unittest.mock import MagicMock
+from typing import Any, cast
 
 import pytest
 import sqlglot
@@ -14,35 +13,92 @@ from sqlspec.adapters.databricks.events import DatabricksEventQueueStore
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventMessage, EventRuntimeHints, SyncTableEventQueue
 from sqlspec.utils.adapters import resolve_extension_store_class
+from tests.unit.adapters.test_databricks.conftest import DatabricksConnectionFake, DatabricksCursorFake
+
+
+class _StoreCursorFake(DatabricksCursorFake):
+    """Recording cursor fake supporting scripted responses and auto-derived descriptions."""
+
+    def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> "_StoreCursorFake":
+        super().execute(sql, parameters, **kwargs)
+        conn = cast("_StoreConnectionFake", self.connection)
+        for idx, (predicate, outcome) in enumerate(conn.queued_outcomes):
+            if predicate(sql, parameters):
+                conn.queued_outcomes.pop(idx)
+                self._apply_outcome(outcome)
+                return self
+        if self.description is None and self.rows and isinstance(self.rows[0], dict):
+            self.description = [(key, "STRING", None, None, None, None, True) for key in self.rows[0]]
+        return self
+
+    def _apply_outcome(self, outcome: Any) -> None:
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if isinstance(outcome, int):
+            self.description = None
+            self.rows = []
+            self.rowcount = outcome
+            return
+        rows = list(outcome.get("rows", []))
+        desc = outcome.get("description")
+        if desc is None and rows and isinstance(rows[0], dict):
+            desc = [(key, "STRING", None, None, None, None, True) for key in rows[0]]
+        self.description = desc
+        self.rows = rows
+        self.rowcount = outcome.get("rowcount", len(rows))
+
+
+class _StoreConnectionFake(DatabricksConnectionFake):
+    """Recording connection fake with sequential outcome queue."""
+
+    def __init__(self, *, ignore_transactions: bool = False) -> None:
+        super().__init__(ignore_transactions=ignore_transactions)
+        self.queued_outcomes: list[tuple[Callable[[str, Any], bool], Any]] = []
+
+    def cursor(self) -> _StoreCursorFake:
+        cursor = _StoreCursorFake(self)
+        self.cursors.append(cursor)
+        return cursor
+
+    def queue(self, predicate: Callable[[str, Any], bool], outcome: Any) -> None:
+        self.queued_outcomes.append((predicate, outcome))
+
+
+class _RecordingPoolFake:
+    """Minimal pool fake exposing get_connection() for DatabricksConfig."""
+
+    def __init__(self, connection: _StoreConnectionFake) -> None:
+        self.connection = connection
+
+    @contextmanager
+    def get_connection(self) -> Generator[_StoreConnectionFake, None, None]:
+        yield self.connection
+
+    def close(self) -> None:
+        self.connection.close()
 
 
 def _store_config(
-    monkeypatch: pytest.MonkeyPatch, extension_config: dict[str, Any] | None = None
-) -> tuple[DatabricksConfig, MagicMock]:
+    extension_config: dict[str, Any] | None = None, *, paramstyle: str | None = None
+) -> tuple[DatabricksConfig, _StoreConnectionFake]:
+    conn = _StoreConnectionFake(ignore_transactions=False)
+    connection_config: dict[str, Any] = {
+        "server_hostname": "example.cloud.databricks.com",
+        "http_path": "/sql/1.0/warehouses/test-warehouse",
+        "access_token": "test-token-placeholder",
+    }
+    if paramstyle is not None:
+        connection_config["paramstyle"] = paramstyle
     config = DatabricksConfig(
-        connection_config={
-            "server_hostname": "example.cloud.databricks.com",
-            "http_path": "/sql/1.0/warehouses/test-warehouse",
-            "access_token": "test-token-placeholder",
-        },
+        connection_config=connection_config,
+        connection_instance=cast("Any", _RecordingPoolFake(conn)),
         extension_config=extension_config or {},
     )
-    driver = MagicMock()
-    driver.execute.return_value.get_affected_count.return_value = 1
-    driver.execute.return_value.rows_affected = 1
-    driver.select_one_or_none.return_value = None
-    driver.select.return_value = []
-
-    @contextmanager
-    def provide_session(self: DatabricksConfig, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
-        yield driver
-
-    monkeypatch.setattr(DatabricksConfig, "provide_session", provide_session)
-    return config, driver
+    return config, conn
 
 
-def test_events_store_resolution_and_runtime_hints(monkeypatch: pytest.MonkeyPatch) -> None:
-    config, _ = _store_config(monkeypatch, {"events": {"queue_table": "app_events", "backend": "poll_queue"}})
+def test_events_store_resolution_and_runtime_hints() -> None:
+    config, _ = _store_config({"events": {"queue_table": "app_events", "backend": "poll_queue"}})
     resolved = resolve_extension_store_class(
         config, extension="events", store_attr="events_store_class", store_suffix="EventQueueStore"
     )
@@ -63,9 +119,9 @@ def test_events_store_resolution_and_runtime_hints(monkeypatch: pytest.MonkeyPat
     ],
 )
 def test_events_store_delta_ddl_and_schema_target(
-    monkeypatch: pytest.MonkeyPatch, queue_table: str, expected_schema: str | None, expected_table: str
+    queue_table: str, expected_schema: str | None, expected_table: str
 ) -> None:
-    config, _ = _store_config(monkeypatch, {"events": {"queue_table": queue_table, "backend": "poll_queue"}})
+    config, _ = _store_config({"events": {"queue_table": queue_table, "backend": "poll_queue"}})
     store = DatabricksEventQueueStore(config)
     statements = store.create_statements()
     assert len(statements) == 1
@@ -95,23 +151,21 @@ def test_events_store_delta_ddl_and_schema_target(
 
 
 @pytest.mark.parametrize("queue_table", ["sqlspec_event_queue", "app_events"])
-def test_events_store_retry_safe_drops(monkeypatch: pytest.MonkeyPatch, queue_table: str) -> None:
-    config, _ = _store_config(monkeypatch, {"events": {"queue_table": queue_table}})
+def test_events_store_retry_safe_drops(queue_table: str) -> None:
+    config, _ = _store_config({"events": {"queue_table": queue_table}})
     store = DatabricksEventQueueStore(config)
     assert store.drop_statements() == [f"DROP TABLE IF EXISTS {queue_table}"]
     assert [drop.statement for drop in store.downgrade_drops()] == [f"DROP TABLE IF EXISTS {queue_table}"]
 
 
-def test_events_queue_publish_and_batch_use_standard_values_insert(monkeypatch: pytest.MonkeyPatch) -> None:
-    config, driver = _store_config(monkeypatch)
+def test_events_queue_publish_and_batch_use_standard_values_insert() -> None:
+    config, conn = _store_config()
     queue = SyncTableEventQueue(config)
     event_id = queue.publish("jobs", {"task": "sync"}, {"trace": "abc"})
-    statement = driver.execute.call_args.args[0]
-    assert "INSERT INTO sqlspec_event_queue (" in statement.sql
-    assert ") VALUES (" in statement.sql
-    assert "PARSE_JSON" not in statement.sql.upper()
-    compiled_sql, parameters = statement.compile()
+    compiled_sql, parameters, _ = conn.calls[0]
+    assert "INSERT INTO sqlspec_event_queue (" in compiled_sql
     assert "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)" in compiled_sql
+    assert "PARSE_JSON" not in compiled_sql.upper()
     assert len(parameters) == 9
     assert parameters[0] == event_id
     assert parameters[1] == "jobs"
@@ -121,9 +175,9 @@ def test_events_queue_publish_and_batch_use_standard_values_insert(monkeypatch: 
 
     ids = queue.publish_many([("jobs", {"n": 1}, {"trace": "one"}), ("jobs", {"n": 2}, None)])
     assert len(ids) == 2
-    batch_sql, batch_records = driver.execute_many.call_args.args
-    assert ") VALUES (" in str(batch_sql)
-    assert "PARSE_JSON" not in str(batch_sql).upper()
+    batch_sql, batch_records, _ = conn.calls[1]
+    assert ") VALUES (" in batch_sql
+    assert "PARSE_JSON" not in batch_sql.upper()
     assert len(batch_records) == 2
 
 
@@ -136,24 +190,31 @@ def test_events_queue_publish_and_batch_use_standard_values_insert(monkeypatch: 
     ],
 )
 def test_events_queue_dequeue_is_lock_free_and_hydrates_wire_shapes(
-    monkeypatch: pytest.MonkeyPatch, payload: object, metadata: object, expected_metadata: dict[str, Any] | None
+    payload: object, metadata: object, expected_metadata: dict[str, Any] | None
 ) -> None:
-    config, driver = _store_config(monkeypatch)
+    config, conn = _store_config()
     now = dt.datetime.now(dt.UTC)
-    driver.select_one_or_none.return_value = {
-        "event_id": "e1",
-        "channel": "jobs",
-        "payload_json": payload,
-        "metadata_json": metadata,
-        "attempts": 0,
-        "available_at": now,
-        "lease_expires_at": None,
-        "created_at": now,
-    }
+    conn.queue(
+        lambda sql, _params: "FROM sqlspec_event_queue" in sql,
+        {
+            "rows": [
+                {
+                    "event_id": "e1",
+                    "channel": "jobs",
+                    "payload_json": payload,
+                    "metadata_json": metadata,
+                    "attempts": 0,
+                    "available_at": now,
+                    "lease_expires_at": None,
+                    "created_at": now,
+                }
+            ]
+        },
+    )
     event = SyncTableEventQueue(config).dequeue("jobs")
-    select_statement = driver.select_one_or_none.call_args.args[0]
-    assert "FOR UPDATE" not in select_statement.sql.upper()
-    assert "SKIP LOCKED" not in select_statement.sql.upper()
+    select_sql = conn.calls[0][0]
+    assert "FOR UPDATE" not in select_sql.upper()
+    assert "SKIP LOCKED" not in select_sql.upper()
     assert isinstance(event, EventMessage)
     assert event.event_id == "e1"
     assert event.payload == {"k": 1}
@@ -167,3 +228,15 @@ def test_events_store_rejects_unknown_extension_option(unknown_key: str) -> None
     config = DatabricksConfig(extension_config={"events": {unknown_key: 1}})
     with pytest.raises(ImproperConfigurationError, match=r"databricks"):
         DatabricksEventQueueStore(config)
+
+
+def test_events_store_compiles_qmark_sql_to_named_params_through_driver() -> None:
+    config, conn = _store_config(paramstyle="named")
+    queue = SyncTableEventQueue(config)
+    event_id = queue.publish("jobs", {"task": "sync"})
+    insert_sql, insert_params, _ = conn.calls[-1]
+    assert "?" not in insert_sql
+    assert ":event_id" in insert_sql
+    assert isinstance(insert_params, dict)
+    assert insert_params["event_id"] == event_id
+    assert insert_params["channel"] == "jobs"

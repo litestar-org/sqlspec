@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec.adapters.databricks.core import create_mapped_exception, is_databricks_error, normalize_connection_params
-from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, MissingDependencyError, with_cause
+from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, MissingDependencyError
 from sqlspec.typing import import_optional
 
 if TYPE_CHECKING:
@@ -430,7 +430,7 @@ class DatabricksConnectionPool:
             return cast("DatabricksConnection", connector.connect(**params))
         except Exception as exc:
             if is_databricks_error(exc):
-                raise with_cause(create_mapped_exception(exc), exc) from exc
+                raise create_mapped_exception(exc) from exc
             raise
 
     def _create_physical_connection(self) -> "DatabricksConnection":

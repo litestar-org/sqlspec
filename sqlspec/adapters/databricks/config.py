@@ -2,8 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
-from urllib.parse import parse_qsl, unquote, urlsplit
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
 
 from sqlspec.adapters.databricks._typing import (
     DatabricksConnection,
@@ -12,13 +11,15 @@ from sqlspec.adapters.databricks._typing import (
     DatabricksSessionContext,
 )
 from sqlspec.adapters.databricks.core import (
-    POOL_CONFIG_KEYS,
     apply_driver_features,
     create_mapped_exception,
     default_statement_config,
+    extract_session_query_tags,
+    has_explicit_paramstyle,
     is_databricks_error,
     merge_databricks_derive_overrides,
     normalize_connection_params,
+    parse_databricks_dsn,
     resolve_paramstyle,
 )
 from sqlspec.adapters.databricks.data_dictionary import DatabricksSyncDataDictionary
@@ -46,9 +47,6 @@ __all__ = (
     "DatabricksPoolConnectionContext",
     "DatabricksPoolParams",
 )
-
-_MAX_REPLICA_PATH_SEGMENTS: Final[int] = 2
-_REPLICA_BOOL_KEYS: Final[frozenset[str]] = frozenset({"ignore_transactions", "_use_arrow_native_complex_types"})
 
 
 class DatabricksConnectionParams(TypedDict):
@@ -193,16 +191,12 @@ class DatabricksConfig(SyncDatabaseConfig[DatabricksConnection, DatabricksConnec
     ) -> None:
         """Initialize independent Databricks connection and statement settings."""
         raw = dict(connection_config or {})
-        extra = raw.get("extra")
-        provider = raw.get(
-            "credentials_provider", extra.get("credentials_provider") if isinstance(extra, Mapping) else None
-        )
-        if provider is not None and not callable(provider):
-            msg = "Databricks credentials_provider must be callable"
-            raise ImproperConfigurationError(msg)
         normalize_connection_params(raw, require_endpoint=False)
         paramstyle = resolve_paramstyle(raw)
-        processed_statement, features = apply_driver_features(statement_config, driver_features, paramstyle=paramstyle)
+        override_paramstyle = has_explicit_paramstyle(raw)
+        processed_statement, features = apply_driver_features(
+            statement_config, driver_features, paramstyle=paramstyle, override_paramstyle=override_paramstyle
+        )
         super().__init__(
             connection_config=raw,
             connection_instance=connection_instance,
@@ -265,6 +259,15 @@ class DatabricksConfig(SyncDatabaseConfig[DatabricksConnection, DatabricksConnec
         })
         return namespace
 
+    def _prepare_driver(self, driver: DatabricksDriver) -> DatabricksDriver:
+        driver = super()._prepare_driver(driver)
+        configured_tags = _extract_config_query_tags(self.connection_config)
+        if configured_tags:
+            merged = dict(configured_tags)
+            merged.update(driver._session_query_tags)
+            driver._session_query_tags = merged
+        return driver
+
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -286,7 +289,7 @@ class DatabricksConfig(SyncDatabaseConfig[DatabricksConnection, DatabricksConnec
             msg = "Databricks replicas require a SQL Warehouse http_path or databricks:// URL"
             raise ImproperConfigurationError(msg)
         if stripped.lower().startswith("databricks://"):
-            options = _parse_replica_url(stripped)
+            options = parse_databricks_dsn(stripped, label="Databricks replica URL")
         else:
             if (
                 "://" in stripped
@@ -315,44 +318,9 @@ class DatabricksConfig(SyncDatabaseConfig[DatabricksConnection, DatabricksConnec
             self.connection_instance.close()
 
 
-def _parse_bool_query_value(key: str, value: str) -> bool:
-    lowered = value.strip().lower()
-    if lowered in {"1", "true", "yes"}:
-        return True
-    if lowered in {"0", "false", "no"}:
-        return False
-    msg = f"Databricks replica query parameter {key!r} must be a boolean, got {value!r}"
-    raise ImproperConfigurationError(msg)
-
-
-def _parse_replica_url(url: str) -> dict[str, Any]:
-    parsed = urlsplit(url)
-    if parsed.scheme.lower() != "databricks":
-        msg = f"Databricks replica URL must use the databricks:// scheme, got {parsed.scheme!r}"
-        raise ImproperConfigurationError(msg)
-    if not parsed.hostname:
-        msg = "Databricks replica URLs require a non-empty server hostname"
-        raise ImproperConfigurationError(msg)
-    options: dict[str, Any] = {"server_hostname": parsed.hostname}
-    if parsed.password is not None and parsed.password != "":
-        options["access_token"] = unquote(parsed.password)
-    raw_path = parsed.path.strip("/")
-    if raw_path:
-        raw_segments = raw_path.split("/")
-        if any(not segment for segment in raw_segments):
-            msg = f"Databricks replica URL path contains empty segments: {url!r}"
-            raise ImproperConfigurationError(msg)
-        if len(raw_segments) > _MAX_REPLICA_PATH_SEGMENTS:
-            msg = "Databricks replica URLs support at most catalog and schema path segments"
-            raise ImproperConfigurationError(msg)
-        options["catalog"] = unquote(raw_segments[0])
-        if len(raw_segments) == _MAX_REPLICA_PATH_SEGMENTS:
-            options["schema"] = unquote(raw_segments[1])
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key in POOL_CONFIG_KEYS or key == "dsn":
-            continue
-        if key in _REPLICA_BOOL_KEYS:
-            options[key] = _parse_bool_query_value(key, value)
-        elif value != "" or key == "paramstyle":
-            options[key] = value
-    return options
+def _extract_config_query_tags(connection_config: Mapping[str, Any]) -> dict[str, str]:
+    try:
+        normalized = normalize_connection_params(connection_config, require_endpoint=False)
+    except (ImproperConfigurationError, MissingDependencyError):
+        return extract_session_query_tags(connection_config)
+    return extract_session_query_tags(normalized)

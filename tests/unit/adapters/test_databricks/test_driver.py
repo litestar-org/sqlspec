@@ -1,19 +1,22 @@
 """Unit tests for Databricks sync driver execution, transactions, async queries, and correlation tags."""
 
-import importlib
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from sqlspec.adapters.databricks.config import DatabricksConfig
 from sqlspec.adapters.databricks.core import build_statement_config, driver_profile
+from sqlspec.adapters.databricks.data_dictionary import DatabricksSyncDataDictionary
 from sqlspec.adapters.databricks.driver import DatabricksDriver, DatabricksExceptionHandler
 from sqlspec.core.parameters._registry import get_driver_profile
 from sqlspec.exceptions import (
+    DatabaseConnectionError,
     ImproperConfigurationError,
     NotFoundError,
     PermissionDeniedError,
@@ -30,6 +33,7 @@ from tests.unit.adapters.test_databricks.conftest import (
     OperationalError,
     ProgrammingError,
     ServerOperationError,
+    SessionAlreadyClosedError,
 )
 
 
@@ -289,6 +293,101 @@ def test_query_tags_omitted_when_correlation_disabled_or_unset(
     assert connection.calls[-1][2] == {}
 
 
+class _NoPrivateQueryTagsCursor:
+    """Minimal cursor double for connections without fake-only _query_tags."""
+
+    def __init__(self, connection: "_NoPrivateQueryTagsConnection") -> None:
+        self._connection = connection
+        self.description = [("ID", "INT", None, None, None, None, False)]
+        self.rowcount = 1
+
+    def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> "_NoPrivateQueryTagsCursor":
+        self._connection.calls.append((sql, parameters, dict(kwargs)))
+        return self
+
+    def fetchall(self) -> list[tuple[int]]:
+        return [(1,)]
+
+    def close(self) -> None:
+        self._connection.cursor_closes += 1
+
+
+class _NoPrivateQueryTagsConnection:
+    """Connection double lacking ``_query_tags``, mirroring real connector handles."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any, dict[str, Any]]] = []
+        self.cursor_closes = 0
+
+    def cursor(self) -> _NoPrivateQueryTagsCursor:
+        return _NoPrivateQueryTagsCursor(self)
+
+
+class _SingleConnPool:
+    """Minimal pool double returning a single non-fake connection."""
+
+    def __init__(self, connection: _NoPrivateQueryTagsConnection) -> None:
+        self._connection = connection
+
+    @contextmanager
+    def get_connection(self) -> Iterator[_NoPrivateQueryTagsConnection]:
+        yield self._connection
+
+    def acquire(self) -> _NoPrivateQueryTagsConnection:
+        return self._connection
+
+    def release(self, connection: _NoPrivateQueryTagsConnection, *, discard: bool = False) -> None:
+        _ = connection, discard
+
+
+def test_correlation_preserves_configured_tags_without_connection_private_attr() -> None:
+    """Configured session QUERY_TAGS and query_tags survive when connection lacks _query_tags."""
+    raw_connection = _NoPrivateQueryTagsConnection()
+    assert not hasattr(raw_connection, "_query_tags")
+
+    config = DatabricksConfig(
+        connection_config={
+            "session_configuration": {"QUERY_TAGS": "env:prod,team:platform"},
+            "query_tags": {"service": "warehouse"},
+        },
+        connection_instance=_SingleConnPool(raw_connection),  # type: ignore[arg-type]
+        driver_features={"enable_query_tag_correlation": True},
+    )
+
+    with config.provide_session() as driver, CorrelationContext.context("req-456"):
+        driver.select("SELECT 1 AS ID")
+
+    assert raw_connection.calls[-1][2] == {
+        "query_tags": {
+            "env": "prod",
+            "team": "platform",
+            "service": "warehouse",
+            "sqlspec_correlation": "req-456",
+            "sqlspec_read_only": "true",
+        }
+    }
+
+
+def test_driver_preserves_feature_query_tags_without_connection_private_attr() -> None:
+    """Direct DatabricksDriver preserves driver_features query_tags when connection lacks _query_tags."""
+    raw_connection = _NoPrivateQueryTagsConnection()
+    driver = DatabricksDriver(
+        raw_connection,
+        driver_features={
+            "enable_query_tag_correlation": True,
+            "session_configuration": {"QUERY_TAGS": "env:staging"},
+            "query_tags": {"owner": "data"},
+        },
+    )
+
+    with CorrelationContext.context("req-789"):
+        driver.select("SELECT 1 AS ID")
+
+    assert raw_connection.calls[-1][2] == {
+        "query_tags": {"env": "staging", "owner": "data", "sqlspec_correlation": "req-789", "sqlspec_read_only": "true"}
+    }
+
+
 def test_transactions_default_ignore_transactions_behavior(databricks_connection: DatabricksConnectionFake) -> None:
     """With ignore_transactions=True, begin rejects interactive transactions while commit/rollback are no-ops."""
     driver = DatabricksDriver(databricks_connection)
@@ -530,33 +629,37 @@ def test_driver_close_closes_stream_and_async_cursors(databricks_connection: Dat
         driver.fetch_async_query_result(query_id)
 
 
-def test_data_dictionary_not_installed_and_lazy_caching(
-    databricks_connection: DatabricksConnectionFake, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """data_dictionary raises NotImplementedError before installation and caches the instance once available."""
+def test_data_dictionary_lazy_caching(databricks_connection: DatabricksConnectionFake) -> None:
+    """data_dictionary lazily instantiates and caches DatabricksSyncDataDictionary."""
     driver = DatabricksDriver(databricks_connection)
-
-    def _raise_missing(name: str) -> Any:
-        raise ModuleNotFoundError(name=name)
-
-    monkeypatch.setattr(importlib, "import_module", _raise_missing)
-    with pytest.raises(NotImplementedError, match="Databricks data dictionary is not installed"):
-        _ = driver.data_dictionary
-
-    created: list[object] = []
-
-    class _FakeDictionary:
-        def __init__(self) -> None:
-            created.append(self)
-
-    monkeypatch.setattr(
-        importlib, "import_module", lambda _name: SimpleNamespace(DatabricksSyncDataDictionary=_FakeDictionary)
-    )
     first = driver.data_dictionary
     second = driver.data_dictionary
-    assert isinstance(first, _FakeDictionary)
+    assert isinstance(first, DatabricksSyncDataDictionary)
     assert first is second
-    assert len(created) == 1
+
+
+@pytest.mark.parametrize("mode", ["select_to_arrow", "select_stream"])
+def test_arrow_and_stream_map_cursor_open_errors(
+    databricks_connection: DatabricksConnectionFake, fake_databricks_sql: Any, mode: str
+) -> None:
+    """Cursor acquisition failures in select_to_arrow and Arrow streaming map via DatabricksExceptionHandler."""
+    _ = fake_databricks_sql
+    cursor_error = SessionAlreadyClosedError("session closed during cursor open")
+
+    def _failing_cursor() -> Any:
+        raise cursor_error
+
+    databricks_connection.cursor = _failing_cursor  # type: ignore[method-assign]
+    driver = DatabricksDriver(databricks_connection)
+
+    with pytest.raises(DatabaseConnectionError, match="session closed during cursor open") as exc_info:
+        if mode == "select_to_arrow":
+            driver.select_to_arrow("SELECT 1")
+        else:
+            with driver.select_stream("SELECT 1") as stream:
+                list(stream)
+
+    assert exc_info.value.__cause__ is cursor_error
 
 
 @pytest.mark.parametrize(

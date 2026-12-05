@@ -106,13 +106,17 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         """List schemas in a catalog with SHOW SCHEMAS fallback."""
         self._log_schema_introspect(driver, schema_name=None, table_name=None, operation="schemas")
         if _is_hive_metastore(catalog):
-            rows = _parse_show_schemas(driver.select(_format_show_schemas_sql(catalog)), catalog_name=catalog)
-            return MetadataResult("schemas", capability=_capability("schemas"), items=tuple(rows))
+            hive_rows = _parse_show_schemas(driver.select(_format_show_schemas_sql(catalog)), catalog_name=catalog)
+            return MetadataResult("schemas", capability=_capability("schemas"), items=tuple(hive_rows))
+        should_fallback = False
+        rows: list[Any] = []
         try:
             rows = driver.select(self.get_query("schemas", "list"), catalog_name=catalog)
         except Exception as exc:
             if not _should_fallback_to_show(exc):
                 raise
+            should_fallback = True
+        if should_fallback:
             rows = _parse_show_schemas(driver.select(_format_show_schemas_sql(catalog)), catalog_name=catalog)
         return MetadataResult("schemas", capability=_capability("schemas"), items=tuple(rows))
 
@@ -125,8 +129,10 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         catalog_name, schema_name, _ = self._catalog_scope(driver, schema, None, operation="tables")
         if _is_hive_metastore(catalog_name):
             return self._show_tables(driver, catalog_name=catalog_name, schema_name=schema_name)
+        should_fallback = False
+        tables: list[TableMetadata] = []
         try:
-            return cast(
+            tables = cast(
                 "list[TableMetadata]",
                 driver.select(
                     self.get_query("tables", "by_schema"),
@@ -138,7 +144,10 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         except Exception as exc:
             if not _should_fallback_to_show(exc):
                 raise
+            should_fallback = True
+        if should_fallback:
             return self._show_tables(driver, catalog_name=catalog_name, schema_name=schema_name)
+        return tables
 
     def get_columns(self, driver: Any, table: str | None = None, schema: str | None = None) -> list[ColumnMetadata]:
         """List columns from system.information_schema with DESCRIBE TABLE fallback."""
@@ -147,9 +156,11 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
             return self._describe_columns(
                 driver, catalog_name=catalog_name, schema_name=schema_name, table_name=table_name
             )
+        should_fallback = False
+        columns: list[ColumnMetadata] = []
         try:
             if table_name is not None:
-                return cast(
+                columns = cast(
                     "list[ColumnMetadata]",
                     driver.select(
                         self.get_query("columns", "by_table"),
@@ -159,21 +170,25 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
                         schema_type=ColumnMetadata,
                     ),
                 )
-            return cast(
-                "list[ColumnMetadata]",
-                driver.select(
-                    self.get_query("columns", "by_schema"),
-                    catalog_name=catalog_name,
-                    schema_name=schema_name,
-                    schema_type=ColumnMetadata,
-                ),
-            )
+            else:
+                columns = cast(
+                    "list[ColumnMetadata]",
+                    driver.select(
+                        self.get_query("columns", "by_schema"),
+                        catalog_name=catalog_name,
+                        schema_name=schema_name,
+                        schema_type=ColumnMetadata,
+                    ),
+                )
         except Exception as exc:
             if not _should_fallback_to_show(exc):
                 raise
+            should_fallback = True
+        if should_fallback:
             return self._describe_columns(
                 driver, catalog_name=catalog_name, schema_name=schema_name, table_name=table_name
             )
+        return columns
 
     def get_indexes(self, driver: Any, table: str | None = None, schema: str | None = None) -> list[IndexMetadata]:
         """Return no secondary indexes for Delta Lake tables."""

@@ -322,7 +322,7 @@ def test_lazy_begin_adapters_parity(module_path: str) -> None:
     ids=[spec[0] for spec in _ALL_ADAPTER_SPECS],
 )
 @pytest.mark.parametrize("commit_mode", ["manual", "autocommit", "autocommit_include_redirect"])
-def test_all_24_adapters_lazy_begin_arming_across_commit_modes(
+def test_all_adapters_lazy_begin_arming_across_commit_modes(
     adapter: str,
     cfg_name: str,
     cfg_kwargs: dict[str, Any],
@@ -331,7 +331,7 @@ def test_all_24_adapters_lazy_begin_arming_across_commit_modes(
     commit_mode: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify lazy-begin arming across all 24 adapters in Litestar, Starlette, Flask, and Sanic."""
+    """Verify lazy-begin arming across all adapters in Litestar, Starlette, Flask, and Sanic."""
     import importlib
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -406,7 +406,7 @@ def test_all_24_adapters_lazy_begin_arming_across_commit_modes(
     _ALL_ADAPTER_SPECS,
     ids=[spec[0] for spec in _ALL_ADAPTER_SPECS],
 )
-async def test_all_24_adapters_manual_mode_rollback_and_explicit_commit_contract(
+async def test_all_adapters_manual_mode_rollback_and_explicit_commit_contract(
     adapter: str,
     cfg_name: str,
     cfg_kwargs: dict[str, Any],
@@ -414,7 +414,7 @@ async def test_all_24_adapters_manual_mode_rollback_and_explicit_commit_contract
     is_client_tx_exception: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract across all 24 adapters: manual mode discards uncommitted writes and preserves explicit commit()."""
+    """Contract across all adapters: manual mode discards uncommitted writes and preserves explicit commit()."""
     import importlib
     from types import SimpleNamespace
     from unittest.mock import MagicMock

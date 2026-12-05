@@ -53,7 +53,9 @@ __all__ = (
     "descriptor_column_name",
     "descriptor_type_code",
     "driver_profile",
+    "extract_session_query_tags",
     "format_databricks_identifier",
+    "has_explicit_paramstyle",
     "is_databricks_error",
     "is_local_path_allowed",
     "merge_databricks_derive_overrides",
@@ -61,6 +63,7 @@ __all__ = (
     "normalize_connection_params",
     "normalize_execute_parameters",
     "normalize_many_parameters",
+    "parse_databricks_dsn",
     "resolve_column_names",
     "resolve_paramstyle",
     "resolve_rowcount",
@@ -234,6 +237,97 @@ def resolve_paramstyle(connection_config: Mapping[str, Any] | None) -> Literal["
     return "named" if normalized == "named" else "qmark"
 
 
+def has_explicit_paramstyle(connection_config: Mapping[str, Any] | None) -> bool:
+    """Return whether ``paramstyle`` is explicitly provided via config, DSN, or extra.
+
+    Args:
+        connection_config: Optional Databricks connection configuration mapping.
+
+    Returns:
+        ``True`` if ``paramstyle`` is explicitly set at top level, in ``dsn``, or in ``extra``.
+    """
+    if connection_config is None:
+        return False
+    if connection_config.get("paramstyle") is not None:
+        return True
+    dsn = connection_config.get("dsn")
+    if isinstance(dsn, str) and dsn.strip() and _extract_dsn_query_param(dsn, "paramstyle") is not None:
+        return True
+    extra = connection_config.get("extra")
+    return isinstance(extra, Mapping) and extra.get("paramstyle") is not None
+
+
+def extract_session_query_tags(source: Mapping[str, Any] | None, *, base_tags: Any = None) -> dict[str, str]:
+    """Extract normalized session query tags from connection, session, or feature mappings.
+
+    Args:
+        source: Mapping potentially containing ``session_configuration`` or ``query_tags``.
+        base_tags: Optional fallback tag mapping or ``k1:v1,k2:v2`` string (e.g. ``connection._query_tags``).
+
+    Returns:
+        Merged dictionary of string query tag keys and values.
+    """
+    tags = _parse_query_tags_value(base_tags)
+    if not isinstance(source, Mapping):
+        return tags
+    session_cfg = source.get("session_configuration")
+    if isinstance(session_cfg, Mapping):
+        for cfg_key, cfg_value in session_cfg.items():
+            if str(cfg_key).upper() == "QUERY_TAGS":
+                tags.update(_parse_query_tags_value(cfg_value))
+    if "query_tags" in source:
+        tags.update(_parse_query_tags_value(source.get("query_tags")))
+    return tags
+
+
+def parse_databricks_dsn(dsn: Any, *, label: str = "Databricks dsn") -> dict[str, Any]:
+    """Parse a ``databricks://`` DSN or replica URL into connector keyword arguments.
+
+    Args:
+        dsn: Candidate ``databricks://`` connection or replica URL string.
+        label: Descriptive prefix used in configuration error messages.
+
+    Returns:
+        Dictionary of parsed connection parameters.
+
+    Raises:
+        ImproperConfigurationError: If ``dsn`` is empty, malformed, or uses an invalid scheme or path.
+    """
+    if not isinstance(dsn, str) or not dsn.strip():
+        msg = f"{label} must be a non-empty databricks:// URL"
+        raise ImproperConfigurationError(msg)
+    parsed = urlsplit(dsn.strip())
+    if parsed.scheme.lower() != "databricks":
+        msg = f"{label} must use the databricks:// scheme, got {parsed.scheme!r}"
+        raise ImproperConfigurationError(msg)
+    if not parsed.hostname:
+        msg = f"{label} must include a non-empty server hostname"
+        raise ImproperConfigurationError(msg)
+    result: dict[str, Any] = {"server_hostname": parsed.hostname}
+    if parsed.password is not None and parsed.password != "":
+        result["access_token"] = unquote(parsed.password)
+    raw_path = parsed.path.strip("/")
+    if raw_path:
+        raw_segments = raw_path.split("/")
+        if any(not segment for segment in raw_segments):
+            msg = f"{label} path contains empty segments: {dsn!r}"
+            raise ImproperConfigurationError(msg)
+        if len(raw_segments) > _MAX_DSN_PATH_SEGMENTS:
+            msg = f"{label} path supports at most catalog and schema segments"
+            raise ImproperConfigurationError(msg)
+        result["catalog"] = unquote(raw_segments[0])
+        if len(raw_segments) == _MAX_DSN_PATH_SEGMENTS:
+            result["schema"] = unquote(raw_segments[1])
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if key in POOL_CONFIG_KEYS or key == "dsn":
+            continue
+        if key in _DSN_BOOL_KEYS:
+            result[key] = _parse_bool_query_value(key, value, label=label)
+        elif value != "" or key == "paramstyle":
+            result[key] = value
+    return result
+
+
 def normalize_connection_params(
     connection_config: Mapping[str, Any], *, require_endpoint: bool = False
 ) -> dict[str, Any]:
@@ -261,7 +355,7 @@ def normalize_connection_params(
     }
     dsn = params.pop("dsn", None)
     if dsn is not None:
-        dsn_params = _parse_databricks_dsn(dsn)
+        dsn_params = parse_databricks_dsn(dsn)
         for key, value in dsn_params.items():
             if key not in POOL_CONFIG_KEYS and key != "dsn":
                 params.setdefault(key, value)
@@ -317,7 +411,7 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
         override_dsn = overrides["dsn"]
         if isinstance(override_dsn, str) and override_dsn.strip():
             try:
-                parsed_override = _parse_databricks_dsn(override_dsn)
+                parsed_override = parse_databricks_dsn(override_dsn)
             except ImproperConfigurationError:
                 parsed_override = {}
             for key in parsed_override:
@@ -334,7 +428,7 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
         shadowed.add("dsn")
         if isinstance(base_dsn, str) and base_dsn.strip():
             try:
-                parsed_base = _parse_databricks_dsn(base_dsn)
+                parsed_base = parse_databricks_dsn(base_dsn)
             except ImproperConfigurationError:
                 parsed_base = {}
             for key, value in parsed_base.items():
@@ -638,14 +732,19 @@ def build_remove_volume_sql(volume_file_path: str) -> str:
 
 
 def apply_driver_features(
-    statement_config: StatementConfig | None, driver_features: Mapping[str, Any] | None, *, paramstyle: str = "qmark"
+    statement_config: StatementConfig | None,
+    driver_features: Mapping[str, Any] | None,
+    *,
+    paramstyle: str = "qmark",
+    override_paramstyle: bool = False,
 ) -> tuple[StatementConfig, dict[str, Any]]:
     """Apply Databricks feature defaults, validate staging options, and wire JSON codecs.
 
     Args:
         statement_config: Optional existing ``StatementConfig`` to update.
         driver_features: Optional mapping of Databricks driver feature flags.
-        paramstyle: Execution parameter style used when building a default ``StatementConfig``.
+        paramstyle: Execution parameter style used when building or overriding ``StatementConfig``.
+        override_paramstyle: When ``True``, update an existing ``statement_config`` to use ``paramstyle``.
 
     Returns:
         Tuple of updated ``StatementConfig`` and normalized driver feature dictionary.
@@ -678,9 +777,18 @@ def apply_driver_features(
         return build_statement_config(
             paramstyle=paramstyle, json_serializer=serializer, json_deserializer=deserializer
         ), features
-    updated_config = statement_config.replace(
-        parameter_config=statement_config.parameter_config.with_json_serializers(serializer, deserializer=deserializer)
-    )
+    parameter_config = statement_config.parameter_config.with_json_serializers(serializer, deserializer=deserializer)
+    if override_paramstyle:
+        profile = build_profile(paramstyle=paramstyle)
+        if (
+            parameter_config.default_execution_parameter_style != profile.default_execution_style
+            or parameter_config.supported_execution_parameter_styles != profile.supported_execution_styles
+        ):
+            parameter_config = parameter_config.replace(
+                default_execution_parameter_style=profile.default_execution_style,
+                supported_execution_parameter_styles=set(profile.supported_execution_styles or ()),
+            )
+    updated_config = statement_config.replace(parameter_config=parameter_config)
     return updated_config, features
 
 
@@ -999,50 +1107,31 @@ def _extract_dsn_query_param(dsn: str, key: str) -> str | None:
     return found
 
 
-def _parse_bool_query_value(key: str, value: str) -> bool:
+def _parse_bool_query_value(key: str, value: str, *, label: str = "Databricks DSN") -> bool:
     lowered = value.strip().lower()
     if lowered in {"1", "true", "yes"}:
         return True
     if lowered in {"0", "false", "no"}:
         return False
-    msg = f"Databricks DSN query parameter {key!r} must be a boolean, got {value!r}"
+    msg = f"{label} query parameter {key!r} must be a boolean, got {value!r}"
     raise ImproperConfigurationError(msg)
 
 
-def _parse_databricks_dsn(dsn: Any) -> dict[str, Any]:
-    if not isinstance(dsn, str) or not dsn.strip():
-        msg = "Databricks dsn must be a non-empty databricks:// URL"
-        raise ImproperConfigurationError(msg)
-    parsed = urlsplit(dsn.strip())
-    if parsed.scheme.lower() != "databricks":
-        msg = f"Databricks dsn must use the databricks:// scheme, got {parsed.scheme!r}"
-        raise ImproperConfigurationError(msg)
-    if not parsed.hostname:
-        msg = "Databricks dsn must include a non-empty server hostname"
-        raise ImproperConfigurationError(msg)
-    result: dict[str, Any] = {"server_hostname": parsed.hostname}
-    if parsed.password is not None and parsed.password != "":
-        result["access_token"] = unquote(parsed.password)
-    raw_path = parsed.path.strip("/")
-    if raw_path:
-        raw_segments = raw_path.split("/")
-        if any(not segment for segment in raw_segments):
-            msg = f"Databricks dsn path contains empty segments: {dsn!r}"
-            raise ImproperConfigurationError(msg)
-        if len(raw_segments) > _MAX_DSN_PATH_SEGMENTS:
-            msg = "Databricks dsn path supports at most catalog and schema segments"
-            raise ImproperConfigurationError(msg)
-        result["catalog"] = unquote(raw_segments[0])
-        if len(raw_segments) == _MAX_DSN_PATH_SEGMENTS:
-            result["schema"] = unquote(raw_segments[1])
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key in POOL_CONFIG_KEYS or key == "dsn":
-            continue
-        if key in _DSN_BOOL_KEYS:
-            result[key] = _parse_bool_query_value(key, value)
-        elif value != "" or key == "paramstyle":
-            result[key] = value
-    return result
+def _parse_query_tags_value(raw: Any) -> dict[str, str]:
+    if isinstance(raw, Mapping):
+        return {str(key): str(value) for key, value in raw.items()}
+    if isinstance(raw, str):
+        tags: dict[str, str] = {}
+        for part in raw.split(","):
+            stripped = part.strip()
+            if not stripped or ":" not in stripped:
+                continue
+            key, value = stripped.split(":", 1)
+            cleaned_key = key.strip()
+            if cleaned_key:
+                tags[cleaned_key] = value.strip()
+        return tags
+    return {}
 
 
 def _build_m2m_credentials_provider(*, server_hostname: Any, client_id: str, client_secret: str) -> Callable[[], Any]:

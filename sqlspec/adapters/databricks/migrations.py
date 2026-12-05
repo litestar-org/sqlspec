@@ -66,7 +66,6 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
             lock_lease_seconds=lock_lease_seconds,
         )
         qualified_table = _format_backtick_table(catalog_name, schema_name, table_name)
-        self._version_table_catalog = catalog_name
         self.version_table = qualified_table
         self._configured_version_table = qualified_table
 

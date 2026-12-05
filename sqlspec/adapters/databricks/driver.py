@@ -1,14 +1,13 @@
 """Synchronous Databricks SQL Warehouse execution driver and Cloud Fetch Arrow pipelines."""
 
 import contextlib
-import importlib
 import io
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from mypy_extensions import mypyc_attr
 
@@ -26,6 +25,7 @@ from sqlspec.adapters.databricks.core import (
     descriptor_column_name,
     descriptor_type_code,
     driver_profile,
+    extract_session_query_tags,
     format_databricks_identifier,
     is_databricks_error,
     is_local_path_allowed,
@@ -242,31 +242,17 @@ class DatabricksDriver(SyncDriverAdapterBase):
         self._data_dictionary: DatabricksSyncDataDictionary | None = None
         self._in_transaction: bool = False
         self._migration_schema_restore: tuple[str | None, str] | None = None
-        raw_tags = getattr(connection, "_query_tags", None)
-        self._session_query_tags: dict[str, str] = (
-            {str(key): str(value) for key, value in raw_tags.items()} if isinstance(raw_tags, Mapping) else {}
+        self._session_query_tags: dict[str, str] = extract_session_query_tags(
+            self.driver_features, base_tags=getattr(connection, "_query_tags", None)
         )
 
     @property
     def data_dictionary(self) -> "DatabricksSyncDataDictionary":
-        """Return the lazily loaded Databricks Unity Catalog data dictionary.
-
-        Raises:
-            NotImplementedError: If the Databricks data dictionary module is not installed.
-        """
+        """Return the lazily loaded Databricks Unity Catalog data dictionary."""
         if self._data_dictionary is None:
-            try:
-                module = importlib.import_module("sqlspec.adapters.databricks.data_dictionary")
-            except ModuleNotFoundError as exc:
-                if exc.name == "sqlspec.adapters.databricks.data_dictionary":
-                    msg = "Databricks data dictionary is not installed"
-                    raise NotImplementedError(msg) from exc
-                raise
-            dictionary_cls = getattr(module, "DatabricksSyncDataDictionary", None)
-            if dictionary_cls is None:
-                msg = "Databricks data dictionary is not installed"
-                raise NotImplementedError(msg)
-            self._data_dictionary = cast("DatabricksSyncDataDictionary", dictionary_cls())
+            from sqlspec.adapters.databricks.data_dictionary import DatabricksSyncDataDictionary
+
+            self._data_dictionary = DatabricksSyncDataDictionary()
         return self._data_dictionary
 
     def close(self) -> None:
@@ -654,13 +640,14 @@ class DatabricksDriver(SyncDriverAdapterBase):
         ensure_pyarrow()
         config = statement_config or self.statement_config
         prepared = self.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
-        cursor = self.connection.cursor()
         handler = self.handle_database_exceptions()
+        cursor: Any = None
         result: ArrowResult | None = None
         close_cursor: Callable[[], None] | None = None
         reader_owned = False
         try:
             with handler:
+                cursor = self.connection.cursor()
                 sql, params = self._compiled_sql(prepared, config)
                 self._execute_cursor(cursor, sql, params, statement=prepared)
                 if return_format == "reader":
@@ -679,7 +666,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
                     )
             self._check_pending_exception(handler)
         finally:
-            if not reader_owned:
+            if not reader_owned and cursor is not None:
                 if close_cursor is not None:
                     with contextlib.suppress(Exception):
                         close_cursor()
@@ -744,6 +731,8 @@ class DatabricksDriver(SyncDriverAdapterBase):
         catalog_name, schema_name = _parse_databricks_schema_identifier(schema)
         if catalog_name is not None and catalog_name.lower() == "hive_metastore":
             return self._has_schema_via_show(catalog_name=catalog_name, schema_name=schema_name)
+        should_fallback = False
+        count: Any = None
         try:
             if catalog_name is not None:
                 count = self.select_value_or_none(
@@ -761,6 +750,8 @@ class DatabricksDriver(SyncDriverAdapterBase):
         except Exception as exc:
             if not _should_fallback_to_show_schemas(exc):
                 raise
+            should_fallback = True
+        if should_fallback:
             return self._has_schema_via_show(catalog_name=catalog_name, schema_name=schema_name)
         return bool(count)
 
@@ -1093,18 +1084,15 @@ class DatabricksDriver(SyncDriverAdapterBase):
         handler = self.handle_database_exceptions()
         with handler, self.with_cursor(self.connection) as cursor:
             try:
+                uploaded_local = False
                 if allowed_dir is not None:
                     with TemporaryDirectory(dir=allowed_dir, prefix="sqlspec_dbx_") as directory:
                         local_file = Path(directory) / "part_0.parquet"
                         pq.write_table(arrow_table, local_file)
                         if is_local_path_allowed(local_file, allowed_paths):
                             cursor.execute(build_put_volume_sql(str(local_file), remote_path))
-                        else:
-                            buffer = io.BytesIO()
-                            pq.write_table(arrow_table, buffer)
-                            buffer.seek(0)
-                            cursor.execute(build_put_volume_sql("__input_stream__", remote_path), input_stream=buffer)
-                else:
+                            uploaded_local = True
+                if not uploaded_local:
                     buffer = io.BytesIO()
                     pq.write_table(arrow_table, buffer)
                     buffer.seek(0)
@@ -1182,7 +1170,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
         tags["sqlspec_correlation"] = correlation
         if statement is not None:
             tags["sqlspec_read_only"] = "true" if statement.is_read_only() else "false"
-        return {"query_tags": tags} if tags else {}
+        return {"query_tags": tags}
 
     def _execute_cursor(self, cursor: Any, sql: str, params: Any, *, statement: SQL | None = None) -> None:
         options = self._statement_execute_options(statement)
@@ -1251,11 +1239,7 @@ def _resolve_writable_staging_dir(allowed_paths: Any) -> Path | None:
             candidate = Path(entry).resolve()
         except OSError:
             continue
-        if (
-            candidate.is_dir()
-            and os.access(candidate, os.W_OK | os.X_OK)
-            and is_local_path_allowed(candidate, allowed_paths)
-        ):
+        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
             return candidate
     return None
 
@@ -1346,11 +1330,12 @@ class _DatabricksArrowStreamSource:
         if self._driver.connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         ensure_pyarrow()
-        cursor = self._driver.connection.cursor()
-        close_cursor = self._driver._track_stream_cursor(cursor)
+        close_cursor: Callable[[], None] | None = None
         handler = self._driver.handle_database_exceptions()
         try:
             with handler:
+                cursor = self._driver.connection.cursor()
+                close_cursor = self._driver._track_stream_cursor(cursor)
                 sql, params = self._driver._compiled_sql(self._statement, self._driver.statement_config)
                 self._driver._execute_cursor(cursor, sql, params, statement=self._statement)
                 names = normalize_column_names(
@@ -1371,7 +1356,8 @@ class _DatabricksArrowStreamSource:
                 self._iterator = iter(self._reader)
             self._driver._check_pending_exception(handler)
         except BaseException:
-            close_cursor()
+            if close_cursor is not None:
+                close_cursor()
             raise
 
     def fetch_chunk(self) -> list[dict[str, Any]]:

@@ -541,7 +541,14 @@ def test_tenant_lease_bypass_skips_scope_switching_and_releases_cleanly() -> Non
 
 @pytest.mark.parametrize(
     ("connection_config", "expected_events"),
-    [({}, []), ({"ignore_transactions": True}, []), ({"ignore_transactions": False}, ["rollback"])],
+    [
+        ({}, []),
+        ({"ignore_transactions": True}, []),
+        ({"ignore_transactions": False}, ["rollback"]),
+        ({"extra": {"ignore_transactions": False}}, ["rollback"]),
+        ({"dsn": "databricks://workspace.example.com?ignore_transactions=false"}, ["rollback"]),
+        ({"dsn": "databricks://workspace.example.com?ignore_transactions=true"}, []),
+    ],
 )
 def test_tenant_lease_finish_transaction_respects_ignore_transactions(
     connection_config: dict[str, Any], expected_events: list[str]

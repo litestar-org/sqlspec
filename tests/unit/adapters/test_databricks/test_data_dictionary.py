@@ -107,30 +107,34 @@ def test_databricks_version_caches_across_repeated_calls() -> None:
     assert "current_version" in driver.calls[0][0].lower()
 
 
-def test_databricks_capabilities_types_and_static_features() -> None:
+@pytest.mark.parametrize(
+    "supported_domain",
+    ["schemas", "objects", "tables", "columns", "constraints", "foreign_keys", "views", "routines", "ddl"],
+)
+def test_databricks_supported_capabilities(supported_domain: str) -> None:
     driver = _RecordingSyncDriver()
     dictionary = databricks_adapter_dictionary.DatabricksSyncDataDictionary()
 
-    profile = dictionary.get_metadata_capabilities(driver)
-    for supported_domain in (
-        "schemas",
-        "objects",
-        "tables",
-        "columns",
-        "constraints",
-        "foreign_keys",
-        "views",
-        "routines",
-        "ddl",
-    ):
-        capability = profile.get(supported_domain)
-        assert capability.support == MetadataSupport.SUPPORTED
-        assert capability.fidelity == MetadataFidelity.NATIVE
-        assert capability.source == MetadataSource.CATALOG
+    capability = dictionary.get_metadata_capabilities(driver).get(supported_domain)
 
-    for unsupported_domain in ("indexes", "sequences", "privileges", "dependencies"):
-        capability = profile.get(unsupported_domain)
-        assert capability.support == MetadataSupport.UNSUPPORTED
+    assert capability.support == MetadataSupport.SUPPORTED
+    assert capability.fidelity == MetadataFidelity.NATIVE
+    assert capability.source == MetadataSource.CATALOG
+
+
+@pytest.mark.parametrize("unsupported_domain", ["indexes", "sequences", "privileges", "dependencies"])
+def test_databricks_unsupported_capabilities(unsupported_domain: str) -> None:
+    driver = _RecordingSyncDriver()
+    dictionary = databricks_adapter_dictionary.DatabricksSyncDataDictionary()
+
+    capability = dictionary.get_metadata_capabilities(driver).get(unsupported_domain)
+
+    assert capability.support == MetadataSupport.UNSUPPORTED
+
+
+def test_databricks_types_and_static_features() -> None:
+    driver = _RecordingSyncDriver()
+    dictionary = databricks_adapter_dictionary.DatabricksSyncDataDictionary()
 
     assert dictionary.get_indexes(driver, "orders") == []
     assert dictionary.get_optimal_type(driver, "text") == "STRING"

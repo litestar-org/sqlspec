@@ -337,6 +337,7 @@ def test_replica_http_path_and_url_shorthands() -> None:
     assert first.connection_config["server_hostname"] == "primary.example.com"
     assert first.connection_config["http_path"] == "/sql/1.0/warehouses/ro"
     assert first.connection_config["catalog"] == "prod"
+    assert first.statement_config.parameter_config.default_execution_parameter_style == ParameterStyle.QMARK
 
     assert second.connection_config["server_hostname"] == "ro.example.com"
     assert second.connection_config["http_path"] == "/sql/1.0/warehouses/bi"
@@ -345,6 +346,7 @@ def test_replica_http_path_and_url_shorthands() -> None:
     assert second.connection_config["access_token"] == "test-token-placeholder"
     assert second.connection_config["ignore_transactions"] is False
     assert second.connection_config["paramstyle"] == "named"
+    assert second.statement_config.parameter_config.default_execution_parameter_style == ParameterStyle.NAMED_COLON
 
 
 @pytest.mark.parametrize(
@@ -426,6 +428,55 @@ def test_derive_pool_expands_dsn_on_endpoint_override() -> None:
     assert derived.connection_config["catalog"] == "main"
     assert derived.connection_config["schema"] == "default"
     assert derived.connection_config["access_token"] == "test-token-placeholder"
+
+
+@pytest.mark.parametrize(
+    ("primary_paramstyle", "override_paramstyle", "expected_style"),
+    [("qmark", "named", ParameterStyle.NAMED_COLON), ("named", "qmark", ParameterStyle.QMARK)],
+)
+def test_derive_pool_paramstyle_updates_statement_config(
+    primary_paramstyle: str, override_paramstyle: str, expected_style: ParameterStyle
+) -> None:
+    """derive_pool(paramstyle=...) rebuilds statement_config for the overridden paramstyle."""
+    primary = DatabricksConfig(
+        connection_config={
+            "server_hostname": "primary.example.com",
+            "http_path": "/sql/1.0/warehouses/primary",
+            "paramstyle": primary_paramstyle,
+        }
+    )
+
+    derived = primary.derive_pool(paramstyle=override_paramstyle)
+
+    assert derived.connection_config["paramstyle"] == override_paramstyle
+    assert derived.statement_config.parameter_config.default_execution_parameter_style == expected_style
+    assert derived.statement_config.parameter_config.supported_execution_parameter_styles == frozenset({expected_style})
+
+
+@pytest.mark.parametrize(
+    ("primary_paramstyle", "replica_paramstyle", "expected_style"),
+    [("qmark", "named", ParameterStyle.NAMED_COLON), ("named", "qmark", ParameterStyle.QMARK)],
+)
+def test_replica_url_paramstyle_updates_statement_config(
+    primary_paramstyle: str, replica_paramstyle: str, expected_style: ParameterStyle
+) -> None:
+    """Replica databricks:// URL ?paramstyle=... updates derived statement_config parameter style."""
+    primary = DatabricksConfig(
+        connection_config={
+            "server_hostname": "primary.example.com",
+            "http_path": "/sql/1.0/warehouses/primary",
+            "access_token": "test-token-placeholder",
+            "paramstyle": primary_paramstyle,
+        },
+        replicas=[
+            f"databricks://token:test-token-placeholder@ro.example.com/analytics?http_path=/sql/1.0/warehouses/ro&paramstyle={replica_paramstyle}"
+        ],
+    )
+
+    replica = primary.replica_groups["default"].configs[0]
+    assert replica.connection_config["paramstyle"] == replica_paramstyle
+    assert replica.statement_config.parameter_config.default_execution_parameter_style == expected_style
+    assert replica.statement_config.parameter_config.supported_execution_parameter_styles == frozenset({expected_style})
 
 
 def test_typeddict_modeled_keys() -> None:

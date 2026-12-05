@@ -6,9 +6,16 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.adapters.databricks.core import normalize_connection_params
 from sqlspec.core.tenant.base import TenantLeaseState, with_cause
 from sqlspec.driver._tenant import SyncTenantLease
-from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
+from sqlspec.exceptions import (
+    ImproperConfigurationError,
+    MissingDependencyError,
+    TenantCleanupError,
+    TenantContextError,
+)
+from sqlspec.utils.text import quote_backtick_identifier
 
 if TYPE_CHECKING:
     from sqlspec.core.tenant.base import SyncTenantStrategy
@@ -115,9 +122,9 @@ class DatabricksCatalogSchemaStrategy:
             try:
                 prior_catalog, prior_schema = _read_current_scope(cursor)
                 if target_catalog is not None:
-                    cursor.execute(f"USE CATALOG {_quote_identifier(target_catalog)}")
+                    cursor.execute(f"USE CATALOG {quote_backtick_identifier(target_catalog)}")
                 if target_schema is not None:
-                    cursor.execute(f"USE SCHEMA {_quote_identifier(target_schema)}")
+                    cursor.execute(f"USE SCHEMA {quote_backtick_identifier(target_schema)}")
                 active_catalog, active_schema = _read_current_scope(cursor)
             finally:
                 cursor.close()
@@ -289,11 +296,7 @@ class DatabricksTenantLease(SyncTenantLease):
 
     def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
         _ = exc_type
-        connection_config = getattr(self._config, "connection_config", None)
-        ignore_transactions = (
-            connection_config.get("ignore_transactions", True) if isinstance(connection_config, Mapping) else True
-        )
-        if not ignore_transactions:
+        if not _resolve_lease_ignore_transactions(connection, self._config):
             rollback = getattr(connection, "rollback", None)
             if callable(rollback):
                 rollback()
@@ -333,15 +336,33 @@ def _split_catalog_schema(tenant_id: str) -> tuple[str, str]:
     return parts[0], parts[1]
 
 
-def _quote_identifier(name: str) -> str:
-    return f"`{name.replace('`', '``')}`"
+def _resolve_lease_ignore_transactions(connection: Any, config: Any) -> bool:
+    flag = getattr(connection, "_ignore_transactions", None)
+    if flag is not None:
+        return bool(flag)
+    flag = getattr(connection, "ignore_transactions", None)
+    if flag is not None:
+        return bool(flag)
+    connection_config = getattr(config, "connection_config", None)
+    if isinstance(connection_config, Mapping):
+        try:
+            normalized = normalize_connection_params(connection_config, require_endpoint=False)
+        except (ImproperConfigurationError, MissingDependencyError):
+            raw = connection_config.get("ignore_transactions")
+            if raw is None:
+                extra = connection_config.get("extra")
+                if isinstance(extra, Mapping):
+                    raw = extra.get("ignore_transactions")
+            return True if raw is None else bool(raw)
+        return bool(normalized.get("ignore_transactions", True))
+    return True
 
 
 def _prepare_baseline_identifier(name: object, label: str) -> tuple[str, str]:
     if not isinstance(name, str) or not name.strip() or "\x00" in name:
         msg = f"Databricks baseline {label} must be a nonblank, NUL-free string"
         raise TenantCleanupError(msg)
-    return name, _quote_identifier(name)
+    return name, quote_backtick_identifier(name)
 
 
 def _read_current_scope(cursor: Any) -> tuple[str, str]:

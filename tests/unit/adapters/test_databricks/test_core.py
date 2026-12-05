@@ -97,7 +97,9 @@ def test_core_public_exports_and_singletons() -> None:
         "descriptor_column_name",
         "descriptor_type_code",
         "driver_profile",
+        "extract_session_query_tags",
         "format_databricks_identifier",
+        "has_explicit_paramstyle",
         "is_databricks_error",
         "is_local_path_allowed",
         "merge_databricks_derive_overrides",
@@ -105,6 +107,7 @@ def test_core_public_exports_and_singletons() -> None:
         "normalize_connection_params",
         "normalize_execute_parameters",
         "normalize_many_parameters",
+        "parse_databricks_dsn",
         "resolve_column_names",
         "resolve_paramstyle",
         "resolve_rowcount",
@@ -151,7 +154,7 @@ def test_build_profile_valid_paramstyles(paramstyle: str, expected_style: Parame
     assert profile.default_style == ParameterStyle.QMARK
     assert profile.supported_styles == {ParameterStyle.QMARK, ParameterStyle.NAMED_COLON}
     assert profile.default_execution_style == expected_style
-    assert profile.supported_execution_styles == {expected_style}
+    assert profile.supported_execution_styles == frozenset({expected_style})
     assert profile.has_native_list_expansion is False
     assert profile.preserve_parameter_format is True
     assert profile.needs_static_script_compilation is False
@@ -177,7 +180,7 @@ def test_build_statement_config(paramstyle: str, expected_style: ParameterStyle)
     """build_statement_config binds Databricks dialect, execution style, and JSON codecs."""
 
     def custom_serializer(value: Any) -> str:
-        return f"ser:{value}"
+        return f"json:{value}"
 
     def custom_deserializer(text: str) -> Any:
         return {"raw": text}

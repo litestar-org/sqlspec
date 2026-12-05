@@ -73,8 +73,8 @@ def test_databricks_typing_public_exports() -> None:
 @pytest.mark.parametrize(("body_error", "fail_close"), [(False, False), (True, False), (False, True), (True, True)])
 def test_databricks_cursor_lifecycle(body_error: bool, fail_close: bool) -> None:
     """DatabricksCursor opens once, closes on exit, resets cursor to None, and suppresses close errors."""
-    raw_cursor = _StubRawCursor(fail_close=fail_close)
-    connection = _StubConnection(raw_cursor)
+    raw_cursor: Any = _StubRawCursor(fail_close=fail_close)
+    connection: Any = _StubConnection(raw_cursor)
     cursor_cm = DatabricksCursor(connection)
 
     if body_error:

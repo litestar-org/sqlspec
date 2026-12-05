@@ -34,12 +34,15 @@ def test_mypyc_inventory_validates_cleanly() -> None:
         "sqlspec/adapters/databricks/pool.py",
         "sqlspec/adapters/databricks/type_converter.py",
         "sqlspec/adapters/databricks/driver.py",
+        "sqlspec/adapters/databricks/migrations.py",
+        "sqlspec/adapters/databricks/tenant.py",
+        "sqlspec/data_dictionary/dialects/databricks/config.py",
     ],
 )
 def test_mypyc_inventory_classifies_databricks_compiled_modules(
     mypyc_inventory: dict[str, Any], module_path: str
 ) -> None:
-    """Chapter 1 Databricks compiled modules are classified as compile_now and compiled."""
+    """Databricks compiled modules are classified as compile_now and compiled."""
     assert module_path in mypyc_inventory["compiled_modules"]
     assert module_path not in mypyc_inventory["interpreted_modules"]
     assert module_path in mypyc_inventory["hot_surfaces"]
@@ -53,6 +56,8 @@ def test_mypyc_inventory_classifies_databricks_compiled_modules(
         ("sqlspec/adapters/databricks/__init__.py", None),
         ("sqlspec/adapters/databricks/_typing.py", None),
         ("sqlspec/adapters/databricks/config.py", "helper_split_first"),
+        ("sqlspec/adapters/databricks/data_dictionary.py", "hard_block"),
+        ("sqlspec/data_dictionary/dialects/databricks/dictionary.py", "hard_block"),
     ],
 )
 def test_mypyc_inventory_classifies_databricks_interpreted_modules(
@@ -68,11 +73,12 @@ def test_mypyc_inventory_classifies_databricks_interpreted_modules(
 
 
 def test_mypyc_inventory_reports_databricks_in_adapter_driver_shells(mypyc_inventory: dict[str, Any]) -> None:
-    """adapter_driver_shells includes Databricks and reports all 25 adapter drivers."""
+    """adapter_driver_shells includes Databricks and matches the discovered driver module count."""
     driver_shells = mypyc_inventory["adapter_driver_shells"]
     assert "sqlspec/adapters/databricks/driver.py" in driver_shells["modules"]
-    assert driver_shells["count"] == 25
-    assert "All 25 adapter driver shells" in driver_shells["reason"]
+    assert driver_shells["count"] == len(driver_shells["modules"])
+    assert driver_shells["status"] == "compiled"
+    assert driver_shells["classification"] == "compile_now"
 
 
 @pytest.mark.parametrize(
@@ -81,10 +87,12 @@ def test_mypyc_inventory_reports_databricks_in_adapter_driver_shells(mypyc_inven
         ("databricks_core", "sqlspec.adapters.databricks.core", "normalize_connection_params"),
         ("databricks_pool", "sqlspec.adapters.databricks.pool", "DatabricksConnectionPool"),
         ("databricks_driver", "sqlspec.adapters.databricks.driver", None),
+        ("databricks_migrations", "sqlspec.adapters.databricks.migrations", "DatabricksSyncMigrationTracker"),
+        ("databricks_tenant", "sqlspec.adapters.databricks.tenant", None),
     ],
 )
 def test_mypyc_smoke_imports_include_databricks_entries(entry_name: str, module: str, attribute: str | None) -> None:
-    """SMOKE_IMPORTS registers compiled Databricks core, pool, and driver entries."""
+    """SMOKE_IMPORTS registers compiled Databricks core, pool, driver, migrations, and tenant entries."""
     smoke_by_name = {entry.name: entry for entry in SMOKE_IMPORTS}
     assert entry_name in smoke_by_name
     entry = smoke_by_name[entry_name]

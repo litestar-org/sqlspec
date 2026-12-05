@@ -267,7 +267,7 @@ def test_tracker_query_builders_emit_backtick_lowercase_aliases() -> None:
 
     assert "AS `version_num`" in current_sql
     assert "`main`.`analytics`.`ddl_migrations`" in current_sql
-    for column in (
+    assert set(re.findall(r"AS `([^`]+)`", re.split(r"\bFROM\b", applied_sql, maxsplit=1)[0])) == {
         "version_num",
         "version_type",
         "execution_sequence",
@@ -277,8 +277,7 @@ def test_tracker_query_builders_emit_backtick_lowercase_aliases() -> None:
         "checksum",
         "applied_by",
         "replaces",
-    ):
-        assert f"AS `{column}`" in applied_sql
+    }
     assert "AS `next_seq`" in next_seq_sql
     assert "AS `version_num`" in check_sql
 

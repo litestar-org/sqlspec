@@ -35,8 +35,6 @@ from tests.unit.adapters.test_databricks.conftest import (
     SessionAlreadyClosedError,
 )
 
-__all__ = ()
-
 
 @pytest.mark.parametrize(
     ("volume_path", "file_name", "expected_prefix", "expected_suffix"),

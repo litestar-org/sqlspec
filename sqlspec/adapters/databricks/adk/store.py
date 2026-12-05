@@ -1,16 +1,21 @@
 """Synchronous Databricks persistence for Google ADK sessions and memory."""
 
 import datetime as dt
-from collections.abc import Sequence
-from typing import Any, ClassVar, Final, Literal
+from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar, Final, Literal, cast
 
 from sqlspec.adapters.databricks.config import DatabricksConfig
+from sqlspec.data_dictionary.dialects.databricks.config import (
+    parse_databricks_catalog_scope,
+    quote_databricks_identifier,
+)
 from sqlspec.exceptions import NotFoundError, SerializationConflictError, SQLSpecError
 from sqlspec.extensions.adk._types import SessionOrderBy, StoredEvent, StoredSession
 from sqlspec.extensions.adk.converters import merge_scoped_state
 from sqlspec.extensions.adk.memory._types import StoredMemory
 from sqlspec.extensions.adk.memory.store import BaseSyncADKMemoryStore
 from sqlspec.extensions.adk.store import BaseSyncADKStore, normalize_session_list_options
+from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers import from_json, to_json
 
@@ -503,6 +508,16 @@ class DatabricksADKStore(BaseSyncADKStore[DatabricksConfig]):
             parameters,
         )
 
+    def _schema_targets(self) -> list[SchemaTarget]:
+        ddl_targets = (
+            (self._session_table, self._sessions_table_ddl()),
+            (self._events_table, self._events_table_ddl()),
+            (self._app_state_table, self._app_states_table_ddl()),
+            (self._user_state_table, self._user_states_table_ddl()),
+            (self._metadata_table, self._metadata_table_ddl()),
+        )
+        return [_databricks_schema_target(table, ddl) for table, ddl in ddl_targets]
+
     def _sessions_table_ddl(self) -> str:
         owner = f", {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
         return (
@@ -600,7 +615,7 @@ class DatabricksADKMemoryStore(BaseSyncADKMemoryStore[DatabricksConfig]):
         with self._config.provide_session() as driver:
             for entry in entries:
                 parameters: list[Any] = []
-                entry_values: dict[str, Any] = dict(entry)
+                entry_values = cast("Mapping[str, Any]", entry)
                 for column in columns:
                     value = owner_id if column == self._owner_id_column_name else entry_values[column]
                     parameters.append(
@@ -713,6 +728,11 @@ class DatabricksADKMemoryStore(BaseSyncADKMemoryStore[DatabricksConfig]):
                 return 0
             raise
 
+    def _schema_targets(self) -> list[SchemaTarget]:
+        if not self._enabled:
+            return []
+        return [_databricks_schema_target(self._memory_table, self._memory_table_ddl())]
+
     def _memory_table_ddl(self) -> str:
         owner = f", {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
         return (
@@ -725,6 +745,18 @@ class DatabricksADKMemoryStore(BaseSyncADKMemoryStore[DatabricksConfig]):
 
     def _drop_memory_table_sql(self) -> list[str]:
         return [f"DROP TABLE IF EXISTS {self._memory_table}"]
+
+
+def _databricks_schema_target(table: str, ddl: str) -> SchemaTarget:
+    target = SchemaTarget.from_ddl(table, ddl, dialect="databricks")
+    catalog_name, schema_name, table_name = parse_databricks_catalog_scope(None, table)
+    if table_name is not None:
+        target.table_name = table_name
+    if catalog_name is not None and schema_name is not None:
+        target.schema = f"{quote_databricks_identifier(catalog_name)}.{quote_databricks_identifier(schema_name)}"
+    elif schema_name is not None:
+        target.schema = schema_name
+    return target
 
 
 def _decode_json_object(raw: Any) -> dict[str, Any]:
