@@ -162,7 +162,8 @@ def test_opt_in_simplify_expressions_simplifies_and_uses_distinct_cache_entry() 
     unsimplified_again = Select("*").from_("t").where("NOT b < 1 AND NOT b <= 1").build()
 
     assert 'NOT "t"."b" < 1 AND NOT "t"."b" <= 1' in " ".join(unsimplified.sql.split())
-    assert '"t"."b" >= 1' in simplified.sql
+    assert '"t"."b" > 1' in simplified.sql
+    assert "NOT" not in simplified.sql
     assert unsimplified_again.sql == unsimplified.sql
 
 
