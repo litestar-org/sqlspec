@@ -12,8 +12,8 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
-from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot import Dialect, exp
+from sqlglot.errors import ParseError, SqlglotError
 
 import sqlspec.builder._parsing_utils as parsing_utils
 from sqlspec import sql
@@ -334,6 +334,57 @@ def test_niladic_function_keywords_remain_columns_without_a_dialect_function() -
     assert isinstance(column, exp.Column)
     assert isinstance(ordering.this, exp.Column)
     assert ordering.sql(dialect="postgres") == "sysdate"
+
+
+def _bare_word_parses_as_column_only_on_fast_path(word: str, dialect: str | None) -> bool:
+    try:
+        fast = parse_order_expression(word, dialect=dialect)
+        parsed = exp.maybe_parse(word, into=exp.Ordered, dialect=dialect)
+    except (SQLBuilderError, SqlglotError):
+        return False
+    return isinstance(fast.this, exp.Column) and not isinstance(parsed.this, (exp.Column, exp.Identifier))
+
+
+@pytest.mark.parametrize(
+    ("dialect", "known_differences"),
+    [
+        pytest.param(None, set(), id="default"),
+        pytest.param("postgres", set(), id="postgres"),
+        pytest.param("mysql", set(), id="mysql"),
+        pytest.param("sqlite", set(), id="sqlite"),
+        pytest.param("duckdb", set(), id="duckdb"),
+        pytest.param("oracle", {"uid"}, id="oracle"),
+        pytest.param("tsql", set(), id="tsql"),
+        pytest.param("bigquery", set(), id="bigquery"),
+        pytest.param("snowflake", set(), id="snowflake"),
+        pytest.param("spanner", set(), id="spanner"),
+        pytest.param("teradata", set(), id="teradata"),
+        pytest.param("db2", set(), id="db2"),
+        pytest.param("sybase", set(), id="sybase"),
+        pytest.param("sqlanywhere", set(), id="sqlanywhere"),
+        pytest.param("databricks", set(), id="databricks"),
+    ],
+)
+def test_parse_order_expression_bare_keywords_agree_with_dialect_parser(
+    dialect: str | None, known_differences: set[str]
+) -> None:
+    """Bare dialect keywords built without the parser resolve to what the dialect parser returns.
+
+    A keyword the dialect parses as a function must be listed in the builder's bare keyword set so it
+    reaches the parser. ``if`` is a statement keyword that stays an identifier, and ``uid`` stays a
+    column on Oracle because it is a common column name; ``sql.raw("UID")`` selects the function.
+    """
+    parse_order_expression("placeholder", dialect=dialect)
+    resolved = Dialect.get_or_raise(dialect)
+    words = {
+        word.lower()
+        for word in (*resolved.tokenizer_class.KEYWORDS, *resolved.parser_class.NO_PAREN_FUNCTION_PARSERS)
+        if word.isidentifier()
+    }
+
+    differences = {word for word in words if _bare_word_parses_as_column_only_on_fast_path(word, dialect)}
+
+    assert differences - {"if"} == known_differences
 
 
 def test_parse_column_expression_sqlglot_passthrough() -> None:

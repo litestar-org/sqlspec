@@ -92,6 +92,7 @@ _BARE_KEYWORDS: Final[frozenset[str]] = frozenset({
     "current_date",
     "current_date_utc",
     "current_datetime",
+    "current_path",
     "current_schema",
     "current_time",
     "current_timestamp",
