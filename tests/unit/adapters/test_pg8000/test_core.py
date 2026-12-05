@@ -601,12 +601,13 @@ def test_pg8000_stream_source_maps_start_and_fetch_errors_and_closes_cursor() ->
 
 
 def test_collect_rows_and_execute_cache_hit_materialize_tuple_fetchall() -> None:
-    """Verify tuple results from pg8000 fetchall() materialize as list payloads for SQLResult."""
+    """Verify tuple-of-list results from pg8000 fetchall() materialize as list[tuple] for SQLResult."""
     description = (("id", 23, None, None, None, None, None), ("label", 25, None, None, None, None, None))
     rows, names = collect_rows(([1, "alpha"], [2, "beta"]), description)
 
     assert type(rows) is list
-    assert rows == [[1, "alpha"], [2, "beta"]]
+    assert all(type(row) is tuple for row in rows)
+    assert rows == [(1, "alpha"), (2, "beta")]
     assert names == ["id", "label"]
 
     conn = FakePg8000Connection()
@@ -616,7 +617,9 @@ def test_collect_rows_and_execute_cache_hit_materialize_tuple_fetchall() -> None
     result = execute_cache_hit(conn, "SELECT $1 AS answer", (42,), cached, default_statement_config, None)
     assert isinstance(result, SQLResult)
     assert type(result.data) is list
+    assert type(result.data[0]) is tuple
     assert result.scalar() == 42
+    assert result.all() == [{"answer": 42}]
 
 
 def test_core_module_exports_are_complete_and_sorted() -> None:

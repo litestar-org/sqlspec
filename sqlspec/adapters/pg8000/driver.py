@@ -139,7 +139,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
             if description:
                 data, column_names = collect_rows(fetched_data, description)
             else:
-                data = fetched_data if isinstance(fetched_data, list) else list(fetched_data) if fetched_data else []
+                data = [tuple(row) if type(row) is list else row for row in fetched_data] if fetched_data else []
                 column_names = []
             column_types = resolve_column_types(description)
             row_format = resolve_row_format(data)
@@ -463,7 +463,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
         if description:
             data, column_names = collect_rows(fetched, description)
         else:
-            data = fetched if isinstance(fetched, list) else list(fetched) if fetched else []
+            data = [tuple(row) if type(row) is list else row for row in fetched] if fetched else []
             column_names = []
         return data, column_names, len(data)
 

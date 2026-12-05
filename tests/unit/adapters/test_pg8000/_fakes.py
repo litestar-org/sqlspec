@@ -65,7 +65,7 @@ class FakePg8000Cursor:
         self.executed: list[tuple[str, Any, Any]] = []
         self.wire_executed: list[tuple[str, Any, Any]] = []
         self.executemany_calls: list[tuple[str, list[Any]]] = []
-        self._rows: list[tuple[Any, ...]] = []
+        self._rows: list[Any] = []
         self._row_index: int = 0
 
     def __enter__(self) -> Self:
@@ -120,7 +120,7 @@ class FakePg8000Cursor:
             return self
 
         rows, description, rowcount = outcome
-        self._rows = list(rows) if rows is not None else []
+        self._rows = [list(row) if isinstance(row, (list, tuple)) else row for row in rows] if rows is not None else []
         self._row_index = 0
         self.description = list(description) if description is not None else None
         self.rowcount = rowcount
@@ -146,15 +146,15 @@ class FakePg8000Cursor:
 
         self.rowcount = -1 if -1 in rowcounts else sum(rowcounts)
 
-    def fetchone(self) -> tuple[Any, ...] | None:
-        """Return the next result row or None when exhausted."""
+    def fetchone(self) -> Any:
+        """Return the next result row matching pg8000.dbapi.Cursor.fetchone()."""
         if self._row_index >= len(self._rows):
             return None
         row = self._rows[self._row_index]
         self._row_index += 1
         return row
 
-    def fetchmany(self, size: int | None = None) -> tuple[tuple[Any, ...], ...]:
+    def fetchmany(self, size: int | None = None) -> tuple[Any, ...]:
         """Return up to size rows as a tuple matching pg8000.dbapi.Cursor.fetchmany()."""
         count = self.arraysize if size is None else size
         if count <= 0 or self._row_index >= len(self._rows):
@@ -164,7 +164,7 @@ class FakePg8000Cursor:
         self._row_index = min(end, len(self._rows))
         return tuple(batch)
 
-    def fetchall(self) -> tuple[tuple[Any, ...], ...]:
+    def fetchall(self) -> tuple[Any, ...]:
         """Return all remaining rows as a tuple matching pg8000.dbapi.Cursor.fetchall()."""
         remaining = self._rows[self._row_index :]
         self._row_index = len(self._rows)

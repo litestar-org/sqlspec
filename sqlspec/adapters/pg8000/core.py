@@ -578,9 +578,9 @@ def collect_rows(
 ) -> "tuple[list[Any], list[str]]":
     """Collect pg8000 rows and column names from DB-API 7-tuple or attribute descriptions.
 
-    ``pg8000.dbapi.Cursor.fetchall()`` returns a ``tuple`` of rows; this helper
-    materializes a ``list`` so downstream ``SQLResult`` and compiled paths
-    receive a concrete list payload.
+    ``pg8000.dbapi.Cursor.fetchall()`` returns a ``tuple`` of ``list`` rows; this helper
+    materializes a ``list`` of ``tuple`` rows so downstream ``SQLResult`` and compiled
+    paths satisfy ``row_format="tuple"`` fidelity.
 
     Args:
         fetched_data: Rows returned from ``cursor.fetchall()``.
@@ -593,8 +593,7 @@ def collect_rows(
         return [], []
     if not fetched_data:
         return [], _extract_column_names(description)
-    rows = fetched_data if isinstance(fetched_data, list) else list(fetched_data)
-    return rows, _extract_column_names(description)
+    return _materialize_tuple_rows(fetched_data), _extract_column_names(description)
 
 
 def resolve_rowcount(cursor: Any) -> int:
@@ -688,7 +687,7 @@ def execute_cache_hit(
         if not cached.operation_profile.returns_rows:
             return DMLResult(cached.operation_type, resolve_rowcount(cursor))
         fetched = cursor.fetchall()
-        data: list[Any] = fetched if isinstance(fetched, list) else list(fetched) if fetched else []
+        data: list[Any] = _materialize_tuple_rows(fetched)
         description = cursor.description
         column_names = _extract_column_names(description)
         result = SQLResult.create_cached_select(
@@ -1337,6 +1336,17 @@ def _parameter_config(
     updated_type_map[tuple] = build_json_tuple_converter(serializer)
 
     return base_config.replace(type_coercion_map=updated_type_map)
+
+
+def _materialize_tuple_rows(fetched_data: "Sequence[Any] | None") -> "list[Any]":
+    if not fetched_data:
+        return []
+    first_row = fetched_data[0]
+    if type(first_row) is list:
+        return [tuple(row) for row in fetched_data]
+    if isinstance(fetched_data, list):
+        return fetched_data
+    return list(fetched_data)
 
 
 def _extract_column_names(description: "Sequence[Any] | None") -> "list[str]":
