@@ -81,6 +81,7 @@ ADAPTER_CORE_MODULES = (
     "sqlspec.adapters.oracledb.core",
     "sqlspec.adapters.psqlpy.core",
     "sqlspec.adapters.psycopg.core",
+    "sqlspec.adapters.pydrda.core",
     "sqlspec.adapters.pymssql.core",
     "sqlspec.adapters.pymysql.core",
     "sqlspec.adapters.spanner.core",
@@ -577,6 +578,7 @@ ADAPTER_CONFIG_MODULES = (
     "sqlspec.adapters.oracledb.config",
     "sqlspec.adapters.psqlpy.config",
     "sqlspec.adapters.psycopg.config",
+    "sqlspec.adapters.pydrda.config",
     "sqlspec.adapters.pymssql.config",
     "sqlspec.adapters.pymysql.config",
     "sqlspec.adapters.spanner.config",
@@ -602,7 +604,7 @@ def test_every_config_declares_type_coercion_capabilities() -> None:
             ):
                 concrete_configs.append(obj)
 
-    assert len(concrete_configs) == 27
+    assert len(concrete_configs) == 29
 
     for config_cls in concrete_configs:
         assert "type_coercion_capabilities" in config_cls.__dict__, (
@@ -669,6 +671,8 @@ LITESTAR_RENEWAL_STORE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("sqlspec.adapters.oracledb.litestar.store", "OracleSyncStore", "sync_tuple_cursor"),
     ("sqlspec.adapters.db2.litestar.store", "Db2SyncStore", "sync_session"),
     ("sqlspec.adapters.db2.litestar.store", "Db2AsyncStore", "async_session"),
+    ("sqlspec.adapters.pydrda.litestar.store", "PydrdaSyncStore", "sync_session"),
+    ("sqlspec.adapters.pydrda.litestar.store", "PydrdaAsyncStore", "async_session"),
     ("sqlspec.adapters.bigquery.litestar.store", "BigQueryStore", "sync_session"),
     ("sqlspec.adapters.snowflake.litestar.store", "SnowflakeStore", "sync_session"),
     ("sqlspec.adapters.teradata.litestar.store", "TeradataStore", "sync_tuple_cursor"),

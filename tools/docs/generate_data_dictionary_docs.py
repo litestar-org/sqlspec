@@ -191,6 +191,8 @@ DIALECT_SPECS: tuple[DialectDocSpec, ...] = (
         adapter_classes=(
             "sqlspec.adapters.db2.data_dictionary.Db2SyncDataDictionary",
             "sqlspec.adapters.db2.data_dictionary.Db2AsyncDataDictionary",
+            "sqlspec.adapters.pydrda.data_dictionary.PydrdaSyncDataDictionary",
+            "sqlspec.adapters.pydrda.data_dictionary.PydrdaAsyncDataDictionary",
         ),
     ),
     DialectDocSpec(

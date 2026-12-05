@@ -34,6 +34,7 @@ SDK_PROFILE_DEPENDENCIES: tuple[str, ...] = (
     "aiosqlite",
     "asyncmy",
     "asyncpg",
+    "drda",
     "duckdb",
     "google.cloud.bigquery",
     "google.cloud.spanner_v1",
@@ -48,7 +49,7 @@ SDK_PROFILE_DEPENDENCIES: tuple[str, ...] = (
     "pymysql",
     "sqlanydb",
 )
-"""Importable SDKs installed by the ``drivers`` and ``drivers-sqlanywhere`` requirement profiles.
+"""Importable SDKs installed by the ``drivers``, ``drivers-pydrda``, and ``drivers-sqlanywhere`` requirement profiles.
 
 Every Linux wheel-test job installs these. SDKs without a wheel for every Linux target, such as
 ``ibm_db``, are required per job through ``--require-sdk``.
@@ -180,6 +181,7 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
             ("oracledb", "oracledb"),
             ("psqlpy", "psqlpy"),
             ("psycopg", "psycopg"),
+            ("pydrda", "drda"),
             ("pymssql", "pymssql"),
             ("snowflake", "snowflake.connector"),
         )
@@ -191,6 +193,8 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("storage_backend_local", "sqlspec.storage.backends.local", "LocalStore", True),
     SmokeImport("storage_backend_fsspec", "sqlspec.storage.backends.fsspec", "FSSpecBackend", True),
     SmokeImport("storage_backend_obstore", "sqlspec.storage.backends.obstore", "ObStoreBackend", True),
+    SmokeImport("pydrda_core", "sqlspec.adapters.pydrda.core", "build_connection_config", True, "drda"),
+    SmokeImport("pydrda_pool", "sqlspec.adapters.pydrda.pool", "PydrdaSyncConnectionPool", True, "drda"),
     SmokeImport("sqlite_pool", "sqlspec.adapters.sqlite.pool", "SqliteConnectionPool", True),
     SmokeImport("sybase_pool", "sqlspec.adapters.sybase.pool", "SybaseConnectionPool", True, "pymssql"),
     SmokeImport("sqlanywhere_pool", "sqlspec.adapters.sqlanywhere.pool", "SqlanywhereConnectionPool", True, "sqlanydb"),
@@ -267,6 +271,7 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
             ("oracledb", "oracledb"),
             ("psqlpy", "psqlpy"),
             ("psycopg", "psycopg"),
+            ("pydrda", "drda"),
             ("pymssql", "pymssql"),
             ("pymysql", "pymysql"),
             ("snowflake", "snowflake.connector"),
@@ -1473,6 +1478,7 @@ def _discover_adapter_config_classes(
                 "arrow_odbc",
                 "asyncmy",
                 "asyncpg",
+                "drda",
                 "duckdb",
                 "google",
                 "ibm_db",

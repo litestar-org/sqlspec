@@ -27,6 +27,7 @@ _SESSION_CONTEXTS = (
     ("sqlspec.adapters.arrow_odbc._typing", "ArrowOdbcSessionContext"),
     ("sqlspec.adapters.bigquery._typing", "BigQuerySessionContext"),
     ("sqlspec.adapters.db2._typing", "Db2SyncSessionContext"),
+    ("sqlspec.adapters.pydrda._typing", "PydrdaSyncSessionContext"),
     ("sqlspec.adapters.teradata._typing", "TeradataSessionContext"),
 )
 
@@ -131,6 +132,8 @@ _DETACH_SESSION_CONTEXTS: tuple[tuple[str, str, bool], ...] = (
     ("sqlspec.adapters.oracledb._typing", "OracleAsyncSessionContext", True),
     ("sqlspec.adapters.db2._typing", "Db2SyncSessionContext", False),
     ("sqlspec.adapters.db2._typing", "Db2AsyncSessionContext", True),
+    ("sqlspec.adapters.pydrda._typing", "PydrdaSyncSessionContext", False),
+    ("sqlspec.adapters.pydrda._typing", "PydrdaAsyncSessionContext", True),
     ("sqlspec.adapters.bigquery._typing", "BigQuerySessionContext", False),
     ("sqlspec.adapters.spanner._typing", "SpannerSyncSessionContext", False),
     ("sqlspec.adapters.spanner._typing", "SpannerAsyncSessionContext", True),
@@ -152,6 +155,7 @@ _SYNC_ENTER_FAILURE_CONTEXTS = (
     ("sqlspec.adapters.pymssql._typing", "PymssqlSessionContext"),
     ("sqlspec.adapters.oracledb._typing", "OracleSyncSessionContext"),
     ("sqlspec.adapters.db2._typing", "Db2SyncSessionContext"),
+    ("sqlspec.adapters.pydrda._typing", "PydrdaSyncSessionContext"),
     ("sqlspec.adapters.snowflake._typing", "SnowflakeSessionContext"),
     ("sqlspec.adapters.teradata._typing", "TeradataSessionContext"),
     ("sqlspec.adapters.adbc._typing", "AdbcSessionContext"),
@@ -159,6 +163,7 @@ _SYNC_ENTER_FAILURE_CONTEXTS = (
 _ASYNC_ENTER_FAILURE_CONTEXTS = (
     ("sqlspec.adapters.oracledb._typing", "OracleAsyncSessionContext"),
     ("sqlspec.adapters.db2._typing", "Db2AsyncSessionContext"),
+    ("sqlspec.adapters.pydrda._typing", "PydrdaAsyncSessionContext"),
 )
 
 
@@ -210,7 +215,7 @@ def test_detach_contract_covers_every_session_context() -> None:
     }
     registered = {(module_name, context_name) for module_name, context_name, _ in _DETACH_SESSION_CONTEXTS}
 
-    assert len(registered) == 30
+    assert len(registered) == 32
     assert discovered == registered
 
 

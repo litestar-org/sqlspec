@@ -499,6 +499,22 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "AsyncPG driver compiles cleanly with direct submodule imports, slotted savepoints, and awaited cleanup outside handlers.",
     },
+    "sqlspec/adapters/pydrda/core.py": {
+        "classification": "compile_now",
+        "reason": "PyDRDA connection normalization, row collection, and exception mapping helpers compile with the adapter core surface.",
+    },
+    "sqlspec/adapters/pydrda/pool.py": {
+        "classification": "compile_now",
+        "reason": "PyDRDA bounded synchronous connection pool runtime compiles without adapter driver subclasses.",
+    },
+    "sqlspec/adapters/pydrda/type_converter.py": {
+        "classification": "compile_now",
+        "reason": "PyDRDA parameter and output coercion helpers compile on the hot path.",
+    },
+    "sqlspec/adapters/pydrda/driver.py": {
+        "classification": "compile_now",
+        "reason": "PyDRDA sync and async drivers compile cleanly with allow_interpreted_subclasses=True and direct submodule imports.",
+    },
     **{
         f"sqlspec/adapters/{adapter}/tenant.py": {
             "classification": "compile_now",
@@ -513,6 +529,7 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
             "oracledb",
             "psqlpy",
             "psycopg",
+            "pydrda",
             "pymssql",
             "snowflake",
         )
@@ -732,7 +749,7 @@ def build_inventory(root: Path | None = None) -> dict[str, Any]:
             "modules": adapter_drivers,
             "status": "compiled",
             "classification": "compile_now",
-            "reason": "All 24 adapter driver shells compile directly with single inheritance, allow_interpreted_subclasses=True, and direct submodule imports.",
+            "reason": "All 25 adapter driver shells compile directly with single inheritance, allow_interpreted_subclasses=True, and direct submodule imports.",
         },
         "adapter_pool_runtimes": {
             "count": len(adapter_pools),

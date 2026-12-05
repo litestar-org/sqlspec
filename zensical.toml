@@ -196,6 +196,7 @@ nav = [
       { "sqlanywhere" = "reference/adapters/sqlanywhere.md" },
       { "snowflake" = "reference/adapters/snowflake.md" },
       { "db2" = "reference/adapters/db2.md" },
+      { "pydrda" = "reference/adapters/pydrda.md" },
       { "duckdb" = "reference/adapters/duckdb.md" },
       { "bigquery" = "reference/adapters/bigquery.md" },
       { "spanner" = "reference/adapters/spanner.md" },

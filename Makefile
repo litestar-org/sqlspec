@@ -21,7 +21,7 @@ INTEGRATION_WORKERS ?= 2
 SHARD_POSTGRES_COCKROACH := tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability
 SHARD_MYSQL_MARIADB_EMBEDDED := tests/integration/adapters/mysql tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/migrations
 SHARD_ORACLE := tests/integration/adapters/oracle
-SHARD_MSSQL_DB2 := tests/integration/adapters/mssql tests/integration/adapters/db2
+SHARD_MSSQL_DB2 := tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda
 SHARD_CLOUD_ADBC_STORAGE := tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake
 
 # -----------------------------------------------------------------------------
