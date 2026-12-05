@@ -593,7 +593,7 @@ def test_configure_connection_registers_codecs_read_only_and_user_hook() -> None
     conn = FakePg8000Connection()
 
     def custom_serializer(value: Any) -> str:
-        return f"ser:{value}"
+        return f"json:{value}"
 
     def custom_deserializer(value: str) -> Any:
         return f"deser:{value}"

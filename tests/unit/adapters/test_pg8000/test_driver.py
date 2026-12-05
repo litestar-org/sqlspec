@@ -10,6 +10,7 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
+from sqlspec.adapters.pg8000 import core as pg8000_core
 from sqlspec.adapters.pg8000._typing import (
     Pg8000Connection,
     Pg8000Cursor,
@@ -126,7 +127,10 @@ def test_exception_handler_ignores_non_driver_exceptions() -> None:
             "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 % 3 FROM items WHERE id = $1 -- 50%\n/* 50% */",
             (19,),
             {},
-            "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 %% 3 FROM items WHERE id = %s -- 50%\n/* 50% */",
+            (
+                "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 %% 3 FROM items WHERE id = %s -- 50%\n"
+                f"/* 50{'%' if pg8000_core._SUPPORTS_BLOCK_COMMENTS else '%%'} */"
+            ),
             "SELECT '50%', E'50%', $$50%$$, \"col%\", 10 % 3 FROM items WHERE id = $1 -- 50%\n/* 50% */",
             [19],
         ),
@@ -251,7 +255,8 @@ def test_select_to_arrow_cached_empty_result_preserves_oid_schema() -> None:
     conn.queue_result(rows=[], columns=[("id", 23), ("name", 25)], rowcount=0)
     second = driver.select_to_arrow(sql, 2)
 
-    expected_schema = pa.schema([("id", pa.int32()), ("name", pa.string())])
+    expected_fields: list[tuple[str, pa.DataType]] = [("id", pa.int32()), ("name", pa.string())]
+    expected_schema = pa.schema(expected_fields)
     assert cast("pa.Table", first.data).schema == expected_schema
     assert cast("pa.Table", second.data).schema == expected_schema
 
@@ -321,12 +326,12 @@ def test_copy_stream_escapes_outside_percent_only() -> None:
 def test_copy_to_stdout_collects_utf8_stream() -> None:
     """Verify COPY TO STDOUT passes a BytesIO stream and returns decoded copy_output rows."""
     driver, conn = _make_driver()
-    conn.copy_out_chunks = [b"1,alpha\n", b"2,caf\xc3\xa9\n"]
+    conn.copy_out_chunks = [b"1,alpha\n", b"2,utf8-\xc3\xa9\n"]
     conn.queue_result(rows=None, columns=None, rowcount=2)
 
     result = driver.execute("COPY items TO STDOUT WITH (FORMAT CSV)")
 
-    assert result.get_data() == [{"copy_output": "1,alpha\n2,café\n"}]
+    assert result.get_data() == [{"copy_output": "1,alpha\n2,utf8-é\n"}]
     assert result.rows_affected == 2
     assert result.metadata["copy_operation"] == "TO_STDOUT"
     _, _, stream_arg = conn.executed[0]

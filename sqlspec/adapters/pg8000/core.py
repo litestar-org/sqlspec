@@ -19,6 +19,7 @@ from sqlspec.adapters.pg8000._typing import (
     Pg8000InterfaceError,
     Pg8000OperationalError,
     Pg8000ProgrammingError,
+    pg8000_dbapi,
 )
 from sqlspec.adapters.pg8000.type_converter import resolve_column_types
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
@@ -516,6 +517,8 @@ def escape_literal_percent(
     bq_depth = 0
     prev_c: str | None = None
     length = len(sql)
+    supports_block_comments = _SUPPORTS_BLOCK_COMMENTS
+    supports_tagged_dollar = _SUPPORTS_TAGGED_DOLLAR
 
     for index, char in enumerate(sql):
         next_c = sql[index + 1] if index + 1 < length else None
@@ -531,12 +534,17 @@ def escape_literal_percent(
                     segments.append("%%")
                     copied = index + 1
             else:
-                state = _enter_sql_state(char, prev_c)
+                state = _enter_sql_state(
+                    char,
+                    prev_c,
+                    supports_block_comments=supports_block_comments,
+                    supports_tagged_dollar=supports_tagged_dollar,
+                )
                 if state == _SQL_INSIDE_BQ:
                     bq_depth = 1
                 elif state == _SQL_INSIDE_DQ:
                     dq_tags = []
-                    dq_tag = ""
+                    dq_tag = "" if supports_tagged_dollar else None
         elif state == _SQL_INSIDE_SQ:
             state, in_quote_escape = _advance_single_quote(char, next_c, in_quote_escape)
         elif state == _SQL_INSIDE_QI:
@@ -545,8 +553,11 @@ def escape_literal_percent(
         elif state == _SQL_INSIDE_ES:
             state, in_quote_escape = _advance_escaped_quote(char, in_quote_escape)
         elif state == _SQL_INSIDE_DQ:
-            exited, dq_tag = _advance_dollar_quote(char, dq_tags, dq_tag)
-            if exited:
+            if supports_tagged_dollar:
+                exited, dq_tag = _advance_dollar_quote(char, dq_tags, dq_tag)
+                if exited:
+                    state = _SQL_OUTSIDE
+            elif char == "$" and prev_c == "$":
                 state = _SQL_OUTSIDE
         elif state == _SQL_INSIDE_BQ:
             state, bq_depth = _advance_block_comment(char, prev_c, bq_depth)
@@ -1053,16 +1064,35 @@ def calculate_connector_backoff_seconds(attempt: int, base_delay_seconds: float,
     return _SYSTEM_RANDOM.uniform(capped / 2.0, capped)
 
 
-def _enter_sql_state(char: str, prev_c: str | None) -> int:
+def _probe_paramstyle_lexer() -> "tuple[bool, bool]":
+    convert = getattr(pg8000_dbapi, "convert_paramstyle", None)
+    if not callable(convert):
+        return False, False
+    try:
+        convert("format", "SELECT /* 50% */ %s", (1,))
+        supports_block_comments = True
+    except Exception:
+        supports_block_comments = False
+    try:
+        convert("format", "SELECT $tag$50%$tag$, %s", (1,))
+        supports_tagged_dollar = True
+    except Exception:
+        supports_tagged_dollar = False
+    return supports_block_comments, supports_tagged_dollar
+
+
+def _enter_sql_state(
+    char: str, prev_c: str | None, *, supports_block_comments: bool = True, supports_tagged_dollar: bool = True
+) -> int:
     if char == "'":
         return _SQL_INSIDE_ES if prev_c is not None and prev_c in "Ee" else _SQL_INSIDE_SQ
     if char == '"':
         return _SQL_INSIDE_QI
     if char == "-" and prev_c == "-":
         return _SQL_INSIDE_CO
-    if char == "*" and prev_c == "/":
+    if supports_block_comments and char == "*" and prev_c == "/":
         return _SQL_INSIDE_BQ
-    if char == "$":
+    if char == "$" and (supports_tagged_dollar or prev_c == "$"):
         return _SQL_INSIDE_DQ
     return _SQL_OUTSIDE
 
@@ -1315,6 +1345,8 @@ def _extract_column_names(description: "Sequence[Any] | None") -> "list[str]":
             column_names.append(str(name))
     return column_names
 
+
+_SUPPORTS_BLOCK_COMMENTS, _SUPPORTS_TAGGED_DOLLAR = _probe_paramstyle_lexer()
 
 driver_profile = build_profile()
 

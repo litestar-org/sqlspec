@@ -71,7 +71,7 @@ class _RecordingSyncDriver:
         self.commit_calls += 1
 
 
-class _SqlStateError(Pg8000DatabaseError):
+class _SqlStateError(Pg8000DatabaseError):  # type: ignore[misc]
     def __init__(self, message: str, sqlstate: str | None) -> None:
         super().__init__(message)
         self.sqlstate = sqlstate
@@ -532,12 +532,13 @@ async def test_borrowed_in_transaction_42p01_uses_savepoint_and_rollback_to_save
 
     with request_session_scope():
         publish_request_session(store.config, borrowed_session)
+        result: Any = None
         if operation == "get":
-            result: Any = await store.get("sess-1", renew_for=30)
+            result = await store.get("sess-1", renew_for=30)
         elif operation == "delete":
-            result = await store.delete("sess-1")
+            await store.delete("sess-1")
         elif operation == "delete_all":
-            result = await store.delete_all()
+            await store.delete_all()
         elif operation == "exists":
             result = await store.exists("sess-1")
         elif operation == "expires_in":

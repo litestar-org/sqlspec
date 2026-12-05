@@ -71,7 +71,7 @@ def test_driver_profile_and_default_statement_config_contract() -> None:
         ParameterStyle.POSITIONAL_PYFORMAT,
     }
     assert profile.default_execution_style == ParameterStyle.POSITIONAL_PYFORMAT
-    assert profile.supported_execution_styles == {ParameterStyle.POSITIONAL_PYFORMAT}
+    assert profile.supported_execution_styles == frozenset({ParameterStyle.POSITIONAL_PYFORMAT})
     assert profile.has_native_list_expansion is True
     assert profile.preserve_parameter_format is True
     assert profile.needs_static_script_compilation is False
@@ -306,13 +306,21 @@ def test_source_uses_pyformat(raw_sql: str, expected: bool) -> None:
             "SELECT '50%', E'50%', E'it\\'s 50%', $$50%$$, $tag$50%$tag$, \"col%\" WHERE id = %s -- 50%\n/* 50% */",
             (1,),
             False,
-            "SELECT '50%', E'50%', E'it\\'s 50%', $$50%$$, $tag$50%$tag$, \"col%\" WHERE id = %s -- 50%\n/* 50% */",
+            (
+                "SELECT '50%', E'50%', E'it\\'s 50%', $$50%$$, "
+                f"$tag$50{'%' if pg8000_core._SUPPORTS_TAGGED_DOLLAR else '%%'}$tag$, "
+                f'"col%" WHERE id = %s -- 50%\n/* 50{"%" if pg8000_core._SUPPORTS_BLOCK_COMMENTS else "%%"} */'
+            ),
         ),
         (
             "SELECT /* /* nested % */ 50% */ '50%', 10 % 3 WHERE id = %s",
             (1,),
             False,
-            "SELECT /* /* nested % */ 50% */ '50%', 10 %% 3 WHERE id = %s",
+            (
+                "SELECT /* /* nested "
+                f"{'%' if pg8000_core._SUPPORTS_BLOCK_COMMENTS else '%%'} */ "
+                f"50{'%' if pg8000_core._SUPPORTS_BLOCK_COMMENTS else '%%'} */ '50%', 10 %% 3 WHERE id = %s"
+            ),
         ),
         ("SELECT 10 %% 3, 20 % 3 WHERE id = %s", (1,), True, "SELECT 10 %% 3, 20 %% 3 WHERE id = %s"),
         ("SELECT 10 %% 3 WHERE id = %s", (1,), False, "SELECT 10 %%%% 3 WHERE id = %s"),
@@ -329,6 +337,18 @@ def test_escape_literal_percent(sql: str, parameters: Any, preserve: bool, expec
     if parameters:
         wire_sql, _ = pg8000.dbapi.convert_paramstyle("format", result, parameters)
         assert "$" in wire_sql
+
+
+def test_escape_literal_percent_older_pg8000_lexer_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify older pg8000 lexers without block comments or tagged dollar quotes double percents in those regions."""
+    monkeypatch.setattr(pg8000_core, "_SUPPORTS_BLOCK_COMMENTS", False)
+    monkeypatch.setattr(pg8000_core, "_SUPPORTS_TAGGED_DOLLAR", False)
+    validator = ParameterValidator()
+    sql = "SELECT '50%', $$50%$$, $tag$50%$tag$, 10 % 3 WHERE id = %s -- 50%\n/* 50% */"
+
+    escaped = escape_literal_percent(sql, (1,), validator)
+
+    assert escaped == "SELECT '50%', $$50%$$, $tag$50%%$tag$, 10 %% 3 WHERE id = %s -- 50%\n/* 50%% */"
 
 
 def test_escape_literal_percent_force_for_empty_parameters() -> None:
@@ -544,7 +564,8 @@ def test_pg8000_stream_source_early_close_via_sync_row_stream() -> None:
     driver = _FakeStreamDriver(conn)
     source = Pg8000StreamSource(driver, "SELECT id, label FROM items", None, 2)
 
-    with SyncRowStream(source) as stream:
+    stream: SyncRowStream[dict[str, Any]] = SyncRowStream(source)
+    with stream:
         first = next(stream)
         assert first == {"id": 1, "label": "item-1"}
 
