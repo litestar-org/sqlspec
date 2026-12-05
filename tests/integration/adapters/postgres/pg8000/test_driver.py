@@ -109,9 +109,10 @@ def test_pool_bounded_max_size_enforces_acquire_timeout(pg8000_connection_config
 @pytest.mark.parametrize(
     ("sql", "args", "kwargs", "expected_value"),
     [
-        ("SELECT '50%' AS label, 5 % 2 AS remainder, :value AS value", (), {"value": 7}, 7),
-        ("SELECT '50%' AS label, 5 % 2 AS remainder, $1 AS value", (11,), {}, 11),
-        ("SELECT '50%%' AS label, 5 %% 2 AS remainder, %s AS value", (13,), {}, 13),
+        ("SELECT '50%' AS label, 5 % 2 AS remainder, CAST(:value AS INTEGER) AS value", (), {"value": 7}, 7),
+        ("SELECT '50%' AS label, 5 % 2 AS remainder, CAST($1 AS INTEGER) AS value", (11,), {}, 11),
+        ("SELECT '50%' AS label, 5 % 2 AS remainder, CAST(%s AS INTEGER) AS value", (13,), {}, 13),
+        ("SELECT '50%' AS label, 5 %% 2 AS remainder, CAST(%s AS INTEGER) AS value", (17,), {}, 17),
     ],
 )
 def test_parameter_styles_and_percent_escaping(
