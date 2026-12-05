@@ -163,7 +163,7 @@ class PydrdaSyncStreamSource:
 
     def close(self, error: bool = False) -> None:
         """Close the active cursor manager, suppressing cleanup errors."""
-        del error
+        _ = error
         cursor_manager = self._cursor_manager
         self._cursor_manager = None
         if cursor_manager is not None:
@@ -632,7 +632,7 @@ class PydrdaAsyncStreamSource:
 
     async def close(self, error: bool = False) -> None:
         """Close the active async cursor manager, suppressing cleanup errors."""
-        del error
+        _ = error
         cursor_manager = self._cursor_manager
         self._cursor_manager = None
         if cursor_manager is not None:
