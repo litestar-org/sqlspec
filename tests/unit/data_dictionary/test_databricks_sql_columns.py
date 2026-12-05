@@ -20,13 +20,27 @@ DATABRICKS_SQL_DIR = (
             "columns.sql",
             "by_schema",
             {"catalog_name", "schema_name"},
-            ("system.information_schema.columns", "COALESCE(full_data_type, data_type) AS data_type", "column_comment"),
+            (
+                "WITH pk_cols AS",
+                "system.information_schema.columns c",
+                "COALESCE(c.full_data_type, c.data_type) AS data_type",
+                "AS is_primary",
+                "AS is_generated",
+                "c.partition_index",
+                "column_comment",
+            ),
         ),
         (
             "columns.sql",
             "by_table",
             {"catalog_name", "schema_name", "table_name"},
-            ("system.information_schema.columns", "LOWER(table_name) = LOWER(:table_name)", "is_identity"),
+            (
+                "WITH pk_cols AS",
+                "system.information_schema.columns c",
+                "LOWER(c.table_name) = LOWER(:table_name)",
+                "AS is_primary",
+                "is_identity",
+            ),
         ),
         (
             "constraints.sql",
@@ -35,6 +49,8 @@ DATABRICKS_SQL_DIR = (
             (
                 "system.information_schema.table_constraints",
                 "system.information_schema.key_column_usage",
+                "AND tc.table_catalog = kcu.table_catalog",
+                "AND tc.table_schema = kcu.table_schema",
                 "system.information_schema.referential_constraints",
                 "referenced_constraint_name",
             ),
@@ -43,7 +59,12 @@ DATABRICKS_SQL_DIR = (
             "constraints.sql",
             "by_table",
             {"catalog_name", "schema_name", "table_name"},
-            ("system.information_schema.table_constraints", "LOWER(tc.table_name) = LOWER(:table_name)"),
+            (
+                "system.information_schema.table_constraints",
+                "AND tc.table_catalog = kcu.table_catalog",
+                "AND tc.table_schema = kcu.table_schema",
+                "LOWER(tc.table_name) = LOWER(:table_name)",
+            ),
         ),
         (
             "foreign_keys.sql",

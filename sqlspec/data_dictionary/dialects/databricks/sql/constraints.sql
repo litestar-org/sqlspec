@@ -21,6 +21,8 @@ LEFT JOIN system.information_schema.key_column_usage kcu
     ON tc.constraint_catalog = kcu.constraint_catalog
    AND tc.constraint_schema = kcu.constraint_schema
    AND tc.constraint_name = kcu.constraint_name
+   AND tc.table_catalog = kcu.table_catalog
+   AND tc.table_schema = kcu.table_schema
    AND tc.table_name = kcu.table_name
 LEFT JOIN system.information_schema.referential_constraints rc
     ON tc.constraint_catalog = rc.constraint_catalog
@@ -53,6 +55,8 @@ LEFT JOIN system.information_schema.key_column_usage kcu
     ON tc.constraint_catalog = kcu.constraint_catalog
    AND tc.constraint_schema = kcu.constraint_schema
    AND tc.constraint_name = kcu.constraint_name
+   AND tc.table_catalog = kcu.table_catalog
+   AND tc.table_schema = kcu.table_schema
    AND tc.table_name = kcu.table_name
 LEFT JOIN system.information_schema.referential_constraints rc
     ON tc.constraint_catalog = rc.constraint_catalog
