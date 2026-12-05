@@ -286,7 +286,8 @@ class Pg8000StreamSource:
             return []
         if self._column_names is None:
             self._column_names = _extract_column_names(self._cursor.description)
-        return rows_to_dicts(rows, self._column_names)
+        row_list = rows if isinstance(rows, list) else list(rows)
+        return rows_to_dicts(row_list, self._column_names)
 
     def close(self, error: bool = False) -> None:
         """Close the streaming cursor idempotently while the session still owns the connection."""
@@ -573,9 +574,13 @@ def escape_literal_percent(
 
 
 def collect_rows(
-    fetched_data: "list[Any] | None", description: "Sequence[Any] | None"
+    fetched_data: "Sequence[Any] | None", description: "Sequence[Any] | None"
 ) -> "tuple[list[Any], list[str]]":
     """Collect pg8000 rows and column names from DB-API 7-tuple or attribute descriptions.
+
+    ``pg8000.dbapi.Cursor.fetchall()`` returns a ``tuple`` of rows; this helper
+    materializes a ``list`` so downstream ``SQLResult`` and compiled paths
+    receive a concrete list payload.
 
     Args:
         fetched_data: Rows returned from ``cursor.fetchall()``.
@@ -586,7 +591,10 @@ def collect_rows(
     """
     if not description:
         return [], []
-    return fetched_data or [], _extract_column_names(description)
+    if not fetched_data:
+        return [], _extract_column_names(description)
+    rows = fetched_data if isinstance(fetched_data, list) else list(fetched_data)
+    return rows, _extract_column_names(description)
 
 
 def resolve_rowcount(cursor: Any) -> int:
@@ -680,7 +688,7 @@ def execute_cache_hit(
         if not cached.operation_profile.returns_rows:
             return DMLResult(cached.operation_type, resolve_rowcount(cursor))
         fetched = cursor.fetchall()
-        data: list[Any] = fetched or []
+        data: list[Any] = fetched if isinstance(fetched, list) else list(fetched) if fetched else []
         description = cursor.description
         column_names = _extract_column_names(description)
         result = SQLResult.create_cached_select(

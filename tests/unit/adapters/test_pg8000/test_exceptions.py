@@ -579,7 +579,7 @@ def test_fake_pg8000_models_lazy_begin_double_close_copy_and_codecs() -> None:
     cursor.execute("SELECT id, name FROM items WHERE id = %s", (1,))
     assert conn._in_transaction is True
     assert cursor.description == [("id", 23, None, None, None, None, None), ("name", 25, None, None, None, None, None)]
-    assert cursor.fetchall() == [(1, "alpha")]
+    assert cursor.fetchall() == ((1, "alpha"),)
 
     copy_in = io.BytesIO(b"1,alpha\n2,beta\n")
     cursor.execute("COPY items FROM STDIN WITH (FORMAT csv)", stream=copy_in)

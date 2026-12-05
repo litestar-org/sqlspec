@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sized
 from contextlib import suppress
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn
 
 from mypy_extensions import mypyc_attr
 
@@ -137,9 +137,9 @@ class Pg8000Driver(SyncDriverAdapterBase):
             fetched_data = cursor.fetchall()
             description = cursor.description
             if description:
-                data, column_names = collect_rows(cast("list[Any] | None", fetched_data), description)
+                data, column_names = collect_rows(fetched_data, description)
             else:
-                data = cast("list[Any] | None", fetched_data) or []
+                data = fetched_data if isinstance(fetched_data, list) else list(fetched_data) if fetched_data else []
                 column_names = []
             column_types = resolve_column_types(description)
             row_format = resolve_row_format(data)
@@ -461,9 +461,9 @@ class Pg8000Driver(SyncDriverAdapterBase):
         """Collect pg8000 rows for the direct execution path."""
         description = cursor.description
         if description:
-            data, column_names = collect_rows(cast("list[Any] | None", fetched), description)
+            data, column_names = collect_rows(fetched, description)
         else:
-            data = cast("list[Any] | None", fetched) or []
+            data = fetched if isinstance(fetched, list) else list(fetched) if fetched else []
             column_names = []
         return data, column_names, len(data)
 

@@ -600,6 +600,25 @@ def test_pg8000_stream_source_maps_start_and_fetch_errors_and_closes_cursor() ->
     assert conn.cursor_close_calls == 1
 
 
+def test_collect_rows_and_execute_cache_hit_materialize_tuple_fetchall() -> None:
+    """Verify tuple results from pg8000 fetchall() materialize as list payloads for SQLResult."""
+    description = (("id", 23, None, None, None, None, None), ("label", 25, None, None, None, None, None))
+    rows, names = collect_rows(([1, "alpha"], [2, "beta"]), description)
+
+    assert type(rows) is list
+    assert rows == [[1, "alpha"], [2, "beta"]]
+    assert names == ["id", "label"]
+
+    conn = FakePg8000Connection()
+    conn.queue_result(rows=[(42,)], columns=[("answer", 23)], rowcount=1)
+    cached = _make_cached_query("SELECT %s AS answer", param_count=1)
+
+    result = execute_cache_hit(conn, "SELECT $1 AS answer", (42,), cached, default_statement_config, None)
+    assert isinstance(result, SQLResult)
+    assert type(result.data) is list
+    assert result.scalar() == 42
+
+
 def test_core_module_exports_are_complete_and_sorted() -> None:
     """Verify __all__ in sqlspec.adapters.pg8000.core contains all expected t03 and t04 public symbols."""
     expected_symbols = {

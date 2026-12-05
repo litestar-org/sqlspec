@@ -154,21 +154,21 @@ class FakePg8000Cursor:
         self._row_index += 1
         return row
 
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
-        """Return up to size rows from the buffered result set."""
+    def fetchmany(self, size: int | None = None) -> tuple[tuple[Any, ...], ...]:
+        """Return up to size rows as a tuple matching pg8000.dbapi.Cursor.fetchmany()."""
         count = self.arraysize if size is None else size
         if count <= 0 or self._row_index >= len(self._rows):
-            return []
+            return ()
         end = self._row_index + count
         batch = self._rows[self._row_index : end]
         self._row_index = min(end, len(self._rows))
-        return batch
+        return tuple(batch)
 
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        """Return all remaining rows from the buffered result set."""
+    def fetchall(self) -> tuple[tuple[Any, ...], ...]:
+        """Return all remaining rows as a tuple matching pg8000.dbapi.Cursor.fetchall()."""
         remaining = self._rows[self._row_index :]
         self._row_index = len(self._rows)
-        return remaining
+        return tuple(remaining)
 
     def close(self) -> None:
         """Mark the cursor closed and increment connection tracking."""
