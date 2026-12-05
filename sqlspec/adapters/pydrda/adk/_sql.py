@@ -22,7 +22,6 @@ __all__ = (
     "MISSING_OBJECT_SQLSTATE",
     "TABLE_EXISTS_SQL",
     "app_states_table_ddl",
-    "build_db2_scope_where",
     "create_index_sql",
     "create_missing_async",
     "create_missing_sync",
@@ -37,15 +36,12 @@ __all__ = (
     "events_index_specs",
     "events_query",
     "events_table_ddl",
-    "extract_sqlstate",
     "insert_event_sql",
     "insert_session_sql",
     "insert_state_sql",
     "is_table_missing",
     "json_dict",
-    "memory_exists_sql",
     "memory_index_specs",
-    "memory_insert_params",
     "memory_insert_row",
     "memory_insert_sql",
     "memory_record_from_row",
@@ -73,8 +69,6 @@ __all__ = (
     "session_select_sql",
     "sessions_index_specs",
     "sessions_table_ddl",
-    "split_db2_table_name",
-    "to_db_timestamp",
     "touch_session_sql",
     "update_session_state_sql",
     "update_state_sql",
@@ -327,24 +321,6 @@ def event_record_from_row(row: Any) -> StoredEvent:
     )
 
 
-def memory_insert_params(entry: StoredMemory) -> tuple[Any, ...]:
-    """Return base positional Db2 parameters for inserting a StoredMemory."""
-    return (
-        entry["id"],
-        entry["session_id"],
-        entry["app_name"],
-        entry["user_id"],
-        entry.get("scope", "user"),
-        entry["event_id"],
-        entry["author"],
-        to_db_timestamp(entry["timestamp"]),
-        to_json(entry["content_json"]),
-        entry["content_text"],
-        to_json(entry["metadata_json"]) if entry["metadata_json"] is not None else None,
-        to_db_timestamp(entry["inserted_at"]),
-    )
-
-
 def memory_record_from_row(row: Any) -> StoredMemory:
     """Decode a database mapping row into a StoredMemory."""
     return StoredMemory(
@@ -444,17 +420,6 @@ def raise_session_not_found(session_id: str) -> None:
     raise ValueError(msg)
 
 
-def build_db2_scope_where(
-    app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"]
-) -> tuple[str, tuple[Any, ...]]:
-    """Build the Db2 WHERE predicate and parameters for memory scope filtering."""
-    if scope_filter == "all":
-        return "app_name = ? AND ((scope = 'user' AND user_id = ?) OR scope = 'app')", (app_name, user_id)
-    if scope_filter == "user":
-        return "app_name = ? AND scope = 'user' AND user_id = ?", (app_name, user_id)
-    return "app_name = ? AND scope = 'app'", (app_name,)
-
-
 def session_list_query(
     session_table: str, app_name: str, user_id: str | None, column: str, direction: str, limit: int | None, offset: int
 ) -> tuple[str, tuple[Any, ...]]:
@@ -499,7 +464,7 @@ def create_missing_sync(
         ddl: Statement creating the object.
         table: Optional owning table name to derive index schema qualification.
     """
-    schema, object_name = _catalog_names(name)
+    schema, object_name = split_db2_table_name(name)
     if table is not None:
         table_schema, _ = split_db2_table_name(table)
         if table_schema is not None:
@@ -520,7 +485,7 @@ async def create_missing_async(
         ddl: Statement creating the object.
         table: Optional owning table name to derive index schema qualification.
     """
-    schema, object_name = _catalog_names(name)
+    schema, object_name = split_db2_table_name(name)
     if table is not None:
         table_schema, _ = split_db2_table_name(table)
         if table_schema is not None:
@@ -704,11 +669,6 @@ def memory_index_specs(table: str) -> list[tuple[str, str, str]]:
     ]
 
 
-def memory_exists_sql(table: str) -> str:
-    """Return the SELECT statement checking whether a memory entry already exists."""
-    return f"SELECT id FROM {table} WHERE app_name = ? AND user_id = ? AND event_id = ? FETCH FIRST 1 ROWS ONLY"
-
-
 def memory_row_key(row: dict[str, Any]) -> tuple[str, str, str]:
     """Extract the (app_name, user_id, event_id) key handling Db2 upper- or lower-case keys."""
     app_val = row["app_name"] if "app_name" in row else row["APP_NAME"]
@@ -732,7 +692,20 @@ def memory_insert_sql(table: str, owner_column_name: str | None) -> str:
 
 def memory_insert_row(entry: StoredMemory, has_owner: bool, owner_id: object) -> tuple[Any, ...]:
     """Return positional Db2 parameters for inserting a memory entry with optional owner_id."""
-    params = memory_insert_params(entry)
+    params: tuple[Any, ...] = (
+        entry["id"],
+        entry["session_id"],
+        entry["app_name"],
+        entry["user_id"],
+        entry.get("scope", "user"),
+        entry["event_id"],
+        entry["author"],
+        to_db_timestamp(entry["timestamp"]),
+        to_json(entry["content_json"]),
+        entry["content_text"],
+        to_json(entry["metadata_json"]) if entry["metadata_json"] is not None else None,
+        to_db_timestamp(entry["inserted_at"]),
+    )
     return (*params, owner_id) if has_owner else params
 
 
@@ -740,7 +713,15 @@ def memory_search_statement(
     table: str, query: str, app_name: str, user_id: str, scope_filter: Literal["all", "user", "app"], limit: int
 ) -> tuple[str, tuple[Any, ...]]:
     """Return the case-insensitive Db2 memory search query using LOCATE and FETCH FIRST."""
-    where_scope, scope_params = build_db2_scope_where(app_name, user_id, scope_filter)
+    if scope_filter == "all":
+        where_scope = "app_name = ? AND ((scope = 'user' AND user_id = ?) OR scope = 'app')"
+        scope_params: tuple[Any, ...] = (app_name, user_id)
+    elif scope_filter == "user":
+        where_scope = "app_name = ? AND scope = 'user' AND user_id = ?"
+        scope_params = (app_name, user_id)
+    else:
+        where_scope = "app_name = ? AND scope = 'app'"
+        scope_params = (app_name,)
     sql = f"""
     SELECT id, session_id, app_name, user_id, scope, event_id, author,
            timestamp, content_json, content_text, metadata_json, inserted_at
@@ -797,8 +778,3 @@ def require_memory_enabled(enabled: bool) -> None:
 def _constraint_prefix(table: str) -> str:
     """Return a dot-free identifier prefix for constraint and index names."""
     return table.replace(".", "_").replace('"', "")
-
-
-def _catalog_names(name: str) -> tuple[str | None, str]:
-    """Return the catalog schema and name of an ADK table or index."""
-    return split_db2_table_name(name)

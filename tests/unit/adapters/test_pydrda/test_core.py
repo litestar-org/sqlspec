@@ -19,6 +19,8 @@ from sqlspec.adapters.pydrda.core import (
     default_statement_config,
     driver_profile,
     execute_cache_hit_async,
+    force_close_async_connection,
+    force_close_sync_connection,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
     resolve_column_names,
@@ -26,6 +28,7 @@ from sqlspec.adapters.pydrda.core import (
     resolve_rowcount,
     should_autocommit_statement,
 )
+from sqlspec.adapters.pydrda.pool import _is_async_connection_open, _is_sync_connection_open
 from sqlspec.core import SQL
 from sqlspec.core.cache import CachedQuery
 from sqlspec.core.compiler import OperationProfile
@@ -35,10 +38,12 @@ from sqlspec.core.statement import ProcessedState
 from sqlspec.exceptions import DatabaseConnectionError, UniqueViolationError
 from sqlspec.utils.serializers._json import from_json, to_json
 from tests.unit.adapters.test_pydrda._fakes import (
+    FakeAsyncSocketStream,
     FakeDrdaAioModule,
     FakeDrdaModule,
     FakePydrdaCursor,
     FakePydrdaDisconnectByPeer,
+    FakeSocket,
     pydrda_error,
 )
 from tests.unit.adapters.test_pydrda.conftest import PydrdaDriverMode
@@ -416,6 +421,73 @@ def test_fake_drda_fixture_patches_typing_and_aio(fake_drda: tuple[FakeDrdaModul
     assert typing_module.drda is drda_mod
     assert typing_module.drda.aio is aio_mod
     assert real_drda.aio is aio_mod
+
+
+def test_force_close_sync_connection_closes_socket_when_protocol_close_raises() -> None:
+    """Verify ``force_close_sync_connection`` closes ``sock`` even when ``close()`` raises first."""
+
+    class _BrokenCloseSyncConn:
+        def __init__(self) -> None:
+            self.sock = FakeSocket(fd=9)
+
+        def is_connect(self) -> bool:
+            return bool(self.sock)
+
+        def close(self) -> None:
+            msg = "RDBRLLBCK failed on broken pipe"
+            raise BrokenPipeError(msg)
+
+    conn = _BrokenCloseSyncConn()
+    assert _is_sync_connection_open(conn) is True
+
+    force_close_sync_connection(conn)
+
+    assert conn.sock.closed is True
+    assert _is_sync_connection_open(conn) is False
+
+    conn2 = _BrokenCloseSyncConn()
+    with pytest.raises(BrokenPipeError, match="RDBRLLBCK"):
+        force_close_sync_connection(conn2, suppress_errors=False)
+    assert conn2.sock.closed is True
+    assert _is_sync_connection_open(conn2) is False
+
+
+def test_force_close_async_connection_closes_socket_and_writer_when_protocol_close_raises() -> None:
+    """Verify ``force_close_async_connection`` closes ``sock`` and fallback writers when ``close()`` raises."""
+
+    class _BrokenCloseAsyncConn:
+        def __init__(self) -> None:
+            self.sock = FakeAsyncSocketStream()
+
+        def is_connect(self) -> bool:
+            return bool(self.sock)
+
+        async def close(self) -> None:
+            msg = "RDBRLLBCK failed on broken async pipe"
+            raise BrokenPipeError(msg)
+
+    class _FailingSockCloseStream(FakeAsyncSocketStream):
+        async def close(self) -> None:
+            msg = "sock close raised before writer close"
+            raise OSError(msg)
+
+    async def _run() -> None:
+        conn = _BrokenCloseAsyncConn()
+        assert _is_async_connection_open(conn) is True
+        await force_close_async_connection(conn)
+        assert conn.sock.closed is True
+        assert _is_async_connection_open(conn) is False
+
+        conn_with_bad_sock_close = _BrokenCloseAsyncConn()
+        conn_with_bad_sock_close.sock = _FailingSockCloseStream()
+        assert _is_async_connection_open(conn_with_bad_sock_close) is True
+        with pytest.raises(BrokenPipeError, match="RDBRLLBCK"):
+            await force_close_async_connection(conn_with_bad_sock_close, suppress_errors=False)
+        assert conn_with_bad_sock_close.sock._writer is not None
+        assert conn_with_bad_sock_close.sock._writer.is_closing() is True
+        assert _is_async_connection_open(conn_with_bad_sock_close) is False
+
+    asyncio.run(_run())
 
 
 def _build_cached_query(sql: str, *params: Any, operation_profile: OperationProfile | None = None) -> CachedQuery:

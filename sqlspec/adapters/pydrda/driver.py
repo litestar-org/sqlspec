@@ -1,7 +1,6 @@
 """IBM Db2 DRDA (pydrda) database driver implementation."""
 
 import contextlib
-import inspect
 import logging
 import sys
 from typing import TYPE_CHECKING, Any, cast
@@ -23,6 +22,8 @@ from sqlspec.adapters.pydrda.core import (
     driver_profile,
     execute_cache_hit,
     execute_cache_hit_async,
+    force_close_async_connection,
+    force_close_sync_connection,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
     resolve_column_names,
@@ -39,7 +40,6 @@ from sqlspec.driver._common import ExecutionResult, cache_hit_hooks_unchanged, v
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -279,14 +279,21 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
 
         prepared_parameters = normalize_execute_many_parameters(prepared_parameters)
         batch = cast("Sequence[Any]", prepared_parameters) if prepared_parameters else ()
-        cursor.executemany(sql, batch)
-
-        affected_rows = resolve_many_rowcount(cursor, prepared_parameters)
-        if (
-            batch
+        should_autocommit = (
+            bool(batch)
             and self._should_autocommit()
             and should_autocommit_statement(sql, is_read_only=statement.is_read_only())
-        ):
+        )
+        try:
+            cursor.executemany(sql, batch)
+        except BaseException:
+            if should_autocommit:
+                with contextlib.suppress(Exception):
+                    self.connection.rollback()
+            raise
+
+        affected_rows = resolve_many_rowcount(cursor, prepared_parameters)
+        if should_autocommit:
             self.connection.commit()
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
@@ -294,7 +301,13 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
         """Execute a SQL script and commit once on success when autocommit writes occur."""
         bound_statements = self._bound_script_statements(statement)
         if bound_statements is not None:
-            return self._dispatch_bound_script(cursor, bound_statements)
+            try:
+                return self._dispatch_bound_script(cursor, bound_statements)
+            except BaseException:
+                if self._should_autocommit():
+                    with contextlib.suppress(Exception):
+                        self.connection.rollback()
+                raise
 
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
         statements = self.split_script_statements(sql, self.statement_config, strip_trailing_semicolon=True)
@@ -302,11 +315,17 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
 
         successful_count = 0
         needs_commit = False
-        for stmt in statements:
-            cursor.execute(stmt, script_params)
-            successful_count += 1
-            if not needs_commit and should_autocommit_statement(stmt, is_read_only=False):
-                needs_commit = True
+        try:
+            for stmt in statements:
+                if not needs_commit and should_autocommit_statement(stmt, is_read_only=False):
+                    needs_commit = True
+                cursor.execute(stmt, script_params)
+                successful_count += 1
+        except BaseException:
+            if needs_commit and self._should_autocommit():
+                with contextlib.suppress(Exception):
+                    self.connection.rollback()
+            raise
         if needs_commit and self._should_autocommit():
             self.connection.commit()
         return self.create_execution_result(
@@ -399,13 +418,11 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
             schema: Schema to make current. Unquoted all-lowercase names fold to uppercase.
         """
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            if self._migration_schema_restore is None:
-                cursor.execute("VALUES CURRENT SCHEMA")
-                row = cursor.fetchone()
-                if row is not None:
-                    self._migration_schema_restore = str(row[0])
-            cursor.execute(build_set_schema_sql(schema))
+        if sys.exc_info()[1] is None:
+            with handler:
+                self._set_migration_session_schema_with_cursor(schema)
+        else:
+            self._run_with_exception_handler(handler, self._set_migration_session_schema_with_cursor, schema)
         self._check_pending_exception(handler)
 
     def reset_migration_session_schema(self) -> None:
@@ -419,8 +436,11 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
             return
         self._migration_schema_restore = None
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute(build_set_schema_sql(quote_identifier(previous_schema)))
+        if sys.exc_info()[1] is None:
+            with handler:
+                self._reset_migration_session_schema_with_cursor(previous_schema)
+        else:
+            self._run_with_exception_handler(handler, self._reset_migration_session_schema_with_cursor, previous_schema)
         self._check_pending_exception(handler)
 
     def has_schema(self, schema: str) -> bool:
@@ -432,13 +452,15 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
         Returns:
             True when ``SYSCAT.SCHEMATA`` lists the schema.
         """
-        exists = False
+        exists: bool | None = False
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT 1 FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?", (normalize_identifier(schema, "db2"),))
-            exists = cursor.fetchone() is not None
+        if sys.exc_info()[1] is None:
+            with handler:
+                exists = self._has_schema_with_cursor(schema)
+        else:
+            exists = self._run_with_exception_handler(handler, self._has_schema_with_cursor, schema)
         self._check_pending_exception(handler)
-        return exists
+        return bool(exists)
 
     def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         """Coerce fetched rows and resolve column names for base driver hooks."""
@@ -470,9 +492,32 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
     ) -> "SQLResult":
         """Execute a cached statement through the compiled pyDRDA cache-hit executor."""
         wire_sql = self._format_wire_sql(cached.compiled_sql) if self.statement_config.enable_sqlcommenter else None
+        if self._cache_hit_executor is None or self._cache_hit_state is None:
+            prepared = self._cached_statement(
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql or cached.compiled_sql
+            )
+            return self._execute_cached_statement(prepared)
         return execute_cache_hit(
             self.connection, sql, params, cached, self.statement_config, self._cache_hit_state, wire_sql
         )
+
+    def _set_migration_session_schema_with_cursor(self, schema: str) -> None:
+        with self.with_cursor(self.connection) as cursor:
+            if self._migration_schema_restore is None:
+                cursor.execute("VALUES CURRENT SCHEMA")
+                row = cursor.fetchone()
+                if row is not None:
+                    self._migration_schema_restore = str(row[0])
+            cursor.execute(build_set_schema_sql(schema))
+
+    def _reset_migration_session_schema_with_cursor(self, previous_schema: str) -> None:
+        with self.with_cursor(self.connection) as cursor:
+            cursor.execute(build_set_schema_sql(quote_identifier(previous_schema)))
+
+    def _has_schema_with_cursor(self, schema: str) -> bool:
+        with self.with_cursor(self.connection) as cursor:
+            cursor.execute("SELECT 1 FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?", (normalize_identifier(schema, "db2"),))
+            return cursor.fetchone() is not None
 
     def _release_open_work(self, *, autocommit_baseline: bool) -> None:
         """Roll back work left open before the connection is returned to its pool.
@@ -489,10 +534,9 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
             return
         try:
             self.rollback()
-        except SQLSpecError as exc:
+        except Exception as exc:
             log_with_context(logger, logging.DEBUG, "pydrda.session.rollback_failed", error=str(exc))
-            with contextlib.suppress(Exception):
-                self.connection.close()
+            force_close_sync_connection(self.connection)
 
     def _connection_in_transaction(self) -> bool:
         """Return whether a transaction remains active on the connection."""
@@ -704,14 +748,24 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
 
         prepared_parameters = normalize_execute_many_parameters(prepared_parameters)
         batch = cast("Sequence[Any]", prepared_parameters) if prepared_parameters else ()
-        await cursor.executemany(sql, batch)
-
-        affected_rows = resolve_many_rowcount(cursor, prepared_parameters)
-        if (
-            batch
+        should_autocommit = (
+            bool(batch)
             and self._should_autocommit()
             and should_autocommit_statement(sql, is_read_only=statement.is_read_only())
-        ):
+        )
+        exec_error: BaseException | None = None
+        try:
+            await cursor.executemany(sql, batch)
+        except BaseException as exc:
+            exec_error = exc
+        if exec_error is not None:
+            if should_autocommit:
+                with contextlib.suppress(Exception):
+                    await self.connection.rollback()
+            raise exec_error
+
+        affected_rows = resolve_many_rowcount(cursor, prepared_parameters)
+        if should_autocommit:
             await self.connection.commit()
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
@@ -719,7 +773,19 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
         """Execute a SQL script natively and commit once on success when autocommit writes occur."""
         bound_statements = self._bound_script_statements(statement)
         if bound_statements is not None:
-            return await self._dispatch_bound_script(cursor, bound_statements)
+            bound_error: BaseException | None = None
+            bound_result: ExecutionResult | None = None
+            try:
+                bound_result = await self._dispatch_bound_script(cursor, bound_statements)
+            except BaseException as exc:
+                bound_error = exc
+            if bound_error is not None:
+                if self._should_autocommit():
+                    with contextlib.suppress(Exception):
+                        await self.connection.rollback()
+                raise bound_error
+            assert bound_result is not None
+            return bound_result
 
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
         statements = self.split_script_statements(sql, self.statement_config, strip_trailing_semicolon=True)
@@ -727,11 +793,20 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
 
         successful_count = 0
         needs_commit = False
-        for stmt in statements:
-            await cursor.execute(stmt, script_params)
-            successful_count += 1
-            if not needs_commit and should_autocommit_statement(stmt, is_read_only=False):
-                needs_commit = True
+        script_error: BaseException | None = None
+        try:
+            for stmt in statements:
+                if not needs_commit and should_autocommit_statement(stmt, is_read_only=False):
+                    needs_commit = True
+                await cursor.execute(stmt, script_params)
+                successful_count += 1
+        except BaseException as exc:
+            script_error = exc
+        if script_error is not None:
+            if needs_commit and self._should_autocommit():
+                with contextlib.suppress(Exception):
+                    await self.connection.rollback()
+            raise script_error
         if needs_commit and self._should_autocommit():
             await self.connection.commit()
         return self.create_execution_result(
@@ -929,6 +1004,11 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
     ) -> "SQLResult":
         """Execute a cached statement through the compiled pyDRDA async cache-hit executor."""
         wire_sql = self._format_wire_sql(cached.compiled_sql) if self.statement_config.enable_sqlcommenter else None
+        if self._cache_hit_executor is None or self._cache_hit_state is None:
+            prepared = self._cached_statement(
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql or cached.compiled_sql
+            )
+            return await self._execute_cached_statement(prepared)
         return await execute_cache_hit_async(
             self.connection, sql, params, cached, self.statement_config, self._cache_hit_state, wire_sql
         )
@@ -946,17 +1026,14 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
         """
         if not self._in_transaction and autocommit_baseline:
             return
-        release_error: SQLSpecError | None = None
+        release_error: Exception | None = None
         try:
             await self.rollback()
-        except SQLSpecError as exc:
+        except Exception as exc:
             release_error = exc
         if release_error is not None:
             log_with_context(logger, logging.DEBUG, "pydrda.session.rollback_failed", error=str(release_error))
-            with contextlib.suppress(Exception):
-                close_result = self.connection.close()
-                if inspect.isawaitable(close_result):
-                    await close_result
+            await force_close_async_connection(self.connection)
 
     def _connection_in_transaction(self) -> bool:
         """Return whether a transaction remains active on the connection."""

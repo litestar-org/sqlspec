@@ -1,5 +1,6 @@
 """IBM Db2 DRDA (pydrda) database configuration."""
 
+import contextlib
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from mypy_extensions import mypyc_attr
@@ -19,6 +20,7 @@ from sqlspec.adapters.pydrda.core import (
     build_connection_config,
     default_statement_config,
     resolve_connection_overrides,
+    validate_async_pool_options,
 )
 from sqlspec.adapters.pydrda.driver import (
     PydrdaAsyncDriver,
@@ -207,9 +209,7 @@ class PydrdaSyncConfig(SyncDatabaseConfig[PydrdaSyncConnection, PydrdaSyncConnec
 
         raw_driver_features = dict(driver_features) if driver_features else {}
         statement_config = statement_config or default_statement_config
-        statement_config, driver_features = apply_driver_features(statement_config, driver_features)
-
-        features_dict = dict(driver_features) if driver_features else {}
+        statement_config, features_dict = apply_driver_features(statement_config, raw_driver_features)
         self._user_connection_hook: Callable[[PydrdaSyncConnection], None] | None = features_dict.pop(
             "on_connection_create", None
         )
@@ -327,9 +327,51 @@ class PydrdaAsyncConnectionContext(AsyncPoolConnectionContext):
 
     __slots__ = ()
 
+    async def __aexit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: Any
+    ) -> "bool | None":
+        """Release the pooled connection without masking an exception from the context body."""
+        if self._tenant_lease is not None:
+            await self._tenant_lease.release(exc_type=exc_type, exc_val=exc_val, exc_tb=exc_tb)
+            return None
+        connection = self._connection
+        if connection is not None:
+            pool = self._pool or getattr(self._config, "connection_instance", None)
+            try:
+                if pool is not None:
+                    if exc_type is not None:
+                        with contextlib.suppress(Exception):
+                            await pool.release(connection)
+                    else:
+                        await pool.release(connection)
+            finally:
+                self._connection = None
+                self._pool = None
+        return None
+
 
 class _PydrdaAsyncSessionConnectionHandler(AsyncPoolSessionFactory):
     __slots__ = ()
+
+    async def release_connection(self, _conn: Any, **kwargs: Any) -> None:
+        """Release the session connection without masking an exception from the session body."""
+        if self._tenant_lease is not None:
+            await self._tenant_lease.release(_conn, **kwargs)
+            return
+        connection = self._connection
+        if connection is not None:
+            pool = self._pool or getattr(self._config, "connection_instance", None)
+            exc_type = kwargs.get("exc_type")
+            try:
+                if pool is not None:
+                    if exc_type is not None:
+                        with contextlib.suppress(Exception):
+                            await pool.release(connection)
+                    else:
+                        await pool.release(connection)
+            finally:
+                self._connection = None
+                self._pool = None
 
 
 @mypyc_attr(native_class=False)
@@ -389,14 +431,20 @@ class PydrdaAsyncConfig(AsyncDatabaseConfig[PydrdaAsyncConnection, PydrdaAsyncCo
             for key in _ASYNC_POOL_KEYS
             if raw_connection_config.get(key) is not None
         }
+        if pool_options:
+            validated_max_size, validated_acquire_timeout = validate_async_pool_options(
+                pool_options.get("max_size", 10), pool_options.get("acquire_timeout", 30.0)
+            )
+            if "max_size" in pool_options:
+                pool_options["max_size"] = validated_max_size
+            if "acquire_timeout" in pool_options:
+                pool_options["acquire_timeout"] = validated_acquire_timeout
         normalized_connection_config = build_connection_config(raw_connection_config)
         normalized_connection_config.update(pool_options)
 
         raw_driver_features = dict(driver_features) if driver_features else {}
         statement_config = statement_config or default_statement_config
-        statement_config, driver_features = apply_driver_features(statement_config, driver_features)
-
-        features_dict = dict(driver_features) if driver_features else {}
+        statement_config, features_dict = apply_driver_features(statement_config, raw_driver_features)
         self._user_connection_hook: Callable[[PydrdaAsyncConnection], Awaitable[None] | None] | None = (
             features_dict.pop("on_connection_create", None)
         )
@@ -551,32 +599,30 @@ def _parse_replica_port(port_str: str) -> int:
         raise ImproperConfigurationError(msg) from exc
 
 
-def _parse_replica_endpoint(spec_input: str) -> dict[str, Any]:
-    """Parse a DRDA replica DSN URL, ``host:port``, bracketed IPv6, or bare ``host``."""
-    endpoint = spec_input.strip()
-    if not endpoint:
-        msg = "pydrda replica endpoint must not be empty"
-        raise ImproperConfigurationError(msg)
-    if "://" in endpoint:
-        return {"dsn": endpoint}
-    if endpoint.startswith("["):
-        if "]:" in endpoint:
-            host_part, _, port_part = endpoint[1:].partition("]:")
-            return {"host": host_part, "port": _parse_replica_port(port_part)}
-        if endpoint.endswith("]"):
-            return {"host": endpoint[1:-1]}
-        msg = f"Invalid pydrda replica endpoint: {spec_input!r}"
-        raise ImproperConfigurationError(msg)
-    if endpoint.count(":") == 1:
-        host, _, port = endpoint.partition(":")
-        return {"host": host, "port": _parse_replica_port(port)}
-    return {"host": endpoint}
-
-
 def _build_pydrda_replica_overrides(spec_input: "str | Mapping[str, Any]") -> dict[str, Any]:
     """Normalize replica endpoint shorthand or mapping overrides without injecting CLI ``read_only``."""
     if isinstance(spec_input, str):
-        return {"connection_config_overrides": _parse_replica_endpoint(spec_input)}
+        endpoint = spec_input.strip()
+        if not endpoint:
+            msg = "pydrda replica endpoint must not be empty"
+            raise ImproperConfigurationError(msg)
+        if "://" in endpoint:
+            parsed: dict[str, Any] = {"dsn": endpoint}
+        elif endpoint.startswith("["):
+            if "]:" in endpoint:
+                host_part, _, port_part = endpoint[1:].partition("]:")
+                parsed = {"host": host_part, "port": _parse_replica_port(port_part)}
+            elif endpoint.endswith("]"):
+                parsed = {"host": endpoint[1:-1]}
+            else:
+                msg = f"Invalid pydrda replica endpoint: {spec_input!r}"
+                raise ImproperConfigurationError(msg)
+        elif endpoint.count(":") == 1:
+            host, _, port = endpoint.partition(":")
+            parsed = {"host": host, "port": _parse_replica_port(port)}
+        else:
+            parsed = {"host": endpoint}
+        return {"connection_config_overrides": parsed}
     result = dict(spec_input)
     options = dict(result.pop("connection_config_overrides", {}))
     for key in tuple(result):

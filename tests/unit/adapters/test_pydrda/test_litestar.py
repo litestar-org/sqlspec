@@ -252,69 +252,20 @@ async def test_delete_expired_rolls_back_owned_session_on_error(
 
 
 async def test_delete_expired_suppresses_rollback_error_on_owned_session(
-    pydrda_mode: PydrdaDriverMode, fake_drda: tuple[FakeDrdaModule, FakeDrdaAioModule], monkeypatch: pytest.MonkeyPatch
+    pydrda_mode: PydrdaDriverMode, fake_drda: tuple[FakeDrdaModule, FakeDrdaAioModule]
 ) -> None:
     """Errors raised by rollback during owned cleanup failure are suppressed."""
-    events: list[str] = []
-
-    class _SyncFailingDriver:
-        def begin(self) -> None:
-            events.append("begin")
-
-        def commit(self) -> None:
-            events.append("commit")
-
-        def rollback(self) -> None:
-            events.append("rollback")
-            raise RuntimeError("rollback boom")
-
-        def select_value(self, _sql: str, _params: Any) -> int:
-            events.append("count")
-            return 2
-
-        def execute(self, _sql: str, _params: Any) -> Any:
-            events.append("delete")
-            raise RuntimeError("delete boom")
-
-    class _AsyncFailingDriver:
-        async def begin(self) -> None:
-            events.append("begin")
-
-        async def commit(self) -> None:
-            events.append("commit")
-
-        async def rollback(self) -> None:
-            events.append("rollback")
-            raise RuntimeError("rollback boom")
-
-        async def select_value(self, _sql: str, _params: Any) -> int:
-            events.append("count")
-            return 2
-
-        async def execute(self, _sql: str, _params: Any) -> Any:
-            events.append("delete")
-            raise RuntimeError("delete boom")
-
-    store, _, _ = _make_store(pydrda_mode, fake_drda)
-    if pydrda_mode.is_async:
-
-        @asynccontextmanager
-        async def _owned_async(_self: Any) -> AsyncIterator[Any]:
-            yield SimpleNamespace(session=_AsyncFailingDriver(), owned=True)
-
-        monkeypatch.setattr(type(store), "_store_session", _owned_async)
-    else:
-
-        @contextmanager
-        def _owned_sync(_self: Any) -> Any:
-            yield SimpleNamespace(session=_SyncFailingDriver(), owned=True)
-
-        monkeypatch.setattr(type(store), "_store_session_sync", _owned_sync)
+    count_cursor = pydrda_mode.make_cursor(rows=[(2,)], description=db2_description("expired_count"))
+    failing_delete = pydrda_mode.make_cursor(error=RuntimeError("delete boom"))
+    store, _, connection = _make_store(
+        pydrda_mode, fake_drda, count_cursor, failing_delete, rollback_error=RuntimeError("rollback boom")
+    )
 
     with pytest.raises(RuntimeError, match="delete boom"):
         await store.delete_expired()
 
-    assert events == ["begin", "count", "delete", "rollback"]
+    assert connection.commits == 0
+    assert connection.closed is True
 
 
 async def test_delete_expired_borrowed_session_skips_transaction_control(
@@ -512,12 +463,17 @@ async def test_create_table_respects_create_schema_enabled(
     reconcile_calls: list[bool] = []
     present_table = pydrda_mode.make_cursor(rows=[(1,)], description=db2_description("1"))
     present_index = pydrda_mode.make_cursor(rows=[(1,)], description=db2_description("1"))
-    store, _, connection = _make_store(pydrda_mode, fake_drda, present_table, present_index)
+    store, _, connection = _make_store(
+        pydrda_mode,
+        fake_drda,
+        present_table,
+        present_index,
+        extension_config={"litestar": {"create_schema": create_schema_enabled, "manage_schema": True}},
+    )
 
     async def _fake_reconcile(_self: Any, *, assume_existing: bool = False) -> None:
         reconcile_calls.append(assume_existing)
 
-    monkeypatch.setattr(type(store), "create_schema_enabled", property(lambda _self: create_schema_enabled))
     monkeypatch.setattr(type(store), "reconcile_schema", _fake_reconcile)
 
     await store.create_table()

@@ -1,8 +1,9 @@
 """Cross-driver SQL, DDL, tracker, and exception parity between db2 and pydrda."""
 
 import datetime as dt
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Literal
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -137,16 +138,14 @@ def test_adk_sync_companions_create_only_missing_index_without_commit(
 ) -> None:
     """reconcile_companion_objects_sync creates only absent indexes and never commits."""
     store = store_cls(config_cls(extension_config={"adk": {}}))
-    driver = MagicMock()
-    driver.data_dictionary.get_indexes.side_effect = lambda _drv, table, schema=None: _adk_session_index_rows(
-        table, include_update_time=False
+    driver = _RecordingSyncDriver(
+        index_provider=lambda table, _schema: _adk_session_index_rows(table, include_update_time=False)
     )
 
     store.reconcile_companion_objects_sync(driver)
 
-    executed = [str(call.args[0]) for call in driver.execute.call_args_list]
-    assert executed == ["CREATE INDEX idx_adk_session_update_time ON adk_session (update_time)"]
-    assert driver.commit.call_count == 0
+    assert driver.executed == ["CREATE INDEX idx_adk_session_update_time ON adk_session (update_time)"]
+    assert driver.commits == 0
 
 
 @pytest.mark.anyio
@@ -162,18 +161,14 @@ async def test_adk_async_companions_create_only_missing_index_without_commit(
 ) -> None:
     """reconcile_companion_objects_async creates only absent indexes and never commits."""
     store = store_cls(config_cls(extension_config={"adk": {}}))
-    driver = MagicMock()
-    driver.execute = AsyncMock()
-    driver.commit = AsyncMock()
-    driver.data_dictionary.get_indexes = AsyncMock(
-        side_effect=lambda _drv, table, schema=None: _adk_session_index_rows(table, include_update_time=False)
+    driver = _RecordingAsyncDriver(
+        index_provider=lambda table, _schema: _adk_session_index_rows(table, include_update_time=False)
     )
 
     await store.reconcile_companion_objects_async(driver)
 
-    executed = [str(call.args[0]) for call in driver.execute.call_args_list]
-    assert executed == ["CREATE INDEX idx_adk_session_update_time ON adk_session (update_time)"]
-    assert driver.commit.call_count == 0
+    assert driver.executed == ["CREATE INDEX idx_adk_session_update_time ON adk_session (update_time)"]
+    assert driver.commits == 0
 
 
 @pytest.mark.parametrize(
@@ -186,15 +181,14 @@ async def test_adk_async_companions_create_only_missing_index_without_commit(
 def test_adk_sync_companions_uppercase_catalog_rows_are_noop(store_cls: type[Any], config_cls: type[Any]) -> None:
     """Uppercase Db2 catalog rows match case-insensitively and emit zero CREATE INDEX calls."""
     store = store_cls(config_cls(extension_config={"adk": {}}))
-    driver = MagicMock()
-    driver.data_dictionary.get_indexes.side_effect = lambda _drv, table, schema=None: _adk_session_index_rows(
-        table, include_update_time=True, uppercase=True
+    driver = _RecordingSyncDriver(
+        index_provider=lambda table, _schema: _adk_session_index_rows(table, include_update_time=True, uppercase=True)
     )
 
     store.reconcile_companion_objects_sync(driver)
 
-    assert driver.execute.call_count == 0
-    assert driver.commit.call_count == 0
+    assert driver.executed == []
+    assert driver.commits == 0
 
 
 @pytest.mark.anyio
@@ -210,19 +204,14 @@ async def test_adk_async_companions_uppercase_catalog_rows_are_noop(
 ) -> None:
     """Uppercase Db2 catalog rows match case-insensitively on async stores and emit zero DDL."""
     store = store_cls(config_cls(extension_config={"adk": {}}))
-    driver = MagicMock()
-    driver.execute = AsyncMock()
-    driver.commit = AsyncMock()
-    driver.data_dictionary.get_indexes = AsyncMock(
-        side_effect=lambda _drv, table, schema=None: _adk_session_index_rows(
-            table, include_update_time=True, uppercase=True
-        )
+    driver = _RecordingAsyncDriver(
+        index_provider=lambda table, _schema: _adk_session_index_rows(table, include_update_time=True, uppercase=True)
     )
 
     await store.reconcile_companion_objects_async(driver)
 
-    assert driver.execute.call_count == 0
-    assert driver.commit.call_count == 0
+    assert driver.executed == []
+    assert driver.commits == 0
 
 
 def test_adk_sync_companions_distinct_configured_schemas_match() -> None:
@@ -231,33 +220,20 @@ def test_adk_sync_companions_distinct_configured_schemas_match() -> None:
     db2_store = Db2SyncADKStore(Db2SyncConfig(extension_config={"adk": adk_cfg}))
     pydrda_store = PydrdaSyncADKStore(PydrdaSyncConfig(extension_config={"adk": adk_cfg}))
 
-    db2_driver = MagicMock()
-    pydrda_driver = MagicMock()
-    db2_queries: list[tuple[str | None, str]] = []
-    pydrda_queries: list[tuple[str | None, str]] = []
-
-    def record_db2(_drv: Any, table: str, schema: str | None = None) -> list[dict[str, str]]:
-        db2_queries.append((schema, table))
-        return []
-
-    def record_pydrda(_drv: Any, table: str, schema: str | None = None) -> list[dict[str, str]]:
-        pydrda_queries.append((schema, table))
-        return []
-
-    db2_driver.data_dictionary.get_indexes.side_effect = record_db2
-    pydrda_driver.data_dictionary.get_indexes.side_effect = record_pydrda
+    db2_driver = _RecordingSyncDriver()
+    pydrda_driver = _RecordingSyncDriver()
 
     db2_store.reconcile_companion_objects_sync(db2_driver)
     pydrda_store.reconcile_companion_objects_sync(pydrda_driver)
 
-    db2_executed = [str(call.args[0]) for call in db2_driver.execute.call_args_list]
-    pydrda_executed = [str(call.args[0]) for call in pydrda_driver.execute.call_args_list]
-    assert db2_queries == pydrda_queries == [("APP", "SESSIONS"), ("AUDIT", "EVENTS")]
-    assert db2_executed == pydrda_executed
-    assert 'CREATE INDEX "APP"."IDX_APP_SESSIONS_APP_USER" ON app.sessions (app_name, user_id)' in db2_executed
-    assert 'CREATE INDEX "AUDIT"."IDX_AUDIT_EVENTS_SESSION" ON audit.events (session_id, timestamp)' in db2_executed
-    assert db2_driver.commit.call_count == 0
-    assert pydrda_driver.commit.call_count == 0
+    assert db2_driver.index_queries == pydrda_driver.index_queries == [("APP", "SESSIONS"), ("AUDIT", "EVENTS")]
+    assert db2_driver.executed == pydrda_driver.executed
+    assert 'CREATE INDEX "APP"."IDX_APP_SESSIONS_APP_USER" ON app.sessions (app_name, user_id)' in db2_driver.executed
+    assert (
+        'CREATE INDEX "AUDIT"."IDX_AUDIT_EVENTS_SESSION" ON audit.events (session_id, timestamp)' in db2_driver.executed
+    )
+    assert db2_driver.commits == 0
+    assert pydrda_driver.commits == 0
 
 
 @pytest.mark.anyio
@@ -267,37 +243,20 @@ async def test_adk_async_companions_distinct_configured_schemas_match() -> None:
     db2_store = Db2AsyncADKStore(Db2AsyncConfig(extension_config={"adk": adk_cfg}))
     pydrda_store = PydrdaAsyncADKStore(PydrdaAsyncConfig(extension_config={"adk": adk_cfg}))
 
-    db2_driver = MagicMock()
-    db2_driver.execute = AsyncMock()
-    db2_driver.commit = AsyncMock()
-    pydrda_driver = MagicMock()
-    pydrda_driver.execute = AsyncMock()
-    pydrda_driver.commit = AsyncMock()
-    db2_queries: list[tuple[str | None, str]] = []
-    pydrda_queries: list[tuple[str | None, str]] = []
-
-    async def record_db2(_drv: Any, table: str, schema: str | None = None) -> list[dict[str, str]]:
-        db2_queries.append((schema, table))
-        return []
-
-    async def record_pydrda(_drv: Any, table: str, schema: str | None = None) -> list[dict[str, str]]:
-        pydrda_queries.append((schema, table))
-        return []
-
-    db2_driver.data_dictionary.get_indexes = AsyncMock(side_effect=record_db2)
-    pydrda_driver.data_dictionary.get_indexes = AsyncMock(side_effect=record_pydrda)
+    db2_driver = _RecordingAsyncDriver()
+    pydrda_driver = _RecordingAsyncDriver()
 
     await db2_store.reconcile_companion_objects_async(db2_driver)
     await pydrda_store.reconcile_companion_objects_async(pydrda_driver)
 
-    db2_executed = [str(call.args[0]) for call in db2_driver.execute.call_args_list]
-    pydrda_executed = [str(call.args[0]) for call in pydrda_driver.execute.call_args_list]
-    assert db2_queries == pydrda_queries == [("APP", "SESSIONS"), ("AUDIT", "EVENTS")]
-    assert db2_executed == pydrda_executed
-    assert 'CREATE INDEX "APP"."IDX_APP_SESSIONS_APP_USER" ON app.sessions (app_name, user_id)' in db2_executed
-    assert 'CREATE INDEX "AUDIT"."IDX_AUDIT_EVENTS_SESSION" ON audit.events (session_id, timestamp)' in db2_executed
-    assert db2_driver.commit.call_count == 0
-    assert pydrda_driver.commit.call_count == 0
+    assert db2_driver.index_queries == pydrda_driver.index_queries == [("APP", "SESSIONS"), ("AUDIT", "EVENTS")]
+    assert db2_driver.executed == pydrda_driver.executed
+    assert 'CREATE INDEX "APP"."IDX_APP_SESSIONS_APP_USER" ON app.sessions (app_name, user_id)' in db2_driver.executed
+    assert (
+        'CREATE INDEX "AUDIT"."IDX_AUDIT_EVENTS_SESSION" ON audit.events (session_id, timestamp)' in db2_driver.executed
+    )
+    assert db2_driver.commits == 0
+    assert pydrda_driver.commits == 0
 
 
 @pytest.mark.parametrize(
@@ -344,33 +303,34 @@ def test_adk_sync_memory_search_sql_matches(
     monkeypatch: pytest.MonkeyPatch, scope_filter: Literal["all", "user", "app"]
 ) -> None:
     """Sync ADK memory search uses matching LOCATE SQL and bound params across db2 and pydrda."""
-    calls: dict[str, tuple[str, tuple[Any, ...]]] = {}
+    db2_driver = _RecordingSyncDriver()
+    pydrda_driver = _RecordingSyncDriver()
+    db2_config = Db2SyncConfig(extension_config={"adk": {}})
+    pydrda_config = PydrdaSyncConfig(extension_config={"adk": {}})
 
-    def capture_db2(_self: Any, sql: str, params: tuple[Any, ...] = (), *, read: bool = False) -> list[dict[str, Any]]:
-        del read
-        calls["db2"] = (sql, tuple(params))
-        return []
+    @contextmanager
+    def provide_db2(_self: Any, *_args: Any, **_kwargs: Any) -> Iterator[_RecordingSyncDriver]:
+        yield db2_driver
 
-    def capture_pydrda(
-        _self: Any, sql: str, params: tuple[Any, ...] = (), *, read: bool = False
-    ) -> list[dict[str, Any]]:
-        del read
-        calls["pydrda"] = (sql, tuple(params))
-        return []
+    @contextmanager
+    def provide_pydrda(_self: Any, *_args: Any, **_kwargs: Any) -> Iterator[_RecordingSyncDriver]:
+        yield pydrda_driver
 
-    monkeypatch.setattr(Db2SyncADKMemoryStore, "_execute_fetchall", capture_db2)
-    monkeypatch.setattr(PydrdaSyncADKMemoryStore, "_execute_fetchall", capture_pydrda)
+    monkeypatch.setattr(Db2SyncConfig, "provide_session", provide_db2)
+    monkeypatch.setattr(PydrdaSyncConfig, "provide_session", provide_pydrda)
 
-    Db2SyncADKMemoryStore(Db2SyncConfig(extension_config={"adk": {}})).search_entries(
-        "needle", "app", "user-1", limit=15, scope_filter=scope_filter
-    )
-    PydrdaSyncADKMemoryStore(PydrdaSyncConfig(extension_config={"adk": {}})).search_entries(
+    Db2SyncADKMemoryStore(db2_config).search_entries("needle", "app", "user-1", limit=15, scope_filter=scope_filter)
+    PydrdaSyncADKMemoryStore(pydrda_config).search_entries(
         "needle", "app", "user-1", limit=15, scope_filter=scope_filter
     )
 
-    assert _normalized(calls["db2"][0]) == _normalized(calls["pydrda"][0])
-    assert calls["db2"][1] == calls["pydrda"][1]
-    assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in _normalized(calls["pydrda"][0])
+    assert len(db2_driver.selected) == 1
+    assert len(pydrda_driver.selected) == 1
+    assert _normalized(db2_driver.selected[0][0]) == _normalized(pydrda_driver.selected[0][0])
+    assert db2_driver.selected[0][1] == pydrda_driver.selected[0][1]
+    assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in _normalized(
+        pydrda_driver.selected[0][0]
+    )
 
 
 @pytest.mark.anyio
@@ -379,35 +339,36 @@ async def test_adk_async_memory_search_sql_matches(
     monkeypatch: pytest.MonkeyPatch, scope_filter: Literal["all", "user", "app"]
 ) -> None:
     """Async ADK memory search uses matching LOCATE SQL and bound params across db2 and pydrda."""
-    calls: dict[str, tuple[str, tuple[Any, ...]]] = {}
+    db2_driver = _RecordingAsyncDriver()
+    pydrda_driver = _RecordingAsyncDriver()
+    db2_config = Db2AsyncConfig(extension_config={"adk": {}})
+    pydrda_config = PydrdaAsyncConfig(extension_config={"adk": {}})
 
-    async def capture_db2(
-        _self: Any, sql: str, params: tuple[Any, ...] = (), *, read: bool = False
-    ) -> list[dict[str, Any]]:
-        del read
-        calls["db2"] = (sql, tuple(params))
-        return []
+    @asynccontextmanager
+    async def provide_db2(_self: Any, *_args: Any, **_kwargs: Any) -> AsyncIterator[_RecordingAsyncDriver]:
+        yield db2_driver
 
-    async def capture_pydrda(
-        _self: Any, sql: str, params: tuple[Any, ...] = (), *, read: bool = False
-    ) -> list[dict[str, Any]]:
-        del read
-        calls["pydrda"] = (sql, tuple(params))
-        return []
+    @asynccontextmanager
+    async def provide_pydrda(_self: Any, *_args: Any, **_kwargs: Any) -> AsyncIterator[_RecordingAsyncDriver]:
+        yield pydrda_driver
 
-    monkeypatch.setattr(Db2AsyncADKMemoryStore, "_execute_fetchall", capture_db2)
-    monkeypatch.setattr(PydrdaAsyncADKMemoryStore, "_execute_fetchall", capture_pydrda)
+    monkeypatch.setattr(Db2AsyncConfig, "provide_session", provide_db2)
+    monkeypatch.setattr(PydrdaAsyncConfig, "provide_session", provide_pydrda)
 
-    await Db2AsyncADKMemoryStore(Db2AsyncConfig(extension_config={"adk": {}})).search_entries(
+    await Db2AsyncADKMemoryStore(db2_config).search_entries(
         "needle", "app", "user-1", limit=15, scope_filter=scope_filter
     )
-    await PydrdaAsyncADKMemoryStore(PydrdaAsyncConfig(extension_config={"adk": {}})).search_entries(
+    await PydrdaAsyncADKMemoryStore(pydrda_config).search_entries(
         "needle", "app", "user-1", limit=15, scope_filter=scope_filter
     )
 
-    assert _normalized(calls["db2"][0]) == _normalized(calls["pydrda"][0])
-    assert calls["db2"][1] == calls["pydrda"][1]
-    assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in _normalized(calls["pydrda"][0])
+    assert len(db2_driver.selected) == 1
+    assert len(pydrda_driver.selected) == 1
+    assert _normalized(db2_driver.selected[0][0]) == _normalized(pydrda_driver.selected[0][0])
+    assert db2_driver.selected[0][1] == pydrda_driver.selected[0][1]
+    assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in _normalized(
+        pydrda_driver.selected[0][0]
+    )
 
 
 @pytest.mark.parametrize(
@@ -422,24 +383,23 @@ def test_adk_sync_memory_companions_create_only_missing_and_noop_when_uppercase(
 ) -> None:
     """Sync memory companion reconciliation creates missing indexes without commit and skips existing ones."""
     store = store_cls(config_cls(extension_config={"adk": {}}))
-    missing_driver = MagicMock()
-    missing_driver.data_dictionary.get_indexes.return_value = _adk_memory_index_rows(include_inserted=False)
+    missing_driver = _RecordingSyncDriver(
+        index_provider=lambda _table, _schema: _adk_memory_index_rows(include_inserted=False)
+    )
 
     store.reconcile_companion_objects_sync(missing_driver)
 
-    executed = [str(call.args[0]) for call in missing_driver.execute.call_args_list]
-    assert executed == ["CREATE INDEX idx_adk_memory_inserted ON adk_memory (inserted_at)"]
-    assert missing_driver.commit.call_count == 0
+    assert missing_driver.executed == ["CREATE INDEX idx_adk_memory_inserted ON adk_memory (inserted_at)"]
+    assert missing_driver.commits == 0
 
-    existing_driver = MagicMock()
-    existing_driver.data_dictionary.get_indexes.return_value = _adk_memory_index_rows(
-        include_inserted=True, uppercase=True
+    existing_driver = _RecordingSyncDriver(
+        index_provider=lambda _table, _schema: _adk_memory_index_rows(include_inserted=True, uppercase=True)
     )
 
     store.reconcile_companion_objects_sync(existing_driver)
 
-    assert existing_driver.execute.call_count == 0
-    assert existing_driver.commit.call_count == 0
+    assert existing_driver.executed == []
+    assert existing_driver.commits == 0
 
 
 @pytest.mark.anyio
@@ -455,28 +415,23 @@ async def test_adk_async_memory_companions_create_only_missing_and_noop_when_upp
 ) -> None:
     """Async memory companion reconciliation creates missing indexes without commit and skips existing ones."""
     store = store_cls(config_cls(extension_config={"adk": {}}))
-    missing_driver = MagicMock()
-    missing_driver.execute = AsyncMock()
-    missing_driver.commit = AsyncMock()
-    missing_driver.data_dictionary.get_indexes = AsyncMock(return_value=_adk_memory_index_rows(include_inserted=False))
+    missing_driver = _RecordingAsyncDriver(
+        index_provider=lambda _table, _schema: _adk_memory_index_rows(include_inserted=False)
+    )
 
     await store.reconcile_companion_objects_async(missing_driver)
 
-    executed = [str(call.args[0]) for call in missing_driver.execute.call_args_list]
-    assert executed == ["CREATE INDEX idx_adk_memory_inserted ON adk_memory (inserted_at)"]
-    assert missing_driver.commit.call_count == 0
+    assert missing_driver.executed == ["CREATE INDEX idx_adk_memory_inserted ON adk_memory (inserted_at)"]
+    assert missing_driver.commits == 0
 
-    existing_driver = MagicMock()
-    existing_driver.execute = AsyncMock()
-    existing_driver.commit = AsyncMock()
-    existing_driver.data_dictionary.get_indexes = AsyncMock(
-        return_value=_adk_memory_index_rows(include_inserted=True, uppercase=True)
+    existing_driver = _RecordingAsyncDriver(
+        index_provider=lambda _table, _schema: _adk_memory_index_rows(include_inserted=True, uppercase=True)
     )
 
     await store.reconcile_companion_objects_async(existing_driver)
 
-    assert existing_driver.execute.call_count == 0
-    assert existing_driver.commit.call_count == 0
+    assert existing_driver.executed == []
+    assert existing_driver.commits == 0
 
 
 @pytest.mark.parametrize(
@@ -489,13 +444,13 @@ async def test_adk_async_memory_companions_create_only_missing_and_noop_when_upp
 def test_adk_sync_memory_companions_disabled_short_circuits(store_cls: type[Any], config_cls: type[Any]) -> None:
     """Disabled sync ADK memory stores skip index introspection and DDL."""
     store = store_cls(config_cls(extension_config={"adk": {"enable_memory": False}}))
-    driver = MagicMock()
+    driver = _RecordingSyncDriver()
 
     store.reconcile_companion_objects_sync(driver)
 
-    assert driver.data_dictionary.get_indexes.call_count == 0
-    assert driver.execute.call_count == 0
-    assert driver.commit.call_count == 0
+    assert driver.index_queries == []
+    assert driver.executed == []
+    assert driver.commits == 0
 
 
 @pytest.mark.anyio
@@ -509,16 +464,13 @@ def test_adk_sync_memory_companions_disabled_short_circuits(store_cls: type[Any]
 async def test_adk_async_memory_companions_disabled_short_circuits(store_cls: type[Any], config_cls: type[Any]) -> None:
     """Disabled async ADK memory stores skip index introspection and DDL."""
     store = store_cls(config_cls(extension_config={"adk": {"enable_memory": False}}))
-    driver = MagicMock()
-    driver.data_dictionary.get_indexes = AsyncMock()
-    driver.execute = AsyncMock()
-    driver.commit = AsyncMock()
+    driver = _RecordingAsyncDriver()
 
     await store.reconcile_companion_objects_async(driver)
 
-    assert driver.data_dictionary.get_indexes.call_count == 0
-    assert driver.execute.call_count == 0
-    assert driver.commit.call_count == 0
+    assert driver.index_queries == []
+    assert driver.executed == []
+    assert driver.commits == 0
 
 
 @pytest.mark.parametrize(
@@ -717,6 +669,76 @@ def test_create_mapped_exception_parity(error_message: str, expected_name: str) 
 
 def _normalized(sql: str) -> str:
     return " ".join(sql.split())
+
+
+class _RecordingSyncDataDictionary:
+    def __init__(
+        self,
+        queries: list[tuple[str | None, str]],
+        index_provider: Callable[[str, str | None], list[dict[str, str]]] | None,
+    ) -> None:
+        self._queries = queries
+        self._index_provider = index_provider
+
+    def get_indexes(self, _driver: Any, table: str, schema: str | None = None) -> list[dict[str, str]]:
+        self._queries.append((schema, table))
+        if self._index_provider is None:
+            return []
+        return self._index_provider(table, schema)
+
+
+class _RecordingSyncDriver:
+    def __init__(self, index_provider: Callable[[str, str | None], list[dict[str, str]]] | None = None) -> None:
+        self.executed: list[str] = []
+        self.selected: list[tuple[str, tuple[Any, ...]]] = []
+        self.commits = 0
+        self.index_queries: list[tuple[str | None, str]] = []
+        self.data_dictionary = _RecordingSyncDataDictionary(self.index_queries, index_provider)
+
+    def execute(self, sql: str, *_args: Any, **_kwargs: Any) -> None:
+        self.executed.append(str(sql))
+
+    def select(self, sql: str, params: Any = (), *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        self.selected.append((str(sql), tuple(params)))
+        return []
+
+    def commit(self) -> None:
+        self.commits += 1
+
+
+class _RecordingAsyncDataDictionary:
+    def __init__(
+        self,
+        queries: list[tuple[str | None, str]],
+        index_provider: Callable[[str, str | None], list[dict[str, str]]] | None,
+    ) -> None:
+        self._queries = queries
+        self._index_provider = index_provider
+
+    async def get_indexes(self, _driver: Any, table: str, schema: str | None = None) -> list[dict[str, str]]:
+        self._queries.append((schema, table))
+        if self._index_provider is None:
+            return []
+        return self._index_provider(table, schema)
+
+
+class _RecordingAsyncDriver:
+    def __init__(self, index_provider: Callable[[str, str | None], list[dict[str, str]]] | None = None) -> None:
+        self.executed: list[str] = []
+        self.selected: list[tuple[str, tuple[Any, ...]]] = []
+        self.commits = 0
+        self.index_queries: list[tuple[str | None, str]] = []
+        self.data_dictionary = _RecordingAsyncDataDictionary(self.index_queries, index_provider)
+
+    async def execute(self, sql: str, *_args: Any, **_kwargs: Any) -> None:
+        self.executed.append(str(sql))
+
+    async def select(self, sql: str, params: Any = (), *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        self.selected.append((str(sql), tuple(params)))
+        return []
+
+    async def commit(self) -> None:
+        self.commits += 1
 
 
 def _adk_session_index_rows(

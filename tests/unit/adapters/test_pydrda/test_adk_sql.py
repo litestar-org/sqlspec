@@ -381,12 +381,10 @@ def test_memory_row_key_case_handling(row: dict[str, Any], expected: tuple[str, 
 
 
 def test_memory_dml_and_retention_helpers() -> None:
-    """Memory insert, exists, delete, retention, and enabled guard match Db2 contracts."""
+    """Memory insert, delete, retention, and enabled guard match Db2 contracts."""
     entry = _sample_memory()
-    assert "FETCH FIRST 1 ROWS ONLY" in _sql.memory_exists_sql("adk_memory")
     assert "tenant_id" in _sql.memory_insert_sql("adk_memory", "tenant_id")
     assert "tenant_id" not in _sql.memory_insert_sql("adk_memory", None)
-    assert len(_sql.memory_insert_params(entry)) == 12
     assert len(_sql.memory_insert_row(entry, True, "t1")) == 13
     assert len(_sql.memory_insert_row(entry, False, None)) == 12
 

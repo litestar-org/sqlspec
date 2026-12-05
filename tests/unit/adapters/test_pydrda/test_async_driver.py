@@ -9,6 +9,7 @@ import pytest
 from sqlspec.adapters.pydrda.core import default_statement_config
 from sqlspec.adapters.pydrda.data_dictionary import PydrdaAsyncDataDictionary
 from sqlspec.adapters.pydrda.driver import PydrdaAsyncDriver, PydrdaAsyncExceptionHandler, PydrdaAsyncStreamSource
+from sqlspec.adapters.pydrda.pool import _is_async_connection_open
 from sqlspec.core.statement import SQL
 from sqlspec.driver._stream import AsyncRowStream
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, SQLSpecError, UniqueViolationError
@@ -17,6 +18,7 @@ from tests.unit.adapters.test_pydrda._fakes import (
     FakePydrdaAsyncCursor,
     FakePydrdaDisconnectByPeer,
     FakePydrdaError,
+    pydrda_error,
 )
 
 pytestmark = pytest.mark.anyio
@@ -489,3 +491,150 @@ async def test_async_uppercase_column_names_when_lowercase_disabled() -> None:
     result = await driver.execute("SELECT user_id FROM users")
 
     assert result.get_data() == [{"USER_ID": 42}]
+
+
+async def test_async_cache_hit_fallback_when_executor_cleared_or_hook_overridden() -> None:
+    """Async cache hits fall back cleanly when ``set_cached_statement_executor(None)`` or a hook override is active."""
+    description = [("ID", 492, None, None, None, None, False)]
+    conn = FakePydrdaAsyncConnection(
+        cursors=[
+            FakePydrdaAsyncCursor(rows=[(1,)], description=description),
+            FakePydrdaAsyncCursor(rows=[(2,)], description=description),
+        ]
+    )
+    driver = _driver(conn, enable_caching=True)
+    driver.set_cached_statement_executor(None)
+    assert driver._cache_hit_executor is None
+    assert driver._cache_hit_state is None
+
+    first = await driver.execute("SELECT id FROM items WHERE id = ?", (1,))
+    second = await driver.execute("SELECT id FROM items WHERE id = ?", (2,))
+    assert first.get_data() == [{"id": 1}]
+    assert second.get_data() == [{"id": 2}]
+
+    with_cursor_calls: list[int] = []
+
+    class _HookedAsyncDriver(PydrdaAsyncDriver):
+        def with_cursor(self, connection: Any) -> Any:
+            with_cursor_calls.append(1)
+            return super().with_cursor(connection)
+
+    sub_conn = FakePydrdaAsyncConnection(
+        cursors=[
+            FakePydrdaAsyncCursor(rows=[(10,)], description=description),
+            FakePydrdaAsyncCursor(rows=[(20,)], description=description),
+        ]
+    )
+    sub_driver = _HookedAsyncDriver(sub_conn, statement_config=_cached_config())
+    assert sub_driver._cache_hit_executor is None
+
+    sub_first = await sub_driver.execute("SELECT id FROM items WHERE id = ?", (10,))
+    sub_second = await sub_driver.execute("SELECT id FROM items WHERE id = ?", (20,))
+    assert sub_first.get_data() == [{"id": 10}]
+    assert sub_second.get_data() == [{"id": 20}]
+    assert len(with_cursor_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("autocommit", "in_tx", "expected_rollbacks"),
+    [(True, False, 1), (True, True, 0), (False, False, 0)],
+    ids=["autocommit", "explicit_tx", "manual"],
+)
+async def test_async_execute_many_mid_batch_failure_rolls_back_under_autocommit(
+    autocommit: bool, in_tx: bool, expected_rollbacks: int
+) -> None:
+    """Async mid-batch failure rolls back uncommitted writes only under emulated autocommit."""
+    calls = 0
+
+    def fail_on_second(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        nonlocal calls
+        del query, args
+        calls += 1
+        if calls == 2:
+            raise pydrda_error(-803, "23505", "duplicate key on second row")
+        return [], None, 1
+
+    conn = FakePydrdaAsyncConnection(cursors=[FakePydrdaAsyncCursor(responder=fail_on_second)])
+    driver = _driver(conn, autocommit=autocommit)
+    if in_tx:
+        await driver.begin()
+
+    with pytest.raises(UniqueViolationError):
+        await driver.execute_many("INSERT INTO items (id) VALUES (?)", [(1,), (2,), (3,)])
+
+    assert conn.commits == 0
+    assert conn.rollbacks == expected_rollbacks
+    if expected_rollbacks:
+        assert conn.uncommitted_writes == 0
+
+
+@pytest.mark.parametrize(
+    ("autocommit", "in_tx", "expected_rollbacks"),
+    [(True, False, 1), (True, True, 0), (False, False, 0)],
+    ids=["autocommit", "explicit_tx", "manual"],
+)
+async def test_async_execute_script_mid_script_failure_rolls_back_under_autocommit(
+    autocommit: bool, in_tx: bool, expected_rollbacks: int
+) -> None:
+    """Async mid-script failure rolls back uncommitted writes under autocommit (both raw and bound)."""
+    calls = 0
+
+    def fail_on_second(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        nonlocal calls
+        del query, args
+        calls += 1
+        if calls == 2:
+            raise pydrda_error(-803, "23505", "duplicate key on second statement")
+        return [], None, 1
+
+    conn = FakePydrdaAsyncConnection(cursors=[FakePydrdaAsyncCursor(responder=fail_on_second)])
+    driver = _driver(conn, autocommit=autocommit)
+    if in_tx:
+        await driver.begin()
+
+    with pytest.raises(UniqueViolationError):
+        await driver.execute_script("INSERT INTO items (id) VALUES (1); INSERT INTO items (id) VALUES (2)")
+
+    assert conn.commits == 0
+    assert conn.rollbacks == expected_rollbacks
+
+    bound_calls = 0
+
+    def fail_bound_second(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        nonlocal bound_calls
+        del query, args
+        bound_calls += 1
+        if bound_calls == 2:
+            raise pydrda_error(-803, "23505", "duplicate key on second bound stmt")
+        return [], None, 1
+
+    bound_conn = FakePydrdaAsyncConnection(
+        cursors=[FakePydrdaAsyncCursor(responder=fail_bound_second)],
+        rollback_error=OSError("rollback failed") if autocommit and not in_tx else None,
+    )
+    bound_driver = _driver(bound_conn, autocommit=autocommit)
+    if in_tx:
+        await bound_driver.begin()
+
+    with pytest.raises(UniqueViolationError):
+        await bound_driver.execute_script(
+            SQL("INSERT INTO items (id) VALUES (?); INSERT INTO items (id) VALUES (?)", 1, 2)
+        )
+
+
+async def test_async_release_open_work_forces_socket_close_when_close_raises() -> None:
+    """Async ``_release_open_work`` still closes ``sock`` if ``connection.close()`` raises after rollback failure."""
+
+    class _EarlyRaisingAsyncConn(FakePydrdaAsyncConnection):
+        async def close(self) -> None:
+            msg = "RDBRLLBCK send failed"
+            raise BrokenPipeError(msg)
+
+    conn = _EarlyRaisingAsyncConn(rollback_error=FakePydrdaDisconnectByPeer("lost"))
+    driver = _driver(conn, autocommit=False)
+    assert _is_async_connection_open(conn) is True
+
+    await driver._release_open_work(autocommit_baseline=False)
+
+    assert conn.sock.closed is True
+    assert _is_async_connection_open(conn) is False

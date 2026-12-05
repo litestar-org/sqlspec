@@ -4,6 +4,7 @@ import inspect
 import logging
 from typing import Any
 
+import drda
 import pytest
 
 from sqlspec.adapters.pydrda._typing import PydrdaDisconnectByPeer
@@ -224,6 +225,19 @@ def test_disconnect_by_peer_and_oserror_map_to_connection_error(err: BaseExcepti
     assert isinstance(mapped, DatabaseConnectionError)
     assert "Db2 DRDA connection lost" in str(mapped)
     assert mapped.__cause__ is err
+
+
+def test_leading_colon_sqlstate_in_operational_error_maps_to_connection_error() -> None:
+    """Leading ``<SQLSTATE>:<message>`` payloads from pydrda map to ``DatabaseConnectionError``."""
+    err = drda.OperationalError("08003:Lost connection")
+    assert extract_sqlstate(err) == "08003"
+    mapped = create_mapped_exception(err)
+    assert isinstance(mapped, DatabaseConnectionError)
+    assert "Db2 SQLSTATE 08003" in str(mapped)
+    assert mapped.__cause__ is err
+
+    non_code_err = RuntimeError("Error: plain text prefix")
+    assert extract_sqlstate(non_code_err) is None
 
 
 def test_extract_sqlstate_traverses_cause_chain_and_handles_cycles() -> None:

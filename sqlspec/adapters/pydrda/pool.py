@@ -19,6 +19,9 @@ from sqlspec.adapters.pydrda.core import (
     build_connection_config,
     build_set_schema_sql,
     create_mapped_exception,
+    force_close_async_connection,
+    force_close_sync_connection,
+    validate_async_pool_options,
 )
 from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, with_cause
 from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
@@ -127,7 +130,7 @@ class PydrdaSyncConnectionPool:
                 self._on_connection_create(connection)
         except BaseException as exc:
             with contextlib.suppress(BaseException):
-                connection.close()
+                force_close_sync_connection(connection)
             if isinstance(exc, PYDRDA_DRIVER_ERRORS):
                 raise with_cause(create_mapped_exception(exc), exc) from exc
             raise
@@ -161,7 +164,7 @@ class PydrdaSyncConnectionPool:
 
     def close(self) -> None:
         """Close every synchronous connection opened by this pool across all threads and tasks."""
-        self._close_thread_connection()
+        self._close_holder_connection(self._current_holder())
         with self._registry_lock:
             for task_holder in self._task_holders.values():
                 task_holder.closed = True
@@ -174,8 +177,7 @@ class PydrdaSyncConnectionPool:
             self._detached_holders.clear()
             self._generation += 1
         for connection in orphaned:
-            with contextlib.suppress(Exception):
-                connection.close()
+            force_close_sync_connection(connection)
 
     def acquire(self) -> Any:
         """Acquire a thread-local or task-scoped synchronous pyDRDA connection.
@@ -341,24 +343,13 @@ class PydrdaSyncConnectionPool:
         """Retrieve, validate, recycle, or open the connection assigned to the current holder."""
         holder = self._current_holder()
         if holder.generation != self._generation:
-            stale = holder.connection
-            holder.connection = None
-            holder.depth = 0
-            holder.created_at = 0.0
-            holder.last_used = 0.0
+            self._close_holder_connection(holder)
             holder.closed = False
             holder.generation = self._generation
-            if stale is not None:
-                self._retire_connection(stale)
 
         if holder.connection is not None and (holder.closed or not _is_sync_connection_open(holder.connection)):
-            dead = holder.connection
-            holder.connection = None
-            holder.depth = 0
-            holder.created_at = 0.0
-            holder.last_used = 0.0
+            self._close_holder_connection(holder)
             holder.closed = False
-            self._retire_connection(dead)
 
         if holder.connection is None and not self._claim_idle_connection(holder):
             holder.connection = self._create_connection()
@@ -368,55 +359,44 @@ class PydrdaSyncConnectionPool:
             holder.closed = False
             return holder.connection
 
-        now = time.time()
-        if self._recycle_seconds > 0 and now - holder.created_at > self._recycle_seconds:
-            log_with_context(
-                logger,
-                logging.DEBUG,
-                "pool.connection.recycle",
-                adapter=_ADAPTER_NAME,
-                pool_id=self._pool_id,
-                database=self._database_name,
-                recycle_seconds=self._recycle_seconds,
-                reason="exceeded_recycle_time",
-            )
-            stale = holder.connection
-            holder.connection = None
-            holder.depth = 0
-            holder.created_at = 0.0
-            holder.last_used = 0.0
-            holder.closed = True
-            self._retire_connection(stale)
-            holder.connection = self._create_connection()
+        if holder.depth == 0:
             now = time.time()
-            holder.created_at = now
-            holder.last_used = now
-            holder.closed = False
-            return holder.connection
+            if self._recycle_seconds > 0 and now - holder.created_at > self._recycle_seconds:
+                log_with_context(
+                    logger,
+                    logging.DEBUG,
+                    "pool.connection.recycle",
+                    adapter=_ADAPTER_NAME,
+                    pool_id=self._pool_id,
+                    database=self._database_name,
+                    recycle_seconds=self._recycle_seconds,
+                    reason="exceeded_recycle_time",
+                )
+                self._close_holder_connection(holder)
+                holder.connection = self._create_connection()
+                now = time.time()
+                holder.created_at = now
+                holder.last_used = now
+                holder.closed = False
+                return holder.connection
 
-        idle_time = now - holder.last_used
-        if idle_time > self._health_check_interval and not self._is_connection_alive(holder.connection):
-            log_with_context(
-                logger,
-                logging.DEBUG,
-                "pool.connection.recycle",
-                adapter=_ADAPTER_NAME,
-                pool_id=self._pool_id,
-                database=self._database_name,
-                idle_seconds=round(idle_time, 1),
-                reason="failed_health_check",
-            )
-            stale = holder.connection
-            holder.connection = None
-            holder.depth = 0
-            holder.created_at = 0.0
-            holder.last_used = 0.0
-            holder.closed = True
-            self._retire_connection(stale)
-            holder.connection = self._create_connection()
-            now = time.time()
-            holder.created_at = now
-            holder.closed = False
+            idle_time = now - holder.last_used
+            if idle_time > self._health_check_interval and not self._is_connection_alive(holder.connection):
+                log_with_context(
+                    logger,
+                    logging.DEBUG,
+                    "pool.connection.recycle",
+                    adapter=_ADAPTER_NAME,
+                    pool_id=self._pool_id,
+                    database=self._database_name,
+                    idle_seconds=round(idle_time, 1),
+                    reason="failed_health_check",
+                )
+                self._close_holder_connection(holder)
+                holder.connection = self._create_connection()
+                now = time.time()
+                holder.created_at = now
+                holder.closed = False
 
         holder.last_used = time.time()
         return holder.connection
@@ -431,8 +411,7 @@ class PydrdaSyncConnectionPool:
             detached = self._detached_holders.pop(connection, None)
             if detached is not None:
                 detached.closed = True
-        with contextlib.suppress(Exception):
-            connection.close()
+        force_close_sync_connection(connection)
 
     def _rollback_on_checkin(self, connection: Any, holder: "_TaskConnectionHolder | None") -> None:
         """Roll back pending UOW on outermost checkin or retire closed/broken connections."""
@@ -447,20 +426,16 @@ class PydrdaSyncConnectionPool:
             self._close_holder_connection(holder)
             raise
 
-    def _close_thread_connection(self) -> None:
-        """Close and detach the calling task's or thread's dedicated connection."""
-        self._close_holder_connection(self._current_holder())
-
     def _close_holder_connection(self, holder: "_TaskConnectionHolder") -> None:
         """Close and detach the connection owned by ``holder``."""
         holder.depth = 0
         holder.closed = True
+        holder.created_at = 0.0
+        holder.last_used = 0.0
         connection = holder.connection
         if connection is not None:
             holder.connection = None
             self._retire_connection(connection)
-            holder.created_at = 0.0
-            holder.last_used = 0.0
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -552,14 +527,15 @@ class PydrdaAsyncConnectionPool:
             on_connection_create: Optional callback executed on each new connection; awaited when
                 it returns an awaitable.
         """
+        validated_max_size, validated_acquire_timeout = validate_async_pool_options(max_size, acquire_timeout)
         normalized = build_connection_config(connection_parameters)
         self._connection_parameters = normalized
         self._connect_kwargs = build_connect_kwargs(normalized)
         self._autocommit = bool(normalized.get("autocommit", True))
         current_schema = normalized.get("current_schema")
         self._current_schema: str | None = str(current_schema) if current_schema is not None else None
-        self._max_size = max_size
-        self._acquire_timeout = acquire_timeout
+        self._max_size = validated_max_size
+        self._acquire_timeout = validated_acquire_timeout
         self._recycle_seconds = recycle_seconds
         self._health_check_interval = health_check_interval
         self._on_connection_create = on_connection_create
@@ -612,7 +588,7 @@ class PydrdaAsyncConnectionPool:
 
         if setup_error is not None:
             with contextlib.suppress(BaseException):
-                await connection.close()
+                await force_close_async_connection(connection)
             if isinstance(setup_error, PYDRDA_DRIVER_ERRORS):
                 raise with_cause(create_mapped_exception(setup_error), setup_error) from setup_error
             raise setup_error
@@ -736,7 +712,7 @@ class PydrdaAsyncConnectionPool:
         else:
             record = None
         try:
-            await connection.close()
+            await force_close_async_connection(connection, suppress_errors=False)
         finally:
             if record is not None and self._semaphore_instance is not None:
                 self._semaphore_instance.release()
@@ -830,7 +806,7 @@ class PydrdaAsyncConnectionPool:
     async def _is_connection_alive(self, connection: Any) -> bool:
         """Ping the connection with ``SELECT 1 FROM SYSIBM.SYSDUMMY1`` and roll back its UOW.
 
-        Closes the cursor outside exception handling so MyPyC-compiled coroutine cleanup does not
+        Closes the cursor outside exception handling so compiled coroutine cleanup does not
         retain the failed query exception as its caller's ambient exception.
         """
         if not _is_async_connection_open(connection):
@@ -862,9 +838,8 @@ class PydrdaAsyncConnectionPool:
         return pending_error is None
 
     async def _close_connection(self, connection: Any) -> None:
-        """Close an async connection, suppressing driver errors."""
-        with contextlib.suppress(Exception):
-            await connection.close()
+        """Close an async connection and its underlying transport, suppressing driver errors."""
+        await force_close_async_connection(connection)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -962,36 +937,21 @@ def _is_async_connection_open(connection: Any) -> bool:
     if writer is not None and _is_writer_closing(writer):
         return False
     sock = getattr(connection, "sock", _MISSING)
-    if sock is None:
-        return False
-    if sock is not _MISSING:
-        sock_writer = getattr(sock, "writer", _MISSING)
-        if sock_writer is None:
-            return False
-        if sock_writer is not _MISSING and _is_writer_closing(sock_writer):
-            return False
-        sock_private_writer = getattr(sock, "_writer", _MISSING)
-        if sock_private_writer is None:
-            return False
-        if sock_private_writer is not _MISSING and _is_writer_closing(sock_private_writer):
-            return False
-        fileno = getattr(sock, "fileno", None)
-        if callable(fileno):
-            try:
-                fd = fileno()
-                if not isinstance(fd, int) or fd < 0:
-                    return False
-            except (OSError, ValueError):
+    if sock is not None and sock is not _MISSING:
+        for attr in ("writer", "_writer"):
+            sock_writer = getattr(sock, attr, _MISSING)
+            if sock_writer is None:
                 return False
-    is_connect = getattr(connection, "is_connect", None)
-    return not (callable(is_connect) and not bool(is_connect()))
+            if sock_writer is not _MISSING and _is_writer_closing(sock_writer):
+                return False
+    return _is_sync_connection_open(connection)
 
 
 async def _set_current_schema_async(connection: Any, schema: str, *, autocommit: bool) -> None:
     """Execute ``SET CURRENT SCHEMA`` asynchronously and commit when autocommit is enabled.
 
     Supports both synchronous ``connection.cursor()`` (native ``drda.aio``) and awaitable cursor
-    factories, closing the cursor outside ``except`` blocks for MyPyC coroutine safety.
+    factories, closing the cursor outside ``except`` blocks for predictable coroutine cleanup.
     """
     sql = build_set_schema_sql(schema)
     cursor: Any = None

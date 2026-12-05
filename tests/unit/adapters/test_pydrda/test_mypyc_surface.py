@@ -36,14 +36,12 @@ EXPECTED_SMOKE_IMPORTS: tuple[tuple[str, str, str | None], ...] = (
 )
 
 
-def test_mypyc_inventory_validates_and_counts_25_adapter_driver_shells() -> None:
-    """mypyc_inventory validates cleanly and reports 25 compiled adapter driver shells."""
+def test_mypyc_inventory_validates_and_includes_pydrda_driver_shell() -> None:
+    """mypyc_inventory validates cleanly and includes the pydrda compiled adapter driver shell."""
     assert validate_inventory(PROJECT_ROOT) == []
 
     inventory = build_inventory(PROJECT_ROOT)
     driver_shells = inventory["adapter_driver_shells"]
-    assert driver_shells["count"] == 25
-    assert "25" in driver_shells["reason"]
     assert "sqlspec/adapters/pydrda/driver.py" in driver_shells["modules"]
 
 

@@ -231,7 +231,9 @@ def test_sync_pool_recycles_failed_health_check(fake_drda: FakeModules, ping_err
 
     pool = PydrdaSyncConnectionPool(_BASE_CONFIG, recycle_seconds=0, health_check_interval=-1.0)
 
-    assert cast("object", pool.acquire()) is first
+    conn1 = pool.acquire()
+    assert cast("object", conn1) is first
+    pool.release(conn1)
     assert cast("object", pool.acquire()) is second
     assert first.closed is True
     assert failing_cursor.executed == [("SELECT 1 FROM SYSIBM.SYSDUMMY1", None)]
@@ -249,11 +251,14 @@ def test_sync_pool_healthy_ping_rolls_back_implicit_uow(fake_drda: FakeModules) 
 
     pool = PydrdaSyncConnectionPool(_BASE_CONFIG, recycle_seconds=0, health_check_interval=-1.0)
 
-    assert cast("object", pool.acquire()) is first
+    conn1 = pool.acquire()
+    assert cast("object", conn1) is first
+    pool.release(conn1)
+    assert first.rollbacks == 1
     assert cast("object", pool.acquire()) is first
     assert ping_cursor.executed == [("SELECT 1 FROM SYSIBM.SYSDUMMY1", None)]
     assert ping_cursor.closed is True
-    assert first.rollbacks == 1
+    assert first.rollbacks == 2
     assert first.in_transaction is False
     assert len(fake_module.connect_calls) == 1
 
@@ -261,15 +266,16 @@ def test_sync_pool_healthy_ping_rolls_back_implicit_uow(fake_drda: FakeModules) 
 def test_sync_pool_health_ping_rollback_failure_replaces_connection(fake_drda: FakeModules) -> None:
     """A ping whose trailing rollback fails retires the unhealthy connection and opens a replacement."""
     fake_module, _ = fake_drda
-    first = FakePydrdaConnection(
-        cursors=[FakePydrdaCursor(rows=[(1,)])], rollback_error=FakePydrdaDisconnectByPeer("lost on rollback")
-    )
+    first = FakePydrdaConnection(cursors=[FakePydrdaCursor(rows=[(1,)])])
     second = FakePydrdaConnection()
     fake_module._scripted.extend([first, second])
 
     pool = PydrdaSyncConnectionPool(_BASE_CONFIG, recycle_seconds=0, health_check_interval=-1.0)
 
-    assert cast("object", pool.acquire()) is first
+    conn1 = pool.acquire()
+    assert cast("object", conn1) is first
+    pool.release(conn1)
+    first.rollback_error = FakePydrdaDisconnectByPeer("lost on rollback")
     assert cast("object", pool.acquire()) is second
     assert first.closed is True
     assert pool.size() == 1
@@ -286,6 +292,7 @@ def test_sync_pool_recycles_exceeded_recycle_time(fake_drda: FakeModules) -> Non
 
     conn1 = pool.acquire()
     assert cast("object", conn1) is first
+    pool.release(conn1)
 
     pool._current_holder().created_at = time.time() - 20
 
@@ -293,6 +300,50 @@ def test_sync_pool_recycles_exceeded_recycle_time(fake_drda: FakeModules) -> Non
     assert cast("object", conn2) is second
     assert first.closed is True
     assert pool.size() == 1
+
+
+@pytest.mark.parametrize("trigger", ["health_check", "recycle"])
+def test_sync_pool_nested_acquire_skips_health_check_and_recycle(fake_drda: FakeModules, trigger: str) -> None:
+    """Nested ``acquire()`` with ``holder.depth > 0`` does not ping, roll back, or recycle the outer connection."""
+    fake_module, _ = fake_drda
+    first = FakePydrdaConnection()
+    second = FakePydrdaConnection()
+    fake_module._scripted.extend([first, second])
+
+    pool = PydrdaSyncConnectionPool(
+        _BASE_CONFIG,
+        recycle_seconds=10 if trigger == "recycle" else 0,
+        health_check_interval=0.0 if trigger == "health_check" else 999.0,
+    )
+
+    outer = pool.acquire()
+    assert cast("object", outer) is first
+    holder = pool._current_holder()
+    assert holder.depth == 1
+
+    cursor = first.cursor()
+    cursor.execute("INSERT INTO ITEMS VALUES (1)")
+    cursor.close()
+    if trigger == "recycle":
+        holder.created_at = time.time() - 20
+    else:
+        holder.last_used = time.time() - 5
+
+    inner = pool.acquire()
+
+    assert cast("object", inner) is first
+    assert holder.depth == 2
+    assert first.closed is False
+    assert first.rollbacks == 0
+    assert first.in_transaction is True
+    assert first.executed == [("INSERT INTO ITEMS VALUES (1)", None)]
+    assert len(fake_module.connect_calls) == 1
+
+    pool.release(inner)
+    assert first.rollbacks == 0
+    pool.release(outer)
+    assert first.rollbacks == 1
+    pool.close()
 
 
 @pytest.mark.parametrize("autocommit", [True, False])
@@ -508,3 +559,36 @@ def test_sync_pool_task_isolation_and_idle_parking(fake_drda: FakeModules) -> No
     assert conn_c in (first, second)
     assert len(fake_module.connect_calls) == 2
     pool.close()
+
+
+def test_sync_pool_teardown_forces_socket_close_when_protocol_close_raises(fake_drda: FakeModules) -> None:
+    """Pool teardown closes ``connection.sock`` even when ``Connection.close()`` raises before closing it."""
+
+    class _EarlyRaisingSyncConn(FakePydrdaConnection):
+        def close(self) -> None:
+            msg = "RDBRLLBCK send failed"
+            raise BrokenPipeError(msg)
+
+    fake_module, _ = fake_drda
+    retired_conn = _EarlyRaisingSyncConn()
+    setup_fail_conn = _EarlyRaisingSyncConn()
+    fake_module._scripted.extend([retired_conn, setup_fail_conn])
+
+    pool = PydrdaSyncConnectionPool(_BASE_CONFIG, recycle_seconds=0, health_check_interval=999.0)
+    acquired = pool.acquire()
+    assert cast("object", acquired) is retired_conn
+    assert _is_sync_connection_open(retired_conn) is True
+
+    pool.close()
+    assert retired_conn.sock.closed is True
+    assert _is_sync_connection_open(retired_conn) is False
+
+    def _fail_hook(_conn: Any) -> None:
+        msg = "hook boom"
+        raise RuntimeError(msg)
+
+    failing_pool = PydrdaSyncConnectionPool(_BASE_CONFIG, on_connection_create=_fail_hook)
+    with pytest.raises(RuntimeError, match="hook boom"):
+        failing_pool.new_connection()
+    assert setup_fail_conn.sock.closed is True
+    assert _is_sync_connection_open(setup_fail_conn) is False

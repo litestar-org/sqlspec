@@ -162,7 +162,9 @@ class PydrdaSyncSessionContext:
         except BaseException as cleanup_exc:
             if exc_type is None:
                 exc_type, exc_val, exc_tb = type(cleanup_exc), cleanup_exc, cleanup_exc.__traceback__
-            raise
+                raise
+            if not isinstance(cleanup_exc, Exception):
+                raise
         finally:
             try:
                 self._release_connection(self._connection, exc_type=exc_type, exc_val=exc_val, exc_tb=exc_tb)
@@ -308,7 +310,9 @@ class PydrdaAsyncSessionContext:
         except BaseException as cleanup_exc:
             if exc_type is None:
                 exc_type, exc_val, exc_tb = type(cleanup_exc), cleanup_exc, cleanup_exc.__traceback__
-            raise
+                raise
+            if not isinstance(cleanup_exc, Exception):
+                raise
         finally:
             try:
                 await self._release_connection(self._connection, exc_type=exc_type, exc_val=exc_val, exc_tb=exc_tb)

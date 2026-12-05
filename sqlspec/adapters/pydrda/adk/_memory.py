@@ -154,11 +154,6 @@ class PydrdaSyncADKMemoryStore(_PydrdaADKMemoryStoreMixin, BaseSyncADKMemoryStor
         """Delete memory entries older than specified days using transactional count-then-delete."""
         return self._delete_counted(*memory_retention_statements(self._memory_table, days, app_name, scope))
 
-    def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
-        """Return Db2 memory-store SchemaTarget definitions without opening a session."""
-        del driver
-        return self._schema_targets()
-
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing Db2 ADK memory indexes when enabled without committing."""
         if not self._enabled:
@@ -291,11 +286,6 @@ class PydrdaAsyncADKMemoryStore(_PydrdaADKMemoryStoreMixin, BaseAsyncADKMemorySt
     async def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Delete memory entries older than specified days using transactional count-then-delete."""
         return await self._delete_counted(*memory_retention_statements(self._memory_table, days, app_name, scope))
-
-    async def get_schema_targets_async(self, driver: Any) -> "list[SchemaTarget]":
-        """Return Db2 memory-store SchemaTarget definitions without opening a session."""
-        del driver
-        return await self._schema_targets()
 
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """Create missing Db2 ADK memory indexes when enabled without committing."""

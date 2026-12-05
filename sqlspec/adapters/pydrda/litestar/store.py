@@ -17,20 +17,6 @@ if TYPE_CHECKING:
 __all__ = ("PydrdaAsyncStore", "PydrdaSyncStore")
 
 
-def session_catalog_names(table: str) -> tuple[str | None, str]:
-    """Return the catalog schema and table name for a session table name.
-
-    Unquoted table names are upper-folded while quoted identifiers keep their case.
-
-    Args:
-        table: Session table name.
-
-    Returns:
-        The schema, or ``None`` for ``CURRENT SCHEMA``, and the catalog-folded table name.
-    """
-    return split_db2_table_name(table)
-
-
 def session_index_name(table: str) -> str:
     """Return the catalog name of the session expiry index.
 
@@ -40,7 +26,7 @@ def session_index_name(table: str) -> str:
     Returns:
         The upper-folded index name.
     """
-    return f"IX_{session_catalog_names(table)[1]}_EXP".upper()
+    return f"IX_{split_db2_table_name(table)[1]}_EXP".upper()
 
 
 def session_table_ddl(table: str) -> str:
@@ -234,7 +220,45 @@ def drop_session_table_sql(table: str) -> str:
     return f"DROP TABLE {table}"
 
 
-class PydrdaSyncStore(BaseSQLSpecStore["PydrdaSyncConfig"]):
+class _PydrdaLitestarStoreMixin:
+    """Shared Db2 DDL, companion index, and table-name validation hooks for pyDRDA Litestar stores."""
+
+    __slots__ = ()
+
+    _table_name: str
+
+    if TYPE_CHECKING:
+
+        @staticmethod
+        def _ensure_table_name(table_name: str) -> None: ...
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the catalog-probed Db2 session expiry companion index."""
+        return [_session_companion_index(self._table_name)]
+
+    def downgrade_drops(self) -> "list[DropStatement]":
+        """Return the catalog-probed drop for the session table."""
+        return [build_guarded_drop_table(self._table_name, drop_session_table_sql(self._table_name))]
+
+    def _table_ddl(self) -> str:
+        """Get Db2 CREATE TABLE SQL."""
+        return session_table_ddl(self._table_name)
+
+    def _validate_table_name(self, table_name: str) -> None:
+        """Validate an unqualified or schema-qualified Db2 session table name."""
+        schema, sep, table = table_name.partition(".")
+        if not sep or "." in table:
+            self._ensure_table_name(table_name)
+            return
+        self._ensure_table_name(schema)
+        self._ensure_table_name(table)
+
+    def _drop_table_sql(self) -> list[str]:
+        """Get Db2 DROP TABLE statements."""
+        return [drop_session_table_sql(self._table_name)]
+
+
+class PydrdaSyncStore(_PydrdaLitestarStoreMixin, BaseSQLSpecStore["PydrdaSyncConfig"]):
     """IBM Db2-backed session store using synchronous pyDRDA sessions.
 
     Every timestamp written or compared is a naive-UTC value bound from Python, so expiry does
@@ -286,34 +310,9 @@ class PydrdaSyncStore(BaseSQLSpecStore["PydrdaSyncConfig"]):
         """Delete all expired sessions."""
         return await self._run_sync(self._delete_expired)
 
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the catalog-probed Db2 session expiry companion index."""
-        return [_session_companion_index(self._table_name)]
-
-    def downgrade_drops(self) -> "list[DropStatement]":
-        """Return the catalog-probed drop for the session table."""
-        return [build_guarded_drop_table(self._table_name, drop_session_table_sql(self._table_name))]
-
-    def _table_ddl(self) -> str:
-        """Get Db2 CREATE TABLE SQL."""
-        return session_table_ddl(self._table_name)
-
-    def _validate_table_name(self, table_name: str) -> None:
-        """Validate an unqualified or schema-qualified Db2 session table name."""
-        schema, sep, table = table_name.partition(".")
-        if not sep or "." in table:
-            self._ensure_table_name(table_name)
-            return
-        self._ensure_table_name(schema)
-        self._ensure_table_name(table)
-
-    def _drop_table_sql(self) -> list[str]:
-        """Get Db2 DROP TABLE statements."""
-        return [drop_session_table_sql(self._table_name)]
-
     def _create_table(self) -> None:
         """Create the table and its expiry index when the catalog does not list them."""
-        schema, table = session_catalog_names(self._table_name)
+        schema, table = split_db2_table_name(self._table_name)
         with self._config.provide_session() as driver:
             if driver.select_one_or_none(TABLE_EXISTS_SQL, (schema, table)) is None:
                 driver.execute(session_table_ddl(self._table_name))
@@ -404,7 +403,7 @@ class PydrdaSyncStore(BaseSQLSpecStore["PydrdaSyncConfig"]):
         return count
 
 
-class PydrdaAsyncStore(BaseSQLSpecStore["PydrdaAsyncConfig"]):
+class PydrdaAsyncStore(_PydrdaLitestarStoreMixin, BaseSQLSpecStore["PydrdaAsyncConfig"]):
     """IBM Db2-backed session store using asynchronous pyDRDA sessions.
 
     Runs the same statements with the same parameters as ``PydrdaSyncStore``; every timestamp
@@ -509,34 +508,9 @@ class PydrdaAsyncStore(BaseSQLSpecStore["PydrdaAsyncConfig"]):
             self._log_delete_expired(count)
         return count
 
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the catalog-probed Db2 session expiry companion index."""
-        return [_session_companion_index(self._table_name)]
-
-    def downgrade_drops(self) -> "list[DropStatement]":
-        """Return the catalog-probed drop for the session table."""
-        return [build_guarded_drop_table(self._table_name, drop_session_table_sql(self._table_name))]
-
-    def _table_ddl(self) -> str:
-        """Get Db2 CREATE TABLE SQL."""
-        return session_table_ddl(self._table_name)
-
-    def _validate_table_name(self, table_name: str) -> None:
-        """Validate an unqualified or schema-qualified Db2 session table name."""
-        schema, sep, table = table_name.partition(".")
-        if not sep or "." in table:
-            self._ensure_table_name(table_name)
-            return
-        self._ensure_table_name(schema)
-        self._ensure_table_name(table)
-
-    def _drop_table_sql(self) -> list[str]:
-        """Get Db2 DROP TABLE statements."""
-        return [drop_session_table_sql(self._table_name)]
-
     async def _create_table(self) -> None:
         """Create the table and its expiry index when the catalog does not list them."""
-        schema, table = session_catalog_names(self._table_name)
+        schema, table = split_db2_table_name(self._table_name)
         async with self._config.provide_session() as driver:
             if await driver.select_one_or_none(TABLE_EXISTS_SQL, (schema, table)) is None:
                 await driver.execute(session_table_ddl(self._table_name))
@@ -551,7 +525,7 @@ class PydrdaAsyncStore(BaseSQLSpecStore["PydrdaAsyncConfig"]):
 
 def _session_companion_index(table_name: str) -> CompanionIndex:
     """Build the catalog-probed Db2 session expiry index definition."""
-    schema, table = session_catalog_names(table_name)
+    schema, table = split_db2_table_name(table_name)
     return CompanionIndex(
         name=session_index_name(table_name), table=table, schema=schema, ddl=session_index_ddl(table_name)
     )

@@ -62,6 +62,8 @@ __all__ = (
     "execute_cache_hit",
     "execute_cache_hit_async",
     "extract_sqlstate",
+    "force_close_async_connection",
+    "force_close_sync_connection",
     "normalize_execute_many_parameters",
     "normalize_execute_parameters",
     "resolve_column_names",
@@ -70,6 +72,7 @@ __all__ = (
     "resolve_rowcount",
     "should_autocommit_statement",
     "split_db2_table_name",
+    "validate_async_pool_options",
 )
 
 logger = get_logger("sqlspec.adapters.pydrda")
@@ -135,6 +138,7 @@ _SQLSTATE_LENGTH: Final[int] = 5
 _SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:SQLSTATE[=:\s]+|state[:=\s]+)([0-9A-Z]{5})\b", re.IGNORECASE
 )
+_LEADING_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A([0-9A-Z]{5}):")
 _SQLCODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\bSQL(?:CODE[=:\s]*)?(-?\d{3,5})[NCW]?\b", re.IGNORECASE)
 _REASON_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"Reason code\s*\"?(\d+)\"?", re.IGNORECASE)
 _INTEGER_TEXT_PATTERN: Final[re.Pattern[str]] = re.compile(r"-?\d+")
@@ -210,9 +214,13 @@ def extract_sqlstate(error: BaseException) -> str | None:
         explicit_state = getattr(current, "sqlstate", None) or getattr(current, "state", None)
         if isinstance(explicit_state, str) and len(explicit_state.strip()) == _SQLSTATE_LENGTH:
             return explicit_state.strip().upper()
-        matches = _SQLSTATE_PATTERN.findall(str(current))
+        message = str(current)
+        matches = _SQLSTATE_PATTERN.findall(message)
         if matches:
             return str(matches[-1]).upper()
+        leading = _LEADING_SQLSTATE_PATTERN.match(message)
+        if leading is not None:
+            return leading.group(1)
         current = current.__cause__
     return None
 
@@ -382,6 +390,112 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> dict[str,
                 raise ImproperConfigurationError(msg)
 
     return merged
+
+
+def validate_async_pool_options(max_size: Any = 10, acquire_timeout: Any = 30.0) -> tuple[int, float]:
+    """Validate bounded async pool sizing and acquisition timeout parameters.
+
+    Args:
+        max_size: Maximum number of concurrent connections (must be an ``int >= 1``, not ``bool``).
+        acquire_timeout: Seconds to wait for a free connection (must be a positive finite number,
+            not ``bool``).
+
+    Returns:
+        tuple[int, float]: Validated ``(max_size, float(acquire_timeout))`` pair.
+
+    Raises:
+        ImproperConfigurationError: When either parameter has an invalid type or range.
+    """
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
+        msg = "pydrda 'max_size' must be an integer >= 1"
+        raise ImproperConfigurationError(msg)
+    if isinstance(acquire_timeout, bool) or not isinstance(acquire_timeout, (int, float)):
+        msg = "pydrda 'acquire_timeout' must be a positive finite number"
+        raise ImproperConfigurationError(msg)
+    timeout_float = float(acquire_timeout)
+    if not math.isfinite(timeout_float) or timeout_float <= 0:
+        msg = "pydrda 'acquire_timeout' must be a positive finite number"
+        raise ImproperConfigurationError(msg)
+    return max_size, timeout_float
+
+
+def force_close_sync_connection(connection: Any, *, suppress_errors: bool = True) -> None:
+    """Close a synchronous pyDRDA connection and guarantee its underlying socket is closed.
+
+    ``pydrda`` sends ``RDBRLLBCK`` inside ``Connection.close()`` before closing ``self.sock``
+    without a ``try...finally`` guard. If the protocol close fails on a broken socket, this helper
+    still closes ``connection.sock`` and suppresses secondary transport errors during teardown.
+
+    Args:
+        connection: Synchronous pyDRDA connection instance.
+        suppress_errors: When ``True`` (default), suppress ``Exception`` raised by
+            ``connection.close()`` after closing the socket.
+    """
+    close_error: BaseException | None = None
+    try:
+        close_fn = getattr(connection, "close", None)
+        if callable(close_fn):
+            close_fn()
+    except BaseException as exc:
+        close_error = exc
+    sock = getattr(connection, "sock", None)
+    if sock is not None:
+        sock_close = getattr(sock, "close", None)
+        if callable(sock_close):
+            with contextlib.suppress(Exception):
+                sock_close()
+    if close_error is not None and (not suppress_errors or not isinstance(close_error, Exception)):
+        raise close_error
+
+
+async def force_close_async_connection(connection: Any, *, suppress_errors: bool = True) -> None:
+    """Close an asynchronous pyDRDA connection and guarantee its underlying transport is closed.
+
+    ``pydrda`` sends ``RDBRLLBCK`` inside ``AsyncConnection.close()`` before closing ``self.sock``
+    without a ``try...finally`` guard. If the protocol close fails on a broken socket, this helper
+    closes ``connection.sock`` and any still-open stream writers outside ``except`` blocks while
+    suppressing secondary transport errors.
+
+    Args:
+        connection: Asynchronous pyDRDA connection instance.
+        suppress_errors: When ``True`` (default), suppress ``Exception`` raised by
+            ``connection.close()`` after closing the transport.
+    """
+    close_error: BaseException | None = None
+    try:
+        close_fn = getattr(connection, "close", None)
+        if callable(close_fn):
+            close_result = close_fn()
+            if inspect.isawaitable(close_result):
+                await close_result
+    except BaseException as exc:
+        close_error = exc
+    sock = getattr(connection, "sock", None)
+    if sock is not None:
+        sock_close = getattr(sock, "close", None)
+        if callable(sock_close):
+            with contextlib.suppress(Exception):
+                sock_result = sock_close()
+                if inspect.isawaitable(sock_result):
+                    await sock_result
+    for writer in (
+        getattr(connection, "writer", None),
+        getattr(sock, "writer", None) if sock is not None else None,
+        getattr(sock, "_writer", None) if sock is not None else None,
+    ):
+        if writer is None:
+            continue
+        is_closing = getattr(writer, "is_closing", None)
+        if callable(is_closing) and bool(is_closing()):
+            continue
+        writer_close = getattr(writer, "close", None)
+        if callable(writer_close):
+            with contextlib.suppress(Exception):
+                writer_result = writer_close()
+                if inspect.isawaitable(writer_result):
+                    await writer_result
+    if close_error is not None and (not suppress_errors or not isinstance(close_error, Exception)):
+        raise close_error
 
 
 def build_connect_kwargs(config: "Mapping[str, Any]") -> dict[str, Any]:
@@ -722,7 +836,8 @@ def execute_cache_hit(
                 result.metadata = {"column_types": column_types}
             return result
         finally:
-            _close_cursor(cursor)
+            with contextlib.suppress(Exception):
+                cursor.close()
     except PYDRDA_DRIVER_ERRORS as exc:
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
@@ -835,7 +950,7 @@ def build_profile() -> DriverParameterProfile:
         allow_mixed_parameter_styles=False,
         preserve_original_params_for_many=False,
         json_serializer_strategy="helper",
-        custom_type_coercions=_custom_type_coercions(),
+        custom_type_coercions={**build_uuid_coercions(), dt.datetime: to_db_timestamp},
         default_dialect="db2",
     )
 
@@ -1123,17 +1238,6 @@ def _strip_leading_sql_comments(sql: str) -> str:
             continue
         break
     return text
-
-
-def _close_cursor(cursor: Any) -> None:
-    """Close a synchronous cursor, suppressing cleanup errors."""
-    with contextlib.suppress(Exception):
-        cursor.close()
-
-
-def _custom_type_coercions() -> dict[type, Callable[[Any], Any]]:
-    """Return custom parameter type coercions for pyDRDA."""
-    return {**build_uuid_coercions(), dt.datetime: to_db_timestamp}
 
 
 driver_profile = build_profile()

@@ -1,11 +1,14 @@
 """Pydrda tenant strategies set, verify, and restore session global variables."""
 
+import asyncio
 from inspect import isawaitable
 from typing import Any
 
+import drda
 import pytest
 
 from sqlspec.adapters.pydrda import tenant as pydrda_tenant
+from sqlspec.adapters.pydrda.pool import _is_sync_connection_open
 from sqlspec.adapters.pydrda.tenant import (
     DEFAULT_PYDRDA_TENANT_VARIABLE,
     PydrdaAsyncGlobalVariableStrategy,
@@ -17,6 +20,7 @@ from sqlspec.adapters.pydrda.tenant import (
 from sqlspec.core.tenant import TenantLeaseState
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
+from tests.unit.adapters.test_pydrda._fakes import FakeSocket
 
 pytestmark = pytest.mark.anyio
 
@@ -477,3 +481,97 @@ async def test_async_tenant_lease_fail_closed_discards_connection(failure_mode: 
     assert pool.acquired == [session]
     assert pool.released == []
     assert pool.discarded == [session]
+
+
+@pytest.mark.parametrize("phase", ["checkout", "checkin"])
+@pytest.mark.parametrize("primary_kind", ["cancelled", "drda_error"])
+async def test_async_strategy_preserves_primary_error_when_cursor_close_raises(phase: str, primary_kind: str) -> None:
+    """Primary ``CancelledError`` and ``drda.Error`` are not masked when ``cursor.close()`` also raises."""
+    primary_exc: BaseException = (
+        asyncio.CancelledError() if primary_kind == "cancelled" else drda.OperationalError("08003:Lost connection")
+    )
+
+    class _DualFailingAsyncCursor:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            del sql, params
+            raise primary_exc
+
+        async def fetchone(self) -> Any:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+            msg = "secondary close failure"
+            raise RuntimeError(msg)
+
+    class _DualFailingAsyncConn:
+        def __init__(self) -> None:
+            self.last_cursor: _DualFailingAsyncCursor | None = None
+
+        def cursor(self) -> _DualFailingAsyncCursor:
+            self.last_cursor = _DualFailingAsyncCursor()
+            return self.last_cursor
+
+    strategy = PydrdaAsyncGlobalVariableStrategy()
+    conn = _DualFailingAsyncConn()
+    payload = TenantContextPayload(tenant_id="tenant-a")
+    state = TenantLeaseState(payload, {"APP.CURRENT_TENANT_ID": "prior"})
+
+    if primary_kind == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            if phase == "checkout":
+                await strategy.checkout(conn, payload)
+            else:
+                await strategy.checkin(conn, state)
+    else:
+        expected_wrapper = TenantContextError if phase == "checkout" else TenantCleanupError
+        with pytest.raises(expected_wrapper) as exc_info:
+            if phase == "checkout":
+                await strategy.checkout(conn, payload)
+            else:
+                await strategy.checkin(conn, state)
+        assert exc_info.value.__cause__ is primary_exc
+
+    assert conn.last_cursor is not None
+    assert conn.last_cursor.closed is True
+
+
+def test_sync_tenant_lease_forces_socket_close_when_connection_close_raises() -> None:
+    """``PydrdaSyncTenantLease`` closes ``connection.sock`` even if ``connection.close()`` raises."""
+
+    class _BrokenCloseSession(GlobalVariableSession):
+        def __init__(self) -> None:
+            super().__init__(asynchronous=False, values={"APP.CURRENT_TENANT_ID": None})
+            self.sock = FakeSocket(fd=11)
+
+        def is_connect(self) -> bool:
+            return bool(self.sock)
+
+        def close(self) -> None:
+            self.closed += 1
+            msg = "RDBRLLBCK send failed"
+            raise BrokenPipeError(msg)
+
+    release_session = _BrokenCloseSession()
+    lease = PydrdaSyncTenantLease(FakeSyncConfig(FakeSyncPool(release_session)), PydrdaSyncGlobalVariableStrategy())
+    with TenantContext.bind(TenantContextPayload(tenant_id="tenant-sync")):
+        lease.acquire()
+        assert _is_sync_connection_open(release_session) is True
+        lease.release()
+    assert release_session.sock.closed is True
+    assert _is_sync_connection_open(release_session) is False
+
+    invalidate_session = _BrokenCloseSession()
+    invalidate_lease = PydrdaSyncTenantLease(
+        FakeSyncConfig(FakeSyncPool(invalidate_session)), PydrdaSyncGlobalVariableStrategy()
+    )
+    with TenantContext.bind(TenantContextPayload(tenant_id="tenant-sync")):
+        invalidate_lease.acquire()
+        invalidate_session.corrupt = True
+        with pytest.raises(TenantCleanupError):
+            invalidate_lease.release()
+    assert invalidate_session.sock.closed is True
+    assert _is_sync_connection_open(invalidate_session) is False

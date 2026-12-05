@@ -555,3 +555,85 @@ async def test_sqlspec_get_session_async_honors_autocommit_false(
     assert conn.commits == 0
     assert conn.uncommitted_writes == 1
     await config.close_pool()
+
+
+@pytest.mark.parametrize(
+    "invalid_pool_opts",
+    [
+        {"max_size": 0},
+        {"max_size": -1},
+        {"max_size": True},
+        {"max_size": "4"},
+        {"acquire_timeout": 0},
+        {"acquire_timeout": -1.0},
+        {"acquire_timeout": float("nan")},
+        {"acquire_timeout": float("inf")},
+        {"acquire_timeout": False},
+    ],
+)
+def test_async_config_rejects_invalid_max_size_and_acquire_timeout(invalid_pool_opts: dict[str, Any]) -> None:
+    """``PydrdaAsyncConfig`` validates ``max_size`` and ``acquire_timeout`` at construction time."""
+    with pytest.raises(ImproperConfigurationError):
+        PydrdaAsyncConfig(connection_config={"host": "db2.async", "database": "SAMPLE", **invalid_pool_opts})
+
+
+async def test_async_provide_connection_does_not_mask_body_exception_on_rollback_failure(
+    fake_drda: tuple[FakeDrdaModule, FakeDrdaAioModule],
+) -> None:
+    """A body exception inside ``provide_connection()`` propagates even when checkin ``rollback()`` raises."""
+    _, aio_module = fake_drda
+    config = PydrdaAsyncConfig(
+        connection_config={"host": "db2.local", "database": "SAMPLE", "max_size": 1, "acquire_timeout": 1.0}
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="body boom"):
+            async with config.provide_connection():
+                aio_module.connections[0].rollback_error = OSError("broken socket on checkin")
+                msg = "body boom"
+                raise RuntimeError(msg)
+
+        pool = await config.provide_pool()
+        assert pool.size() == 0
+        assert pool.checked_out() == 0
+        assert aio_module.connections[0].closed is True
+
+        with pytest.raises(OSError, match="normal exit rollback failure"):
+            async with config.provide_connection():
+                aio_module.connections[1].rollback_error = OSError("normal exit rollback failure")
+
+        assert pool.size() == 0
+        assert pool.checked_out() == 0
+    finally:
+        await config.close_pool()
+
+
+async def test_async_provide_session_does_not_mask_body_exception_on_rollback_failure(
+    fake_drda: tuple[FakeDrdaModule, FakeDrdaAioModule],
+) -> None:
+    """A body exception inside ``provide_session()`` propagates even when checkin ``rollback()`` raises."""
+    _, aio_module = fake_drda
+    config = PydrdaAsyncConfig(
+        connection_config={"host": "db2.local", "database": "SAMPLE", "max_size": 1, "acquire_timeout": 1.0}
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="session boom"):
+            async with config.provide_session() as driver:
+                driver.connection.rollback_error = OSError("broken socket on session checkin")
+                msg = "session boom"
+                raise RuntimeError(msg)
+
+        pool = await config.provide_pool()
+        assert pool.size() == 0
+        assert pool.checked_out() == 0
+        assert aio_module.connections[0].closed is True
+
+        with pytest.raises(OSError, match="normal exit session rollback failure"):
+            async with config.provide_session() as driver2:
+                driver2.connection.rollback_error = OSError("normal exit session rollback failure")
+
+        assert pool.size() == 0
+        assert pool.checked_out() == 0
+    finally:
+        await config.close_pool()

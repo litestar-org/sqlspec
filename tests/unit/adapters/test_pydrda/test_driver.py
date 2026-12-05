@@ -9,6 +9,7 @@ import pytest
 from sqlspec.adapters.pydrda.core import default_statement_config
 from sqlspec.adapters.pydrda.data_dictionary import PydrdaSyncDataDictionary
 from sqlspec.adapters.pydrda.driver import PydrdaSyncDriver, PydrdaSyncExceptionHandler, PydrdaSyncStreamSource
+from sqlspec.adapters.pydrda.pool import _is_sync_connection_open
 from sqlspec.core import SQL
 from sqlspec.core.parameters._registry import get_driver_profile
 from sqlspec.exceptions import (
@@ -515,6 +516,183 @@ def test_data_dictionary_and_profile_registration() -> None:
     assert driver.data_dictionary is dd
     assert dd.dialect == "db2"
     assert get_driver_profile("pydrda").name == "pydrda"
+
+
+def test_sync_cache_hit_fallback_when_executor_cleared_or_hook_overridden() -> None:
+    """Cache hits fall back cleanly when ``set_cached_statement_executor(None)`` or a subclass hook is active."""
+    desc = db2_description("id")
+    conn = FakePydrdaConnection(
+        cursors=[FakePydrdaCursor(rows=[(1,)], description=desc), FakePydrdaCursor(rows=[(2,)], description=desc)]
+    )
+    driver = PydrdaSyncDriver(conn, statement_config=_cached_statement_config())
+    driver.set_cached_statement_executor(None)
+    assert driver._cache_hit_executor is None
+    assert driver._cache_hit_state is None
+
+    first = driver.execute("SELECT id FROM items WHERE id = ?", (1,))
+    second = driver.execute("SELECT id FROM items WHERE id = ?", (2,))
+    assert first.get_data() == [{"id": 1}]
+    assert second.get_data() == [{"id": 2}]
+
+    with_cursor_calls: list[int] = []
+
+    class _HookedSyncDriver(PydrdaSyncDriver):
+        def with_cursor(self, connection: Any) -> Any:
+            with_cursor_calls.append(1)
+            return super().with_cursor(connection)
+
+    sub_conn = FakePydrdaConnection(
+        cursors=[FakePydrdaCursor(rows=[(10,)], description=desc), FakePydrdaCursor(rows=[(20,)], description=desc)]
+    )
+    sub_driver = _HookedSyncDriver(sub_conn, statement_config=_cached_statement_config())
+    assert sub_driver._cache_hit_executor is None
+
+    sub_first = sub_driver.execute("SELECT id FROM items WHERE id = ?", (10,))
+    sub_second = sub_driver.execute("SELECT id FROM items WHERE id = ?", (20,))
+    assert sub_first.get_data() == [{"id": 10}]
+    assert sub_second.get_data() == [{"id": 20}]
+    assert len(with_cursor_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("autocommit", "in_tx", "expected_rollbacks"),
+    [(True, False, 1), (True, True, 0), (False, False, 0)],
+    ids=["autocommit", "explicit_tx", "manual"],
+)
+def test_sync_execute_many_mid_batch_failure_rolls_back_under_autocommit(
+    autocommit: bool, in_tx: bool, expected_rollbacks: int
+) -> None:
+    """Mid-batch failure rolls back partial writes only when emulated autocommit is active."""
+    calls = 0
+
+    def fail_on_second(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        nonlocal calls
+        del query, args
+        calls += 1
+        if calls == 2:
+            raise pydrda_error(-803, "23505", "duplicate key on second row")
+        return [], None, 1
+
+    conn = FakePydrdaConnection(cursors=[FakePydrdaCursor(responder=fail_on_second)])
+    driver = PydrdaSyncDriver(conn, statement_config=default_statement_config, autocommit=autocommit)
+    if in_tx:
+        driver.begin()
+
+    with pytest.raises(UniqueViolationError):
+        driver.execute_many("INSERT INTO items (id) VALUES (?)", [(1,), (2,), (3,)])
+
+    assert conn.commits == 0
+    assert conn.rollbacks == expected_rollbacks
+    if expected_rollbacks:
+        assert conn.uncommitted_writes == 0
+
+
+@pytest.mark.parametrize(
+    ("autocommit", "in_tx", "expected_rollbacks"),
+    [(True, False, 1), (True, True, 0), (False, False, 0)],
+    ids=["autocommit", "explicit_tx", "manual"],
+)
+def test_sync_execute_script_mid_script_failure_rolls_back_under_autocommit(
+    autocommit: bool, in_tx: bool, expected_rollbacks: int
+) -> None:
+    """Mid-script failure rolls back uncommitted writes under autocommit and preserves rollback error suppression."""
+    calls = 0
+
+    def fail_on_second(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        nonlocal calls
+        del query, args
+        calls += 1
+        if calls == 2:
+            raise pydrda_error(-803, "23505", "duplicate key on second statement")
+        return [], None, 1
+
+    conn = FakePydrdaConnection(cursors=[FakePydrdaCursor(responder=fail_on_second)])
+    driver = PydrdaSyncDriver(conn, statement_config=default_statement_config, autocommit=autocommit)
+    if in_tx:
+        driver.begin()
+
+    with pytest.raises(UniqueViolationError):
+        driver.execute_script("INSERT INTO items (id) VALUES (1); INSERT INTO items (id) VALUES (2)")
+
+    assert conn.commits == 0
+    assert conn.rollbacks == expected_rollbacks
+
+    bound_calls = 0
+
+    def fail_bound_second(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        nonlocal bound_calls
+        del query, args
+        bound_calls += 1
+        if bound_calls == 2:
+            raise pydrda_error(-803, "23505", "duplicate key on second bound stmt")
+        return [], None, 1
+
+    bound_conn = FakePydrdaConnection(
+        cursors=[FakePydrdaCursor(responder=fail_bound_second)],
+        rollback_error=OSError("rollback failed") if autocommit and not in_tx else None,
+    )
+    bound_driver = PydrdaSyncDriver(bound_conn, statement_config=default_statement_config, autocommit=autocommit)
+    if in_tx:
+        bound_driver.begin()
+
+    with pytest.raises(UniqueViolationError):
+        bound_driver.execute_script(SQL("INSERT INTO items (id) VALUES (?); INSERT INTO items (id) VALUES (?)", 1, 2))
+
+
+def test_sync_migration_schema_helpers_work_inside_active_except_block() -> None:
+    """``reset_migration_session_schema`` and sibling helpers succeed under an active ambient exception."""
+
+    def responder(query: str, args: Any) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]] | None, int]:
+        if query == "VALUES CURRENT SCHEMA":
+            return [("OrigSchema",)], [("1",)], -1
+        if "SYSCAT.SCHEMATA" in query:
+            return ([(1,)], [("1",)], -1) if args == ("APP",) else ([], [("1",)], -1)
+        return [], None, -1
+
+    conn = FakePydrdaConnection(
+        cursors=[
+            FakePydrdaCursor(responder=responder),
+            FakePydrdaCursor(responder=responder),
+            FakePydrdaCursor(responder=responder),
+            FakePydrdaCursor(error=pydrda_error(-204, "42704", "schema missing")),
+        ]
+    )
+    driver = PydrdaSyncDriver(conn, statement_config=default_statement_config)
+
+    try:
+        msg = "ambient failure"
+        raise RuntimeError(msg)
+    except RuntimeError:
+        driver.set_migration_session_schema("app")
+        assert driver.has_schema("app") is True
+        driver.reset_migration_session_schema()
+        with pytest.raises(SQLSpecError):
+            driver.set_migration_session_schema("missing")
+
+    assert [call[0] for call in conn.executed[:3]] == [
+        "VALUES CURRENT SCHEMA",
+        'SET CURRENT SCHEMA "APP"',
+        "SELECT 1 FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?",
+    ]
+    assert conn.executed[3][0] == 'SET CURRENT SCHEMA "OrigSchema"'
+
+
+def test_sync_release_open_work_forces_socket_close_when_close_raises() -> None:
+    """``_release_open_work`` still closes ``sock`` if ``connection.close()`` raises after rollback failure."""
+
+    class _EarlyRaisingSyncConn(FakePydrdaConnection):
+        def close(self) -> None:
+            msg = "RDBRLLBCK send failed"
+            raise BrokenPipeError(msg)
+
+    conn = _EarlyRaisingSyncConn(rollback_error=FakePydrdaDisconnectByPeer("lost"))
+    driver = PydrdaSyncDriver(conn, statement_config=default_statement_config, autocommit=False)
+    assert _is_sync_connection_open(conn) is True
+
+    driver._release_open_work(autocommit_baseline=False)
+
+    assert conn.sock.closed is True
+    assert _is_sync_connection_open(conn) is False
 
 
 class _FakeLob:

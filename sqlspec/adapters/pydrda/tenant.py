@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.adapters.pydrda.core import force_close_async_connection, force_close_sync_connection
 from sqlspec.core.tenant.base import TenantLeaseState, with_cause
 from sqlspec.driver._tenant import AsyncTenantLease, SyncTenantLease
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
@@ -178,7 +179,8 @@ class PydrdaAsyncGlobalVariableStrategy(_PydrdaGlobalVariables):
                 if isawaitable(close_result):
                     await close_result
             except BaseException as exc:
-                assign_error = exc
+                if assign_error is None or (isinstance(assign_error, Exception) and not isinstance(exc, Exception)):
+                    assign_error = exc
         if assign_error is not None:
             if isinstance(assign_error, Exception):
                 msg = "Pydrda tenant global variables could not be set"
@@ -212,7 +214,8 @@ class PydrdaAsyncGlobalVariableStrategy(_PydrdaGlobalVariables):
                 if isawaitable(close_result):
                     await close_result
             except BaseException as exc:
-                restore_error = exc
+                if restore_error is None or (isinstance(restore_error, Exception) and not isinstance(exc, Exception)):
+                    restore_error = exc
         if restore_error is not None:
             if isinstance(restore_error, Exception):
                 msg = "Pydrda tenant global variables could not be restored"
@@ -246,10 +249,10 @@ class PydrdaSyncTenantLease(SyncTenantLease):
         return self._config.provide_pool().new_connection()
 
     def _release(self, connection: Any) -> None:
-        connection.close()
+        force_close_sync_connection(connection)
 
     def _invalidate(self, connection: Any) -> None:
-        connection.close()
+        force_close_sync_connection(connection)
 
     def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
         connection.rollback()
@@ -274,10 +277,16 @@ class PydrdaAsyncTenantLease(AsyncTenantLease):
         return await self._pool.acquire()
 
     async def _release(self, connection: Any) -> None:
-        await self._pool.release(connection)
+        if self._pool is not None:
+            await self._pool.release(connection)
+            return
+        await force_close_async_connection(connection)
 
     async def _invalidate(self, connection: Any) -> None:
-        await self._pool.discard(connection)
+        if self._pool is not None:
+            await self._pool.discard(connection)
+            return
+        await force_close_async_connection(connection)
 
     async def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
         await connection.rollback()

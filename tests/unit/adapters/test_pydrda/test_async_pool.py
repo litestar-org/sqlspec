@@ -15,7 +15,7 @@ from sqlspec.adapters.pydrda.pool import (
     PydrdaAsyncPoolConnectionContext,
     _is_async_connection_open,
 )
-from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, SQLSpecError
+from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, ImproperConfigurationError, SQLSpecError
 
 pytestmark = pytest.mark.anyio
 
@@ -671,3 +671,87 @@ async def test_new_connection_closes_on_setup_failure_and_maps_driver_errors(
     if fail_stage != "connect":
         assert len(fake_aio.connections) == 1
         assert fake_aio.connections[0].close_count == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_size": 0},
+        {"max_size": -1},
+        {"max_size": True},
+        {"max_size": "4"},
+        {"acquire_timeout": 0},
+        {"acquire_timeout": -1.0},
+        {"acquire_timeout": float("nan")},
+        {"acquire_timeout": float("inf")},
+        {"acquire_timeout": False},
+    ],
+)
+async def test_async_pool_rejects_invalid_max_size_and_acquire_timeout(kwargs: dict[str, Any]) -> None:
+    """Invalid ``max_size`` and ``acquire_timeout`` values raise ``ImproperConfigurationError``."""
+    with pytest.raises(ImproperConfigurationError):
+        PydrdaAsyncConnectionPool({"host": "localhost", "database": "TESTDB"}, **kwargs)
+
+
+async def test_async_pool_teardown_forces_socket_close_when_protocol_close_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async pool teardown closes ``sock`` and its writer even when ``AsyncConnection.close()`` raises first."""
+
+    class _ClosableFakeWriter(FakeWriter):
+        def close(self) -> None:
+            self.closing = True
+
+    class _ClosableAsyncSocketStream(FakeAsyncSocketStream):
+        def __init__(self) -> None:
+            writer = _ClosableFakeWriter()
+            super().__init__(writer=writer)
+            self._closable_writer = writer
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            self._closable_writer.close()
+
+    class _EarlyRaisingAsyncConn(FakePydrdaAsyncConnection):
+        def __init__(self) -> None:
+            super().__init__()
+            self.writer = None
+            self.sock = _ClosableAsyncSocketStream()
+
+        async def close(self) -> None:
+            self.close_count += 1
+            msg = "RDBRLLBCK send failed"
+            raise BrokenPipeError(msg)
+
+    fake_aio = _install_fake_drda_aio(monkeypatch, factory=_EarlyRaisingAsyncConn)
+    pool = PydrdaAsyncConnectionPool({"host": "localhost", "database": "TESTDB"}, max_size=2)
+    try:
+        discard_conn = await pool.acquire()
+        assert _is_async_connection_open(discard_conn) is True
+        with pytest.raises(BrokenPipeError, match="RDBRLLBCK"):
+            await pool.discard(discard_conn)
+        assert discard_conn.sock.close_calls == 1
+        assert _is_async_connection_open(discard_conn) is False
+
+        idle_conn = await pool.acquire()
+        await pool.release(idle_conn)
+        assert _is_async_connection_open(idle_conn) is True
+        await pool.close()
+        assert idle_conn.sock.close_calls == 1
+        assert _is_async_connection_open(idle_conn) is False
+    finally:
+        await pool.close()
+
+    def _fail_hook(_conn: Any) -> None:
+        msg = "setup hook failed"
+        raise RuntimeError(msg)
+
+    failing_pool = PydrdaAsyncConnectionPool(
+        {"host": "localhost", "database": "TESTDB"}, on_connection_create=_fail_hook
+    )
+    with pytest.raises(RuntimeError, match="setup hook failed"):
+        await failing_pool.new_connection()
+    setup_conn = fake_aio.connections[-1]
+    assert setup_conn.sock.close_calls == 1
+    assert _is_async_connection_open(setup_conn) is False

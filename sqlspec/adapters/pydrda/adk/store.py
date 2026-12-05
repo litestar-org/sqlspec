@@ -496,11 +496,6 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
         """Set a metadata key-value pair."""
         self._execute(self._upsert_metadata_sql(), (key, value), commit=True)
 
-    def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
-        """Return Db2 session-store SchemaTarget definitions without opening a session."""
-        del driver
-        return self._schema_targets()
-
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing Db2 ADK session and event indexes without committing."""
         reconcile_db2_indexes_sync(driver, self._index_specs())
@@ -527,19 +522,13 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
 
     def _schema_targets(self) -> "list[SchemaTarget]":
         """Build Db2 SchemaTarget definitions for all ADK session tables."""
-        ddl_targets = (
-            (self._session_table, self._sessions_table_ddl()),
-            (self._events_table, self._events_table_ddl()),
-            (self._app_state_table, self._app_states_table_ddl()),
-            (self._user_state_table, self._user_states_table_ddl()),
-            (self._metadata_table, self._metadata_table_ddl()),
-        )
-        return [db2_schema_target(table, ddl) for table, ddl in ddl_targets]
+        return [db2_schema_target(table, ddl) for table, ddl in self._table_specs()]
 
     def _fetch_scoped_row(self, sql: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
         """Read one row, treating a missing table as no row."""
         try:
-            return self._execute_fetchone(sql, params)
+            with self._config.provide_session() as driver:
+                return driver.select_one_or_none(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return None
@@ -590,10 +579,6 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
                 return 0
             raise
         return int(result.rows_affected) if result.rows_affected >= 0 else counted
-
-    def _execute_fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
-        with self._config.provide_session() as driver:
-            return driver.select_one_or_none(sql, params)
 
     def _execute_fetchall(self, sql: str, params: tuple[Any, ...] = (), *, read: bool = False) -> list[dict[str, Any]]:
         with self._provide_replica_session(primary=not read) as driver:
@@ -937,11 +922,6 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
         """Set a metadata key-value pair."""
         await self._execute(self._upsert_metadata_sql(), (key, value), commit=True)
 
-    async def get_schema_targets_async(self, driver: Any) -> "list[SchemaTarget]":
-        """Return Db2 session-store SchemaTarget definitions without opening a session."""
-        del driver
-        return await self._schema_targets()
-
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """Create missing Db2 ADK session and event indexes without committing."""
         await reconcile_db2_indexes_async(driver, self._index_specs())
@@ -968,14 +948,7 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
 
     async def _schema_targets(self) -> "list[SchemaTarget]":
         """Build Db2 SchemaTarget definitions for all ADK session tables."""
-        ddl_targets = (
-            (self._session_table, await self._sessions_table_ddl()),
-            (self._events_table, await self._events_table_ddl()),
-            (self._app_state_table, await self._app_states_table_ddl()),
-            (self._user_state_table, await self._user_states_table_ddl()),
-            (self._metadata_table, await self._metadata_table_ddl()),
-        )
-        return [db2_schema_target(table, ddl) for table, ddl in ddl_targets]
+        return [db2_schema_target(table, ddl) for table, ddl in self._table_specs()]
 
     async def _fetch_scoped_row(self, sql: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
         """Read one row, treating a missing table as no row."""
