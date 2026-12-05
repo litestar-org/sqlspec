@@ -21,6 +21,7 @@ LEFT JOIN information_schema.key_column_usage kcu
  AND kcu.table_name = tc.table_name
 LEFT JOIN information_schema.referential_constraints rc
   ON rc.constraint_schema = tc.constraint_schema
+ AND rc.table_name = tc.table_name
  AND rc.constraint_name = tc.constraint_name
 LEFT JOIN information_schema.check_constraints cc
   ON cc.constraint_schema = tc.constraint_schema

@@ -544,6 +544,14 @@ def test_oracle_indexes_sql_does_not_listagg_column_expression() -> None:
     assert "LISTAGG(IE.COLUMN_EXPRESSION" not in by_schema_sql
     assert "COLUMN_EXPRESSION" not in by_schema_sql
     assert "LISTAGG(IE.COLUMN_EXPRESSION" not in by_table_sql
+    assert "ON OVERFLOW TRUNCATE" in by_schema_sql
+    assert "ON OVERFLOW TRUNCATE" in by_table_sql
+    assert "I.TABLE_OWNER = COALESCE(:SCHEMA_NAME, USER)" in by_schema_sql
+    assert "I.TABLE_OWNER = COALESCE(:SCHEMA_NAME, USER)" in by_table_sql
+    assert "C.INDEX_OWNER = I.OWNER" in by_table_sql
+    assert "ON OVERFLOW TRUNCATE" in str(data_dictionary.get_query("constraints", "by_schema")).upper()
+    assert "NOT LIKE 'BIN$%'" in str(data_dictionary.get_query("tables", "by_schema")).upper()
+    assert "NOT LIKE 'BIN$%'" in str(data_dictionary.get_query("objects", "by_schema")).upper()
 
 
 def test_oracle_sync_get_indexes_merges_expressions() -> None:
@@ -697,7 +705,7 @@ class _CatalogCursor:
         elif "all_indexes" in statement:
             columns = ["INDEX_NAME", "TABLE_NAME", "IS_UNIQUE", "IS_PRIMARY", "COLUMNS"]
             self.rows = [("IDX_EMAIL", "EMPLOYEES", 0, 0, "SYS_NC00003$")]
-            if "i.owner AS schema_name" in statement:
+            if "i.table_owner AS schema_name" in statement:
                 columns.insert(0, "SCHEMA_NAME")
                 self.rows = [("HR", *row) for row in self.rows]
         else:

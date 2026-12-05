@@ -13,6 +13,7 @@ SELECT
 FROM sys.tables AS t
 INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id
 WHERE (:schema_name IS NULL OR s.name = :schema_name)
+  AND t.is_ms_shipped = 0
 ORDER BY s.name, t.name;
 
 -- name: by_schema
@@ -27,6 +28,7 @@ WITH dependency_tree AS (
     FROM sys.tables AS t
     INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id
     WHERE (:schema_name IS NULL OR s.name = :schema_name)
+      AND t.is_ms_shipped = 0
       AND NOT EXISTS (
           SELECT 1
           FROM sys.foreign_keys AS fk
@@ -48,6 +50,7 @@ WITH dependency_tree AS (
     INNER JOIN dependency_tree ON fk.referenced_object_id = dependency_tree.object_id
     WHERE fk.referenced_object_id <> fk.parent_object_id
       AND (:schema_name IS NULL OR child_schema.name = :schema_name)
+      AND child_table.is_ms_shipped = 0
       AND CHARINDEX(CONCAT('|', child_table.object_id, '|'), dependency_tree.path) = 0
 )
 SELECT
@@ -94,4 +97,5 @@ SELECT
 FROM sys.tables t
 INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
 WHERE (:schema_name IS NULL OR s.name = :schema_name)
+  AND t.is_ms_shipped = 0
 ORDER BY s.name, t.name;

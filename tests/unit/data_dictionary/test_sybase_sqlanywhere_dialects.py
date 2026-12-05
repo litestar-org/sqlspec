@@ -84,7 +84,7 @@ def sybase_catalog_driver() -> "Iterator[tuple[SybaseDriver, sqlite3.Connection]
             colid INTEGER DEFAULT 1, texttype INTEGER DEFAULT 0, status INTEGER DEFAULT 0
         );
         CREATE TABLE dbo.sysconstraints (tableid INTEGER, constrid INTEGER, status INTEGER);
-        CREATE TABLE dbo.sysindexes (id INTEGER, name TEXT, indid INTEGER, status INTEGER);
+        CREATE TABLE dbo.sysindexes (id INTEGER, name TEXT, indid INTEGER, status INTEGER, status2 INTEGER DEFAULT 0);
         INSERT INTO dbo.sysusers VALUES (1, 'dbo'), (2, 'audit');
         INSERT INTO dbo.systypes VALUES (1, 'int');
     """)
@@ -176,7 +176,8 @@ def test_sybase_catalog_constraints_filter_defaults_and_reassemble_checks(
         "INSERT INTO dbo.sysconstraints VALUES (10, ?, ?)", [(100, 128), (101, 64), (102, 0), (103, 0), (104, 128)]
     )
     connection.executemany(
-        "INSERT INTO dbo.sysindexes VALUES (10, ?, ?, ?)", [("pk_items", 1, 2048), ("uq_items", 2, 2)]
+        "INSERT INTO dbo.sysindexes (id, name, indid, status, status2) VALUES (10, ?, ?, ?, ?)",
+        [("pk_items", 1, 2048, 0), ("uq_items", 2, 2, 2), ("ix_unique_only", 3, 2, 0), ("t_items_text", 255, 2, 2)],
     )
     connection.executemany(
         "INSERT INTO dbo.syscomments (id, text, colid) VALUES (100, ?, ?)",

@@ -198,7 +198,36 @@ def test_cockroach_constraints_and_columns_query_contracts() -> None:
     cols_query = loader.get_domain_query_text("cockroachdb", "columns", "by_schema")
     assert cols_query is not None
     assert "WITH resolved_table_schema AS (" in cols_query
-    assert "FROM resolved_table_schema" in cols_query
+    assert "LEFT JOIN resolved_table_schema" in cols_query
+    assert "(SELECT schema_name FROM resolved_table_schema)" not in cols_query
+
+    pg_indexes = loader.get_domain_query_text("postgres", "indexes", "by_schema")
+    assert pg_indexes is not None
+    assert "ARRAY(" not in pg_indexes
+    assert "LEFT JOIN LATERAL (" in pg_indexes
+    assert "classid = 'pg_catalog.pg_class'::regclass" in pg_indexes
+
+    pg_indexes_by_table = loader.get_domain_query_text("postgres", "indexes", "by_table")
+    assert pg_indexes_by_table is not None
+    assert "t.relkind IN ('r', 'p')" in pg_indexes_by_table
+
+    pg_routines = loader.get_domain_query_text("postgres", "routines", "by_schema")
+    assert pg_routines is not None
+    assert "WHEN p.prokind = 'a' THEN NULL" in pg_routines
+    assert "classid = 'pg_catalog.pg_proc'::regclass" in pg_routines
+
+    assert "classid = 'pg_catalog.pg_constraint'::regclass" in (
+        loader.get_domain_query_text("postgres", "constraints", "by_schema") or ""
+    )
+    assert "classid = 'pg_catalog.pg_class'::regclass" in (
+        loader.get_domain_query_text("postgres", "materialized_views", "by_schema") or ""
+    )
+    assert "classid = 'pg_catalog.pg_class'::regclass" in (
+        loader.get_domain_query_text("postgres", "views", "by_schema") or ""
+    )
+    assert "classid = 'pg_catalog.pg_trigger'::regclass" in (
+        loader.get_domain_query_text("postgres", "triggers", "by_schema") or ""
+    )
 
 
 class _FakeCockroachSyncDriver:

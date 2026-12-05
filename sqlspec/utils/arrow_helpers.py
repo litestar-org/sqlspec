@@ -700,13 +700,7 @@ def coerce_arrow_table(source: "ArrowResult | Any") -> "ArrowTable":
     and row-dict iterables.
     """
     ensure_pyarrow()
-
-    as_table = getattr(source, "_as_table", None)
-    if callable(as_table):
-        return cast("ArrowTable", as_table())
-    if has_get_data(source):
-        return _coerce_arrow_table_value(source.get_data())
-    return _coerce_arrow_table_value(source)
+    return _coerce_arrow_table_value(source.get_data() if has_get_data(source) else source)
 
 
 def coerce_arrow_batches(
@@ -729,9 +723,6 @@ def coerce_arrow_batches(
     ensure_pyarrow()
     import pyarrow as pa
 
-    cached_table = getattr(source, "_cached_table", None)
-    if cached_table is not None:
-        return list(cached_table.schema.names), iter(cached_table.to_batches(max_chunksize=batch_size))
     unwrapped = source.get_data() if has_get_data(source) else source
     if isinstance(unwrapped, pa.RecordBatchReader):
         return list(unwrapped.schema.names), iter(unwrapped)
@@ -743,9 +734,7 @@ def coerce_arrow_batches(
         reader = pa.RecordBatchReader.from_stream(cast("Any", unwrapped))
         return list(reader.schema.names), iter(reader)
     if isinstance(unwrapped, Sequence) and not isinstance(unwrapped, (str, bytes, bytearray)):
-        if not unwrapped:
-            return [], iter(())
-        if isinstance(unwrapped[0], pa.RecordBatch):
+        if unwrapped and isinstance(unwrapped[0], pa.RecordBatch):
             if not all(isinstance(item, pa.RecordBatch) for item in unwrapped):
                 msg = "RecordBatch sequence must contain only pyarrow.RecordBatch instances"
                 raise TypeError(msg)
@@ -1899,9 +1888,7 @@ def _coerce_arrow_table_value(value: Any) -> "ArrowTable":
         import pyarrow as pa
 
         items = list(value)
-        if not items:
-            return pa.Table.from_pylist([])
-        if isinstance(items[0], pa.RecordBatch):
+        if items and isinstance(items[0], pa.RecordBatch):
             if not all(isinstance(item, pa.RecordBatch) for item in items):
                 msg = "RecordBatch iterable must contain only pyarrow.RecordBatch instances"
                 raise TypeError(msg)

@@ -36,6 +36,8 @@ LEFT JOIN all_tab_comments c
   ON c.owner = t.owner
   AND c.table_name = t.table_name
 WHERE t.owner = COALESCE(:schema_name, USER)
+  AND t.table_name NOT LIKE 'BIN$%'
+  AND COALESCE(t.dropped, 'NO') = 'NO'
   AND (:table_name IS NULL OR t.table_name = :table_name)
 ORDER BY t.owner, t.table_name;
 
@@ -45,4 +47,6 @@ SELECT
     table_name
 FROM all_tables
 WHERE owner = COALESCE(:schema_name, USER)
+  AND table_name NOT LIKE 'BIN$%'
+  AND COALESCE(dropped, 'NO') = 'NO'
 ORDER BY table_name;

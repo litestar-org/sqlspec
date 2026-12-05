@@ -13,7 +13,7 @@ classifiers = [
 ]
 dependencies = [
   "typing-extensions",
-  "sqlglot>=30.13.0",
+  "sqlglot>=30.38.0",
   "mypy-extensions",
   "rich-click>=1.9.0",
 ]
@@ -23,7 +23,7 @@ maintainers = [{ name = "Litestar Developers", email = "hello@litestar.dev" }]
 name = "sqlspec"
 readme = "README.md"
 requires-python = ">=3.11, <4.0"
-version = "0.74.3"
+version = "0.74.4"
 
 [project.urls]
 Discord = "https://discord.gg/litestar"
@@ -56,7 +56,7 @@ fsspec = ["fsspec>=2024.2.0"]
 litestar = ["litestar>=2.23.0"]
 msgspec = ["msgspec>=0.18.6"]
 mssql-python = ["mssql-python>=1.13"]
-mypyc = ["sqlglot[c]>=30.13.0"]
+mypyc = ["sqlglot[c]>=30.38.0"]
 mysql-connector = [
   "mysql-connector-python>=9.0.0; python_version < '3.12'",
   "mysql-connector-python>=9.0.0,<9.7.0; python_version >= '3.12'",
@@ -365,7 +365,7 @@ opt_level = "3"   # Maximum optimization (0-3)
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.74.3"
+current_version = "0.74.4"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"

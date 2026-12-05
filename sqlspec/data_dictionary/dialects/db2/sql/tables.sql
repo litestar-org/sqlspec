@@ -8,9 +8,8 @@ WITH dependency_tree (schema_name, table_name, level, path) AS (
         VARCHAR('/' || RTRIM(t.TABSCHEMA) || '.' || RTRIM(t.TABNAME) || '/', 2000) AS path
     FROM SYSCAT.TABLES t
     WHERE t.TYPE = 'T'
-      AND t.TABSCHEMA NOT LIKE 'SYS%'
-      AND t.TABSCHEMA NOT LIKE 'NULLID%'
-      AND t.TABSCHEMA NOT LIKE 'SQLJ%'
+      AND RTRIM(t.TABSCHEMA) NOT LIKE 'SYS%'
+      AND RTRIM(t.TABSCHEMA) NOT IN ('NULLID', 'SQLJ')
       AND t.TABSCHEMA = COALESCE(CAST(:schema_name AS VARCHAR(128)), CURRENT SCHEMA)
       AND (CAST(:table_name AS VARCHAR(128)) IS NULL OR t.TABNAME = :table_name)
       AND NOT EXISTS (
@@ -35,9 +34,8 @@ WITH dependency_tree (schema_name, table_name, level, path) AS (
       AND r.REFTABNAME = dt.table_name
       AND (r.REFTABSCHEMA <> child.TABSCHEMA OR r.REFTABNAME <> child.TABNAME)
       AND child.TYPE = 'T'
-      AND child.TABSCHEMA NOT LIKE 'SYS%'
-      AND child.TABSCHEMA NOT LIKE 'NULLID%'
-      AND child.TABSCHEMA NOT LIKE 'SQLJ%'
+      AND RTRIM(child.TABSCHEMA) NOT LIKE 'SYS%'
+      AND RTRIM(child.TABSCHEMA) NOT IN ('NULLID', 'SQLJ')
       AND child.TABSCHEMA = COALESCE(CAST(:schema_name AS VARCHAR(128)), CURRENT SCHEMA)
       AND (CAST(:table_name AS VARCHAR(128)) IS NULL OR child.TABNAME = :table_name)
       AND LOCATE('/' || RTRIM(child.TABSCHEMA) || '.' || RTRIM(child.TABNAME) || '/', dt.path) = 0
@@ -69,9 +67,8 @@ SELECT
     t.CARD AS estimated_row_count,
     t.REMARKS AS table_comment
 FROM SYSCAT.TABLES t
-WHERE t.TABSCHEMA NOT LIKE 'SYS%'
-  AND t.TABSCHEMA NOT LIKE 'NULLID%'
-  AND t.TABSCHEMA NOT LIKE 'SQLJ%'
+WHERE RTRIM(t.TABSCHEMA) NOT LIKE 'SYS%'
+  AND RTRIM(t.TABSCHEMA) NOT IN ('NULLID', 'SQLJ')
   AND t.TABSCHEMA = COALESCE(CAST(:schema_name AS VARCHAR(128)), CURRENT SCHEMA)
   AND (CAST(:table_name AS VARCHAR(128)) IS NULL OR t.TABNAME = :table_name)
 ORDER BY t.TABSCHEMA, t.TABNAME;

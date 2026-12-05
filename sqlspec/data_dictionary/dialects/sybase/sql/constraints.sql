@@ -36,7 +36,8 @@ FROM dbo.sysindexes i
 JOIN dbo.sysobjects o ON i.id = o.id
 JOIN dbo.sysusers u ON o.uid = u.uid
 WHERE o.type = 'U'
-  AND ((i.status & 2048) = 2048 OR (i.status & 2) = 2)
+  AND i.indid BETWEEN 1 AND 250
+  AND ((COALESCE(i.status, 0) & 2048) = 2048 OR (COALESCE(i.status2, 0) & 2) = 2)
   AND u.name = COALESCE(:schema_name, USER_NAME())
   AND (:table_name IS NULL OR o.name = :table_name)
 ORDER BY schema_name, table_name, constraint_name, _definition_number, _definition_colid2, _definition_colid;
@@ -79,7 +80,8 @@ FROM dbo.sysindexes i
 JOIN dbo.sysobjects o ON i.id = o.id
 JOIN dbo.sysusers u ON o.uid = u.uid
 WHERE o.type = 'U'
-  AND ((i.status & 2048) = 2048 OR (i.status & 2) = 2)
+  AND i.indid BETWEEN 1 AND 250
+  AND ((COALESCE(i.status, 0) & 2048) = 2048 OR (COALESCE(i.status2, 0) & 2) = 2)
   AND u.name = COALESCE(:schema_name, USER_NAME())
   AND o.name = :table_name
 ORDER BY schema_name, table_name, constraint_name, _definition_number, _definition_colid2, _definition_colid;

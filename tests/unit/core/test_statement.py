@@ -2173,6 +2173,14 @@ def test_sql_order_by_positional_direction_works_when_parsing_disabled() -> None
 
 
 @pytest.mark.parametrize("enable_parsing", [True, False])
+def test_sql_order_by_keeps_inline_ascending_direction(enable_parsing: bool) -> None:
+    """An inline ASC is kept as an explicit direction with and without parsing."""
+    config = StatementConfig(parameter_config=DEFAULT_PARAMETER_CONFIG, enable_parsing=enable_parsing)
+    stmt = SQL("SELECT id, name FROM users", statement_config=config).order_by("name ASC", desc=True)
+    assert stmt.sql.endswith("ORDER BY name ASC")
+
+
+@pytest.mark.parametrize("enable_parsing", [True, False])
 @pytest.mark.parametrize(
     ("bad_args", "bad_kwargs"),
     [
@@ -2181,8 +2189,13 @@ def test_sql_order_by_positional_direction_works_when_parsing_disabled() -> None
         pytest.param(("nulls last",), {}, id="leading-nulls-last"),
         pytest.param(("name", "desc", "asc"), {}, id="conflicting-dir"),
         pytest.param(("name DESC", "asc"), {}, id="conflicting-inline-dir"),
+        pytest.param(("name ASC", "desc"), {}, id="conflicting-inline-asc"),
         pytest.param((("name", "bogus"),), {}, id="invalid-tuple-dir"),
+        pytest.param((("name", 5),), {}, id="non-string-tuple-dir"),
         pytest.param(("name",), {"nulls": "middle"}, id="invalid-nulls-kwarg"),
+        pytest.param(("name",), {"nulls": 5}, id="non-string-nulls-kwarg"),
+        pytest.param((42,), {}, id="non-expression-item"),
+        pytest.param((["name", "desc"],), {}, id="list-item"),
     ],
 )
 def test_sql_order_by_rejects_invalid_modifiers(

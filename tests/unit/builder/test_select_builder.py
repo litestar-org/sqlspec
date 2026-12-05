@@ -736,6 +736,10 @@ def test_select_order_by_respects_builder_dialect_for_quoted_direction_names(
         pytest.param((("u.name",),), {}, id="single-element-tuple"),
         pytest.param((("u.name", "desc nulls first", "last"),), {}, id="conflicting-tuple-nulls"),
         pytest.param(("u.name",), {"nulls": "middle"}, id="invalid-nulls-kwarg"),
+        pytest.param(("u.name",), {"nulls": 5}, id="non-string-nulls-kwarg"),
+        pytest.param((("u.name", 5),), {}, id="non-string-tuple-direction"),
+        pytest.param((["u.name", "desc"],), {}, id="list-item"),
+        pytest.param((("u.name", "desc"), ["u.id"]), {}, id="list-item-after-tuple"),
     ],
 )
 def test_select_order_by_rejects_invalid_modifiers_without_mutating_builder(
@@ -760,43 +764,64 @@ def test_select_order_by_does_not_mutate_caller_ordered_expression() -> None:
 
 
 @pytest.mark.parametrize(
-    ("window_expr", "expected_order"),
+    ("window_expr", "expected_sql"),
     [
         pytest.param(
             sql.row_number_.partition_by("dept").order_by("salary", "desc").as_("rn"),
-            "ORDER BY salary DESC",
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn",
             id="window-builder-positional-desc",
         ),
         pytest.param(
             sql.row_number_.partition_by("dept").order_by("salary", "desc nulls last").as_("rn"),
-            "ORDER BY salary DESC NULLS LAST",
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC NULLS LAST) AS rn",
             id="window-builder-positional-desc-nulls",
         ),
         pytest.param(
             sql.row_number_.partition_by("dept").order_by(("salary", "desc"), ("id", "asc")).as_("rn"),
-            "ORDER BY salary DESC, id ASC",
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id ASC) AS rn",
             id="window-builder-tuples",
         ),
         pytest.param(
             sql.row_number(partition_by="dept", order_by=("salary", "desc")).as_("rn"),
-            "ORDER BY salary DESC",
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn",
             id="factory-tuple-order",
         ),
         pytest.param(
             sql.sum_over("amount", partition_by="dept", order_by=["created_at", "desc", "id", "asc"]).as_("running"),
-            "ORDER BY created_at DESC, id ASC",
+            "SUM(amount) OVER (PARTITION BY dept ORDER BY created_at DESC, id ASC) AS running",
             id="factory-list-positional-pairs",
+        ),
+        pytest.param(
+            sql.row_number(partition_by="dept", order_by="salary").as_("rn"),
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary) AS rn",
+            id="factory-bare-column",
+        ),
+        pytest.param(
+            sql.row_number(order_by="LOWER(name) DESC").as_("rn"),
+            "ROW_NUMBER() OVER (ORDER BY LOWER(name) DESC) AS rn",
+            id="factory-expression-string",
         ),
     ],
 )
-def test_window_order_by_supports_dx_ordering_forms(window_expr: Any, expected_order: str) -> None:
-    """Window builder and factory order_by accept trailing modifiers, inline strings, and tuples."""
-    rendered = (
-        window_expr.sql(dialect="postgres")
-        if hasattr(window_expr, "sql")
-        else window_expr.expression.sql(dialect="postgres")
-    )
-    assert expected_order in rendered
+def test_window_order_by_supports_dx_ordering_forms(window_expr: Any, expected_sql: str) -> None:
+    """Window builder and factory order_by accept trailing modifiers, inline strings, tuples, and expressions."""
+    assert window_expr.sql(dialect="postgres") == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("order_by", "expected_order"),
+    [
+        pytest.param(sql.c("a-b"), 'ORDER BY "t"."a-b"', id="column-object"),
+        pytest.param('"a-b" desc', 'ORDER BY "t"."a-b" DESC', id="quoted-identifier-string"),
+        pytest.param("a-b", 'ORDER BY "t"."a" - "t"."b"', id="unquoted-string-is-an-expression"),
+    ],
+)
+def test_window_order_by_strings_are_expressions_and_column_objects_are_identifiers(
+    order_by: Any, expected_order: str
+) -> None:
+    """Window order_by strings parse as SQL expressions; sql.c() and quoted names stay single identifiers."""
+    built = sql.select(sql.row_number(order_by=order_by).as_("rn")).from_("t").build()
+    assert _normalized_sql(built) == f'SELECT ROW_NUMBER() OVER ({expected_order}) AS "rn" FROM "t" AS "t"'
 
 
 @pytest.mark.parametrize(
@@ -805,6 +830,9 @@ def test_window_order_by_supports_dx_ordering_forms(window_expr: Any, expected_o
         pytest.param(lambda: sql.row_number_.order_by("desc"), id="window-builder-leading-desc"),
         pytest.param(lambda: sql.row_number(order_by="asc"), id="factory-leading-asc"),
         pytest.param(lambda: sql.sum_over("amount", order_by=["salary", "desc", "asc"]), id="factory-conflicting-dir"),
+        pytest.param(lambda: sql.row_number(order_by="(SELECT 1)"), id="factory-subquery"),
+        pytest.param(lambda: sql.row_number(order_by="id; DROP TABLE t"), id="factory-statement-separator"),
+        pytest.param(lambda: sql.row_number(order_by=[["salary", "desc"]]), id="factory-nested-list"),
     ],
 )
 def test_window_order_by_rejects_invalid_modifiers(bad_call: Any) -> None:

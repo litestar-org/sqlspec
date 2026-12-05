@@ -16,7 +16,7 @@ from sqlspec.core import SQL, ArrowResult, OperationType, SQLResult, StackResult
 from sqlspec.core.result import build_arrow_result_from_reader
 from sqlspec.exceptions import MultipleResultsFoundError
 from sqlspec.typing import PYARROW_INSTALLED
-from sqlspec.utils.arrow_helpers import coerce_arrow_table
+from sqlspec.utils.arrow_helpers import coerce_arrow_batches, coerce_arrow_table
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -1209,3 +1209,100 @@ def test_arrow_result_async_generator_rejects_sync_table_materialization() -> No
     res = create_arrow_result(SQL("SELECT 1"), _async_batches())
     with pytest.raises(TypeError, match="Async Arrow batch sources"):
         len(res)
+
+
+_SINGLE_PASS_ROWS = [{"id": 1}, {"id": 2}, {"id": 3}]
+
+
+def _single_pass_payload(kind: str) -> Any:
+    batches = pa.Table.from_pylist(_SINGLE_PASS_ROWS).to_batches(max_chunksize=2)
+    payloads: dict[str, Any] = {
+        "reader": pa.RecordBatchReader.from_batches(batches[0].schema, batches),
+        "batch_generator": (batch for batch in batches),
+    }
+    return payloads[kind]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+@pytest.mark.parametrize("payload_kind", ["reader", "batch_generator"])
+def test_arrow_result_get_data_returns_all_rows_after_row_helper(payload_kind: str) -> None:
+    """get_data() hands out the materialized rows after a row helper drained a single-pass payload."""
+    res = create_arrow_result(SQL("SELECT 1"), _single_pass_payload(payload_kind))
+
+    assert len(res) == 3
+    first = res.get_data()
+    second = res.get_data()
+
+    assert isinstance(first, pa.RecordBatchReader)
+    assert first is not second
+    assert first.read_all().to_pylist() == _SINGLE_PASS_ROWS
+    assert second.read_all().to_pylist() == _SINGLE_PASS_ROWS
+    assert pa.Table.from_batches(list(coerce_arrow_batches(res)[1])).to_pylist() == _SINGLE_PASS_ROWS
+    assert res.to_dict() == _SINGLE_PASS_ROWS
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+@pytest.mark.parametrize("payload_kind", ["reader", "batch_generator"])
+@pytest.mark.parametrize(
+    "hand_out",
+    [
+        pytest.param(lambda res, _: res.get_data(), id="get-data"),
+        pytest.param(lambda res, _: list(coerce_arrow_batches(res)[1]), id="coerce-arrow-batches"),
+        pytest.param(lambda res, _: coerce_arrow_table(res), id="coerce-arrow-table"),
+        pytest.param(
+            lambda res, tmp_path: res.write_to_storage_sync(tmp_path / "out.parquet", format_hint="parquet"),
+            id="write-to-storage-sync",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "row_helper",
+    [
+        pytest.param(len, id="len"),
+        pytest.param(list, id="iter"),
+        pytest.param(lambda res: res.num_rows, id="num-rows"),
+        pytest.param(lambda res: res.column_names, id="column-names"),
+        pytest.param(lambda res: res.to_dict(), id="to-dict"),
+    ],
+)
+def test_arrow_result_row_helpers_raise_after_single_pass_payload_is_handed_out(
+    tmp_path: Path, payload_kind: str, hand_out: Any, row_helper: Any
+) -> None:
+    """Row helpers raise instead of reporting zero rows once a single-pass payload left the result."""
+    res = create_arrow_result(SQL("SELECT 1"), _single_pass_payload(payload_kind))
+
+    hand_out(res, tmp_path)
+
+    with pytest.raises(ValueError, match="already handed out"):
+        row_helper(res)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+async def test_arrow_result_row_helpers_raise_after_async_storage_write(tmp_path: Path) -> None:
+    """An async storage write that streamed a reader payload leaves row helpers raising, not empty."""
+    import pyarrow.parquet as pq
+
+    res = create_arrow_result(SQL("SELECT 1"), _single_pass_payload("reader"))
+    destination = tmp_path / "streamed.parquet"
+
+    await res.write_to_storage_async(destination, format_hint="parquet")
+
+    assert pq.read_table(destination).to_pylist() == _SINGLE_PASS_ROWS
+    with pytest.raises(ValueError, match="already handed out"):
+        len(res)
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
+@pytest.mark.parametrize("return_format", ["table", "batch", "batches"])
+def test_arrow_result_get_data_keeps_re_readable_payload_identity(return_format: str) -> None:
+    """Table, batch, and batch-list payloads stay the same object across get_data() and row helpers."""
+    batch = pa.record_batch({"id": [1, 2, 3]})
+    payloads: dict[str, Any] = {"table": pa.Table.from_batches([batch]), "batch": batch, "batches": [batch]}
+    payload = payloads[return_format]
+    res = create_arrow_result(SQL("SELECT 1"), payload)
+
+    assert res.get_data() is payload
+    assert len(res) == 3
+    assert res.get_data() is payload
+    assert res.to_dict() == _SINGLE_PASS_ROWS

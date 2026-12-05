@@ -9,6 +9,7 @@ WITH pk_cols AS (
       ON idx.object_id = idx_col.object_id
      AND idx.index_id = idx_col.index_id
     WHERE idx.is_primary_key = 1
+      AND idx_col.is_included_column = 0
 ),
 unique_cols AS (
     SELECT DISTINCT
@@ -19,6 +20,7 @@ unique_cols AS (
       ON idx.object_id = idx_col.object_id
      AND idx.index_id = idx_col.index_id
     WHERE idx.is_unique = 1
+      AND idx_col.is_included_column = 0
 )
 SELECT
     s.name AS schema_name,
@@ -56,6 +58,7 @@ LEFT JOIN sys.identity_columns AS ic ON c.object_id = ic.object_id AND c.column_
 LEFT JOIN pk_cols ON pk_cols.object_id = tab.object_id AND pk_cols.column_id = c.column_id
 LEFT JOIN unique_cols ON unique_cols.object_id = tab.object_id AND unique_cols.column_id = c.column_id
 WHERE (:schema_name IS NULL OR s.name = :schema_name)
+  AND tab.is_ms_shipped = 0
 ORDER BY s.name, tab.name, c.column_id;
 
 -- name: by_table
@@ -69,6 +72,7 @@ WITH pk_cols AS (
       ON idx.object_id = idx_col.object_id
      AND idx.index_id = idx_col.index_id
     WHERE idx.is_primary_key = 1
+      AND idx_col.is_included_column = 0
 ),
 unique_cols AS (
     SELECT DISTINCT
@@ -79,6 +83,7 @@ unique_cols AS (
       ON idx.object_id = idx_col.object_id
      AND idx.index_id = idx_col.index_id
     WHERE idx.is_unique = 1
+      AND idx_col.is_included_column = 0
 )
 SELECT
     s.name AS schema_name,
@@ -117,4 +122,5 @@ LEFT JOIN pk_cols ON pk_cols.object_id = tab.object_id AND pk_cols.column_id = c
 LEFT JOIN unique_cols ON unique_cols.object_id = tab.object_id AND unique_cols.column_id = c.column_id
 WHERE s.name = COALESCE(:schema_name, SCHEMA_NAME())
   AND tab.name = :table_name
+  AND tab.is_ms_shipped = 0
 ORDER BY c.column_id;

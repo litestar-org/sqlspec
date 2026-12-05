@@ -6,7 +6,7 @@ WITH RECURSIVE dependency_tree AS (
         0 AS level,
         CAST(table_name AS CHAR(4000)) AS path
     FROM information_schema.tables AS root_table
-    WHERE root_table.table_type = 'BASE TABLE'
+    WHERE root_table.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED')
       AND root_table.table_schema = COALESCE(:schema_name, DATABASE())
       AND NOT EXISTS (
           SELECT 1

@@ -21,6 +21,16 @@ from sqlspec.core._ordering import (
 from sqlspec.core.hashing import hash_expression
 
 DIALECTS = ["postgres", "mysql", "oracle", "tsql", "sqlite", "duckdb"]
+EXPLICIT_DESC_NULLS_FIRST_SQL = [
+    ("postgres", "id DESC NULLS FIRST"),
+    ("oracle", "id DESC"),
+    ("snowflake", "id DESC"),
+    ("sqlite", "id DESC NULLS FIRST"),
+    ("duckdb", "id DESC NULLS FIRST"),
+    ("bigquery", "id DESC NULLS FIRST"),
+    ("mysql", "CASE WHEN id IS NULL THEN 1 ELSE 0 END DESC, id DESC"),
+    ("tsql", "CASE WHEN id IS NULL THEN 1 ELSE 0 END DESC, id DESC"),
+]
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
@@ -29,19 +39,7 @@ def test_ordered_emits_no_null_placement(dialect: str, desc: bool | None, suffix
     assert ordered(exp.column("id"), desc=desc).sql(dialect=dialect) == "id" + suffix
 
 
-@pytest.mark.parametrize(
-    ("dialect", "expected"),
-    [
-        ("postgres", "id DESC NULLS FIRST"),
-        ("oracle", "id DESC"),
-        ("snowflake", "id DESC"),
-        ("sqlite", "id DESC NULLS FIRST"),
-        ("duckdb", "id DESC NULLS FIRST"),
-        ("bigquery", "id DESC NULLS FIRST"),
-        ("mysql", "CASE WHEN id IS NULL THEN 1 ELSE 0 END DESC, id DESC"),
-        ("tsql", "CASE WHEN id IS NULL THEN 1 ELSE 0 END DESC, id DESC"),
-    ],
-)
+@pytest.mark.parametrize(("dialect", "expected"), EXPLICIT_DESC_NULLS_FIRST_SQL)
 def test_ordered_explicit_nulls(dialect: str, expected: str) -> None:
     assert ordered(exp.column("id"), desc=True, nulls="first").sql(dialect=dialect) == expected
 
@@ -275,11 +273,37 @@ def test_parse_order_tuple_modifiers(
     assert parse_order_tuple_modifiers(modifiers) == expected
 
 
-@pytest.mark.parametrize("dialect", DIALECTS)
-def test_apply_order_modifier_and_direction_nulls_cross_dialect(dialect: str) -> None:
-    """Positional and keyword NULLS placement match explicit ordered() rendering per dialect."""
-    expected = ordered(exp.column("id"), desc=True, nulls="first").sql(dialect=dialect)
+@pytest.mark.parametrize(("dialect", "expected"), EXPLICIT_DESC_NULLS_FIRST_SQL)
+def test_apply_order_modifier_and_direction_nulls_cross_dialect(dialect: str, expected: str) -> None:
+    """Positional and keyword NULLS placement render the literal per-dialect ordering SQL."""
     via_modifier = apply_order_modifier(ordered(exp.column("id")), desc=True, nulls="first")
     via_direction = apply_direction(ordered(exp.column("id")), True, "first")
     assert via_modifier.sql(dialect=dialect) == expected
     assert via_direction.sql(dialect=dialect) == expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [({"desc": False}, "already specifies a sort direction"), ({"nulls": "last"}, "already specifies NULL placement")],
+)
+def test_apply_order_modifier_rejects_conflicts_before_mutating(kwargs: dict[str, object], message: str) -> None:
+    """A conflicting modifier raises and leaves the caller-owned ordering node unchanged."""
+    item = ordered(exp.column("id"), desc=True, nulls="first")
+    before = item.sql(dialect="postgres")
+    with pytest.raises(ValueError, match=message):
+        apply_order_modifier(item, **kwargs)  # type: ignore[arg-type]
+    assert item.sql(dialect="postgres") == before
+
+
+@pytest.mark.parametrize("value", [5, True, ("first",)])
+def test_parse_nulls_placement_rejects_non_string(value: object) -> None:
+    """Non-string NULLS placement values raise TypeError."""
+    with pytest.raises(TypeError, match="Invalid NULLS placement"):
+        parse_nulls_placement(value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("modifiers", [(5,), (5, "last"), ("desc", 5)])
+def test_parse_order_tuple_modifiers_rejects_non_string(modifiers: tuple[object, ...]) -> None:
+    """Non-string direction or NULLS tuple modifiers raise TypeError."""
+    with pytest.raises(TypeError, match="Invalid"):
+        parse_order_tuple_modifiers(modifiers)

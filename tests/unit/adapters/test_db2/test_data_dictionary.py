@@ -504,6 +504,18 @@ def test_all_authored_db2_dialect_queries_are_wired() -> None:
     assert dictionary.get_query("tables", "by_schema") is not None
     assert dictionary.get_query("tables", "all_by_schema") is not None
     assert dictionary.get_query("schemas", "by_schema") is not None
+    fk_by_schema = str(dictionary.get_query("foreign_keys", "by_schema"))
+    fk_by_table = str(dictionary.get_query("foreign_keys", "by_table"))
+    assert "r.TABNAME = k.TABNAME" in fk_by_schema
+    assert "r.REFTABNAME = refk.TABNAME" in fk_by_schema
+    assert "r.TABNAME = k.TABNAME" in fk_by_table
+    assert "r.REFTABNAME = refk.TABNAME" in fk_by_table
+    cols_by_schema = str(dictionary.get_query("columns", "by_schema"))
+    cols_by_table = str(dictionary.get_query("columns", "by_table"))
+    assert "SYSCAT.INDEXCOLUSE" in cols_by_schema
+    assert "SUBSTR(COLNAMES" not in cols_by_schema
+    assert "SYSCAT.INDEXCOLUSE" in cols_by_table
+    assert "SUBSTR(COLNAMES" not in cols_by_table
 
 
 @pytest.mark.parametrize(

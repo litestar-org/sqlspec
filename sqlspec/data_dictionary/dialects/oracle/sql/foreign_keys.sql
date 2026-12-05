@@ -11,12 +11,14 @@ SELECT
 FROM all_constraints c
 JOIN all_cons_columns cc
   ON c.owner = cc.owner
+  AND c.table_name = cc.table_name
   AND c.constraint_name = cc.constraint_name
 JOIN all_constraints r
   ON c.r_owner = r.owner
   AND c.r_constraint_name = r.constraint_name
 JOIN all_cons_columns rcc
   ON r.owner = rcc.owner
+  AND r.table_name = rcc.table_name
   AND r.constraint_name = rcc.constraint_name
   AND cc.position = rcc.position
 WHERE c.constraint_type = 'R'
@@ -36,12 +38,14 @@ SELECT
 FROM all_constraints c
 JOIN all_cons_columns cc
   ON c.owner = cc.owner
+  AND c.table_name = cc.table_name
   AND c.constraint_name = cc.constraint_name
 JOIN all_constraints r
   ON c.r_owner = r.owner
   AND c.r_constraint_name = r.constraint_name
 JOIN all_cons_columns rcc
   ON r.owner = rcc.owner
+  AND r.table_name = rcc.table_name
   AND r.constraint_name = rcc.constraint_name
   AND cc.position = rcc.position
 WHERE c.constraint_type = 'R'

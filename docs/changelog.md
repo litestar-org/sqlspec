@@ -7,6 +7,25 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.74.4 - Arrow reader result consistency, ORDER BY parsing fixes, and dependency updates
+
+**Fixed:**
+
+* Return a new `pyarrow.RecordBatchReader` over the materialized rows from `ArrowResult.get_data()` once a row helper (`len()`, `iter()`, `column_names`, `num_rows`, `num_columns`, `to_dict()`, `to_pandas()`, `to_polars()`) has read a reader, C stream, or batch-iterator payload, so `load_from_arrow()`, `coerce_arrow_table()`, and `coerce_arrow_batches()` receive every row instead of the drained stream. Raise `ValueError` from the row helpers after `get_data()`, `coerce_arrow_table()`, `coerce_arrow_batches()`, or `write_to_storage_*()` has handed the live stream out, instead of reporting zero rows. Table, `RecordBatch`, and batch-list payloads are unchanged.
+* Raise `SQLParsingError` from `SQL.order_by()` for items that are not strings, tuples, or SQLGlot expressions, and keep an inline `ASC` as an explicit direction when `enable_parsing=False` so a conflicting trailing modifier is rejected in both parsing modes.
+* Raise `SQLBuilderError` from `OrderByClauseMixin.order_by()` and `WindowFunctionBuilder.order_by()` when a list is passed as a single ordering item, instead of sorting by an array literal.
+* Parse dialect functions that are called without parentheses (`SYSDATE`, `SYSTIMESTAMP`, `CURRENT_SCHEMA`, `CURRENT_CATALOG`, `CURRENT_DATE_UTC`, `CURRENT_DATETIME`, `CURRENT_PATH`, `CURRENT_USER_ID`, `SYSTEM_USER`, `CURDATE`, `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`) as functions in `parse_column_expression()` and `parse_order_expression()`, so `sql.select("sysdate", dialect="oracle")` and `order_by("sysdate desc")` no longer render a table-qualified column.
+* Import `NullsPlacement` at runtime in `sqlspec.core.statement`, `sqlspec.builder._select`, and `sqlspec.builder._parsing_utils` so `typing.get_type_hints()` resolves `SQL.order_by()`, `OrderByClauseMixin.order_by()`, and `WindowFunctionBuilder.order_by()`.
+* Fix dialect data-dictionary catalog queries across Db2 (`TABNAME` join keys on `SYSCAT.KEYCOLUSE`, `SYSCAT.INDEXCOLUSE` for single-column unique detection, `RTRIM` system-schema checks), PostgreSQL and CockroachDB (`pg_depend.classid` filters and deduplicated extension-ownership CTEs, `prokind = 'a'` guard on `pg_get_functiondef()`, partitioned tables in `indexes/by_table`, derived joins instead of scalar subqueries), SQL Server (`is_included_column = 0` on primary/unique column flags, `is_ms_shipped = 0` on table/column/constraint/index listings, pre-grouped `STRING_AGG` CTEs instead of `FOR XML PATH` scalar subqueries), Sybase ASE (declarative unique constraints via `status2 & 2`, `indid BETWEEN 1 AND 250`, excluding `status2 & 8` virtual indexes), Oracle (`table_owner` index filtering, `ON OVERFLOW TRUNCATE` on `LISTAGG`, `table_name` join keys on `all_cons_columns`, excluding recycle-bin `BIN$%` and `SYS_PLSQL_%` entries), and MySQL/MariaDB (`SYSTEM VERSIONED` tables in MariaDB, functional index `expression` fallback in MySQL, `rc.table_name = tc.table_name` on `referential_constraints`, excluding built-in system schemas when `:schema_name` is omitted).
+
+**Changed:**
+
+* Build bare column identifiers (`"name"`, `"users.name"`) in `parse_order_expression()` without invoking the SQLGlot parser. Window `order_by="column"` arguments return to their pre-v0.74.3 construction cost, `order_by("column")` on a `Select` is faster, and reserved-word column names such as `key` sort the same way with and without a direction.
+* Read `ArrowResult` sources in `coerce_arrow_table()` and `coerce_arrow_batches()` through `get_data()` only.
+* Require `sqlglot>=30.38.0` (and `sqlglot[c]>=30.38.0` for the `mypyc` extra).
+* Upgrade locked dependencies (`sqlglot` 30.38.0, `msgspec` 0.23.0, `duckdb` 2.0.1, `oracledb` 26.2.0, `mssql-python` 1.19.0, `google-adk` 2.16.0, `google-genai` 3.6.1, `polars` 2.2.0, `filelock` 4.3.2, `zizmor` 1.33.1, and companion packages).
+* Document that ordering strings on `.order_by(...)` and window `order_by=` arguments are SQL expressions, with `sql.c(...)` or a quoted identifier for column names that are not plain identifiers, and document the single-read behavior of `return_format="reader"` results in `docs/learn/arrow-and-storage.md`.
+
 ### v0.74.3 - Query builder ordering ergonomics, Arrow return-format coercion, and Oracle Merge fixes
 
 **Added:**
