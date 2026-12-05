@@ -17,6 +17,13 @@ ref_cols AS (
     CROSS JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS keys(attnum, ord)
     JOIN pg_catalog.pg_attribute att ON att.attrelid = con.confrelid AND att.attnum = keys.attnum
     GROUP BY con.oid
+),
+ext_deps AS (
+    SELECT DISTINCT
+        objid
+    FROM pg_catalog.pg_depend
+    WHERE classid = 'pg_catalog.pg_constraint'::regclass
+      AND deptype = 'e'
 )
 SELECT
     current_database()::text AS constraint_catalog,
@@ -39,13 +46,13 @@ SELECT
     COALESCE(rc.referenced_columns, ARRAY[]::text[]) AS referenced_columns,
     con.condeferrable AS is_deferrable,
     con.condeferred AS initially_deferred,
-    dep.refobjid IS NOT NULL AS is_extension_owned
+    dep.objid IS NOT NULL AS is_extension_owned
 FROM pg_catalog.pg_constraint con
 JOIN pg_catalog.pg_namespace n ON n.oid = con.connamespace
 LEFT JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
 LEFT JOIN pg_catalog.pg_class ref ON ref.oid = con.confrelid
 LEFT JOIN pg_catalog.pg_namespace ref_ns ON ref_ns.oid = ref.relnamespace
-LEFT JOIN pg_catalog.pg_depend dep ON dep.objid = con.oid AND dep.deptype = 'e'
+LEFT JOIN ext_deps dep ON dep.objid = con.oid
 LEFT JOIN con_cols cc ON cc.con_oid = con.oid
 LEFT JOIN ref_cols rc ON rc.con_oid = con.oid
 WHERE n.nspname = :schema_name

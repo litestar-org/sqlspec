@@ -196,8 +196,18 @@ def test_mssql_column_and_index_query_shapes_cover_sql_server_specific_metadata(
         "type_desc",
         "sys.data_spaces",
         "sys.partition_schemes",
+        "STRING_AGG",
+        "is_ms_shipped = 0",
     ):
         assert required_fragment in indexes_text
+    assert "FOR XML" not in indexes_text
+    assert "is_included_column = 0" in columns_text
+    assert "is_ms_shipped = 0" in columns_text
+
+    constraints_text = loader.get_domain_query_text("mssql", "constraints", "by_schema") or ""
+    assert "STRING_AGG" in constraints_text
+    assert "FOR XML" not in constraints_text
+    assert "is_ms_shipped = 0" in constraints_text
 
 
 @pytest.mark.parametrize(

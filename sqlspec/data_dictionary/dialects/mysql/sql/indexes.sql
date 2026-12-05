@@ -8,7 +8,7 @@ SELECT
     index_name = 'PRIMARY' AS is_primary,
     index_type,
     is_visible,
-    GROUP_CONCAT(column_name ORDER BY seq_in_index) AS columns,
+    GROUP_CONCAT(COALESCE(column_name, expression) ORDER BY seq_in_index) AS columns,
     GROUP_CONCAT(sub_part ORDER BY seq_in_index) AS prefix_lengths,
     GROUP_CONCAT(collation ORDER BY seq_in_index) AS column_orders,
     index_comment
@@ -25,7 +25,7 @@ SELECT
     s.table_name AS table_name,
     CASE WHEN s.non_unique = 0 THEN 1 ELSE 0 END AS is_unique,
     CASE WHEN s.index_name = 'PRIMARY' THEN 1 ELSE 0 END AS is_primary,
-    GROUP_CONCAT(s.column_name ORDER BY s.seq_in_index) AS columns
+    GROUP_CONCAT(COALESCE(s.column_name, s.expression) ORDER BY s.seq_in_index) AS columns
 FROM information_schema.statistics s
 WHERE s.table_schema = COALESCE(:schema_name, DATABASE())
   AND s.table_name = :table_name

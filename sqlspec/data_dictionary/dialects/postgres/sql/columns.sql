@@ -1,16 +1,20 @@
 -- name: by_schema
 -- dialect: postgres
-WITH target_schema AS (
+WITH resolved_table_schema AS (
+    SELECT rn.nspname::text AS schema_name
+    FROM pg_catalog.pg_class rc
+    JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+    WHERE rc.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(:table_name::text))
+    LIMIT 1
+),
+target_schema AS (
     SELECT COALESCE(
         :schema_name::text,
-        (
-            SELECT rn.nspname::text
-            FROM pg_catalog.pg_class rc
-            JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
-            WHERE rc.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(:table_name::text))
-        ),
+        rts.schema_name,
         current_schema()
     ) AS schema_name
+    FROM (SELECT 1) AS _one
+    LEFT JOIN resolved_table_schema AS rts ON TRUE
 ),
 table_constraints AS (
     SELECT
@@ -66,17 +70,21 @@ ORDER BY n.nspname, c.relname, a.attnum;
 
 -- name: by_table
 -- dialect: postgres
-WITH target_schema AS (
+WITH resolved_table_schema AS (
+    SELECT rn.nspname::text AS schema_name
+    FROM pg_catalog.pg_class rc
+    JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+    WHERE rc.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(:table_name::text))
+    LIMIT 1
+),
+target_schema AS (
     SELECT COALESCE(
         :schema_name::text,
-        (
-            SELECT rn.nspname::text
-            FROM pg_catalog.pg_class rc
-            JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
-            WHERE rc.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(:table_name::text))
-        ),
+        rts.schema_name,
         current_schema()
     ) AS schema_name
+    FROM (SELECT 1) AS _one
+    LEFT JOIN resolved_table_schema AS rts ON TRUE
 ),
 table_constraints AS (
     SELECT

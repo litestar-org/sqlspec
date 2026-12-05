@@ -18,7 +18,8 @@ CROSS JOIN (
     UNION ALL SELECT 13 UNION ALL SELECT 14 UNION ALL SELECT 15 UNION ALL SELECT 16
 ) k
 WHERE o.type = 'U'
-  AND i.indid BETWEEN 1 AND 254
+  AND i.indid BETWEEN 1 AND 250
+  AND (COALESCE(i.status2, 0) & 8) = 0
   AND index_col(u.name + '.' + o.name, i.indid, k.pos) IS NOT NULL
   AND u.name = COALESCE(:schema_name, USER_NAME())
   AND (:table_name IS NULL OR o.name = :table_name)
@@ -44,7 +45,8 @@ CROSS JOIN (
     UNION ALL SELECT 13 UNION ALL SELECT 14 UNION ALL SELECT 15 UNION ALL SELECT 16
 ) k
 WHERE o.type = 'U'
-  AND i.indid BETWEEN 1 AND 254
+  AND i.indid BETWEEN 1 AND 250
+  AND (COALESCE(i.status2, 0) & 8) = 0
   AND index_col(u.name + '.' + o.name, i.indid, k.pos) IS NOT NULL
   AND o.name = :table_name
   AND u.name = COALESCE(:schema_name, USER_NAME())

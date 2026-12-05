@@ -156,7 +156,17 @@ def test_mysql_constraints_include_check_unique_and_fk_sources() -> None:
     assert "information_schema.table_constraints" in query_text.lower()
     assert "information_schema.key_column_usage" in query_text.lower()
     assert "information_schema.referential_constraints" in query_text.lower()
+    assert "rc.table_name = tc.table_name" in query_text.lower()
     assert "information_schema.check_constraints" in query_text.lower()
+
+    mariadb_tables = DataDictionaryLoader().get_domain_query_text("mariadb", "tables", "by_schema") or ""
+    assert "SYSTEM VERSIONED" in mariadb_tables
+
+    mysql_indexes = DataDictionaryLoader().get_domain_query_text("mysql", "indexes", "by_schema") or ""
+    assert "COALESCE(column_name, expression)" in mysql_indexes
+
+    mysql_schemas = DataDictionaryLoader().get_domain_query_text("mysql", "schemas", "list") or ""
+    assert "'performance_schema'" in mysql_schemas
 
 
 def test_mariadb_sequences_not_reported_as_mysql_tables() -> None:

@@ -5,13 +5,16 @@ WITH resolved_table_schema AS (
     FROM pg_catalog.pg_class rc
     JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
     WHERE rc.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(:table_name::text))
+    LIMIT 1
 ),
 target_schema AS (
     SELECT COALESCE(
         :schema_name::text,
-        (SELECT schema_name FROM resolved_table_schema),
+        rts.schema_name,
         current_schema()
     ) AS schema_name
+    FROM (SELECT 1) AS _one
+    LEFT JOIN resolved_table_schema AS rts ON TRUE
 ),
 pk_columns AS (
     SELECT DISTINCT
@@ -87,13 +90,16 @@ WITH resolved_table_schema AS (
     FROM pg_catalog.pg_class rc
     JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
     WHERE rc.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(:table_name::text))
+    LIMIT 1
 ),
 target_schema AS (
     SELECT COALESCE(
         :schema_name::text,
-        (SELECT schema_name FROM resolved_table_schema),
+        rts.schema_name,
         current_schema()
     ) AS schema_name
+    FROM (SELECT 1) AS _one
+    LEFT JOIN resolved_table_schema AS rts ON TRUE
 ),
 pk_columns AS (
     SELECT DISTINCT
