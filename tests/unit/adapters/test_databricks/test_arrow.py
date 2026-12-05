@@ -546,11 +546,62 @@ def test_post_close_arrow_and_storage_operations_raise_improper_configuration(
             driver.select_to_storage("SELECT 1", tmp_path / "closed.parquet")
 
 
-def _storage_features(**overrides: Any) -> dict[str, Any]:
+@pytest.mark.parametrize(
+    "inspect",
+    [
+        pytest.param(lambda result: None, id="untouched"),
+        pytest.param(len, id="len"),
+        pytest.param(lambda result: result.column_names, id="column-names"),
+        pytest.param(lambda result: result.to_dict(), id="to-dict"),
+    ],
+)
+def test_load_from_arrow_loads_every_row_of_an_inspected_reader_result(
+    databricks_connection: DatabricksConnectionFake, inspect: Any
+) -> None:
+    """Inspecting a reader-format Databricks result before loading preserves every row."""
+    databricks_connection.default_result = {
+        "description": [("ID", "INT", None, None, None, None, False), ("NAME", "STRING", None, None, None, None, True)],
+        "arrow_tables": [pa.table({"ID": [1, 2], "NAME": ["alpha", "beta"]}), pa.table({"ID": [3], "NAME": ["gamma"]})],
+    }
+    driver = DatabricksDriver(databricks_connection, driver_features=_storage_features(arrow_import_enabled=True))
+    source = driver.select_to_arrow("SELECT ID, NAME FROM source_tbl", return_format="reader", batch_size=2)
+
+    inspect(source)
+    job = driver.load_from_arrow("main.analytics.inspected_target", source)
+
+    assert job.telemetry["rows_processed"] == 3
+    loaded_rows = [
+        row
+        for sql, params, _kwargs in databricks_connection.calls
+        if "INSERT INTO `main`.`analytics`.`inspected_target`" in sql
+        for row in params
+    ]
+    assert loaded_rows == [(1, "alpha"), (2, "beta"), (3, "gamma")]
+
+
+def test_select_to_arrow_reader_single_pass_get_data_marks_source_consumed(
+    databricks_connection: DatabricksConnectionFake,
+) -> None:
+    """Calling get_data() on a reader result hands out the live stream and blocks later row helpers."""
+    databricks_connection.default_result = {
+        "description": [("ID", "INT", None, None, None, None, False)],
+        "arrow_tables": [pa.table({"ID": [10, 20]})],
+    }
+    driver = DatabricksDriver(databricks_connection)
+    result = driver.select_to_arrow("SELECT ID FROM t", return_format="reader", batch_size=2)
+
+    reader = result.get_data()
+    assert isinstance(reader, pa.RecordBatchReader)
+    assert reader.read_all().to_pylist() == [{"id": 10}, {"id": 20}]
+    with pytest.raises(ValueError, match="already handed out"):
+        result.to_dict()
+
+
+def _storage_features(*, arrow_import_enabled: bool = False, **overrides: Any) -> dict[str, Any]:
     """Build driver_features enabling Arrow and Parquet storage export capabilities."""
     capabilities: dict[str, Any] = {
         "arrow_export_enabled": True,
-        "arrow_import_enabled": False,
+        "arrow_import_enabled": arrow_import_enabled,
         "parquet_export_enabled": True,
         "parquet_import_enabled": False,
         "requires_staging_location": False,

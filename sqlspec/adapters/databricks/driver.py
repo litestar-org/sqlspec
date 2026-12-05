@@ -1009,14 +1009,13 @@ class DatabricksDriver(SyncDriverAdapterBase):
     def _load_from_arrow_physical(
         self,
         table: str,
-        source: Any,
+        arrow_table: Any,
         *,
         batch_size: int = 10_000,
         partitioner: dict[str, object] | None = None,
         overwrite: bool = False,
         telemetry: "StorageTelemetry | None" = None,
     ) -> "StorageBridgeJob":
-        arrow_table = self._coerce_arrow_table(source)
         formatted = format_databricks_identifier(table)
         threshold = int(self.driver_features.get("stage_parquet_threshold_rows", DEFAULT_STAGE_PARQUET_THRESHOLD_ROWS))
         volume_path = self.driver_features.get("staging_volume_path")
