@@ -30,6 +30,7 @@ __all__ = ("ObservabilityRuntime", "compute_sql_hash")
 logger = get_logger("sqlspec.observability.runtime")
 
 _MIN_WALL_CLOCK_EPOCH_S = 1_000_000_000.0
+_SPAN_SQL_MAX_CHARS: Final[int] = 4096
 _CORRELATION_UNSET: Final[Any] = object()
 
 
@@ -553,9 +554,8 @@ class ObservabilityRuntime:
         connection_info: dict[str, Any] = {"sqlspec.statement.hash": sql_hash, "sqlspec.statement.length": len(sql)}
         sql_payload = ""
         if self.config.print_sql:
-            sql_payload = self._redact_sql(sql, resolved_db_system)
-            sql_payload, truncated = _truncate_text(sql_payload, max_chars=4096)
-            if truncated:
+            sql_payload = redacted_sql[:_SPAN_SQL_MAX_CHARS]
+            if len(redacted_sql) > _SPAN_SQL_MAX_CHARS:
                 connection_info["sqlspec.statement.truncated"] = True
 
         return self.span_manager.start_query_span(
@@ -732,9 +732,3 @@ def _sanitize_storage_destination(destination: str) -> str:
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[-1]
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
-
-
-def _truncate_text(value: str, *, max_chars: int) -> tuple[str, bool]:
-    if len(value) <= max_chars:
-        return value, False
-    return value[:max_chars], True
