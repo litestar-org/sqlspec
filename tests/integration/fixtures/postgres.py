@@ -370,17 +370,17 @@ def alloydb_omni_startup_timeout() -> int:
 
 @pytest.fixture(params=("asyncpg", "psycopg-sync", "psycopg-async", "psqlpy"))
 async def alloydb_omni_harness(
-    request: pytest.FixtureRequest, alloydb_omni_18_service: PostgresService
+    request: pytest.FixtureRequest, alloydb_omni_service: PostgresService
 ) -> "AsyncGenerator[AlloydbOmniHarness, None]":
     """Provide session-mode and transaction-pooler-mode configs targeting AlloyDB Omni 18."""
     driver_mode = str(request.param)
     _require_alloydb_driver(driver_mode)
 
     is_async, session_config = _build_alloydb_omni_config(
-        alloydb_omni_18_service, driver_mode, driver_features={"enable_alloydb_columnar": True}
+        alloydb_omni_service, driver_mode, driver_features={"enable_alloydb_columnar": True}
     )
     _, transaction_config = _build_alloydb_omni_config(
-        alloydb_omni_18_service,
+        alloydb_omni_service,
         driver_mode,
         driver_features={"enable_alloydb_columnar": True, "pooler_mode": "transaction"},
     )
@@ -390,7 +390,7 @@ async def alloydb_omni_harness(
         yield AlloydbOmniHarness(
             driver_mode=driver_mode,
             is_async=is_async,
-            service=alloydb_omni_18_service,
+            service=alloydb_omni_service,
             session_config=session_config,
             transaction_config=transaction_config,
             table_name=table_name,
