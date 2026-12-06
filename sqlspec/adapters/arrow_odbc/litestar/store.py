@@ -336,24 +336,7 @@ class _TsqlSessionSql:
                 ON {self._table_name}(expires_at)
                 WHERE expires_at IS NOT NULL;
         END;
-
-        IF NOT EXISTS (
-            SELECT 1
-            FROM sys.tables
-            WHERE name = N'{self._bare_chunk_table}'
-              AND schema_id = SCHEMA_ID(N'{self._schema}')
-        )
-        BEGIN
-            CREATE TABLE {self._chunk_table_name} (
-                session_id NVARCHAR(255) NOT NULL,
-                chunk_index INT NOT NULL,
-                data NVARCHAR(3500) NOT NULL,
-                CONSTRAINT PK_{self._bare_chunk_table} PRIMARY KEY (session_id, chunk_index),
-                CONSTRAINT FK_{self._bare_chunk_table}_session FOREIGN KEY (session_id)
-                    REFERENCES {self._table_name}(session_id) ON DELETE CASCADE
-            );
-        END;
-        """
+{self._chunk_table_ddl()}"""
 
     def schema_targets(self) -> list[SchemaTarget]:
         """Build ordered SchemaTargets for the primary session and chunk tables."""

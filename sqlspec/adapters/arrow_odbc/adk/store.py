@@ -208,7 +208,6 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
             WHERE app_name = ? AND user_id = ? AND id = ?
             """,
             (to_json(state), *self._sql.now_params(), app_name, user_id, session_id),
-            commit=True,
         )
 
     def list_sessions(
@@ -242,7 +241,6 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
         self._execute(
             f"DELETE FROM {self._sql.table_ref(self._session_table)} WHERE app_name = ? AND user_id = ? AND id = ?",
             (app_name, user_id, session_id),
-            commit=True,
         )
 
     def append_event(self, event_record: StoredEvent) -> None:
@@ -354,7 +352,9 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
             raise ValueError(msg)
         if limit == 0:
             return []
-        sql, params = self._events_query(app_name, user_id, session_id, after_timestamp, limit)
+        sql, params = self._sql.events_query(
+            self._events_table, app_name, user_id, session_id, after_timestamp, limit, self._session_table
+        )
         try:
             rows = self._execute_fetchall(sql, params, read=True)
         except SQLSpecError as exc:
@@ -367,40 +367,15 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
 
     def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than ``before``."""
-        count_sql = f"SELECT COUNT(*) AS row_count FROM {self._sql.table_ref(self._events_table)} WHERE timestamp < ?"
-        delete_sql = f"DELETE FROM {self._sql.table_ref(self._events_table)} WHERE timestamp < ?"
-        params: list[Any] = [self._sql.format_datetime(before)]
-        if app_name is not None:
-            count_sql += " AND app_name = ?"
-            delete_sql += " AND app_name = ?"
-            params.append(app_name)
-        return self._count_and_delete(count_sql, delete_sql, tuple(params))
+        return self._delete_before(self._events_table, "timestamp", before, app_name)
 
     def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time is older than ``updated_before``."""
-        count_sql = (
-            f"SELECT COUNT(*) AS row_count FROM {self._sql.table_ref(self._session_table)} WHERE update_time < ?"
-        )
-        delete_sql = f"DELETE FROM {self._sql.table_ref(self._session_table)} WHERE update_time < ?"
-        params: list[Any] = [self._sql.format_datetime(updated_before)]
-        if app_name is not None:
-            count_sql += " AND app_name = ?"
-            delete_sql += " AND app_name = ?"
-            params.append(app_name)
-        return self._count_and_delete(count_sql, delete_sql, tuple(params))
+        return self._delete_before(self._session_table, "update_time", updated_before, app_name)
 
     def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete user state rows whose update_time is older than ``updated_before``."""
-        count_sql = (
-            f"SELECT COUNT(*) AS row_count FROM {self._sql.table_ref(self._user_state_table)} WHERE update_time < ?"
-        )
-        delete_sql = f"DELETE FROM {self._sql.table_ref(self._user_state_table)} WHERE update_time < ?"
-        params: list[Any] = [self._sql.format_datetime(updated_before)]
-        if app_name is not None:
-            count_sql += " AND app_name = ?"
-            delete_sql += " AND app_name = ?"
-            params.append(app_name)
-        return self._count_and_delete(count_sql, delete_sql, tuple(params))
+        return self._delete_before(self._user_state_table, "update_time", updated_before, app_name)
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
@@ -424,12 +399,16 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
 
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state."""
-        self._execute(self._upsert_app_state_sql(), (app_name, to_json(state), *self._sql.now_params()), commit=True)
+        self._execute(
+            self._sql.upsert_state_sql(self._app_state_table, ("app_name",)),
+            (app_name, to_json(state), *self._sql.now_params()),
+        )
 
     def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state."""
         self._execute(
-            self._upsert_user_state_sql(), (app_name, user_id, to_json(state), *self._sql.now_params()), commit=True
+            self._sql.upsert_state_sql(self._user_state_table, ("app_name", "user_id")),
+            (app_name, user_id, to_json(state), *self._sql.now_params()),
         )
 
     def get_metadata(self, key: str) -> "str | None":
@@ -445,7 +424,7 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
 
     def set_metadata(self, key: str, value: str) -> None:
         """Set an ADK metadata value."""
-        self._execute(self._sql.upsert_metadata_sql(self._metadata_table), (key, value), commit=True)
+        self._execute(self._sql.upsert_metadata_sql(self._metadata_table), (key, value))
 
     def _table_ddls(self) -> tuple[tuple[str, str], ...]:
         """Return ordered ADK session-store table names paired with canonical CREATE TABLE DDL."""
@@ -505,12 +484,6 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
             self._sql.drop_table_sql(self._session_table),
         ]
 
-    def _upsert_app_state_sql(self) -> str:
-        return self._sql.upsert_state_sql(self._app_state_table, ("app_name",))
-
-    def _upsert_user_state_sql(self) -> str:
-        return self._sql.upsert_state_sql(self._user_state_table, ("app_name", "user_id"))
-
     def _select_state(self, driver: Any, sql: str, params: "tuple[Any, ...]") -> "dict[str, Any] | None":
         try:
             row = driver.select_one_or_none(sql, params)
@@ -544,17 +517,14 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
         )
         return merged
 
-    def _events_query(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-    ) -> "tuple[str, tuple[Any, ...]]":
-        return self._sql.events_query(
-            self._events_table, app_name, user_id, session_id, after_timestamp, limit, self._session_table
-        )
+    def _delete_before(self, table: str, column: str, cutoff: datetime, app_name: "str | None") -> int:
+        table_ref = self._sql.table_ref(table)
+        where_sql = f"{column} < ?"
+        params: list[Any] = [self._sql.format_datetime(cutoff)]
+        if app_name is not None:
+            where_sql += " AND app_name = ?"
+            params.append(app_name)
+        return _count_and_delete(self._config, self._sql, table_ref, where_sql, tuple(params))
 
     def _execute_fetchone(self, sql: str, params: "tuple[Any, ...]" = ()) -> "dict[str, Any] | None":
         with self._config.provide_session() as driver:
@@ -566,31 +536,9 @@ class ArrowOdbcADKStore(BaseSyncADKStore["ArrowOdbcConfig"]):
         with self._provide_replica_session(primary=not read) as driver:
             return cast("list[dict[str, Any]]", driver.select(sql, params))
 
-    def _execute(self, sql: str, params: "tuple[Any, ...]" = (), *, commit: bool = False) -> int:
-        with self._config.provide_session() as driver:
-            if commit:
-                with _atomic_write(driver):
-                    result = driver.execute(sql, params)
-            else:
-                result = driver.execute(sql, params)
-            return int(result.rows_affected)
-
-    def _select_count(self, sql: str, params: "tuple[Any, ...]" = ()) -> int:
-        with self._config.provide_session() as driver:
-            value = driver.select_value(sql, params)
-        return int(value or 0)
-
-    def _count_and_delete(self, count_sql: str, delete_sql: str, params: "tuple[Any, ...]") -> int:
-        try:
-            with self._config.provide_session() as driver, _atomic_write(driver):
-                value = driver.select_value(count_sql, params)
-                count = int(value or 0)
-                driver.execute(delete_sql, params)
-        except SQLSpecError as exc:
-            if self._sql.is_table_missing(exc):
-                return 0
-            raise
-        return count
+    def _execute(self, sql: str, params: "tuple[Any, ...]" = ()) -> None:
+        with self._config.provide_session() as driver, _atomic_write(driver):
+            driver.execute(sql, params)
 
 
 class ArrowOdbcADKMemoryStore(BaseSyncADKMemoryStore["ArrowOdbcConfig"]):
@@ -717,18 +665,12 @@ class ArrowOdbcADKMemoryStore(BaseSyncADKMemoryStore["ArrowOdbcConfig"]):
         if not self._enabled:
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
-        clauses = ["session_id = ?"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = ?")
-        params.append(app_name)
-        clauses.append("user_id = ?")
-        params.append(user_id)
-        where_sql = " AND ".join(clauses)
-        table_ref = self._sql.table_ref(self._memory_table)
-        return self._count_and_delete(
-            f"SELECT COUNT(*) AS row_count FROM {table_ref} WHERE {where_sql}",
-            f"DELETE FROM {table_ref} WHERE {where_sql}",
-            tuple(params),
+        return _count_and_delete(
+            self._config,
+            self._sql,
+            self._sql.table_ref(self._memory_table),
+            "session_id = ? AND app_name = ? AND user_id = ?",
+            (session_id, app_name, user_id),
         )
 
     def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
@@ -748,11 +690,7 @@ class ArrowOdbcADKMemoryStore(BaseSyncADKMemoryStore["ArrowOdbcConfig"]):
             params.append(scope)
         where_sql = " AND ".join(clauses)
         table_ref = self._sql.table_ref(self._memory_table)
-        return self._count_and_delete(
-            f"SELECT COUNT(*) AS row_count FROM {table_ref} WHERE {where_sql}",
-            f"DELETE FROM {table_ref} WHERE {where_sql}",
-            tuple(params),
-        )
+        return _count_and_delete(self._config, self._sql, table_ref, where_sql, tuple(params))
 
     def _schema_targets(self) -> list[SchemaTarget]:
         """Return ADK memory-store SchemaTarget definitions with Db2 catalog folding when active."""
@@ -778,163 +716,25 @@ class ArrowOdbcADKMemoryStore(BaseSyncADKMemoryStore["ArrowOdbcConfig"]):
         with self._provide_replica_session(primary=not read) as driver:
             return cast("list[dict[str, Any]]", driver.select(sql, params))
 
-    def _execute(self, sql: str, params: "tuple[Any, ...]" = (), *, commit: bool = False) -> int:
-        with self._config.provide_session() as driver:
-            if commit:
-                with _atomic_write(driver):
-                    result = driver.execute(sql, params)
-            else:
-                result = driver.execute(sql, params)
-            return int(result.rows_affected)
 
-    def _select_count(self, sql: str, params: "tuple[Any, ...]" = ()) -> int:
-        with self._config.provide_session() as driver:
-            value = driver.select_value(sql, params)
-        return int(value or 0)
-
-    def _count_and_delete(self, count_sql: str, delete_sql: str, params: "tuple[Any, ...]") -> int:
-        try:
-            with self._config.provide_session() as driver, _atomic_write(driver):
-                value = driver.select_value(count_sql, params)
-                count = int(value or 0)
-                driver.execute(delete_sql, params)
-        except SQLSpecError as exc:
-            if self._sql.is_table_missing(exc):
-                return 0
-            raise
-        return count
-
-
-def _tsql_memory_table_ddl(table: str, owner_id_column_ddl: "str | None") -> str:
-    owner_line = f",\n        {owner_id_column_ddl}" if owner_id_column_ddl else ""
-    return f"""
-CREATE TABLE {_table_ref(table)} (
-    id NVARCHAR(128) NOT NULL,
-    session_id NVARCHAR(128) NOT NULL,
-    app_name NVARCHAR(128) NOT NULL,
-    user_id NVARCHAR(128) NOT NULL,
-    scope NVARCHAR(16) NOT NULL DEFAULT 'user',
-    event_id NVARCHAR(128) NOT NULL,
-    author NVARCHAR(256) NULL,
-    timestamp DATETIME2(6) NOT NULL,
-    content_json NVARCHAR(MAX) NOT NULL,
-    content_text NVARCHAR(MAX) NOT NULL,
-    metadata_json NVARCHAR(MAX) NULL,
-    inserted_at DATETIME2(6) NOT NULL{owner_line},
-    CONSTRAINT {_constraint_ref("pk", table, "id")} PRIMARY KEY (id),
-    CONSTRAINT {_constraint_ref("uq", table, "event_id")} UNIQUE (app_name, user_id, event_id)
-)
-"""
-
-
-def _tsql_memory_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, bare_table = _split_tsql_table(table)
-    return [
-        (f"idx_{bare_table}_app_scope_user_time", table, "app_name, scope, user_id, timestamp DESC"),
-        (f"idx_{bare_table}_scope", table, "app_name, scope"),
-        (f"idx_{bare_table}_session", table, "session_id"),
-        (f"idx_{bare_table}_timestamp", table, "timestamp DESC"),
-    ]
-
-
-def _session_select_sql(table: str) -> str:
-    return f"""
-    SELECT TOP 1 id, app_name, user_id, state, create_time, update_time
-    FROM {_table_ref(table)}
-    WHERE app_name = ? AND user_id = ? AND id = ?
-    """
-
-
-def _sessions_table_ddl(table: str, owner_id_column_ddl: "str | None") -> str:
-    owner_line = f",\n        {owner_id_column_ddl}" if owner_id_column_ddl else ""
-    return f"""
-CREATE TABLE {_table_ref(table)} (
-    row_id UNIQUEIDENTIFIER NOT NULL CONSTRAINT {_constraint_ref("df", table, "row_id")} DEFAULT NEWSEQUENTIALID(),
-    id NVARCHAR(128) NOT NULL,
-    app_name NVARCHAR(128) NOT NULL,
-    user_id NVARCHAR(128) NOT NULL{owner_line},
-    state {JSON_COLUMN_TYPE} NOT NULL,
-    create_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "create_time")} DEFAULT SYSUTCDATETIME(),
-    update_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "update_time")} DEFAULT SYSUTCDATETIME(),
-    CONSTRAINT {_constraint_ref("pk", table, "row_id")} PRIMARY KEY (row_id),
-    CONSTRAINT {_constraint_ref("uq", table, "id")} UNIQUE (id)
-)
-"""
-
-
-def _sessions_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, bare_table = _split_tsql_table(table)
-    return [
-        (f"idx_{bare_table}_app_user", table, "app_name, user_id"),
-        (f"idx_{bare_table}_update_time", table, "update_time DESC"),
-    ]
-
-
-def _events_table_ddl(table: str, session_table: str) -> str:
-    return f"""
-CREATE TABLE {_table_ref(table)} (
-    row_id UNIQUEIDENTIFIER NOT NULL CONSTRAINT {_constraint_ref("df", table, "row_id")} DEFAULT NEWSEQUENTIALID(),
-    id NVARCHAR(128) NOT NULL,
-    app_name NVARCHAR(128) NOT NULL,
-    user_id NVARCHAR(128) NOT NULL,
-    session_id NVARCHAR(128) NOT NULL,
-    invocation_id NVARCHAR(256) NOT NULL,
-    timestamp DATETIME2(6) NOT NULL,
-    event_data {JSON_COLUMN_TYPE} NOT NULL,
-    CONSTRAINT {_constraint_ref("pk", table, "row_id")} PRIMARY KEY (row_id),
-    CONSTRAINT {_constraint_ref("uq", table, "id")} UNIQUE (id),
-    CONSTRAINT {_constraint_ref("fk", table, "session")} FOREIGN KEY (session_id)
-        REFERENCES {_table_ref(session_table)}(id) ON DELETE CASCADE
-)
-"""
-
-
-def _events_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, bare_table = _split_tsql_table(table)
-    return [
-        (f"idx_{bare_table}_scope", table, "app_name, user_id, session_id, timestamp ASC"),
-        (f"idx_{bare_table}_session", table, "session_id, timestamp ASC"),
-        (f"idx_{bare_table}_invocation", table, "invocation_id"),
-        (f"idx_{bare_table}_timestamp", table, "timestamp ASC"),
-        (f"idx_{bare_table}_app_timestamp", table, "app_name, timestamp ASC"),
-    ]
-
-
-def _app_states_table_ddl(table: str) -> str:
-    return f"""
-CREATE TABLE {_table_ref(table)} (
-    app_name NVARCHAR(128) NOT NULL,
-    state {JSON_COLUMN_TYPE} NOT NULL,
-    update_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "update_time")} DEFAULT SYSUTCDATETIME(),
-    CONSTRAINT {_constraint_ref("pk", table, "app_name")} PRIMARY KEY (app_name)
-)
-"""
-
-
-def _user_states_table_ddl(table: str) -> str:
-    return f"""
-CREATE TABLE {_table_ref(table)} (
-    app_name NVARCHAR(128) NOT NULL,
-    user_id NVARCHAR(128) NOT NULL,
-    state {JSON_COLUMN_TYPE} NOT NULL,
-    update_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "update_time")} DEFAULT SYSUTCDATETIME(),
-    CONSTRAINT {_constraint_ref("pk", table, "app_user")} PRIMARY KEY (app_name, user_id)
-)
-"""
-
-
-def _metadata_table_ddl(table: str) -> str:
-    return f"""
-CREATE TABLE {_table_ref(table)} (
-    [key] NVARCHAR(128) NOT NULL,
-    value NVARCHAR(512) NOT NULL,
-    CONSTRAINT {_constraint_ref("pk", table, "key")} PRIMARY KEY ([key])
-)
-"""
-
-
-def _create_index_sql(table: str, index_name: str, columns: str) -> str:
-    return f"CREATE INDEX {_quote_identifier(index_name)} ON {_table_ref(table)} ({columns})"
+def _count_and_delete(
+    config: "ArrowOdbcConfig",
+    sql_dialect: "_TsqlAdkSql | _Db2AdkSql",
+    table_ref: str,
+    where_sql: str,
+    params: "tuple[Any, ...]",
+) -> int:
+    """Count the rows matching ``where_sql`` and delete them in one transaction; a missing table deletes nothing."""
+    try:
+        with config.provide_session() as driver, _atomic_write(driver):
+            value = driver.select_value(f"SELECT COUNT(*) AS row_count FROM {table_ref} WHERE {where_sql}", params)
+            count = int(value or 0)
+            driver.execute(f"DELETE FROM {table_ref} WHERE {where_sql}", params)
+    except SQLSpecError as exc:
+        if sql_dialect.is_table_missing(exc):
+            return 0
+        raise
+    return count
 
 
 def _index_key(schema: str, table: str, index_name: str) -> tuple[str, str, str]:
@@ -959,67 +759,6 @@ def _insert_event_sql(table_ref: str) -> str:
     )
     VALUES (?, ?, ?, ?, ?, ?, ?)
     """
-
-
-def _upsert_state_sql(table: str, key_columns: "tuple[str, ...]", key_params: "tuple[str, ...]") -> str:
-    source_columns = ", ".join(
-        f"{param} AS {_quote_identifier(column)}" for column, param in zip(key_columns, key_params, strict=False)
-    )
-    source_columns = f"{source_columns}, ? AS state"
-    insert_columns = ", ".join(_quote_identifier(column) for column in (*key_columns, "state", "update_time"))
-    insert_values = ", ".join(f"source.{_quote_identifier(column)}" for column in (*key_columns, "state"))
-    match_clause = " AND ".join(
-        f"target.{_quote_identifier(column)} = source.{_quote_identifier(column)}" for column in key_columns
-    )
-    return f"""
-    MERGE INTO {_table_ref(table)} WITH (HOLDLOCK) AS target
-    USING (SELECT {source_columns}) AS source
-    ON ({match_clause})
-    WHEN MATCHED THEN
-        UPDATE SET state = source.state, update_time = SYSUTCDATETIME()
-    WHEN NOT MATCHED THEN
-        INSERT ({insert_columns})
-        VALUES ({insert_values}, SYSUTCDATETIME());
-    """
-
-
-def _upsert_metadata_sql(table: str) -> str:
-    return f"""
-    MERGE INTO {_table_ref(table)} WITH (HOLDLOCK) AS target
-    USING (SELECT ? AS [key], ? AS value) AS source
-    ON (target.[key] = source.[key])
-    WHEN MATCHED THEN
-        UPDATE SET value = source.value
-    WHEN NOT MATCHED THEN
-        INSERT ([key], value)
-        VALUES (source.[key], source.value);
-    """
-
-
-def _tsql_events_query(
-    table: str,
-    app_name: str,
-    user_id: str,
-    session_id: str,
-    after_timestamp: "datetime | None",
-    limit: "int | None",
-    session_table: str = "adk_session",
-) -> "tuple[str, tuple[Any, ...]]":
-    top_clause = f"TOP {int(limit)} " if limit is not None else ""
-    params: list[Any] = [app_name, user_id, session_id]
-    after_clause = ""
-    if after_timestamp is not None:
-        after_clause = " AND e.timestamp > ?"
-        params.append(_format_datetime(after_timestamp))
-    order_by = "ORDER BY e.timestamp DESC, e.id DESC" if limit is not None else "ORDER BY e.timestamp ASC, e.id ASC"
-    sql = f"""
-    SELECT {top_clause}e.id, e.app_name, e.user_id, e.session_id, e.invocation_id, e.timestamp, e.event_data
-    FROM {_table_ref(table)} e
-    JOIN {_table_ref(session_table)} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-    WHERE s.app_name = ? AND s.user_id = ? AND s.id = ?{after_clause}
-    {order_by}
-    """
-    return sql, tuple(params)
 
 
 def _event_insert_params(
@@ -1158,11 +897,6 @@ def _format_datetime(value: "datetime | None") -> "str | None":
     return normalized.replace(tzinfo=None).isoformat(timespec="microseconds")
 
 
-def _is_table_missing(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return "invalid object name" in text or "42s02" in text or "(208)" in text
-
-
 def _split_tsql_table(table: str) -> "tuple[str, str]":
     parts = split_qualified_identifier(table.strip())
     if len(parts) >= _QUALIFIED_PARTS_MIN:
@@ -1247,7 +981,8 @@ class _TsqlAdkSql:
         return _format_datetime(value)
 
     def is_table_missing(self, exc: BaseException) -> bool:
-        return _is_table_missing(exc)
+        text = str(exc).lower()
+        return "invalid object name" in text or "42s02" in text or "(208)" in text
 
     def create_missing_objects(
         self, driver: Any, table_ddls: "Sequence[tuple[str, str]]", index_specs: "Sequence[tuple[str, str, str]]"
@@ -1287,14 +1022,18 @@ class _TsqlAdkSql:
         for index_name, index_table, columns in index_specs:
             target_schema, target_table = _split_tsql_table(index_table)
             if _index_key(target_schema, target_table, index_name) not in existing_indexes:
-                driver.execute(_create_index_sql(index_table, index_name, columns))
+                driver.execute(f"CREATE INDEX {_quote_identifier(index_name)} ON {_table_ref(index_table)} ({columns})")
 
     def reconcile_companion_indexes(self, driver: Any, index_specs: "Sequence[tuple[str, str, str]]") -> None:
         """Create missing T-SQL ADK companion indexes using the data dictionary."""
         self.create_missing_objects(driver, (), index_specs)
 
     def session_select_sql(self, table: str) -> str:
-        return _session_select_sql(table)
+        return f"""
+    SELECT TOP 1 id, app_name, user_id, state, create_time, update_time
+    FROM {_table_ref(table)}
+    WHERE app_name = ? AND user_id = ? AND id = ?
+    """
 
     def app_state_select_sql(self, table: str) -> str:
         return f"SELECT TOP 1 state FROM {_table_ref(table)} WHERE app_name = ?"
@@ -1310,7 +1049,23 @@ class _TsqlAdkSql:
         return f"SELECT TOP 1 value FROM {_table_ref(table)} WHERE [key] = ?"
 
     def upsert_state_sql(self, table: str, key_columns: "tuple[str, ...]") -> str:
-        return _upsert_state_sql(table, key_columns, tuple("?" for _ in key_columns))
+        source_columns = ", ".join(f"? AS {_quote_identifier(column)}" for column in key_columns)
+        source_columns = f"{source_columns}, ? AS state"
+        insert_columns = ", ".join(_quote_identifier(column) for column in (*key_columns, "state", "update_time"))
+        insert_values = ", ".join(f"source.{_quote_identifier(column)}" for column in (*key_columns, "state"))
+        match_clause = " AND ".join(
+            f"target.{_quote_identifier(column)} = source.{_quote_identifier(column)}" for column in key_columns
+        )
+        return f"""
+    MERGE INTO {_table_ref(table)} WITH (HOLDLOCK) AS target
+    USING (SELECT {source_columns}) AS source
+    ON ({match_clause})
+    WHEN MATCHED THEN
+        UPDATE SET state = source.state, update_time = SYSUTCDATETIME()
+    WHEN NOT MATCHED THEN
+        INSERT ({insert_columns})
+        VALUES ({insert_values}, SYSUTCDATETIME());
+    """
 
     def select_state_for_update_sql(self, table: str, key_columns: "tuple[str, ...]") -> str:
         where_clause = " AND ".join(f"{col} = ?" for col in key_columns)
@@ -1326,7 +1081,16 @@ class _TsqlAdkSql:
         return f"UPDATE {_table_ref(table)} SET state = ?, update_time = SYSUTCDATETIME() WHERE {where_clause}"
 
     def upsert_metadata_sql(self, table: str) -> str:
-        return _upsert_metadata_sql(table)
+        return f"""
+    MERGE INTO {_table_ref(table)} WITH (HOLDLOCK) AS target
+    USING (SELECT ? AS [key], ? AS value) AS source
+    ON (target.[key] = source.[key])
+    WHEN MATCHED THEN
+        UPDATE SET value = source.value
+    WHEN NOT MATCHED THEN
+        INSERT ([key], value)
+        VALUES (source.[key], source.value);
+    """
 
     def insert_event_if_session_owned_sql(self, events_table: str, session_table: str) -> str:
         return f"""
@@ -1348,34 +1112,131 @@ class _TsqlAdkSql:
         limit: "int | None",
         session_table: str = "adk_session",
     ) -> "tuple[str, tuple[Any, ...]]":
-        return _tsql_events_query(table, app_name, user_id, session_id, after_timestamp, limit, session_table)
+        top_clause = f"TOP {int(limit)} " if limit is not None else ""
+        params: list[Any] = [app_name, user_id, session_id]
+        after_clause = ""
+        if after_timestamp is not None:
+            after_clause = " AND e.timestamp > ?"
+            params.append(_format_datetime(after_timestamp))
+        order_by = "ORDER BY e.timestamp DESC, e.id DESC" if limit is not None else "ORDER BY e.timestamp ASC, e.id ASC"
+        sql = f"""
+    SELECT {top_clause}e.id, e.app_name, e.user_id, e.session_id, e.invocation_id, e.timestamp, e.event_data
+    FROM {_table_ref(table)} e
+    JOIN {_table_ref(session_table)} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
+    WHERE s.app_name = ? AND s.user_id = ? AND s.id = ?{after_clause}
+    {order_by}
+    """
+        return sql, tuple(params)
 
     def session_index_specs(self, session_table: str, events_table: str) -> "list[tuple[str, str, str]]":
-        return [*_sessions_index_specs(session_table), *_events_index_specs(events_table)]
+        _, bare_session = _split_tsql_table(session_table)
+        _, bare_events = _split_tsql_table(events_table)
+        return [
+            (f"idx_{bare_session}_app_user", session_table, "app_name, user_id"),
+            (f"idx_{bare_session}_update_time", session_table, "update_time DESC"),
+            (f"idx_{bare_events}_scope", events_table, "app_name, user_id, session_id, timestamp ASC"),
+            (f"idx_{bare_events}_session", events_table, "session_id, timestamp ASC"),
+            (f"idx_{bare_events}_invocation", events_table, "invocation_id"),
+            (f"idx_{bare_events}_timestamp", events_table, "timestamp ASC"),
+            (f"idx_{bare_events}_app_timestamp", events_table, "app_name, timestamp ASC"),
+        ]
 
     def sessions_table_ddl(self, table: str, owner_id_column_ddl: "str | None") -> str:
-        return _sessions_table_ddl(table, owner_id_column_ddl)
+        owner_line = f",\n        {owner_id_column_ddl}" if owner_id_column_ddl else ""
+        return f"""
+CREATE TABLE {_table_ref(table)} (
+    row_id UNIQUEIDENTIFIER NOT NULL CONSTRAINT {_constraint_ref("df", table, "row_id")} DEFAULT NEWSEQUENTIALID(),
+    id NVARCHAR(128) NOT NULL,
+    app_name NVARCHAR(128) NOT NULL,
+    user_id NVARCHAR(128) NOT NULL{owner_line},
+    state {JSON_COLUMN_TYPE} NOT NULL,
+    create_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "create_time")} DEFAULT SYSUTCDATETIME(),
+    update_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "update_time")} DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT {_constraint_ref("pk", table, "row_id")} PRIMARY KEY (row_id),
+    CONSTRAINT {_constraint_ref("uq", table, "id")} UNIQUE (id)
+)
+"""
 
     def events_table_ddl(self, table: str, session_table: str) -> str:
-        return _events_table_ddl(table, session_table)
+        return f"""
+CREATE TABLE {_table_ref(table)} (
+    row_id UNIQUEIDENTIFIER NOT NULL CONSTRAINT {_constraint_ref("df", table, "row_id")} DEFAULT NEWSEQUENTIALID(),
+    id NVARCHAR(128) NOT NULL,
+    app_name NVARCHAR(128) NOT NULL,
+    user_id NVARCHAR(128) NOT NULL,
+    session_id NVARCHAR(128) NOT NULL,
+    invocation_id NVARCHAR(256) NOT NULL,
+    timestamp DATETIME2(6) NOT NULL,
+    event_data {JSON_COLUMN_TYPE} NOT NULL,
+    CONSTRAINT {_constraint_ref("pk", table, "row_id")} PRIMARY KEY (row_id),
+    CONSTRAINT {_constraint_ref("uq", table, "id")} UNIQUE (id),
+    CONSTRAINT {_constraint_ref("fk", table, "session")} FOREIGN KEY (session_id)
+        REFERENCES {_table_ref(session_table)}(id) ON DELETE CASCADE
+)
+"""
 
     def app_states_table_ddl(self, table: str) -> str:
-        return _app_states_table_ddl(table)
+        return f"""
+CREATE TABLE {_table_ref(table)} (
+    app_name NVARCHAR(128) NOT NULL,
+    state {JSON_COLUMN_TYPE} NOT NULL,
+    update_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "update_time")} DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT {_constraint_ref("pk", table, "app_name")} PRIMARY KEY (app_name)
+)
+"""
 
     def user_states_table_ddl(self, table: str) -> str:
-        return _user_states_table_ddl(table)
+        return f"""
+CREATE TABLE {_table_ref(table)} (
+    app_name NVARCHAR(128) NOT NULL,
+    user_id NVARCHAR(128) NOT NULL,
+    state {JSON_COLUMN_TYPE} NOT NULL,
+    update_time DATETIME2(6) NOT NULL CONSTRAINT {_constraint_ref("df", table, "update_time")} DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT {_constraint_ref("pk", table, "app_user")} PRIMARY KEY (app_name, user_id)
+)
+"""
 
     def metadata_table_ddl(self, table: str) -> str:
-        return _metadata_table_ddl(table)
+        return f"""
+CREATE TABLE {_table_ref(table)} (
+    [key] NVARCHAR(128) NOT NULL,
+    value NVARCHAR(512) NOT NULL,
+    CONSTRAINT {_constraint_ref("pk", table, "key")} PRIMARY KEY ([key])
+)
+"""
 
     def drop_table_sql(self, table: str) -> str:
         return f"DROP TABLE IF EXISTS {_table_ref(table)}"
 
     def memory_table_ddl(self, table: str, owner_id_column_ddl: "str | None") -> str:
-        return _tsql_memory_table_ddl(table, owner_id_column_ddl)
+        owner_line = f",\n        {owner_id_column_ddl}" if owner_id_column_ddl else ""
+        return f"""
+CREATE TABLE {_table_ref(table)} (
+    id NVARCHAR(128) NOT NULL,
+    session_id NVARCHAR(128) NOT NULL,
+    app_name NVARCHAR(128) NOT NULL,
+    user_id NVARCHAR(128) NOT NULL,
+    scope NVARCHAR(16) NOT NULL DEFAULT 'user',
+    event_id NVARCHAR(128) NOT NULL,
+    author NVARCHAR(256) NULL,
+    timestamp DATETIME2(6) NOT NULL,
+    content_json NVARCHAR(MAX) NOT NULL,
+    content_text NVARCHAR(MAX) NOT NULL,
+    metadata_json NVARCHAR(MAX) NULL,
+    inserted_at DATETIME2(6) NOT NULL{owner_line},
+    CONSTRAINT {_constraint_ref("pk", table, "id")} PRIMARY KEY (id),
+    CONSTRAINT {_constraint_ref("uq", table, "event_id")} UNIQUE (app_name, user_id, event_id)
+)
+"""
 
     def memory_index_specs(self, table: str) -> "list[tuple[str, str, str]]":
-        return _tsql_memory_index_specs(table)
+        _, bare_table = _split_tsql_table(table)
+        return [
+            (f"idx_{bare_table}_app_scope_user_time", table, "app_name, scope, user_id, timestamp DESC"),
+            (f"idx_{bare_table}_scope", table, "app_name, scope"),
+            (f"idx_{bare_table}_session", table, "session_id"),
+            (f"idx_{bare_table}_timestamp", table, "timestamp DESC"),
+        ]
 
     def memory_duplicate_sql(self, table: str) -> str:
         return f"SELECT TOP 1 id FROM {_table_ref(table)} WHERE app_name = ? AND user_id = ? AND event_id = ?"
