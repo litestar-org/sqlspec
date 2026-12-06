@@ -7,7 +7,13 @@ important operational fixes.
 
 ## Recent Updates
 
-### v0.74.4 - Arrow reader result consistency, ORDER BY parsing fixes, and dependency updates
+### v0.75.0 - Databricks, pg8000, and pyDRDA adapters, Arrow reader consistency, and adapter correctness fixes
+
+**Added:**
+
+* Added the Databricks SQL Warehouse adapter (`sqlspec.adapters.databricks`, extra `sqlspec[databricks]`) backed by `databricks-sql-connector>=4.0.0` and `pyarrow>=14.0.1`, including lazy SDK loading, PAT and OAuth U2M/M2M authentication, read replicas, Unity Catalog data-dictionary introspection, Unity Catalog Volumes Parquet staging, Delta migration tracking, catalog/schema tenant isolation, and Events, Litestar session, and Google ADK session/memory stores. ([#953](https://github.com/litestar-org/sqlspec/pull/953))
+* Added the pure-Python `libpq`-free synchronous PostgreSQL adapter (`sqlspec.adapters.pg8000`, extra `sqlspec[pg8000]`) backed by `pg8000>=1.31.5`, including Google Cloud SQL and AlloyDB Python Connector integration, task-keyed connection pooling, `COPY` streaming, Arrow export, PostgreSQL RLS tenant isolation (`Pg8000RLSStrategy`), and Events, Litestar session, and Google ADK session/memory stores. ([#954](https://github.com/litestar-org/sqlspec/pull/954))
+* Added the pure-Python synchronous and native `asyncio` IBM Db2 adapter (`sqlspec.adapters.pydrda`, extra `sqlspec[pydrda]`) backed by `pydrda>=0.6.4` without requiring `ibm_db` or the proprietary IBM Data Server Driver CLI, including DRDA sync/async pooling with transport liveness checks, RCAC global-variable tenant isolation, Db2 data-dictionary integration, migrations, and Events, Litestar session, and Google ADK session/memory stores. ([#950](https://github.com/litestar-org/sqlspec/pull/950))
 
 **Fixed:**
 
