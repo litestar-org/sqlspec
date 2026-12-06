@@ -11,7 +11,7 @@ Spanner requires:
 import logging
 import math
 import re
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from sqlspec.adapters.spanner._typing import SpannerGoogleAPICallError
 from sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
@@ -38,6 +38,14 @@ class _SpannerEventStoreMixin:
 
     __slots__ = ()
 
+    extension_config_options: ClassVar[frozenset[str]] = BaseEventQueueStore.extension_config_options | frozenset({
+        "ddl_timeout",
+        "index_options",
+        "retention_seconds",
+        "shard_count",
+        "table_options",
+    })
+
     if TYPE_CHECKING:
         _config: Any
         _extension_settings: dict[str, Any]
@@ -47,17 +55,7 @@ class _SpannerEventStoreMixin:
 
         def _index_name(self) -> str: ...
 
-    def create_statements(self) -> "list[str]":
-        """Return separate statements for table and index creation.
-
-        Spanner requires DDL statements to be executed individually.
-        The caller should handle errors for already-existing objects.
-        """
-        statements = [self._table_ddl()]
-        index_sql = self._index_ddl()
-        if index_sql:
-            statements.append(index_sql)
-        return statements
+        def create_statements(self) -> "list[str]": ...
 
     def drop_statements(self) -> "list[str]":
         """Return drop statements in reverse dependency order."""
@@ -255,13 +253,6 @@ class SpannerSyncEventQueueStore(_SpannerEventStoreMixin, BaseEventQueueStore[Sp
     """
 
     __slots__ = ()
-    extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
-        "ddl_timeout",
-        "index_options",
-        "retention_seconds",
-        "shard_count",
-        "table_options",
-    })
 
     def create_table(self) -> None:
         """Create the event queue table and index through ``Database.update_ddl``.
@@ -317,13 +308,6 @@ class SpannerAsyncEventQueueStore(_SpannerEventStoreMixin, BaseEventQueueStore[S
     """
 
     __slots__ = ()
-    extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
-        "ddl_timeout",
-        "index_options",
-        "retention_seconds",
-        "shard_count",
-        "table_options",
-    })
 
     async def create_table(self) -> None:
         """Create the event queue table and index through ``Database.update_ddl``.
