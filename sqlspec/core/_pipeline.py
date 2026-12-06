@@ -112,22 +112,7 @@ class StatementPipelineRegistry:
         if not getattr(config, "_is_frozen", False):
             config.freeze()
         base_key = self._fingerprint_config(config)
-        pipeline = self._pipelines.get(base_key)
-
-        if pipeline is not None and _matches_pipeline_config(pipeline.config, config):
-            self._pipelines.move_to_end(base_key)
-        elif pipeline is not None:
-            pipeline = self._resolve_collision_pipeline(base_key, config, record_metrics)
-        else:
-            pipeline = _StatementPipeline(
-                config, self._pipeline_cache_size, self._pipeline_parse_cache_size, self._cache_enabled, record_metrics
-            )
-            if len(self._pipelines) >= self._max_pipelines:
-                _, evicted = self._pipelines.popitem(last=False)
-                evicted.config._cached_pipeline = None
-                evicted.config._cached_pipeline_epoch = 0
-            self._pipelines[base_key] = pipeline
-
+        pipeline = self._resolve_pipeline(base_key, config, record_metrics)
         config._cached_pipeline = pipeline
         config._cached_pipeline_epoch = self._epoch
 
@@ -167,12 +152,10 @@ class StatementPipelineRegistry:
             snapshots.append(entry)
         return snapshots
 
-    def _resolve_collision_pipeline(
-        self, base_key: str, config: "StatementConfig", record_metrics: bool
-    ) -> "_StatementPipeline":
-        collision_index = 1
+    def _resolve_pipeline(self, base_key: str, config: "StatementConfig", record_metrics: bool) -> "_StatementPipeline":
+        slot_key = base_key
+        collision_index = 0
         while True:
-            slot_key = f"{base_key}#{collision_index}"
             existing = self._pipelines.get(slot_key)
             if existing is None:
                 break
@@ -180,6 +163,7 @@ class StatementPipelineRegistry:
                 self._pipelines.move_to_end(slot_key)
                 return existing
             collision_index += 1
+            slot_key = f"{base_key}#{collision_index}"
         pipeline = _StatementPipeline(
             config, self._pipeline_cache_size, self._pipeline_parse_cache_size, self._cache_enabled, record_metrics
         )
@@ -247,27 +231,6 @@ def get_statement_pipeline_metrics() -> "list[dict[str, Any]]":
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _PipelineMetrics:
-    __slots__ = ("_values",)
-
-    def __init__(self) -> None:
-        self._values: dict[str, int] = dict.fromkeys(_METRIC_KEYS, 0)
-
-    def update(self, stats: "dict[str, int]") -> None:
-        values = self._values
-        for key in _METRIC_KEYS:
-            values[key] = stats.get(key, 0)
-
-    def snapshot(self) -> "dict[str, int]":
-        return self._values.copy()
-
-    def reset(self) -> None:
-        values = self._values
-        for key in _METRIC_KEYS:
-            values[key] = 0
-
-
-@mypyc_attr(allow_interpreted_subclasses=False)
 class _StatementPipeline:
     __slots__ = ("_metrics", "_processor", "config", "dialect", "parameter_style")
 
@@ -291,7 +254,7 @@ class _StatementPipeline:
         self.dialect = str(config.dialect) if config.dialect else "default"
         parameter_style = config.parameter_config.default_parameter_style
         self.parameter_style = parameter_style.value if parameter_style else "unknown"
-        self._metrics = _PipelineMetrics() if record_metrics else None
+        self._metrics: dict[str, int] | None = dict.fromkeys(_METRIC_KEYS, 0) if record_metrics else None
 
     def compile(
         self,
@@ -305,19 +268,25 @@ class _StatementPipeline:
         result = self._processor.compile(
             sql, parameters, is_many=is_many, expression=expression, param_fingerprint=param_fingerprint
         )
-        if record_metrics and self._metrics is not None:
-            self._metrics.update(self._processor.cache_stats)
+        if record_metrics:
+            values = self._metrics
+            if values is not None:
+                stats = self._processor.cache_stats
+                for key in _METRIC_KEYS:
+                    values[key] = stats.get(key, 0)
         return result
 
     def reset(self) -> None:
         self._processor.clear_cache()
-        if self._metrics is not None:
-            self._metrics.reset()
+        values = self._metrics
+        if values is not None:
+            for key in _METRIC_KEYS:
+                values[key] = 0
 
     def metrics(self) -> "dict[str, int] | None":
         if self._metrics is None:
             return None
-        return self._metrics.snapshot()
+        return self._metrics.copy()
 
 
 def _matches_pipeline_config(cached_config: "StatementConfig", config: "StatementConfig") -> bool:

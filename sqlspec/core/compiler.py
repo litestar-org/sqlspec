@@ -401,48 +401,6 @@ class CompiledSQL:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _ParsedExpression:
-    """Result of resolving a SQLGlot expression for one compilation.
-
-    Attributes:
-        cached_expression: Expression shared with the parse cache, or None when the parse cache is not used.
-        expression: Expression to compile.
-        operation_profile: Row-return, row-modification, and read-only classification.
-        operation_type: Detected operation type.
-        parameter_casts: Parameter casts collected on a parse miss, or None.
-        parse_cache_key: Parse cache key, or None when the parse cache is not used.
-    """
-
-    __slots__ = (
-        "cached_expression",
-        "expression",
-        "operation_profile",
-        "operation_type",
-        "parameter_casts",
-        "parse_cache_key",
-    )
-
-    operation_type: "OperationType"
-
-    def __init__(
-        self,
-        cached_expression: "exp.Expr | None",
-        expression: "exp.Expr | None",
-        operation_profile: OperationProfile,
-        operation_type: OperationType,
-        parameter_casts: "dict[int, str] | None",
-        parse_cache_key: "Any | None",
-    ) -> None:
-        self.cached_expression = cached_expression
-        self.expression = expression
-        self.operation_profile = operation_profile
-        self.operation_type = operation_type
-        self.parameter_casts = parameter_casts
-        self.parse_cache_key = parse_cache_key
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
 class SQLProcessor:
     """SQL processor with compilation and caching.
 
@@ -842,7 +800,7 @@ class SQLProcessor:
         cache_parse: bool = True,
         *,
         collect_casts: bool = False,
-    ) -> _ParsedExpression:
+    ) -> "tuple[exp.Expr | None, exp.Expr | None, OperationProfile, OperationType, dict[int, str] | None, Any | None]":
         """Resolve an SQLGlot expression with caching.
 
         Args:
@@ -874,11 +832,9 @@ class SQLProcessor:
                     parse_cache_key, expression, operation_type, operation_profile
                 )
             resolved_casts: dict[int, str] | None = parameter_casts if collect_casts else None
-            return _ParsedExpression(
-                cached_expression, expression, operation_profile, operation_type, resolved_casts, parse_cache_key
-            )
+            return (cached_expression, expression, operation_profile, operation_type, resolved_casts, parse_cache_key)
         expression, operation_type, operation_profile = SQLProcessor._unpack_parse_cache_entry(parse_cache_entry)
-        return _ParsedExpression(expression, expression, operation_profile, operation_type, None, parse_cache_key)
+        return (expression, expression, operation_profile, operation_type, None, parse_cache_key)
 
     def _apply_ast_transformers(
         self,
@@ -1001,8 +957,11 @@ class SQLProcessor:
                 transformed_result.applied_wrap_types,
             )
 
-        final_sql, final_params = self._apply_transformers(expression, processed_sql, parameters, dialect_str)
-        return final_sql, final_params, parameter_profile, (), False
+        output_transformer = self._config.output_transformer
+        if output_transformer:
+            transformed: tuple[str, Any] = output_transformer(processed_sql, parameters)
+            return transformed[0], transformed[1], parameter_profile, (), False
+        return processed_sql, parameters, parameter_profile, (), False
 
     def _should_validate_parameters(self, final_params: Any, raw_parameters: Any, is_many: bool) -> bool:
         """Determine if parameter alignment should be validated.
@@ -1104,19 +1063,15 @@ class SQLProcessor:
 
             if self._config.enable_parsing:
                 collect_casts = not has_ast_transforms
-                parsed = self._resolve_expression(
-                    process_result.sqlglot_sql,
-                    self._dialect_str,
-                    expression_override,
-                    cache_parse=not (self._parameter_config.needs_static_script_compilation and parameters),
-                    collect_casts=collect_casts,
+                (cached_expression, expression, operation_profile, operation_type, resolved_casts, parse_cache_key) = (
+                    self._resolve_expression(
+                        process_result.sqlglot_sql,
+                        self._dialect_str,
+                        expression_override,
+                        cache_parse=not (self._parameter_config.needs_static_script_compilation and parameters),
+                        collect_casts=collect_casts,
+                    )
                 )
-                expression = parsed.expression
-                operation_type = parsed.operation_type
-                operation_profile = parsed.operation_profile
-                parse_cache_key = parsed.parse_cache_key
-                resolved_casts = parsed.parameter_casts
-                cached_expression = parsed.cached_expression
                 (expression, final_parameters, ast_was_transformed, operation_type, operation_profile) = (
                     self._apply_ast_transformers(
                         expression,
@@ -1267,26 +1222,6 @@ class SQLProcessor:
 
         return cast_positions
 
-    def _apply_transformers(
-        self, expression: "exp.Expr | None", sql: str, parameters: Any, dialect_str: "str | None"
-    ) -> "tuple[str, Any]":
-        """Apply final transformations.
-
-        Args:
-            expression: SQLGlot AST expression
-            sql: SQL string
-            parameters: Execution parameters
-            dialect_str: SQL dialect
-
-        Returns:
-            Tuple of (final_sql, final_parameters)
-        """
-        output_transformer = self._config.output_transformer
-        if output_transformer:
-            return output_transformer(sql, parameters)
-
-        return sql, parameters
-
     @staticmethod
     def _operation_profile(
         expression: "exp.Expr | None", operation_type: "OperationType", dialect: "str | None" = None
@@ -1298,18 +1233,9 @@ class SQLProcessor:
     def _expression_is_read_only(expression: "exp.Expr", modifies_rows: bool, dialect: "str | None" = None) -> bool:
         if modifies_rows:
             return False
-        if isinstance(expression, exp.Command):
-            return _is_read_only_explain(expression, dialect)
-        if not isinstance(expression, _READ_ONLY_ROOT_TYPES):
-            return False
-        if isinstance(expression, exp.Copy) and not _is_read_only_copy(expression):
-            return False
-        if isinstance(expression, exp.Describe) and _is_describe_analyze(expression):
-            return False
-        for node in expression.walk():
-            if isinstance(node, _NON_READ_ONLY_AST_TYPES) or _is_side_effecting_node(node):
-                return False
-        return True
+        return _inspect_operation_profile(
+            expression, SQLProcessor._operation_type(expression), dialect, collect_casts=False
+        )[0].is_read_only
 
     @staticmethod
     def _command_returns_rows(expression: "exp.Command") -> bool:

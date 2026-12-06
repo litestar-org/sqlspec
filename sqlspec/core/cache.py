@@ -13,7 +13,6 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final, final
 
 from mypy_extensions import mypyc_attr
@@ -709,15 +708,6 @@ def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> st
     return f"{namespace}:{dialect or 'default'}:{key}"
 
 
-NAMESPACED_CACHE_CONFIG: Final[dict[str, tuple[Callable[[CacheConfig], bool], Callable[[CacheConfig], int]]]] = {
-    "statement": (lambda config: config.sql_cache_enabled, lambda config: config.sql_cache_size),
-    "builder": (lambda config: config.sql_cache_enabled, lambda config: config.sql_cache_size),
-    "expression": (lambda config: config.fragment_cache_enabled, lambda config: config.fragment_cache_size),
-    "file": (lambda config: config.fragment_cache_enabled, lambda config: config.fragment_cache_size),
-    "optimized": (lambda config: config.optimized_cache_enabled, lambda config: config.optimized_cache_size),
-}
-
-
 @mypyc_attr(allow_interpreted_subclasses=False)
 class NamespacedCache:
     """Single cache with namespace isolation.
@@ -737,7 +727,13 @@ class NamespacedCache:
         """
         cfg = config or get_cache_config()
         self._config = cfg
-        self._caches = self._build_caches(cfg, ttl_seconds)
+        self._caches: dict[str, LRUCache] = {
+            "statement": LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="statement"),
+            "builder": LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="builder"),
+            "expression": LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="expression"),
+            "file": LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="file"),
+            "optimized": LRUCache(cfg.optimized_cache_size, ttl_seconds, namespace="optimized"),
+        }
         compiled_ok = bool(cfg.compiled_cache_enabled)
         self._enabled_flags: dict[str, bool] = {
             "statement": compiled_ok and bool(cfg.sql_cache_enabled),
@@ -944,17 +940,6 @@ class NamespacedCache:
             aggregated.memory_usage += stats.memory_usage
         return aggregated
 
-    @staticmethod
-    def _build_caches(config: "CacheConfig", ttl_seconds: int | None) -> "dict[str, LRUCache]":
-        caches: dict[str, LRUCache] = {}
-        for namespace, (_, size_getter) in NAMESPACED_CACHE_CONFIG.items():
-            size = size_getter(config)
-            caches[namespace] = LRUCache(size, ttl_seconds, namespace=namespace)
-        return caches
-
-    def _is_enabled(self, namespace: str) -> bool:
-        return self._enabled_flags.get(namespace, False)
-
     def _get(self, namespace: str, key: str, dialect: str | None = None) -> Any | None:
         """Get cached value by namespace.
 
@@ -966,7 +951,7 @@ class NamespacedCache:
         Returns:
             Cached value or None if not found.
         """
-        if not self._is_enabled(namespace):
+        if not self._enabled_flags.get(namespace, False):
             return None
         cache = self._caches[namespace]
         full_key = create_cache_key(namespace, key, dialect)
@@ -982,7 +967,7 @@ class NamespacedCache:
             value: Value to cache.
             dialect: Optional SQL dialect.
         """
-        if not self._is_enabled(namespace):
+        if not self._enabled_flags.get(namespace, False):
             return
         cache = self._caches[namespace]
         full_key = create_cache_key(namespace, key, dialect)
@@ -1000,7 +985,7 @@ class NamespacedCache:
         Returns:
             True when the key was found and deleted.
         """
-        if not self._is_enabled(namespace):
+        if not self._enabled_flags.get(namespace, False):
             return False
         cache = self._caches[namespace]
         full_key = create_cache_key(namespace, key, dialect)
@@ -1121,14 +1106,14 @@ class FiltersView:
         Returns:
             Canonical tuple representation of filters
         """
-        filter_objects = []
+        filter_objects: set[Filter] = set()
         for f in self._filters_ref:
             if isinstance(f, Filter):
-                filter_objects.append(f)
+                filter_objects.add(f)
             elif has_filter_attributes(f):
-                filter_objects.append(Filter(f.field_name, f.operation, f.value))
+                filter_objects.add(Filter(f.field_name, f.operation, f.value))
 
-        return _canonicalize_cache_filters(filter_objects)
+        return tuple(sorted(filter_objects, key=_filter_sort_key))
 
 
 def get_pipeline_metrics() -> "list[dict[str, Any]]":
@@ -1481,22 +1466,6 @@ def _configure_pipeline_cache(config: "CacheConfig") -> None:
     configure_statement_pipeline_cache(
         cache_size=cache_size, parse_cache_size=parse_cache_size, cache_enabled=compiled_cache_enabled
     )
-
-
-def _canonicalize_cache_filters(filters: "list[Filter]") -> "tuple[Filter, ...]":
-    """Create canonical representation of filters for cache keys.
-
-    Args:
-        filters: List of filters to canonicalize
-
-    Returns:
-        Tuple of unique filters sorted by field_name, operation, then value
-    """
-    if not filters:
-        return ()
-
-    unique_filters = set(filters)
-    return tuple(sorted(unique_filters, key=_filter_sort_key))
 
 
 def _filter_sort_key(filter_obj: "Filter") -> "tuple[str, str, str]":
