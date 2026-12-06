@@ -1321,7 +1321,9 @@ class QueryBuilder:
             )
 
         if kwargs:
-            return SQL(statement_target, statement_config=statement_config, **kwargs)
+            statement = SQL(statement_target, statement_config=statement_config)
+            statement._named_parameters.update(kwargs)
+            return statement
         if parameters:
             return SQL(statement_target, *parameters, statement_config=statement_config)
         return SQL(statement_target, statement_config=statement_config)
