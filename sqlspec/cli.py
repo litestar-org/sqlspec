@@ -670,7 +670,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         no_echo: bool,
         summary_only: bool,
     ) -> None:
-        """Downgrade the database to the latest revision."""
+        """Downgrade the database by one revision or to the given revision."""
         ctx = _ensure_click_context()
         echo_setting, summary_setting, echo_enabled, _should_echo = _create_echo_settings(
             no_echo, summary_only, use_logger
@@ -837,7 +837,9 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             input_confirmed = (
                 True
                 if no_prompt
-                else Confirm.ask(f"[bold]Are you sure you want migrate the database to the `{revision}` revision?[/]")
+                else Confirm.ask(
+                    f"[bold]Are you sure you want to migrate the database to the `{revision}` revision?[/]"
+                )
             )
             if input_confirmed:
                 sqlspec_config = get_config_by_bind_key(ctx, bind_key)
@@ -875,7 +877,9 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
         console.rule("[yellow]Initializing database migrations.", align="left")
         input_confirmed = (
-            True if no_prompt else Confirm.ask("[bold]Are you sure you want initialize migrations for the project?[/]")
+            True
+            if no_prompt
+            else Confirm.ask("[bold]Are you sure you want to initialize migrations for the project?[/]")
         )
         if not input_confirmed:
             return

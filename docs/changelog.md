@@ -26,6 +26,7 @@ important operational fixes.
 * Add `WHERE TRUE` to the delete that clears the target table in staged and multi-file `overwrite=True` loads on Spanner and BigQuery, which reject a `DELETE` without `WHERE`.
 * Treat the `object_type` argument of the Spanner data dictionary `get_ddl()` as literal text, so values with regular expression characters no longer raise `re.error` or match the wrong statement.
 * Bind query builder parameters named `statement`, `statement_config`, `is_many`, `declared_parameters`, `is_script`, or `dialect` in `to_statement()`. They were consumed as `SQL(...)` keywords, which dropped the value, raised `TypeError` or `ValueError`, or marked an `UPDATE` as a script.
+* Correct the wording of the `upgrade` and `init` CLI confirmation prompts.
 
 **Changed:**
 
