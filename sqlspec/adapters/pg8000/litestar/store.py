@@ -367,12 +367,6 @@ def _is_undefined_table_error(exc: BaseException) -> bool:
     return _UNDEFINED_TABLE_SQLSTATE in message and "relation " in lowered and "does not exist" in lowered
 
 
-def _rollback_if_owned(conn: Any, owned: bool) -> None:
-    """Roll back a failed owned transaction when autocommit is disabled."""
-    if owned and not getattr(conn, "autocommit", False):
-        conn.rollback()
-
-
 @contextlib.contextmanager
 def _undefined_table_savepoint(cur: Any, conn: Any, *, owned: bool) -> "Iterator[None]":
     """Guard 42P01-handled statements with a savepoint on borrowed active transactions.
@@ -397,8 +391,8 @@ def _undefined_table_savepoint(cur: Any, conn: Any, *, owned: bool) -> "Iterator
             if use_savepoint:
                 cur.execute(f"ROLLBACK TO SAVEPOINT {_LITESTAR_SAVEPOINT_NAME}")
                 cur.execute(f"RELEASE SAVEPOINT {_LITESTAR_SAVEPOINT_NAME}")
-            else:
-                _rollback_if_owned(conn, owned)
+            elif owned and not getattr(conn, "autocommit", False):
+                conn.rollback()
         raise
     else:
         if use_savepoint:

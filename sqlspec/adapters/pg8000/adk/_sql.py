@@ -51,9 +51,9 @@ _PGVECTOR_BINARY_HEADER_BYTES: Final[int] = 4
 _PGVECTOR_FLOAT32_BYTES: Final[int] = 4
 _UNDEFINED_TABLE_SQLSTATE: Final[str] = "42P01"
 
-_ADK_SESSIONS_TABLE_DDL_TEMPLATE: Final[str] = ",\n            {0}"
+_OWNER_ID_COLUMN_LINE_TEMPLATE: Final[str] = ",\n            {0}"
 
-_ADK_SESSIONS_TABLE_DDL_TEMPLATE_2: Final[str] = (
+_ADK_SESSIONS_TABLE_DDL_TEMPLATE: Final[str] = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) PRIMARY KEY,\n"
@@ -116,7 +116,7 @@ _ADK_METADATA_TABLE_DDL_TEMPLATE: Final[str] = (
     "        "
 )
 
-_ADK_MEMORY_TABLE_DDL_TEMPLATE_2: Final[str] = (
+_ADK_MEMORY_TABLE_DDL_TEMPLATE: Final[str] = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) PRIMARY KEY,\n"
@@ -376,9 +376,9 @@ def sessions_table_ddl(session_table: str, owner_id_column_ddl: "str | None", ad
     Returns:
         Complete PostgreSQL DDL script for the sessions table and its indexes.
     """
-    owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(owner_id_column_ddl) if owner_id_column_ddl else ""
+    owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(owner_id_column_ddl) if owner_id_column_ddl else ""
     indexes_sql = "\n        ".join(postgres_session_index_statements(session_table))
-    return _ADK_SESSIONS_TABLE_DDL_TEMPLATE_2.format(
+    return _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(
         format_ddl_identifier(session_table),
         owner_id_line,
         build_postgres_storage_params_sql(adk_config, default_fillfactor=80, section="adk"),
@@ -478,13 +478,13 @@ def memory_table_ddl(
     Returns:
         Complete PostgreSQL DDL script for the memory table and its indexes.
     """
-    owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(owner_id_column_ddl) if owner_id_column_ddl else ""
+    owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(owner_id_column_ddl) if owner_id_column_ddl else ""
     indexes_sql = "\n        ".join(
         postgres_memory_index_statements(
             memory_table, use_fts, enable_bm25, vector_index_type, scann_num_leaves, scann_quantizer
         )
     )
-    return _ADK_MEMORY_TABLE_DDL_TEMPLATE_2.format(
+    return _ADK_MEMORY_TABLE_DDL_TEMPLATE.format(
         format_ddl_identifier(memory_table), owner_id_line, vector_dimensions, indexes_sql
     )
 
