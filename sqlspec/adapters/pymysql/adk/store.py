@@ -530,13 +530,14 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
             """
             params = (*scope_params, query, limit_value)
         else:
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             sql = f"""
             SELECT * FROM {_table_ref(self._memory_table)}
-            WHERE {where_scope} AND content_text LIKE %s
+            WHERE {where_scope} AND content_text LIKE %s ESCAPE '\\\\'
             ORDER BY timestamp DESC
             LIMIT %s
             """
-            params = (*scope_params, f"%{query}%", limit_value)
+            params = (*scope_params, f"%{escaped_query}%", limit_value)
 
         try:
             with self._provide_replica_connection(primary=not read) as conn:
