@@ -341,7 +341,7 @@ class DuckDBSyncDataDictionary(SyncDataDictionaryBase):
                 ObjectIdentity(object_name, object_type, schema=schema, dialect=type(self).dialect),
                 source=MetadataSource.CATALOG,
             )
-        return self._ddl_result_from_row(rows[0])
+        return _duckdb_ddl_result_from_row(rows[0], dialect=type(self).dialect)
 
     def _get_native_schema_ddl(
         self, driver: "SyncDriverAdapterBase", schema: "str | None", *, include_dependencies: bool, redact: bool
@@ -350,17 +350,8 @@ class DuckDBSyncDataDictionary(SyncDataDictionaryBase):
         _ = include_dependencies, redact
         rows = driver.select(self._get_domain_query_text("ddl", "by_schema"), schema_name=self.resolve_schema(schema))
         return _duckdb_link_schema_ddl_results(
-            rows, ddl_from_row=self._ddl_result_from_row, references_identifier=self._references_identifier
+            rows, dialect=type(self).dialect, references_identifier=self._references_identifier
         )
-
-    def _ddl_result_from_row(self, row: "Mapping[str, Any]") -> DDLResult:
-        """Build a DDLResult from a ``ddl.sql`` row.
-
-        DuckDB's stored table SQL drops self-referencing foreign keys and leaves referenced table
-        names unquoted, so tables with foreign keys are reported as unsupported; the base class
-        then synthesizes them from catalog metadata.
-        """
-        return _duckdb_ddl_result_from_row(row, dialect=type(self).dialect)
 
     def _get_domain_query_text(self, domain: str, query_name: str) -> str:
         """Return a required direct-domain query for DuckDB."""
@@ -631,7 +622,7 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
                 ObjectIdentity(object_name, object_type, schema=schema, dialect=type(self).dialect),
                 source=MetadataSource.CATALOG,
             )
-        return self._ddl_result_from_row(rows[0])
+        return _duckdb_ddl_result_from_row(rows[0], dialect=type(self).dialect)
 
     async def _get_native_schema_ddl(
         self, driver: "AsyncDriverAdapterBase", schema: "str | None", *, include_dependencies: bool, redact: bool
@@ -642,12 +633,8 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
             self._get_domain_query_text("ddl", "by_schema"), schema_name=self.resolve_schema(schema)
         )
         return _duckdb_link_schema_ddl_results(
-            rows, ddl_from_row=self._ddl_result_from_row, references_identifier=self._references_identifier
+            rows, dialect=type(self).dialect, references_identifier=self._references_identifier
         )
-
-    def _ddl_result_from_row(self, row: "Mapping[str, Any]") -> DDLResult:
-        """Build a DDLResult from a ``ddl.sql`` row."""
-        return _duckdb_ddl_result_from_row(row, dialect=type(self).dialect)
 
     def _get_domain_query_text(self, domain: str, query_name: str) -> str:
         """Return a required direct-domain query for DuckDB."""
@@ -706,6 +693,12 @@ def _duckdb_dependencies_from_rows(
 
 
 def _duckdb_ddl_result_from_row(row: "Mapping[str, Any]", *, dialect: str) -> DDLResult:
+    """Build a DDLResult from a ``ddl.sql`` row.
+
+    DuckDB's stored table SQL drops self-referencing foreign keys and leaves referenced table
+    names unquoted, so tables with foreign keys are reported as unsupported; the base class
+    then synthesizes them from catalog metadata.
+    """
     object_type = str(row.get("object_type") or "table").lower()
     row_schema = row.get("schema_name")
     identity = ObjectIdentity(
@@ -740,12 +733,9 @@ def _duckdb_ddl_result_from_row(row: "Mapping[str, Any]", *, dialect: str) -> DD
 
 
 def _duckdb_link_schema_ddl_results(
-    rows: "Sequence[Mapping[str, Any]]",
-    *,
-    ddl_from_row: "Callable[[Mapping[str, Any]], DDLResult]",
-    references_identifier: "Callable[[str, str], bool]",
+    rows: "Sequence[Mapping[str, Any]]", *, dialect: str, references_identifier: "Callable[[str, str], bool]"
 ) -> "list[DDLResult]":
-    results = [ddl_from_row(row) for row in rows]
+    results = [_duckdb_ddl_result_from_row(row, dialect=dialect) for row in rows]
     raw_sql = {
         (str(row.get("object_type") or "").lower(), str(row.get("object_name") or "")): str(row.get("ddl") or "")
         for row in rows
