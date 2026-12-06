@@ -123,17 +123,9 @@ class TeradataStreamSource:
             handler = self._driver.handle_database_exceptions()
             if sys.exc_info()[1] is None:
                 with handler:
-                    normalized_params = prepare_teradata_parameters(self._parameters)
-                    if normalized_params:
-                        cursor.execute(self._sql, normalized_params)
-                    else:
-                        cursor.execute(self._sql)
+                    self._execute(cursor)
             else:
-                normalized_params = prepare_teradata_parameters(self._parameters)
-                if normalized_params:
-                    self._driver._run_with_exception_handler(handler, cursor.execute, self._sql, normalized_params)
-                else:
-                    self._driver._run_with_exception_handler(handler, cursor.execute, self._sql)
+                self._driver._run_with_exception_handler(handler, self._execute, cursor)
             self._driver._check_pending_exception(handler)
         except BaseException:
             with contextlib.suppress(Exception):
@@ -148,6 +140,18 @@ class TeradataStreamSource:
         )
         self._column_names = self.column_names
         self.column_types = extract_arrow_column_types(cursor.description, column_names=self.column_names)
+
+    def _execute(self, cursor: Any) -> None:
+        """Prepare the stream parameters and execute the query on the cursor.
+
+        Args:
+            cursor: The open Teradata cursor.
+        """
+        normalized_params = prepare_teradata_parameters(self._parameters)
+        if normalized_params:
+            cursor.execute(self._sql, normalized_params)
+        else:
+            cursor.execute(self._sql)
 
     def fetch_chunk(self) -> "list[dict[str, Any]]":
         cursor_manager = self._cursor_manager
