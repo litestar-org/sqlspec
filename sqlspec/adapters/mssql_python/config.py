@@ -248,7 +248,7 @@ class _MssqlPythonSyncSessionConnectionHandler(SyncPoolSessionFactory):
 class MssqlPythonConfig(SyncDatabaseConfig[MssqlPythonConnection, MssqlPythonConnectionPool, MssqlPythonDriver]):
     """Configuration for mssql-python synchronous database connections."""
 
-    __slots__ = ("_pool_enabled", "_raw_connection_config", "_user_connection_hook")
+    __slots__ = ("_raw_connection_config", "_user_connection_hook")
 
     driver_type: "ClassVar[type[MssqlPythonDriver]]" = MssqlPythonDriver
     connection_type: "ClassVar[type[MssqlPythonConnection]]" = MssqlPythonConnection
@@ -292,7 +292,6 @@ class MssqlPythonConfig(SyncDatabaseConfig[MssqlPythonConnection, MssqlPythonCon
             connection_config, driver_features
         )
         self._raw_connection_config = dict(normalized)
-        self._pool_enabled = bool(normalized.get("pool_enabled", features_dict.get("enable_pooling", True)))
         self._user_connection_hook = user_connection_hook
         statement_config, _ = apply_driver_features(statement_config or default_statement_config, features_dict)
         super().__init__(
@@ -394,8 +393,24 @@ class MssqlPythonConfig(SyncDatabaseConfig[MssqlPythonConnection, MssqlPythonCon
 
     def _create_pool(self) -> "MssqlPythonConnectionPool":
         try:
-            return _create_mssql_python_pool(
-                dict(self.connection_config), self.driver_features, self._user_connection_hook
+            connection_config = dict(self.connection_config)
+            pool_size = int(connection_config.get("pool_size", 100))
+            pool_idle_timeout = int(connection_config.get("pool_idle_timeout", 600))
+            tenant_mode = self.driver_features.get("tenant_strategy") is not None
+            pool_enabled = (
+                False
+                if tenant_mode
+                else bool(connection_config.get("pool_enabled", self.driver_features.get("enable_pooling", True)))
+            )
+            connection_string, connect_kwargs = build_connection_config(connection_config)
+            return MssqlPythonConnectionPool(
+                connection_string=connection_string,
+                connect_kwargs=connect_kwargs,
+                max_size=pool_size,
+                idle_timeout=pool_idle_timeout,
+                enabled=pool_enabled,
+                require_unpooled=tenant_mode,
+                on_connection_create=self._user_connection_hook,
             )
         except Exception as exc:
             _raise_mapped_connection_error(exc)
@@ -405,31 +420,6 @@ class MssqlPythonConfig(SyncDatabaseConfig[MssqlPythonConnection, MssqlPythonCon
         if self.connection_instance is not None:
             self.connection_instance.close()
             self.connection_instance = None
-
-
-def _create_mssql_python_pool(
-    connection_config: "dict[str, Any]",
-    driver_features: "dict[str, Any]",
-    on_connection_create: "Callable[[MssqlPythonConnection], None] | None" = None,
-) -> "MssqlPythonConnectionPool":
-    pool_size = int(connection_config.get("pool_size", 100))
-    pool_idle_timeout = int(connection_config.get("pool_idle_timeout", 600))
-    tenant_mode = driver_features.get("tenant_strategy") is not None
-    pool_enabled = (
-        False
-        if tenant_mode
-        else bool(connection_config.get("pool_enabled", driver_features.get("enable_pooling", True)))
-    )
-    connection_string, connect_kwargs = build_connection_config(connection_config)
-    return MssqlPythonConnectionPool(
-        connection_string=connection_string,
-        connect_kwargs=connect_kwargs,
-        max_size=pool_size,
-        idle_timeout=pool_idle_timeout,
-        enabled=pool_enabled,
-        require_unpooled=tenant_mode,
-        on_connection_create=on_connection_create,
-    )
 
 
 def _normalize_mssql_python_init(
