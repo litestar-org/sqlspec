@@ -69,7 +69,7 @@ def replace_null_parameters_with_literals(
         Tuple containing the transformed expression and updated parameters.
     """
     if not parameters or is_many:
-        return expression, (parameters if isinstance(parameters, (dict, list, tuple)) else None)
+        return expression, _as_concrete_payload(parameters)
 
     if parameter_profile is None:
         msg = "replace_null_parameters_with_literals() requires parameter_profile for non-empty parameters"
@@ -275,6 +275,8 @@ class _PlaceholderLiteralTransformer:
 
 
 def _as_concrete_payload(parameters: "ParameterPayload") -> "ConvertedParameters":
+    if parameters is None:
+        return None
     if isinstance(parameters, (dict, list, tuple)):
         return parameters
     if isinstance(parameters, Mapping):
