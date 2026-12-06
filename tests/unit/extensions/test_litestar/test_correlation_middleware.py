@@ -46,10 +46,6 @@ async def test_litestar_correlation_middleware_restores_previous_correlation_id(
         CorrelationContext.clear()
 
 
-def test_correlation_middleware_slots_include_cached_extractor() -> None:
-    assert CorrelationMiddleware.__slots__ == ("_app", "_extractor", "_header_bytes", "_headers")
-
-
 async def test_litestar_correlation_middleware_sanitizes_header_value() -> None:
     seen: dict[str, Any] = {}
     raw_value = f"  {'x' * 200}  "

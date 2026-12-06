@@ -566,19 +566,6 @@ def _is_valid_config(config: Any) -> bool:
     return False
 
 
-def _is_owned_by_user_or_root(path: Path, current_uid: int | None) -> bool:
-    try:
-        path_stat = path.stat(follow_symlinks=False)
-    except OSError:
-        return False
-    mode = getattr(path_stat, "st_mode", 0)
-    if stat.S_ISLNK(mode):
-        return False
-    if current_uid is None:
-        return True
-    return path_stat.st_uid in {current_uid, 0}
-
-
 def _is_safe_directory(path: Path, current_uid: int | None) -> bool:
     """Return True when ``path`` is a non-symlinked directory that the current user or root owns."""
     try:

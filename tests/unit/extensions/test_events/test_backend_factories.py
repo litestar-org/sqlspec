@@ -2,6 +2,7 @@
 """Unit tests for adapter-specific event backend factories."""
 
 import json
+import logging
 from datetime import UTC
 from inspect import isawaitable
 from types import SimpleNamespace
@@ -952,3 +953,23 @@ async def test_backend_counts_only_owned_settlements(backend_path: str, operatio
             await result
 
     assert runtime.metrics == [f"events.{operation}.unowned", f"events.{operation}"]
+
+
+@pytest.mark.parametrize(("config_name", "mode"), [("OracleSyncConfig", "sync"), ("OracleAsyncConfig", "async")])
+def test_oracle_aq_backend_logs_backend_ready(config_name: str, mode: str, caplog: pytest.LogCaptureFixture) -> None:
+    """Oracle AQ sync and async backends both emit the backend_ready DEBUG record."""
+    pytest.importorskip("oracledb")
+    from sqlspec.adapters.oracledb import config as oracle_config
+    from sqlspec.adapters.oracledb.events.backend import create_event_backend
+
+    config = getattr(oracle_config, config_name)(connection_config={"dsn": "localhost/xe"})
+    with caplog.at_level(logging.DEBUG, logger="sqlspec.events.oracle"):
+        create_event_backend(config, "aq", {})
+
+    ready = [
+        record.__dict__["extra_fields"]
+        for record in caplog.records
+        if record.getMessage() == "event.listen"
+        and record.__dict__.get("extra_fields", {}).get("status") == "backend_ready"
+    ]
+    assert [fields["mode"] for fields in ready] == [mode]

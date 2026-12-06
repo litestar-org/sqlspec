@@ -26,11 +26,11 @@ from sqlspec.storage._staging_sql import (
     build_checkpoint_insert_sql,
     build_checkpoint_select_sql,
     build_checkpoint_table_ddl,
+    build_delete_all_sql,
     build_drop_stage_table_sql,
     build_stage_merge_sql,
     build_stage_table_ddl,
     build_teradata_checkpoint_probe,
-    format_storage_identifier,
     normalize_storage_dialect,
     resolve_stage_table_name,
 )
@@ -109,7 +109,7 @@ def execute_staged_load_sync(
         execute_ddl(ddl)
     try:
         if overwrite and not conflict_keys:
-            driver.execute(f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}")
+            driver.execute(build_delete_all_sql(dialect, table))
         job = raw_loader(resolved_stage, arrow_table, partitioner=partitioner, overwrite=False, telemetry=telemetry)
         if columns and arrow_table.num_rows > 0:
             _validate_stage_conflict_keys(columns, conflict_keys)
@@ -204,9 +204,7 @@ async def execute_staged_load_async(
     job: StorageBridgeJob | None = None
     try:
         if overwrite and not conflict_keys:
-            await driver.execute(
-                f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}"
-            )
+            await driver.execute(build_delete_all_sql(dialect, table))
         job = cast(
             "StorageBridgeJob",
             await raw_loader(
@@ -263,6 +261,7 @@ def execute_load_from_storage_sync(
     executor: Literal["thread", "process"] = "thread",
     arrow_schema: Any = None,
     type_casts: Mapping[str, str] | None = None,
+    regular_stage_table: bool = False,
 ) -> StorageBridgeJob:
     """Execute single-shard or multi-shard synchronous storage ingestion with checkpointing, staging, and index management."""
     is_source_sequence, source_str, has_glob_or_prefix = _is_multi_shard_source(source)
@@ -312,6 +311,7 @@ def execute_load_from_storage_sync(
                 executor=executor,
                 arrow_schema=arrow_schema,
                 type_casts=type_casts,
+                regular_stage_table=regular_stage_table,
             )
 
     pipeline = driver._storage_pipeline()
@@ -343,7 +343,9 @@ def execute_load_from_storage_sync(
     effective_target = resolved_stage or table
     if resolved_stage is not None:
         execute_ddl = driver.execute_script if dialect in SAP_DIALECTS else driver.execute
-        for ddl in build_stage_table_ddl(dialect, table, resolved_stage, multi_worker=max_workers > 1):
+        for ddl in build_stage_table_ddl(
+            dialect, table, resolved_stage, multi_worker=max_workers > 1 or regular_stage_table
+        ):
             execute_ddl(ddl)
 
     total_rows = 0
@@ -356,7 +358,7 @@ def execute_load_from_storage_sync(
 
     try:
         if overwrite and pending_shards and not conflict_keys:
-            driver.execute(f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}")
+            driver.execute(build_delete_all_sql(dialect, table))
 
         decoded_shards = _decode_pending_shards_sync(
             pending_shards,
@@ -469,6 +471,7 @@ async def execute_load_from_storage_async(
     executor: Literal["thread", "process"] = "thread",
     arrow_schema: Any = None,
     type_casts: Mapping[str, str] | None = None,
+    regular_stage_table: bool = False,
 ) -> StorageBridgeJob:
     """Execute single-shard or multi-shard asynchronous storage ingestion with checkpointing, staging, and index management."""
     _ = executor
@@ -525,6 +528,7 @@ async def execute_load_from_storage_async(
                 executor=executor,
                 arrow_schema=arrow_schema,
                 type_casts=type_casts,
+                regular_stage_table=regular_stage_table,
             )
         except BaseException as caught:
             index_error = caught
@@ -561,7 +565,9 @@ async def execute_load_from_storage_async(
     effective_target = resolved_stage or table
     if resolved_stage is not None:
         execute_ddl = driver.execute_script if dialect in SAP_DIALECTS else driver.execute
-        for ddl in build_stage_table_ddl(dialect, table, resolved_stage, multi_worker=max_workers > 1):
+        for ddl in build_stage_table_ddl(
+            dialect, table, resolved_stage, multi_worker=max_workers > 1 or regular_stage_table
+        ):
             await execute_ddl(ddl)
 
     total_rows = 0
@@ -575,9 +581,7 @@ async def execute_load_from_storage_async(
     load_error: BaseException | None = None
     try:
         if overwrite and pending_shards and not conflict_keys:
-            await driver.execute(
-                f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}"
-            )
+            await driver.execute(build_delete_all_sql(dialect, table))
 
         decoded_shards: list[tuple[str, Any, int, float]] = []
         if pending_shards:

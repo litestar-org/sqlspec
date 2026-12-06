@@ -1,6 +1,7 @@
 # pyright: reportPrivateUsage=false
 """Tests for Oracle ADK store behavior."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from inspect import isawaitable
@@ -1613,3 +1614,61 @@ async def test_oracle_adk_get_events_limit_reverses_desc_rows_to_chronological(i
         maybe_bool = store.get_events("app", "u1", "s1", limit=True)
         if isawaitable(maybe_bool):
             await maybe_bool
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("store_cls", [OracleSyncADKStore, OracleAsyncADKStore])
+async def test_oracle_adk_create_tables_logs_storage_type_at_debug(
+    store_cls: type[OracleSyncADKStore | OracleAsyncADKStore], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both sync and async Oracle ADK stores log table creation storage type at DEBUG."""
+    config = _config_for_storage(JSONStorageType.JSON_NATIVE)
+    config.extension_config = {"adk": {}}
+    config.provide_session.side_effect = RuntimeError("stop after log")
+    store = store_cls(config)
+    caplog.set_level(logging.DEBUG, logger="sqlspec.adapters.oracledb.adk.store")
+
+    with pytest.raises(RuntimeError, match="stop after log"):
+        result = store.create_tables()
+        if isawaitable(result):
+            await result
+
+    levels = [record.levelno for record in caplog.records if record.getMessage().startswith("Creating ADK tables")]
+    assert levels == [logging.DEBUG]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(("query", "expected_pattern"), [("100%_X", "%100!%!_x%"), ("a!b", "%a!!b%")])
+async def test_oracle_memory_simple_search_escapes_like_wildcards(
+    is_async: bool, query: str, expected_pattern: str
+) -> None:
+    """Simple Oracle memory search escapes %, _, and ! with ESCAPE '!' in sync and async stores."""
+    config = _config_for_storage(JSONStorageType.BLOB_JSON)
+    config.extension_config = {"adk": {"memory_use_fts": False}}
+    cursor = MagicMock()
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    executed: list[tuple[str, Any]] = []
+
+    def execute(sql: str, params: Any) -> None:
+        executed.append((sql, params))
+
+    if is_async:
+        cursor.execute = AsyncMock(side_effect=execute)
+        cursor.fetchall = AsyncMock(return_value=[])
+        config.provide_connection.return_value.__aenter__.return_value = connection
+        store: Any = OracleAsyncADKMemoryStore(config)
+    else:
+        cursor.execute.side_effect = execute
+        cursor.fetchall.return_value = []
+        config.provide_connection.return_value.__enter__.return_value = connection
+        store = OracleSyncADKMemoryStore(config)
+
+    result = store.search_entries(query, "app", "user")
+    if isawaitable(result):
+        await result
+
+    sql, params = executed[-1]
+    assert params["pattern"] == expected_pattern
+    assert "LIKE :pattern ESCAPE '!'" in sql

@@ -2361,43 +2361,25 @@ def _partition_table_fixture_shards(
     exportable = [{key: _exportable_value(value) for key, value in row.items()} for row in rows]
     shards: list[str] = []
 
-    if jsonl:
-        current_lines: list[str] = []
-        current_bytes = 0
-        for row in exportable:
-            line = f"{to_json(row)}\n"
-            line_bytes = len(line.encode("utf-8"))
-            if current_lines and (
-                (max_rows_per_shard is not None and len(current_lines) >= max_rows_per_shard)
-                or (max_shard_bytes is not None and current_bytes + line_bytes > max_shard_bytes)
-            ):
-                shards.append("".join(current_lines))
-                current_lines = [line]
-                current_bytes = line_bytes
-            else:
-                current_lines.append(line)
-                current_bytes += line_bytes
-        if current_lines:
-            shards.append("".join(current_lines))
-    else:
-        current_rows: list[str] = []
-        current_bytes = 2
-        for row in exportable:
-            row_json = to_json(row)
-            row_bytes = len(row_json.encode("utf-8"))
-            row_cost = row_bytes if not current_rows else (1 + row_bytes)
-            if current_rows and (
-                (max_rows_per_shard is not None and len(current_rows) >= max_rows_per_shard)
-                or (max_shard_bytes is not None and current_bytes + row_cost > max_shard_bytes)
-            ):
-                shards.append(f"[{','.join(current_rows)}]")
-                current_rows = [row_json]
-                current_bytes = 2 + row_bytes
-            else:
-                current_rows.append(row_json)
-                current_bytes += row_cost
-        if current_rows:
-            shards.append(f"[{','.join(current_rows)}]")
+    base_bytes = 0 if jsonl else 2
+    current: list[str] = []
+    current_bytes = base_bytes
+    for row in exportable:
+        item = f"{to_json(row)}\n" if jsonl else to_json(row)
+        item_bytes = len(item.encode("utf-8"))
+        item_cost = item_bytes if jsonl or not current else 1 + item_bytes
+        if current and (
+            (max_rows_per_shard is not None and len(current) >= max_rows_per_shard)
+            or (max_shard_bytes is not None and current_bytes + item_cost > max_shard_bytes)
+        ):
+            shards.append("".join(current) if jsonl else f"[{','.join(current)}]")
+            current = [item]
+            current_bytes = base_bytes + item_bytes
+        else:
+            current.append(item)
+            current_bytes += item_cost
+    if current:
+        shards.append("".join(current) if jsonl else f"[{','.join(current)}]")
 
     return shards
 

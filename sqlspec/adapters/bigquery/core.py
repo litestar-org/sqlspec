@@ -121,7 +121,6 @@ def storage_api_available() -> bool:
     return True
 
 
-_BIGQUERY_MODULE: Any | None = None
 _UUID_TYPES: tuple[type[Any], ...] = tuple(build_uuid_coercions().keys())
 _BQ_TYPE_MAP: "dict[type[Any], tuple[str, str | None]]" = {
     bool: ("BOOL", None),
@@ -268,8 +267,10 @@ def create_parameters(parameters: Any, json_serializer: "Callable[[Any], str] | 
     if isinstance(parameters, dict):
         for name, value in parameters.items():
             param_name_for_bq = name.lstrip("@")
-            if _is_query_parameter(value):
-                bq_parameters.append(cast("BigQueryParam", value))
+            if isinstance(
+                value, (bigquery.ScalarQueryParameter, bigquery.ArrayQueryParameter, bigquery.StructQueryParameter)
+            ):
+                bq_parameters.append(value)
                 continue
             declared_type: type[Any] | None = None
             if type(value) is TypedParameter:
@@ -294,7 +295,9 @@ def create_parameters(parameters: Any, json_serializer: "Callable[[Any], str] | 
             elif param_type == "JSON":
                 bq_parameters.append(_create_json_parameter(param_name_for_bq, actual_value, json_serializer))
             elif param_type:
-                bq_parameters.append(_create_scalar_parameter(param_name_for_bq, actual_value, param_type))
+                bq_parameters.append(
+                    cast("BigQueryParam", bigquery.ScalarQueryParameter(param_name_for_bq, param_type, actual_value))
+                )
             else:
                 msg = f"Unsupported BigQuery parameter type for value of param '{name}': {type(actual_value)}"
                 raise SQLSpecError(msg)
@@ -1063,7 +1066,6 @@ def _create_array_parameter(
     Returns:
         ArrayQueryParameter instance.
     """
-    bigquery = _load_bigquery_module()
     if value is None:
         normalized_items: list[Any] = []
     else:
@@ -1100,45 +1102,10 @@ def _create_json_parameter(
     Returns:
         ScalarQueryParameter with JSON type.
     """
-    bigquery = _load_bigquery_module()
     normalized = value
     if value is not None and json_serializer is not None:
         normalized = from_json(json_serializer(value))
     return cast("BigQueryParam", bigquery.ScalarQueryParameter(name, "JSON", normalized))
-
-
-def _create_scalar_parameter(name: str, value: Any, param_type: str) -> "BigQueryParam":
-    """Create BigQuery scalar parameter.
-
-    Args:
-        name: Parameter name.
-        value: Scalar value.
-        param_type: BigQuery parameter type (INT64, FLOAT64, etc.).
-
-    Returns:
-        ScalarQueryParameter instance.
-    """
-    bigquery = _load_bigquery_module()
-    return cast("BigQueryParam", bigquery.ScalarQueryParameter(name, param_type, value))
-
-
-def _is_query_parameter(value: Any) -> bool:
-    """Return whether the value is already a BigQuery query parameter.
-
-    Args:
-        value: Candidate parameter value.
-
-    Returns:
-        True when the value is a prebuilt BigQuery parameter object.
-    """
-    bigquery = _load_bigquery_module()
-    return isinstance(
-        value, (bigquery.ScalarQueryParameter, bigquery.ArrayQueryParameter, bigquery.StructQueryParameter)
-    )
-
-
-def _load_bigquery_module() -> Any:
-    return bigquery if _BIGQUERY_MODULE is None else _BIGQUERY_MODULE
 
 
 def _resolve_declared_element_type(declared_type: "type[Any] | None") -> "str | None":
@@ -1176,8 +1143,7 @@ def _query_parameter_type(value: Any, declared_type: "type[Any] | None" = None) 
     if isinstance(value, _UUID_TYPES):
         return ("STRING", None)
 
-    bq_mod = _load_bigquery_module()
-    if isinstance(value, bq_mod.StructQueryParameter):
+    if isinstance(value, bigquery.StructQueryParameter):
         return ("STRUCT", None)
 
     if value is None:

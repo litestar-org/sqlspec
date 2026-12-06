@@ -119,7 +119,7 @@ class SQLSpecPlugin:
             state for state in self._config_states if _uses_request_routing(state)
         )
 
-        correlation_state = self._first_correlation_state()
+        correlation_state = next((state for state in self._config_states if state.enable_correlation_middleware), None)
         self._extractor = (
             CorrelationExtractor(
                 primary_header=correlation_state.correlation_header,
@@ -830,7 +830,8 @@ class SQLSpecPlugin:
                     primary_pin_secret=state.primary_pin_secret,
                 )
             set_context_value(request.ctx, _ROUTING_SCOPE_KEY, RoutingContext.set(payload))
-        self._set_observability_contexts(request)
+        self._set_correlation_context(request)
+        self._set_sqlcommenter_context(request)
         try:
             tenant_keys = tuple(state.config for state in self._config_states if _has_tenant_strategy(state.config))
             if tenant_keys and not has_context_value(request.ctx, _TENANT_SCOPE_KEY):
@@ -909,15 +910,6 @@ class SQLSpecPlugin:
             for state in self._config_states
         )
 
-    def _set_observability_contexts(self, request: Any) -> None:
-        """Set request-scoped observability contexts.
-
-        Args:
-            request: Sanic request instance.
-        """
-        self._set_correlation_context(request)
-        self._set_sqlcommenter_context(request)
-
     def _restore_observability_contexts(self, request: Any, response: Any | None) -> None:
         """Restore request-scoped observability contexts.
 
@@ -967,11 +959,14 @@ class SQLSpecPlugin:
         Args:
             request: Sanic request instance.
         """
-        config_state = self._first_sqlcommenter_state()
+        config_state = next((state for state in self._config_states if self._state_enables_sqlcommenter(state)), None)
         if config_state is None:
             return
 
-        attrs = {"framework": config_state.sqlcommenter_framework, "route": self._request_route(request)}
+        attrs = {
+            "framework": config_state.sqlcommenter_framework,
+            "route": str(getattr(request, "uri_template", None) or getattr(request, "path", "")),
+        }
         action = self._request_action(request)
         if action is not None:
             attrs["action"] = action
@@ -990,28 +985,6 @@ class SQLSpecPlugin:
         previous = pop_context_value(request.ctx, "_sqlspec_previous_sqlcommenter")
         SQLCommenterContext.set(previous)
 
-    def _first_correlation_state(self) -> SanicConfigState | None:
-        """Return the first config state with correlation enabled.
-
-        Returns:
-            Matching configuration state, if any.
-        """
-        for config_state in self._config_states:
-            if config_state.enable_correlation_middleware:
-                return config_state
-        return None
-
-    def _first_sqlcommenter_state(self) -> SanicConfigState | None:
-        """Return the first config state with SQLCommenter enabled.
-
-        Returns:
-            Matching configuration state, if any.
-        """
-        for config_state in self._config_states:
-            if self._state_enables_sqlcommenter(config_state):
-                return config_state
-        return None
-
     def _state_enables_sqlcommenter(self, config_state: SanicConfigState) -> bool:
         """Return whether one config state enables SQLCommenter middleware.
 
@@ -1025,17 +998,6 @@ class SQLSpecPlugin:
         return bool(
             config_state.enable_sqlcommenter_middleware and getattr(statement_config, "enable_sqlcommenter", False)
         )
-
-    def _request_route(self, request: Any) -> str:
-        """Return the best available Sanic route template.
-
-        Args:
-            request: Sanic request instance.
-
-        Returns:
-            Route template or path.
-        """
-        return str(getattr(request, "uri_template", None) or getattr(request, "path", ""))
 
     def _request_action(self, request: Any) -> str | None:
         """Return the best available Sanic handler action.
@@ -1085,11 +1047,7 @@ class SQLSpecPlugin:
         try:
             if config.supports_connection_pooling:
                 pool = get_context_value(request.app.ctx, config_state.pool_key)
-                if bind_payload:
-                    with TenantContext.bind(payload):
-                        connection_manager = with_ensure_async_(config.provide_connection(pool))
-                        connection = await connection_manager.__aenter__()
-                else:
+                with TenantContext.bind(payload) if bind_payload else contextlib.nullcontext():
                     connection_manager = with_ensure_async_(config.provide_connection(pool))
                     connection = await connection_manager.__aenter__()
                 set_context_value(request.ctx, self._connection_manager_key(config_state), connection_manager)
@@ -1098,11 +1056,9 @@ class SQLSpecPlugin:
                     connection_manager = with_ensure_async_(config.provide_connection())
                     connection = await connection_manager.__aenter__()
                 set_context_value(request.ctx, self._connection_manager_key(config_state), connection_manager)
-            elif bind_payload:
-                with TenantContext.bind(payload):
-                    connection = await ensure_async_(config.create_connection)()
             else:
-                connection = await ensure_async_(config.create_connection)()
+                with TenantContext.bind(payload) if bind_payload else contextlib.nullcontext():
+                    connection = await ensure_async_(config.create_connection)()
         except BaseException:
             pop_context_value(request.ctx, payload_key)
             raise
@@ -1130,7 +1086,7 @@ class SQLSpecPlugin:
             else:
                 has_exception = get_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, None) is not None
                 status_code = self._response_status_code(response)
-                if not has_exception and self._should_commit(config_state, status_code):
+                if not has_exception and config_state.should_commit(status_code):
                     try:
                         await self._commit_target(request, connection, config_state)
                     except BaseException:
@@ -1221,30 +1177,11 @@ class SQLSpecPlugin:
                 )
                 exit_args = (type(exc), exc, exc.__traceback__) if exc is not None else (None, None, None)
 
-                if connection_manager is not None:
-                    if has_payload:
-                        with TenantContext.bind(captured_payload):
-                            await connection_manager.__aexit__(*exit_args)
-                    else:
+                with TenantContext.bind(captured_payload) if has_payload else contextlib.nullcontext():
+                    if connection_manager is not None:
                         await connection_manager.__aexit__(*exit_args)
-                elif connection is not None:
-                    if has_payload:
-                        with TenantContext.bind(captured_payload):
-                            await ensure_async_(connection.close)()
-                    else:
+                    elif connection is not None:
                         await ensure_async_(connection.close)()
-
-    def _should_commit(self, config_state: SanicConfigState, status_code: int) -> bool:
-        """Determine whether a response status should commit.
-
-        Args:
-            config_state: Configuration state.
-            status_code: HTTP response status.
-
-        Returns:
-            ``True`` when the transaction should commit.
-        """
-        return config_state.should_commit(status_code)
 
     def _response_status_code(self, response: Any) -> int:
         """Return a Sanic response status code.

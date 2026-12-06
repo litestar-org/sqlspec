@@ -17,6 +17,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -2266,25 +2267,10 @@ def group_migrations_by_type(migrations: list[tuple[str, Path]]) -> list[tuple[s
     if not migrations:
         return []
 
-    groups: list[tuple[str, list[tuple[str, Path]]]] = []
-    current_type: str | None = None
-    current_group: list[tuple[str, Path]] = []
-
-    for version, path in migrations:
-        file_type = "py" if path.suffix == ".py" else "sql"
-
-        if file_type != current_type:
-            if current_group and current_type is not None:
-                groups.append((current_type, current_group))
-            current_type = file_type
-            current_group = [(version, path)]
-        else:
-            current_group.append((version, path))
-
-    if current_group and current_type is not None:
-        groups.append((current_type, current_group))
-
-    return groups
+    return [
+        (file_type, [(version, path) for version, path in group])
+        for file_type, group in groupby(migrations, key=_migration_file_type)
+    ]
 
 
 def schema_ddl_statements(create_res: Iterable[object], drop_res: Iterable[object]) -> tuple[list[str], list[str]]:
@@ -2423,6 +2409,21 @@ def _coalesce_sql_directives(migrations: list[tuple[str, Path]]) -> tuple[bool |
     return next(iter(tx_values)), next(iter(schema_values))
 
 
+def _migration_file_type(migration: tuple[str, Path]) -> str:
+    """Return the squash file type of one ``(version, path)`` migration entry."""
+    _, path = migration
+    return "py" if path.suffix == ".py" else "sql"
+
+
+def _directive_group_key(migration: tuple[str, Path]) -> tuple[str, bool | None, str | None]:
+    """Return the file type and SQL directives that decide a migration's squash group."""
+    _, path = migration
+    if path.suffix == ".py":
+        return "py", None, None
+    transactional, schema = _extract_sql_directives(path)
+    return "sql", transactional, schema
+
+
 def _group_migrations_with_directives(
     migrations: list[tuple[str, Path]],
 ) -> list[tuple[str, bool | None, str | None, list[tuple[str, Path]]]]:
@@ -2430,23 +2431,7 @@ def _group_migrations_with_directives(
     if not migrations:
         return []
 
-    groups: list[tuple[str, bool | None, str | None, list[tuple[str, Path]]]] = []
-    current_key: tuple[str, bool | None, str | None] | None = None
-    current_group: list[tuple[str, Path]] = []
-
-    for version, path in migrations:
-        file_type = "py" if path.suffix == ".py" else "sql"
-        transactional, schema = _extract_sql_directives(path) if file_type == "sql" else (None, None)
-        key = (file_type, transactional, schema)
-        if key != current_key:
-            if current_group and current_key is not None:
-                groups.append((current_key[0], current_key[1], current_key[2], current_group))
-            current_key = key
-            current_group = [(version, path)]
-        else:
-            current_group.append((version, path))
-
-    if current_group and current_key is not None:
-        groups.append((current_key[0], current_key[1], current_key[2], current_group))
-
-    return groups
+    return [
+        (key[0], key[1], key[2], [(version, path) for version, path in group])
+        for key, group in groupby(migrations, key=_directive_group_key)
+    ]

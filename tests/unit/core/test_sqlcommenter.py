@@ -42,12 +42,6 @@ def test_append_comment_preserves_trailing_semicolon() -> None:
     assert result == "SELECT 1 /* route='%2Fusers' */;"
 
 
-def test_sqlcommenter_prefix_constant_removed() -> None:
-    """The unused SQLCommenter prefix constant should stay removed."""
-
-    assert not hasattr(sqlcommenter_module, "_SQLCOMMENTER_PREFIX")
-
-
 def test_generate_comment_lexicographic_sort() -> None:
     attrs: dict[str, str | None] = {"z_key": "z", "a_key": "a", "m_key": "m"}
     result = generate_comment(attrs)

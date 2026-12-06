@@ -291,7 +291,7 @@ class _AsyncpgCloudSqlConnector:
 
     async def __call__(self, *args: Any, **kwargs: Any) -> "AsyncpgConnection":
         _ = args
-        connector = self._config._get_cloud_sql_connector()
+        connector = self._config._cloud_sql_connector
         if connector is None:
             msg = "Cloud SQL connector is not initialized"
             raise ImproperConfigurationError(msg)
@@ -328,7 +328,7 @@ class _AsyncpgAlloydbConnector:
 
     async def __call__(self, *args: Any, **kwargs: Any) -> "AsyncpgConnection":
         _ = args
-        connector = self._config._get_alloydb_connector()
+        connector = self._config._alloydb_connector
         if connector is None:
             msg = "AlloyDB connector is not initialized"
             raise ImproperConfigurationError(msg)
@@ -709,14 +709,6 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
             key = "dsn" if ("://" in endpoint or "=" in endpoint) else "host"
             return {"connection_config_overrides": {key: endpoint}}
         return super()._build_replica_spec_overrides(spec_input)
-
-    def _get_cloud_sql_connector(self) -> Any | None:
-        """Return the configured Cloud SQL connector instance."""
-        return self._cloud_sql_connector
-
-    def _get_alloydb_connector(self) -> Any | None:
-        """Return the configured AlloyDB connector instance."""
-        return self._alloydb_connector
 
     def _connector_retry_settings(self) -> "tuple[int, float, float]":
         max_retries = int(self.driver_features.get("connector_retry_count", DEFAULT_CONNECTOR_RETRY_COUNT))

@@ -268,7 +268,7 @@ class _BaseTableEventQueue:
             row is None
             or row.get("channel") != channel
             or leased_until <= self._utcnow()
-            or not self._claim_verified(row, leased_until)
+            or not claim_verified(row, leased_until)
         ):
             return None
         return row
@@ -362,17 +362,6 @@ class _BaseTableEventQueue:
                 "created_at": now + timedelta(microseconds=index),
             })
         return event_ids, records
-
-    @staticmethod
-    def _claim_verified(row: "dict[str, Any] | None", leased_until: "datetime") -> bool:
-        """Confirm claim ownership by matching the stored lease against the claimer's token.
-
-        Drivers that cannot report rows affected return zero for a successful
-        claim UPDATE, so a zero rowcount alone cannot distinguish a won claim
-        from a lost race. The persisted ``lease_expires_at`` value identifies
-        the winning claimer.
-        """
-        return claim_verified(row, leased_until)
 
     @staticmethod
     def _hydrate_event(
@@ -478,20 +467,14 @@ class SyncTableEventQueue(_BaseTableEventQueue):
         attempt = 0
         while attempt < self._max_claim_attempts:
             attempt += 1
+            row: dict[str, Any] | None = None
             if self._select_for_update:
                 event = self._claim_locked_candidate(channel)
                 if event is not None:
                     self._reset_empty_poll_delay(channel)
                     return event
-                self._runtime.increment_metric("events.poll.empty")
-                delay = self._next_empty_poll_delay(channel, poll_interval)
-                if delay > 0:
-                    if stop_event is None:
-                        time.sleep(delay)
-                    else:
-                        stop_event.wait(delay)
-                return None
-            row = self._fetch_candidate(channel)
+            else:
+                row = self._fetch_candidate(channel)
             if row is None:
                 self._runtime.increment_metric("events.poll.empty")
                 delay = self._next_empty_poll_delay(channel, poll_interval)
@@ -503,9 +486,8 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                 return None
             now = self._utcnow()
             leased_until = self._lease_deadline(now)
-            claimed = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-            if not claimed:
-                claimed = self._claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
+            rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+            claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
                 self._reset_empty_poll_delay(channel)
                 return self._hydrate_claimed_event(row, leased_until)
@@ -518,9 +500,8 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             return None
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
-        claimed = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-        if not claimed:
-            claimed = self._claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
+        rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+        claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
             event = self._hydrate_claimed_event(row, leased_until)
             self._reset_empty_poll_delay(event.channel)
@@ -661,9 +642,10 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                     return None
                 now = self._utcnow()
                 leased_until = self._lease_deadline(now)
-                claimed = self._execute_with_driver(
+                rows_affected = self._execute_with_driver(
                     driver, self._claim_statement, self._claim_parameters(row, now, leased_until)
                 )
+                claimed = rows_affected > 0
                 if not claimed:
                     verify_row = driver.select_one_or_none(
                         SQL(
@@ -673,7 +655,7 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                         )
                     )
                     verify_row = self._normalize_queue_row(verify_row)
-                    claimed = self._claim_verified(verify_row, leased_until)
+                    claimed = claim_verified(verify_row, leased_until)
                 if not claimed:
                     driver.rollback()
                     return None
@@ -798,17 +780,14 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         attempt = 0
         while attempt < self._max_claim_attempts:
             attempt += 1
+            row: dict[str, Any] | None = None
             if self._select_for_update:
                 event = await self._claim_locked_candidate(channel)
                 if event is not None:
                     self._reset_empty_poll_delay(channel)
                     return event
-                self._runtime.increment_metric("events.poll.empty")
-                delay = self._next_empty_poll_delay(channel, poll_interval)
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                return None
-            row = await self._fetch_candidate(channel)
+            else:
+                row = await self._fetch_candidate(channel)
             if row is None:
                 self._runtime.increment_metric("events.poll.empty")
                 delay = self._next_empty_poll_delay(channel, poll_interval)
@@ -817,9 +796,8 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
                 return None
             now = self._utcnow()
             leased_until = self._lease_deadline(now)
-            claimed = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-            if not claimed:
-                claimed = self._claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
+            rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+            claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
                 self._reset_empty_poll_delay(channel)
                 return await self._hydrate_claimed_event(row, leased_until)
@@ -832,9 +810,8 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             return None
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
-        claimed = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-        if not claimed:
-            claimed = self._claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
+        rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+        claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
             event = await self._hydrate_claimed_event(row, leased_until)
             self._reset_empty_poll_delay(event.channel)
@@ -1012,9 +989,10 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             return None
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
-        claimed = await self._execute_with_driver(
+        rows_affected = await self._execute_with_driver(
             driver, self._claim_statement, self._claim_parameters(row, now, leased_until)
         )
+        claimed = rows_affected > 0
         if not claimed:
             verify_row = await driver.select_one_or_none(
                 SQL(
@@ -1022,7 +1000,7 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
                 )
             )
             verify_row = self._normalize_queue_row(verify_row)
-            claimed = self._claim_verified(verify_row, leased_until)
+            claimed = claim_verified(verify_row, leased_until)
         if not claimed:
             await driver.rollback()
             return None
@@ -1097,16 +1075,16 @@ def build_queue_backend(
     runtime_hints = hints or get_runtime_hints(resolved_adapter, config)
     kwargs: dict[str, Any] = {
         "queue_table": settings.get("queue_table"),
-        "lease_seconds": _resolve_int_setting(settings, "lease_seconds", runtime_hints.lease_seconds),
-        "retention_seconds": _resolve_int_setting(settings, "retention_seconds", runtime_hints.retention_seconds),
-        "select_for_update": _resolve_bool_setting(settings, "select_for_update", runtime_hints.select_for_update),
-        "skip_locked": _resolve_bool_setting(settings, "skip_locked", runtime_hints.skip_locked),
-        "cleanup_on_ack": _resolve_bool_setting(settings, "cleanup_on_ack", runtime_hints.cleanup_on_ack),
-        "use_run_in_transaction": _resolve_bool_setting(
-            settings, "use_run_in_transaction", runtime_hints.use_run_in_transaction
+        "lease_seconds": int(_setting_or(settings, "lease_seconds", runtime_hints.lease_seconds)),
+        "retention_seconds": int(_setting_or(settings, "retention_seconds", runtime_hints.retention_seconds)),
+        "select_for_update": bool(_setting_or(settings, "select_for_update", runtime_hints.select_for_update)),
+        "skip_locked": bool(_setting_or(settings, "skip_locked", runtime_hints.skip_locked)),
+        "cleanup_on_ack": bool(_setting_or(settings, "cleanup_on_ack", runtime_hints.cleanup_on_ack)),
+        "use_run_in_transaction": bool(
+            _setting_or(settings, "use_run_in_transaction", runtime_hints.use_run_in_transaction)
         ),
-        "max_attempts": _resolve_int_setting(settings, "max_attempts", 5),
-        "retry_backoff_seconds": _resolve_float_setting(settings, "retry_backoff_seconds", 1.0),
+        "max_attempts": int(_setting_or(settings, "max_attempts", 5)),
+        "retry_backoff_seconds": float(_setting_or(settings, "retry_backoff_seconds", 1.0)),
     }
     if config.is_async:
         return AsyncTableEventQueue(config, **kwargs)
@@ -1120,28 +1098,7 @@ def _provide_session(config: Any, *, read_only: bool = False) -> Any:
     return config.provide_session()
 
 
-def _resolve_bool_setting(settings: "dict[str, Any]", key: str, default: bool) -> bool:
-    if key not in settings:
-        return bool(default)
+def _setting_or(settings: "dict[str, Any]", key: str, default: Any) -> Any:
+    """Return the configured value for ``key``, or ``default`` when it is missing or ``None``."""
     value = settings.get(key)
-    if value is None:
-        return bool(default)
-    return bool(value)
-
-
-def _resolve_int_setting(settings: "dict[str, Any]", key: str, default: int) -> int:
-    if key not in settings:
-        return int(default)
-    value = settings.get(key)
-    if value is None:
-        return int(default)
-    return int(value)
-
-
-def _resolve_float_setting(settings: "dict[str, Any]", key: str, default: float) -> float:
-    if key not in settings:
-        return float(default)
-    value = settings.get(key)
-    if value is None:
-        return float(default)
-    return float(value)
+    return default if value is None else value

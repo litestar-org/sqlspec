@@ -3,7 +3,6 @@
 import os
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -180,46 +179,3 @@ def test_databricks_session_context_resolves_driver_class_lazily(monkeypatch: py
     resolved = session._resolve_driver_class()
     assert resolved is sentinel_driver
     assert imported == ["sqlspec.adapters.databricks.driver"]
-
-
-def test_pyproject_databricks_optional_dependencies() -> None:
-    """pyproject.toml declares the databricks extra in alphabetical order with expected pins."""
-    pyproject_path = Path(__file__).resolve().parents[4] / "pyproject.toml"
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    optional_deps: dict[str, list[str]] = data["project"]["optional-dependencies"]
-    keys = list(optional_deps.keys())
-
-    assert "databricks" in optional_deps
-    assert optional_deps["databricks"] == ["databricks-sql-connector>=4.0.0", "pyarrow>=14.0.1"]
-    assert keys.index("cockroachdb") < keys.index("databricks") < keys.index("db2")
-
-
-@pytest.mark.parametrize(
-    "expected_marker",
-    [
-        "databricks: marks tests specific to Databricks",
-        "databricks_connector: marks tests using databricks-sql-connector",
-    ],
-)
-def test_pyproject_databricks_pytest_markers(expected_marker: str) -> None:
-    """pyproject.toml registers Databricks pytest markers."""
-    pyproject_path = Path(__file__).resolve().parents[4] / "pyproject.toml"
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    markers: list[str] = data["tool"]["pytest"]["ini_options"]["markers"]
-    assert expected_marker in markers
-
-
-@pytest.mark.parametrize("expected_module", ["databricks", "databricks.*"])
-def test_pyproject_databricks_mypy_overrides(expected_module: str) -> None:
-    """pyproject.toml ignores missing imports for databricks modules."""
-    pyproject_path = Path(__file__).resolve().parents[4] / "pyproject.toml"
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    overrides: list[dict[str, Any]] = data["tool"]["mypy"]["overrides"]
-    assert any(
-        override.get("ignore_missing_imports") is True
-        and (
-            override.get("module") == expected_module
-            or (isinstance(override.get("module"), list) and expected_module in override["module"])
-        )
-        for override in overrides
-    )

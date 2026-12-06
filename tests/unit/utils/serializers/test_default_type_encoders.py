@@ -231,10 +231,6 @@ def test_decimal_encodes_to_float_not_str() -> None:
     assert isinstance(result, float)
 
 
-def test_legacy_normalize_supported_value_shim_removed() -> None:
-    assert not hasattr(serializer_json, "_normalize_supported_value")
-
-
 def test_uuid_encodes_to_str() -> None:
     encoder = DEFAULT_TYPE_ENCODERS[uuid.UUID]
     value = uuid.UUID("12345678-1234-5678-1234-567812345678")

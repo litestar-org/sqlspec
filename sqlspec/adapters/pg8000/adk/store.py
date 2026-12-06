@@ -494,40 +494,14 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
         """Return app-scoped state for an application, or ``None`` if absent."""
         table_sql = format_dml_identifier(self._app_state_table)
         query = f"SELECT state FROM {table_sql} WHERE app_name = %s"
-
-        with self._config.provide_connection() as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(query, (app_name,))
-                row = cur.fetchone()
-            except Exception as exc:
-                rollback_if_needed(conn)
-                if is_undefined_table_error(exc):
-                    return None
-                raise
-            finally:
-                cur.close()
-
+        row = self._fetch_one_or_none(query, (app_name,))
         return decode_json_state(_extract_single_column(row, "state")) if row is not None else None
 
     def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
         """Return user-scoped state for an application user, or ``None`` if absent."""
         table_sql = format_dml_identifier(self._user_state_table)
         query = f"SELECT state FROM {table_sql} WHERE app_name = %s AND user_id = %s"
-
-        with self._config.provide_connection() as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(query, (app_name, user_id))
-                row = cur.fetchone()
-            except Exception as exc:
-                rollback_if_needed(conn)
-                if is_undefined_table_error(exc):
-                    return None
-                raise
-            finally:
-                cur.close()
-
+        row = self._fetch_one_or_none(query, (app_name, user_id))
         return decode_json_state(_extract_single_column(row, "state")) if row is not None else None
 
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
@@ -580,20 +554,7 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
         """Return a value from the ADK internal metadata table, or ``None`` if absent."""
         table_sql = format_dml_identifier(self._metadata_table)
         query = f"SELECT value FROM {table_sql} WHERE key = %s"
-
-        with self._config.provide_connection() as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(query, (key,))
-                row = cur.fetchone()
-            except Exception as exc:
-                rollback_if_needed(conn)
-                if is_undefined_table_error(exc):
-                    return None
-                raise
-            finally:
-                cur.close()
-
+        row = self._fetch_one_or_none(query, (key,))
         return cast("str | None", _extract_single_column(row, "value")) if row is not None else None
 
     def set_metadata(self, key: str, value: str) -> None:
@@ -613,6 +574,20 @@ class Pg8000ADKStore(BaseSyncADKStore["Pg8000Config"]):
                     conn.commit()
             except Exception:
                 rollback_if_needed(conn)
+                raise
+            finally:
+                cur.close()
+
+    def _fetch_one_or_none(self, query: str, params: "tuple[Any, ...]") -> Any:
+        with self._config.provide_connection() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(query, params)
+                return cur.fetchone()
+            except Exception as exc:
+                rollback_if_needed(conn)
+                if is_undefined_table_error(exc):
+                    return None
                 raise
             finally:
                 cur.close()

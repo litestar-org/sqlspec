@@ -86,11 +86,7 @@ def test_insert_event_preserves_event_record_timestamp() -> None:
         "event_data": {"content": "hello"},
     }
 
-    with patch.object(type(store), "_run_write") as run_write:
-        store._insert_event(event)
-
-    statements = run_write.call_args.args[0]
-    sql, params, _types = statements[0]
+    sql, params, _types = store._build_insert_event_statement(event)
     assert "@timestamp" in sql
     assert "PENDING_COMMIT_TIMESTAMP()" not in sql
     assert params["id"] == "event-1"
@@ -1685,3 +1681,13 @@ async def test_spanner_get_events_limit_reverses_desc_rows_to_chronological(is_a
 
     assert [event["id"] for event in events] == ["e1", "e2"]
     assert "ORDER BY e.timestamp DESC, e.id DESC LIMIT @limit" in seen_sql[0]
+
+
+@pytest.mark.parametrize(("query", "expected_pattern"), [("100%_X", "%100\\%\\_x%"), ("a\\b", "%a\\\\b%")])
+def test_spanner_memory_simple_search_escapes_like_wildcards(query: str, expected_pattern: str) -> None:
+    """Simple Spanner memory search backslash-escapes %, _, and backslash for GoogleSQL LIKE."""
+    store = SpannerSyncADKMemoryStore(_mock_config({"memory_use_fts": False}))
+    sql, params, _types = store._build_search_entries_simple_query(query, "app", "user", 5)
+    assert params["pattern"] == expected_pattern
+    assert "LIKE @pattern" in sql
+    assert "ESCAPE" not in sql

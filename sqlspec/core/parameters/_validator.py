@@ -44,6 +44,16 @@ _PLACEHOLDER_PATTERNS: Final = r"""
     (?P<named_dollar_param>(?<![A-Za-z0-9_$])\$(?P<dollar_param_name>\w+)) |
     (?P<qmark>\?)
 """
+_ANSI_QUOTES_PATTERN: Final = r"""(?P<dquote>"(?:""|[^"])*(?:"|\Z)) |
+    (?P<escape_squote>(?<![A-Za-z0-9_])E'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
+    (?P<q_squote>(?<![A-Za-z0-9_])N?Q'(?:
+        \[[\s\S]*?(?:\]'|\Z) |
+        \{[\s\S]*?(?:\}'|\Z) |
+        \([\s\S]*?(?:\)'|\Z) |
+        <[\s\S]*?(?:>'|\Z) |
+        (?P<q_delimiter>[^\s\[{(<'])[\s\S]*?(?:(?P=q_delimiter)'|\Z)
+    )) |
+    (?P<squote>'(?:''|[^'])*(?:'|\Z))"""
 
 PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
@@ -59,16 +69,7 @@ PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
 
 ANSI_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
-    (?P<dquote>"(?:""|[^"])*(?:"|\Z)) |
-    (?P<escape_squote>(?<![A-Za-z0-9_])E'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
-    (?P<q_squote>(?<![A-Za-z0-9_])N?Q'(?:
-        \[[\s\S]*?(?:\]'|\Z) |
-        \{{[\s\S]*?(?:\}}'|\Z) |
-        \([\s\S]*?(?:\)'|\Z) |
-        <[\s\S]*?(?:>'|\Z) |
-        (?P<q_delimiter>[^\s\[{{(<'])[\s\S]*?(?:(?P=q_delimiter)'|\Z)
-    )) |
-    (?P<squote>'(?:''|[^'])*(?:'|\Z)) |
+    {_ANSI_QUOTES_PATTERN} |
     {_DOLLAR_QUOTED_PATTERN} |
     (?P<line_comment>--[^\r\n]*) |
     {_BLOCK_COMMENT_PATTERN} |
@@ -79,16 +80,7 @@ ANSI_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
 
 BRACKET_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
-    (?P<dquote>"(?:""|[^"])*(?:"|\Z)) |
-    (?P<escape_squote>(?<![A-Za-z0-9_])E'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
-    (?P<q_squote>(?<![A-Za-z0-9_])N?Q'(?:
-        \[[\s\S]*?(?:\]'|\Z) |
-        \{{[\s\S]*?(?:\}}'|\Z) |
-        \([\s\S]*?(?:\)'|\Z) |
-        <[\s\S]*?(?:>'|\Z) |
-        (?P<q_delimiter>[^\s\[{{(<'])[\s\S]*?(?:(?P=q_delimiter)'|\Z)
-    )) |
-    (?P<squote>'(?:''|[^'])*(?:'|\Z)) |
+    {_ANSI_QUOTES_PATTERN} |
     (?P<bracket_identifier>\[(?:\]\]|[^\]])*(?:\]|\Z)) |
     {_DOLLAR_QUOTED_PATTERN} |
     (?P<line_comment>--[^\r\n]*) |
@@ -418,30 +410,6 @@ class ParameterValidator:
                 self._parameter_cache.popitem(last=False)
         self._parameter_cache[cache_key] = parameters
         return parameters
-
-    @staticmethod
-    def _extract_parameter_style(match: re.Match[str]) -> "tuple[ParameterStyle | None, str | None]":
-        """Map a regex match to a placeholder style and optional name."""
-        lastgroup = match.lastgroup
-        if lastgroup is None:
-            return None, None
-        entry = _PARAMETER_GROUP_DISPATCH.get(lastgroup)
-        if entry is None:
-            return None, None
-        style, name_group = entry
-        return style, (match.group(name_group) if name_group is not None else None)
-
-    @staticmethod
-    def _extract_snowflake_parameter_style(match: re.Match[str]) -> "tuple[ParameterStyle | None, str | None]":
-        """Map the binding styles supported by the Snowflake lexical grammar."""
-        lastgroup = match.lastgroup
-        if lastgroup is None:
-            return None, None
-        entry = _SNOWFLAKE_GROUP_DISPATCH.get(lastgroup)
-        if entry is None:
-            return None, None
-        style, name_group = entry
-        return style, (match.group(name_group) if name_group is not None else None)
 
     def _extract_snowflake_parameters(self, sql: str) -> "list[ParameterInfo]":
         """Distinguish colon binds from path access using preceding meaningful tokens.

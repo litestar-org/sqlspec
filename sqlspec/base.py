@@ -36,7 +36,6 @@ from sqlspec.observability._diagnostics import TelemetryDiagnostics
 from sqlspec.observability._runtime import ObservabilityRuntime
 from sqlspec.typing import ConnectionT
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.type_guards import has_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -573,7 +572,7 @@ class SQLSpec:
                     config_obj = registered_config
                     break
             if config_obj is None:
-                msg = f"Configuration {self._config_name(config)} is not registered"
+                msg = f"Configuration {config.__name__} is not registered"
                 raise ImproperConfigurationError(msg)
             if config_obj.is_async:
                 return AsyncEventChannel(config_obj)  # type: ignore[arg-type]
@@ -880,15 +879,6 @@ class SQLSpec:
         except Exception as exc:  # pragma: no cover
             return f"{config.__class__.__name__}: {exc}"
         return None
-
-    @staticmethod
-    def _config_name(obj: Any) -> str:
-        """Get display name for configuration object."""
-        if isinstance(obj, str):
-            return obj
-        if has_name(obj):
-            return obj.__name__
-        return type(obj).__name__
 
 
 def coerce_sqlspec(

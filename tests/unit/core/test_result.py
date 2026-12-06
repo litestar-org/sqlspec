@@ -1,6 +1,5 @@
 """Tests for the SQLResult iteration functionality."""
 
-import importlib.util
 import inspect
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +9,6 @@ from unittest.mock import patch
 import pytest
 
 import sqlspec.core as core_module
-import sqlspec.core.result as result_package
 import sqlspec.core.result._base as result_base
 from sqlspec.core import SQL, ArrowResult, OperationType, SQLResult, StackResult, create_arrow_result, create_sql_result
 from sqlspec.core.result import build_arrow_result_from_reader
@@ -41,15 +39,6 @@ class UpperRaises(str):
 
 def _operation_type(value: str) -> OperationType:
     return cast("OperationType", UpperRaises(value))
-
-
-def test_fast_dml_result_alias_is_not_exported() -> None:
-    """The no-op fast DML alias should stay out of the public result API."""
-    alias_name = "Fast" + "DMLResult"
-    assert alias_name not in result_base.__all__
-    assert alias_name not in result_package.__all__
-    assert not hasattr(result_base, alias_name)
-    assert not hasattr(result_package, alias_name)
 
 
 def test_dml_result_core_export_is_additive() -> None:
@@ -847,9 +836,6 @@ def test_sql_result_methods_with_none_data_raise() -> None:
 
 def test_io_module_deleted_and_methods_still_work() -> None:
     """Regression: _io.py is deleted; to_pandas/to_polars use inlined bodies."""
-    spec = importlib.util.find_spec("sqlspec.core.result._io")
-    assert spec is None
-
     pandas = pytest.importorskip("pandas")
     polars = pytest.importorskip("polars")
     data: list[dict[str, Any]] = [{"x": 1}, {"x": 2}]

@@ -687,3 +687,56 @@ def test_unique_index_metadata_is_not_droppable(flag: str) -> None:
     indexes: list[dict[str, Any]] = [{"index_name": "uq", flag: True}, {"index_name": "plain", flag: False}]
 
     assert [idx["index_name"] for idx in filter_droppable_table_indexes(indexes)] == ["plain"]
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "oracle"])
+@pytest.mark.parametrize("expr_key", ["expressions", "expression"])
+def test_build_create_index_sql_declines_expression_index_without_stored_ddl(dialect: str, expr_key: str) -> None:
+    """Synthesized CREATE INDEX returns None for expression indexes unless stored DDL is supplied."""
+    meta = {"index_name": "idx_f", "columns": "lower(`name`)", expr_key: "lower(`name`)", "is_unique": 0}
+
+    assert build_create_index_sql(dialect, meta, "t") is None
+    assert build_create_index_sql(dialect, meta, "t", ddl_override="CREATE INDEX idx_f ON t ((lower(name)))") == (
+        "CREATE INDEX idx_f ON t ((lower(name)))"
+    )
+
+
+def test_mysql_without_indexes_keeps_functional_index() -> None:
+    """MySQL without_indexes leaves functional indexes in place while still dropping plain secondary indexes."""
+    executed: list[str] = []
+    rows: list[dict[str, Any]] = [
+        {"index_name": "idx_plain", "columns": "a", "expressions": None, "is_unique": 0, "is_primary": 0},
+        {
+            "index_name": "idx_f",
+            "columns": "lower(`name`)",
+            "expressions": "lower(`name`)",
+            "is_unique": 0,
+            "is_primary": 0,
+        },
+    ]
+
+    class _DD:
+        def get_indexes(self, _driver: Any, *, table: str, schema: str | None) -> list[Any]:
+            return [dict(row) for row in rows]
+
+        def get_constraints(self, _driver: Any, *, table: str, schema: str | None) -> list[dict[str, Any]]:
+            return []
+
+        def get_ddl(self, _driver: Any, name: str, *, schema: str | None, object_type: str) -> None:
+            return None
+
+    class _Driver:
+        dialect = "mysql"
+        data_dictionary = _DD()
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def execute(self, sql: str) -> None:
+            executed.append(sql)
+
+    with SyncWithoutIndexesContext(_Driver(), "t"):
+        pass
+
+    assert all("idx_f" not in statement for statement in executed)
+    assert any("idx_plain" in statement for statement in executed)

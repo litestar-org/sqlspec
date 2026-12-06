@@ -785,23 +785,7 @@ class AsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["AsyncpgConfig"]):
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::float8[]::vector, $11, $12, $13, $14)
                     ON CONFLICT DO NOTHING
                     """
-                    result = await conn.execute(
-                        sql,
-                        entry["id"],
-                        entry["session_id"],
-                        entry["app_name"],
-                        entry["user_id"],
-                        entry.get("scope", "user"),
-                        entry["event_id"],
-                        entry["author"],
-                        owner_id,
-                        entry["timestamp"],
-                        entry.get("embedding"),
-                        entry["content_json"],
-                        entry["content_text"],
-                        entry["metadata_json"],
-                        entry["inserted_at"],
-                    )
+                    owner_args: tuple[object, ...] = (owner_id,)
                 else:
                     sql = f"""
                     INSERT INTO {self._memory_table}
@@ -810,22 +794,24 @@ class AsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["AsyncpgConfig"]):
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::float8[]::vector, $10, $11, $12, $13)
                     ON CONFLICT DO NOTHING
                     """
-                    result = await conn.execute(
-                        sql,
-                        entry["id"],
-                        entry["session_id"],
-                        entry["app_name"],
-                        entry["user_id"],
-                        entry.get("scope", "user"),
-                        entry["event_id"],
-                        entry["author"],
-                        entry["timestamp"],
-                        entry.get("embedding"),
-                        entry["content_json"],
-                        entry["content_text"],
-                        entry["metadata_json"],
-                        entry["inserted_at"],
-                    )
+                    owner_args = ()
+                result = await conn.execute(
+                    sql,
+                    entry["id"],
+                    entry["session_id"],
+                    entry["app_name"],
+                    entry["user_id"],
+                    entry.get("scope", "user"),
+                    entry["event_id"],
+                    entry["author"],
+                    *owner_args,
+                    entry["timestamp"],
+                    entry.get("embedding"),
+                    entry["content_json"],
+                    entry["content_text"],
+                    entry["metadata_json"],
+                    entry["inserted_at"],
+                )
                 inserted_count += parse_status(result)
 
         return inserted_count
@@ -917,7 +903,8 @@ class AsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["AsyncpgConfig"]):
             ORDER BY timestamp DESC
             LIMIT {p_lim}
             """
-            params = (*scope_params, f"%{query}%", limit_value)
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params = (*scope_params, f"%{escaped_query}%", limit_value)
 
         async with self._provide_replica_connection(primary=False) as conn:
             if embedding is not None and self._enable_bm25 and query:

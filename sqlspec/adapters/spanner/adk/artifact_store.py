@@ -142,25 +142,9 @@ class _SpannerADKArtifactStoreMixin:
         if version is not None:
             params["version"] = int(version)
             types["version"] = SPANNER_PARAM_TYPES.INT64
-            sql = f"""SELECT
-    app_name,
-    user_id,
-    session_id,
-    filename,
-    version,
-    mime_type,
-    canonical_uri,
-    custom_metadata,
-    created_at
-FROM {self._artifact_table}
-WHERE app_name = @app_name
-  AND user_id = @user_id
-  AND session_id = @session_id
-  AND filename = @filename
-  AND version = @version
-LIMIT 1"""
-            return (sql, params, types)
-
+            tail = "  AND version = @version\nLIMIT 1"
+        else:
+            tail = "ORDER BY version DESC LIMIT 1"
         sql = f"""SELECT
     app_name,
     user_id,
@@ -176,7 +160,7 @@ WHERE app_name = @app_name
   AND user_id = @user_id
   AND session_id = @session_id
   AND filename = @filename
-ORDER BY version DESC LIMIT 1"""
+{tail}"""
         return (sql, params, types)
 
     def _build_list_artifact_versions_query(
@@ -221,19 +205,14 @@ ORDER BY version ASC"""
         if session_id is not None:
             params["session_id"] = session_id
             types["session_id"] = SPANNER_PARAM_TYPES.STRING
-            sql = f"""SELECT DISTINCT filename
-FROM {self._artifact_table}
-WHERE app_name = @app_name
-  AND user_id = @user_id
-  AND session_id IN ('', @session_id)
-ORDER BY filename ASC"""
-            return (sql, params, types)
-
+            session_clause = "session_id IN ('', @session_id)"
+        else:
+            session_clause = "session_id = ''"
         sql = f"""SELECT DISTINCT filename
 FROM {self._artifact_table}
 WHERE app_name = @app_name
   AND user_id = @user_id
-  AND session_id = ''
+  AND {session_clause}
 ORDER BY filename ASC"""
         return (sql, params, types)
 
@@ -421,12 +400,7 @@ class SpannerSyncADKArtifactStore(BaseSyncADKArtifactStore[SpannerSyncConfig], _
         select_sql, delete_sql, params, types = self._build_delete_artifact_statements(
             app_name, user_id, filename, session_id
         )
-        job = _SpannerSyncArtifactDeleteJob(select_sql, delete_sql, params, types)
-        try:
-            rows = cast("list[Any]", cast("Any", self._database()).run_in_transaction(job))
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-        return self._rows_to_artifacts(rows)
+        return self._delete_rows(select_sql, delete_sql, params, types)
 
     def get_next_version(self, app_name: str, user_id: str, filename: str, session_id: "str | None" = None) -> int:
         """Get the next version number for an artifact."""
@@ -446,9 +420,24 @@ class SpannerSyncADKArtifactStore(BaseSyncADKArtifactStore[SpannerSyncConfig], _
     def delete_artifacts_older_than(self, before: "datetime", app_name: "str | None" = None) -> "list[StoredArtifact]":
         """Delete artifact version rows created before a cutoff and return them."""
         select_sql, delete_sql, params, types = self._build_delete_artifacts_older_than_statements(before, app_name)
-        job = _SpannerSyncArtifactDeleteJob(select_sql, delete_sql, params, types)
+        return self._delete_rows(select_sql, delete_sql, params, types)
+
+    def _delete_rows(
+        self, select_sql: str, delete_sql: str, params: "dict[str, Any]", types: "dict[str, Any]"
+    ) -> "list[StoredArtifact]":
+        def _txn(transaction: "SpannerTransaction") -> "list[Any]":
+            rows = list(
+                cast("_SpannerReadProtocol", transaction).execute_sql(select_sql, params=params, param_types=types)
+            )
+            if not rows:
+                return []
+            cast("_SpannerWriteTransactionProtocol", transaction).execute_update(
+                delete_sql, params=params, param_types=types
+            )
+            return rows
+
         try:
-            rows = cast("list[Any]", cast("Any", self._database()).run_in_transaction(job))
+            rows = cast("list[Any]", cast("Any", self._database()).run_in_transaction(_txn))
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
         return self._rows_to_artifacts(rows)
@@ -578,13 +567,7 @@ class SpannerAsyncADKArtifactStore(BaseAsyncADKArtifactStore[SpannerAsyncConfig]
         select_sql, delete_sql, params, types = self._build_delete_artifact_statements(
             app_name, user_id, filename, session_id
         )
-        database = await self._database()
-        job = _SpannerAsyncArtifactDeleteJob(select_sql, delete_sql, params, types)
-        try:
-            rows = cast("list[Any]", await database.run_in_transaction(job))
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-        return self._rows_to_artifacts(rows)
+        return await self._delete_rows(select_sql, delete_sql, params, types)
 
     async def get_next_version(
         self, app_name: str, user_id: str, filename: str, session_id: "str | None" = None
@@ -608,10 +591,23 @@ class SpannerAsyncADKArtifactStore(BaseAsyncADKArtifactStore[SpannerAsyncConfig]
     ) -> "list[StoredArtifact]":
         """Delete artifact version rows created before a cutoff and return them."""
         select_sql, delete_sql, params, types = self._build_delete_artifacts_older_than_statements(before, app_name)
+        return await self._delete_rows(select_sql, delete_sql, params, types)
+
+    async def _delete_rows(
+        self, select_sql: str, delete_sql: str, params: "dict[str, Any]", types: "dict[str, Any]"
+    ) -> "list[StoredArtifact]":
         database = await self._database()
-        job = _SpannerAsyncArtifactDeleteJob(select_sql, delete_sql, params, types)
+
+        async def _txn(transaction: "SpannerAsyncTransaction") -> "list[Any]":
+            result_set = await cast("Any", transaction).execute_sql(select_sql, params=params, param_types=types)
+            rows = [row async for row in result_set]
+            if not rows:
+                return []
+            await transaction.execute_update(delete_sql, params=params, param_types=types)
+            return rows
+
         try:
-            rows = cast("list[Any]", await database.run_in_transaction(job))
+            rows = cast("list[Any]", await database.run_in_transaction(_txn))
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
         return self._rows_to_artifacts(rows)
@@ -644,50 +640,3 @@ class SpannerAsyncADKArtifactStore(BaseAsyncADKArtifactStore[SpannerAsyncConfig]
         """Return the SchemaTarget for the Spanner ADK artifact table."""
         del driver
         return [_parse_spanner_target(self._artifact_table, self._artifact_table_ddl()[0])]
-
-
-class _SpannerSyncArtifactDeleteJob:
-    """Callable transaction work item for Spanner sync ADK artifact delete-and-return operations."""
-
-    __slots__ = ("_delete_sql", "_params", "_select_sql", "_types")
-
-    def __init__(self, select_sql: str, delete_sql: str, params: "dict[str, Any]", types: "dict[str, Any]") -> None:
-        self._select_sql = select_sql
-        self._delete_sql = delete_sql
-        self._params = params
-        self._types = types
-
-    def __call__(self, transaction: "SpannerTransaction") -> "list[Any]":
-        rows = list(
-            cast("_SpannerReadProtocol", transaction).execute_sql(
-                self._select_sql, params=self._params, param_types=self._types
-            )
-        )
-        if not rows:
-            return []
-        cast("_SpannerWriteTransactionProtocol", transaction).execute_update(
-            self._delete_sql, params=self._params, param_types=self._types
-        )
-        return rows
-
-
-class _SpannerAsyncArtifactDeleteJob:
-    """Callable async transaction work item for Spanner async ADK artifact delete-and-return operations."""
-
-    __slots__ = ("_delete_sql", "_params", "_select_sql", "_types")
-
-    def __init__(self, select_sql: str, delete_sql: str, params: "dict[str, Any]", types: "dict[str, Any]") -> None:
-        self._select_sql = select_sql
-        self._delete_sql = delete_sql
-        self._params = params
-        self._types = types
-
-    async def __call__(self, transaction: "SpannerAsyncTransaction") -> "list[Any]":
-        result_set = await cast("Any", transaction).execute_sql(
-            self._select_sql, params=self._params, param_types=self._types
-        )
-        rows = [row async for row in result_set]
-        if not rows:
-            return []
-        await transaction.execute_update(self._delete_sql, params=self._params, param_types=self._types)
-        return rows

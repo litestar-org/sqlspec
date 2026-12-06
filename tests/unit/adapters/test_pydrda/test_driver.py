@@ -8,7 +8,7 @@ import pytest
 
 from sqlspec.adapters.pydrda.core import default_statement_config
 from sqlspec.adapters.pydrda.data_dictionary import PydrdaSyncDataDictionary
-from sqlspec.adapters.pydrda.driver import PydrdaSyncDriver, PydrdaSyncExceptionHandler, PydrdaSyncStreamSource
+from sqlspec.adapters.pydrda.driver import PydrdaSyncDriver, PydrdaSyncStreamSource
 from sqlspec.adapters.pydrda.pool import _is_sync_connection_open
 from sqlspec.core import SQL
 from sqlspec.core.parameters._registry import get_driver_profile
@@ -336,7 +336,6 @@ def test_commit_and_rollback_map_driver_errors(
 )
 def test_exception_handler_maps_driver_errors(driver_error: BaseException, expected_cls: type[SQLSpecError]) -> None:
     """PydrdaSyncExceptionHandler maps pydrda errors, DisconnectByPeer, and OSError."""
-    assert PydrdaSyncExceptionHandler.__slots__ == ()
     cursor = FakePydrdaCursor(error=driver_error)
     conn = FakePydrdaConnection(cursors=[cursor])
     driver = PydrdaSyncDriver(conn, statement_config=default_statement_config)

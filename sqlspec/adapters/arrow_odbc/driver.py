@@ -171,7 +171,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
         )
         self._dbms_name = self._resolve_dbms_name(features)
         self._dialect = resolve_dialect_from_dbms_name(self._dbms_name)
-        statement_dialect = _statement_dialect_for(self._dialect)
+        statement_dialect = "tsql" if self._dialect == "mssql" else self._dialect
         if statement_config is None:
             statement_config = build_statement_config(dialect=statement_dialect).replace(
                 enable_caching=get_cache_config().compiled_cache_enabled
@@ -695,8 +695,6 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
             return str(dbms_name)
         if connection_string:
             return str(connection_string)
-        if dbms_name:
-            return str(dbms_name)
         return None
 
 
@@ -723,12 +721,6 @@ def _db2_table_reference(table: str) -> str:
             part.name if plain and _DB2_PLAIN_IDENTIFIER.fullmatch(part.name) else quote_identifier(part.name)
         )
     return ".".join(rendered)
-
-
-def _statement_dialect_for(dialect: str) -> str:
-    if dialect == "mssql":
-        return "tsql"
-    return dialect
 
 
 _DB2_PLAIN_IDENTIFIER: Final = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")

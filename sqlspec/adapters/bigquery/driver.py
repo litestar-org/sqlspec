@@ -64,7 +64,6 @@ from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, StorageOperationFailedError
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
-from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.serializers._json import to_json
 from sqlspec.utils.text import split_qualified_identifier
@@ -88,7 +87,6 @@ if TYPE_CHECKING:
 
 __all__ = ("BigQueryCursor", "BigQueryDriver", "BigQueryExceptionHandler", "BigQuerySessionContext")
 
-logger = get_logger(__name__)
 _DATASET_TABLE_PARTS = 2
 _PROJECT_DATASET_TABLE_PARTS = 3
 
@@ -200,8 +198,9 @@ class BigQueryDriver(SyncDriverAdapterBase):
             ExecutionResult with query results and metadata
         """
         sql, parameters = self._compiled_sql(statement, self.statement_config)
+        result_rows: Any
         if self._can_use_query_and_wait(statement, sql=sql):
-            row_iterator = run_query_and_wait(
+            result_rows = run_query_and_wait(
                 cursor,
                 sql,
                 parameters,
@@ -214,48 +213,31 @@ class BigQueryDriver(SyncDriverAdapterBase):
                 max_results=self._job_result_kwargs_defaults.get("max_results"),
             )
             cursor.job = None
-            iterator_schema = getattr(row_iterator, "schema", None)
-            if statement.returns_rows() or iterator_schema:
-                column_names = resolve_column_names(iterator_schema, self._column_name_cache)
-                rows_list, _ = collect_rows(row_iterator, iterator_schema, column_names=column_names)
-
-                return self.create_execution_result(
-                    cursor,
-                    selected_data=rows_list,
-                    column_names=column_names,
-                    data_row_count=len(rows_list),
-                    is_select_result=True,
-                    row_format="record",
-                )
-
-            affected_rows = build_dml_rowcount(row_iterator, 0)
-            return self.create_execution_result(cursor, rowcount_override=affected_rows)
-
-        cursor.job = self._run_query_job(cursor, sql, parameters)
-        statement_type = str(cursor.job.statement_type or "").upper()
-        is_select_like = (
-            statement.returns_rows() or statement_type == "SELECT" or self._should_force_select(statement, cursor)
-        )
-
-        if is_select_like:
-            job_result = cursor.job.result(
+            result_schema = getattr(result_rows, "schema", None)
+            if not (statement.returns_rows() or result_schema):
+                return self.create_execution_result(cursor, rowcount_override=build_dml_rowcount(result_rows, 0))
+        else:
+            cursor.job = self._run_query_job(cursor, sql, parameters)
+            statement_type = str(cursor.job.statement_type or "").upper()
+            if not (
+                statement.returns_rows() or statement_type == "SELECT" or self._should_force_select(statement, cursor)
+            ):
+                return self.create_execution_result(cursor, rowcount_override=build_dml_rowcount(cursor.job, 0))
+            result_rows = cursor.job.result(
                 job_retry=self._job_retry, timeout=self._job_result_timeout, **self._job_result_kwargs()
             )
-            job_schema = cursor.job.schema or getattr(job_result, "schema", None)
-            column_names = resolve_column_names(job_schema, self._column_name_cache)
-            rows_list, _ = collect_rows(job_result, job_schema, column_names=column_names)
+            result_schema = cursor.job.schema or getattr(result_rows, "schema", None)
 
-            return self.create_execution_result(
-                cursor,
-                selected_data=rows_list,
-                column_names=column_names,
-                data_row_count=len(rows_list),
-                is_select_result=True,
-                row_format="record",
-            )
-
-        affected_rows = build_dml_rowcount(cursor.job, 0)
-        return self.create_execution_result(cursor, rowcount_override=affected_rows)
+        column_names = resolve_column_names(result_schema, self._column_name_cache)
+        rows_list, _ = collect_rows(result_rows, result_schema, column_names=column_names)
+        return self.create_execution_result(
+            cursor,
+            selected_data=rows_list,
+            column_names=column_names,
+            data_row_count=len(rows_list),
+            is_select_result=True,
+            row_format="record",
+        )
 
     def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> ExecutionResult:
         """BigQuery execute_many with Parquet bulk load optimization.
@@ -379,44 +361,30 @@ class BigQueryDriver(SyncDriverAdapterBase):
 
     def commit(self) -> None:
         """Commit the active BigQuery session transaction."""
-        was_in_tx = self._in_transaction
-        self._in_transaction = False
-        if not was_in_tx or not hasattr(self.connection, "query"):
-            return
-        exc_handler = self.handle_database_exceptions()
-
-        def _commit_op() -> None:
-            job = self._run_query_job(self.connection, "COMMIT TRANSACTION", None)
-            result_fn = getattr(job, "result", None)
-            if callable(result_fn):
-                result_fn(job_retry=self._job_retry, timeout=self._job_result_timeout)
-
-        if sys.exc_info()[1] is None:
-            with exc_handler:
-                _commit_op()
-        else:
-            self._run_with_exception_handler(exc_handler, _commit_op)
-        self._check_pending_exception(exc_handler)
+        self._end_transaction("COMMIT TRANSACTION")
 
     def rollback(self) -> None:
         """Rollback the active BigQuery session transaction."""
+        self._end_transaction("ROLLBACK TRANSACTION")
+
+    def _end_transaction(self, sql: str) -> None:
         was_in_tx = self._in_transaction
         self._in_transaction = False
         if not was_in_tx or not hasattr(self.connection, "query"):
             return
         exc_handler = self.handle_database_exceptions()
 
-        def _rollback_op() -> None:
-            job = self._run_query_job(self.connection, "ROLLBACK TRANSACTION", None)
+        def _end_op() -> None:
+            job = self._run_query_job(self.connection, sql, None)
             result_fn = getattr(job, "result", None)
             if callable(result_fn):
                 result_fn(job_retry=self._job_retry, timeout=self._job_result_timeout)
 
         if sys.exc_info()[1] is None:
             with exc_handler:
-                _rollback_op()
+                _end_op()
         else:
-            self._run_with_exception_handler(exc_handler, _rollback_op)
+            self._run_with_exception_handler(exc_handler, _end_op)
         self._check_pending_exception(exc_handler)
 
     def dry_run(
@@ -544,38 +512,46 @@ class BigQueryDriver(SyncDriverAdapterBase):
         """
         ensure_pyarrow()
 
-        if return_format in {"reader", "batches"}:
-            if uses_local_bigquery_endpoint(self.connection) or (native_only and not storage_api_available()):
-                if native_only:
-                    msg = (
-                        "BigQuery native Arrow requires Storage API.\n"
-                        "1. Install: pip install google-cloud-bigquery-storage\n"
-                        "2. Enable API: https://console.cloud.google.com/apis/library/bigquerystorage.googleapis.com\n"
-                        "3. Grant permissions: roles/bigquery.dataViewer\n"
-                        "4. Use a real BigQuery endpoint instead of the local emulator"
-                    )
-                    cause = RuntimeError(msg)
-                    error = ImproperConfigurationError(msg)
-                    error.__cause__ = cause
-                    raise error from cause
-
-                return super().select_to_arrow(
-                    statement,
-                    *parameters,
-                    statement_config=statement_config,
-                    return_format=return_format,
-                    native_only=native_only,
-                    batch_size=batch_size,
-                    arrow_schema=arrow_schema,
-                    **kwargs,
+        is_streaming = return_format in {"reader", "batches"}
+        if is_streaming:
+            use_fallback = uses_local_bigquery_endpoint(self.connection) or (
+                native_only and not storage_api_available()
+            )
+        else:
+            use_fallback = not (storage_api_available() and not uses_local_bigquery_endpoint(self.connection))
+        if use_fallback:
+            if native_only:
+                msg = (
+                    "BigQuery native Arrow requires Storage API.\n"
+                    "1. Install: pip install google-cloud-bigquery-storage\n"
+                    "2. Enable API: https://console.cloud.google.com/apis/library/bigquerystorage.googleapis.com\n"
+                    "3. Grant permissions: roles/bigquery.dataViewer\n"
+                    "4. Use a real BigQuery endpoint instead of the local emulator"
                 )
+                cause = RuntimeError(msg)
+                error = ImproperConfigurationError(msg)
+                error.__cause__ = cause
+                raise error from cause
 
-            config = statement_config or self.statement_config
-            prepared_statement = self.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
-            sql, driver_params = self._compiled_sql(prepared_statement, config)
+            return super().select_to_arrow(
+                statement,
+                *parameters,
+                statement_config=statement_config,
+                return_format=return_format,
+                native_only=native_only,
+                batch_size=batch_size,
+                arrow_schema=arrow_schema,
+                **kwargs,
+            )
 
-            exc_handler = self.handle_database_exceptions()
-            streaming_result: ArrowResult | None = None
+        config = statement_config or self.statement_config
+        prepared_statement = self.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
+        sql, driver_params = self._compiled_sql(prepared_statement, config)
+
+        exc_handler = self.handle_database_exceptions()
+        arrow_result: ArrowResult | None = None
+
+        if is_streaming:
 
             def _streaming_op() -> Any:
                 query_job = self._run_query_job(self.connection, sql, driver_params)
@@ -599,70 +575,28 @@ class BigQueryDriver(SyncDriverAdapterBase):
 
             if sys.exc_info()[1] is None:
                 with exc_handler:
-                    streaming_result = _streaming_op()
+                    arrow_result = _streaming_op()
             else:
-                streaming_result = self._run_with_exception_handler(exc_handler, _streaming_op)
-            self._check_pending_exception(exc_handler)
-            if streaming_result is None:
-                msg = "Unreachable"
-                raise RuntimeError(msg)
-            return streaming_result
-
-        native_arrow_available = storage_api_available() and not uses_local_bigquery_endpoint(self.connection)
-        if not native_arrow_available:
-            if native_only:
-                msg = (
-                    "BigQuery native Arrow requires Storage API.\n"
-                    "1. Install: pip install google-cloud-bigquery-storage\n"
-                    "2. Enable API: https://console.cloud.google.com/apis/library/bigquerystorage.googleapis.com\n"
-                    "3. Grant permissions: roles/bigquery.dataViewer\n"
-                    "4. Use a real BigQuery endpoint instead of the local emulator"
+                arrow_result = self._run_with_exception_handler(exc_handler, _streaming_op)
+        else:
+            with exc_handler:
+                query_job = self._run_query_job(self.connection, sql, driver_params)
+                query_job.result(
+                    job_retry=self._job_retry, timeout=self._job_result_timeout, **self._job_result_kwargs()
                 )
-                cause = RuntimeError(msg)
-                error = ImproperConfigurationError(msg)
-                error.__cause__ = cause
-                raise error from cause
-
-            result: ArrowResult = super().select_to_arrow(
-                statement,
-                *parameters,
-                statement_config=statement_config,
-                return_format=return_format,
-                native_only=native_only,
-                batch_size=batch_size,
-                arrow_schema=arrow_schema,
-                **kwargs,
-            )
-            return result
-
-        config = statement_config or self.statement_config
-        prepared_statement = self.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
-
-        sql, driver_params = self._compiled_sql(prepared_statement, config)
-
-        exc_handler = self.handle_database_exceptions()
-        arrow_result: ArrowResult | None = None
-
-        with exc_handler:
-            query_job = self._run_query_job(self.connection, sql, driver_params)
-            query_job.result(job_retry=self._job_retry, timeout=self._job_result_timeout, **self._job_result_kwargs())
-
-            arrow_table = query_job.to_arrow()
-
-            arrow_result = build_arrow_result_from_table(
-                prepared_statement,
-                arrow_table,
-                return_format=return_format,
-                batch_size=batch_size,
-                arrow_schema=arrow_schema,
-            )
+                arrow_table = query_job.to_arrow()
+                arrow_result = build_arrow_result_from_table(
+                    prepared_statement,
+                    arrow_table,
+                    return_format=return_format,
+                    batch_size=batch_size,
+                    arrow_schema=arrow_schema,
+                )
 
         self._check_pending_exception(exc_handler)
-
         if arrow_result is None:
             msg = "Unreachable"
             raise RuntimeError(msg)
-
         return arrow_result
 
     def select_to_storage(
@@ -899,7 +833,11 @@ class BigQueryDriver(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Load staged artifacts from storage into BigQuery."""
-        if kwargs or not isinstance(source, (str, Path)):
+        if (
+            kwargs
+            or not isinstance(source, (str, Path))
+            or (_normalize_bigquery_gcs_uri(source) is None and _is_non_gcs_multi_object_source(source))
+        ):
             validate_load_from_storage_kwargs(kwargs)
             return super().load_from_storage(
                 table,
@@ -1130,16 +1068,6 @@ def _raise_storage_write_append_failed(message: Any) -> None:
     raise StorageOperationFailedError(msg)
 
 
-def _close_bigquery_cursor(cursor: BigQueryCursor) -> None:
-    try:
-        if cursor.job is not None:
-            if cursor.job.state in {"PENDING", "RUNNING"}:
-                cursor.job.cancel()
-            cursor.job = None
-    except Exception:
-        logger.exception("Failed to cancel BigQuery job during cursor cleanup")
-
-
 def _resolve_storage_write_table_path(table: str, default_project: str) -> tuple[str, str, str]:
     parts = split_qualified_identifier(table, quote_chars="`", allow_bracket_quotes=False)
     if len(parts) == 1 and "." in parts[0]:
@@ -1254,6 +1182,26 @@ def _records_to_json_rows(
             raise ImproperConfigurationError(msg)
         rows.append(dict(zip(columns, values, strict=True)))
     return rows
+
+
+def _is_non_gcs_multi_object_source(source: str | Path) -> bool:
+    """Return True when a source names a glob, a prefix, or a local directory.
+
+    Args:
+        source: A storage path or URI that is not a GCS URI.
+
+    Returns:
+        True when the source can match more than one object.
+    """
+    source_str = source.as_posix() if isinstance(source, Path) else str(source)
+    if any(char in source_str for char in ("*", "?", "[")) or source_str.endswith("/"):
+        return True
+    if "://" in source_str:
+        return False
+    try:
+        return Path(source_str).expanduser().is_dir()
+    except OSError:
+        return False
 
 
 def _normalize_bigquery_gcs_uri(source: "StorageDestination") -> str | None:

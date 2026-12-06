@@ -115,6 +115,7 @@ def validate_vector_elements(value: Any) -> list[int | float]:
         TypeError: If ``value`` is not a valid vector container or holds non-numeric/boolean values.
         ValueError: If ``value`` is empty, multi-dimensional, or holds ``NaN``/``Inf`` values.
     """
+    items: Any
     if hasattr(value, "dtype") and hasattr(value, "tolist") and not isinstance(value, (str, bytes, bytearray)):
         if hasattr(value, "ndim") and getattr(value, "ndim", 1) != 1:
             msg = "Vector must be 1-dimensional"
@@ -124,41 +125,29 @@ def validate_vector_elements(value: Any) -> list[int | float]:
         if kind is not None and kind not in {"i", "u", "f"}:
             msg = f"Unsupported vector element dtype: {dtype}"
             raise TypeError(msg)
-        items_raw = value.tolist()
-        if not isinstance(items_raw, list):
+        items = value.tolist()
+        if not isinstance(items, list):
             msg = f"Unsupported vector type: {type(value)}"
             raise TypeError(msg)
-        if not items_raw:
-            msg = "Vector cannot be empty"
-            raise ValueError(msg)
-        validated_array: list[int | float] = []
-        for item in items_raw:
-            if isinstance(item, bool) or not isinstance(item, (int, float)):
-                msg = f"Vector elements must be int or float, got {type(item).__name__}"
-                raise TypeError(msg)
-            if not math.isfinite(item):
-                msg = f"Vector elements must be finite numbers, got {item!r}"
-                raise ValueError(msg)
-            validated_array.append(item)
-        return validated_array
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        items = value
+    else:
+        msg = f"Unsupported vector type: {type(value)}"
+        raise TypeError(msg)
 
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        if not value:
-            msg = "Vector cannot be empty"
+    if not items:
+        msg = "Vector cannot be empty"
+        raise ValueError(msg)
+    validated: list[int | float] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            msg = f"Vector elements must be int or float, got {type(item).__name__}"
+            raise TypeError(msg)
+        if not math.isfinite(item):
+            msg = f"Vector elements must be finite numbers, got {item!r}"
             raise ValueError(msg)
-        validated_seq: list[int | float] = []
-        for item in value:
-            if isinstance(item, bool) or not isinstance(item, (int, float)):
-                msg = f"Vector elements must be int or float, got {type(item).__name__}"
-                raise TypeError(msg)
-            if not math.isfinite(item):
-                msg = f"Vector elements must be finite numbers, got {item!r}"
-                raise ValueError(msg)
-            validated_seq.append(item)
-        return validated_seq
-
-    msg = f"Unsupported vector type: {type(value)}"
-    raise TypeError(msg)
+        validated.append(item)
+    return validated
 
 
 def is_vector_distance_expression(expression: object) -> bool:

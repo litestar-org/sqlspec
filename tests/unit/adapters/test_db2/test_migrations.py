@@ -23,12 +23,12 @@ EXPECTED_TRACKING_DDL = """CREATE TABLE ddl_migrations (
   version_num VARCHAR(32) NOT NULL PRIMARY KEY,
   version_type VARCHAR(16),
   execution_sequence INTEGER,
-  description CLOB,
+  description VARCHAR(2000),
   applied_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
   execution_time_ms INTEGER,
   checksum VARCHAR(64),
   applied_by VARCHAR(255),
-  replaces CLOB
+  replaces VARCHAR(1000)
 )"""
 
 
@@ -178,7 +178,7 @@ def _executed_sql(connection: FakeDb2Connection) -> "list[str]":
 
 
 async def test_tracking_table_ddl_is_valid_db2(db2_mode: DriverMode) -> None:
-    """The tracking table renders Db2 DDL with a NOT NULL key, a Db2 timestamp default and CLOB text."""
+    """The tracking table renders Db2 DDL with a NOT NULL key, a Db2 timestamp default and VARCHAR text."""
     rendered = db2_mode.tracker("ddl_migrations")._tracking_table_ddl().build(dialect="db2").sql
 
     assert rendered == EXPECTED_TRACKING_DDL

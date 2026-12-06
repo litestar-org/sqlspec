@@ -106,17 +106,7 @@ def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadat
         if col_name:
             indexes_map[key]["columns"].append(col_name)
 
-    return [
-        IndexMetadata(
-            schema_name=idx["schema_name"],
-            table_name=idx["table_name"],
-            index_name=idx["index_name"],
-            columns=idx["columns"],
-            is_unique=idx["is_unique"],
-            is_primary=idx["is_primary"],
-        )
-        for idx in indexes_map.values()
-    ]
+    return cast("list[IndexMetadata]", list(indexes_map.values()))
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":

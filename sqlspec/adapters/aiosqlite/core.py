@@ -122,7 +122,6 @@ SQLITE_BUSY_CODE = 5
 SQLITE_LOCKED_CODE = 6
 SQLITE_INTERRUPT_CODE = 9
 SQLITE_PERM_CODE = 3
-SQLITE_READONLY_CODE = 8
 SQLITE_TOOBIG_CODE = 18
 SQLITE_AUTH_CODE = 23
 SQLITE_RANGE_CODE = 25
@@ -132,6 +131,7 @@ SQLITE_DATABASE_LIST_MIN_COLUMNS = 2
 SQLITE_TABLE_LIST_MIN_COLUMNS = 5
 SQLITE_TABLE_INFO_MIN_COLUMNS = 2
 SQLITE_ROWID_ALIASES = ("rowid", "_rowid_", "oid")
+_UNIX_EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def datetime_to_julian(dt: "datetime | None") -> "float | None":
@@ -140,8 +140,7 @@ def datetime_to_julian(dt: "datetime | None") -> "float | None":
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    epoch = datetime(1970, 1, 1, tzinfo=UTC)
-    delta_days = (dt - epoch).total_seconds() / SECONDS_PER_DAY
+    delta_days = (dt - _UNIX_EPOCH).total_seconds() / SECONDS_PER_DAY
     return JULIAN_EPOCH + delta_days
 
 
@@ -151,7 +150,7 @@ def julian_to_datetime(julian: "float | None") -> "datetime | None":
         return None
     delta_days = julian - JULIAN_EPOCH
     timestamp = delta_days * SECONDS_PER_DAY
-    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=timestamp)
+    return _UNIX_EPOCH + timedelta(seconds=timestamp)
 
 
 async def end_transaction(
@@ -244,8 +243,7 @@ def execute_fetchall_with_metadata(
         )
         return fetched_data, cursor.description, rowcount, last_inserted_id
     finally:
-        with contextlib.suppress(Exception):
-            cursor.close()
+        _close_cursor(cursor)
 
 
 def execute_and_resolve_metadata(
@@ -268,8 +266,7 @@ def execute_and_resolve_metadata(
             raw_connection, cursor, operation_type, rowcount, expression, eligibility_cache, cache_key
         )
     finally:
-        with contextlib.suppress(Exception):
-            cast("Any", cursor).close()
+        _close_cursor(cursor)
 
 
 def execute_many_on_worker_thread(connection: "AiosqliteConnection", sql: str, parameters: Any) -> int:
@@ -282,8 +279,7 @@ def execute_many_on_worker_thread(connection: "AiosqliteConnection", sql: str, p
             cursor.rowcount if has_rowcount(cursor) and isinstance(cursor.rowcount, int) and cursor.rowcount > 0 else 0
         )
     finally:
-        with contextlib.suppress(Exception):
-            cast("Any", cursor).close()
+        _close_cursor(cursor)
 
 
 def execute_fetchall_with_description(
@@ -716,21 +712,12 @@ def create_mapped_exception(error: BaseException, *, logger: Any | None = None) 
 
     if primary_code == SQLITE_INTERRUPT_CODE or error_name == "SQLITE_INTERRUPT":
         return _create_aiosqlite_error(error, error_code, OperationCancelledError, "query interrupted")
-    if error_code is None and ("query was interrupted" in error_msg or "interrupted" in error_msg):
+    if error_code is None and "interrupted" in error_msg:
         return _create_aiosqlite_error(error, 0, OperationCancelledError, "query interrupted")
 
     if primary_code == SQLITE_PERM_CODE or error_name == "SQLITE_PERM":
         return _create_aiosqlite_error(error, error_code, PermissionDeniedError, "permission denied")
-    if primary_code == SQLITE_READONLY_CODE or (
-        isinstance(error_name, str) and error_name.startswith("SQLITE_READONLY")
-    ):
-        return _create_aiosqlite_error(error, error_code, PermissionDeniedError, "database is read-only")
-    if error_code is None and (
-        "attempt to write a readonly database" in error_msg
-        or "readonly database" in error_msg
-        or "permission denied" in error_msg
-        or "access permission denied" in error_msg
-    ):
+    if error_code is None and "permission denied" in error_msg:
         return _create_aiosqlite_error(error, 0, PermissionDeniedError, "permission denied")
 
     if primary_code == SQLITE_AUTH_CODE or error_name == "SQLITE_AUTH":
@@ -888,6 +875,14 @@ driver_profile = build_profile()
 default_statement_config = build_statement_config()
 
 
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
+
+
 def _end_transaction_on_worker(raw_conn: Any, *, commit: bool, supports_autocommit: bool) -> None:
     """End an open transaction on a sqlite3 connection on the worker thread."""
     try:
@@ -898,8 +893,7 @@ def _end_transaction_on_worker(raw_conn: Any, *, commit: bool, supports_autocomm
         return
     if supports_autocommit and getattr(raw_conn, "autocommit", False) is True:
         cursor = raw_conn.execute("COMMIT" if commit else "ROLLBACK")
-        with contextlib.suppress(Exception):
-            cursor.close()
+        _close_cursor(cursor)
         return
     if commit:
         raw_conn.commit()
@@ -958,8 +952,7 @@ def _target_supports_rowid(connection: Any, target: "tuple[str | None, str]") ->
         try:
             table_rows = [_normalize_metadata_row(row) for row in table_cursor.fetchall()]
         finally:
-            with contextlib.suppress(Exception):
-                table_cursor.close()
+            _close_cursor(table_cursor)
     except sqlite3.Error:
         return _target_supports_rowid_legacy(connection, target)
 
@@ -992,8 +985,7 @@ def _target_supports_rowid(connection: Any, target: "tuple[str | None, str]") ->
                     if len(row) >= SQLITE_DATABASE_LIST_MIN_COLUMNS and isinstance(row[1], str)
                 )
             finally:
-                with contextlib.suppress(Exception):
-                    database_cursor.close()
+                _close_cursor(database_cursor)
         except sqlite3.Error:
             return False
 
@@ -1020,8 +1012,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
                     and row[1] not in {"main", "temp"}
                 )
             finally:
-                with contextlib.suppress(Exception):
-                    database_cursor.close()
+                _close_cursor(database_cursor)
         except sqlite3.Error:
             return False
 
@@ -1041,8 +1032,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
             pass
         finally:
             if schema_cursor is not None:
-                with contextlib.suppress(Exception):
-                    schema_cursor.close()
+                _close_cursor(schema_cursor)
         if schema_row is None:
             continue
         if not schema_row or schema_row[0] != "table":
@@ -1063,8 +1053,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
             return False
         finally:
             if table_info_cursor is not None:
-                with contextlib.suppress(Exception):
-                    table_info_cursor.close()
+                _close_cursor(table_info_cursor)
         hidden_alias = next((alias for alias in SQLITE_ROWID_ALIASES if alias not in column_names), None)
         if hidden_alias is None:
             return False
@@ -1075,8 +1064,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
             return False
         finally:
             if probe_cursor is not None:
-                with contextlib.suppress(Exception):
-                    probe_cursor.close()
+                _close_cursor(probe_cursor)
         return True
     return False
 

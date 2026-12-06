@@ -392,18 +392,12 @@ def build_constraint_expression(
     constraint: "ConstraintDefinition", dialect: "DialectType | None" = None
 ) -> "exp.Expr | None":
     """Build SQLGlot expression for a table constraint."""
+    constraint_expr: exp.Expr
     if constraint.constraint_type == CONSTRAINT_TYPE_PRIMARY_KEY:
-        pk_constraint = exp.PrimaryKey(
+        constraint_expr = exp.PrimaryKey(
             expressions=[_parse_ddl_identifier(col, dialect=dialect) for col in constraint.columns]
         )
-
-        if constraint.name:
-            return exp.Constraint(
-                this=_parse_ddl_identifier(constraint.name, dialect=dialect), expressions=[pk_constraint]
-            )
-        return pk_constraint
-
-    if constraint.constraint_type == CONSTRAINT_TYPE_FOREIGN_KEY:
+    elif constraint.constraint_type == CONSTRAINT_TYPE_FOREIGN_KEY:
         fk_options: list[str] = []
         if constraint.deferrable:
             if constraint.initially_deferred:
@@ -418,7 +412,7 @@ def build_constraint_expression(
         if on_update:
             reference_options.append(f"ON UPDATE {on_update}")
 
-        fk_constraint = exp.ForeignKey(
+        constraint_expr = exp.ForeignKey(
             expressions=[_parse_ddl_identifier(col, dialect=dialect) for col in constraint.columns],
             reference=exp.Reference(
                 this=_parse_ddl_table(constraint.references_table, dialect=dialect)
@@ -429,25 +423,11 @@ def build_constraint_expression(
             ),
             options=fk_options or None,
         )
-
-        if constraint.name:
-            return exp.Constraint(
-                this=_parse_ddl_identifier(constraint.name, dialect=dialect), expressions=[fk_constraint]
-            )
-        return fk_constraint
-
-    if constraint.constraint_type == CONSTRAINT_TYPE_UNIQUE:
-        unique_constraint = exp.UniqueColumnConstraint(
+    elif constraint.constraint_type == CONSTRAINT_TYPE_UNIQUE:
+        constraint_expr = exp.UniqueColumnConstraint(
             this=exp.Tuple(expressions=[_parse_ddl_identifier(col, dialect=dialect) for col in constraint.columns])
         )
-
-        if constraint.name:
-            return exp.Constraint(
-                this=_parse_ddl_identifier(constraint.name, dialect=dialect), expressions=[unique_constraint]
-            )
-        return unique_constraint
-
-    if constraint.constraint_type == CONSTRAINT_TYPE_CHECK:
+    elif constraint.constraint_type == CONSTRAINT_TYPE_CHECK:
         check_condition: exp.Expr | None = None
         if constraint.condition_expr is not None:
             check_condition = _check_ddl_expression_nodes(
@@ -457,15 +437,15 @@ def build_constraint_expression(
             check_condition = _parse_ddl_expression(
                 constraint.condition, label="CHECK constraint condition", dialect=dialect
             )
-        check_expr = exp.Check(this=check_condition)
+        constraint_expr = exp.Check(this=check_condition)
+    else:
+        return None
 
-        if constraint.name:
-            return exp.Constraint(
-                this=_parse_ddl_identifier(constraint.name, dialect=dialect), expressions=[check_expr]
-            )
-        return check_expr
-
-    return None
+    if constraint.name:
+        return exp.Constraint(
+            this=_parse_ddl_identifier(constraint.name, dialect=dialect), expressions=[constraint_expr]
+        )
+    return constraint_expr
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -2579,10 +2559,6 @@ class AlterTable(DDLBuilder, _IfExistsDDLMixin):
                     default_expr = exp.convert(default_val)
             elif isinstance(default_val, (int, float)):
                 default_expr = exp.convert(default_val)
-            elif default_val is True:
-                default_expr = exp.true()
-            elif default_val is False:
-                default_expr = exp.false()
             else:
                 default_expr = exp.convert(str(default_val))
             return exp.AlterColumn(

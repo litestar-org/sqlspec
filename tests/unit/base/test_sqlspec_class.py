@@ -164,11 +164,6 @@ def test_reset_stats_only_clears_statistics() -> None:
     assert multi_stats.total_operations == 0
 
 
-def test_reset_cache_stats_removed() -> None:
-    """The removed cache reset alias is absent from SQLSpec."""
-    assert not hasattr(SQLSpec, "reset_cache_stats")
-
-
 @requires_interpreted
 def test_log_cache_stats_logs_to_configured_logger() -> None:
     """Test that log_cache_stats outputs to the logging system."""

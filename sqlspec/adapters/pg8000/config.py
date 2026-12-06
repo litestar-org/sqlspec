@@ -923,6 +923,4 @@ def _raise_mapped_connection_error(exc: Exception) -> None:
     if isinstance(exc, Pg8000Error) or isinstance(
         mapped, (DatabaseConnectionError, OperationalError, ReadOnlyTransactionError)
     ):
-        if mapped.__cause__ is None:
-            mapped.__cause__ = exc
         raise mapped from exc

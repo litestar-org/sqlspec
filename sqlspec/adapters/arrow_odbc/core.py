@@ -551,8 +551,9 @@ def _resolve_connection_dialect(config: "dict[str, Any]", connection_string: Any
 
 def _apply_standalone_host_port(config: "dict[str, Any]", resolved_dialect: str) -> None:
     server = config.pop("server", None)
+    host = config.pop("host", None)
     if server is None:
-        server = config.pop("host", None)
+        server = host
     port = config.pop("port", None)
     if resolved_dialect == "mssql":
         if server is not None:
@@ -583,8 +584,9 @@ def _merge_connection_string(
         options[lower_canonical] = (canonical_key, raw_value)
 
     server = config.pop("server", None)
+    host = config.pop("host", None)
     if server is None:
-        server = config.pop("host", None)
+        server = host
     port = config.pop("port", None)
     if resolved_dialect == "mssql":
         if server is not None:

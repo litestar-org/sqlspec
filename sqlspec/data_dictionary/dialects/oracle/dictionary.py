@@ -27,7 +27,6 @@ from sqlspec.data_dictionary import (
     VersionInfo,
     ensure_system_metadata_request,
     get_data_dictionary_loader,
-    get_dialect_config,
     system_metadata_gated_result,
 )
 from sqlspec.data_dictionary.dialects.oracle.config import (
@@ -44,12 +43,11 @@ from sqlspec.data_dictionary.dialects.oracle.config import (
     resolve_oracle_json_type,
 )
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
-from sqlspec.utils.text import normalize_identifier, quote_identifier
+from sqlspec.utils.text import quote_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlspec.data_dictionary import DialectConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
 __all__ = (
@@ -181,19 +179,6 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
 
     dialect: ClassVar[str] = "oracle"
 
-    def get_dialect_config(self) -> "DialectConfig":
-        """Return the dialect configuration for this data dictionary."""
-        return get_dialect_config(type(self).dialect)
-
-    def resolve_schema(self, schema: "str | None") -> "str | None":
-        """Return a schema name using dialect defaults when missing."""
-        config = self.get_dialect_config()
-        if schema is not None:
-            return normalize_identifier(schema, config.name)
-        if config.default_schema is None:
-            return None
-        return normalize_identifier(config.default_schema, config.name)
-
     def list_available_features(self) -> "list[str]":
         return list_oracle_available_features(self.get_dialect_config())
 
@@ -232,20 +217,7 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
         """Return Oracle system metadata only when diagnostics gates are accepted."""
 
         _ = driver
-        metadata_request = _oracle_system_metadata_request(request, **kwargs)
-        capability = _oracle_system_metadata_capability(metadata_request.domain)
-        gate_result = system_metadata_gated_result(metadata_request, capability)
-        if gate_result.capability.support != MetadataSupport.SUPPORTED:
-            return gate_result
-        rows = (
-            {
-                "diagnostics_enabled": metadata_request.domain not in ORACLE_DISABLED_SYSTEM_METADATA_DOMAINS,
-                "domain": metadata_request.domain,
-            },
-        )
-        return SystemMetadataResult.from_rows(
-            metadata_request, capability, rows=rows, source=MetadataSource.SYSTEM_VIEW
-        )
+        return _oracle_system_metadata_result(request, **kwargs)
 
     def get_schemas(self, driver: "SyncDriverAdapterBase") -> MetadataResult:
         """Get Oracle user/schema metadata."""
@@ -414,28 +386,22 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
         """Get index metadata for a table or schema."""
         schema_name = self.resolve_schema(schema)
         if table is None:
+            table_name = None
+            query_name = "by_schema"
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            indexes: list[IndexMetadata] = driver.select(
-                self.get_query("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=IndexMetadata,
-            )
-            expr_rows: list[dict[str, Any]] = driver.select(
-                self.get_query("indexes", "expressions"), schema_name=schema_name, table_name=None
-            )
         else:
             table_name = self.resolve_identifier(table)
+            query_name = "by_table"
             self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
-            indexes = driver.select(
-                self.get_query("indexes", "by_table"),
-                schema_name=schema_name,
-                table_name=table_name,
-                schema_type=IndexMetadata,
-            )
-            expr_rows = driver.select(
-                self.get_query("indexes", "expressions"), schema_name=schema_name, table_name=table_name
-            )
+        indexes: list[IndexMetadata] = driver.select(
+            self.get_query("indexes", query_name),
+            schema_name=schema_name,
+            table_name=table_name,
+            schema_type=IndexMetadata,
+        )
+        expr_rows: list[dict[str, Any]] = driver.select(
+            self.get_query("indexes", "expressions"), schema_name=schema_name, table_name=table_name
+        )
         return _merge_index_expressions(indexes, expr_rows, schema_name=schema_name)
 
     def get_foreign_keys(
@@ -527,22 +493,13 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
                 object_type=normalized_type, object_name=object_name, owner=schema, ddl_text=None
             )
         ddl_value = driver.select_value(query.sql, object_type=normalized_type, object_name=object_name, owner=schema)
+        ddl_text = None
+        if ddl_value is not None:
+            read = getattr(ddl_value, "read", None)
+            ddl_text = str(read()) if callable(read) else str(ddl_value)
         return _oracle_ddl_metadata_result(
-            object_type=normalized_type,
-            object_name=object_name,
-            owner=schema,
-            ddl_text=_coerce_oracle_ddl_text(ddl_value),
+            object_type=normalized_type, object_name=object_name, owner=schema, ddl_text=ddl_text
         )
-
-    def _build_version_info(
-        self, version_value: "str | None", compatible: "str | None", is_autonomous: bool
-    ) -> "OracleVersionInfo | None":
-        if not version_value:
-            return None
-        parts = parse_oracle_version_components(version_value)
-        if parts is None:
-            return None
-        return OracleVersionInfo(parts[0], parts[1], parts[2], compatible=compatible, is_autonomous=is_autonomous)
 
     def _select_domain(
         self, driver: "SyncDriverAdapterBase", domain: str, *, query_name: str = "by_schema", **binds: object
@@ -585,10 +542,14 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
 
         compatible = self._get_compatible_value(driver)
         is_autonomous = self._is_autonomous(driver)
-        version_info = self._build_version_info(version_value, compatible, is_autonomous)
-        if version_info is None:
+        parts = parse_oracle_version_components(version_value)
+        if parts is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
             return None
+
+        version_info = OracleVersionInfo(
+            parts[0], parts[1], parts[2], compatible=compatible, is_autonomous=is_autonomous
+        )
 
         self._log_version_detected(type(self).dialect, version_info)
         return version_info
@@ -599,19 +560,6 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
     """Oracle-specific async data dictionary base."""
 
     dialect: ClassVar[str] = "oracle"
-
-    def get_dialect_config(self) -> "DialectConfig":
-        """Return the dialect configuration for this data dictionary."""
-        return get_dialect_config(type(self).dialect)
-
-    def resolve_schema(self, schema: "str | None") -> "str | None":
-        """Return a schema name using dialect defaults when missing."""
-        config = self.get_dialect_config()
-        if schema is not None:
-            return normalize_identifier(schema, config.name)
-        if config.default_schema is None:
-            return None
-        return normalize_identifier(config.default_schema, config.name)
 
     def list_available_features(self) -> "list[str]":
         return list_oracle_available_features(self.get_dialect_config())
@@ -651,20 +599,7 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
         """Return Oracle system metadata only when diagnostics gates are accepted."""
 
         _ = driver
-        metadata_request = _oracle_system_metadata_request(request, **kwargs)
-        capability = _oracle_system_metadata_capability(metadata_request.domain)
-        gate_result = system_metadata_gated_result(metadata_request, capability)
-        if gate_result.capability.support != MetadataSupport.SUPPORTED:
-            return gate_result
-        rows = (
-            {
-                "diagnostics_enabled": metadata_request.domain not in ORACLE_DISABLED_SYSTEM_METADATA_DOMAINS,
-                "domain": metadata_request.domain,
-            },
-        )
-        return SystemMetadataResult.from_rows(
-            metadata_request, capability, rows=rows, source=MetadataSource.SYSTEM_VIEW
-        )
+        return _oracle_system_metadata_result(request, **kwargs)
 
     async def get_schemas(self, driver: "AsyncDriverAdapterBase") -> MetadataResult:
         """Get Oracle user/schema metadata."""
@@ -839,28 +774,22 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
         """Get index metadata for a table or schema."""
         schema_name = self.resolve_schema(schema)
         if table is None:
+            table_name = None
+            query_name = "by_schema"
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            indexes: list[IndexMetadata] = await driver.select(
-                self.get_query("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=IndexMetadata,
-            )
-            expr_rows: list[dict[str, Any]] = await driver.select(
-                self.get_query("indexes", "expressions"), schema_name=schema_name, table_name=None
-            )
         else:
             table_name = self.resolve_identifier(table)
+            query_name = "by_table"
             self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
-            indexes = await driver.select(
-                self.get_query("indexes", "by_table"),
-                schema_name=schema_name,
-                table_name=table_name,
-                schema_type=IndexMetadata,
-            )
-            expr_rows = await driver.select(
-                self.get_query("indexes", "expressions"), schema_name=schema_name, table_name=table_name
-            )
+        indexes: list[IndexMetadata] = await driver.select(
+            self.get_query("indexes", query_name),
+            schema_name=schema_name,
+            table_name=table_name,
+            schema_type=IndexMetadata,
+        )
+        expr_rows: list[dict[str, Any]] = await driver.select(
+            self.get_query("indexes", "expressions"), schema_name=schema_name, table_name=table_name
+        )
         return _merge_index_expressions(indexes, expr_rows, schema_name=schema_name)
 
     async def get_foreign_keys(
@@ -969,16 +898,6 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
             ddl_text=str(ddl_value) if ddl_value is not None else None,
         )
 
-    def _build_version_info(
-        self, version_value: "str | None", compatible: "str | None", is_autonomous: bool
-    ) -> "OracleVersionInfo | None":
-        if not version_value:
-            return None
-        parts = parse_oracle_version_components(version_value)
-        if parts is None:
-            return None
-        return OracleVersionInfo(parts[0], parts[1], parts[2], compatible=compatible, is_autonomous=is_autonomous)
-
     async def _select_domain(
         self, driver: "AsyncDriverAdapterBase", domain: str, *, query_name: str = "by_schema", **binds: object
     ) -> MetadataResult:
@@ -1020,10 +939,14 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
 
         compatible = await self._get_compatible_value(driver)
         is_autonomous = await self._is_autonomous(driver)
-        version_info = self._build_version_info(version_value, compatible, is_autonomous)
-        if version_info is None:
+        parts = parse_oracle_version_components(version_value)
+        if parts is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
             return None
+
+        version_info = OracleVersionInfo(
+            parts[0], parts[1], parts[2], compatible=compatible, is_autonomous=is_autonomous
+        )
 
         self._log_version_detected(type(self).dialect, version_info)
         return version_info
@@ -1169,15 +1092,6 @@ def _oracle_domain_metadata_result(domain: str, rows: "list[object]") -> Metadat
     return MetadataResult(domain, capability=capability, items=tuple(rows), warnings=capability.warnings)
 
 
-def _coerce_oracle_ddl_text(value: object) -> "str | None":
-    if value is None:
-        return None
-    read = getattr(value, "read", None)
-    if callable(read):
-        return str(read())
-    return str(value)
-
-
 def _oracle_ddl_metadata_result(
     *, object_type: str, object_name: str, owner: "str | None", ddl_text: "str | None"
 ) -> DDLResult:
@@ -1226,14 +1140,25 @@ def _oracle_system_metadata_capability(domain: str) -> SystemMetadataCapability:
     )
 
 
-def _oracle_system_metadata_request(
+def _oracle_system_metadata_result(
     request: SystemMetadataRequest | str | None = None, **kwargs: Any
-) -> SystemMetadataRequest:
+) -> SystemMetadataResult:
     acknowledge_license = bool(kwargs.pop("acknowledge_license", False))
     if acknowledge_license:
         kwargs.setdefault("allow_license_gated_diagnostics", True)
         kwargs.setdefault("include_performance", True)
-    return ensure_system_metadata_request(request, **kwargs)
+    metadata_request = ensure_system_metadata_request(request, **kwargs)
+    capability = _oracle_system_metadata_capability(metadata_request.domain)
+    gate_result = system_metadata_gated_result(metadata_request, capability)
+    if gate_result.capability.support != MetadataSupport.SUPPORTED:
+        return gate_result
+    rows = (
+        {
+            "diagnostics_enabled": metadata_request.domain not in ORACLE_DISABLED_SYSTEM_METADATA_DOMAINS,
+            "domain": metadata_request.domain,
+        },
+    )
+    return SystemMetadataResult.from_rows(metadata_request, capability, rows=rows, source=MetadataSource.SYSTEM_VIEW)
 
 
 def _is_missing_or_inaccessible_oracle_object(error: BaseException) -> bool:

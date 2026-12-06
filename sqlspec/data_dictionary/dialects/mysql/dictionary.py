@@ -59,7 +59,7 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
 
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> "VersionInfo | None":
         """Get MySQL database version information."""
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._version_fetch_attempted:
             return self._version_cache.get(cache_key)
 
@@ -82,8 +82,7 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", domains: "Sequence[str] | None" = None
     ) -> "MetadataCapabilityProfile":
         """Get data-dictionary capability profile."""
-        engine_version = await self._get_engine_version(driver)
-        dialect = engine_version.engine_family if engine_version is not None else type(self).dialect
+        dialect = await self._get_metadata_dialect(driver)
         requested_domains = None if domains is None else tuple(domains)
         return build_mysql_metadata_capability_profile(dialect, type(self).__name__, requested_domains)
 
@@ -207,19 +206,32 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
+        engine_version = await self._get_engine_version(driver)
+        dialect = engine_version.engine_family if engine_version is not None else type(self).dialect
         schema_name = self._resolve_metadata_schema(schema)
         if table is None:
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
+            query = get_data_dictionary_loader().get_domain_query(dialect, "indexes", "by_schema")
             return await driver.select(
-                self.get_query("indexes", "by_schema"),
+                query.sql if query.sql is not None else self.get_query("indexes", "by_schema"),
                 schema_name=schema_name,
                 table_name=None,
                 schema_type=IndexMetadata,
             )
 
+        table_dialect = (
+            "mariadb"
+            if dialect == "mariadb"
+            or (engine_version is not None and dialect == "mysql" and engine_version.version < VersionInfo(8, 0, 13))
+            else dialect
+        )
         self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
+        query = get_data_dictionary_loader().get_domain_query(table_dialect, "indexes", "by_table")
         return await driver.select(
-            self.get_query("indexes", "by_table"), table_name=table, schema_name=schema_name, schema_type=IndexMetadata
+            query.sql if query.sql is not None else self.get_query("indexes", "by_table"),
+            table_name=table,
+            schema_name=schema_name,
+            schema_type=IndexMetadata,
         )
 
     async def get_foreign_keys(
@@ -302,7 +314,7 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         return schema_name or None
 
     async def _get_engine_version(self, driver: "AsyncDriverAdapterBase") -> "MySQLEngineVersion | None":
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._engine_version_cache:
             return self._engine_version_cache[cache_key]
         if len(self._engine_version_cache) >= _MAX_ENGINE_VERSION_CACHE_SIZE:
@@ -359,7 +371,7 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> "VersionInfo | None":
         """Get MySQL database version information."""
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._version_fetch_attempted:
             return self._version_cache.get(cache_key)
 
@@ -382,8 +394,7 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", domains: "Sequence[str] | None" = None
     ) -> "MetadataCapabilityProfile":
         """Get data-dictionary capability profile."""
-        engine_version = self._get_engine_version(driver)
-        dialect = engine_version.engine_family if engine_version is not None else type(self).dialect
+        dialect = self._get_metadata_dialect(driver)
         requested_domains = None if domains is None else tuple(domains)
         return build_mysql_metadata_capability_profile(dialect, type(self).__name__, requested_domains)
 
@@ -507,19 +518,32 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
+        engine_version = self._get_engine_version(driver)
+        dialect = engine_version.engine_family if engine_version is not None else type(self).dialect
         schema_name = self._resolve_metadata_schema(schema)
         if table is None:
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
+            query = get_data_dictionary_loader().get_domain_query(dialect, "indexes", "by_schema")
             return driver.select(
-                self.get_query("indexes", "by_schema"),
+                query.sql if query.sql is not None else self.get_query("indexes", "by_schema"),
                 schema_name=schema_name,
                 table_name=None,
                 schema_type=IndexMetadata,
             )
 
+        table_dialect = (
+            "mariadb"
+            if dialect == "mariadb"
+            or (engine_version is not None and dialect == "mysql" and engine_version.version < VersionInfo(8, 0, 13))
+            else dialect
+        )
         self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
+        query = get_data_dictionary_loader().get_domain_query(table_dialect, "indexes", "by_table")
         return driver.select(
-            self.get_query("indexes", "by_table"), table_name=table, schema_name=schema_name, schema_type=IndexMetadata
+            query.sql if query.sql is not None else self.get_query("indexes", "by_table"),
+            table_name=table,
+            schema_name=schema_name,
+            schema_type=IndexMetadata,
         )
 
     def get_foreign_keys(
@@ -602,7 +626,7 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         return schema_name or None
 
     def _get_engine_version(self, driver: "SyncDriverAdapterBase") -> "MySQLEngineVersion | None":
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._engine_version_cache:
             return self._engine_version_cache[cache_key]
         if len(self._engine_version_cache) >= _MAX_ENGINE_VERSION_CACHE_SIZE:
@@ -645,8 +669,3 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
             params["object_name"] = object_name
         rows = driver.select(query.sql, **params)
         return MetadataResult(domain, capability=capability, items=tuple(rows))
-
-
-def _get_driver_cache_key(driver: Any) -> int:
-    """Resolve a cache key for engine version caching."""
-    return id(driver)

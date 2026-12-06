@@ -563,20 +563,14 @@ def build_connection_config(params: dict[str, Any]) -> tuple[str, dict[str, Any]
         parts.append(f"{option_name}={_format_connection_value(option_name, value)}")
 
     extra = config.pop("extra", None)
-    if isinstance(extra, dict):
-        for extra_key, extra_value in extra.items():
-            if extra_value is not None:
-                extra_key_str = str(extra_key)
-                canonical_extra_key = _CANONICAL_KEY_LOOKUP.get(extra_key_str.lower(), extra_key_str)
-                parts.append(f"{canonical_extra_key}={_format_connection_value(canonical_extra_key, extra_value)}")
-
-    for remaining_key, remaining_value in list(config.items()):
-        if remaining_value is not None:
-            canonical_remaining_key = _CANONICAL_KEY_LOOKUP.get(remaining_key.lower(), remaining_key)
-            parts.append(
-                f"{canonical_remaining_key}={_format_connection_value(canonical_remaining_key, remaining_value)}"
-            )
-        config.pop(remaining_key, None)
+    tail_items: list[tuple[str, Any]] = (
+        [(str(extra_key), extra_value) for extra_key, extra_value in extra.items()] if isinstance(extra, dict) else []
+    )
+    tail_items.extend(config.items())
+    for key, value in tail_items:
+        if value is not None:
+            canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
+            parts.append(f"{canonical_key}={_format_connection_value(canonical_key, value)}")
 
     return ";".join(parts) + ";", connect_kwargs
 
@@ -727,24 +721,14 @@ def _merge_connection_string(raw_conn_str: str, config: dict[str, Any]) -> str:
             options[option_name.lower()] = (option_name, _format_connection_value(option_name, value))
 
     extra = config.pop("extra", None)
-    if isinstance(extra, dict):
-        for extra_key, extra_value in extra.items():
-            if extra_value is not None:
-                extra_key_str = str(extra_key)
-                canonical_extra_key = _CANONICAL_KEY_LOOKUP.get(extra_key_str.lower(), extra_key_str)
-                options[canonical_extra_key.lower()] = (
-                    canonical_extra_key,
-                    _format_connection_value(canonical_extra_key, extra_value),
-                )
-
-    for remaining_key, remaining_value in list(config.items()):
-        if remaining_value is not None:
-            canonical_remaining_key = _CANONICAL_KEY_LOOKUP.get(remaining_key.lower(), remaining_key)
-            options[canonical_remaining_key.lower()] = (
-                canonical_remaining_key,
-                _format_connection_value(canonical_remaining_key, remaining_value),
-            )
-        config.pop(remaining_key, None)
+    tail_items: list[tuple[str, Any]] = (
+        [(str(extra_key), extra_value) for extra_key, extra_value in extra.items()] if isinstance(extra, dict) else []
+    )
+    tail_items.extend(config.items())
+    for key, value in tail_items:
+        if value is not None:
+            canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
+            options[canonical_key.lower()] = (canonical_key, _format_connection_value(canonical_key, value))
 
     return ";".join(f"{name}={val}" for name, val in options.values()) + ";"
 

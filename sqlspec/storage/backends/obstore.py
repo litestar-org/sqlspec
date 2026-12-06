@@ -255,13 +255,41 @@ class ObStoreBackend:
         """Read bytes using obstore synchronously."""
         _ = kwargs
         resolved_path = self._resolve_path(path)
-        return self._read_bytes_resolved_sync(resolved_path)
+        if getattr(self, "_is_local_store", False):
+            target: Callable[[], bytes] = (Path(self._local_store_root) / resolved_path).read_bytes
+        else:
+            target = partial(_read_obstore_bytes, self.store, resolved_path)
+        result = execute_sync_storage_operation(
+            target, backend=self.backend_type, operation="read_bytes", path=resolved_path
+        )
+        log_storage_event(
+            "storage.read",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="read_bytes",
+            mode="sync",
+            path=resolved_path,
+        )
+        return result
 
     def write_bytes_sync(self, path: "str | Path", data: bytes, *, overwrite: bool = True, **kwargs: Any) -> None:
         """Write bytes using obstore synchronously."""
         options = _resolve_obstore_put_options(overwrite, kwargs)
         resolved_path = self._resolve_path(path)
-        self._write_bytes_resolved_sync(resolved_path, data, options)
+        execute_sync_storage_operation(
+            partial(self.store.put, resolved_path, data, **options),
+            backend=self.backend_type,
+            operation="write_bytes",
+            path=resolved_path,
+        )
+        log_storage_event(
+            "storage.write",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="write_bytes",
+            mode="sync",
+            path=resolved_path,
+        )
 
     def read_text_sync(self, path: "str | Path", encoding: str = "utf-8", **kwargs: Any) -> str:
         """Read text using obstore synchronously."""
@@ -539,7 +567,7 @@ class ObStoreBackend:
             return _ObstoreStagedCreateStream(
                 self.store, stage, resolved_path, writer_options, backend_type=self.backend_type, log_fields=log_fields
             )
-        writer_options = _resolve_obstore_writer_options(overwrite, kwargs)
+        writer_options = _resolve_obstore_writer_options(kwargs)
         return _ObstoreWriteStream(
             self.store, resolved_path, writer_options, backend_type=self.backend_type, log_fields=log_fields
         )
@@ -572,7 +600,7 @@ class ObStoreBackend:
             return _AsyncObstoreStagedCreateStream(
                 self.store, stage, resolved_path, writer_options, backend_type=self.backend_type, log_fields=log_fields
             )
-        writer_options = _resolve_obstore_writer_options(overwrite, kwargs)
+        writer_options = _resolve_obstore_writer_options(kwargs)
         return _AsyncObstoreWriteStream(
             self.store, resolved_path, writer_options, backend_type=self.backend_type, log_fields=log_fields
         )
@@ -590,43 +618,12 @@ class ObStoreBackend:
         """
         import_pyarrow()
         resolved_path = self._resolve_path(path)
-
-        format_hint: StorageFormat = kwargs.pop("format_hint", "parquet")
-        if format_hint == "parquet":
-            import_pyarrow_parquet()
-        if format_hint not in _DIRECT_ARROW_FORMATS:
-            msg = f"Arrow storage writes support only Parquet, Arrow IPC, and CSV formats, got {format_hint!r}"
-            raise StorageCapabilityError(
-                msg, capability="arrow_write", remediation="Write row payloads with the row storage APIs instead."
-            )
-
-        write_options_arg = kwargs.pop("write_options", None)
-        merged_write_options: dict[str, Any] = dict(write_options_arg) if write_options_arg else {}
-        store_kwargs: dict[str, Any] = {}
-        has_compression_in_kwargs = "compression" in kwargs
-        compression_arg = kwargs.pop("compression", None)
-
-        for key, value in list(kwargs.items()):
-            if key in _OBSTORE_ARROW_STORE_KWARGS:
-                store_kwargs[key] = value
-            else:
-                merged_write_options[key] = value
-
-        if has_compression_in_kwargs:
-            compression = compression_arg
-        elif "compression" in merged_write_options:
-            compression = merged_write_options.get("compression")
-        elif format_hint == "parquet":
-            compression = "snappy"
-        else:
-            compression = None
-
-        validate_arrow_write_options(format_hint, merged_write_options)
+        format_hint, compression, merged_write_options, store_kwargs = _split_obstore_arrow_write_kwargs(kwargs)
 
         is_create_only = (not overwrite) or (store_kwargs.get("mode") == "create")
         if not is_create_only:
             store_kwargs.pop("use_multipart", None)
-            writer_options = _resolve_obstore_writer_options(overwrite, store_kwargs)
+            writer_options = _resolve_obstore_writer_options(store_kwargs)
 
             def _do_stream_write() -> None:
                 with _ObstoreWriteStream(
@@ -649,7 +646,7 @@ class ObStoreBackend:
                 msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
                 raise ValueError(msg)
             stage_store_kwargs = {k: v for k, v in store_kwargs.items() if k not in {"mode", "use_multipart"}}
-            writer_options = _resolve_obstore_writer_options(True, stage_store_kwargs)
+            writer_options = _resolve_obstore_writer_options(stage_store_kwargs)
             stage = _obstore_stage_key(resolved_path)
 
             def _do_staged_stream_write() -> None:
@@ -670,15 +667,7 @@ class ObStoreBackend:
         else:
             buffer_size = store_kwargs.pop("buffer_size", None)
             chunk_size = store_kwargs.get("chunk_size")
-            if buffer_size is not None and chunk_size is not None and buffer_size != chunk_size:
-                msg = f"Conflicting buffer sizes: buffer_size={buffer_size} and chunk_size={chunk_size}"
-                raise ValueError(msg)
-            if buffer_size is not None and buffer_size <= 0:
-                msg = f"buffer_size must be positive, got {buffer_size}"
-                raise ValueError(msg)
-            if chunk_size is not None and chunk_size <= 0:
-                msg = f"chunk_size must be positive, got {chunk_size}"
-                raise ValueError(msg)
+            _validate_obstore_buffer_sizes(buffer_size, chunk_size)
             if buffer_size is not None and chunk_size is None:
                 store_kwargs["chunk_size"] = buffer_size
 
@@ -792,7 +781,22 @@ class ObStoreBackend:
         """Read bytes from storage asynchronously."""
         _ = kwargs
         resolved_path = self._resolve_path(path)
-        return await self._read_bytes_resolved_async(resolved_path)
+        if getattr(self, "_is_local_store", False):
+            target: Callable[[], Awaitable[bytes]] = async_((Path(self._local_store_root) / resolved_path).read_bytes)
+        else:
+            target = partial(_read_obstore_bytes_async, self.store, resolved_path)
+        data = await execute_async_storage_operation(
+            target, backend=self.backend_type, operation="read_bytes", path=resolved_path
+        )
+        log_storage_event(
+            "storage.read",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="read_bytes",
+            mode="async",
+            path=resolved_path,
+        )
+        return data
 
     async def write_bytes_async(
         self, path: "str | Path", data: bytes, *, overwrite: bool = True, **kwargs: Any
@@ -800,7 +804,20 @@ class ObStoreBackend:
         """Write bytes to storage asynchronously."""
         options = _resolve_obstore_put_options(overwrite, kwargs)
         resolved_path = self._resolve_path(path)
-        await self._write_bytes_resolved_async(resolved_path, data, options)
+        await execute_async_storage_operation(
+            partial(self.store.put_async, resolved_path, data, **options),
+            backend=self.backend_type,
+            operation="write_bytes",
+            path=resolved_path,
+        )
+        log_storage_event(
+            "storage.write",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="write_bytes",
+            mode="async",
+            path=resolved_path,
+        )
 
     async def stream_read_async(
         self, path: "str | Path", chunk_size: "int | None" = None, **kwargs: Any
@@ -1027,43 +1044,12 @@ class ObStoreBackend:
         """
         import_pyarrow()
         resolved_path = self._resolve_path(path)
-
-        format_hint: StorageFormat = kwargs.pop("format_hint", "parquet")
-        if format_hint == "parquet":
-            import_pyarrow_parquet()
-        if format_hint not in _DIRECT_ARROW_FORMATS:
-            msg = f"Arrow storage writes support only Parquet, Arrow IPC, and CSV formats, got {format_hint!r}"
-            raise StorageCapabilityError(
-                msg, capability="arrow_write", remediation="Write row payloads with the row storage APIs instead."
-            )
-
-        write_options_arg = kwargs.pop("write_options", None)
-        merged_write_options: dict[str, Any] = dict(write_options_arg) if write_options_arg else {}
-        store_kwargs: dict[str, Any] = {}
-        has_compression_in_kwargs = "compression" in kwargs
-        compression_arg = kwargs.pop("compression", None)
-
-        for key, value in list(kwargs.items()):
-            if key in _OBSTORE_ARROW_STORE_KWARGS:
-                store_kwargs[key] = value
-            else:
-                merged_write_options[key] = value
-
-        if has_compression_in_kwargs:
-            compression = compression_arg
-        elif "compression" in merged_write_options:
-            compression = merged_write_options.get("compression")
-        elif format_hint == "parquet":
-            compression = "snappy"
-        else:
-            compression = None
-
-        validate_arrow_write_options(format_hint, merged_write_options)
+        format_hint, compression, merged_write_options, store_kwargs = _split_obstore_arrow_write_kwargs(kwargs)
 
         is_create_only = (not overwrite) or (store_kwargs.get("mode") == "create")
         if not is_create_only:
             store_kwargs.pop("use_multipart", None)
-            writer_options = _resolve_obstore_writer_options(overwrite, store_kwargs)
+            writer_options = _resolve_obstore_writer_options(store_kwargs)
 
             async def _do_stream_write_async() -> None:
                 stream_context = _AsyncObstoreWriteStream(
@@ -1094,7 +1080,7 @@ class ObStoreBackend:
                 msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
                 raise ValueError(msg)
             stage_store_kwargs = {k: v for k, v in store_kwargs.items() if k not in {"mode", "use_multipart"}}
-            writer_options = _resolve_obstore_writer_options(True, stage_store_kwargs)
+            writer_options = _resolve_obstore_writer_options(stage_store_kwargs)
             stage = _obstore_stage_key(resolved_path)
 
             async def _do_staged_stream_write_async() -> None:
@@ -1123,15 +1109,7 @@ class ObStoreBackend:
         else:
             buffer_size = store_kwargs.pop("buffer_size", None)
             chunk_size = store_kwargs.get("chunk_size")
-            if buffer_size is not None and chunk_size is not None and buffer_size != chunk_size:
-                msg = f"Conflicting buffer sizes: buffer_size={buffer_size} and chunk_size={chunk_size}"
-                raise ValueError(msg)
-            if buffer_size is not None and buffer_size <= 0:
-                msg = f"buffer_size must be positive, got {buffer_size}"
-                raise ValueError(msg)
-            if chunk_size is not None and chunk_size <= 0:
-                msg = f"chunk_size must be positive, got {chunk_size}"
-                raise ValueError(msg)
+            _validate_obstore_buffer_sizes(buffer_size, chunk_size)
             if buffer_size is not None and chunk_size is None:
                 store_kwargs["chunk_size"] = buffer_size
 
@@ -1242,7 +1220,7 @@ class ObStoreBackend:
             msg = "Direct create-only write streams on S3 do not preserve attributes or tags"
             raise StorageCapabilityError(msg, capability="overwrite_false_stream")
         stage_kwargs = {k: v for k, v in kwargs.items() if k != "mode"}
-        return _resolve_obstore_writer_options(True, stage_kwargs)
+        return _resolve_obstore_writer_options(stage_kwargs)
 
     def _resolve_path(self, path: "str | Path") -> str:
         if getattr(self, "_is_local_store", False):
@@ -1287,40 +1265,6 @@ class ObStoreBackend:
             target = parse_file_uri_path(target_str)
         root = getattr(self, "_local_store_root", "") or str(Path.cwd().resolve())
         return ensure_path_within_root(target, root)
-
-    def _read_bytes_resolved_sync(self, resolved_path: str) -> bytes:
-        if getattr(self, "_is_local_store", False):
-            target: Callable[[], bytes] = (Path(self._local_store_root) / resolved_path).read_bytes
-        else:
-            target = partial(_read_obstore_bytes, self.store, resolved_path)
-        result = execute_sync_storage_operation(
-            target, backend=self.backend_type, operation="read_bytes", path=resolved_path
-        )
-        log_storage_event(
-            "storage.read",
-            backend_type=self.backend_type,
-            protocol=self.protocol,
-            operation="read_bytes",
-            mode="sync",
-            path=resolved_path,
-        )
-        return result
-
-    def _write_bytes_resolved_sync(self, resolved_path: str, data: bytes, options: "dict[str, Any]") -> None:
-        execute_sync_storage_operation(
-            partial(self.store.put, resolved_path, data, **options),
-            backend=self.backend_type,
-            operation="write_bytes",
-            path=resolved_path,
-        )
-        log_storage_event(
-            "storage.write",
-            backend_type=self.backend_type,
-            protocol=self.protocol,
-            operation="write_bytes",
-            mode="sync",
-            path=resolved_path,
-        )
 
     def _list_resolved_sync(self, resolved_prefix: str, recursive: bool) -> "list[str]":
         """List object keys under a prefix that is already store-relative.
@@ -1393,40 +1337,6 @@ class ObStoreBackend:
         resolved_paths = [self._resolve_path(path) for path in path_list]
         return method, expires_delta, resolved_paths, is_single
 
-    async def _read_bytes_resolved_async(self, resolved_path: str) -> bytes:
-        if getattr(self, "_is_local_store", False):
-            target: Callable[[], Awaitable[bytes]] = async_((Path(self._local_store_root) / resolved_path).read_bytes)
-        else:
-            target = partial(_read_obstore_bytes_async, self.store, resolved_path)
-        data = await execute_async_storage_operation(
-            target, backend=self.backend_type, operation="read_bytes", path=resolved_path
-        )
-        log_storage_event(
-            "storage.read",
-            backend_type=self.backend_type,
-            protocol=self.protocol,
-            operation="read_bytes",
-            mode="async",
-            path=resolved_path,
-        )
-        return data
-
-    async def _write_bytes_resolved_async(self, resolved_path: str, data: bytes, options: "dict[str, Any]") -> None:
-        await execute_async_storage_operation(
-            partial(self.store.put_async, resolved_path, data, **options),
-            backend=self.backend_type,
-            operation="write_bytes",
-            path=resolved_path,
-        )
-        log_storage_event(
-            "storage.write",
-            backend_type=self.backend_type,
-            protocol=self.protocol,
-            operation="write_bytes",
-            mode="async",
-            path=resolved_path,
-        )
-
 
 def _resolve_obstore_put_options(overwrite: bool, kwargs: "dict[str, Any]") -> "dict[str, Any]":
     """Validate and resolve obstore put options for byte writes.
@@ -1455,6 +1365,57 @@ def _resolve_obstore_put_options(overwrite: bool, kwargs: "dict[str, Any]") -> "
         msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
         raise ValueError(msg)
     return {**kwargs, "mode": "create"}
+
+
+def _split_obstore_arrow_write_kwargs(
+    kwargs: "dict[str, Any]",
+) -> "tuple[StorageFormat, Any, dict[str, Any], dict[str, Any]]":
+    """Validate Arrow write kwargs and return format hint, compression, PyArrow writer options, and obstore options."""
+    format_hint: StorageFormat = kwargs.pop("format_hint", "parquet")
+    if format_hint == "parquet":
+        import_pyarrow_parquet()
+    if format_hint not in _DIRECT_ARROW_FORMATS:
+        msg = f"Arrow storage writes support only Parquet, Arrow IPC, and CSV formats, got {format_hint!r}"
+        raise StorageCapabilityError(
+            msg, capability="arrow_write", remediation="Write row payloads with the row storage APIs instead."
+        )
+
+    write_options_arg = kwargs.pop("write_options", None)
+    merged_write_options: dict[str, Any] = dict(write_options_arg) if write_options_arg else {}
+    store_kwargs: dict[str, Any] = {}
+    has_compression_in_kwargs = "compression" in kwargs
+    compression_arg = kwargs.pop("compression", None)
+
+    for key, value in list(kwargs.items()):
+        if key in _OBSTORE_ARROW_STORE_KWARGS:
+            store_kwargs[key] = value
+        else:
+            merged_write_options[key] = value
+
+    if has_compression_in_kwargs:
+        compression = compression_arg
+    elif "compression" in merged_write_options:
+        compression = merged_write_options.get("compression")
+    elif format_hint == "parquet":
+        compression = "snappy"
+    else:
+        compression = None
+
+    validate_arrow_write_options(format_hint, merged_write_options)
+    return format_hint, compression, merged_write_options, store_kwargs
+
+
+def _validate_obstore_buffer_sizes(buffer_size: Any, chunk_size: Any) -> None:
+    """Reject conflicting or non-positive obstore buffer and chunk sizes."""
+    if buffer_size is not None and chunk_size is not None and buffer_size != chunk_size:
+        msg = f"Conflicting buffer sizes: buffer_size={buffer_size} and chunk_size={chunk_size}"
+        raise ValueError(msg)
+    if buffer_size is not None and buffer_size <= 0:
+        msg = f"buffer_size must be positive, got {buffer_size}"
+        raise ValueError(msg)
+    if chunk_size is not None and chunk_size <= 0:
+        msg = f"chunk_size must be positive, got {chunk_size}"
+        raise ValueError(msg)
 
 
 async def _read_obstore_bytes_async(store: Any, resolved_path: str) -> bytes:
@@ -1551,20 +1512,18 @@ class _ObStoreFileProxy:
             self._reader.close()
 
 
-def _resolve_obstore_writer_options(overwrite: bool, kwargs: "dict[str, Any]") -> "dict[str, Any]":
-    """Validate and normalize keyword arguments for obstore.open_writer and open_writer_async.
+def _resolve_obstore_writer_options(kwargs: "dict[str, Any]") -> "dict[str, Any]":
+    """Validate and normalize keyword arguments for an overwriting obstore.open_writer or open_writer_async call.
 
     Args:
-        overwrite: Whether overwriting existing destinations is allowed.
-        kwargs: Raw keyword arguments supplied to open_write_stream_*.
+        kwargs: Raw writer keyword arguments. Callers route create-only writes to a staged stream first.
 
     Returns:
         Validated options dictionary suitable for open_writer and open_writer_async.
 
     Raises:
         TypeError: If unsupported keyword arguments are present.
-        ValueError: If mode conflicts with overwrite=False or buffer sizes conflict or are non-positive.
-        StorageCapabilityError: If overwrite is False or mode is 'create'.
+        ValueError: If buffer sizes conflict or are non-positive.
     """
     if kwargs:
         unsupported = sorted(k for k in kwargs if k not in _SUPPORTED_WRITER_KWARGS)
@@ -1573,29 +1532,9 @@ def _resolve_obstore_writer_options(overwrite: bool, kwargs: "dict[str, Any]") -
             msg = f"Unsupported write stream keyword argument(s) for ObStoreBackend: {names}"
             raise TypeError(msg)
 
-    mode = kwargs.get("mode")
-    if not overwrite:
-        if mode is not None and mode != "create":
-            msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={mode!r}"
-            raise ValueError(msg)
-        msg = "Direct write streams do not support overwrite=False"
-        raise StorageCapabilityError(msg, capability="overwrite_false_stream")
-
-    if mode == "create":
-        msg = "Direct write streams do not support mode='create'"
-        raise StorageCapabilityError(msg, capability="overwrite_false_stream")
-
     buffer_size = kwargs.get("buffer_size")
     chunk_size = kwargs.get("chunk_size")
-    if buffer_size is not None and chunk_size is not None and buffer_size != chunk_size:
-        msg = f"Conflicting buffer sizes: buffer_size={buffer_size} and chunk_size={chunk_size}"
-        raise ValueError(msg)
-    if buffer_size is not None and buffer_size <= 0:
-        msg = f"buffer_size must be positive, got {buffer_size}"
-        raise ValueError(msg)
-    if chunk_size is not None and chunk_size <= 0:
-        msg = f"chunk_size must be positive, got {chunk_size}"
-        raise ValueError(msg)
+    _validate_obstore_buffer_sizes(buffer_size, chunk_size)
 
     opts = dict(kwargs)
     opts.pop("mode", None)

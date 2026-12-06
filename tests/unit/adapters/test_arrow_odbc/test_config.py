@@ -635,3 +635,46 @@ def test_create_connection_closes_connection_when_hook_raises(
         config.create_connection()
 
     assert close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("params", "dialect", "expected"),
+    [
+        (
+            {"driver": "ODBC Driver 18 for SQL Server", "server": "a", "host": "b", "database": "d", "port": 1433},
+            "mssql",
+            "Driver=ODBC Driver 18 for SQL Server;Server=a,1433;Database=d;",
+        ),
+        (
+            {
+                "connection_string": "Driver={ODBC Driver 18 for SQL Server};",
+                "server": "a",
+                "host": "b",
+                "database": "d",
+                "port": 1433,
+            },
+            "mssql",
+            "Driver={ODBC Driver 18 for SQL Server};Server=a,1433;Database=d;",
+        ),
+        (
+            {"driver": "PostgreSQL Unicode", "server": "a", "host": "b", "database": "d", "port": 5432},
+            "postgres",
+            "Driver=PostgreSQL Unicode;Server=a;Port=5432;Database=d;",
+        ),
+        (
+            {"driver": "ODBC Driver 18 for SQL Server", "host": "b", "database": "d", "port": 1433},
+            "mssql",
+            "Driver=ODBC Driver 18 for SQL Server;Server=b,1433;Database=d;",
+        ),
+        (
+            {"connection_string": "Driver={ODBC Driver 18 for SQL Server};Server=old;", "host": "b", "port": 1433},
+            "mssql",
+            "Driver={ODBC Driver 18 for SQL Server};Server=b,1433;",
+        ),
+    ],
+)
+def test_server_takes_precedence_over_host_alias(params: dict[str, Any], dialect: str, expected: str) -> None:
+    """Explicit server wins over the host alias without duplicating or overwriting Server."""
+    connection_string, _ = build_connection_config(params, dialect=dialect)
+
+    assert connection_string == expected

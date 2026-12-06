@@ -186,8 +186,6 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
             if self._read_config is not None and not target.supports_read_routing and group is None:
                 return target.provide_session()
             return target.provide_replica_session(replica_group=group)
-        if self._session is not None:
-            return nullcontext(self._session)
         msg = "No session or config is available to provide a read session"
         raise ImproperConfigurationError(msg)
 
@@ -691,8 +689,6 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
             if self._read_config is not None and not target.supports_read_routing and group is None:
                 return target.provide_session()
             return target.provide_replica_session(replica_group=group)
-        if self._session is not None:
-            return nullcontext(self._session)
         msg = "No session or config is available to provide a read session"
         raise ImproperConfigurationError(msg)
 

@@ -71,16 +71,6 @@ class _SyncContextManagerFake:
         self.exit_args = (exc_type, exc_val, exc_tb)
 
 
-def test_session_provider_documents_mypyc_blockers() -> None:
-    """The session provider should document why handlers.py stays interpreted."""
-    source = Path("sqlspec/extensions/litestar/handlers.py").read_text()
-
-    assert "*args/**kwargs" in source
-    assert "yield in async def" in source
-    assert "@contextlib.asynccontextmanager" in source
-    assert "__signature__/__annotations__" in source
-
-
 async def test_async_manual_handler_closes_connection() -> None:
     """Test async manual handler closes connection on terminal body event."""
     connection_key = "test_connection"
@@ -347,24 +337,6 @@ async def test_async_session_provider_creates_session() -> None:
     async for session in provider(mock_connection):
         assert session is not None
         assert session.connection is mock_connection
-
-
-def test_handlers_use_ensure_async_unconditionally() -> None:
-    """Test that unified handlers normalize sync and async callables via ensure_async_."""
-    from pathlib import Path
-
-    from sqlspec.extensions.litestar import handlers
-
-    source = handlers.__file__
-    assert source is not None
-
-    content = Path(source).read_text()
-
-    assert "from sqlspec.utils.sync_tools import ensure_async_" in content
-    assert "is_async" not in content, "handlers should not branch on is_async"
-    assert "await ensure_async_(connection.close)()" in content, "close should go through ensure_async_"
-    assert "await ensure_async_(commit_target.commit)()" in content, "commit should go through ensure_async_"
-    assert "await ensure_async_(rollback_target.rollback)()" in content, "rollback should go through ensure_async_"
 
 
 async def test_sync_manual_handler_closes_connection() -> None:

@@ -78,8 +78,6 @@ def test_fixture_helpers_use_explicit_sync_and_async_names() -> None:
         "write_fixture_async",
         "write_fixture_sync",
     )
-    assert not hasattr(fixture_module, "open_fixture")
-    assert not hasattr(fixture_module, "write_fixture")
 
 
 def test_find_fixture_file_json(tmp_path: Path) -> None:
@@ -3270,7 +3268,6 @@ def test_write_table_fixture_unlinks_stale_shards_before_renaming_tmp(tmp_path: 
 
 def test_sequence_resync_step_planner_is_shared_and_debloated() -> None:
     """Sync and async sequence resync share _plan_sequence_resync_steps without dead _PG_SEQUENCE_DIALECTS."""
-    assert not hasattr(fixture_module, "_PG_SEQUENCE_DIALECTS")
     col = fixture_module._TableColumn(
         name="id",
         data_type="integer",

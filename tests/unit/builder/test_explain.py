@@ -388,13 +388,6 @@ def test_explain_options_repr_with_multiple_options():
     assert "costs=True" in repr_str
 
 
-def test_explain_options_has_slots():
-    """Test ExplainOptions uses __slots__ for memory efficiency."""
-    options = ExplainOptions()
-
-    assert not hasattr(options, "__dict__")
-
-
 # -----------------------------------------------------------------------------
 # Explain Builder Tests - Basic Construction
 # -----------------------------------------------------------------------------
@@ -1503,13 +1496,6 @@ def test_explain_postgres_all_false_booleans():
     assert "COSTS FALSE" in result
     assert "BUFFERS FALSE" in result
     assert "TIMING FALSE" in result
-
-
-def test_explain_builder_has_no_instance_dict():
-    """Explain instances carry no per-instance __dict__."""
-    explain = Explain("SELECT 1")
-
-    assert not hasattr(explain, "__dict__")
 
 
 def test_normalize_dialect_name_with_dialect_object():

@@ -722,8 +722,6 @@ def test_arrow_odbc_driver_dialect_set_from_dbms_name() -> None:
     )
 
     assert driver.dialect == "tsql"
-    assert "_statement_dialect" not in ArrowOdbcDriver.__slots__
-    assert not hasattr(driver, "_statement_dialect")
 
 
 def test_arrow_odbc_connection_in_transaction_tracks_begin_commit_rollback() -> None:
@@ -872,21 +870,6 @@ def test_arrow_odbc_read_batches_omits_query_timeout_when_none() -> None:
 
     call = connection.read_calls[0]
     assert "query_timeout_sec" not in call
-
-
-def test_arrow_odbc_driver_slots_in_class_definition() -> None:
-    """All new slots are declared on the class and remain alphabetically sorted."""
-    slots = ArrowOdbcDriver.__slots__
-    expected_new = {
-        "_chunk_size_val",
-        "_max_batch_bytes",
-        "_max_binary_size_val",
-        "_max_text_size_val",
-        "_query_timeout_sec_val",
-        "_use_concurrent_fetch",
-    }
-    assert expected_new.issubset(set(slots))
-    assert list(slots) == sorted(slots)
 
 
 @pytest.mark.parametrize(

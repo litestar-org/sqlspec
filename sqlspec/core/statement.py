@@ -294,7 +294,7 @@ class SQL:
             declared_parameters: Parameter declarations to validate against at execute time
             **kwargs: Additional parameters
         """
-        config = statement_config or self._create_auto_config(statement, parameters, kwargs)
+        config = statement_config or get_default_config()
         self._statement_config = config
         self._dialect = self._normalize_dialect(config.dialect)
         self._compiled_from_cache = False
@@ -1314,21 +1314,6 @@ class SQL:
         stmt._rebind_processor = None
         return stmt
 
-    def _create_auto_config(
-        self, _statement: "str | exp.Expr | 'SQL'", _parameters: tuple, _kwargs: "dict[str, Any]"
-    ) -> "StatementConfig":
-        """Create default StatementConfig when none provided.
-
-        Args:
-            _statement: The SQL statement (unused)
-            _parameters: Statement parameters (unused)
-            _kwargs: Additional keyword arguments (unused)
-
-        Returns:
-            Default StatementConfig instance
-        """
-        return get_default_config()
-
     @staticmethod
     def _normalize_dialect(dialect: "DialectType") -> "str | None":
         """Convert dialect to string representation.
@@ -1392,7 +1377,7 @@ class SQL:
                 return len(param_list) > 1
         return False
 
-    def _process_parameters(self, *parameters: Any, dialect: str | None = None, **kwargs: Any) -> None:
+    def _process_parameters(self, *parameters: Any, dialect: "DialectType | None" = None, **kwargs: Any) -> None:
         """Process and organize parameters and filters.
 
         Args:
@@ -1406,8 +1391,10 @@ class SQL:
         if "is_script" in kwargs:
             self._is_script = bool(kwargs.pop("is_script"))
 
-        self._filters.extend(self._extract_filters(parameters))
-        self._normalize_parameters(parameters)
+        filters = self._extract_filters(parameters)
+        if filters:
+            self._filters.extend(filters)
+        self._normalize_parameters(parameters, bool(filters))
         self._named_parameters.update(kwargs)
 
     @staticmethod
@@ -1425,7 +1412,7 @@ class SQL:
         else:
             self._positional_parameters.append(param)
 
-    def _normalize_parameters(self, parameters: "tuple[Any, ...]") -> None:
+    def _normalize_parameters(self, parameters: "tuple[Any, ...]", has_filter: bool) -> None:
         if not parameters:
             return
 
@@ -1435,13 +1422,12 @@ class SQL:
                 self._positional_parameters.append(param)
                 return
 
-            if is_statement_filter(param):
+            if has_filter:
                 return
 
             self._add_parameter(param)
             return
 
-        has_filter = any(is_statement_filter(p) for p in parameters)
         if not has_filter:
             self._positional_parameters.extend(parameters)
             return

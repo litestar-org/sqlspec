@@ -490,28 +490,10 @@ class PostgreSQLDialectConfig(_EagerDialectConfig):
         """
         return [
             (TokenType.COMMENT_BLOCK, _nested_block_comment_token),
-            (TokenType.STRING_LITERAL, self._handle_dollar_quoted_string),
+            (TokenType.STRING_LITERAL, _dollar_quoted_token),
             (TokenType.STRING_LITERAL, _ESCAPE_STRING_PATTERN),
             (TokenType.KEYWORD, r"\bBEGIN\s+ATOMIC\b"),
         ]
-
-    @staticmethod
-    def _handle_dollar_quoted_string(text: str, position: int, line: int, column: int) -> Token | None:
-        """Handle PostgreSQL dollar-quoted string literals.
-
-        Parses dollar-quoted strings in the format $tag$content$tag$
-        where tag is optional.
-
-        Args:
-            text: The full SQL text being tokenized
-            position: Current position in the text
-            line: Current line number
-            column: Current column number
-
-        Returns:
-            Token representing the dollar-quoted string, or None if no match
-        """
-        return _dollar_quoted_token(text, position, line, column)
 
 
 @final

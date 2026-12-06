@@ -368,29 +368,39 @@ class SqliteConnectionPool:
             if entry is None:
                 continue
             conn, task_holder = entry
-            created_at = task_holder.created_at
-            last_used = task_holder.last_used
-            owner_thread = task_holder.owner_thread
-            task_holder.connection = None
-            task_holder.created_at = 0.0
-            task_holder.last_used = 0.0
-            if conn not in self._connection_registry:
-                continue
-            self._connection_registry.discard(conn)
-            reusable = False
-            if len(self._idle_task_connections) < _MAX_IDLE_TASK_CONNECTIONS and (
-                owner_thread is current_thread or not self._check_same_thread
-            ):
-                try:
-                    reusable = not getattr(conn, "in_transaction", False)
-                except sqlite3.ProgrammingError:
-                    reusable = False
-            if reusable:
-                self._idle_task_connections.append((conn, created_at, last_used))
-            else:
-                self._connection_identities.pop(conn, None)
-                stale_conns.append(conn)
+            stale_conn = self._retire_task_connection_locked(conn, task_holder, current_thread)
+            if stale_conn is not None:
+                stale_conns.append(stale_conn)
         return stale_conns
+
+    def _retire_task_connection_locked(
+        self, conn: SqliteConnection, task_holder: "_TaskConnectionHolder", current_thread: threading.Thread
+    ) -> "SqliteConnection | None":
+        """Detach a finished task's connection under the registry lock and return it when it must be closed."""
+        created_at = task_holder.created_at
+        last_used = task_holder.last_used
+        owner_thread = task_holder.owner_thread
+        task_holder.connection = None
+        task_holder.created_at = 0.0
+        task_holder.last_used = 0.0
+        if conn not in self._connection_registry:
+            return None
+        self._connection_registry.discard(conn)
+        reusable = False
+        if (
+            self._idle_task_generation == self._generation
+            and len(self._idle_task_connections) < _MAX_IDLE_TASK_CONNECTIONS
+            and (owner_thread is current_thread or not self._check_same_thread)
+        ):
+            try:
+                reusable = not getattr(conn, "in_transaction", False)
+            except sqlite3.ProgrammingError:
+                reusable = False
+        if reusable:
+            self._idle_task_connections.append((conn, created_at, last_used))
+            return None
+        self._connection_identities.pop(conn, None)
+        return conn
 
     def _create_connection(self) -> SqliteConnection:
         """Create a pool-owned connection and record it for shutdown."""
@@ -457,30 +467,7 @@ class SqliteConnectionPool:
                 self._task_connections[weakref.ref(task)] = entry
                 self._task_holders[task] = task_holder
                 return
-            created_at = task_holder.created_at
-            last_used = task_holder.last_used
-            owner_thread = task_holder.owner_thread
-            task_holder.connection = None
-            task_holder.created_at = 0.0
-            task_holder.last_used = 0.0
-            if conn not in self._connection_registry:
-                return
-            self._connection_registry.discard(conn)
-            reusable = False
-            if (
-                self._idle_task_generation == self._generation
-                and len(self._idle_task_connections) < _MAX_IDLE_TASK_CONNECTIONS
-                and (owner_thread is current_thread or not self._check_same_thread)
-            ):
-                try:
-                    reusable = not getattr(conn, "in_transaction", False)
-                except sqlite3.ProgrammingError:
-                    reusable = False
-            if reusable:
-                self._idle_task_connections.append((conn, created_at, last_used))
-            else:
-                self._connection_identities.pop(conn, None)
-                stale_conn = conn
+            stale_conn = self._retire_task_connection_locked(conn, task_holder, current_thread)
         if stale_conn is not None:
             with contextlib.suppress(Exception):
                 stale_conn.close()

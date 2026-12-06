@@ -547,26 +547,17 @@ def _build_content_path(
     return "/".join(parts)
 
 
-def _extract_mime_type(artifact: "types.Part | dict[str, Any]") -> "str | None":
+def _extract_mime_type(artifact: "types.Part") -> "str | None":
     """Extract MIME type from an artifact Part.
 
     Checks ``inline_data.mime_type`` and ``file_data.mime_type`` on the Part.
 
     Args:
-        artifact: ADK Part or dict representation.
+        artifact: ADK Part.
 
     Returns:
         MIME type string, or None if not determinable.
     """
-    if isinstance(artifact, dict):
-        inline = artifact.get("inline_data") or artifact.get("inlineData")
-        if isinstance(inline, dict):
-            return inline.get("mime_type") or inline.get("mimeType")
-        file_data = artifact.get("file_data") or artifact.get("fileData")
-        if isinstance(file_data, dict):
-            return file_data.get("mime_type") or file_data.get("mimeType")
-        return None
-
     if hasattr(artifact, "inline_data") and artifact.inline_data is not None:
         return getattr(artifact.inline_data, "mime_type", None)
     if hasattr(artifact, "file_data") and artifact.file_data is not None:
@@ -574,7 +565,7 @@ def _extract_mime_type(artifact: "types.Part | dict[str, Any]") -> "str | None":
     return None
 
 
-def _serialize_artifact(artifact: "types.Part | dict[str, Any]") -> bytes:
+def _serialize_artifact(artifact: "types.Part") -> bytes:
     """Serialize an artifact Part to bytes for content storage.
 
     The artifact is serialized as JSON via ``model_dump(exclude_none=True, mode='json')``.
@@ -582,14 +573,11 @@ def _serialize_artifact(artifact: "types.Part | dict[str, Any]") -> bytes:
     text, file_data, and any future Part fields.
 
     Args:
-        artifact: ADK Part or dict representation.
+        artifact: ADK Part.
 
     Returns:
         JSON-encoded bytes.
     """
-    if isinstance(artifact, dict):
-        return to_json(artifact, as_bytes=True)
-
     if hasattr(artifact, "model_dump"):
         data = artifact.model_dump(exclude_none=True, mode="json")
         return to_json(data, as_bytes=True)
@@ -638,18 +626,13 @@ async def _call_storage_backend(
     return await async_(getattr(backend, sync_method_name))(*args, **kwargs)
 
 
-def _file_has_user_namespace(filename: str) -> bool:
-    """Return True when *filename* uses ADK's ``user:`` user-scoped prefix."""
-    return filename.startswith("user:")
-
-
 def _resolve_scoped_session_id(
     filename: str, session_id: "str | None", *, require_session_id: bool = False
 ) -> "str | None":
     """Resolve effective ``session_id`` honoring ``user:`` prefix and flat-storage validation."""
     if session_id is not None:
         artifact_util._validate_session_id_for_flat_storage(session_id)
-    if _file_has_user_namespace(filename):
+    if filename.startswith("user:"):
         return None
     if require_session_id and session_id is None:
         msg = "Session ID must be provided for session-scoped artifacts."

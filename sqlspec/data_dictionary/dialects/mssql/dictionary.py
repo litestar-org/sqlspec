@@ -102,12 +102,7 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
             self.cache_version(driver_id, None)
             return None
 
-        version_value = extract_mssql_version_value(
-            _row_value(row, "product_version") or _row_value(row, "version_string", "version")
-        )
-        edition_value = _row_value(row, "edition")
-        edition = str(edition_value) if edition_value is not None else None
-        version_info = self._build_version_info(version_value, edition, _row_value(row, "engine_edition"))
+        version_info = _mssql_version_from_row(row)
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
             self.cache_version(driver_id, None)
@@ -130,7 +125,10 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_optimal_type(self, driver: "SyncDriverAdapterBase", type_category: str) -> str:
         """Get optimal SQL Server type for a category."""
-        return self._get_optimal_type_from_version(self.get_version(driver), type_category)
+        version_info = self.get_version(driver)
+        if type_category in {"json", "jsonb"} and version_info is not None and version_info.supports_native_json():
+            return "JSON"
+        return self.get_dialect_config().get_optimal_type(type_category)
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """Get tables sorted by dependency order with catalog fallback."""
@@ -332,26 +330,6 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         rows = driver.select(query)
         return build_mssql_system_metadata_result(metadata_request, rows)
 
-    def _build_version_info(
-        self, version_value: str | None, edition: str | None, engine_edition_value: Any
-    ) -> MssqlVersionInfo | None:
-        if not version_value:
-            return None
-        major, minor, build, revision = parse_mssql_version_components(version_value)
-        return MssqlVersionInfo(
-            major,
-            minor,
-            build,
-            revision,
-            edition=edition,
-            engine_edition=parse_mssql_engine_edition(engine_edition_value),
-        )
-
-    def _get_optimal_type_from_version(self, version_info: MssqlVersionInfo | None, type_category: str) -> str:
-        if type_category in {"json", "jsonb"} and version_info is not None and version_info.supports_native_json():
-            return "JSON"
-        return self.get_dialect_config().get_optimal_type(type_category)
-
     def _get_native_object_ddl(
         self,
         driver: "SyncDriverAdapterBase",
@@ -438,12 +416,7 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             self.cache_version(driver_id, None)
             return None
 
-        version_value = extract_mssql_version_value(
-            _row_value(row, "product_version") or _row_value(row, "version_string", "version")
-        )
-        edition_value = _row_value(row, "edition")
-        edition = str(edition_value) if edition_value is not None else None
-        version_info = self._build_version_info(version_value, edition, _row_value(row, "engine_edition"))
+        version_info = _mssql_version_from_row(row)
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
             self.cache_version(driver_id, None)
@@ -466,7 +439,10 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
 
     async def get_optimal_type(self, driver: "AsyncDriverAdapterBase", type_category: str) -> str:
         """Get optimal SQL Server type for a category."""
-        return self._get_optimal_type_from_version(await self.get_version(driver), type_category)
+        version_info = await self.get_version(driver)
+        if type_category in {"json", "jsonb"} and version_info is not None and version_info.supports_native_json():
+            return "JSON"
+        return self.get_dialect_config().get_optimal_type(type_category)
 
     async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """Get tables sorted by dependency order with catalog fallback."""
@@ -760,26 +736,6 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             primary_key=primary_key,
         )
 
-    def _build_version_info(
-        self, version_value: str | None, edition: str | None, engine_edition_value: Any
-    ) -> MssqlVersionInfo | None:
-        if not version_value:
-            return None
-        major, minor, build, revision = parse_mssql_version_components(version_value)
-        return MssqlVersionInfo(
-            major,
-            minor,
-            build,
-            revision,
-            edition=edition,
-            engine_edition=parse_mssql_engine_edition(engine_edition_value),
-        )
-
-    def _get_optimal_type_from_version(self, version_info: MssqlVersionInfo | None, type_category: str) -> str:
-        if type_category in {"json", "jsonb"} and version_info is not None and version_info.supports_native_json():
-            return "JSON"
-        return self.get_dialect_config().get_optimal_type(type_category)
-
     async def _get_native_object_ddl(
         self,
         driver: "AsyncDriverAdapterBase",
@@ -816,6 +772,22 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             foreign_key_rows=foreign_keys,
             object_type=object_type,
         )
+
+
+def _mssql_version_from_row(row: object) -> MssqlVersionInfo | None:
+    """Build SQL Server version information from a version-query row."""
+    version_value = extract_mssql_version_value(
+        _row_value(row, "product_version") or _row_value(row, "version_string", "version")
+    )
+    edition_value = _row_value(row, "edition")
+    edition = str(edition_value) if edition_value is not None else None
+    engine_edition_value = _row_value(row, "engine_edition")
+    if not version_value:
+        return None
+    major, minor, build, revision = parse_mssql_version_components(version_value)
+    return MssqlVersionInfo(
+        major, minor, build, revision, edition=edition, engine_edition=parse_mssql_engine_edition(engine_edition_value)
+    )
 
 
 def _row_value(row: object, *names: str) -> Any:

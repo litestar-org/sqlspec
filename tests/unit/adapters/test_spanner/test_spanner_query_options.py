@@ -9,8 +9,9 @@ import pytest
 from google.api_core import exceptions as api_exceptions
 from google.cloud.spanner_v1.types.type import TypeCode
 
+from sqlspec.adapters.spanner import driver as spanner_driver
 from sqlspec.adapters.spanner.config import SpannerSyncConfig
-from sqlspec.adapters.spanner.core import default_statement_config
+from sqlspec.adapters.spanner.core import SpannerExecuteOptions, default_statement_config
 from sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
 from sqlspec.exceptions import OperationalError
 
@@ -216,3 +217,34 @@ def test_driver_dml_retains_query_options() -> None:
     driver = SpannerSyncDriver(connection=cursor)
     driver.execute("UPDATE t SET x = 1", query_options={"optimizer_version": "6"})
     assert cursor.execute_update.call_args.kwargs["query_options"] == {"optimizer_version": "6"}
+
+
+def test_sync_select_stream_uses_call_options_over_pending_context() -> None:
+    """Verify sync select_stream options override pending context options and restore them."""
+    connection = MagicMock()
+    result_set = MagicMock()
+    field = MagicMock()
+    field.name = "v"
+    field.type_.code = 1
+    result_set.metadata.row_type.fields = [field]
+    result_set.__iter__.return_value = [[1]]
+    connection.execute_sql.return_value = result_set
+    driver = SpannerSyncDriver(connection=connection, statement_config=default_statement_config, driver_features={})
+    pending = SpannerExecuteOptions(
+        request_options=None,
+        query_options={"optimizer_version": "A"},
+        directed_read_options=None,
+        retry=None,
+        timeout=None,
+        last_statement=False,
+    )
+
+    pending_options_var = getattr(spanner_driver, "_pending_spanner_options")
+    token = pending_options_var.set(pending)
+    try:
+        list(driver.select_stream("SELECT 1", query_options={"optimizer_version": "B"}))
+        assert pending_options_var.get() is pending
+    finally:
+        pending_options_var.reset(token)
+
+    assert connection.execute_sql.call_args.kwargs["query_options"] == {"optimizer_version": "B"}

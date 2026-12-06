@@ -544,14 +544,21 @@ def test_oracle_indexes_sql_does_not_listagg_column_expression() -> None:
     assert "LISTAGG(IE.COLUMN_EXPRESSION" not in by_schema_sql
     assert "COLUMN_EXPRESSION" not in by_schema_sql
     assert "LISTAGG(IE.COLUMN_EXPRESSION" not in by_table_sql
-    assert "ON OVERFLOW TRUNCATE" in by_schema_sql
-    assert "ON OVERFLOW TRUNCATE" in by_table_sql
     assert "I.TABLE_OWNER = COALESCE(:SCHEMA_NAME, USER)" in by_schema_sql
     assert "I.TABLE_OWNER = COALESCE(:SCHEMA_NAME, USER)" in by_table_sql
     assert "C.INDEX_OWNER = I.OWNER" in by_table_sql
-    assert "ON OVERFLOW TRUNCATE" in str(data_dictionary.get_query("constraints", "by_schema")).upper()
     assert "NOT LIKE 'BIN$%'" in str(data_dictionary.get_query("tables", "by_schema")).upper()
     assert "NOT LIKE 'BIN$%'" in str(data_dictionary.get_query("objects", "by_schema")).upper()
+
+
+@pytest.mark.parametrize(
+    ("domain", "query_name"), [("constraints", "by_schema"), ("indexes", "by_schema"), ("indexes", "by_table")]
+)
+def test_oracle_listagg_queries_use_two_argument_form(domain: str, query_name: str) -> None:
+    """Oracle catalog LISTAGG calls use the two-argument 11.2+/12.1-compatible form."""
+    query_text = str(OracledbSyncDataDictionary().get_query(domain, query_name)).upper()
+
+    assert "',') WITHIN GROUP" in query_text
 
 
 def test_oracle_sync_get_indexes_merges_expressions() -> None:

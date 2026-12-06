@@ -48,7 +48,6 @@ DataT = TypeVar("DataT", default=dict[str, Any])
 ValueT = TypeVar("ValueT")
 
 _DATETIME_TYPES: Final[set[type]] = {dt.datetime, dt.date, dt.time}
-_DATETIME_TYPE_TUPLE: Final[tuple[type, ...]] = (dt.datetime, dt.date, dt.time)
 _MAPPING_TYPE_ARGUMENT_COUNT: Final = 2
 _SCHEMA_CACHE_MAX_SIZE: Final[int] = 1024
 _MSGSPEC_FIELD_CACHE: "dict[type, tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str]]]" = {}
@@ -72,9 +71,18 @@ def transform_dict_keys(data: dict | list | Any, converter: Callable[[str], str]
         are returned unchanged.
     """
     if isinstance(data, dict):
-        return _transform_dict(data, converter)
+        transformed = {}
+        for key, value in data.items():
+            converted_key = key
+            if isinstance(key, str):
+                try:
+                    converted_key = converter(key)
+                except (TypeError, ValueError, AttributeError):
+                    converted_key = key
+            transformed[converted_key] = transform_dict_keys(value, converter)
+        return transformed
     if isinstance(data, list):
-        return _transform_list(data, converter)
+        return [transform_dict_keys(item, converter) for item in data]
     return data
 
 
@@ -196,58 +204,6 @@ def to_value_type(value: Any, value_type: "type[ValueT]") -> "ValueT":
         raise with_cause(TypeError(msg), e) from e
 
 
-def _safe_convert_key(key: Any, converter: Callable[[str], str]) -> Any:
-    """Safely convert a key using the converter function.
-
-    Args:
-        key: Key to convert (may not be a string).
-        converter: Function to convert string keys.
-
-    Returns:
-        Converted key if conversion succeeds, original key otherwise.
-    """
-    if not isinstance(key, str):
-        return key
-
-    try:
-        return converter(key)
-    except (TypeError, ValueError, AttributeError):
-        return key
-
-
-def _transform_dict(data: dict, converter: Callable[[str], str]) -> dict:
-    """Transform a dictionary's keys recursively.
-
-    Args:
-        data: Dictionary to transform.
-        converter: Function to convert string keys.
-
-    Returns:
-        Dictionary with transformed keys and recursively transformed values.
-    """
-    transformed = {}
-
-    for key, value in data.items():
-        converted_key = _safe_convert_key(key, converter)
-        transformed_value = transform_dict_keys(value, converter)
-        transformed[converted_key] = transformed_value
-
-    return transformed
-
-
-def _transform_list(data: list, converter: Callable[[str], str]) -> list:
-    """Transform a list's elements recursively.
-
-    Args:
-        data: List to transform.
-        converter: Function to convert string keys in nested structures.
-
-    Returns:
-        List with recursively transformed elements.
-    """
-    return [transform_dict_keys(item, converter) for item in data]
-
-
 def _is_sequence_input(data: Any) -> bool:
     """Check if data is a non-string, non-bytes sequence."""
     return isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray))
@@ -334,70 +290,58 @@ class _IsSubclassPredicate:
         return isinstance(x, type) and issubclass(x, self._type)
 
 
-class _UUIDDecoder:
-    """Decoder for UUID types."""
-
-    __slots__ = ()
-
-    def __call__(self, t: type, v: Any) -> Any:
-        if isinstance(v, t):
-            return v
-        if isinstance(v, UUID):
-            return t(v.hex)
-        if isinstance(v, (bytes, bytearray, memoryview)):
-            raw_bytes = bytes(v)
-            return uuid_from_bytes(raw_bytes) if t is UUID else t(bytes=raw_bytes)
-        if isinstance(v, int) and not isinstance(v, bool):
-            return t(int=v)
-        if isinstance(v, str):
-            return uuid_from_string(v) if t is UUID else t(v)
-        hex_attr = getattr(v, "hex", None)
-        if isinstance(hex_attr, str):
-            return t(hex_attr)
-        return t(str(v))
+def _decode_uuid(t: type, v: Any) -> Any:
+    """Decode a value into a UUID type."""
+    if isinstance(v, t):
+        return v
+    if isinstance(v, UUID):
+        return t(v.hex)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(v)
+        return uuid_from_bytes(raw_bytes) if t is UUID else t(bytes=raw_bytes)
+    if isinstance(v, int) and not isinstance(v, bool):
+        return t(int=v)
+    if isinstance(v, str):
+        return uuid_from_string(v) if t is UUID else t(v)
+    hex_attr = getattr(v, "hex", None)
+    if isinstance(hex_attr, str):
+        return t(hex_attr)
+    return t(str(v))
 
 
-class _ISOFormatDecoder:
-    """Decoder for types with isoformat() method (datetime, date, time)."""
-
-    __slots__ = ()
-
-    def __call__(self, t: type, v: Any) -> Any:
-        if type(v) is t:
-            return v
-        if t is dt.date:
-            return _convert_to_date(v)
-        if t is dt.time:
-            return _convert_to_time(v)
-        if t is dt.datetime:
-            return _convert_to_datetime(v)
-        if isinstance(v, str) and hasattr(t, "fromisoformat"):
-            return t.fromisoformat(v)
-        iso_method = getattr(v, "isoformat", None)
-        if callable(iso_method) and hasattr(t, "fromisoformat"):
-            return t.fromisoformat(iso_method())
-        return t(v)
+def _decode_isoformat(t: type, v: Any) -> Any:
+    """Decode a value into a type with an isoformat() method (datetime, date, time)."""
+    if type(v) is t:
+        return v
+    if t is dt.date:
+        return _convert_to_date(v)
+    if t is dt.time:
+        return _convert_to_time(v)
+    if t is dt.datetime:
+        return _convert_to_datetime(v)
+    if isinstance(v, str) and hasattr(t, "fromisoformat"):
+        return t.fromisoformat(v)
+    iso_method = getattr(v, "isoformat", None)
+    if callable(iso_method) and hasattr(t, "fromisoformat"):
+        return t.fromisoformat(iso_method())
+    return t(v)
 
 
-class _EnumDecoder:
-    """Decoder for Enum types."""
-
-    __slots__ = ()
-
-    def __call__(self, t: type, v: Any) -> Any:
-        if isinstance(v, t):
-            return v
-        if isinstance(v, Enum):
-            return t(v.value)
-        return t(v)
+def _decode_enum(t: type, v: Any) -> Any:
+    """Decode a value into an Enum type."""
+    if isinstance(v, t):
+        return v
+    if isinstance(v, Enum):
+        return t(v.value)
+    return t(v)
 
 
 _DEFAULT_TYPE_DECODERS: Final[list[tuple[Callable[[Any], bool], Callable[[Any, Any], Any]]]] = [
-    (_IsTypePredicate(UUID), _UUIDDecoder()),
-    (_IsTypePredicate(dt.datetime), _ISOFormatDecoder()),
-    (_IsTypePredicate(dt.date), _ISOFormatDecoder()),
-    (_IsTypePredicate(dt.time), _ISOFormatDecoder()),
-    (_IsSubclassPredicate(Enum), _EnumDecoder()),
+    (_IsTypePredicate(UUID), _decode_uuid),
+    (_IsTypePredicate(dt.datetime), _decode_isoformat),
+    (_IsTypePredicate(dt.date), _decode_isoformat),
+    (_IsTypePredicate(dt.time), _decode_isoformat),
+    (_IsSubclassPredicate(Enum), _decode_enum),
     (_is_list_type_target, _convert_numpy_to_list),
 ]
 
@@ -427,13 +371,13 @@ def _default_msgspec_deserializer(
                 return decoder(target_type, value)
 
     if target_type is UUID:
-        return _UUIDDecoder()(target_type, value)
+        return _decode_uuid(target_type, value)
 
     if target_type in _DATETIME_TYPES:
-        return _ISOFormatDecoder()(target_type, value)
+        return _decode_isoformat(target_type, value)
 
     if isinstance(target_type, type) and issubclass(target_type, Enum):
-        return _EnumDecoder()(target_type, value)
+        return _decode_enum(target_type, value)
 
     try:
         if isinstance(target_type, type) and isinstance(value, target_type):
@@ -542,13 +486,13 @@ def _normalize_msgspec_input(data: Any, target_type: Any) -> Any:
     if origin is None or not args:
         return data
 
-    if _is_mapping_origin(origin):
+    if isinstance(origin, type) and issubclass(origin, Mapping):
         if not isinstance(data, Mapping) or len(args) < _MAPPING_TYPE_ARGUMENT_COUNT:
             return data
         value_type = args[1]
         return {key: _normalize_msgspec_input(value, value_type) for key, value in data.items()}
 
-    if _is_sequence_origin(origin):
+    if isinstance(origin, type) and issubclass(origin, Sequence):
         if not _is_sequence_input(data):
             return data
         if origin is tuple and len(args) > 1 and args[1] is not Ellipsis:
@@ -611,20 +555,6 @@ def _unwrap_msgspec_target(target_type: Any) -> Any:
             return _unwrap_msgspec_target(non_null[0])
         return None
     return target_type
-
-
-def _is_mapping_origin(origin: Any) -> bool:
-    try:
-        return issubclass(origin, Mapping)
-    except TypeError:
-        return False
-
-
-def _is_sequence_origin(origin: Any) -> bool:
-    try:
-        return issubclass(origin, Sequence)
-    except TypeError:
-        return False
 
 
 def _convert_pydantic(data: Any, schema_type: Any) -> Any:
@@ -763,7 +693,6 @@ def _try_parse_json(value: str) -> Any:
 
 _BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset({"true", "1", "yes", "y", "t", "on"})
 _BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset({"false", "0", "no", "n", "f", "off", ""})
-_STRICT_IDENTITY_TYPES: Final[tuple[type, ...]] = (int, bool, dt.date, dt.time)
 
 
 def _convert_to_int(value: Any) -> int:

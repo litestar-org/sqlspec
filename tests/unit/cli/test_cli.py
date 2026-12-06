@@ -843,3 +843,32 @@ def get_configs():
     assert "failing: no such table: missing_memory" in cleaned
     assert "healthy: memory table reachable" in cleaned
     assert "Memory table verification failed for: failing" in cleaned
+
+
+def test_adk_memory_verify_accepts_none_extension_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """sqlspec adk memory verify treats extension_config={'adk': None} as empty settings."""
+    pytest.importorskip("google.adk")
+    from sqlspec.adapters.sqlite import SqliteConfig
+    from sqlspec.adapters.sqlite.adk import SqliteADKMemoryStore
+
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / "adk_none.db"
+    (tmp_path / "adk_none_config.py").write_text(
+        "from sqlspec.adapters.sqlite import SqliteConfig\n"
+        "def get_configs():\n"
+        f"    return [SqliteConfig(bind_key='adk_none', connection_config={{'database': {str(database)!r}}}, "
+        "extension_config={'adk': None})]\n",
+        encoding="utf-8",
+    )
+    setup_config = SqliteConfig(connection_config={"database": str(database)}, extension_config={"adk": {}})
+    try:
+        SqliteADKMemoryStore(setup_config).create_tables()
+    finally:
+        setup_config.close_pool()
+
+    result = CliRunner().invoke(
+        add_migration_commands(), ["--config", "adk_none_config.get_configs", "adk", "memory", "verify"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "adk_none: memory table reachable" in _strip_ansi(result.output)

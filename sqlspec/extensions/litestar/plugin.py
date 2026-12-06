@@ -520,6 +520,19 @@ class PluginConfigState:
     annotation: "type[DatabaseConfigProtocol[Any, Any, Any]] | None" = field(default=None, init=False)
 
 
+def _dependency_keys(state: PluginConfigState) -> tuple[str | None, ...]:
+    """Return every Litestar dependency key registered for one configuration."""
+    return (
+        state.connection_key,
+        state.pool_key,
+        state.session_key,
+        state.replica_connection_key,
+        state.replica_pool_key,
+        state.replica_session_key,
+        state.routing_session_key,
+    )
+
+
 class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
     """Litestar plugin for SQLSpec database integration.
 
@@ -1771,22 +1784,12 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         Returns:
             The matching plugin state.
         """
-        if isinstance(name, str) and any(
-            name
-            in {
-                state.connection_key,
-                state.pool_key,
-                state.session_key,
-                state.replica_connection_key,
-                state.replica_pool_key,
-                state.replica_session_key,
-                state.routing_session_key,
-            }
-            for state in self._plugin_configs
-        ):
-            if any(state.annotation is None for state in self._plugin_configs):
-                self._raise_plugin_not_registered()
-            return self._get_plugin_state(name)
+        if isinstance(name, str):
+            for state in self._plugin_configs:
+                if name in _dependency_keys(state):
+                    if any(candidate.annotation is None for candidate in self._plugin_configs):
+                        self._raise_plugin_not_registered()
+                    return state
         self._raise_config_not_found(name)
         msg = "unreachable"
         raise AssertionError(msg)
@@ -1797,15 +1800,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """Get plugin state for a configuration by Litestar dependency key, instance, or annotation."""
         if isinstance(key, str):
             for state in self._plugin_configs:
-                if key in {
-                    state.connection_key,
-                    state.pool_key,
-                    state.session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.replica_session_key,
-                    state.routing_session_key,
-                }:
+                if key in _dependency_keys(state):
                     return state
 
         matches: list[PluginConfigState] = []
@@ -1837,15 +1832,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """Validate that connection and pool keys are unique across configurations."""
         seen: set[str] = set()
         for state in self._plugin_configs:
-            for key in (
-                state.connection_key,
-                state.pool_key,
-                state.session_key,
-                state.replica_connection_key,
-                state.replica_pool_key,
-                state.replica_session_key,
-                state.routing_session_key,
-            ):
+            for key in _dependency_keys(state):
                 if key is None:
                     continue
                 if key in seen:
@@ -2037,24 +2024,12 @@ def _normalize_header_list(headers: Any) -> list[str]:
     raise ImproperConfigurationError(msg)
 
 
-def _dedupe_headers(headers: Iterable[str]) -> list[str]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for header in headers:
-        lowered = header.lower()
-        if lowered in seen or not lowered:
-            continue
-        seen.add(lowered)
-        ordered.append(lowered)
-    return ordered
-
-
 def _build_correlation_headers(*, primary: str, configured: list[str], auto_trace_headers: bool) -> tuple[str, ...]:
     header_order: list[str] = [primary.lower()]
     header_order.extend(configured)
     if auto_trace_headers:
         header_order.extend(TRACE_CONTEXT_FALLBACK_HEADERS)
-    return tuple(_dedupe_headers(header_order))
+    return tuple(dict.fromkeys(header.lower() for header in header_order if header))
 
 
 def _find_correlation_middleware(middleware: "Iterable[Middleware] | None") -> "Middleware | None":

@@ -155,7 +155,6 @@ def test_memory_store_resolution_three_part_name_and_delta_ddl() -> None:
     )
     assert DatabricksADKMemoryStore.adapter_name == "databricks"
     assert DatabricksADKMemoryStore._max_table_name_parts == 3
-    assert DatabricksADKMemoryStore.__slots__ == ()
 
     store = DatabricksADKMemoryStore(config)
     assert store.memory_table == "main.app.memories"

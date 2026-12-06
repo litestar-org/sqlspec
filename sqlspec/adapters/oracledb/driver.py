@@ -174,15 +174,6 @@ def _oracle_format_wire_sql(driver: Any, sql: str, config: "StatementConfig | No
     return format_wire_sqlcomment(sql, effective_config)
 
 
-def _oracle_stack_native_blocker(stack: "StatementStack") -> "str | None":
-    for operation in stack.operations:
-        if operation.method == "execute_arrow":
-            return "arrow_operation"
-        if operation.method == "execute_script":
-            return "script_operation"
-    return None
-
-
 def _oracle_log_pipeline_skip(driver: Any, reason: str, stack: "StatementStack") -> None:
     log_level = logging.INFO if reason == "env_override" else logging.DEBUG
     log_with_context(
@@ -261,64 +252,13 @@ def _oracle_add_pipeline_operation(
     raise ValueError(msg)
 
 
-def _oracle_build_stack_results_from_pipeline(
-    driver: "OracleSyncDriver | OracleAsyncDriver",
-    compiled_operations: "Sequence[_CompiledStackOperation]",
-    pipeline_results: "Sequence[Any]",
-    continue_on_error: bool,
-    observer: StackExecutionObserver,
-    *,
-    coerced_rows_by_index: "Mapping[int, Sequence[Any] | None] | None" = None,
-) -> "list[StackResult]":
-    stack_results: list[StackResult] = []
-    for index, (compiled, result) in enumerate(zip(compiled_operations, pipeline_results, strict=False)):
-        try:
-            error = result.error
-        except AttributeError:
-            error = None
-        if error is not None:
-            mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
-            stack_error = StackExecutionError(
-                index,
-                compiled.summary,
-                mapped_error,
-                adapter=type(driver).__name__,
-                mode="continue-on-error" if continue_on_error else "fail-fast",
-            )
-            if continue_on_error:
-                observer.record_operation_error(stack_error)
-                stack_results.append(StackResult.from_error(stack_error))
-                continue
-            raise stack_error
-
-        stack_results.append(
-            build_pipeline_stack_result(
-                compiled.statement,
-                compiled.method,
-                compiled.returns_rows,
-                compiled.parameters,
-                result,
-                driver.driver_features,
-                coerced_rows=coerced_rows_by_index.get(index) if coerced_rows_by_index is not None else None,
-            )
-        )
-    return stack_results
-
-
-def _oracle_check_pipeline_commit_result(result: Any) -> None:
-    error = getattr(result, "error", None)
-    if error is not None:
-        raise create_mapped_exception(error)
-
-
-def _oracle_wrap_pipeline_error(driver: Any, error: Exception, continue_on_error: bool) -> StackExecutionError:
-    mode = "continue-on-error" if continue_on_error else "fail-fast"
-    mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
-    wrapped = StackExecutionError(
-        -1, "Oracle pipeline execution failed", mapped_error, adapter=type(driver).__name__, mode=mode
-    )
-    wrapped.__cause__ = error
-    return wrapped
+def _require_sessionless_method(connection: Any, name: str) -> Any:
+    """Return a sessionless transaction method of the connection or raise when the driver lacks it."""
+    method = getattr(connection, name, None)
+    if not callable(method):
+        msg = "Sessionless transactions require python-oracledb 26.1 or newer"
+        raise oracledb_module.NotSupportedError(msg)
+    return method
 
 
 class _OracleAsyncArrowBatchIterator:
@@ -536,9 +476,6 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             return strip_sqlcomment(compiled_sql), prepared_parameters
         return compiled_sql, prepared_parameters
 
-    def _stack_native_blocker(self, stack: "StatementStack") -> "str | None":
-        return _oracle_stack_native_blocker(stack)
-
     def _log_pipeline_skip(self, reason: str, stack: "StatementStack") -> None:
         _oracle_log_pipeline_skip(self, reason, stack)
 
@@ -547,32 +484,6 @@ class OracleSyncDriver(SyncDriverAdapterBase):
 
     def _add_pipeline_operation(self, pipeline: Any, operation: "_CompiledStackOperation") -> None:
         _oracle_add_pipeline_operation(self, pipeline, operation)
-
-    def _build_stack_results_from_pipeline(
-        self,
-        compiled_operations: "Sequence[_CompiledStackOperation]",
-        pipeline_results: "Sequence[Any]",
-        continue_on_error: bool,
-        observer: StackExecutionObserver,
-        *,
-        coerced_rows_by_index: "Mapping[int, Sequence[Any] | None] | None" = None,
-    ) -> "list[StackResult]":
-        return _oracle_build_stack_results_from_pipeline(
-            self,
-            compiled_operations,
-            pipeline_results,
-            continue_on_error,
-            observer,
-            coerced_rows_by_index=coerced_rows_by_index,
-        )
-
-    def _check_pipeline_commit_result(self, result: Any) -> None:
-        _oracle_check_pipeline_commit_result(result)
-
-    def _wrap_pipeline_error(
-        self, error: Exception, stack: "StatementStack", continue_on_error: bool
-    ) -> StackExecutionError:
-        return _oracle_wrap_pipeline_error(self, error, continue_on_error)
 
     @property
     def data_dictionary(self) -> "OracledbSyncDataDictionary":
@@ -596,10 +507,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         resolved = validate_sessionless_transaction_args(
             transaction_id, timeout=timeout, defer_round_trip=defer_round_trip
         )
-        method = getattr(self.connection, "begin_sessionless_transaction", None)
-        if not callable(method):
-            msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-            raise oracledb_module.NotSupportedError(msg)
+        method = _require_sessionless_method(self.connection, "begin_sessionless_transaction")
         try:
             txid = method(resolved, timeout=timeout, defer_round_trip=defer_round_trip)
         except OracleError as exc:
@@ -614,10 +522,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         resolved = validate_sessionless_transaction_args(
             transaction_id, timeout=timeout, is_resume=True, defer_round_trip=defer_round_trip
         )
-        method = getattr(self.connection, "resume_sessionless_transaction", None)
-        if not callable(method):
-            msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-            raise oracledb_module.NotSupportedError(msg)
+        method = _require_sessionless_method(self.connection, "resume_sessionless_transaction")
         try:
             txid = method(cast("bytes", resolved), timeout=timeout, defer_round_trip=defer_round_trip)
         except OracleError as exc:
@@ -627,10 +532,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
 
     def suspend_sessionless_transaction(self) -> None:
         """Detach the active transaction so another pooled connection can resume it."""
-        method = getattr(self.connection, "suspend_sessionless_transaction", None)
-        if not callable(method):
-            msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-            raise oracledb_module.NotSupportedError(msg)
+        method = _require_sessionless_method(self.connection, "suspend_sessionless_transaction")
         try:
             method()
         except BaseException as exc:
@@ -1396,31 +1298,28 @@ class OracleSyncDriver(SyncDriverAdapterBase):
                 }
                 self._attach_partition_telemetry(telemetry_payload, partitioner)
                 return self._storage_job(telemetry_payload)
-        if kwargs:
-            validate_load_from_storage_kwargs(kwargs)
-            return super().load_from_storage(
-                table,
-                source,
-                file_format=file_format,
-                partitioner=partitioner,
-                overwrite=overwrite,
-                storage_options=kwargs.get("storage_options"),
-                stage_table=kwargs.get("stage_table"),
-                conflict_keys=kwargs.get("conflict_keys"),
-                on_conflict=kwargs.get("on_conflict", "update"),
-                exclude_update_columns=kwargs.get("exclude_update_columns"),
-                drop_stage_table=kwargs.get("drop_stage_table", True),
-                drop_indexes=kwargs.get("drop_indexes", False),
-                concurrent_indexes=kwargs.get("concurrent_indexes", False),
-                checkpoint_table=kwargs.get("checkpoint_table"),
-                checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-                max_workers=kwargs.get("max_workers", 1),
-                executor=kwargs.get("executor", "thread"),
-                arrow_schema=kwargs.get("arrow_schema"),
-                type_casts=kwargs.get("type_casts"),
-            )
-        arrow_table, inbound = self._read_storage_arrow(source, file_format=file_format)
-        return self.load_from_arrow(table, arrow_table, partitioner=partitioner, overwrite=overwrite, telemetry=inbound)
+        validate_load_from_storage_kwargs(kwargs)
+        return super().load_from_storage(
+            table,
+            source,
+            file_format=file_format,
+            partitioner=partitioner,
+            overwrite=overwrite,
+            storage_options=kwargs.get("storage_options"),
+            stage_table=kwargs.get("stage_table"),
+            conflict_keys=kwargs.get("conflict_keys"),
+            on_conflict=kwargs.get("on_conflict", "update"),
+            exclude_update_columns=kwargs.get("exclude_update_columns"),
+            drop_stage_table=kwargs.get("drop_stage_table", True),
+            drop_indexes=kwargs.get("drop_indexes", False),
+            concurrent_indexes=kwargs.get("concurrent_indexes", False),
+            checkpoint_table=kwargs.get("checkpoint_table"),
+            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
+            max_workers=kwargs.get("max_workers", 1),
+            executor=kwargs.get("executor", "thread"),
+            arrow_schema=kwargs.get("arrow_schema"),
+            type_casts=kwargs.get("type_casts"),
+        )
 
     def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         """Collect Oracle sync rows for the direct execution path."""
@@ -1744,7 +1643,12 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         return compiled_sql, prepared_parameters
 
     def _stack_native_blocker(self, stack: "StatementStack") -> "str | None":
-        return _oracle_stack_native_blocker(stack)
+        for operation in stack.operations:
+            if operation.method == "execute_arrow":
+                return "arrow_operation"
+            if operation.method == "execute_script":
+                return "script_operation"
+        return None
 
     def _log_pipeline_skip(self, reason: str, stack: "StatementStack") -> None:
         _oracle_log_pipeline_skip(self, reason, stack)
@@ -1764,22 +1668,55 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         *,
         coerced_rows_by_index: "Mapping[int, Sequence[Any] | None] | None" = None,
     ) -> "list[StackResult]":
-        return _oracle_build_stack_results_from_pipeline(
-            self,
-            compiled_operations,
-            pipeline_results,
-            continue_on_error,
-            observer,
-            coerced_rows_by_index=coerced_rows_by_index,
-        )
+        stack_results: list[StackResult] = []
+        for index, (compiled, result) in enumerate(zip(compiled_operations, pipeline_results, strict=False)):
+            try:
+                error = result.error
+            except AttributeError:
+                error = None
+            if error is not None:
+                mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
+                stack_error = StackExecutionError(
+                    index,
+                    compiled.summary,
+                    mapped_error,
+                    adapter=type(self).__name__,
+                    mode="continue-on-error" if continue_on_error else "fail-fast",
+                )
+                if continue_on_error:
+                    observer.record_operation_error(stack_error)
+                    stack_results.append(StackResult.from_error(stack_error))
+                    continue
+                raise stack_error
+
+            stack_results.append(
+                build_pipeline_stack_result(
+                    compiled.statement,
+                    compiled.method,
+                    compiled.returns_rows,
+                    compiled.parameters,
+                    result,
+                    self.driver_features,
+                    coerced_rows=coerced_rows_by_index.get(index) if coerced_rows_by_index is not None else None,
+                )
+            )
+        return stack_results
 
     def _check_pipeline_commit_result(self, result: Any) -> None:
-        _oracle_check_pipeline_commit_result(result)
+        error = getattr(result, "error", None)
+        if error is not None:
+            raise create_mapped_exception(error)
 
     def _wrap_pipeline_error(
         self, error: Exception, stack: "StatementStack", continue_on_error: bool
     ) -> StackExecutionError:
-        return _oracle_wrap_pipeline_error(self, error, continue_on_error)
+        mode = "continue-on-error" if continue_on_error else "fail-fast"
+        mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
+        wrapped = StackExecutionError(
+            -1, "Oracle pipeline execution failed", mapped_error, adapter=type(self).__name__, mode=mode
+        )
+        wrapped.__cause__ = error
+        return wrapped
 
     @property
     def data_dictionary(self) -> "OracledbAsyncDataDictionary":
@@ -1803,10 +1740,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         resolved = validate_sessionless_transaction_args(
             transaction_id, timeout=timeout, defer_round_trip=defer_round_trip
         )
-        method = getattr(self.connection, "begin_sessionless_transaction", None)
-        if not callable(method):
-            msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-            raise oracledb_module.NotSupportedError(msg)
+        method = _require_sessionless_method(self.connection, "begin_sessionless_transaction")
         try:
             txid = await cast("Any", method)(resolved, timeout=timeout, defer_round_trip=defer_round_trip)
         except OracleError as exc:
@@ -1821,10 +1755,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         resolved = validate_sessionless_transaction_args(
             transaction_id, timeout=timeout, is_resume=True, defer_round_trip=defer_round_trip
         )
-        method = getattr(self.connection, "resume_sessionless_transaction", None)
-        if not callable(method):
-            msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-            raise oracledb_module.NotSupportedError(msg)
+        method = _require_sessionless_method(self.connection, "resume_sessionless_transaction")
         try:
             txid = await cast("Any", method)(
                 cast("bytes", resolved), timeout=timeout, defer_round_trip=defer_round_trip
@@ -1836,10 +1767,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
 
     async def suspend_sessionless_transaction(self) -> None:
         """Detach the active transaction so another pooled connection can resume it."""
-        method = getattr(self.connection, "suspend_sessionless_transaction", None)
-        if not callable(method):
-            msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-            raise oracledb_module.NotSupportedError(msg)
+        method = _require_sessionless_method(self.connection, "suspend_sessionless_transaction")
         try:
             await cast("Any", method)()
         except BaseException as exc:
@@ -2622,32 +2550,27 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                 }
                 self._attach_partition_telemetry(telemetry_payload, partitioner)
                 return self._storage_job(telemetry_payload)
-        if kwargs:
-            validate_load_from_storage_kwargs(kwargs)
-            return await super().load_from_storage(
-                table,
-                source,
-                file_format=file_format,
-                partitioner=partitioner,
-                overwrite=overwrite,
-                storage_options=kwargs.get("storage_options"),
-                stage_table=kwargs.get("stage_table"),
-                conflict_keys=kwargs.get("conflict_keys"),
-                on_conflict=kwargs.get("on_conflict", "update"),
-                exclude_update_columns=kwargs.get("exclude_update_columns"),
-                drop_stage_table=kwargs.get("drop_stage_table", True),
-                drop_indexes=kwargs.get("drop_indexes", False),
-                concurrent_indexes=kwargs.get("concurrent_indexes", False),
-                checkpoint_table=kwargs.get("checkpoint_table"),
-                checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-                max_workers=kwargs.get("max_workers", 1),
-                executor=kwargs.get("executor", "thread"),
-                arrow_schema=kwargs.get("arrow_schema"),
-                type_casts=kwargs.get("type_casts"),
-            )
-        arrow_table, inbound = await self._read_storage_arrow(source, file_format=file_format)
-        return await self.load_from_arrow(
-            table, arrow_table, partitioner=partitioner, overwrite=overwrite, telemetry=inbound
+        validate_load_from_storage_kwargs(kwargs)
+        return await super().load_from_storage(
+            table,
+            source,
+            file_format=file_format,
+            partitioner=partitioner,
+            overwrite=overwrite,
+            storage_options=kwargs.get("storage_options"),
+            stage_table=kwargs.get("stage_table"),
+            conflict_keys=kwargs.get("conflict_keys"),
+            on_conflict=kwargs.get("on_conflict", "update"),
+            exclude_update_columns=kwargs.get("exclude_update_columns"),
+            drop_stage_table=kwargs.get("drop_stage_table", True),
+            drop_indexes=kwargs.get("drop_indexes", False),
+            concurrent_indexes=kwargs.get("concurrent_indexes", False),
+            checkpoint_table=kwargs.get("checkpoint_table"),
+            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
+            max_workers=kwargs.get("max_workers", 1),
+            executor=kwargs.get("executor", "thread"),
+            arrow_schema=kwargs.get("arrow_schema"),
+            type_casts=kwargs.get("type_casts"),
         )
 
     def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":

@@ -64,13 +64,9 @@ def register_type_handlers(
         json_serializer: Optional custom JSON serializer.
         json_deserializer: Optional custom JSON deserializer.
     """
-    dict_adapter = _make_json_adapter(json_serializer)
-    list_adapter = _make_json_adapter(json_serializer)
-    converter = _make_json_converter(json_deserializer)
-
-    sqlite3.register_adapter(dict, dict_adapter)
-    sqlite3.register_adapter(list, list_adapter)
-    sqlite3.register_converter(DEFAULT_JSON_TYPE, converter)
+    sqlite3.register_adapter(dict, partial(json_adapter, serializer=json_serializer))
+    sqlite3.register_adapter(list, partial(json_adapter, serializer=json_serializer))
+    sqlite3.register_converter(DEFAULT_JSON_TYPE, partial(json_converter, deserializer=json_deserializer))
 
 
 def unregister_type_handlers() -> None:
@@ -82,33 +78,3 @@ def unregister_type_handlers() -> None:
     converters = getattr(sqlite3, "converters", None)
     if isinstance(converters, dict):
         converters.pop(DEFAULT_JSON_TYPE, None)
-
-
-def _make_json_adapter(serializer: "Callable[[Any], str] | None") -> "Callable[[Any], str]":
-    """Create a JSON adapter function with bound serializer.
-
-    This is a module-level factory to avoid lambda closures which are
-    problematic for mypyc compilation.
-
-    Args:
-        serializer: Optional JSON serializer callable.
-
-    Returns:
-        Adapter function ready for sqlite3.register_adapter.
-    """
-    return partial(json_adapter, serializer=serializer)
-
-
-def _make_json_converter(deserializer: "Callable[[str], Any] | None") -> "Callable[[bytes], Any]":
-    """Create a JSON converter function with bound deserializer.
-
-    This is a module-level factory to avoid lambda closures which are
-    problematic for mypyc compilation.
-
-    Args:
-        deserializer: Optional JSON deserializer callable.
-
-    Returns:
-        Converter function ready for sqlite3.register_converter.
-    """
-    return partial(json_converter, deserializer=deserializer)

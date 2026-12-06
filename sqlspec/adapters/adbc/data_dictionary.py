@@ -290,8 +290,9 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
                 query_text = self._get_query_text(dialect, "columns", "by_schema").format(schema_prefix=schema_prefix)
                 return driver.select(query_text, schema_name=schema_name, schema_type=ColumnMetadata)
             query_text = self._get_query_text(dialect, "columns", "by_table").format(schema_prefix=schema_prefix)
-            table_name = self._resolve_identifier(dialect, table)
-            return driver.select(query_text, table_name=table_name, schema_name=schema_name, schema_type=ColumnMetadata)
+            return driver.select(
+                query_text, table_name=resolved_table, schema_name=schema_name, schema_type=ColumnMetadata
+            )
 
         if dialect == "sqlite":
             schema_prefix = format_sqlite_schema_prefix(schema_name)
@@ -313,14 +314,9 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
                 exactness=snowflake_scope_exactness(schema, table),
             )
 
-        if table is None:
-            rows = driver.select(
-                self._get_query(dialect, "columns", "by_schema"), schema_name=schema_name, table_name=None
-            )
-            return cast("list[ColumnMetadata]", _lowercase_dict_rows(rows, dialect))
-        table_name = self._resolve_identifier(dialect, table)
+        operation = "by_schema" if table is None else "by_table"
         rows = driver.select(
-            self._get_query(dialect, "columns", "by_table"), schema_name=schema_name, table_name=table_name
+            self._get_query(dialect, "columns", operation), schema_name=schema_name, table_name=resolved_table
         )
         return cast("list[ColumnMetadata]", _lowercase_dict_rows(rows, dialect))
 
@@ -350,15 +346,10 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
             return []
 
         try:
-            if table is None:
-                rows = driver.select(
-                    self._get_query(dialect, "indexes", "by_schema"), schema_name=schema_name, table_name=None
-                )
-                return _normalize_sql_index_rows(rows, dialect)
-
-            table_name = self._resolve_identifier(dialect, table)
+            operation = "by_schema" if table is None else "by_table"
+            table_name = self._resolve_identifier(dialect, table) if table is not None else None
             rows = driver.select(
-                self._get_query(dialect, "indexes", "by_table"), schema_name=schema_name, table_name=table_name
+                self._get_query(dialect, "indexes", operation), schema_name=schema_name, table_name=table_name
             )
             return _normalize_sql_index_rows(rows, dialect)
         except SQLFileNotFoundError:
@@ -404,9 +395,8 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
             query_text = self._get_query_text(dialect, "foreign_keys", "by_table").format(
                 kcu_table=kcu_table, rc_table=rc_table
             )
-            table_name = self._resolve_identifier(dialect, table)
             return driver.select(
-                query_text, table_name=table_name, schema_name=schema_name, schema_type=ForeignKeyMetadata
+                query_text, table_name=resolved_table, schema_name=schema_name, schema_type=ForeignKeyMetadata
             )
 
         if dialect == "sqlite":
@@ -429,11 +419,10 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
                 rows = driver.select(query_text_optional, schema_name=schema_name, schema_type=ForeignKeyMetadata)
                 return cast("list[ForeignKeyMetadata]", _lowercase_dict_rows(rows, dialect))
 
-        resolved_table_name = self._resolve_identifier(dialect, table) if table is not None else None
         rows = driver.select(
             self._get_query(dialect, "foreign_keys", "by_table"),
             schema_name=schema_name,
-            table_name=resolved_table_name,
+            table_name=resolved_table,
             schema_type=ForeignKeyMetadata,
         )
         return cast("list[ForeignKeyMetadata]", _lowercase_dict_rows(rows, dialect))
@@ -812,14 +801,6 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
                 support=MetadataSupport.SUPPORTED,
                 fidelity=MetadataFidelity.NATIVE,
                 source=MetadataSource.CATALOG,
-            )
-        if domain in {"views", "routines", "privileges", "dependencies"}:
-            return MetadataCapability(
-                domain=domain,
-                support=MetadataSupport.UNSUPPORTED,
-                fidelity=MetadataFidelity.UNSUPPORTED,
-                source=MetadataSource.DRIVER_METADATA,
-                warnings=(_ADBC_TRANSPORT_WARNING,),
             )
         if domain in {"statistics", "system"}:
             if probes["statistics"] or probes["statistic_names"]:

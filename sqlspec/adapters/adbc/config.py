@@ -744,6 +744,17 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         )
         self._pg_textsearch_available = is_postgres_extension_active(self.driver_features, "pg_textsearch")
 
+    def _ensure_pg_textsearch_available(self) -> None:
+        """Raise when ADK BM25 memory search is enabled without the pg_textsearch extension.
+
+        Raises:
+            ImproperConfigurationError: If ``enable_pg_textsearch`` is set and pg_textsearch was not detected on the database.
+        """
+        if self._pg_textsearch_available or not self.driver_features.get("enable_pg_textsearch", False):
+            return
+        msg = "ADK memory enable_bm25 requires the pg_textsearch PostgreSQL extension"
+        raise ImproperConfigurationError(msg)
+
     def _create_pool(self) -> "AdbcConnectionPool | None":
         if self._pool_config is None:
             return None

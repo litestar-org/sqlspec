@@ -53,14 +53,6 @@ async def test_async_threaded_bytes_iterator_early_exit_closes_file() -> None:
     assert file_obj.closed
 
 
-def test_async_obstore_stream_iterator_slots_are_minimal() -> None:
-    iterator = AsyncObStoreStreamIterator(FakeAsyncStream([b"abc"]), chunk_size=2)
-
-    assert AsyncObStoreStreamIterator.__slots__ == ("_chunk_size", "_stream")
-    assert not hasattr(iterator, "_buffer")
-    assert not hasattr(iterator, "_stream_exhausted")
-
-
 @pytest.mark.anyio
 async def test_async_obstore_stream_iterator_delegates_to_stream() -> None:
     iterator = AsyncObStoreStreamIterator(FakeAsyncStream([b"abc"]), chunk_size=2)

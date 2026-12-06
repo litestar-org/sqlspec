@@ -23,7 +23,7 @@ from sqlspec.adapters.pydrda.core import (
     force_close_sync_connection,
     validate_async_pool_options,
 )
-from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, with_cause
+from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError
 from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
@@ -121,7 +121,7 @@ class PydrdaSyncConnectionPool:
         try:
             connection = typing_module.drda.connect(**self._connect_kwargs)
         except PYDRDA_DRIVER_ERRORS as exc:
-            raise with_cause(create_mapped_exception(exc), exc) from exc
+            raise create_mapped_exception(exc) from exc
 
         try:
             if self._current_schema is not None:
@@ -132,7 +132,7 @@ class PydrdaSyncConnectionPool:
             with contextlib.suppress(BaseException):
                 force_close_sync_connection(connection)
             if isinstance(exc, PYDRDA_DRIVER_ERRORS):
-                raise with_cause(create_mapped_exception(exc), exc) from exc
+                raise create_mapped_exception(exc) from exc
             raise
 
         return connection
@@ -191,7 +191,7 @@ class PydrdaSyncConnectionPool:
         try:
             connection = self._get_thread_connection()
         except PYDRDA_DRIVER_ERRORS as exc:
-            raise with_cause(create_mapped_exception(exc), exc) from exc
+            raise create_mapped_exception(exc) from exc
         self._current_holder().depth += 1
         return connection
 
@@ -573,7 +573,7 @@ class PydrdaAsyncConnectionPool:
         try:
             connection = await typing_module.drda.aio.connect(**self._connect_kwargs)
         except PYDRDA_DRIVER_ERRORS as exc:
-            raise with_cause(create_mapped_exception(exc), exc) from exc
+            raise create_mapped_exception(exc) from exc
 
         setup_error: BaseException | None = None
         try:
@@ -590,7 +590,7 @@ class PydrdaAsyncConnectionPool:
             with contextlib.suppress(BaseException):
                 await force_close_async_connection(connection)
             if isinstance(setup_error, PYDRDA_DRIVER_ERRORS):
-                raise with_cause(create_mapped_exception(setup_error), setup_error) from setup_error
+                raise create_mapped_exception(setup_error) from setup_error
             raise setup_error
 
         return connection
@@ -626,12 +626,12 @@ class PydrdaAsyncConnectionPool:
         except BaseException as exc:
             semaphore.release()
             if isinstance(exc, PYDRDA_DRIVER_ERRORS):
-                raise with_cause(create_mapped_exception(exc), exc) from exc
+                raise create_mapped_exception(exc) from exc
             raise
         if self._closed:
             record.closed = True
             try:
-                await self._close_connection(record.connection)
+                await force_close_async_connection(record.connection)
             finally:
                 semaphore.release()
                 if not self._checked_out:
@@ -685,7 +685,7 @@ class PydrdaAsyncConnectionPool:
         try:
             if self._closed or record.closed or not _is_async_connection_open(connection):
                 record.closed = True
-                await self._close_connection(connection)
+                await force_close_async_connection(connection)
             else:
                 record.last_used = time.monotonic()
                 self._idle.append(record)
@@ -737,7 +737,7 @@ class PydrdaAsyncConnectionPool:
         self._idle = []
         for record in idle:
             record.closed = True
-            await self._close_connection(record.connection)
+            await force_close_async_connection(record.connection)
         if not self._checked_out:
             self._semaphore_instance = None
 
@@ -761,12 +761,12 @@ class PydrdaAsyncConnectionPool:
                 reuse_error = exc
             if reuse_error is not None:
                 record.closed = True
-                await self._close_connection(record.connection)
+                await force_close_async_connection(record.connection)
                 raise reuse_error
             if reusable:
                 return record
             record.closed = True
-            await self._close_connection(record.connection)
+            await force_close_async_connection(record.connection)
         connection = await self.new_connection()
         now = time.monotonic()
         return _PydrdaPooledConnection(connection, now, now)
@@ -836,10 +836,6 @@ class PydrdaAsyncConnectionPool:
         if pending_error is not None and not isinstance(pending_error, Exception):
             raise pending_error
         return pending_error is None
-
-    async def _close_connection(self, connection: Any) -> None:
-        """Close an async connection and its underlying transport, suppressing driver errors."""
-        await force_close_async_connection(connection)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)

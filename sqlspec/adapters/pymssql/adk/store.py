@@ -30,8 +30,6 @@ if TYPE_CHECKING:
 __all__ = ("PymssqlADKConfig", "PymssqlADKMemoryStore", "PymssqlADKStore")
 
 MSSQL_TABLE_NOT_FOUND_ERROR: Final[int] = 208
-MSSQL_DUPLICATE_OBJECT_ERROR: Final[int] = 2714
-MSSQL_DUPLICATE_INDEX_ERROR: Final[int] = 1913
 MSSQL_SCHEMA: Final[str] = "dbo"
 JSON_FALLBACK_COLUMN_TYPE: Final[str] = "NVARCHAR(MAX)"
 JSON_NATIVE_COLUMN_TYPE: Final[str] = "JSON"
@@ -139,34 +137,6 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
         else:
             params = (session_id, app_name, user_id, to_json(state))
 
-        app_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._app_state_table)} WITH (UPDLOCK, HOLDLOCK) WHERE {_APP_KEY_WHERE}"
-        )
-        app_read_sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE {_APP_KEY_WHERE}"
-        app_update_sql = f"""
-        UPDATE {_table_ref(self._app_state_table)}
-        SET state = %s, update_time = SYSUTCDATETIME()
-        WHERE {_APP_KEY_WHERE}
-        """
-        app_insert_sql = f"""
-        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
-        VALUES (%s, %s, SYSUTCDATETIME())
-        """
-
-        user_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._user_state_table)} WITH (UPDLOCK, HOLDLOCK) WHERE {_USER_KEY_WHERE}"
-        )
-        user_read_sql = f"SELECT state FROM {_table_ref(self._user_state_table)} WHERE {_USER_KEY_WHERE}"
-        user_update_sql = f"""
-        UPDATE {_table_ref(self._user_state_table)}
-        SET state = %s, update_time = SYSUTCDATETIME()
-        WHERE {_USER_KEY_WHERE}
-        """
-        user_insert_sql = f"""
-        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (%s, %s, %s, SYSUTCDATETIME())
-        """
-
         merged_app_state: dict[str, Any] | None = None
         merged_user_state: dict[str, Any] | None = None
         with self._config.provide_connection() as conn, PymssqlCursor(conn, as_dict=False) as cursor:
@@ -178,33 +148,17 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
                 row = cursor.fetchone()
                 row = _require_created_session_row(row)
 
-                if app_state_delta:
-                    cursor.execute(app_lock_sql, _exact_params(app_name))
-                    app_row = cursor.fetchone()
-                    if app_row is not None:
-                        merged_app_state = {**_json_dict(_row_value(app_row, "state", 0)), **app_state_delta}
-                        cursor.execute(app_update_sql, (to_json(merged_app_state), *_exact_params(app_name)))
-                    else:
-                        merged_app_state = dict(app_state_delta)
-                        cursor.execute(app_insert_sql, (app_name, to_json(merged_app_state)))
-                else:
-                    cursor.execute(app_read_sql, _exact_params(app_name))
-                    app_row = cursor.fetchone()
-                    merged_app_state = _json_dict(_row_value(app_row, "state", 0)) if app_row is not None else None
-
-                if user_state_delta:
-                    cursor.execute(user_lock_sql, _exact_params(app_name, user_id))
-                    user_row = cursor.fetchone()
-                    if user_row is not None:
-                        merged_user_state = {**_json_dict(_row_value(user_row, "state", 0)), **user_state_delta}
-                        cursor.execute(user_update_sql, (to_json(merged_user_state), *_exact_params(app_name, user_id)))
-                    else:
-                        merged_user_state = dict(user_state_delta)
-                        cursor.execute(user_insert_sql, (app_name, user_id, to_json(merged_user_state)))
-                else:
-                    cursor.execute(user_read_sql, _exact_params(app_name, user_id))
-                    user_row = cursor.fetchone()
-                    merged_user_state = _json_dict(_row_value(user_row, "state", 0)) if user_row is not None else None
+                merged_app_state = self._apply_scoped_state(
+                    cursor, self._app_state_table, ("app_name",), (app_name,), app_state_delta, read_when_empty=True
+                )
+                merged_user_state = self._apply_scoped_state(
+                    cursor,
+                    self._user_state_table,
+                    ("app_name", "user_id"),
+                    (app_name, user_id),
+                    user_state_delta,
+                    read_when_empty=True,
+                )
             except Exception:
                 if explicit_tx:
                     cursor.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
@@ -340,31 +294,6 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
         OUTPUT inserted.id, inserted.app_name, inserted.user_id, inserted.state, inserted.create_time, inserted.update_time
         WHERE {_SESSION_KEY_WHERE}
         """
-        app_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._app_state_table)} WITH (UPDLOCK, HOLDLOCK) WHERE {_APP_KEY_WHERE}"
-        )
-        app_update_sql = f"""
-        UPDATE {_table_ref(self._app_state_table)}
-        SET state = %s, update_time = SYSUTCDATETIME()
-        WHERE {_APP_KEY_WHERE}
-        """
-        app_insert_sql = f"""
-        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
-        VALUES (%s, %s, SYSUTCDATETIME())
-        """
-        user_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._user_state_table)} WITH (UPDLOCK, HOLDLOCK) WHERE {_USER_KEY_WHERE}"
-        )
-        user_update_sql = f"""
-        UPDATE {_table_ref(self._user_state_table)}
-        SET state = %s, update_time = SYSUTCDATETIME()
-        WHERE {_USER_KEY_WHERE}
-        """
-        user_insert_sql = f"""
-        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (%s, %s, %s, SYSUTCDATETIME())
-        """
-
         merged_app_state: dict[str, Any] | None = None
         merged_user_state: dict[str, Any] | None = None
         with self._config.provide_connection() as conn, PymssqlCursor(conn, as_dict=False) as cursor:
@@ -377,24 +306,17 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
                 if row is None:
                     _raise_session_not_found(session_id)
                 cursor.execute(_insert_event_sql(self._events_table), _event_insert_params(event_record))
-                if app_state_delta:
-                    cursor.execute(app_lock_sql, _exact_params(app_name))
-                    app_row = cursor.fetchone()
-                    if app_row is not None:
-                        merged_app_state = {**_json_dict(_row_value(app_row, "state", 0)), **app_state_delta}
-                        cursor.execute(app_update_sql, (to_json(merged_app_state), *_exact_params(app_name)))
-                    else:
-                        merged_app_state = dict(app_state_delta)
-                        cursor.execute(app_insert_sql, (app_name, to_json(merged_app_state)))
-                if user_state_delta:
-                    cursor.execute(user_lock_sql, _exact_params(app_name, user_id))
-                    user_row = cursor.fetchone()
-                    if user_row is not None:
-                        merged_user_state = {**_json_dict(_row_value(user_row, "state", 0)), **user_state_delta}
-                        cursor.execute(user_update_sql, (to_json(merged_user_state), *_exact_params(app_name, user_id)))
-                    else:
-                        merged_user_state = dict(user_state_delta)
-                        cursor.execute(user_insert_sql, (app_name, user_id, to_json(merged_user_state)))
+                merged_app_state = self._apply_scoped_state(
+                    cursor, self._app_state_table, ("app_name",), (app_name,), app_state_delta, read_when_empty=False
+                )
+                merged_user_state = self._apply_scoped_state(
+                    cursor,
+                    self._user_state_table,
+                    ("app_name", "user_id"),
+                    (app_name, user_id),
+                    user_state_delta,
+                    read_when_empty=False,
+                )
             except Exception:
                 if explicit_tx:
                     cursor.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
@@ -435,22 +357,20 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
 
     def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than ``before``."""
-        sql = f"DELETE FROM {_table_ref(self._events_table)} WHERE timestamp < %s"
-        params: list[Any] = [before]
-        if app_name is not None:
-            sql += f" AND {_exact_key_predicate('app_name')}"
-            params.extend(_exact_params(app_name))
-        try:
-            return self._execute(sql, tuple(params), commit=True)
-        except PymssqlError as exc:
-            if _is_mssql_table_missing(exc):
-                return 0
-            raise
+        return self._delete_before(self._events_table, "timestamp", before, app_name)
 
     def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time is older than ``updated_before``."""
-        sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE update_time < %s"
-        params: list[Any] = [updated_before]
+        return self._delete_before(self._session_table, "update_time", updated_before, app_name)
+
+    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete user state rows whose update_time is older than ``updated_before``."""
+        return self._delete_before(self._user_state_table, "update_time", updated_before, app_name)
+
+    def _delete_before(self, table: str, column: str, cutoff: datetime, app_name: "str | None") -> int:
+        """Delete rows whose ``column`` is older than ``cutoff``; a missing table deletes nothing."""
+        sql = f"DELETE FROM {_table_ref(table)} WHERE {column} < %s"
+        params: list[Any] = [cutoff]
         if app_name is not None:
             sql += f" AND {_exact_key_predicate('app_name')}"
             params.extend(_exact_params(app_name))
@@ -461,19 +381,47 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
                 return 0
             raise
 
-    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete user state rows whose update_time is older than ``updated_before``."""
-        sql = f"DELETE FROM {_table_ref(self._user_state_table)} WHERE update_time < %s"
-        params: list[Any] = [updated_before]
-        if app_name is not None:
-            sql += f" AND {_exact_key_predicate('app_name')}"
-            params.extend(_exact_params(app_name))
-        try:
-            return self._execute(sql, tuple(params), commit=True)
-        except PymssqlError as exc:
-            if _is_mssql_table_missing(exc):
-                return 0
-            raise
+    def _apply_scoped_state(
+        self,
+        cursor: Any,
+        table: str,
+        key_columns: "tuple[str, ...]",
+        key_values: "tuple[str, ...]",
+        delta: "dict[str, Any] | None",
+        *,
+        read_when_empty: bool,
+    ) -> "dict[str, Any] | None":
+        """Merge ``delta`` into one scoped-state row under an UPDLOCK, HOLDLOCK row lock, or read the row when ``delta`` is empty."""
+        table_ref = _table_ref(table)
+        key_where = _exact_where(*key_columns)
+        key_params = _exact_params(*key_values)
+        read_sql = f"SELECT state FROM {table_ref} WHERE {key_where}"
+        if not delta:
+            if not read_when_empty:
+                return None
+            cursor.execute(read_sql, key_params)
+            row = cursor.fetchone()
+            return _json_dict(_row_value(row, "state", 0)) if row is not None else None
+        insert_columns = ", ".join(key_columns)
+        insert_placeholders = ", ".join(["%s"] * (len(key_columns) + 1))
+        update_sql = f"""
+        UPDATE {table_ref}
+        SET state = %s, update_time = SYSUTCDATETIME()
+        WHERE {key_where}
+        """
+        insert_sql = f"""
+        INSERT INTO {table_ref} ({insert_columns}, state, update_time)
+        VALUES ({insert_placeholders}, SYSUTCDATETIME())
+        """
+        cursor.execute(f"SELECT state FROM {table_ref} WITH (UPDLOCK, HOLDLOCK) WHERE {key_where}", key_params)
+        row = cursor.fetchone()
+        if row is not None:
+            merged = {**_json_dict(_row_value(row, "state", 0)), **delta}
+            cursor.execute(update_sql, (to_json(merged), *key_params))
+            return merged
+        merged = dict(delta)
+        cursor.execute(insert_sql, (*key_values, to_json(merged)))
+        return merged
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
@@ -531,7 +479,17 @@ class PymssqlADKStore(BaseSyncADKStore["PymssqlConfig"]):
 
     def _index_specs(self) -> "list[tuple[str, str, str]]":
         """Return ``(index_name, table, columns)`` specs for session and event indexes."""
-        return [*_sessions_index_specs(self._session_table), *_events_index_specs(self._events_table)]
+        _, session_name = split_schema_and_table(self._session_table)
+        _, events_name = split_schema_and_table(self._events_table)
+        return [
+            (f"idx_{session_name}_app_user", self._session_table, "app_name, user_id"),
+            (f"idx_{session_name}_update_time", self._session_table, "update_time DESC"),
+            (f"idx_{events_name}_scope", self._events_table, "app_name, user_id, session_id, timestamp ASC"),
+            (f"idx_{events_name}_session", self._events_table, "session_id, timestamp ASC"),
+            (f"idx_{events_name}_invocation", self._events_table, "invocation_id"),
+            (f"idx_{events_name}_timestamp", self._events_table, "timestamp ASC"),
+            (f"idx_{events_name}_app_timestamp", self._events_table, "app_name, timestamp ASC"),
+        ]
 
     def _sessions_table_ddl(self) -> str:
         """Return T-SQL DDL for the ADK session table."""
@@ -925,14 +883,6 @@ END;
 """
 
 
-def _sessions_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_app_user", table, "app_name, user_id"),
-        (f"idx_{table_name}_update_time", table, "update_time DESC"),
-    ]
-
-
 def _events_table_ddl(table: str, session_table: str, json_column_type: str) -> str:
     schema_name, table_name = split_schema_and_table(table)
     return f"""
@@ -954,17 +904,6 @@ BEGIN
     );
 END;
 """
-
-
-def _events_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_scope", table, "app_name, user_id, session_id, timestamp ASC"),
-        (f"idx_{table_name}_session", table, "session_id, timestamp ASC"),
-        (f"idx_{table_name}_invocation", table, "invocation_id"),
-        (f"idx_{table_name}_timestamp", table, "timestamp ASC"),
-        (f"idx_{table_name}_app_timestamp", table, "app_name, timestamp ASC"),
-    ]
 
 
 def _app_states_table_ddl(table: str, json_column_type: str) -> str:

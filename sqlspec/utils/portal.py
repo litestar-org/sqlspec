@@ -11,7 +11,7 @@ import functools
 import os
 import queue
 import threading
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar, cast
 
 from sqlspec.exceptions import ImproperConfigurationError, with_cause
 from sqlspec.utils.logging import get_logger
@@ -25,8 +25,6 @@ __all__ = ("Portal", "PortalManager", "PortalProvider", "get_global_portal")
 logger = get_logger("sqlspec.utils.portal")
 
 _R = TypeVar("_R")
-_REQUEST_WITH_FUTURE_HOLDER_LEN: Final[int] = 5
-_REQUEST_WITH_CONTEXT_LEN: Final[int] = 6
 
 
 class PortalProvider:
@@ -222,24 +220,9 @@ class PortalProvider:
         except queue.Empty:
             return
 
-        caller_context: contextvars.Context | None
-        if len(request) == _REQUEST_WITH_CONTEXT_LEN:
-            func, args, kwargs, local_result_queue, future_holder, caller_context = request
-        elif len(request) == _REQUEST_WITH_FUTURE_HOLDER_LEN:
-            func, args, kwargs, local_result_queue, future_holder = request
-            caller_context = None
-        else:
-            func, args, kwargs, local_result_queue = request
-            future_holder = None
-            caller_context = None
-
-        future = (
-            caller_context.run(self._submit_coroutine, func, args, kwargs)
-            if caller_context is not None
-            else self._submit_coroutine(func, args, kwargs)
-        )
-        if future_holder is not None:
-            future_holder.append(future)
+        func, args, kwargs, local_result_queue, future_holder, caller_context = request
+        future = caller_context.run(self._submit_coroutine, func, args, kwargs)
+        future_holder.append(future)
 
         future.add_done_callback(
             functools.partial(self._handle_future_result, local_result_queue=local_result_queue)  # pyright: ignore[reportArgumentType]

@@ -152,9 +152,6 @@ _STRICT_COERCION_ALLOWED_TYPES: Final[tuple[type[Any], ...]] = (
     dt.datetime,
     dt.timedelta,
     UUID,
-    list,
-    tuple,
-    dict,
     *_UUID_TYPES,
 )
 
@@ -204,15 +201,11 @@ _DRIVER_ALIASES: "dict[str, str]" = {
     "pg": "adbc_driver_postgresql.dbapi.connect",
     "snowflake": "adbc_driver_snowflake.dbapi.connect",
     "sf": "adbc_driver_snowflake.dbapi.connect",
-    "teradata": "adbc_driver_teradata.dbapi.connect",
-    "vantage": "adbc_driver_teradata.dbapi.connect",
     "adbc-driver-flightsql": "adbc_driver_flightsql.dbapi.connect",
     "bigquery": "adbc_driver_bigquery.dbapi.connect",
     "bq": "adbc_driver_bigquery.dbapi.connect",
     "flightsql": "adbc_driver_flightsql.dbapi.connect",
     "grpc": "adbc_driver_flightsql.dbapi.connect",
-    "gizmosql": "adbc_driver_flightsql.dbapi.connect",
-    "gizmo": "adbc_driver_flightsql.dbapi.connect",
     "oracle": "adbc_driver_oracle.dbapi.connect",
     "oracledb": "adbc_driver_oracle.dbapi.connect",
     "db2": "adbc_driver_db2.dbapi.connect",
@@ -228,9 +221,6 @@ _URI_PREFIX_DRIVER: "tuple[tuple[str, str], ...]" = (
     ("duckdb://", "adbc_driver_duckdb.dbapi.connect"),
     ("grpc://", "adbc_driver_flightsql.dbapi.connect"),
     ("grpc+tls://", "adbc_driver_flightsql.dbapi.connect"),
-    ("gizmosql://", "adbc_driver_flightsql.dbapi.connect"),
-    ("gizmo://", "adbc_driver_flightsql.dbapi.connect"),
-    ("teradata://", "adbc_driver_teradata.dbapi.connect"),
     ("snowflake://", "adbc_driver_snowflake.dbapi.connect"),
     ("bigquery://", "adbc_driver_bigquery.dbapi.connect"),
     ("oracle://", "adbc_driver_oracle.dbapi.connect"),
@@ -272,12 +262,14 @@ _GIZMOSQL_AUTH_TYPE_KEY: Final[str] = "adbc.gizmosql.auth_type"
 _FLIGHTSQL_DB_KWARGS_FIELDS: "tuple[str, ...]" = ("username", "password")
 _FLIGHTSQL_TLS_SKIP_VERIFY_KEY: Final[str] = "adbc.flight.sql.client_option.tls_skip_verify"
 _FLIGHTSQL_AUTHORIZATION_HEADER_KEY: Final[str] = "adbc.flight.sql.authorization_header"
-_FLIGHTSQL_WITH_MAX_MSG_SIZE_KEY: Final[str] = "adbc.flight.sql.client_option.with_max_msg_size"
-_FLIGHTSQL_TIMEOUT_QUERY_KEY: Final[str] = "adbc.flight.sql.rpc.timeout_seconds.query"
-_FLIGHTSQL_TIMEOUT_FETCH_KEY: Final[str] = "adbc.flight.sql.rpc.timeout_seconds.fetch"
-_FLIGHTSQL_TLS_ROOT_CERTS_KEY: Final[str] = "adbc.flight.sql.client_option.tls_root_certs"
-_FLIGHTSQL_MTLS_CERT_CHAIN_KEY: Final[str] = "adbc.flight.sql.client_option.mtls_cert_chain"
-_FLIGHTSQL_MTLS_PRIVATE_KEY_KEY: Final[str] = "adbc.flight.sql.client_option.mtls_private_key"
+_FLIGHTSQL_STRING_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("grpc_max_message_size", "adbc.flight.sql.client_option.with_max_msg_size"),
+    ("query_timeout", "adbc.flight.sql.rpc.timeout_seconds.query"),
+    ("fetch_timeout", "adbc.flight.sql.rpc.timeout_seconds.fetch"),
+    ("tls_root_certs", "adbc.flight.sql.client_option.tls_root_certs"),
+    ("mtls_cert_chain", "adbc.flight.sql.client_option.mtls_cert_chain"),
+    ("mtls_private_key", "adbc.flight.sql.client_option.mtls_private_key"),
+)
 _FLIGHTSQL_WITH_COOKIE_MIDDLEWARE_KEY: Final[str] = "adbc.flight.sql.rpc.with_cookie_middleware"
 _FLIGHTSQL_RPC_CALL_HEADER_PREFIX: Final[str] = "adbc.flight.sql.rpc.call_header."
 _SQLSTATE_CLASS_CODE_LEN = 2
@@ -553,15 +545,11 @@ def driver_kind_from_uri(uri: str) -> "str | None":
         return "gizmosql"
     if lowered.startswith(("mssql://", "sqlserver://")):
         return "mssql"
-    if lowered.startswith(("quack://", "quack+tls://")):
-        return "quack"
-    if lowered.startswith("oracle://"):
-        return "oracle"
-    if lowered.startswith("db2://") or _parse_db2_cli_dsn(uri) is not None:
-        return "db2"
     for prefix, driver_path in _URI_PREFIX_DRIVER:
         if lowered.startswith(prefix):
             return driver_kind_from_driver_name(driver_path)
+    if _parse_db2_cli_dsn(uri) is not None:
+        return "db2"
     return None
 
 
@@ -893,7 +881,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     if isinstance(uri, str) and driver_kind == "sqlite" and uri.lower().startswith("sqlite://"):
         config["uri"] = uri[9:]
     if driver_kind == "duckdb" or str(config.get("entrypoint", "")).strip().lower() == "duckdb_adbc_init":
-        _normalize_and_validate_duckdb_config(config, uri)
+        _normalize_and_validate_duckdb_config(config)
     if isinstance(uri, str) and driver_kind == "db2" and not uri.lower().startswith("db2://"):
         _normalize_db2_cli_dsn(config, uri)
 
@@ -1014,7 +1002,7 @@ def prepare_postgres_parameters(
     """Prepare Postgres parameters with cast-aware coercion."""
     postgres_compatible = normalize_postgres_empty_parameters(dialect, parameters)
     converter = get_adbc_type_converter(dialect, json_serializer=json_serializer)
-    if isinstance(postgres_compatible, (list, tuple)) and hasattr(converter, "convert_sequence"):
+    if isinstance(postgres_compatible, (list, tuple)):
         seq = [
             converter.convert_sequence(item, json_serializer=json_serializer)
             if isinstance(item, (list, tuple))
@@ -1301,13 +1289,8 @@ def enforce_strict_type_coercion(parameters: Any, *, is_many: bool = False) -> N
     Raises:
         SQLSpecError: If any parameter value is not a supported SQL/Arrow scalar or container type.
     """
-    if parameters is None:
-        return
-    if is_many and isinstance(parameters, (list, tuple)):
-        for row in parameters:
-            _validate_strict_parameter_payload(row)
-        return
-    _validate_strict_parameter_payload(parameters)
+    _ = is_many
+    _validate_strict_parameter_value(parameters)
 
 
 def resolve_column_names(
@@ -2205,17 +2188,6 @@ def _validate_strict_parameter_value(value: Any) -> None:
         raise SQLSpecError(msg)
 
 
-def _validate_strict_parameter_payload(parameters: Any) -> None:
-    if isinstance(parameters, (list, tuple)):
-        for item in parameters:
-            _validate_strict_parameter_value(item)
-    elif isinstance(parameters, dict):
-        for item in parameters.values():
-            _validate_strict_parameter_value(item)
-    else:
-        _validate_strict_parameter_value(parameters)
-
-
 def _transform_duckdb_copy_parameters(
     expression: Any, parameters: Any, _parameter_profile: Any = None, is_many: bool = False
 ) -> "tuple[Any, Any]":
@@ -2306,7 +2278,7 @@ def _prepare_parameter_sequence_with_casts(
     parameter_casts: "dict[int, str]",
     type_map: "dict[type, Callable[[Any], Any]]",
     dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None",
-    converter: Any,
+    converter: ADBCOutputConverter,
     json_encoder: "Callable[[Any], str]",
 ) -> "list[Any] | tuple[Any, ...]":
     result: list[Any] = []
@@ -2318,39 +2290,17 @@ def _prepare_parameter_sequence_with_casts(
             else:
                 result.append(param)
         elif isinstance(param, dict):
-            if isinstance(converter, ADBCOutputConverter):
-                result.append(converter.convert_dict(param, json_serializer=json_encoder))
-            else:
-                result.append(converter.convert_dict(param))
-        elif isinstance(param, (list, tuple)):
-            if type_map and dispatcher is not None:
-                exact_converter = type_map.get(type(param))
-                if exact_converter is not None:
-                    param = exact_converter(param)
-                else:
-                    converter_func = dispatcher.get(param)
-                    if converter_func is not None:
-                        param = converter_func(param)
-                    elif hasattr(converter, "convert_sequence"):
-                        if isinstance(converter, ADBCOutputConverter):
-                            param = converter.convert_sequence(param, json_serializer=json_encoder)
-                        else:
-                            param = converter.convert_sequence(param)
-            elif hasattr(converter, "convert_sequence"):
-                if isinstance(converter, ADBCOutputConverter):
-                    param = converter.convert_sequence(param, json_serializer=json_encoder)
-                else:
-                    param = converter.convert_sequence(param)
-            result.append(param)
+            result.append(converter.convert_dict(param, json_serializer=json_encoder))
         else:
+            coercer: Callable[[Any], Any] | None = None
             if type_map and dispatcher is not None:
-                exact_converter = type_map.get(type(param))
-                if exact_converter is not None and type(param) is not dict:
-                    param = exact_converter(param)
-                else:
-                    converter_func = dispatcher.get(param)
-                    if converter_func is not None and type(param) is not dict:
-                        param = converter_func(param)
+                coercer = type_map.get(type(param))
+                if coercer is None:
+                    coercer = dispatcher.get(param)
+            if coercer is not None:
+                param = coercer(param)
+            elif isinstance(param, (list, tuple)):
+                param = converter.convert_sequence(param, json_serializer=json_encoder)
             result.append(param)
     return tuple(result) if isinstance(parameters, tuple) else result
 
@@ -2388,23 +2338,9 @@ def _lift_flightsql_common_options(
                 raise ImproperConfigurationError(msg)
             db_kwargs_dict.setdefault(authorization_header_key, auth_header_text)
 
-    if "grpc_max_message_size" in config:
-        db_kwargs_dict.setdefault(_FLIGHTSQL_WITH_MAX_MSG_SIZE_KEY, str(config.pop("grpc_max_message_size")))
-
-    if "query_timeout" in config:
-        db_kwargs_dict.setdefault(_FLIGHTSQL_TIMEOUT_QUERY_KEY, str(config.pop("query_timeout")))
-
-    if "fetch_timeout" in config:
-        db_kwargs_dict.setdefault(_FLIGHTSQL_TIMEOUT_FETCH_KEY, str(config.pop("fetch_timeout")))
-
-    if "tls_root_certs" in config:
-        db_kwargs_dict.setdefault(_FLIGHTSQL_TLS_ROOT_CERTS_KEY, str(config.pop("tls_root_certs")))
-
-    if "mtls_cert_chain" in config:
-        db_kwargs_dict.setdefault(_FLIGHTSQL_MTLS_CERT_CHAIN_KEY, str(config.pop("mtls_cert_chain")))
-
-    if "mtls_private_key" in config:
-        db_kwargs_dict.setdefault(_FLIGHTSQL_MTLS_PRIVATE_KEY_KEY, str(config.pop("mtls_private_key")))
+    for field, option_key in _FLIGHTSQL_STRING_OPTIONS:
+        if field in config:
+            db_kwargs_dict.setdefault(option_key, str(config.pop(field)))
 
     if "with_cookie_middleware" in config:
         val = config.pop("with_cookie_middleware")
@@ -2951,12 +2887,10 @@ def _normalize_duckdb_memory_path(value: str) -> str:
     return value
 
 
-def _normalize_and_validate_duckdb_config(config: "dict[str, Any]", uri: Any) -> None:
+def _normalize_and_validate_duckdb_config(config: "dict[str, Any]") -> None:
     if isinstance(config.get("uri"), str):
         raw_uri = config.pop("uri")
         raw_path = raw_uri[9:] if raw_uri.lower().startswith("duckdb://") else raw_uri
-        if raw_path.startswith("/:memory:"):
-            raw_path = raw_path[1:]
         if "path" not in config:
             config["path"] = raw_path
     elif "uri" in config:
@@ -2976,19 +2910,12 @@ def _normalize_and_validate_duckdb_config(config: "dict[str, Any]", uri: Any) ->
                 candidate = (
                     nested_val[9:] if key == "uri" and nested_val.lower().startswith("duckdb://") else nested_val
                 )
-                if candidate.startswith("/:memory:"):
-                    candidate = candidate[1:]
                 normalized = _normalize_duckdb_memory_path(candidate)
                 if normalized != nested_val:
                     updated_kwargs[key] = normalized
                     changed = True
         if changed:
             config["db_kwargs"] = updated_kwargs
-    elif isinstance(uri, str) and uri.lower().startswith("duckdb://") and "path" not in config:
-        raw_path = uri[9:]
-        if raw_path.startswith("/:memory:"):
-            raw_path = raw_path[1:]
-        config["path"] = _normalize_duckdb_memory_path(raw_path)
 
 
 driver_profile: Final[DriverParameterProfile] = build_profile()

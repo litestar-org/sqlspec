@@ -235,14 +235,9 @@ class MsgspecSerializer(BaseJSONSerializer):
     def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
         try:
             encoded = self._encoder.encode(data)
-        except TypeError as exc:
-            if _is_explicit_unsupported_error(exc):
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, TypeError) and _is_explicit_unsupported_error(exc):
                 raise
-            _log_encode_fallback(exc)
-            if ORJSON_INSTALLED:
-                return _orjson_fallback().encode(data, as_bytes=as_bytes)
-            return _stdlib_fallback().encode(data, as_bytes=as_bytes)
-        except ValueError as exc:
             _log_encode_fallback(exc)
             if ORJSON_INSTALLED:
                 return _orjson_fallback().encode(data, as_bytes=as_bytes)
@@ -299,10 +294,8 @@ class OrjsonSerializer(BaseJSONSerializer):
     def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
         from orjson import loads as orjson_loads  # pyright: ignore[reportMissingImports]
 
-        if isinstance(data, bytes):
-            if not decode_bytes:
-                return data
-            return orjson_loads(data)
+        if isinstance(data, bytes) and not decode_bytes:
+            return data
         return orjson_loads(data)
 
 

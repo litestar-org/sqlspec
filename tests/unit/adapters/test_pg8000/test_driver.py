@@ -45,7 +45,6 @@ def test_driver_module_exports_and_profile_registration() -> None:
     driver, _ = _make_driver()
 
     assert driver_module.__all__ == ("Pg8000Cursor", "Pg8000Driver", "Pg8000ExceptionHandler", "Pg8000SessionContext")
-    assert Pg8000ExceptionHandler.__slots__ == ()
     assert Pg8000Driver.dialect == "postgres"
     assert get_driver_profile("pg8000") is driver_profile
     assert isinstance(driver.with_cursor(driver.connection), Pg8000Cursor)

@@ -1,6 +1,5 @@
 """CockroachDB AsyncPG adapter helpers."""
 
-import asyncio
 import datetime as dt
 import re
 import secrets
@@ -165,22 +164,12 @@ def build_statement_config(
     *, json_serializer: "Callable[[Any], str] | None" = None, json_deserializer: "Callable[[str], Any] | None" = None
 ) -> "StatementConfig":
     """Construct the CockroachDB AsyncPG statement configuration with optional JSON codecs."""
-    effective_serializer = json_serializer or to_json
-    effective_deserializer = json_deserializer or from_json
-
-    profile = driver_profile
-    base_config = build_statement_config_from_profile(
-        profile,
+    return build_statement_config_from_profile(
+        driver_profile,
         statement_overrides={"dialect": "postgres"},
-        json_serializer=effective_serializer,
-        json_deserializer=effective_deserializer,
+        json_serializer=json_serializer or to_json,
+        json_deserializer=json_deserializer or from_json,
     )
-
-    parameter_config = configure_parameter_serializers(
-        base_config.parameter_config, effective_serializer, deserializer=effective_deserializer
-    )
-
-    return base_config.replace(parameter_config=parameter_config)
 
 
 async def register_json_codecs(connection: Any, encoder: Any, decoder: Any) -> None:
@@ -497,14 +486,12 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         mapped.__cause__ = error if isinstance(error, BaseException) else None
         return mapped
 
-    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+    if isinstance(error, TimeoutError):
         timeout_error = QueryTimeoutError(str(error))
         timeout_error.__cause__ = error
         return timeout_error
 
-    if isinstance(error, OSError) or (
-        asyncpg is not None and isinstance(error, getattr(asyncpg, "InterfaceError", ()))
-    ):
+    if isinstance(error, (OSError, CockroachAsyncpgInterfaceError)):
         connection_error = DatabaseConnectionError(str(error))
         connection_error.__cause__ = error if isinstance(error, BaseException) else None
         return connection_error
@@ -774,62 +761,53 @@ def _create_postgres_error(
     return exc
 
 
-def _register_exception_mappings() -> None:
-    """Register native asyncpg exception types on the adapter dispatcher."""
-    if asyncpg is None:
-        return
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.ReadOnlySQLTransactionError, ("25006", ReadOnlyTransactionError, "read-only transaction")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.UniqueViolationError, ("23505", UniqueViolationError, "unique constraint violation")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.ForeignKeyViolationError,
-        ("23503", ForeignKeyViolationError, "foreign key constraint violation"),
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.NotNullViolationError, ("23502", NotNullViolationError, "not-null constraint violation")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.CheckViolationError, ("23514", CheckViolationError, "check constraint violation")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.IntegrityConstraintViolationError,
-        ("23000", IntegrityError, "integrity constraint violation"),
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.DeadlockDetectedError, ("40P01", DeadlockError, "deadlock detected")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.SerializationError, ("40001", SerializationConflictError, "serialization failure")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.QueryCanceledError, ("57014", OperationCancelledError, "query canceled")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.InsufficientPrivilegeError, ("42501", PermissionDeniedError, "insufficient privilege")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.InvalidPasswordError, ("28P01", PermissionDeniedError, "invalid password")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.InvalidAuthorizationSpecificationError,
-        ("28000", PermissionDeniedError, "authorization error"),
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.ConnectionDoesNotExistError, ("08003", DatabaseConnectionError, "connection does not exist")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.CannotConnectNowError, ("57P03", DatabaseConnectionError, "cannot connect now")
-    )
-    _EXCEPTION_MAPPING_DISPATCHER.register(
-        asyncpg.exceptions.PostgresSyntaxError, ("42601", SQLParsingError, "SQL syntax error")
-    )
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.ReadOnlySQLTransactionError, ("25006", ReadOnlyTransactionError, "read-only transaction")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.UniqueViolationError, ("23505", UniqueViolationError, "unique constraint violation")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.ForeignKeyViolationError, ("23503", ForeignKeyViolationError, "foreign key constraint violation")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.NotNullViolationError, ("23502", NotNullViolationError, "not-null constraint violation")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.CheckViolationError, ("23514", CheckViolationError, "check constraint violation")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.IntegrityConstraintViolationError, ("23000", IntegrityError, "integrity constraint violation")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.DeadlockDetectedError, ("40P01", DeadlockError, "deadlock detected")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.SerializationError, ("40001", SerializationConflictError, "serialization failure")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.QueryCanceledError, ("57014", OperationCancelledError, "query canceled")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.InsufficientPrivilegeError, ("42501", PermissionDeniedError, "insufficient privilege")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.InvalidPasswordError, ("28P01", PermissionDeniedError, "invalid password")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.InvalidAuthorizationSpecificationError, ("28000", PermissionDeniedError, "authorization error")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.ConnectionDoesNotExistError, ("08003", DatabaseConnectionError, "connection does not exist")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.CannotConnectNowError, ("57P03", DatabaseConnectionError, "cannot connect now")
+)
+_EXCEPTION_MAPPING_DISPATCHER.register(
+    asyncpg.exceptions.PostgresSyntaxError, ("42601", SQLParsingError, "SQL syntax error")
+)
 
 
 driver_profile = build_profile()
 
 default_statement_config = build_statement_config()
-
-_register_exception_mappings()

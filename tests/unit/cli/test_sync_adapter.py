@@ -195,7 +195,7 @@ def get_config():
 def test_multi_sync_adapter_workflow(temp_project_dir: Path, cleanup_test_modules: None) -> None:
     """Test CLI workflow with multiple sync adapters (SQLite + DuckDB).
 
-    This tests the _partition_configs_by_async logic for sync-only configs.
+    This tests partitioning and executing sync-only configs in multi-config mode.
     """
     runner = CliRunner()
     sqlite_migrations = temp_project_dir / "sqlite_migrations"

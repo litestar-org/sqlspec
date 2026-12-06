@@ -119,12 +119,10 @@ def test_events_module_exports_and_store_metadata() -> None:
     expected_exports = ("Pg8000EventQueueStore", "Pg8000EventsConfig")
     assert pg8000_events.__all__ == expected_exports
     assert pg8000_events_store.__all__ == expected_exports
-    assert Pg8000EventQueueStore.__slots__ == ()
     assert Pg8000EventQueueStore.adapter_name == "pg8000"
     assert {"fillfactor", "autovacuum_vacuum_scale_factor", "autovacuum_analyze_scale_factor"} <= set(
         Pg8000EventsConfig.__annotations__
     )
-    assert "listener_queue_capacity" not in Pg8000EventsConfig.__annotations__
     assert {"fillfactor", "autovacuum_vacuum_scale_factor", "autovacuum_analyze_scale_factor"} <= (
         Pg8000EventQueueStore.extension_config_options
     )

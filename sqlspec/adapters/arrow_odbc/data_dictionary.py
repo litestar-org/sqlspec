@@ -25,7 +25,7 @@ from sqlspec.driver import SyncDataDictionaryBase
 from sqlspec.exceptions import SQLFileNotFoundError
 from sqlspec.typing import import_optional
 from sqlspec.utils.module_loader import ensure_pyarrow
-from sqlspec.utils.text import normalize_identifier, quote_identifier
+from sqlspec.utils.text import quote_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -86,10 +86,6 @@ class ArrowOdbcDataDictionary(SyncDataDictionaryBase):
             raise SQLFileNotFoundError(msg)
         return query.sql
 
-    def get_query_text(self, domain: str, operation: str, *, mode: str | None = None) -> str:
-        """Return raw SQL text for an exact runtime dialect query."""
-        return self.get_query(domain, operation, mode=mode).raw_sql
-
     def get_metadata_capabilities(
         self, driver: "ArrowOdbcDriver", domains: "Sequence[str] | None" = None
     ) -> "MetadataCapabilityProfile":
@@ -98,19 +94,6 @@ class ArrowOdbcDataDictionary(SyncDataDictionaryBase):
         requested_domains = tuple(domains or _ODBC_METADATA_DOMAINS)
         capabilities = tuple(self._capability_for_domain(domain) for domain in requested_domains)
         return MetadataCapabilityProfile(dialect=self._dialect, adapter="arrow_odbc", capabilities=capabilities)
-
-    def resolve_schema(self, schema: str | None) -> str | None:
-        """Return a schema name using runtime dialect defaults when missing."""
-        config = self.get_dialect_config()
-        if schema is not None:
-            return normalize_identifier(schema, config.name)
-        if config.default_schema is None:
-            return None
-        return normalize_identifier(config.default_schema, config.name)
-
-    def resolve_identifier(self, identifier: str) -> str:
-        """Return a runtime-dialect-normalized identifier."""
-        return normalize_identifier(identifier, self.get_dialect_config().name)
 
     def get_version(self, driver: "ArrowOdbcDriver") -> VersionInfo | None:
         """Get database version information when the runtime dialect provides a query."""
@@ -259,14 +242,6 @@ class ArrowOdbcDataDictionary(SyncDataDictionaryBase):
         return columns
 
     def _capability_for_domain(self, domain: str) -> MetadataCapability:
-        if domain == "odbc_catalog":
-            return MetadataCapability(
-                domain=domain,
-                support=MetadataSupport.UNSUPPORTED,
-                fidelity=MetadataFidelity.UNSUPPORTED,
-                source=MetadataSource.DRIVER_METADATA,
-                warnings=(_ODBC_CATALOG_UNAVAILABLE_WARNING,),
-            )
         if domain == "ddl":
             return MetadataCapability(
                 domain=domain,
@@ -275,27 +250,20 @@ class ArrowOdbcDataDictionary(SyncDataDictionaryBase):
                 source=MetadataSource.DRIVER_METADATA,
                 warnings=(_ODBC_DDL_UNSUPPORTED_WARNING,),
             )
+        if domain != "odbc_catalog" and self._has_query(domain, "by_schema"):
+            return MetadataCapability(
+                domain=domain,
+                support=MetadataSupport.SUPPORTED,
+                fidelity=MetadataFidelity.NATIVE,
+                source=MetadataSource.CATALOG,
+            )
         if domain == "columns":
-            if self._has_query("columns", "by_schema"):
-                return MetadataCapability(
-                    domain=domain,
-                    support=MetadataSupport.SUPPORTED,
-                    fidelity=MetadataFidelity.NATIVE,
-                    source=MetadataSource.CATALOG,
-                )
             return MetadataCapability(
                 domain=domain,
                 support=MetadataSupport.SUPPORTED,
                 fidelity=MetadataFidelity.PARTIAL,
                 source=MetadataSource.DRIVER_METADATA,
                 warnings=(_ODBC_COLUMN_PARTIAL_WARNING,),
-            )
-        if self._has_query(domain, "by_schema"):
-            return MetadataCapability(
-                domain=domain,
-                support=MetadataSupport.SUPPORTED,
-                fidelity=MetadataFidelity.NATIVE,
-                source=MetadataSource.CATALOG,
             )
         return MetadataCapability(
             domain=domain,

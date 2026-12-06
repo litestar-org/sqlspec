@@ -25,19 +25,6 @@ _StopAsyncBase = getattr(builtins, "Stop" + "Async" + "Iteration")
 _StopAsync = type("_StopAsync", (_StopAsyncBase,), {})
 
 
-class _ExhaustedSentinel:
-    """Sentinel value to signal iterator exhaustion across thread boundaries.
-
-    StopIteration cannot be raised into asyncio Futures, so we use this sentinel
-    to signal iterator exhaustion from the thread pool back to the async context.
-    """
-
-    __slots__ = ()
-
-
-_EXHAUSTED = _ExhaustedSentinel()
-
-
 class AsyncArrowBatchIterator:
     """Async iterator wrapper for sync Arrow batch iterators."""
 
@@ -73,11 +60,11 @@ class AsyncArrowBatchIterator:
     def _sync_next(self) -> "ArrowRecordBatch":
         if self._closed:
             raise _StopAsync()
-        result = _next_or_sentinel(self._sync_iter)
-        if result is _EXHAUSTED:
+        try:
+            return next(self._sync_iter)
+        except StopIteration:
             self._closed = True
-            raise _StopAsync()
-        return cast("ArrowRecordBatch", result)
+        raise _StopAsync()
 
 
 class AsyncObStoreStreamIterator:
@@ -157,13 +144,16 @@ class AsyncThreadedBytesIterator:
     def _sync_read(self) -> bytes:
         if self._closed:
             raise _StopAsync()
-        result = _read_chunk_or_sentinel(self._file_obj, self._chunk_size)
-        if result is _EXHAUSTED:
-            self._closed = True
-            with contextlib.suppress(Exception):
-                self._file_obj.close()
-            raise _StopAsync()
-        return cast("bytes", result)
+        try:
+            chunk = self._file_obj.read(self._chunk_size)
+        except EOFError:
+            chunk = b""
+        if chunk:
+            return cast("bytes", chunk)
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._file_obj.close()
+        raise _StopAsync()
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -378,22 +368,3 @@ class ObjectStoreBase:
     ) -> "str | list[str]":
         """Generate signed URL(s) asynchronously."""
         raise NotImplementedError
-
-
-def _next_or_sentinel(iterator: "Iterator[Any]") -> "Any":
-    """Get next item or return sentinel if exhausted."""
-    try:
-        return next(iterator)
-    except StopIteration:
-        return _EXHAUSTED
-
-
-def _read_chunk_or_sentinel(file_obj: Any, chunk_size: int) -> Any:
-    """Read a chunk from a file-like object or return sentinel if exhausted."""
-    try:
-        chunk = file_obj.read(chunk_size)
-        if not chunk:
-            return _EXHAUSTED
-    except EOFError:
-        return _EXHAUSTED
-    return chunk

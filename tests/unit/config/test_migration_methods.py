@@ -70,18 +70,6 @@ def test_config_reexports_shared_type_variables() -> None:
     assert DriverT is config_module.DriverT
 
 
-def test_migration_methods_are_inherited_from_mixins() -> None:
-    """Test that base configs inherit shared migration implementations."""
-    assert config_module._SyncMigrationMixin in NoPoolSyncConfig.__mro__
-    assert config_module._SyncMigrationMixin in SyncDatabaseConfig.__mro__
-    assert config_module._AsyncMigrationMixin in NoPoolAsyncConfig.__mro__
-    assert config_module._AsyncMigrationMixin in AsyncDatabaseConfig.__mro__
-    assert "migrate_up" not in NoPoolSyncConfig.__dict__
-    assert "migrate_up" not in SyncDatabaseConfig.__dict__
-    assert "migrate_up" not in NoPoolAsyncConfig.__dict__
-    assert "migrate_up" not in AsyncDatabaseConfig.__dict__
-
-
 def test_sync_config_has_migration_methods() -> None:
     """Test that SyncDatabaseConfig has all migration methods."""
     assert hasattr(SyncDatabaseConfig, "migrate_up")

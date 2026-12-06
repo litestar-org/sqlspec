@@ -120,7 +120,13 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        with self._config.provide_connection() as conn:
+            conn.execute(self._sessions_table_ddl())
+            conn.execute(self._events_table_ddl())
+            conn.execute(self._app_states_table_ddl())
+            conn.execute(self._user_states_table_ddl())
+            conn.execute(self._metadata_table_ddl())
+            conn.commit()
 
     def create_session(
         self,
@@ -147,15 +153,77 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
         Returns:
             Created session record with merged scoped state.
         """
-        return self._create_session(
-            session_id,
-            app_name,
-            user_id,
-            state,
-            owner_id,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
+        now = datetime.now(UTC)
+        session_state = dict(state)
+        state_json = to_json(session_state)
+
+        params: tuple[Any, ...]
+        if self._owner_id_column_name:
+            sql = f"""
+            INSERT INTO {self._session_table}
+            (id, app_name, user_id, {self._owner_id_column_name}, state, create_time, update_time)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """
+            params = (session_id, app_name, user_id, owner_id, state_json, now, now)
+        else:
+            sql = f"""
+            INSERT INTO {self._session_table} (id, app_name, user_id, state, create_time, update_time)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """
+            params = (session_id, app_name, user_id, state_json, now, now)
+
+        has_deltas = bool(app_state_delta or user_state_delta)
+        max_attempts = _MAX_STATE_MERGE_ATTEMPTS if has_deltas else 1
+        with self._config.provide_connection() as conn:
+            for _ in range(max_attempts):
+                scoped_started = False
+                in_tx = False
+                try:
+                    conn.execute("BEGIN TRANSACTION")
+                    in_tx = True
+                    conn.execute(sql, params)
+                    scoped_started = True
+                    current_app_state = (
+                        self._apply_app_state_delta(conn, app_name, app_state_delta)
+                        if app_state_delta
+                        else self._select_state(
+                            conn, f"SELECT state FROM {self._app_state_table} WHERE app_name = ?", (app_name,)
+                        )
+                    )
+                    current_user_state = (
+                        self._apply_user_state_delta(conn, app_name, user_id, user_state_delta)
+                        if user_state_delta
+                        else self._select_state(
+                            conn,
+                            f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ?",
+                            (app_name, user_id),
+                        )
+                    )
+                    if (app_state_delta and current_app_state is None) or (
+                        user_state_delta and current_user_state is None
+                    ):
+                        conn.rollback()
+                        in_tx = False
+                        continue
+                    conn.commit()
+                    in_tx = False
+                    return StoredSession(
+                        id=session_id,
+                        app_name=app_name,
+                        user_id=user_id,
+                        state=merge_scoped_state(session_state, current_app_state, current_user_state),
+                        create_time=now,
+                        update_time=now,
+                    )
+                except Exception as exc:
+                    if in_tx:
+                        with contextlib.suppress(Exception):
+                            conn.rollback()
+                    if scoped_started and _is_retryable_error(exc, allow_unique_conflict=has_deltas):
+                        continue
+                    raise
+        msg = f"Failed to merge scoped state during create_session after {max_attempts} attempts."
+        raise SerializationConflictError(msg)
 
     def get_session(
         self, app_name: str, user_id: str, session_id: str, *, renew_for: "int | timedelta | None" = None
@@ -171,7 +239,45 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
         Returns:
             Session record or None if not found.
         """
-        return self._get_session(app_name, user_id, session_id, renew_for=renew_for, read=renew_for is None)
+        select_sql = f"""
+        SELECT id, app_name, user_id, state, create_time, update_time
+        FROM {self._session_table}
+        WHERE app_name = ? AND user_id = ? AND id = ?
+        """
+        params: list[Any] = [app_name, user_id, session_id]
+
+        try:
+            with self._provide_replica_connection(primary=renew_for is not None) as conn:
+                if self._is_renewal_requested(renew_for):
+                    renew_sql = f"""
+                    UPDATE {self._session_table}
+                    SET update_time = ?
+                    WHERE app_name = ? AND user_id = ? AND id = ?
+                    """
+                    conn.execute(renew_sql, [datetime.now(UTC), app_name, user_id, session_id])
+                    conn.commit()
+                cursor = conn.execute(select_sql, params)
+                row = cursor.fetchone()
+
+                if row is None:
+                    return None
+
+                session_id_val, app_name, user_id, state_data, create_time, update_time = row
+
+                state = from_json(state_data) if state_data else {}
+
+                return StoredSession(
+                    id=session_id_val,
+                    app_name=app_name,
+                    user_id=user_id,
+                    state=state,
+                    create_time=create_time,
+                    update_time=update_time,
+                )
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return None
+            raise
 
     def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
         """Update session state.
@@ -182,7 +288,18 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
             session_id: Session identifier.
             state: New state dictionary (replaces existing state).
         """
-        self._update_session_state(app_name, user_id, session_id, state)
+        now = datetime.now(UTC)
+        state_json = to_json(state)
+
+        sql = f"""
+        UPDATE {self._session_table}
+        SET state = ?, update_time = ?
+        WHERE app_name = ? AND user_id = ? AND id = ?
+        """
+
+        with self._config.provide_connection() as conn:
+            conn.execute(sql, (state_json, now, app_name, user_id, session_id))
+            conn.commit()
 
     def list_sessions(
         self,
@@ -207,9 +324,34 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
         Returns:
             List of session records.
         """
-        return self._list_sessions(
-            app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset, read=True
+        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
+        if page_limit == 0:
+            return []
+
+        sql, params = _session_list_query(
+            self._session_table, app_name, user_id, column, direction, page_limit, page_offset
         )
+
+        try:
+            with self._provide_replica_connection(primary=False) as conn:
+                cursor = conn.execute(sql, params)
+                rows = cursor.fetchall()
+
+                return [
+                    StoredSession(
+                        id=row[0],
+                        app_name=row[1],
+                        user_id=row[2],
+                        state=from_json(row[3]) if row[3] else {},
+                        create_time=row[4],
+                        update_time=row[5],
+                    )
+                    for row in rows
+                ]
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return []
+            raise
 
     def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete session and all associated events.
@@ -219,7 +361,23 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
             user_id: User identifier.
             session_id: Session identifier.
         """
-        self._delete_session(app_name, user_id, session_id)
+        owner_check_sql = f"SELECT 1 FROM {self._session_table} WHERE app_name = ? AND user_id = ? AND id = ?"
+        delete_events_sql = f"DELETE FROM {self._events_table} WHERE app_name = ? AND user_id = ? AND session_id = ?"
+        delete_session_sql = f"DELETE FROM {self._session_table} WHERE app_name = ? AND user_id = ? AND id = ?"
+
+        with self._config.provide_connection() as conn:
+            if conn.execute(owner_check_sql, (app_name, user_id, session_id)).fetchone() is None:
+                return
+            conn.begin()
+            try:
+                conn.execute(delete_events_sql, (app_name, user_id, session_id))
+                conn.commit()
+                conn.begin()
+                conn.execute(delete_session_sql, (app_name, user_id, session_id))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
     def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session.
@@ -227,7 +385,43 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
         Args:
             event_record: Event record to store.
         """
-        self._append_event(event_record)
+        app_name = event_record["app_name"]
+        user_id = event_record["user_id"]
+        session_id = event_record["session_id"]
+        event_data_str = to_json(event_record["event_data"])
+
+        sql = f"""
+        INSERT INTO {self._events_table}
+        (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
+        SELECT ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (
+            SELECT 1 FROM {self._session_table}
+            WHERE id = ? AND app_name = ? AND user_id = ?
+        )
+        RETURNING 1
+        """
+
+        with self._config.provide_connection() as conn:
+            cursor = conn.execute(
+                sql,
+                (
+                    event_record["id"],
+                    app_name,
+                    user_id,
+                    session_id,
+                    event_record["invocation_id"],
+                    event_record["timestamp"],
+                    event_data_str,
+                    session_id,
+                    app_name,
+                    user_id,
+                ),
+            )
+            inserted = cursor.fetchone()
+            conn.commit()
+            if inserted is None:
+                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
+                raise ValueError(msg)
 
     def append_event_and_update_state(
         self,
@@ -255,15 +449,99 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
             app_state_delta: Optional app-scoped state delta to merge.
             user_state_delta: Optional user-scoped state delta to merge.
         """
-        return self._append_event_and_update_state(
-            event_record,
+        if (event_record["app_name"], event_record["user_id"], event_record["session_id"]) != (
             app_name,
             user_id,
             session_id,
-            state,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
+        ):
+            msg = (
+                f"Event scope ({event_record['app_name']!r}, {event_record['user_id']!r}, "
+                f"{event_record['session_id']!r}) does not match target ({app_name!r}, {user_id!r}, {session_id!r})."
+            )
+            raise ValueError(msg)
+
+        session_state = dict(state)
+        state_json = to_json(session_state)
+        event_data_str = to_json(event_record["event_data"])
+
+        insert_sql = f"""
+        INSERT INTO {self._events_table}
+        (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """
+
+        update_sql = f"""
+        UPDATE {self._session_table}
+        SET state = ?, update_time = ?
+        WHERE app_name = ? AND user_id = ? AND id = ?
+        """
+        select_sql = f"""
+        SELECT id, app_name, user_id, state, create_time, update_time
+        FROM {self._session_table}
+        WHERE app_name = ? AND user_id = ? AND id = ?
+        """
+
+        has_deltas = bool(app_state_delta or user_state_delta)
+        max_attempts = _MAX_STATE_MERGE_ATTEMPTS if has_deltas else 1
+        with self._config.provide_connection() as conn:
+            for _ in range(max_attempts):
+                now = datetime.now(UTC)
+                in_tx = False
+                try:
+                    conn.execute("BEGIN TRANSACTION")
+                    in_tx = True
+                    conn.execute(update_sql, (state_json, now, app_name, user_id, session_id))
+                    row = conn.execute(select_sql, (app_name, user_id, session_id)).fetchone()
+                    if row is None:
+                        _raise_session_not_found(session_id)
+                    assert row is not None
+                    conn.execute(
+                        insert_sql,
+                        (
+                            event_record["id"],
+                            event_record["app_name"],
+                            event_record["user_id"],
+                            event_record["session_id"],
+                            event_record["invocation_id"],
+                            event_record["timestamp"],
+                            event_data_str,
+                        ),
+                    )
+                    merged_app_state: dict[str, Any] | None = None
+                    if app_state_delta:
+                        merged_app_state = self._apply_app_state_delta(conn, app_name, app_state_delta)
+                        if merged_app_state is None:
+                            conn.rollback()
+                            in_tx = False
+                            continue
+                    merged_user_state: dict[str, Any] | None = None
+                    if user_state_delta:
+                        merged_user_state = self._apply_user_state_delta(conn, app_name, user_id, user_state_delta)
+                        if merged_user_state is None:
+                            conn.rollback()
+                            in_tx = False
+                            continue
+                    conn.commit()
+                    in_tx = False
+                    session_id_val, row_app_name, row_user_id, state_data, create_time, update_time = row
+                    stored_session_state = from_json(state_data) if isinstance(state_data, str) else state_data
+                    return StoredSession(
+                        id=session_id_val,
+                        app_name=row_app_name,
+                        user_id=row_user_id,
+                        state=merge_scoped_state(stored_session_state or {}, merged_app_state, merged_user_state),
+                        create_time=create_time,
+                        update_time=update_time,
+                    )
+                except Exception as exc:
+                    if in_tx:
+                        with contextlib.suppress(Exception):
+                            conn.rollback()
+                    if _is_retryable_error(exc, allow_unique_conflict=has_deltas):
+                        continue
+                    raise
+        msg = f"Failed to merge scoped state during append_event_and_update_state after {max_attempts} attempts."
+        raise SerializationConflictError(msg)
 
     def get_events(
         self,
@@ -285,43 +563,199 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
         Returns:
             List of event records ordered by timestamp ASC.
         """
-        return self._get_events(app_name, user_id, session_id, after_timestamp, limit, read=True)
+        if limit == 0:
+            return []
+
+        where_clauses = ["s.app_name = ?", "s.user_id = ?", "s.id = ?"]
+        params: list[Any] = [app_name, user_id, session_id]
+
+        if after_timestamp is not None:
+            where_clauses.append("e.timestamp > ?")
+            params.append(after_timestamp)
+
+        where_clause = " AND ".join(where_clauses)
+        if limit is not None:
+            params.append(limit)
+            order_and_limit = "ORDER BY e.timestamp DESC, e.rowid DESC LIMIT ?"
+        else:
+            order_and_limit = "ORDER BY e.timestamp ASC"
+
+        sql = f"""
+        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
+        FROM {self._events_table} e
+        JOIN {self._session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
+        WHERE {where_clause}
+        {order_and_limit}
+        """
+
+        try:
+            with self._provide_replica_connection(primary=False) as conn:
+                cursor = conn.execute(sql, params)
+                rows = cursor.fetchall()
+                if limit is not None:
+                    rows = list(reversed(rows))
+
+                return [
+                    StoredEvent(
+                        id=row[0],
+                        session_id=row[1],
+                        invocation_id=row[2],
+                        timestamp=row[3],
+                        event_data=from_json(row[4]) if isinstance(row[4], str) else row[4],
+                        app_name=row[5],
+                        user_id=row[6],
+                    )
+                    for row in rows
+                ]
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return []
+            raise
 
     def delete_expired_events(self, before: "datetime", app_name: "str | None" = None) -> int:
         """Delete events older than a timestamp, optionally scoped to one application."""
-        return self._delete_expired_events(before, app_name)
+        where = "WHERE timestamp < ?"
+        params: tuple[Any, ...] = (before,)
+        if app_name is not None:
+            where += " AND app_name = ?"
+            params = (before, app_name)
+        delete_sql = f"DELETE FROM {self._events_table} {where} RETURNING 1"
+
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.execute(delete_sql, params)
+                count = len(cursor.fetchall())
+                conn.commit()
+                return count
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return 0
+            raise
 
     def delete_idle_sessions(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete sessions older than a timestamp, optionally scoped to one application."""
-        return self._delete_idle_sessions(updated_before, app_name)
+        where = "WHERE update_time < ?"
+        params: tuple[Any, ...] = (updated_before,)
+        if app_name is not None:
+            where += " AND app_name = ?"
+            params = (updated_before, app_name)
+        delete_events_sql = f"""
+        DELETE FROM {self._events_table}
+        WHERE session_id IN (SELECT id FROM {self._session_table} {where})
+        """
+        delete_sessions_sql = f"DELETE FROM {self._session_table} {where} RETURNING 1"
+
+        try:
+            with self._config.provide_connection() as conn:
+                conn.execute(delete_events_sql, params)
+                conn.commit()
+                cursor = conn.execute(delete_sessions_sql, params)
+                count = len(cursor.fetchall())
+                conn.commit()
+                return count
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return 0
+            raise
 
     def delete_idle_user_states(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete user state rows older than a timestamp, optionally scoped to one application."""
-        return self._delete_idle_user_states(updated_before, app_name)
+        where = "WHERE update_time < ?"
+        params: tuple[Any, ...] = (updated_before,)
+        if app_name is not None:
+            where += " AND app_name = ?"
+            params = (updated_before, app_name)
+        delete_sql = f"DELETE FROM {self._user_state_table} {where} RETURNING 1"
+
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.execute(delete_sql, params)
+                count = len(cursor.fetchall())
+                conn.commit()
+                return count
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return 0
+            raise
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
-        return self._get_app_state(app_name)
+        sql = f"SELECT state FROM {self._app_state_table} WHERE app_name = ?"
+        try:
+            with self._config.provide_connection() as conn:
+                row = conn.execute(sql, (app_name,)).fetchone()
+                if row is None:
+                    return None
+                return cast("dict[str, Any]", from_json(row[0]) if isinstance(row[0], str) else row[0])
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return None
+            raise
 
     def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
         """Return user-scoped state."""
-        return self._get_user_state(app_name, user_id)
+        sql = f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ?"
+        try:
+            with self._config.provide_connection() as conn:
+                row = conn.execute(sql, (app_name, user_id)).fetchone()
+                if row is None:
+                    return None
+                return cast("dict[str, Any]", from_json(row[0]) if isinstance(row[0], str) else row[0])
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return None
+            raise
 
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state."""
-        self._upsert_app_state(app_name, state)
+        now = datetime.now(UTC)
+        sql = f"""
+        INSERT INTO {self._app_state_table} (app_name, state, update_time)
+        VALUES (?, ?, ?)
+        ON CONFLICT(app_name) DO UPDATE SET
+            state = excluded.state,
+            update_time = excluded.update_time
+        """
+        with self._config.provide_connection() as conn:
+            conn.execute(sql, (app_name, to_json(state), now))
+            conn.commit()
 
     def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state."""
-        self._upsert_user_state(app_name, user_id, state)
+        now = datetime.now(UTC)
+        sql = f"""
+        INSERT INTO {self._user_state_table} (app_name, user_id, state, update_time)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(app_name, user_id) DO UPDATE SET
+            state = excluded.state,
+            update_time = excluded.update_time
+        """
+        with self._config.provide_connection() as conn:
+            conn.execute(sql, (app_name, user_id, to_json(state), now))
+            conn.commit()
 
     def get_metadata(self, key: str) -> "str | None":
         """Return a metadata value."""
-        return self._get_metadata(key)
+        sql = f"SELECT value FROM {self._metadata_table} WHERE key = ?"
+        try:
+            with self._config.provide_connection() as conn:
+                row = conn.execute(sql, (key,)).fetchone()
+                return row[0] if row is not None else None
+        except Exception as e:
+            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
+                return None
+            raise
 
     def set_metadata(self, key: str, value: str) -> None:
         """Set a metadata value."""
-        self._set_metadata(key, value)
+        sql = f"""
+        INSERT INTO {self._metadata_table} (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """
+        with self._config.provide_connection() as conn:
+            conn.execute(sql, (key, value))
+            conn.commit()
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing session and event companion indexes without committing."""
@@ -417,13 +851,6 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
             author_gc VARCHAR GENERATED ALWAYS AS ((event_data::{DUCKDB_EVENT_PROJECTION_STRUCT}).author) VIRTUAL,
             node_path_gc VARCHAR GENERATED ALWAYS AS ((event_data::{DUCKDB_EVENT_PROJECTION_STRUCT}).node_info.path) VIRTUAL"""
 
-    def _event_generated_column_indexes_sql(self) -> str:
-        """Return optional indexes for generated event projection columns."""
-        statements = self._event_generated_column_index_statements()
-        if not statements:
-            return ""
-        return "\n".join(f"        {stmt};" for stmt in statements)
-
     def _app_states_table_ddl(self) -> str:
         """Get DuckDB CREATE TABLE SQL for app-scoped state."""
         return f"""
@@ -480,372 +907,6 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
             f"DROP TABLE IF EXISTS {self._events_table}",
             f"DROP TABLE IF EXISTS {self._session_table}",
         ]
-
-    def _create_tables(self) -> None:
-        """Synchronous implementation of create_tables."""
-        with self._config.provide_connection() as conn:
-            conn.execute(self._sessions_table_ddl())
-            conn.execute(self._events_table_ddl())
-            conn.execute(self._app_states_table_ddl())
-            conn.execute(self._user_states_table_ddl())
-            conn.execute(self._metadata_table_ddl())
-            conn.commit()
-
-    def _create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: "dict[str, Any]",
-        owner_id: "Any | None" = None,
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Synchronous implementation of create_session."""
-        now = datetime.now(UTC)
-        session_state = dict(state)
-        state_json = to_json(session_state)
-
-        params: tuple[Any, ...]
-        if self._owner_id_column_name:
-            sql = f"""
-            INSERT INTO {self._session_table}
-            (id, app_name, user_id, {self._owner_id_column_name}, state, create_time, update_time)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """
-            params = (session_id, app_name, user_id, owner_id, state_json, now, now)
-        else:
-            sql = f"""
-            INSERT INTO {self._session_table} (id, app_name, user_id, state, create_time, update_time)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """
-            params = (session_id, app_name, user_id, state_json, now, now)
-
-        has_deltas = bool(app_state_delta or user_state_delta)
-        max_attempts = _MAX_STATE_MERGE_ATTEMPTS if has_deltas else 1
-        with self._config.provide_connection() as conn:
-            for _ in range(max_attempts):
-                scoped_started = False
-                in_tx = False
-                try:
-                    conn.execute("BEGIN TRANSACTION")
-                    in_tx = True
-                    conn.execute(sql, params)
-                    scoped_started = True
-                    current_app_state = (
-                        self._apply_app_state_delta(conn, app_name, app_state_delta)
-                        if app_state_delta
-                        else self._select_state(
-                            conn, f"SELECT state FROM {self._app_state_table} WHERE app_name = ?", (app_name,)
-                        )
-                    )
-                    current_user_state = (
-                        self._apply_user_state_delta(conn, app_name, user_id, user_state_delta)
-                        if user_state_delta
-                        else self._select_state(
-                            conn,
-                            f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ?",
-                            (app_name, user_id),
-                        )
-                    )
-                    if (app_state_delta and current_app_state is None) or (
-                        user_state_delta and current_user_state is None
-                    ):
-                        conn.rollback()
-                        in_tx = False
-                        continue
-                    conn.commit()
-                    in_tx = False
-                    return StoredSession(
-                        id=session_id,
-                        app_name=app_name,
-                        user_id=user_id,
-                        state=merge_scoped_state(session_state, current_app_state, current_user_state),
-                        create_time=now,
-                        update_time=now,
-                    )
-                except Exception as exc:
-                    if in_tx:
-                        with contextlib.suppress(Exception):
-                            conn.rollback()
-                    if scoped_started and _is_retryable_error(exc, allow_unique_conflict=has_deltas):
-                        continue
-                    raise
-        msg = f"Failed to merge scoped state during create_session after {max_attempts} attempts."
-        raise SerializationConflictError(msg)
-
-    def _get_session(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        *,
-        renew_for: "int | timedelta | None" = None,
-        read: bool = False,
-    ) -> "StoredSession | None":
-        """Synchronous implementation of get_session."""
-        select_sql = f"""
-        SELECT id, app_name, user_id, state, create_time, update_time
-        FROM {self._session_table}
-        WHERE app_name = ? AND user_id = ? AND id = ?
-        """
-        params: list[Any] = [app_name, user_id, session_id]
-
-        try:
-            with self._provide_replica_connection(primary=not read) as conn:
-                if self._is_renewal_requested(renew_for):
-                    renew_sql = f"""
-                    UPDATE {self._session_table}
-                    SET update_time = ?
-                    WHERE app_name = ? AND user_id = ? AND id = ?
-                    """
-                    conn.execute(renew_sql, [datetime.now(UTC), app_name, user_id, session_id])
-                    conn.commit()
-                cursor = conn.execute(select_sql, params)
-                row = cursor.fetchone()
-
-                if row is None:
-                    return None
-
-                session_id_val, app_name, user_id, state_data, create_time, update_time = row
-
-                state = from_json(state_data) if state_data else {}
-
-                return StoredSession(
-                    id=session_id_val,
-                    app_name=app_name,
-                    user_id=user_id,
-                    state=state,
-                    create_time=create_time,
-                    update_time=update_time,
-                )
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return None
-            raise
-
-    def _update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
-        """Synchronous implementation of update_session_state."""
-        now = datetime.now(UTC)
-        state_json = to_json(state)
-
-        sql = f"""
-        UPDATE {self._session_table}
-        SET state = ?, update_time = ?
-        WHERE app_name = ? AND user_id = ? AND id = ?
-        """
-
-        with self._config.provide_connection() as conn:
-            conn.execute(sql, (state_json, now, app_name, user_id, session_id))
-            conn.commit()
-
-    def _delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
-        """Synchronous implementation of delete_session."""
-        owner_check_sql = f"SELECT 1 FROM {self._session_table} WHERE app_name = ? AND user_id = ? AND id = ?"
-        delete_events_sql = f"DELETE FROM {self._events_table} WHERE app_name = ? AND user_id = ? AND session_id = ?"
-        delete_session_sql = f"DELETE FROM {self._session_table} WHERE app_name = ? AND user_id = ? AND id = ?"
-
-        with self._config.provide_connection() as conn:
-            if conn.execute(owner_check_sql, (app_name, user_id, session_id)).fetchone() is None:
-                return
-            conn.begin()
-            try:
-                conn.execute(delete_events_sql, (app_name, user_id, session_id))
-                conn.commit()
-                conn.begin()
-                conn.execute(delete_session_sql, (app_name, user_id, session_id))
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-
-    def _list_sessions(
-        self,
-        app_name: str,
-        user_id: "str | None" = None,
-        *,
-        order_by: "SessionOrderBy" = "update_time",
-        descending: bool = True,
-        limit: "int | None" = None,
-        offset: "int | None" = None,
-        read: bool = False,
-    ) -> "list[StoredSession]":
-        """Synchronous implementation of list_sessions."""
-        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if page_limit == 0:
-            return []
-
-        sql, params = _session_list_query(
-            self._session_table, app_name, user_id, column, direction, page_limit, page_offset
-        )
-
-        try:
-            with self._provide_replica_connection(primary=not read) as conn:
-                cursor = conn.execute(sql, params)
-                rows = cursor.fetchall()
-
-                return [
-                    StoredSession(
-                        id=row[0],
-                        app_name=row[1],
-                        user_id=row[2],
-                        state=from_json(row[3]) if row[3] else {},
-                        create_time=row[4],
-                        update_time=row[5],
-                    )
-                    for row in rows
-                ]
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return []
-            raise
-
-    def _append_event(self, event_record: StoredEvent) -> None:
-        """Synchronous implementation of append_event."""
-        app_name = event_record["app_name"]
-        user_id = event_record["user_id"]
-        session_id = event_record["session_id"]
-        event_data_str = to_json(event_record["event_data"])
-
-        sql = f"""
-        INSERT INTO {self._events_table}
-        (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
-        SELECT ?, ?, ?, ?, ?, ?, ?
-        WHERE EXISTS (
-            SELECT 1 FROM {self._session_table}
-            WHERE id = ? AND app_name = ? AND user_id = ?
-        )
-        RETURNING 1
-        """
-
-        with self._config.provide_connection() as conn:
-            cursor = conn.execute(
-                sql,
-                (
-                    event_record["id"],
-                    app_name,
-                    user_id,
-                    session_id,
-                    event_record["invocation_id"],
-                    event_record["timestamp"],
-                    event_data_str,
-                    session_id,
-                    app_name,
-                    user_id,
-                ),
-            )
-            inserted = cursor.fetchone()
-            conn.commit()
-            if inserted is None:
-                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
-                raise ValueError(msg)
-
-    def _append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: "dict[str, Any]",
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Synchronous implementation of append_event_and_update_state."""
-        if (event_record["app_name"], event_record["user_id"], event_record["session_id"]) != (
-            app_name,
-            user_id,
-            session_id,
-        ):
-            msg = (
-                f"Event scope ({event_record['app_name']!r}, {event_record['user_id']!r}, "
-                f"{event_record['session_id']!r}) does not match target ({app_name!r}, {user_id!r}, {session_id!r})."
-            )
-            raise ValueError(msg)
-
-        session_state = dict(state)
-        state_json = to_json(session_state)
-        event_data_str = to_json(event_record["event_data"])
-
-        insert_sql = f"""
-        INSERT INTO {self._events_table}
-        (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """
-
-        update_sql = f"""
-        UPDATE {self._session_table}
-        SET state = ?, update_time = ?
-        WHERE app_name = ? AND user_id = ? AND id = ?
-        """
-        select_sql = f"""
-        SELECT id, app_name, user_id, state, create_time, update_time
-        FROM {self._session_table}
-        WHERE app_name = ? AND user_id = ? AND id = ?
-        """
-
-        has_deltas = bool(app_state_delta or user_state_delta)
-        max_attempts = _MAX_STATE_MERGE_ATTEMPTS if has_deltas else 1
-        with self._config.provide_connection() as conn:
-            for _ in range(max_attempts):
-                now = datetime.now(UTC)
-                in_tx = False
-                try:
-                    conn.execute("BEGIN TRANSACTION")
-                    in_tx = True
-                    conn.execute(update_sql, (state_json, now, app_name, user_id, session_id))
-                    row = conn.execute(select_sql, (app_name, user_id, session_id)).fetchone()
-                    if row is None:
-                        _raise_session_not_found(session_id)
-                    assert row is not None
-                    conn.execute(
-                        insert_sql,
-                        (
-                            event_record["id"],
-                            event_record["app_name"],
-                            event_record["user_id"],
-                            event_record["session_id"],
-                            event_record["invocation_id"],
-                            event_record["timestamp"],
-                            event_data_str,
-                        ),
-                    )
-                    merged_app_state: dict[str, Any] | None = None
-                    if app_state_delta:
-                        merged_app_state = self._apply_app_state_delta(conn, app_name, app_state_delta)
-                        if merged_app_state is None:
-                            conn.rollback()
-                            in_tx = False
-                            continue
-                    merged_user_state: dict[str, Any] | None = None
-                    if user_state_delta:
-                        merged_user_state = self._apply_user_state_delta(conn, app_name, user_id, user_state_delta)
-                        if merged_user_state is None:
-                            conn.rollback()
-                            in_tx = False
-                            continue
-                    conn.commit()
-                    in_tx = False
-                    session_id_val, row_app_name, row_user_id, state_data, create_time, update_time = row
-                    stored_session_state = from_json(state_data) if isinstance(state_data, str) else state_data
-                    return StoredSession(
-                        id=session_id_val,
-                        app_name=row_app_name,
-                        user_id=row_user_id,
-                        state=merge_scoped_state(stored_session_state or {}, merged_app_state, merged_user_state),
-                        create_time=create_time,
-                        update_time=update_time,
-                    )
-                except Exception as exc:
-                    if in_tx:
-                        with contextlib.suppress(Exception):
-                            conn.rollback()
-                    if _is_retryable_error(exc, allow_unique_conflict=has_deltas):
-                        continue
-                    raise
-        msg = f"Failed to merge scoped state during append_event_and_update_state after {max_attempts} attempts."
-        raise SerializationConflictError(msg)
 
     def _select_state(self, conn: Any, sql: str, params: "tuple[Any, ...]") -> "dict[str, Any] | None":
         try:
@@ -916,202 +977,6 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
         ).fetchone()
         return merged if updated is not None else None
 
-    def _get_events(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-        *,
-        read: bool = False,
-    ) -> "list[StoredEvent]":
-        """Synchronous implementation of get_events."""
-        if limit == 0:
-            return []
-
-        where_clauses = ["s.app_name = ?", "s.user_id = ?", "s.id = ?"]
-        params: list[Any] = [app_name, user_id, session_id]
-
-        if after_timestamp is not None:
-            where_clauses.append("e.timestamp > ?")
-            params.append(after_timestamp)
-
-        where_clause = " AND ".join(where_clauses)
-        if limit is not None:
-            params.append(limit)
-            order_and_limit = "ORDER BY e.timestamp DESC, e.rowid DESC LIMIT ?"
-        else:
-            order_and_limit = "ORDER BY e.timestamp ASC"
-
-        sql = f"""
-        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
-        FROM {self._events_table} e
-        JOIN {self._session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-        WHERE {where_clause}
-        {order_and_limit}
-        """
-
-        try:
-            with self._provide_replica_connection(primary=not read) as conn:
-                cursor = conn.execute(sql, params)
-                rows = cursor.fetchall()
-                if limit is not None:
-                    rows = list(reversed(rows))
-
-                return [
-                    StoredEvent(
-                        id=row[0],
-                        session_id=row[1],
-                        invocation_id=row[2],
-                        timestamp=row[3],
-                        event_data=from_json(row[4]) if isinstance(row[4], str) else row[4],
-                        app_name=row[5],
-                        user_id=row[6],
-                    )
-                    for row in rows
-                ]
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return []
-            raise
-
-    def _delete_expired_events(self, before: "datetime", app_name: "str | None" = None) -> int:
-        where = "WHERE timestamp < ?"
-        params: tuple[Any, ...] = (before,)
-        if app_name is not None:
-            where += " AND app_name = ?"
-            params = (before, app_name)
-        delete_sql = f"DELETE FROM {self._events_table} {where} RETURNING 1"
-
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.execute(delete_sql, params)
-                count = len(cursor.fetchall())
-                conn.commit()
-                return count
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return 0
-            raise
-
-    def _delete_idle_sessions(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
-        where = "WHERE update_time < ?"
-        params: tuple[Any, ...] = (updated_before,)
-        if app_name is not None:
-            where += " AND app_name = ?"
-            params = (updated_before, app_name)
-        delete_events_sql = f"""
-        DELETE FROM {self._events_table}
-        WHERE session_id IN (SELECT id FROM {self._session_table} {where})
-        """
-        delete_sessions_sql = f"DELETE FROM {self._session_table} {where} RETURNING 1"
-
-        try:
-            with self._config.provide_connection() as conn:
-                conn.execute(delete_events_sql, params)
-                conn.commit()
-                cursor = conn.execute(delete_sessions_sql, params)
-                count = len(cursor.fetchall())
-                conn.commit()
-                return count
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return 0
-            raise
-
-    def _delete_idle_user_states(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
-        where = "WHERE update_time < ?"
-        params: tuple[Any, ...] = (updated_before,)
-        if app_name is not None:
-            where += " AND app_name = ?"
-            params = (updated_before, app_name)
-        delete_sql = f"DELETE FROM {self._user_state_table} {where} RETURNING 1"
-
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.execute(delete_sql, params)
-                count = len(cursor.fetchall())
-                conn.commit()
-                return count
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return 0
-            raise
-
-    def _get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        sql = f"SELECT state FROM {self._app_state_table} WHERE app_name = ?"
-        try:
-            with self._config.provide_connection() as conn:
-                row = conn.execute(sql, (app_name,)).fetchone()
-                if row is None:
-                    return None
-                return cast("dict[str, Any]", from_json(row[0]) if isinstance(row[0], str) else row[0])
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return None
-            raise
-
-    def _get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        sql = f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ?"
-        try:
-            with self._config.provide_connection() as conn:
-                row = conn.execute(sql, (app_name, user_id)).fetchone()
-                if row is None:
-                    return None
-                return cast("dict[str, Any]", from_json(row[0]) if isinstance(row[0], str) else row[0])
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return None
-            raise
-
-    def _upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
-        now = datetime.now(UTC)
-        sql = f"""
-        INSERT INTO {self._app_state_table} (app_name, state, update_time)
-        VALUES (?, ?, ?)
-        ON CONFLICT(app_name) DO UPDATE SET
-            state = excluded.state,
-            update_time = excluded.update_time
-        """
-        with self._config.provide_connection() as conn:
-            conn.execute(sql, (app_name, to_json(state), now))
-            conn.commit()
-
-    def _upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-        now = datetime.now(UTC)
-        sql = f"""
-        INSERT INTO {self._user_state_table} (app_name, user_id, state, update_time)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(app_name, user_id) DO UPDATE SET
-            state = excluded.state,
-            update_time = excluded.update_time
-        """
-        with self._config.provide_connection() as conn:
-            conn.execute(sql, (app_name, user_id, to_json(state), now))
-            conn.commit()
-
-    def _get_metadata(self, key: str) -> "str | None":
-        sql = f"SELECT value FROM {self._metadata_table} WHERE key = ?"
-        try:
-            with self._config.provide_connection() as conn:
-                row = conn.execute(sql, (key,)).fetchone()
-                return row[0] if row is not None else None
-        except Exception as e:
-            if DUCKDB_TABLE_NOT_FOUND_ERROR in str(e):
-                return None
-            raise
-
-    def _set_metadata(self, key: str, value: str) -> None:
-        sql = f"""
-        INSERT INTO {self._metadata_table} (key, value)
-        VALUES (?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        """
-        with self._config.provide_connection() as conn:
-            conn.execute(sql, (key, value))
-            conn.commit()
-
 
 class DuckDBADKMemoryStore(BaseSyncADKMemoryStore["DuckDBConfig"]):
     """DuckDB ADK memory store using synchronous DuckDB driver with async wrappers.
@@ -1152,14 +1017,77 @@ class DuckDBADKMemoryStore(BaseSyncADKMemoryStore["DuckDBConfig"]):
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        ddl = self._memory_table_ddl()
+        with self._config.provide_connection() as conn:
+            conn.execute(ddl)
+            if self._use_fts:
+                self._create_fts_index(conn)
 
     def insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
         """Bulk insert memory entries with deduplication.
 
         After successful inserts, refreshes the FTS index if FTS is enabled.
         """
-        return self._insert_memory_entries(entries, owner_id)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        if not entries:
+            return 0
+
+        inserted_count = 0
+        if self._owner_id_column_name:
+            sql = f"""
+            INSERT INTO {self._memory_table} (
+                id, session_id, app_name, user_id, scope, event_id, author,
+                {self._owner_id_column_name}, timestamp, content_json,
+                content_text, metadata_json, inserted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING RETURNING 1
+            """
+        else:
+            sql = f"""
+            INSERT INTO {self._memory_table} (
+                id, session_id, app_name, user_id, scope, event_id, author,
+                timestamp, content_json, content_text, metadata_json, inserted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING RETURNING 1
+            """
+
+        owner_value = (owner_id,) if self._owner_id_column_name else ()
+        with self._config.provide_connection() as conn:
+            conn.begin()
+            try:
+                for entry in entries:
+                    scope_value = entry.get("scope", "user")
+                    metadata_json = entry.get("metadata_json")
+                    params = (
+                        entry["id"],
+                        entry["session_id"],
+                        entry["app_name"],
+                        entry["user_id"],
+                        scope_value,
+                        entry["event_id"],
+                        entry.get("author"),
+                        *owner_value,
+                        entry["timestamp"],
+                        to_json(entry["content_json"]),
+                        entry["content_text"],
+                        to_json(metadata_json) if metadata_json is not None else None,
+                        entry["inserted_at"],
+                    )
+                    result = conn.execute(sql, params)
+                    inserted_count += len(result.fetchall())
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+
+            if self._use_fts and inserted_count > 0:
+                self._refresh_fts_index(conn)
+
+        return inserted_count
 
     def search_entries(
         self,
@@ -1178,15 +1106,114 @@ class DuckDBADKMemoryStore(BaseSyncADKMemoryStore["DuckDBConfig"]):
         if embedding is not None:
             msg = "DuckDB ADK memory store does not support embedding-based search."
             raise NotImplementedError(msg)
-        return self._search_entries(query, app_name, user_id, limit, scope_filter, read=True)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        if not query or not query.strip():
+            return []
+
+        limit_value = limit if limit is not None else self._max_results
+        use_fts = self._use_fts
+        rows: list[Any] | None = None
+        columns: list[str] = []
+
+        with self._provide_replica_connection(primary=False) as conn:
+            if use_fts and not self._ensure_fts_extension(conn):
+                use_fts = False
+
+            if use_fts:
+                fts_macro = self._fts_schema_name()
+                where_scope, scope_params = _build_duckdb_scope_where(app_name, user_id, scope_filter, prefix="m")
+                fts_sql = f"""
+            SELECT m.*
+            FROM {self._memory_table} m
+            JOIN (
+                SELECT id, {fts_macro}.match_bm25(id, ?, fields := 'content_text') AS score
+                FROM {self._memory_table}
+                WHERE app_name = ?
+            ) fts ON m.id = fts.id
+            WHERE {where_scope} AND fts.score IS NOT NULL
+            ORDER BY fts.score DESC
+            LIMIT ?
+            """
+                fts_params = (query, app_name, *scope_params, limit_value)
+                try:
+                    rows = cast("list[Any]", conn.execute(fts_sql, fts_params).fetchall())
+                    columns = [col[0] for col in conn.description or []]
+                except Exception as exc:
+                    logger.warning("FTS search failed; falling back to simple search: %s", exc)
+
+            if rows is None:
+                where_scope, scope_params = _build_duckdb_scope_where(app_name, user_id, scope_filter)
+                sql = f"""
+            SELECT * FROM {self._memory_table}
+            WHERE {where_scope} AND content_text ILIKE ? ESCAPE '!'
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """
+                escaped_query = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                params = (*scope_params, f"%{escaped_query}%", limit_value)
+                try:
+                    rows = cast("list[Any]", conn.execute(sql, params).fetchall())
+                    columns = [col[0] for col in conn.description or []]
+                except Exception as exc:
+                    if DUCKDB_TABLE_NOT_FOUND_ERROR in str(exc):
+                        return []
+                    raise
+
+        records: list[StoredMemory] = []
+        for row in rows:
+            record = cast("StoredMemory", dict(zip(columns, row, strict=False)))
+            content_value = record["content_json"]
+            if isinstance(content_value, (str, bytes)):
+                record["content_json"] = from_json(content_value)
+            metadata_value = record.get("metadata_json")
+            if isinstance(metadata_value, (str, bytes)):
+                record["metadata_json"] = from_json(metadata_value)
+            record["embedding"] = None
+            records.append(record)
+        return records
 
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries for a specific session, owned by an app and user."""
-        return self._delete_entries_by_session(session_id, app_name=app_name, user_id=user_id)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        sql = f"DELETE FROM {self._memory_table} WHERE session_id = ? AND app_name = ? AND user_id = ? RETURNING 1"
+        with self._config.provide_connection() as conn:
+            result = conn.execute(sql, (session_id, app_name, user_id))
+            deleted_count = len(result.fetchall())
+            conn.commit()
+            if self._use_fts and deleted_count > 0:
+                self._refresh_fts_index(conn)
+            return deleted_count
 
     def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
         """Delete memory entries older than specified days."""
-        return self._delete_entries_older_than(days, app_name, scope)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        clauses = ["inserted_at < (CURRENT_TIMESTAMP - (? * INTERVAL '1 day'))"]
+        params: list[Any] = [days]
+        if app_name is not None:
+            clauses.append("app_name = ?")
+            params.append(app_name)
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope)
+
+        where_sql = " AND ".join(clauses)
+        sql = f"DELETE FROM {self._memory_table} WHERE {where_sql} RETURNING 1"
+        with self._config.provide_connection() as conn:
+            result = conn.execute(sql, tuple(params))
+            deleted_count = len(result.fetchall())
+            conn.commit()
+            if self._use_fts and deleted_count > 0:
+                self._refresh_fts_index(conn)
+            return deleted_count
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing DuckDB memory companion indexes and FTS schema without committing."""
@@ -1331,222 +1358,6 @@ class DuckDBADKMemoryStore(BaseSyncADKMemoryStore["DuckDBConfig"]):
     def _drop_memory_table_sql(self) -> "list[str]":
         """Get DuckDB DROP TABLE SQL statements."""
         return [f"DROP TABLE IF EXISTS {self._memory_table}"]
-
-    def _create_tables(self) -> None:
-        """Synchronous implementation of create_tables."""
-        if not self._enabled:
-            return
-
-        ddl = self._memory_table_ddl()
-        with self._config.provide_connection() as conn:
-            conn.execute(ddl)
-            if self._use_fts:
-                self._create_fts_index(conn)
-
-    def _insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
-        """Synchronous implementation of insert_memory_entries."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        if not entries:
-            return 0
-
-        inserted_count = 0
-        if self._owner_id_column_name:
-            sql = f"""
-            INSERT INTO {self._memory_table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                {self._owner_id_column_name}, timestamp, content_json,
-                content_text, metadata_json, inserted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT DO NOTHING RETURNING 1
-            """
-        else:
-            sql = f"""
-            INSERT INTO {self._memory_table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, content_json, content_text, metadata_json, inserted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT DO NOTHING RETURNING 1
-            """
-
-        with self._config.provide_connection() as conn:
-            conn.begin()
-            try:
-                for entry in entries:
-                    params: tuple[Any, ...]
-                    scope_value = entry.get("scope", "user")
-                    metadata_json = entry.get("metadata_json")
-                    if self._owner_id_column_name:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            scope_value,
-                            entry["event_id"],
-                            entry.get("author"),
-                            owner_id,
-                            entry["timestamp"],
-                            to_json(entry["content_json"]),
-                            entry["content_text"],
-                            to_json(metadata_json) if metadata_json is not None else None,
-                            entry["inserted_at"],
-                        )
-                    else:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            scope_value,
-                            entry["event_id"],
-                            entry.get("author"),
-                            entry["timestamp"],
-                            to_json(entry["content_json"]),
-                            entry["content_text"],
-                            to_json(metadata_json) if metadata_json is not None else None,
-                            entry["inserted_at"],
-                        )
-                    result = conn.execute(sql, params)
-                    inserted_count += len(result.fetchall())
-                conn.commit()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                raise
-
-            if self._use_fts and inserted_count > 0:
-                self._refresh_fts_index(conn)
-
-        return inserted_count
-
-    def _search_entries(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: "int | None" = None,
-        scope_filter: Literal["all", "user", "app"] = "all",
-        *,
-        read: bool = False,
-    ) -> "list[StoredMemory]":
-        """Synchronous implementation of search_entries."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        if not query or not query.strip():
-            return []
-
-        limit_value = limit if limit is not None else self._max_results
-        use_fts = self._use_fts
-        rows: list[Any] | None = None
-        columns: list[str] = []
-
-        with self._provide_replica_connection(primary=not read) as conn:
-            if use_fts and not self._ensure_fts_extension(conn):
-                use_fts = False
-
-            if use_fts:
-                fts_macro = self._fts_schema_name()
-                where_scope, scope_params = _build_duckdb_scope_where(app_name, user_id, scope_filter, prefix="m")
-                fts_sql = f"""
-            SELECT m.*
-            FROM {self._memory_table} m
-            JOIN (
-                SELECT id, {fts_macro}.match_bm25(id, ?, fields := 'content_text') AS score
-                FROM {self._memory_table}
-                WHERE app_name = ?
-            ) fts ON m.id = fts.id
-            WHERE {where_scope} AND fts.score IS NOT NULL
-            ORDER BY fts.score DESC
-            LIMIT ?
-            """
-                fts_params = (query, app_name, *scope_params, limit_value)
-                try:
-                    rows = cast("list[Any]", conn.execute(fts_sql, fts_params).fetchall())
-                    columns = [col[0] for col in conn.description or []]
-                except Exception as exc:
-                    logger.warning("FTS search failed; falling back to simple search: %s", exc)
-
-            if rows is None:
-                where_scope, scope_params = _build_duckdb_scope_where(app_name, user_id, scope_filter)
-                sql = f"""
-            SELECT * FROM {self._memory_table}
-            WHERE {where_scope} AND content_text ILIKE ?
-            ORDER BY timestamp DESC
-            LIMIT ?
-            """
-                params = (*scope_params, f"%{query}%", limit_value)
-                try:
-                    rows = cast("list[Any]", conn.execute(sql, params).fetchall())
-                    columns = [col[0] for col in conn.description or []]
-                except Exception as exc:
-                    if DUCKDB_TABLE_NOT_FOUND_ERROR in str(exc):
-                        return []
-                    raise
-
-        records: list[StoredMemory] = []
-        for row in rows:
-            record = cast("StoredMemory", dict(zip(columns, row, strict=False)))
-            content_value = record["content_json"]
-            if isinstance(content_value, (str, bytes)):
-                record["content_json"] = from_json(content_value)
-            metadata_value = record.get("metadata_json")
-            if isinstance(metadata_value, (str, bytes)):
-                record["metadata_json"] = from_json(metadata_value)
-            record["embedding"] = None
-            records.append(record)
-        return records
-
-    def _delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
-        """Synchronous implementation of delete_entries_by_session."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        clauses = ["session_id = ?"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = ?")
-        params.append(app_name)
-        clauses.append("user_id = ?")
-        params.append(user_id)
-        where_sql = " AND ".join(clauses)
-        sql = f"DELETE FROM {self._memory_table} WHERE {where_sql} RETURNING 1"
-        with self._config.provide_connection() as conn:
-            result = conn.execute(sql, tuple(params))
-            deleted_count = len(result.fetchall())
-            conn.commit()
-            if self._use_fts and deleted_count > 0:
-                self._refresh_fts_index(conn)
-            return deleted_count
-
-    def _delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
-        """Synchronous implementation of delete_entries_older_than."""
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        clauses = ["inserted_at < (CURRENT_TIMESTAMP - (? * INTERVAL '1 day'))"]
-        params: list[Any] = [days]
-        if app_name is not None:
-            clauses.append("app_name = ?")
-            params.append(app_name)
-        if scope is not None:
-            clauses.append("scope = ?")
-            params.append(scope)
-
-        where_sql = " AND ".join(clauses)
-        sql = f"DELETE FROM {self._memory_table} WHERE {where_sql} RETURNING 1"
-        with self._config.provide_connection() as conn:
-            result = conn.execute(sql, tuple(params))
-            deleted_count = len(result.fetchall())
-            conn.commit()
-            if self._use_fts and deleted_count > 0:
-                self._refresh_fts_index(conn)
-            return deleted_count
 
 
 def _raise_session_not_found(session_id: str) -> None:

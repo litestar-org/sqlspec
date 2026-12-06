@@ -202,7 +202,6 @@ class Pg8000Driver(SyncDriverAdapterBase):
 
         statement_count = len(statements)
         successful_count = 0
-        last_cursor = cursor
         runtime = self._observability
         has_observers = runtime is not None and runtime.has_statement_observers
         validator = self.statement_config.parameter_validator
@@ -234,7 +233,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
 
         self._pending_statement_profile = None
         return self.create_execution_result(
-            last_cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
+            cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
         )
 
     def dispatch_special_handling(self, cursor: Any, statement: "SQL") -> "SQLResult | None":
@@ -515,7 +514,6 @@ class Pg8000Driver(SyncDriverAdapterBase):
 def _raise_driver_error(exc: BaseException, action: str) -> NoReturn:
     mapped = create_mapped_exception(exc)
     if type(mapped) is not SQLSpecError:
-        mapped.__cause__ = exc
         raise mapped from exc
     msg = f"Failed to {action}: {exc}"
     error = SQLSpecError(msg)

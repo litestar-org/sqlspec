@@ -707,9 +707,7 @@ def execute_cache_hit(
             if column_types:
                 result.set_metadata("column_types", column_types)
     except PG8000_DRIVER_ERRORS as exc:
-        mapped_error = create_mapped_exception(exc)
-        mapped_error.__cause__ = exc
-        raise mapped_error from exc
+        raise create_mapped_exception(exc) from exc
     else:
         return result
     finally:

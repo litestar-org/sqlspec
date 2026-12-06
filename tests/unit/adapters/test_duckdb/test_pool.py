@@ -445,22 +445,6 @@ def test_secret_creation_failure_raises_when_required(monkeypatch: pytest.Monkey
 pytest.importorskip("duckdb", reason="DuckDB adapter requires duckdb package")
 
 
-def test_pool_memory_leak_pool_has_no_connection_times_attribute() -> None:
-    pool = DuckDBConnectionPool({"database": ":memory:"})
-    assert not hasattr(pool, "_connection_times")
-
-
-def test_pool_memory_leak_pool_has_no_created_connections_attribute() -> None:
-    pool = DuckDBConnectionPool({"database": ":memory:"})
-    assert not hasattr(pool, "_created_connections")
-
-
-def test_pool_memory_leak_pool_slots_do_not_contain_removed_attrs() -> None:
-    slots = DuckDBConnectionPool.__slots__
-    assert "_connection_times" not in slots
-    assert "_created_connections" not in slots
-
-
 def test_pool_memory_leak_pool_creates_connection_after_attribute_removal() -> None:
     pool = DuckDBConnectionPool({"database": ":memory:"})
     try:

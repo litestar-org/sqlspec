@@ -588,30 +588,45 @@ class AiosqliteConnectionPool:
             await self._retire_connection(connection, reason="unhealthy")
             return
         if self._reset_session_on_release:
-            reset_error: Exception | None = None
+            reset_error: BaseException | None = None
             try:
                 await self._reset_connection(connection.connection)
-            except Exception as e:
+            except BaseException as e:
                 reset_error = e
             if reset_error is not None:
-                log_with_context(
-                    logger,
-                    logging.DEBUG,
-                    "pool.connection.reset.error",
-                    adapter=_ADAPTER_NAME,
-                    pool_id=self._pool_id,
-                    connection_id=connection.id,
-                    error_type=type(reset_error).__name__,
-                )
+                if isinstance(reset_error, Exception):
+                    log_with_context(
+                        logger,
+                        logging.DEBUG,
+                        "pool.connection.reset.error",
+                        adapter=_ADAPTER_NAME,
+                        pool_id=self._pool_id,
+                        connection_id=connection.id,
+                        error_type=type(reset_error).__name__,
+                    )
                 connection.mark_unhealthy()
                 await self._retire_connection(connection, reason="reset_failed")
+                if not isinstance(reset_error, Exception):
+                    raise reset_error
                 return
+        if (
+            self._closed_event.is_set()
+            or connection.id not in self._connection_registry
+            or connection.is_closed
+            or not connection.is_healthy
+        ):
+            await self._retire_connection(connection)
+            return
         connection.idle_since = time.time()
-        self._queue.put_nowait(connection)
+        queue_full = False
+        try:
+            self._queue.put_nowait(connection)
+        except asyncio.QueueFull:
+            queue_full = True
+        if queue_full:
+            await self._retire_connection(connection)
 
     async def _reset_connection(self, raw_connection: "AiosqliteConnection") -> None:
-        if not self._reset_session_on_release:
-            return
         runtime_pragmas = self._runtime_setup.get("pragmas", ()) if self._runtime_setup is not None else ()
         await _reset_session_state(
             raw_connection,

@@ -1,6 +1,5 @@
 """Unit tests for BigQuery core performance helpers."""
 
-import importlib
 from collections.abc import ItemsView, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -419,11 +418,6 @@ def test_stream_source_converts_rows_without_items_copying() -> None:
     source.start()
 
     assert source.fetch_chunk() == [{"value": 1}]
-
-
-def test_bigquery_type_converter_module_is_gone() -> None:
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("sqlspec.adapters.bigquery.type_converter")
 
 
 class _RecordingInteractiveConnection:

@@ -23,7 +23,7 @@ from adbc_driver_bigquery import DatabaseOptions
 from adbc_driver_manager import AdbcStatusCode
 from adbc_driver_manager import OperationalError as AdbcOperationalError
 
-from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver, AdbcDriverFeatures
+from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver
 from sqlspec.adapters.adbc._typing import AdbcSessionContext
 from sqlspec.adapters.adbc.config import AdbcConnectionParams
 from sqlspec.adapters.adbc.core import (
@@ -1376,8 +1376,6 @@ def test_snowflake_lowercase_default() -> None:
 
 def test_driver_features_have_no_legacy_aliases() -> None:
     """AdbcDriverFeatures declares only the enable_* keys, and legacy alias keys are not translated."""
-    assert "strict_type_coercion" not in AdbcDriverFeatures.__annotations__
-    assert "arrow_extension_types" not in AdbcDriverFeatures.__annotations__
     config = AdbcConfig(
         connection_config={"driver_name": "sqlite"},
         driver_features={"enable_strict_type_coercion": True, "enable_arrow_extension_types": False},

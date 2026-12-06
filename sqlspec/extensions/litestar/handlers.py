@@ -459,17 +459,10 @@ def db_session_provider_maker(
                 publish_request_session(config, existing, manual=commit_mode == "manual")
                 yield cast("DriverT", existing)  # pyright: ignore
                 return
-            session = build_db_session(config, connection_obj, commit_mode)
-            set_sqlspec_scope_state(scope, session_scope_key, session)
-            set_sqlspec_scope_state(scope, f"{connection_dependency_key}_session", session)
-            publish_request_session(config, session, manual=commit_mode == "manual")
-            runtime = session.observability
-            if not runtime.is_idle:
-                await runtime.emit_session_start_async(session)
-            yield cast("DriverT", session)  # pyright: ignore
-            return
         session = build_db_session(config, connection_obj, commit_mode)
         if scope is not None:
+            if session_scope_key is not None:
+                set_sqlspec_scope_state(scope, session_scope_key, session)
             set_sqlspec_scope_state(scope, f"{connection_dependency_key}_session", session)
         publish_request_session(config, session, manual=commit_mode == "manual")
         runtime = session.observability
@@ -494,12 +487,8 @@ def db_session_provider_maker(
 
     provide_session.__signature__ = provider_signature  # type: ignore[attr-defined]
 
-    if provide_session.__annotations__ is None:
-        provide_session.__annotations__ = {}
-
     provide_session.__annotations__["scope"] = Scope
     provide_session.__annotations__[connection_dependency_key] = injected_conn_annotation
-    provide_session.__annotations__["scope"] = Scope
     provide_session.__annotations__["return"] = AsyncGenerator[config.driver_type, None]  # type: ignore[name-defined]
 
     return provide_session

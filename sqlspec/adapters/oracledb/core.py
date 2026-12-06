@@ -343,7 +343,6 @@ ORA_INTEGRITY_RANGE_START = 2200
 ORA_INTEGRITY_RANGE_END = 2300
 ORA_PARSING_RANGE_START = 900
 ORA_PARSING_RANGE_END = 1000
-ORA_TABLESPACE_FULL = 1652
 
 _ERROR_CODE_MAPPING: "dict[int, tuple[type[SQLSpecError], str]]" = {
     372: (ReadOnlyTransactionError, "file is read-only"),
@@ -501,35 +500,6 @@ _ORACLE_TIME_ZONE_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Za-z0-9_+\-/:]{
 _ORACLE_NLS_KEY_PATTERN: "re.Pattern[str]" = re.compile(r"\ANLS_[A-Z0-9_]{1,60}\Z")
 _ORACLE_TEXT_TOKEN_PATTERN: "re.Pattern[str]" = re.compile(r"[A-Za-z0-9_]+")
 _ORACLE_TEXT_OPERATORS: Final[frozenset[str]] = frozenset({"ACCUM", "AND", "OR", "NEAR"})
-_ORACLE_TEXT_RESERVED_OPERATORS: "frozenset[str]" = frozenset({
-    "ABOUT",
-    "ACCUM",
-    "AND",
-    "BT",
-    "DEFINEMERGE",
-    "DEFINESCORE",
-    "EQUIV",
-    "FUZZY",
-    "HASPATH",
-    "INPATH",
-    "MDATA",
-    "MINUS",
-    "NEAR",
-    "NOT",
-    "NT",
-    "OR",
-    "PT",
-    "RT",
-    "SOUNDEX",
-    "SQE",
-    "STEM",
-    "SYN",
-    "TR",
-    "TRSYN",
-    "WEIGHT",
-    "WILDCARD",
-    "WITHIN",
-})
 
 
 _MAX_TCP_PORT: int = 65535
@@ -1578,33 +1548,7 @@ def format_table_identifier(table: str) -> str:
     if not cleaned:
         msg = "Oracle table identifier must not be empty"
         raise ImproperConfigurationError(msg)
-    parts: list[str] = []
-    buf: list[str] = []
-    in_quotes = False
-    idx = 0
-    length = len(cleaned)
-    while idx < length:
-        ch = cleaned[idx]
-        if ch == '"':
-            if in_quotes and idx + 1 < length and cleaned[idx + 1] == '"':
-                buf.append('""')
-                idx += 2
-                continue
-            in_quotes = not in_quotes
-            buf.append(ch)
-            idx += 1
-            continue
-        if ch == "." and not in_quotes:
-            parts.append("".join(buf))
-            buf.clear()
-            idx += 1
-            continue
-        buf.append(ch)
-        idx += 1
-    if in_quotes:
-        msg = f"Invalid Oracle table identifier: {table!r}"
-        raise ImproperConfigurationError(msg)
-    parts.append("".join(buf))
+    parts = _split_dotted_identifier(cleaned)
     if not parts or len(parts) > _QUALIFIED_TABLE_PARTS:
         msg = f"Invalid Oracle table identifier: {table!r}"
         raise ImproperConfigurationError(msg)
@@ -4117,6 +4061,37 @@ def _chained_output_handler(inner: Any, fallback: "Any | None", cursor: Any, met
     return None
 
 
+def _split_dotted_identifier(cleaned: str) -> "list[str] | None":
+    """Split an identifier on dots outside double quotes, or return None for an unclosed quote."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        ch = cleaned[idx]
+        if ch == '"':
+            if in_quotes and idx + 1 < length and cleaned[idx + 1] == '"':
+                buf.append('""')
+                idx += 2
+                continue
+            in_quotes = not in_quotes
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == "." and not in_quotes:
+            parts.append("".join(buf))
+            buf.clear()
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    if in_quotes:
+        return None
+    parts.append("".join(buf))
+    return parts
+
+
 def _format_identifier_part(raw_part: str, *, full_identifier: str) -> str:
     cleaned = raw_part.strip()
     if not cleaned:
@@ -4735,33 +4710,10 @@ def _split_oracle_dbms_cloud_table(table: str) -> "tuple[str | None, str]":
     if not cleaned:
         msg = "Table name must not be empty"
         raise SQLSpecError(msg)
-    parts: list[str] = []
-    buf: list[str] = []
-    in_quotes = False
-    idx = 0
-    length = len(cleaned)
-    while idx < length:
-        ch = cleaned[idx]
-        if ch == '"':
-            if in_quotes and idx + 1 < length and cleaned[idx + 1] == '"':
-                buf.append('""')
-                idx += 2
-                continue
-            in_quotes = not in_quotes
-            buf.append(ch)
-            idx += 1
-            continue
-        if ch == "." and not in_quotes:
-            parts.append("".join(buf))
-            buf.clear()
-            idx += 1
-            continue
-        buf.append(ch)
-        idx += 1
-    if in_quotes:
+    parts = _split_dotted_identifier(cleaned)
+    if parts is None:
         msg = f"Invalid Oracle table identifier: {table!r}"
         raise SQLSpecError(msg)
-    parts.append("".join(buf))
     if len(parts) == 1:
         return None, _normalize_oracle_dbms_cloud_part(parts[0], full_identifier=table)
     if len(parts) == _QUALIFIED_TABLE_PARTS:

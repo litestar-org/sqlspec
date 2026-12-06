@@ -25,29 +25,19 @@ from sqlspec.driver import ExecutionResult
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations import MigrationLoadError
 from sqlspec.migrations._backup import create_backup, restore_backup
-from sqlspec.migrations.base import (
-    AppliedMigrationRecord,
-    BaseMigrationCommands,
-    BaseMigrationTracker,
-    LoadedMigrationMetadata,
-)
-from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
+from sqlspec.migrations.base import AppliedMigrationRecord, BaseMigrationTracker, LoadedMigrationMetadata
+from sqlspec.migrations.commands import SyncMigrationCommands
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.migrations.fix import MigrationFixer, MigrationRename
-from sqlspec.migrations.loaders import PythonFileLoader, SQLFileLoader, find_project_root
-from sqlspec.migrations.runner import AsyncMigrationRunner, SyncMigrationRunner
+from sqlspec.migrations.fix import MigrationFixer
+from sqlspec.migrations.loaders import PythonFileLoader, find_project_root
+from sqlspec.migrations.runner import SyncMigrationRunner
 from sqlspec.migrations.schema import SchemaTarget, ensure_schema_async, ensure_schema_sync
 from sqlspec.migrations.squash import MigrationSquasher, SquashPlan
 from sqlspec.migrations.templates import build_template_settings
-from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
+from sqlspec.migrations.tracker import SyncMigrationTracker
 from sqlspec.migrations.utils import create_migration_file
 from sqlspec.migrations.validation import validate_squash_idempotency, validate_squash_range
-from sqlspec.migrations.version import (
-    MigrationVersion,
-    extract_migration_version,
-    generate_conversion_map,
-    parse_version,
-)
+from sqlspec.migrations.version import extract_migration_version, parse_version
 
 
 @pytest.fixture
@@ -1088,22 +1078,6 @@ def test_fixer_rollback_deletes_backup_and_create_backup_avoids_same_second_coll
     fixer.rollback()
     assert not backup_path.exists()
     assert fixer.backup_path is None
-
-
-def test_dataclasses_and_exports_hygiene() -> None:
-    """Verify MigrationVersion and MigrationRename use slots."""
-    assert hasattr(MigrationVersion, "__slots__")
-    assert hasattr(MigrationRename, "__slots__")
-    _ = (
-        AsyncMigrationCommands,
-        AsyncMigrationRunner,
-        AsyncMigrationTracker,
-        BaseMigrationCommands,
-        BaseMigrationTracker,
-        MigrationContext,
-        SQLFileLoader,
-        generate_conversion_map,
-    )
 
 
 def test_find_project_root_stops_before_foreign_uid_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

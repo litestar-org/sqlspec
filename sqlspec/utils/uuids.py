@@ -237,7 +237,7 @@ def nanoid() -> str:
             UserWarning,
             stacklevel=2,
         )
-        return _nanoid_impl()
+        return _stdlib_uuid4().hex
     return cast("str", module.generate())
 
 
@@ -257,7 +257,3 @@ def _get_fastnanoid_mod() -> "Any | None":
     if _fastnanoid_mod is not None and module_available("fastnanoid"):
         return _fastnanoid_mod
     return import_optional("fastnanoid") if module_available("fastnanoid") else None
-
-
-def _nanoid_impl() -> str:
-    return _stdlib_uuid4().hex

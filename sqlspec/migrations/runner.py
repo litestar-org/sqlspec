@@ -1024,33 +1024,9 @@ class SyncMigrationRunner(BaseMigrationRunner):
         Returns:
             Tuple of (sql_content, execution_time_ms).
         """
-        self.set_driver(driver)
-        upgrade_sql_list = self._migration_sql(migration, "up")
-        if upgrade_sql_list is None:
-            self._log_migration_missing(driver, migration, "upgrade", "migration.apply")
-            return None, 0
-
-        use_transaction = self._resolve_use_transaction(migration, use_transaction)
-        span = self._begin_migration_span(driver, migration, "upgrade", "migration.apply", use_transaction)
-
-        start_time = time.perf_counter()
-        execution_time = 0
-
-        try:
-            execution_time = self._execute_migration_sql(
-                driver,
-                upgrade_sql_list,
-                migration=migration,
-                use_transaction=use_transaction,
-                on_success=on_success,
-                start_time=start_time,
-            )
-        except Exception as exc:
-            self._finish_migration_span_error(span, driver, migration, "upgrade", "migration.apply", start_time, exc)
-            raise
-
-        self._finish_migration_span_success(span, driver, migration, "upgrade", "migration.apply", execution_time)
-        return None, execution_time
+        return self._execute_migration_step(
+            driver, migration, "up", "upgrade", "migration.apply", use_transaction, on_success
+        )
 
     def execute_downgrade(
         self,
@@ -1071,35 +1047,9 @@ class SyncMigrationRunner(BaseMigrationRunner):
         Returns:
             Tuple of (sql_content, execution_time_ms).
         """
-        self.set_driver(driver)
-        downgrade_sql_list = self._migration_sql(migration, "down")
-        if downgrade_sql_list is None:
-            self._log_migration_missing(driver, migration, "downgrade", "migration.rollback")
-            return None, 0
-
-        use_transaction = self._resolve_use_transaction(migration, use_transaction)
-        span = self._begin_migration_span(driver, migration, "downgrade", "migration.rollback", use_transaction)
-
-        start_time = time.perf_counter()
-        execution_time = 0
-
-        try:
-            execution_time = self._execute_migration_sql(
-                driver,
-                downgrade_sql_list,
-                migration=migration,
-                use_transaction=use_transaction,
-                on_success=on_success,
-                start_time=start_time,
-            )
-        except Exception as exc:
-            self._finish_migration_span_error(
-                span, driver, migration, "downgrade", "migration.rollback", start_time, exc
-            )
-            raise
-
-        self._finish_migration_span_success(span, driver, migration, "downgrade", "migration.rollback", execution_time)
-        return None, execution_time
+        return self._execute_migration_step(
+            driver, migration, "down", "downgrade", "migration.rollback", use_transaction, on_success
+        )
 
     def execute_reconciliation(
         self, driver: "SyncDriverAdapterBase", descriptor: "ExtensionReconcilerDescriptor"
@@ -1311,6 +1261,45 @@ class SyncMigrationRunner(BaseMigrationRunner):
             span, driver, reconcile_meta, "reconcile", "migration.reconcile", execution_time
         )
         return execution_time
+
+    def _execute_migration_step(
+        self,
+        driver: "SyncDriverAdapterBase",
+        migration: "LoadedMigrationMetadata",
+        direction: str,
+        operation: str,
+        event: str,
+        use_transaction: "bool | None",
+        on_success: "Callable[[int], None] | None",
+    ) -> "tuple[str | None, int]":
+        """Load one direction of a migration, execute it, and report its span and log events."""
+        self.set_driver(driver)
+        sql_list = self._migration_sql(migration, direction)
+        if sql_list is None:
+            self._log_migration_missing(driver, migration, operation, event)
+            return None, 0
+
+        use_transaction = self._resolve_use_transaction(migration, use_transaction)
+        span = self._begin_migration_span(driver, migration, operation, event, use_transaction)
+
+        start_time = time.perf_counter()
+        execution_time = 0
+
+        try:
+            execution_time = self._execute_migration_sql(
+                driver,
+                sql_list,
+                migration=migration,
+                use_transaction=use_transaction,
+                on_success=on_success,
+                start_time=start_time,
+            )
+        except Exception as exc:
+            self._finish_migration_span_error(span, driver, migration, operation, event, start_time, exc)
+            raise
+
+        self._finish_migration_span_success(span, driver, migration, operation, event, execution_time)
+        return None, execution_time
 
     def _execute_migration_sql(
         self,
@@ -1546,33 +1535,9 @@ class AsyncMigrationRunner(BaseMigrationRunner):
         Returns:
             Tuple of (sql_content, execution_time_ms).
         """
-        self.set_driver(driver)
-        upgrade_sql_list = await self._migration_sql(migration, "up")
-        if upgrade_sql_list is None:
-            self._log_migration_missing(driver, migration, "upgrade", "migration.apply")
-            return None, 0
-
-        use_transaction = self._resolve_use_transaction(migration, use_transaction)
-        span = self._begin_migration_span(driver, migration, "upgrade", "migration.apply", use_transaction)
-
-        start_time = time.perf_counter()
-        execution_time = 0
-
-        try:
-            execution_time = await self._execute_migration_sql(
-                driver,
-                upgrade_sql_list,
-                migration=migration,
-                use_transaction=use_transaction,
-                on_success=on_success,
-                start_time=start_time,
-            )
-        except Exception as exc:
-            self._finish_migration_span_error(span, driver, migration, "upgrade", "migration.apply", start_time, exc)
-            raise
-
-        self._finish_migration_span_success(span, driver, migration, "upgrade", "migration.apply", execution_time)
-        return None, execution_time
+        return await self._execute_migration_step(
+            driver, migration, "up", "upgrade", "migration.apply", use_transaction, on_success
+        )
 
     async def execute_downgrade(
         self,
@@ -1593,35 +1558,9 @@ class AsyncMigrationRunner(BaseMigrationRunner):
         Returns:
             Tuple of (sql_content, execution_time_ms).
         """
-        self.set_driver(driver)
-        downgrade_sql_list = await self._migration_sql(migration, "down")
-        if downgrade_sql_list is None:
-            self._log_migration_missing(driver, migration, "downgrade", "migration.rollback")
-            return None, 0
-
-        use_transaction = self._resolve_use_transaction(migration, use_transaction)
-        span = self._begin_migration_span(driver, migration, "downgrade", "migration.rollback", use_transaction)
-
-        start_time = time.perf_counter()
-        execution_time = 0
-
-        try:
-            execution_time = await self._execute_migration_sql(
-                driver,
-                downgrade_sql_list,
-                migration=migration,
-                use_transaction=use_transaction,
-                on_success=on_success,
-                start_time=start_time,
-            )
-        except Exception as exc:
-            self._finish_migration_span_error(
-                span, driver, migration, "downgrade", "migration.rollback", start_time, exc
-            )
-            raise
-
-        self._finish_migration_span_success(span, driver, migration, "downgrade", "migration.rollback", execution_time)
-        return None, execution_time
+        return await self._execute_migration_step(
+            driver, migration, "down", "downgrade", "migration.rollback", use_transaction, on_success
+        )
 
     async def execute_reconciliation(
         self, driver: "AsyncDriverAdapterBase", descriptor: "ExtensionReconcilerDescriptor"
@@ -1832,6 +1771,45 @@ class AsyncMigrationRunner(BaseMigrationRunner):
             span, driver, reconcile_meta, "reconcile", "migration.reconcile", execution_time
         )
         return execution_time
+
+    async def _execute_migration_step(
+        self,
+        driver: "AsyncDriverAdapterBase",
+        migration: "LoadedMigrationMetadata",
+        direction: str,
+        operation: str,
+        event: str,
+        use_transaction: "bool | None",
+        on_success: "Callable[[int], Awaitable[None]] | None",
+    ) -> "tuple[str | None, int]":
+        """Load one direction of a migration, execute it, and report its span and log events."""
+        self.set_driver(driver)
+        sql_list = await self._migration_sql(migration, direction)
+        if sql_list is None:
+            self._log_migration_missing(driver, migration, operation, event)
+            return None, 0
+
+        use_transaction = self._resolve_use_transaction(migration, use_transaction)
+        span = self._begin_migration_span(driver, migration, operation, event, use_transaction)
+
+        start_time = time.perf_counter()
+        execution_time = 0
+
+        try:
+            execution_time = await self._execute_migration_sql(
+                driver,
+                sql_list,
+                migration=migration,
+                use_transaction=use_transaction,
+                on_success=on_success,
+                start_time=start_time,
+            )
+        except Exception as exc:
+            self._finish_migration_span_error(span, driver, migration, operation, event, start_time, exc)
+            raise
+
+        self._finish_migration_span_success(span, driver, migration, operation, event, execution_time)
+        return None, execution_time
 
     async def _execute_migration_sql(
         self,

@@ -949,10 +949,15 @@ class AdbcDriver(SyncDriverAdapterBase):
                 table, source, conflict_keys, exclude_update_columns, type_casts
             )
         if stage_table or conflict_keys or drop_indexes:
+            uses_stage = (
+                (isinstance(stage_table, str) and bool(stage_table.strip()))
+                or stage_table is True
+                or (stage_table is None and bool(conflict_keys))
+            )
             return self._execute_staged_load_sync(
                 table,
                 source,
-                raw_loader=self._load_stage_from_arrow if stage_table or conflict_keys else self._ingest_arrow,
+                raw_loader=self._load_stage_from_arrow if uses_stage else self._ingest_arrow,
                 partitioner=partitioner,
                 overwrite=overwrite,
                 telemetry=telemetry,
@@ -967,6 +972,17 @@ class AdbcDriver(SyncDriverAdapterBase):
             )
         return self._ingest_arrow(table, source, partitioner=partitioner, overwrite=overwrite, telemetry=telemetry)
 
+    def _requires_regular_stage_table(self) -> bool:
+        """Return whether staged loads through ``load_from_arrow`` need a regular stage table.
+
+        ADBC ingest into an unqualified name targets the main schema on SQLite and DuckDB,
+        so plain ``load_from_arrow`` does not reach a session TEMP stage table.
+
+        Returns:
+            True for the SQLite and DuckDB dialects.
+        """
+        return self._dialect_name in _TEMPORARY_STAGE_DIALECTS
+
     def _load_stage_from_arrow(
         self,
         table: str,
@@ -978,8 +994,8 @@ class AdbcDriver(SyncDriverAdapterBase):
     ) -> "StorageBridgeJob":
         """Ingest Arrow data into a staging table created by the staged-load flow.
 
-        SQLite and DuckDB stage tables are TEMP tables, and ADBC ingests into the main
-        schema unless temporary ingest is requested.
+        Unqualified SQLite and DuckDB stage tables are TEMP tables, and ADBC ingests into the main
+        schema unless temporary ingest is requested. Schema-qualified stage tables are regular tables.
         """
         return self._ingest_arrow(
             table,
@@ -1005,7 +1021,9 @@ class AdbcDriver(SyncDriverAdapterBase):
         source_data: Any = source.get_data() if hasattr(source, "get_data") else source
         ingest_mode: Literal["append", "create", "replace", "create_append"]
         ingest_mode = "replace" if overwrite else "create_append"
-        target_table, ingest_kwargs = _parse_adbc_ingest_target(table, mode=ingest_mode, temporary=temporary)
+        target_table, ingest_kwargs = _parse_adbc_ingest_target(
+            table, mode=ingest_mode, temporary=temporary, catalog_qualifier=self._dialect_name == "sqlite"
+        )
 
         if hasattr(source_data, "read_next_batch"):
             row_count = 0
@@ -1333,22 +1351,24 @@ class AdbcDriver(SyncDriverAdapterBase):
 
 
 def _parse_adbc_ingest_target(
-    table: str, *, mode: Literal["append", "create", "replace", "create_append"], temporary: bool = False
+    table: str,
+    *,
+    mode: Literal["append", "create", "replace", "create_append"],
+    temporary: bool = False,
+    catalog_qualifier: bool = False,
 ) -> "tuple[str, dict[str, Any]]":
     kwargs: dict[str, Any] = {"mode": mode}
-    if temporary:
-        kwargs["temporary"] = True
-    if "." not in table:
-        return table, kwargs
     parts = split_qualified_identifier(table, quote_chars='"')
     if len(parts) == _SCHEMA_QUALIFIED_PARTS:
-        kwargs["db_schema_name"] = parts[0]
+        kwargs["catalog_name" if catalog_qualifier else "db_schema_name"] = parts[0]
         return parts[1], kwargs
     if len(parts) >= _CATALOG_QUALIFIED_PARTS:
         kwargs["catalog_name"] = parts[0]
         kwargs["db_schema_name"] = parts[1]
         return parts[-1], kwargs
-    return table, kwargs
+    if temporary:
+        kwargs["temporary"] = True
+    return (parts[0] if parts else table), kwargs
 
 
 class _AdbcArrowStreamOwner:

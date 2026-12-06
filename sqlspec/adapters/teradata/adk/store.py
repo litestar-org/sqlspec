@@ -148,15 +148,7 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
                     row = _require_created_session_row(row)
                     scoped_started = True
                     current_app_state = (
-                        self._apply_state_delta(
-                            cursor,
-                            table=self._app_state_table,
-                            where_sql=_APP_KEY_WHERE,
-                            columns="app_name",
-                            placeholders="?",
-                            key_params=(app_name,),
-                            delta=app_state_delta,
-                        )
+                        self._apply_app_state_delta(cursor, app_name, app_state_delta)
                         if app_state_delta
                         else self._select_state(
                             cursor,
@@ -168,15 +160,7 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
                         conn.rollback()
                         continue
                     current_user_state = (
-                        self._apply_state_delta(
-                            cursor,
-                            table=self._user_state_table,
-                            where_sql=_USER_KEY_WHERE,
-                            columns="app_name, user_id",
-                            placeholders="?, ?",
-                            key_params=(app_name, user_id),
-                            delta=user_state_delta,
-                        )
+                        self._apply_user_state_delta(cursor, app_name, user_id, user_state_delta)
                         if user_state_delta
                         else self._select_state(
                             cursor,
@@ -336,29 +320,13 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
                     scoped_started = True
                     merged_app_state: dict[str, Any] | None = None
                     if app_state_delta:
-                        merged_app_state = self._apply_state_delta(
-                            cursor,
-                            table=self._app_state_table,
-                            where_sql=_APP_KEY_WHERE,
-                            columns="app_name",
-                            placeholders="?",
-                            key_params=(app_name,),
-                            delta=app_state_delta,
-                        )
+                        merged_app_state = self._apply_app_state_delta(cursor, app_name, app_state_delta)
                         if merged_app_state is None:
                             conn.rollback()
                             continue
                     merged_user_state: dict[str, Any] | None = None
                     if user_state_delta:
-                        merged_user_state = self._apply_state_delta(
-                            cursor,
-                            table=self._user_state_table,
-                            where_sql=_USER_KEY_WHERE,
-                            columns="app_name, user_id",
-                            placeholders="?, ?",
-                            key_params=(app_name, user_id),
-                            delta=user_state_delta,
-                        )
+                        merged_user_state = self._apply_user_state_delta(cursor, app_name, user_id, user_state_delta)
                         if merged_user_state is None:
                             conn.rollback()
                             continue
@@ -387,7 +355,9 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
             raise ValueError(msg)
         if limit == 0:
             return []
-        sql, params = self._events_query(app_name, user_id, session_id, after_timestamp, limit)
+        sql, params = _events_query(
+            self._events_table, self._session_table, app_name, user_id, session_id, after_timestamp, limit
+        )
         try:
             rows = self._execute_fetchall(sql, params, read=True)
         except Exception as exc:
@@ -481,12 +451,16 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state."""
         encoded = to_json(state)
-        self._execute(self._upsert_app_state_sql(), (app_name, encoded), commit=True)
+        self._execute(_upsert_state_sql(self._app_state_table, ("app_name",)), (app_name, encoded), commit=True)
 
     def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state."""
         encoded = to_json(state)
-        self._execute(self._upsert_user_state_sql(), (app_name, user_id, encoded), commit=True)
+        self._execute(
+            _upsert_state_sql(self._user_state_table, ("app_name", "user_id")),
+            (app_name, user_id, encoded),
+            commit=True,
+        )
 
     def get_metadata(self, key: str) -> "str | None":
         """Return an ADK metadata value."""
@@ -504,11 +478,6 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
         """Set an ADK metadata value."""
         self._execute(_upsert_metadata_sql(self._metadata_table), (key, value), commit=True)
 
-    def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
-        """Return ordered Teradata ADK session-store SchemaTarget definitions."""
-        del driver
-        return self._schema_targets()
-
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing Teradata ADK session and event companion indexes without committing."""
         for index_name, index_table, columns in self._index_specs():
@@ -516,7 +485,17 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
 
     def _index_specs(self) -> "list[tuple[str, str, str]]":
         """Return ``(index_name, table, columns)`` specs for session and event indexes."""
-        return [*_sessions_index_specs(self._session_table), *_events_index_specs(self._events_table)]
+        _, session_name = split_schema_and_table(self._session_table)
+        _, events_name = split_schema_and_table(self._events_table)
+        return [
+            (f"idx_{session_name}_app_user", self._session_table, "app_name, user_id"),
+            (f"idx_{session_name}_update_time", self._session_table, "update_time DESC"),
+            (f"idx_{events_name}_scope", self._events_table, "app_name, user_id, session_id, timestamp ASC"),
+            (f"idx_{events_name}_session", self._events_table, "session_id, timestamp ASC"),
+            (f"idx_{events_name}_invocation", self._events_table, "invocation_id"),
+            (f"idx_{events_name}_timestamp", self._events_table, "timestamp ASC"),
+            (f"idx_{events_name}_app_timestamp", self._events_table, "app_name, timestamp ASC"),
+        ]
 
     def _schema_targets(self) -> "list[SchemaTarget]":
         """Construct Teradata SchemaTarget definitions in FK dependency order."""
@@ -531,23 +510,77 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
 
     def _sessions_table_ddl(self) -> str:
         """Return Teradata DDL for the ADK session table."""
-        return _sessions_table_ddl(self._session_table, JSON_COLUMN_TYPE, self._owner_id_column_ddl)
+        owner_line = f", {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
+        table_ref = format_table_ref(self._session_table)
+        return (
+            f"CREATE MULTISET TABLE {table_ref} ("
+            "id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            f"user_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL{owner_line}, "
+            f"state {JSON_COLUMN_TYPE} NOT NULL, "
+            "create_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
+            "update_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._session_table, 'id')} PRIMARY KEY (id)"
+            ");"
+        )
 
     def _events_table_ddl(self) -> str:
         """Return Teradata DDL for the ADK event table."""
-        return _events_table_ddl(self._events_table, self._session_table, JSON_COLUMN_TYPE)
+        table_ref = format_table_ref(self._events_table)
+        session_ref = format_table_ref(self._session_table)
+        return (
+            f"CREATE MULTISET TABLE {table_ref} ("
+            "id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            "user_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            "session_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            "invocation_id VARCHAR(256) NOT NULL, "
+            "timestamp TIMESTAMP(6) WITH TIME ZONE NOT NULL, "
+            f"event_data {JSON_COLUMN_TYPE} NOT NULL, "
+            "actions BLOB NULL, "
+            "partial BYTEINT NULL, "
+            "turn_complete BYTEINT NULL, "
+            "interrupted BYTEINT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._events_table, 'id')} PRIMARY KEY (id), "
+            f"CONSTRAINT {_constraint_ref('fk', self._events_table, 'session')} FOREIGN KEY (session_id) REFERENCES {session_ref}(id)"
+            ");"
+        )
 
     def _app_states_table_ddl(self) -> str:
         """Return Teradata DDL for the app-scoped state table."""
-        return _app_states_table_ddl(self._app_state_table, JSON_COLUMN_TYPE)
+        table_ref = format_table_ref(self._app_state_table)
+        return (
+            f"CREATE MULTISET TABLE {table_ref} ("
+            "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            f"state {JSON_COLUMN_TYPE} NOT NULL, "
+            "update_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._app_state_table, 'app_name')} PRIMARY KEY (app_name)"
+            ");"
+        )
 
     def _user_states_table_ddl(self) -> str:
         """Return Teradata DDL for the user-scoped state table."""
-        return _user_states_table_ddl(self._user_state_table, JSON_COLUMN_TYPE)
+        table_ref = format_table_ref(self._user_state_table)
+        return (
+            f"CREATE MULTISET TABLE {table_ref} ("
+            "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            "user_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
+            f"state {JSON_COLUMN_TYPE} NOT NULL, "
+            "update_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._user_state_table, 'app_user')} PRIMARY KEY (app_name, user_id)"
+            ");"
+        )
 
     def _metadata_table_ddl(self) -> str:
         """Return Teradata DDL for the ADK metadata table."""
-        return _metadata_table_ddl(self._metadata_table)
+        table_ref = format_table_ref(self._metadata_table)
+        return (
+            f"CREATE MULTISET TABLE {table_ref} ("
+            '"key" VARCHAR(128) NOT NULL, '
+            "value VARCHAR(512) NOT NULL, "
+            f'CONSTRAINT {_constraint_ref("pk", self._metadata_table, "key")} PRIMARY KEY ("key")'
+            ");"
+        )
 
     def _drop_app_states_table_sql(self) -> str:
         return f"DROP TABLE {format_table_ref(self._app_state_table)}"
@@ -567,24 +600,6 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
             f"DROP TABLE {format_table_ref(self._session_table)}",
         ]
 
-    def _upsert_app_state_sql(self) -> str:
-        return _upsert_state_sql(self._app_state_table, ("app_name",))
-
-    def _upsert_user_state_sql(self) -> str:
-        return _upsert_state_sql(self._user_state_table, ("app_name", "user_id"))
-
-    def _events_query(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-    ) -> "tuple[str, tuple[Any, ...]]":
-        return _events_query(
-            self._events_table, self._session_table, app_name, user_id, session_id, after_timestamp, limit
-        )
-
     def _select_state(self, cursor: Any, sql: str, params: "tuple[Any, ...]") -> "dict[str, Any] | None":
         try:
             cursor.execute(sql, params)
@@ -594,6 +609,30 @@ class TeradataADKStore(BaseSyncADKStore["TeradataConfig"]):
                 return None
             raise
         return _json_dict(_row_value(row, "state", 0)) if row is not None else None
+
+    def _apply_app_state_delta(self, cursor: Any, app_name: str, delta: "dict[str, Any]") -> "dict[str, Any] | None":
+        return self._apply_state_delta(
+            cursor,
+            table=self._app_state_table,
+            where_sql=_APP_KEY_WHERE,
+            columns="app_name",
+            placeholders="?",
+            key_params=(app_name,),
+            delta=delta,
+        )
+
+    def _apply_user_state_delta(
+        self, cursor: Any, app_name: str, user_id: str, delta: "dict[str, Any]"
+    ) -> "dict[str, Any] | None":
+        return self._apply_state_delta(
+            cursor,
+            table=self._user_state_table,
+            where_sql=_USER_KEY_WHERE,
+            columns="app_name, user_id",
+            placeholders="?, ?",
+            key_params=(app_name, user_id),
+            delta=delta,
+        )
 
     def _apply_state_delta(
         self,
@@ -829,11 +868,6 @@ class TeradataADKMemoryStore(BaseSyncADKMemoryStore["TeradataConfig"]):
             f"DELETE FROM {format_table_ref(self._memory_table)} WHERE {where_sql}", tuple(params), commit=True
         )
 
-    def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
-        """Return Teradata ADK memory-store SchemaTarget definitions when enabled."""
-        del driver
-        return self._schema_targets()
-
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing Teradata ADK memory companion indexes without committing."""
         if not self._enabled:
@@ -922,99 +956,6 @@ class TeradataADKMemoryStore(BaseSyncADKMemoryStore["TeradataConfig"]):
             if commit and getattr(conn, "autocommit", True) is False:
                 conn.commit()
             return rowcount
-
-
-def _sessions_table_ddl(table: str, json_column_type: str, owner_id_column_ddl: "str | None") -> str:
-    owner_line = f", {owner_id_column_ddl}" if owner_id_column_ddl else ""
-    table_ref = format_table_ref(table)
-    return (
-        f"CREATE MULTISET TABLE {table_ref} ("
-        "id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        f"user_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL{owner_line}, "
-        f"state {json_column_type} NOT NULL, "
-        "create_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
-        "update_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'id')} PRIMARY KEY (id)"
-        ");"
-    )
-
-
-def _sessions_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_app_user", table, "app_name, user_id"),
-        (f"idx_{table_name}_update_time", table, "update_time DESC"),
-    ]
-
-
-def _events_table_ddl(table: str, session_table: str, json_column_type: str) -> str:
-    table_ref = format_table_ref(table)
-    session_ref = format_table_ref(session_table)
-    return (
-        f"CREATE MULTISET TABLE {table_ref} ("
-        "id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        "user_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        "session_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        "invocation_id VARCHAR(256) NOT NULL, "
-        "timestamp TIMESTAMP(6) WITH TIME ZONE NOT NULL, "
-        f"event_data {json_column_type} NOT NULL, "
-        "actions BLOB NULL, "
-        "partial BYTEINT NULL, "
-        "turn_complete BYTEINT NULL, "
-        "interrupted BYTEINT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'id')} PRIMARY KEY (id), "
-        f"CONSTRAINT {_constraint_ref('fk', table, 'session')} FOREIGN KEY (session_id) REFERENCES {session_ref}(id)"
-        ");"
-    )
-
-
-def _events_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_scope", table, "app_name, user_id, session_id, timestamp ASC"),
-        (f"idx_{table_name}_session", table, "session_id, timestamp ASC"),
-        (f"idx_{table_name}_invocation", table, "invocation_id"),
-        (f"idx_{table_name}_timestamp", table, "timestamp ASC"),
-        (f"idx_{table_name}_app_timestamp", table, "app_name, timestamp ASC"),
-    ]
-
-
-def _app_states_table_ddl(table: str, json_column_type: str) -> str:
-    table_ref = format_table_ref(table)
-    return (
-        f"CREATE MULTISET TABLE {table_ref} ("
-        "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        f"state {json_column_type} NOT NULL, "
-        "update_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'app_name')} PRIMARY KEY (app_name)"
-        ");"
-    )
-
-
-def _user_states_table_ddl(table: str, json_column_type: str) -> str:
-    table_ref = format_table_ref(table)
-    return (
-        f"CREATE MULTISET TABLE {table_ref} ("
-        "app_name VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        "user_id VARCHAR(128) CHARACTER SET UNICODE CASESPECIFIC NOT NULL, "
-        f"state {json_column_type} NOT NULL, "
-        "update_time TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'app_user')} PRIMARY KEY (app_name, user_id)"
-        ");"
-    )
-
-
-def _metadata_table_ddl(table: str) -> str:
-    table_ref = format_table_ref(table)
-    return (
-        f"CREATE MULTISET TABLE {table_ref} ("
-        '"key" VARCHAR(128) NOT NULL, '
-        "value VARCHAR(512) NOT NULL, "
-        f'CONSTRAINT {_constraint_ref("pk", table, "key")} PRIMARY KEY ("key")'
-        ");"
-    )
 
 
 def _create_index_sql(table: str, index_name: str, columns: str) -> str:

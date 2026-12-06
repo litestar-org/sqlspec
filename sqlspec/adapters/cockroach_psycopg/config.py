@@ -486,22 +486,13 @@ class CockroachPsycopgSyncConfig(
         read_only_session: bool = False,
         **kwargs: Any,
     ) -> "CockroachPsycopgSyncSessionContext | AbstractContextManager[CockroachPsycopgSyncDriver]":
-        if bypass_tenant:
-            if tenant is not None:
-                msg = "provide_session() cannot combine tenant with bypass_tenant=True"
-                raise ImproperConfigurationError(msg)
+        if bypass_tenant and tenant is not None:
+            msg = "provide_session() cannot combine tenant with bypass_tenant=True"
+            raise ImproperConfigurationError(msg)
+        target_tenant = TenantContextPayload.bypass() if bypass_tenant else tenant
+        if target_tenant is not None:
             return self._provide_sync_tenant_session(
-                TenantContextPayload.bypass(),
-                *args,
-                statement_config=statement_config,
-                follower_reads=follower_reads,
-                staleness=staleness,
-                read_only_session=read_only_session,
-                **kwargs,
-            )
-        if tenant is not None:
-            return self._provide_sync_tenant_session(
-                tenant,
+                target_tenant,
                 *args,
                 statement_config=statement_config,
                 follower_reads=follower_reads,
@@ -663,13 +654,8 @@ class CockroachPsycopgSyncConfig(
         all_config.update(extra)
         _apply_cluster_option(all_config)
         try:
-            if conninfo:
-                return ConnectionPool(
-                    conninfo, kwargs=all_config, connection_class=psycopg_crdb.CrdbConnection, **pool_parameters
-                )
-
             return ConnectionPool(
-                "", kwargs=all_config, connection_class=psycopg_crdb.CrdbConnection, **pool_parameters
+                conninfo or "", kwargs=all_config, connection_class=psycopg_crdb.CrdbConnection, **pool_parameters
             )
         except cockroach_psycopg_module.Error as exc:
             raise create_mapped_exception(exc) from exc
@@ -910,22 +896,13 @@ class CockroachPsycopgAsyncConfig(
         read_only_session: bool = False,
         **kwargs: Any,
     ) -> "CockroachPsycopgAsyncSessionContext | AbstractAsyncContextManager[CockroachPsycopgAsyncDriver]":
-        if bypass_tenant:
-            if tenant is not None:
-                msg = "provide_session() cannot combine tenant with bypass_tenant=True"
-                raise ImproperConfigurationError(msg)
+        if bypass_tenant and tenant is not None:
+            msg = "provide_session() cannot combine tenant with bypass_tenant=True"
+            raise ImproperConfigurationError(msg)
+        target_tenant = TenantContextPayload.bypass() if bypass_tenant else tenant
+        if target_tenant is not None:
             return self._provide_async_tenant_session(
-                TenantContextPayload.bypass(),
-                *args,
-                statement_config=statement_config,
-                follower_reads=follower_reads,
-                staleness=staleness,
-                read_only_session=read_only_session,
-                **kwargs,
-            )
-        if tenant is not None:
-            return self._provide_async_tenant_session(
-                tenant,
+                target_tenant,
                 *args,
                 statement_config=statement_config,
                 follower_reads=follower_reads,
@@ -1088,14 +1065,9 @@ class CockroachPsycopgAsyncConfig(
         all_config.update(extra)
         _apply_cluster_option(all_config)
         try:
-            if conninfo:
-                pool = AsyncConnectionPool(
-                    conninfo, kwargs=all_config, connection_class=psycopg_crdb.AsyncCrdbConnection, **pool_parameters
-                )
-            else:
-                pool = AsyncConnectionPool(
-                    "", kwargs=all_config, connection_class=psycopg_crdb.AsyncCrdbConnection, **pool_parameters
-                )
+            pool = AsyncConnectionPool(
+                conninfo or "", kwargs=all_config, connection_class=psycopg_crdb.AsyncCrdbConnection, **pool_parameters
+            )
 
             if open_pool is True:
                 await pool.open()

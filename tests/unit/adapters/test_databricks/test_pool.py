@@ -226,7 +226,6 @@ def test_safe_closed_tracking_uses_weakset_and_drops_collected_handle(fake_datab
     pool.release(first, discard=True)
 
     assert first in pool._closed_connections
-    assert not any(isinstance(getattr(pool, slot), set) for slot in pool.__slots__)
 
     fake_databricks_sql.created_connections.clear()
     del first

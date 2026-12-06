@@ -297,9 +297,7 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
     def update_session_state(self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]) -> None:
         """Replace a session durable state."""
         self._execute(
-            update_session_state_sql(self._session_table),
-            (to_json(state), utc_now(), app_name, user_id, session_id),
-            commit=True,
+            update_session_state_sql(self._session_table), (to_json(state), utc_now(), app_name, user_id, session_id)
         )
 
     def list_sessions(
@@ -321,7 +319,7 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
             self._session_table, app_name, user_id, column, direction, page_limit, page_offset
         )
         try:
-            rows = self._execute_fetchall(sql, params, read=True)
+            rows = self._execute_fetchall(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return []
@@ -447,7 +445,7 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
             return []
         sql, params = self._events_query(app_name, user_id, session_id, after_timestamp, limit)
         try:
-            rows = self._execute_fetchall(sql, params, read=True)
+            rows = self._execute_fetchall(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return []
@@ -482,11 +480,11 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
 
     def upsert_app_state(self, app_name: str, state: dict[str, Any]) -> None:
         """Insert or update app-scoped state."""
-        self._execute(self._upsert_app_state_sql(), (app_name, to_json(state), utc_now()), commit=True)
+        self._execute(self._upsert_app_state_sql(), (app_name, to_json(state), utc_now()))
 
     def upsert_user_state(self, app_name: str, user_id: str, state: dict[str, Any]) -> None:
         """Insert or update user-scoped state."""
-        self._execute(self._upsert_user_state_sql(), (app_name, user_id, to_json(state), utc_now()), commit=True)
+        self._execute(self._upsert_user_state_sql(), (app_name, user_id, to_json(state), utc_now()))
 
     def get_metadata(self, key: str) -> str | None:
         """Return a metadata value."""
@@ -494,7 +492,7 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
 
     def set_metadata(self, key: str, value: str) -> None:
         """Set a metadata key-value pair."""
-        self._execute(self._upsert_metadata_sql(), (key, value), commit=True)
+        self._execute(self._upsert_metadata_sql(), (key, value))
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Create missing Db2 ADK session and event indexes without committing."""
@@ -580,16 +578,14 @@ class PydrdaSyncADKStore(_PydrdaADKStoreMixin, BaseSyncADKStore[PydrdaSyncConfig
             raise
         return int(result.rows_affected) if result.rows_affected >= 0 else counted
 
-    def _execute_fetchall(self, sql: str, params: tuple[Any, ...] = (), *, read: bool = False) -> list[dict[str, Any]]:
-        with self._provide_replica_session(primary=not read) as driver:
+    def _execute_fetchall(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        with self._provide_replica_session(primary=False) as driver:
             return cast("list[dict[str, Any]]", driver.select(sql, params))
 
-    def _execute(self, sql: str, params: tuple[Any, ...] = (), *, commit: bool = False) -> int:
+    def _execute(self, sql: str, params: tuple[Any, ...]) -> None:
         with self._config.provide_session() as driver:
-            result = driver.execute(sql, params)
-            if commit:
-                driver.commit()
-            return int(result.rows_affected)
+            driver.execute(sql, params)
+            driver.commit()
 
 
 class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncConfig]):
@@ -719,9 +715,7 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
     async def update_session_state(self, app_name: str, user_id: str, session_id: str, state: dict[str, Any]) -> None:
         """Replace a session durable state."""
         await self._execute(
-            update_session_state_sql(self._session_table),
-            (to_json(state), utc_now(), app_name, user_id, session_id),
-            commit=True,
+            update_session_state_sql(self._session_table), (to_json(state), utc_now(), app_name, user_id, session_id)
         )
 
     async def list_sessions(
@@ -743,7 +737,7 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
             self._session_table, app_name, user_id, column, direction, page_limit, page_offset
         )
         try:
-            rows = await self._execute_fetchall(sql, params, read=True)
+            rows = await self._execute_fetchall(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return []
@@ -871,7 +865,7 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
             return []
         sql, params = self._events_query(app_name, user_id, session_id, after_timestamp, limit)
         try:
-            rows = await self._execute_fetchall(sql, params, read=True)
+            rows = await self._execute_fetchall(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return []
@@ -908,11 +902,11 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
 
     async def upsert_app_state(self, app_name: str, state: dict[str, Any]) -> None:
         """Insert or update app-scoped state."""
-        await self._execute(self._upsert_app_state_sql(), (app_name, to_json(state), utc_now()), commit=True)
+        await self._execute(self._upsert_app_state_sql(), (app_name, to_json(state), utc_now()))
 
     async def upsert_user_state(self, app_name: str, user_id: str, state: dict[str, Any]) -> None:
         """Insert or update user-scoped state."""
-        await self._execute(self._upsert_user_state_sql(), (app_name, user_id, to_json(state), utc_now()), commit=True)
+        await self._execute(self._upsert_user_state_sql(), (app_name, user_id, to_json(state), utc_now()))
 
     async def get_metadata(self, key: str) -> str | None:
         """Return a metadata value."""
@@ -920,7 +914,7 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
 
     async def set_metadata(self, key: str, value: str) -> None:
         """Set a metadata key-value pair."""
-        await self._execute(self._upsert_metadata_sql(), (key, value), commit=True)
+        await self._execute(self._upsert_metadata_sql(), (key, value))
 
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """Create missing Db2 ADK session and event indexes without committing."""
@@ -1008,15 +1002,11 @@ class PydrdaAsyncADKStore(_PydrdaADKStoreMixin, BaseAsyncADKStore[PydrdaAsyncCon
             raise
         return int(result.rows_affected) if result.rows_affected >= 0 else counted
 
-    async def _execute_fetchall(
-        self, sql: str, params: tuple[Any, ...] = (), *, read: bool = False
-    ) -> list[dict[str, Any]]:
-        async with self._provide_replica_session(primary=not read) as driver:
+    async def _execute_fetchall(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        async with self._provide_replica_session(primary=False) as driver:
             return cast("list[dict[str, Any]]", await driver.select(sql, params))
 
-    async def _execute(self, sql: str, params: tuple[Any, ...] = (), *, commit: bool = False) -> int:
+    async def _execute(self, sql: str, params: tuple[Any, ...]) -> None:
         async with self._config.provide_session() as driver:
-            result = await driver.execute(sql, params)
-            if commit:
-                await driver.commit()
-            return int(result.rows_affected)
+            await driver.execute(sql, params)
+            await driver.commit()

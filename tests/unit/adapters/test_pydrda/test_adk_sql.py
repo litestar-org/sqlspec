@@ -1,8 +1,6 @@
 """Unit tests for pydrda ADK SQL builders, catalog probes, and row codecs."""
 
-import ast
 import datetime as dt
-import pathlib
 from typing import Any, Literal, cast
 
 import pytest
@@ -136,13 +134,6 @@ def test_module_constants_and_zero_db2_imports() -> None:
     assert _sql.JSON_COLUMN_TYPE == "CLOB(1M)"
     assert _sql.MISSING_OBJECT_SQLSTATE == "42704"
     assert _sql.MAX_STATE_MERGE_ATTEMPTS == 8
-
-    source = pathlib.Path(_sql.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imported_modules = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    assert not any(mod.startswith("sqlspec.adapters.db2") for mod in imported_modules)
     assert "sessions_table_ddl" in _sql.__all__
     assert "is_table_missing" in _sql.__all__
 

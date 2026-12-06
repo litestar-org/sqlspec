@@ -987,10 +987,6 @@ class OrderByFilter(StatementFilter):
     def sort_order(self) -> Literal["asc", "desc"]:
         return self._sort_order
 
-    def extract_parameters(self) -> "tuple[list[Any], dict[str, Any]]":
-        """Extract filter parameters."""
-        return [], {}
-
     def append_to_statement(self, statement: "SQL") -> "SQL":
         col_expr = self._get_column_expression(self.field_name)
         order_expr = ordered(col_expr, desc=True if self._sort_order == "desc" else None, nulls=self._nulls)
@@ -1209,13 +1205,6 @@ class NullFilter(StatementFilter):
     def field_name(self) -> "str | exp.Expression":
         return self._field_name
 
-    def extract_parameters(self) -> "tuple[list[Any], dict[str, Any]]":
-        """Extract filter parameters.
-
-        Returns empty parameters since IS NULL requires no values.
-        """
-        return [], {}
-
     def append_to_statement(self, statement: "SQL") -> "SQL":
         """Apply IS NULL filter to SQL expression."""
         col_expr = self._get_column_expression(self.field_name)
@@ -1244,13 +1233,6 @@ class NotNullFilter(StatementFilter):
     @property
     def field_name(self) -> "str | exp.Expression":
         return self._field_name
-
-    def extract_parameters(self) -> "tuple[list[Any], dict[str, Any]]":
-        """Extract filter parameters.
-
-        Returns empty parameters since IS NOT NULL requires no values.
-        """
-        return [], {}
 
     def append_to_statement(self, statement: "SQL") -> "SQL":
         """Apply IS NOT NULL filter to SQL expression."""

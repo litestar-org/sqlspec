@@ -742,6 +742,21 @@ class CockroachAsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["CockroachAsyncpgCo
         metadata_jsons = [entry["metadata_json"] for entry in entries]
         inserted_ats = [entry["inserted_at"] for entry in entries]
 
+        params: tuple[Any, ...] = (
+            ids,
+            session_ids,
+            app_names,
+            user_ids,
+            scopes,
+            event_ids,
+            authors,
+            timestamps,
+            content_jsons,
+            content_texts,
+            metadata_jsons,
+            inserted_ats,
+        )
+
         if self._owner_id_column_name:
             sql = f"""
             INSERT INTO {self._memory_table}
@@ -758,21 +773,7 @@ class CockroachAsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["CockroachAsyncpgCo
                 timestamp, content_json, content_text, metadata_json, inserted_at)
             ON CONFLICT DO NOTHING
             """
-            params: tuple[Any, ...] = (
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-                owner_id,
-            )
+            params = (*params, owner_id)
         else:
             sql = f"""
             INSERT INTO {self._memory_table}
@@ -785,20 +786,6 @@ class CockroachAsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["CockroachAsyncpgCo
             )
             ON CONFLICT DO NOTHING
             """
-            params = (
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-            )
 
         async with self._config.provide_connection() as conn, conn.transaction():
             result = await conn.execute(sql, *params)
@@ -854,7 +841,8 @@ class CockroachAsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["CockroachAsyncpgCo
             ORDER BY timestamp DESC
             LIMIT {p_lim}
             """
-            params = (*scope_params, f"%{query}%", effective_limit)
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params = (*scope_params, f"%{escaped_query}%", effective_limit)
 
         try:
             async with self._provide_replica_connection(primary=False) as conn:

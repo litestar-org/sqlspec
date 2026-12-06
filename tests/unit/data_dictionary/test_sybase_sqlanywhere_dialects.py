@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 import pytest
 
-from sqlspec.data_dictionary import DataDictionaryLoader, TableMetadata, VersionInfo, get_dialect_config
+from sqlspec.data_dictionary import DataDictionaryLoader, IndexMetadata, TableMetadata, VersionInfo, get_dialect_config
 from sqlspec.data_dictionary.dialects import SQLANYWHERE_CONFIG, SYBASE_CONFIG
 from sqlspec.data_dictionary.dialects.sqlanywhere import (
     SQLANYWHERE_METADATA_DOMAINS,
@@ -17,6 +17,7 @@ from sqlspec.data_dictionary.dialects.sqlanywhere import (
     merge_sqlanywhere_table_lists,
     resolve_sqlanywhere_feature_flag,
 )
+from sqlspec.data_dictionary.dialects.sqlanywhere import build_index_metadata as build_sqlanywhere_index_metadata
 from sqlspec.data_dictionary.dialects.sybase import (
     SYBASE_METADATA_DOMAINS,
     SybaseVersionInfo,
@@ -26,6 +27,7 @@ from sqlspec.data_dictionary.dialects.sybase import (
     merge_sybase_table_lists,
     resolve_sybase_feature_flag,
 )
+from sqlspec.data_dictionary.dialects.sybase import build_index_metadata as build_sybase_index_metadata
 
 if TYPE_CHECKING:
     from sqlspec.adapters.sybase import SybaseDriver
@@ -470,3 +472,59 @@ def test_sybase_and_sqlanywhere_catalog_tables_referenced() -> None:
     assert "SYS.SYSTABCOL" in sa_columns
     assert "SYS.SYSDOMAIN" in sa_columns
     assert "SYS.SYSFKEY" in sa_fks
+
+
+@pytest.mark.parametrize(
+    "build_index_metadata",
+    [build_sybase_index_metadata, build_sqlanywhere_index_metadata],
+    ids=["sybase", "sqlanywhere"],
+)
+def test_build_index_metadata_groups_rows_by_index(
+    build_index_metadata: "Callable[[list[dict[str, Any]]], list[IndexMetadata]]",
+) -> None:
+    """Index rows collapse to one entry per index, in first-seen order, with columns in row order."""
+    rows: list[dict[str, Any]] = [
+        {"schema_name": "dbo", "table_name": "users", "index_name": "ix_name", "column_name": "last_name"},
+        {
+            "schema_name": "dbo",
+            "table_name": "users",
+            "index_name": "pk_users",
+            "column_name": "id",
+            "is_unique": 1,
+            "is_primary": 1,
+        },
+        {"schema_name": "dbo", "table_name": "users", "index_name": "ix_name", "column_name": "first_name"},
+        {"schema_name": "dbo", "table_name": "users", "index_name": "ix_empty", "column_name": ""},
+    ]
+
+    result = build_index_metadata(rows)
+
+    assert result == [
+        {
+            "schema_name": "dbo",
+            "table_name": "users",
+            "index_name": "ix_name",
+            "columns": ["last_name", "first_name"],
+            "is_unique": False,
+            "is_primary": False,
+        },
+        {
+            "schema_name": "dbo",
+            "table_name": "users",
+            "index_name": "pk_users",
+            "columns": ["id"],
+            "is_unique": True,
+            "is_primary": True,
+        },
+        {
+            "schema_name": "dbo",
+            "table_name": "users",
+            "index_name": "ix_empty",
+            "columns": [],
+            "is_unique": False,
+            "is_primary": False,
+        },
+    ]
+    assert [list(item) for item in result] == [
+        ["schema_name", "table_name", "index_name", "columns", "is_unique", "is_primary"]
+    ] * 3

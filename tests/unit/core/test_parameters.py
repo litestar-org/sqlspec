@@ -48,8 +48,8 @@ from sqlspec.core.cache import get_default_cache
 from sqlspec.core.parameters import _alignment as _alignment_module
 from sqlspec.core.parameters import _converter as _converter_module
 from sqlspec.core.parameters import _processor as _processor_module
-from sqlspec.core.parameters import _types, unescape_qmark_operator
 from sqlspec.core.parameters import _validator as _validator_module
+from sqlspec.core.parameters import unescape_qmark_operator
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 from sqlspec.utils.serializers import from_json, to_json
 from tests.conftest import requires_patchable_internals
@@ -1434,32 +1434,6 @@ def test_isinstance_type_wrapping() -> None:
     assert not isinstance(string_result, TypedParameter)
 
 
-def test_parameter_style_constants_are_module_frozensets() -> None:
-    """Style membership constants are hoisted for compiled hot paths."""
-    named_styles = getattr(_types, "_NAMED_STYLES", None)
-    positional_styles = getattr(_types, "_POSITIONAL_STYLES", None)
-    named_style_values = getattr(_types, "_NAMED_STYLE_VALUES", None)
-    positional_style_values = getattr(_types, "_POSITIONAL_STYLE_VALUES", None)
-    assert isinstance(named_styles, frozenset)
-    assert isinstance(positional_styles, frozenset)
-    assert isinstance(named_style_values, frozenset)
-    assert isinstance(positional_style_values, frozenset)
-    assert named_styles == frozenset({
-        ParameterStyle.NAMED_COLON,
-        ParameterStyle.NAMED_AT,
-        ParameterStyle.NAMED_DOLLAR,
-        ParameterStyle.NAMED_PYFORMAT,
-    })
-    assert positional_styles == frozenset({
-        ParameterStyle.QMARK,
-        ParameterStyle.NUMERIC,
-        ParameterStyle.POSITIONAL_COLON,
-        ParameterStyle.POSITIONAL_PYFORMAT,
-    })
-    assert named_style_values == frozenset(style.value for style in named_styles)
-    assert positional_style_values == frozenset(style.value for style in positional_styles)
-
-
 def test_wrap_with_type_isinstance_chain_semantics() -> None:
     """The plain dispatch chain preserves prior type-wrapping semantics."""
     bool_result = wrap_with_type(False)
@@ -1481,13 +1455,6 @@ def test_wrap_with_type_isinstance_chain_semantics() -> None:
     assert isinstance(bytes_result, TypedParameter)
     assert bytes_result.original_type is bytes
     assert wrap_with_type(42) == 42
-
-
-def test_parameter_style_config_hash_wrapper_removed() -> None:
-    """ParameterStyleConfig only exposes __hash__, not a wrapper method."""
-    config = ParameterStyleConfig(default_parameter_style=ParameterStyle.NAMED_COLON)
-    assert not hasattr(config, "hash")
-    assert isinstance(hash(config), int)
 
 
 def test_hash_map_placeholder_generation() -> None:

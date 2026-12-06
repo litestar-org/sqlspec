@@ -1,6 +1,5 @@
 """Driver parameter profile registry and StatementConfig factory."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import sqlspec.exceptions
@@ -9,7 +8,7 @@ from sqlspec.exceptions import with_cause
 from sqlspec.utils.serializers._json import from_json, to_json
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from sqlspec.core.statement import StatementConfig
 
@@ -19,9 +18,6 @@ __all__ = (
     "get_driver_profile",
     "register_driver_profile",
 )
-
-_DEFAULT_JSON_SERIALIZER: Final[Callable[[Any], str]] = to_json
-_DEFAULT_JSON_DESERIALIZER: Final[Callable[[str], Any]] = from_json
 
 DRIVER_PARAMETER_PROFILES: Final[dict[str, DriverParameterProfile]] = {}
 
@@ -131,12 +127,10 @@ def _style_config_from_profile(
     supported_styles = (
         set(supported_styles_override) if supported_styles_override is not None else set(profile.supported_styles)
     )
-    if execution_styles_override is None:
-        execution_supported = (
-            set(profile.supported_execution_styles) if profile.supported_execution_styles is not None else None
-        )
-    else:
-        execution_supported = set(execution_styles_override) if execution_styles_override is not None else None
+    execution_styles = (
+        profile.supported_execution_styles if execution_styles_override is None else execution_styles_override
+    )
+    execution_supported = set(execution_styles) if execution_styles is not None else None
 
     type_map = (
         dict(type_coercion_override) if type_coercion_override is not None else dict(profile.custom_type_coercions)
@@ -173,9 +167,9 @@ def _style_config_from_profile(
     deserializer_value = json_deserializer_override or json_deserializer
 
     if serializer_value is None:
-        serializer_value = profile.extras.get("default_json_serializer", _DEFAULT_JSON_SERIALIZER)
+        serializer_value = profile.extras.get("default_json_serializer", to_json)
     if deserializer_value is None:
-        deserializer_value = profile.extras.get("default_json_deserializer", _DEFAULT_JSON_DESERIALIZER)
+        deserializer_value = profile.extras.get("default_json_deserializer", from_json)
 
     serializer = cast("Callable[[Any], str]", serializer_value)
     deserializer = cast("Callable[[str], Any] | None", deserializer_value)
@@ -193,8 +187,6 @@ def _style_config_from_profile(
         parameter_config = parameter_config.with_json_serializers(
             serializer, tuple_strategy=tuple_strategy_literal, deserializer=deserializer
         )
-    elif strategy == "driver":
-        parameter_config = parameter_config.replace(json_serializer=serializer, json_deserializer=deserializer)
 
     type_overrides = profile.extras.get("type_coercion_overrides")
     if type_overrides:

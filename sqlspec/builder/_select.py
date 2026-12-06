@@ -1318,18 +1318,7 @@ class Select(
         Returns:
             Self for method chaining
         """
-        self._validate_select_expression()
-
-        assert self._expression is not None
-        select_expr = cast("exp.Select", self._expression)
-
-        lock = exp.Lock(update=False, key=True)
-
-        current_locks = select_expr.args.get("locks", [])
-        current_locks.append(lock)
-        select_expr.set("locks", current_locks)
-
-        return self
+        return self._add_lock(update=False, key=True)
 
     def for_no_key_update(self) -> "Self":
         """Add FOR NO KEY UPDATE clause (PostgreSQL-specific).
@@ -1341,18 +1330,7 @@ class Select(
         Returns:
             Self for method chaining
         """
-        self._validate_select_expression()
-
-        assert self._expression is not None
-        select_expr = cast("exp.Select", self._expression)
-
-        lock = exp.Lock(update=True, key=True)
-
-        current_locks = select_expr.args.get("locks", [])
-        current_locks.append(lock)
-        select_expr.set("locks", current_locks)
-
-        return self
+        return self._add_lock(update=True, key=True)
 
     def _prepare_expression_for_build(self, dialect: "DialectType" = None, *, copy: bool = True) -> exp.Expr:
         target_dialect = _normalize_dialect(dialect or self.dialect)
@@ -1422,30 +1400,26 @@ class Select(
             msg = "Locking clauses can only be applied to SELECT statements"
             raise SQLBuilderError(msg)
 
-    def _validate_lock_parameters(self, skip_locked: bool, nowait: bool) -> None:
-        """Validate locking parameters for conflicting options.
-
-        Args:
-            skip_locked: Whether SKIP LOCKED option is enabled
-            nowait: Whether NOWAIT option is enabled
-
-        Raises:
-            SQLBuilderError: If both skip_locked and nowait are True
-        """
+    def _add_lock(
+        self,
+        *,
+        update: bool,
+        key: bool = False,
+        skip_locked: bool = False,
+        nowait: bool = False,
+        of: "str | list[str] | None" = None,
+    ) -> "Self":
+        self._validate_select_expression()
         if skip_locked and nowait:
             msg = "Cannot use both skip_locked and nowait"
             raise SQLBuilderError(msg)
-
-    def _add_lock(
-        self, *, update: bool, skip_locked: bool = False, nowait: bool = False, of: "str | list[str] | None" = None
-    ) -> "Self":
-        self._validate_select_expression()
-        self._validate_lock_parameters(skip_locked, nowait)
 
         assert self._expression is not None
         select_expr = cast("exp.Select", self._expression)
 
         lock_args: dict[str, Any] = {"update": update}
+        if key:
+            lock_args["key"] = True
 
         if skip_locked:
             lock_args["wait"] = False

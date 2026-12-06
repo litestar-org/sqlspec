@@ -887,3 +887,33 @@ async def test_aiomysql_companions_restore_fk_checks_on_alter_failure_and_noop_w
     )
     await store.reconcile_companion_objects_async(bin_driver)
     bin_driver.execute.assert_not_called()
+
+
+async def test_aiomysql_search_entries_escapes_like_wildcards() -> None:
+    """search_entries escapes %, _, and \\ wildcards and appends ESCAPE clause."""
+    cursor = MagicMock()
+    cursor.fetchall = AsyncMock(return_value=[])
+    cursor.description = []
+    cursor.execute = AsyncMock()
+    cursor.close = AsyncMock()
+    conn = MagicMock()
+    conn.cursor = AsyncMock(return_value=cursor)
+    conn.__aenter__ = AsyncMock(return_value=conn)
+    conn.__aexit__ = AsyncMock(return_value=None)
+    config = _mock_config()
+    config.provide_connection = lambda *_a, **_k: conn
+    store = AiomysqlADKMemoryStore(config)
+
+    await store.search_entries("100%_val\\id", "app", "user-1")
+
+    assert cursor.execute.call_count == 1
+    executed_sql, executed_params = cursor.execute.call_args_list[0].args
+    assert "LIKE %s ESCAPE '\\\\'" in executed_sql
+    assert "%100\\%\\_val\\\\id%" in executed_params
+
+
+async def test_aiomysql_memory_table_ddl_uses_longtext() -> None:
+    """_memory_table_ddl uses LONGTEXT for content_text."""
+    store = AiomysqlADKMemoryStore(_mock_config())
+    ddl = await store._memory_table_ddl()
+    assert "content_text LONGTEXT NOT NULL" in ddl

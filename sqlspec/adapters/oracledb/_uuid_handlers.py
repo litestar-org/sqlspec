@@ -89,14 +89,8 @@ def register_uuid_handlers(connection: "Connection | AsyncConnection") -> None:
     Args:
         connection: Oracle connection (sync or async).
     """
-    try:
-        existing_input = connection.inputtypehandler
-    except AttributeError:
-        existing_input = None
-    try:
-        existing_output = connection.outputtypehandler
-    except AttributeError:
-        existing_output = None
+    existing_input = getattr(connection, "inputtypehandler", None)
+    existing_output = getattr(connection, "outputtypehandler", None)
 
     connection.inputtypehandler = chain_input_handler(_input_type_handler, existing_input)
     connection.outputtypehandler = chain_output_handler(_output_type_handler, existing_output)
