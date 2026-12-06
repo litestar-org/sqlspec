@@ -627,8 +627,6 @@ class AiosqliteConnectionPool:
             await self._retire_connection(connection)
 
     async def _reset_connection(self, raw_connection: "AiosqliteConnection") -> None:
-        if not self._reset_session_on_release:
-            return
         runtime_pragmas = self._runtime_setup.get("pragmas", ()) if self._runtime_setup is not None else ()
         await _reset_session_state(
             raw_connection,
