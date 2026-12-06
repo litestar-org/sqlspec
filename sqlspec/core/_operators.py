@@ -1,5 +1,7 @@
 """Preserve explicit JSONB operator spelling through SQLGlot round trips."""
 
+from typing import Any
+
 from sqlglot import exp
 from sqlglot.generator import Generator
 
@@ -8,33 +10,6 @@ __all__ = ()
 
 def _jsonb_top_key(generator: Generator, expression: exp.Binary) -> str:
     return generator.binary(expression, "??")
-
-
-def _register_jsonb_operator() -> None:
-    """Render ``JSONBContainsTopKey`` as ``??`` on SQLGlot releases that define it."""
-    top_key = getattr(exp, "JSONBContainsTopKey", None)
-    if top_key is None:
-        return
-    default = Generator.TRANSFORMS[top_key]
-    pending = [Generator]
-    seen: set[type[Generator]] = set()
-    while pending:
-        cls = pending.pop()
-        if cls in seen:
-            continue
-        seen.add(cls)
-        pending.extend(cls.__subclasses__())
-        if cls.TRANSFORMS.get(top_key) is default:
-            cls.TRANSFORMS[top_key] = _jsonb_top_key
-            try:
-                from sqlglot.generator import _DISPATCH_CACHE
-
-                _DISPATCH_CACHE.pop(cls, None)
-            except ImportError:
-                pass
-
-
-_register_jsonb_operator()
 
 
 _SET_OPERATION_TYPES = (exp.Union, exp.Intersect, exp.Except)
@@ -140,8 +115,13 @@ def _set_operation_sql(generator: Generator, expression: exp.SetOperation) -> st
     return generator.sql(outer)
 
 
-def _register_set_operation_transform() -> None:
-    defaults = {kind: Generator.TRANSFORMS[kind] for kind in _SET_OPERATION_TYPES}
+def _register_transforms() -> None:
+    """Install the JSONB top-key and set-operation renderers on every loaded generator class."""
+    transforms: dict[Any, Any] = dict.fromkeys(_SET_OPERATION_TYPES, _set_operation_sql)
+    top_key = getattr(exp, "JSONBContainsTopKey", None)
+    if top_key is not None:
+        transforms[top_key] = _jsonb_top_key
+    defaults = {kind: Generator.TRANSFORMS[kind] for kind in transforms}
     pending = [Generator]
     seen: set[type[Generator]] = set()
     while pending:
@@ -151,9 +131,9 @@ def _register_set_operation_transform() -> None:
         seen.add(cls)
         pending.extend(cls.__subclasses__())
         changed = False
-        for kind in _SET_OPERATION_TYPES:
+        for kind, transform in transforms.items():
             if cls.TRANSFORMS.get(kind) is defaults[kind]:
-                cls.TRANSFORMS[kind] = _set_operation_sql
+                cls.TRANSFORMS[kind] = transform
                 changed = True
         if changed:
             try:
@@ -164,4 +144,4 @@ def _register_set_operation_transform() -> None:
                 pass
 
 
-_register_set_operation_transform()
+_register_transforms()
