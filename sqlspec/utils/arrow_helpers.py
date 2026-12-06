@@ -14,7 +14,6 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlspec.exceptions import ImproperConfigurationError, SQLBuilderError
-from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import (
     ensure_pandas,
@@ -74,7 +73,6 @@ PG_BINARY_COPY_TRAILER: Final[bytes] = b"\xff\xff"
 _PG_DATE_EPOCH_DAYS: Final[int] = 10957
 _PG_EPOCH_OFFSET_US: Final[int] = 946_684_800_000_000
 _PG_NULL_MARKER: Final[bytes] = b"\xff\xff\xff\xff"
-_ARROW_TABLE_COERCER: "TypeDispatcher[Any] | None" = None
 _DEFERRED_CLOSE_READER_CLS: "type[Any] | None" = None
 _ARROW_SCHEMA_DECISION_CACHE_SIZE = 512
 _CONFIG_CATEGORY_DEFAULTS: "dict[str, str]" = {
@@ -239,34 +237,12 @@ def convert_dict_to_arrow(
     ensure_pyarrow()
     import pyarrow as pa
 
-    if not data:
-        empty_schema = pa.schema([])
-        empty_table = pa.Table.from_pydict({}, schema=empty_schema)
-
-        if return_format == "reader":
-            return pa.RecordBatchReader.from_batches(empty_table.schema, empty_table.to_batches())
-
-        if return_format == "batches":
-            return []
-
-        if return_format == "batch":
-            batches = empty_table.to_batches(max_chunksize=batch_size)
-            return batches[0] if batches else pa.RecordBatch.from_pydict({})
-
-        return empty_table
-    arrow_table = _resolve_null_columns(pa.Table.from_pylist(data), column_types)
-
-    if return_format == "reader":
-        batches = arrow_table.to_batches(max_chunksize=batch_size)
-        return pa.RecordBatchReader.from_batches(arrow_table.schema, batches)
-
-    if return_format == "batches":
-        return arrow_table.to_batches(max_chunksize=batch_size)
-
-    if return_format == "batch":
-        batches = arrow_table.to_batches(max_chunksize=batch_size)
-        return batches[0] if batches else pa.RecordBatch.from_pydict({})
-
+    if data:
+        arrow_table = _resolve_null_columns(pa.Table.from_pylist(data), column_types)
+    else:
+        arrow_table = pa.Table.from_pydict({}, schema=pa.schema([]))
+    if return_format in ("reader", "batch", "batches"):
+        return arrow_table_to_return_format(arrow_table, return_format=return_format, batch_size=batch_size)
     return arrow_table
 
 
@@ -489,21 +465,10 @@ def arrow_batches_from_rows(
                     tables.append(pa.Table.from_pylist(next_chunk))
                 _close_sync_rows(rows)
                 combined = _resolve_null_columns(pa.concat_tables(tables, promote_options="permissive"), column_types)
-                if declared:
-                    declared_schema = pa.schema([
-                        field.with_type(declared[field.name]) if field.name in declared else field
-                        for field in combined.schema
-                    ])
-                    combined = combined.cast(declared_schema)
+                combined = _cast_declared_types(pa, combined, declared)
                 return pa.RecordBatchReader.from_batches(combined.schema, combined.to_batches(max_chunksize=batch_size))
 
-            if declared:
-                pinned_schema = pa.schema([
-                    field.with_type(declared[field.name]) if field.name in declared else field for field in probe.schema
-                ])
-                first_table = probe.cast(pinned_schema)
-            else:
-                first_table = probe
+            first_table = _cast_declared_types(pa, probe, declared)
             schema = first_table.schema
     except BaseException:
         _close_sync_rows(rows)
@@ -612,12 +577,7 @@ async def arrow_batches_from_async_rows(
                     tables.append(pa.Table.from_pylist(next_chunk))
                 await _aclose_async_rows(rows)
                 combined = _resolve_null_columns(pa.concat_tables(tables, promote_options="permissive"), column_types)
-                if declared:
-                    declared_schema = pa.schema([
-                        field.with_type(declared[field.name]) if field.name in declared else field
-                        for field in combined.schema
-                    ])
-                    combined = combined.cast(declared_schema)
+                combined = _cast_declared_types(pa, combined, declared)
                 read_ahead_batches = combined.to_batches(max_chunksize=batch_size)
 
                 async def _iter_read_ahead() -> "AsyncIterator[ArrowRecordBatch]":
@@ -626,13 +586,7 @@ async def arrow_batches_from_async_rows(
 
                 return _AsyncRowBatchIterator(_iter_read_ahead(), None)
 
-            if declared:
-                pinned_schema = pa.schema([
-                    field.with_type(declared[field.name]) if field.name in declared else field for field in probe.schema
-                ])
-                first_table = probe.cast(pinned_schema)
-            else:
-                first_table = probe
+            first_table = _cast_declared_types(pa, probe, declared)
             schema = first_table.schema
     except BaseException:
         await _aclose_async_rows(rows)
@@ -1134,76 +1088,22 @@ def _extract_pg_fixed_column_array(col: Any, dtype: Any, num_rows: int) -> "tupl
         filled = col.fill_null(False) if col.null_count > 0 else col
         arr = filled.to_numpy(zero_copy_only=False).astype("|u1", copy=False)
         return 1, "|u1", arr
-    if pa.types.is_int8(dtype):
-        return (
-            2,
-            ">i2",
-            np.frombuffer(col.buffers()[1], dtype=np.int8, count=col.offset + num_rows)[col.offset :].astype(">i2"),
-        )
-    if pa.types.is_uint8(dtype):
-        return (
-            2,
-            ">i2",
-            np.frombuffer(col.buffers()[1], dtype=np.uint8, count=col.offset + num_rows)[col.offset :].astype(">i2"),
-        )
-    if pa.types.is_int16(dtype):
-        return (
-            2,
-            ">i2",
-            np.frombuffer(col.buffers()[1], dtype=np.int16, count=col.offset + num_rows)[col.offset :].astype(
-                ">i2", copy=False
-            ),
-        )
-    if pa.types.is_uint16(dtype):
-        return (
-            4,
-            ">i4",
-            np.frombuffer(col.buffers()[1], dtype=np.uint16, count=col.offset + num_rows)[col.offset :].astype(">i4"),
-        )
-    if pa.types.is_int32(dtype):
-        return (
-            4,
-            ">i4",
-            np.frombuffer(col.buffers()[1], dtype=np.int32, count=col.offset + num_rows)[col.offset :].astype(
-                ">i4", copy=False
-            ),
-        )
-    if pa.types.is_uint32(dtype):
-        return (
-            8,
-            ">i8",
-            np.frombuffer(col.buffers()[1], dtype=np.uint32, count=col.offset + num_rows)[col.offset :].astype(">i8"),
-        )
-    if pa.types.is_int64(dtype) or pa.types.is_uint64(dtype):
-        return (
-            8,
-            ">i8",
-            np.frombuffer(col.buffers()[1], dtype=np.int64, count=col.offset + num_rows)[col.offset :].astype(
-                ">i8", copy=False
-            ),
-        )
-    if pa.types.is_float16(dtype):
-        return (
-            4,
-            ">f4",
-            np.frombuffer(col.buffers()[1], dtype=np.float16, count=col.offset + num_rows)[col.offset :].astype(">f4"),
-        )
-    if pa.types.is_float32(dtype):
-        return (
-            4,
-            ">f4",
-            np.frombuffer(col.buffers()[1], dtype=np.float32, count=col.offset + num_rows)[col.offset :].astype(
-                ">f4", copy=False
-            ),
-        )
-    if pa.types.is_float64(dtype):
-        return (
-            8,
-            ">f8",
-            np.frombuffer(col.buffers()[1], dtype=np.float64, count=col.offset + num_rows)[col.offset :].astype(
-                ">f8", copy=False
-            ),
-        )
+    for predicate, byte_width, buffer_dtype, wire_dtype in (
+        (pa.types.is_int8, 2, np.int8, ">i2"),
+        (pa.types.is_uint8, 2, np.uint8, ">i2"),
+        (pa.types.is_int16, 2, np.int16, ">i2"),
+        (pa.types.is_uint16, 4, np.uint16, ">i4"),
+        (pa.types.is_int32, 4, np.int32, ">i4"),
+        (pa.types.is_uint32, 8, np.uint32, ">i8"),
+        (pa.types.is_int64, 8, np.int64, ">i8"),
+        (pa.types.is_uint64, 8, np.int64, ">i8"),
+        (pa.types.is_float16, 4, np.float16, ">f4"),
+        (pa.types.is_float32, 4, np.float32, ">f4"),
+        (pa.types.is_float64, 8, np.float64, ">f8"),
+    ):
+        if predicate(dtype):
+            values = np.frombuffer(col.buffers()[1], dtype=buffer_dtype, count=col.offset + num_rows)[col.offset :]
+            return byte_width, wire_dtype, values.astype(wire_dtype, copy=False)
     if pa.types.is_date32(dtype):
         buf = col.buffers()[1]
         raw_date32 = np.frombuffer(buf, dtype=np.int32, count=col.offset + num_rows)[col.offset :]
@@ -1308,31 +1208,10 @@ def _create_pg_fixed_column_encoder(
         packed = np.empty(num_rows, dtype=np.dtype([("len", ">i4"), ("val", np_dtype)]))
         packed["len"] = byte_width
         packed["val"] = arr
-        packed_mv = memoryview(packed.tobytes())
         stride = 4 + byte_width
-
-        def _emit_fixed(
-            row_idx: int,
-            out_buf: bytearray,
-            _mv: memoryview = packed_mv,
-            _stride: int = stride,
-            _nulls: Any = null_mask,
-        ) -> None:
-            if _nulls is not None and _nulls[row_idx]:
-                out_buf.extend(_PG_NULL_MARKER)
-            else:
-                start = row_idx * _stride
-                out_buf.extend(_mv[start : start + _stride])
-
-        return _emit_fixed
-
-    if pa.types.is_fixed_size_list(field_type) and pa.types.is_floating(field_type.value_type):
+    elif pa.types.is_fixed_size_list(field_type) and pa.types.is_floating(field_type.value_type):
         dim = int(field_type.list_size)
-        if null_mask is not None and np.any(null_mask):
-            col_filled = col.fill_null([0.0] * dim)
-            flat_values = col_filled.flatten()
-        else:
-            flat_values = col.flatten()
+        flat_values = (col.fill_null([0.0] * dim) if null_mask is not None else col).flatten()
         is_f16 = pa.types.is_float16(field_type.value_type)
         elem_dtype = ">f2" if is_f16 else ">f4"
         elem_size = 2 if is_f16 else 4
@@ -1344,25 +1223,21 @@ def _create_pg_fixed_column_encoder(
         packed["dim"] = dim
         packed["unused"] = 0
         packed["val"] = arr_2d
-        packed_mv = memoryview(packed.tobytes())
         stride = 8 + elem_size * dim
+    else:
+        return None
+    packed_mv = memoryview(packed.tobytes())
 
-        def _emit_fixed_vec(
-            row_idx: int,
-            out_buf: bytearray,
-            _mv: memoryview = packed_mv,
-            _stride: int = stride,
-            _nulls: Any = null_mask,
-        ) -> None:
-            if _nulls is not None and _nulls[row_idx]:
-                out_buf.extend(_PG_NULL_MARKER)
-            else:
-                start = row_idx * _stride
-                out_buf.extend(_mv[start : start + _stride])
+    def _emit_fixed(
+        row_idx: int, out_buf: bytearray, _mv: memoryview = packed_mv, _stride: int = stride, _nulls: Any = null_mask
+    ) -> None:
+        if _nulls is not None and _nulls[row_idx]:
+            out_buf.extend(_PG_NULL_MARKER)
+        else:
+            start = row_idx * _stride
+            out_buf.extend(_mv[start : start + _stride])
 
-        return _emit_fixed_vec
-
-    return None
+    return _emit_fixed
 
 
 def _create_pg_column_encoder(
@@ -1695,6 +1570,16 @@ def _declared_types(probe_schema: Any, column_types: "Mapping[str, str] | None")
     return declared
 
 
+def _cast_declared_types(pa: Any, table: "ArrowTable", declared: "dict[str, Any]") -> "ArrowTable":
+    if not declared:
+        return table
+    return table.cast(
+        pa.schema([
+            field.with_type(declared[field.name]) if field.name in declared else field for field in table.schema
+        ])
+    )
+
+
 def _is_any_list_type(pa: Any, data_type: Any) -> bool:
     types = pa.types
     return bool(
@@ -1879,20 +1764,19 @@ class _AsyncRowBatchIterator:
 
 
 def _coerce_arrow_table_value(value: Any) -> "ArrowTable":
-    coercer = _get_arrow_table_coercer().get(value)
-    if coercer is not None:
-        return cast("ArrowTable", coercer(value))
-    if hasattr(value, "__arrow_c_stream__"):
-        import pyarrow as pa
+    import pyarrow as pa
 
+    if isinstance(value, pa.Table):
+        return value
+    if isinstance(value, pa.RecordBatch):
+        return pa.Table.from_batches([value])
+    if isinstance(value, pa.RecordBatchReader):
+        return value.read_all()
+    if hasattr(value, "__arrow_c_stream__"):
         return pa.RecordBatchReader.from_stream(cast("Any", value)).read_all()
     if isinstance(value, Mapping):
-        import pyarrow as pa
-
         return pa.Table.from_pydict(value)
     if isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray)):
-        import pyarrow as pa
-
         items = list(value)
         if items and isinstance(items[0], pa.RecordBatch):
             if not all(isinstance(item, pa.RecordBatch) for item in items):
@@ -1921,34 +1805,6 @@ def _iter_validated_record_batches(
         if callable(close_fn):
             with contextlib.suppress(Exception):
                 close_fn()
-
-
-def _coerce_arrow_table_identity(source: Any) -> Any:
-    return source
-
-
-def _coerce_arrow_record_batch(source: Any) -> Any:
-    import pyarrow as pa
-
-    return pa.Table.from_batches([source])
-
-
-def _coerce_arrow_record_batch_reader(source: Any) -> Any:
-    return source.read_all()
-
-
-def _get_arrow_table_coercer() -> "TypeDispatcher[Any]":
-    global _ARROW_TABLE_COERCER
-    if _ARROW_TABLE_COERCER is None:
-        ensure_pyarrow()
-        import pyarrow as pa
-
-        dispatcher = TypeDispatcher[Any]()
-        dispatcher.register(pa.Table, _coerce_arrow_table_identity)
-        dispatcher.register(pa.RecordBatch, _coerce_arrow_record_batch)
-        dispatcher.register(pa.RecordBatchReader, _coerce_arrow_record_batch_reader)
-        _ARROW_TABLE_COERCER = dispatcher
-    return _ARROW_TABLE_COERCER
 
 
 def _arrow_type_needs_preparation(data_type: Any) -> bool:
@@ -2016,112 +1872,86 @@ class _DeferredCloseBatchIterator:
                 self._close_callback()
 
 
-def _deferred_reader_init(self: Any, reader: Any, close_fn: "Callable[[], None] | None") -> None:
-    self._reader = reader
-    self._close_fn = close_fn
-
-
-def _deferred_reader_enter(self: Any) -> Any:
-    return self
-
-
-def _deferred_reader_exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-    _ = (exc_type, exc_val, exc_tb)
-    self.close()
-
-
-def _deferred_reader_iter(self: Any) -> Any:
-    return self
-
-
-def _deferred_reader_next(self: Any) -> Any:
-    return self._reader.read_next_batch()
-
-
-def _deferred_reader_read_next_batch(self: Any) -> Any:
-    return self._reader.read_next_batch()
-
-
-def _deferred_reader_read_next_batch_with_custom_metadata(self: Any) -> Any:
-    return self._reader.read_next_batch_with_custom_metadata()
-
-
-def _deferred_reader_iter_batches_with_custom_metadata(self: Any) -> Any:
-    return self._reader.iter_batches_with_custom_metadata()
-
-
-def _deferred_reader_read_all(self: Any) -> Any:
-    try:
-        return self._reader.read_all()
-    finally:
-        self.close()
-
-
-def _deferred_reader_read_pandas(self: Any, **options: Any) -> Any:
-    try:
-        return self._reader.read_pandas(**options)
-    finally:
-        self.close()
-
-
-def _deferred_reader_export_to_c(self: Any, out_ptr: int) -> None:
-    self._reader._export_to_c(out_ptr)
-
-
-def _deferred_reader_arrow_c_stream(self: Any, requested_schema: Any = None) -> Any:
-    return self._reader.__arrow_c_stream__(requested_schema=requested_schema)
-
-
-def _deferred_reader_cast(self: Any, target_schema: Any) -> Any:
-    fn = self._close_fn
-    casted = self._reader.cast(target_schema)
-    self._close_fn = None
-    return type(self)(casted, fn)
-
-
-def _deferred_reader_close(self: Any) -> None:
-    reader = getattr(self, "_reader", None)
-    try:
-        reader_close = getattr(reader, "close", None)
-        if callable(reader_close):
-            with contextlib.suppress(Exception):
-                reader_close()
-    finally:
-        fn = getattr(self, "_close_fn", None)
-        if fn is not None:
-            self._close_fn = None
-            if callable(fn):
-                with contextlib.suppress(Exception):
-                    fn()
-
-
 def _get_deferred_close_reader_cls() -> "type[Any]":
     global _DEFERRED_CLOSE_READER_CLS
     if _DEFERRED_CLOSE_READER_CLS is None:
         ensure_pyarrow()
         import pyarrow as pa
 
-        namespace: dict[str, Any] = {
-            "__module__": __name__,
-            "__slots__": ("_close_fn", "_reader"),
-            "__init__": _deferred_reader_init,
-            "__del__": _deferred_reader_close,
-            "__enter__": _deferred_reader_enter,
-            "__exit__": _deferred_reader_exit,
-            "__iter__": _deferred_reader_iter,
-            "__next__": _deferred_reader_next,
-            "schema": property(lambda self: self._reader.schema),
-            "read_next_batch": _deferred_reader_read_next_batch,
-            "read_next_batch_with_custom_metadata": _deferred_reader_read_next_batch_with_custom_metadata,
-            "iter_batches_with_custom_metadata": _deferred_reader_iter_batches_with_custom_metadata,
-            "read_all": _deferred_reader_read_all,
-            "read_pandas": _deferred_reader_read_pandas,
-            "_export_to_c": _deferred_reader_export_to_c,
-            "__arrow_c_stream__": _deferred_reader_arrow_c_stream,
-            "cast": _deferred_reader_cast,
-            "close": _deferred_reader_close,
-        }
-        _DEFERRED_CLOSE_READER_CLS = type("_DeferredCloseReader", (pa.RecordBatchReader,), namespace)
+        class _DeferredCloseReader(pa.RecordBatchReader):
+            __qualname__ = "_DeferredCloseReader"
+            __slots__ = ("_close_fn", "_reader")
+
+            def __init__(self, reader: Any, close_fn: "Callable[[], None] | None") -> None:
+                self._reader = reader
+                self._close_fn = close_fn
+
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                self.close()
+
+            def __iter__(self) -> Any:
+                return self
+
+            @property
+            def schema(self) -> Any:
+                return self._reader.schema
+
+            def read_next_batch(self) -> Any:
+                return self._reader.read_next_batch()
+
+            __next__ = read_next_batch
+
+            def read_next_batch_with_custom_metadata(self) -> Any:
+                return self._reader.read_next_batch_with_custom_metadata()
+
+            def iter_batches_with_custom_metadata(self) -> Any:
+                return self._reader.iter_batches_with_custom_metadata()
+
+            def read_all(self) -> Any:
+                try:
+                    return self._reader.read_all()
+                finally:
+                    self.close()
+
+            def read_pandas(self, **options: Any) -> Any:
+                try:
+                    return self._reader.read_pandas(**options)
+                finally:
+                    self.close()
+
+            def _export_to_c(self, out_ptr: int) -> None:
+                self._reader._export_to_c(out_ptr)
+
+            def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+                return self._reader.__arrow_c_stream__(requested_schema=requested_schema)
+
+            def cast(self, target_schema: Any) -> Any:
+                fn = self._close_fn
+                casted = self._reader.cast(target_schema)
+                self._close_fn = None
+                return type(self)(casted, fn)
+
+            def close(self) -> None:
+                reader = getattr(self, "_reader", None)
+                try:
+                    reader_close = getattr(reader, "close", None)
+                    if callable(reader_close):
+                        with contextlib.suppress(Exception):
+                            reader_close()
+                finally:
+                    fn = getattr(self, "_close_fn", None)
+                    if fn is not None:
+                        self._close_fn = None
+                        if callable(fn):
+                            with contextlib.suppress(Exception):
+                                fn()
+
+            __del__ = close
+
+        _DEFERRED_CLOSE_READER_CLS = _DeferredCloseReader
     return _DEFERRED_CLOSE_READER_CLS
 
 
