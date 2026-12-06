@@ -1541,7 +1541,7 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
     using Oracle Database via the python-oracledb synchronous driver. Provides:
     - Session state management with version-specific JSON storage
     - Full-fidelity event storage via ``event_data`` column
-    - Atomic ``create_event_and_update_state`` for durable session mutations
+    - Atomic ``append_event_and_update_state`` for durable session mutations
     - TIMESTAMP WITH TIME ZONE for timezone-aware timestamps
     - Foreign key constraints with cascade delete
     - Efficient upserts using MERGE statement
@@ -1594,7 +1594,7 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
             return
 
         storage_type = self._detect_json_storage_type()
-        logger.info("Creating ADK tables with storage type: %s", storage_type)
+        logger.debug("Creating ADK tables with storage type: %s", storage_type)
 
         with self._config.provide_session() as driver:
             existing = _existing_table_names(driver.data_dictionary.get_tables(driver))
