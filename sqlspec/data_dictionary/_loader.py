@@ -166,8 +166,6 @@ class DataDictionaryLoader:
         normalized_dialect = normalize_dialect_name(dialect)
         normalized_domain = _normalize_domain_key(domain)
         normalized_mode = normalize_dialect_mode(normalized_dialect, mode)
-        if mode is not None and normalized_mode is None:
-            return False
         if not self._ensure_domain_loaded(normalized_dialect, normalized_domain, normalized_mode):
             return False
         loader = self._get_domain_loader(normalized_dialect, normalized_domain, normalized_mode)
@@ -201,20 +199,18 @@ class DataDictionaryLoader:
             self._domain_loaders[key] = loader
         return loader
 
-    def _domain_path_candidates(
-        self, dialect: str, domain: str, mode: str | None
-    ) -> "tuple[tuple[str | None, Traversable], ...]":
+    def _domain_path_candidates(self, dialect: str, domain: str, mode: str | None) -> "tuple[Traversable, ...]":
         """Return candidate resource paths for a domain query pack."""
         try:
             sql_root = resources.files(f"sqlspec.data_dictionary.dialects.{dialect}").joinpath("sql")
         except (ModuleNotFoundError, FileNotFoundError):
             return ()
         if mode is None:
-            return ((None, sql_root.joinpath(f"{domain}.sql")), (None, sql_root.joinpath(domain)))
+            return (sql_root.joinpath(f"{domain}.sql"), sql_root.joinpath(domain))
         return (
-            (mode, sql_root.joinpath(mode).joinpath(f"{domain}.sql")),
-            (mode, sql_root.joinpath(domain).joinpath(f"{mode}.sql")),
-            (mode, sql_root.joinpath(domain).joinpath(mode)),
+            sql_root.joinpath(mode).joinpath(f"{domain}.sql"),
+            sql_root.joinpath(domain).joinpath(f"{mode}.sql"),
+            sql_root.joinpath(domain).joinpath(mode),
         )
 
     def _ensure_domain_loaded(self, dialect: str, domain: str, mode: str | None) -> bool:
@@ -232,21 +228,13 @@ class DataDictionaryLoader:
         if key in self._loaded_domain_paths:
             return True
 
-        for resolved_mode, domain_resource in self._domain_path_candidates(dialect, domain, mode):
-            if domain_resource.is_file():
-                loader = self._get_domain_loader(dialect, domain, resolved_mode)
-                with as_file(domain_resource) as file_path:
-                    loader.load_sql(file_path)
-                self._loaded_domain_paths.add((dialect, domain, resolved_mode))
-                if resolved_mode == mode:
-                    return True
-            elif domain_resource.is_dir():
-                loader = self._get_domain_loader(dialect, domain, resolved_mode)
+        for domain_resource in self._domain_path_candidates(dialect, domain, mode):
+            if domain_resource.is_file() or domain_resource.is_dir():
+                loader = self._get_domain_loader(dialect, domain, mode)
                 with as_file(domain_resource) as domain_path:
                     loader.load_sql(domain_path)
-                self._loaded_domain_paths.add((dialect, domain, resolved_mode))
-                if resolved_mode == mode:
-                    return True
+                self._loaded_domain_paths.add(key)
+                return True
         return False
 
     def _unsupported_domain_query(
