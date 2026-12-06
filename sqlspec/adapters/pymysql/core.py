@@ -933,8 +933,6 @@ def _deserialize_json_dict_rows(
     logger: Any | None = None,
 ) -> "list[dict[str, Any]]":
     """Deserialize JSON fields in dictionary rows in-place."""
-    if not json_indexes:
-        return rows if isinstance(rows, list) else list(rows)
     json_columns = [column_names[idx] for idx in json_indexes if idx < len(column_names)]
     for row in rows:
         for column in json_columns:
@@ -951,8 +949,6 @@ def _deserialize_json_tuple_rows(
     logger: Any | None = None,
 ) -> "list[tuple[Any, ...]]":
     """Deserialize JSON fields in tuple rows using sparse index iteration and lazy row mutation."""
-    if not json_indexes:
-        return rows if isinstance(rows, list) else list(rows)
     result: list[tuple[Any, ...]] = []
     for row in rows:
         row_len = len(row)
