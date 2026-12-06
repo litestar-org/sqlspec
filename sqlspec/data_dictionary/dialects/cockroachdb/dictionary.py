@@ -19,13 +19,9 @@ from sqlspec.data_dictionary import (
     MetadataSupport,
     ObjectIdentity,
     SystemMetadataCapability,
-    SystemMetadataRequest,
-    SystemMetadataResult,
     TableMetadata,
     VersionInfo,
-    ensure_system_metadata_request,
     get_data_dictionary_loader,
-    system_metadata_gated_result,
     unsupported_system_metadata_capability,
 )
 from sqlspec.data_dictionary.dialects.cockroachdb.config import (
@@ -95,10 +91,6 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         """Get view metadata."""
         return self._select_domain(driver, "views", "by_schema", schema_name=self.resolve_schema(schema))
 
-    def get_routines(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> MetadataResult:
-        """Get routine metadata."""
-        return _metadata_result("routines", MetadataCapability.unsupported("routines"))
-
     def get_privileges(
         self, driver: "SyncDriverAdapterBase", object_name: str | None = None, schema: str | None = None
     ) -> MetadataResult:
@@ -120,15 +112,6 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
     def get_sequences(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> MetadataResult:
         """Get sequence metadata."""
         return self._select_domain(driver, "sequences", "by_schema", schema_name=self.resolve_schema(schema))
-
-    def get_system_metadata(
-        self, driver: "SyncDriverAdapterBase", request: SystemMetadataRequest | str | None = None, **kwargs: Any
-    ) -> SystemMetadataResult:
-        """Get opt-in CockroachDB system metadata."""
-        _ = driver
-        metadata_request = ensure_system_metadata_request(request, **kwargs)
-        capability = unsupported_system_metadata_capability(metadata_request.domain)
-        return system_metadata_gated_result(metadata_request, capability)
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> "VersionInfo | None":
         """Get CockroachDB version information."""
@@ -274,7 +257,8 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         if not query.is_supported or query.sql is None:
             return MetadataResult(domain, capability=query.capability, warnings=query.warnings)
         rows = driver.select(query.sql, **parameters)
-        return _metadata_result(domain, _cockroach_metadata_capability(domain), rows)
+        capability = _cockroach_metadata_capability(domain)
+        return MetadataResult(domain, capability=capability, items=tuple(rows), warnings=capability.warnings)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
@@ -330,10 +314,6 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         """Get view metadata."""
         return await self._select_domain(driver, "views", "by_schema", schema_name=self.resolve_schema(schema))
 
-    async def get_routines(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> MetadataResult:
-        """Get routine metadata."""
-        return _metadata_result("routines", MetadataCapability.unsupported("routines"))
-
     async def get_privileges(
         self, driver: "AsyncDriverAdapterBase", object_name: str | None = None, schema: str | None = None
     ) -> MetadataResult:
@@ -355,15 +335,6 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
     async def get_sequences(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> MetadataResult:
         """Get sequence metadata."""
         return await self._select_domain(driver, "sequences", "by_schema", schema_name=self.resolve_schema(schema))
-
-    async def get_system_metadata(
-        self, driver: "AsyncDriverAdapterBase", request: SystemMetadataRequest | str | None = None, **kwargs: Any
-    ) -> SystemMetadataResult:
-        """Get opt-in CockroachDB system metadata."""
-        _ = driver
-        metadata_request = ensure_system_metadata_request(request, **kwargs)
-        capability = unsupported_system_metadata_capability(metadata_request.domain)
-        return system_metadata_gated_result(metadata_request, capability)
 
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> "VersionInfo | None":
         """Get CockroachDB version information."""
@@ -509,7 +480,8 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         if not query.is_supported or query.sql is None:
             return MetadataResult(domain, capability=query.capability, warnings=query.warnings)
         rows = await driver.select(query.sql, **parameters)
-        return _metadata_result(domain, _cockroach_metadata_capability(domain), rows)
+        capability = _cockroach_metadata_capability(domain)
+        return MetadataResult(domain, capability=capability, items=tuple(rows), warnings=capability.warnings)
 
 
 def _cockroach_metadata_capability(domain: str) -> MetadataCapability:
@@ -558,12 +530,6 @@ def _cockroach_metadata_profile(adapter: str, domains: Sequence[str] | None) -> 
         adapter=adapter,
         capabilities=tuple(_cockroach_metadata_capability(domain) for domain in requested_domains),
     )
-
-
-def _metadata_result(
-    domain: str, capability: MetadataCapability, rows: list[Any] | tuple[Any, ...] = ()
-) -> MetadataResult:
-    return MetadataResult(domain, capability=capability, items=tuple(rows), warnings=capability.warnings)
 
 
 def _row_value(row: object, key: str) -> object | None:
