@@ -196,18 +196,32 @@ def test_mssql_column_and_index_query_shapes_cover_sql_server_specific_metadata(
         "type_desc",
         "sys.data_spaces",
         "sys.partition_schemes",
-        "STRING_AGG",
         "is_ms_shipped = 0",
     ):
         assert required_fragment in indexes_text
-    assert "FOR XML" not in indexes_text
     assert "is_included_column = 0" in columns_text
     assert "is_ms_shipped = 0" in columns_text
 
     constraints_text = loader.get_domain_query_text("mssql", "constraints", "by_schema") or ""
-    assert "STRING_AGG" in constraints_text
-    assert "FOR XML" not in constraints_text
     assert "is_ms_shipped = 0" in constraints_text
+
+
+@pytest.mark.parametrize(
+    ("domain", "query_name"),
+    [
+        ("constraints", "by_schema"),
+        ("constraints", "by_table"),
+        ("indexes", "by_schema"),
+        ("indexes", "by_table"),
+        ("ddl", "index_inputs_by_table"),
+    ],
+)
+def test_mssql_catalog_queries_aggregate_with_for_xml_path(domain: str, query_name: str) -> None:
+    """SQL Server catalog queries aggregate key and included columns with SQL Server 2016-compatible FOR XML PATH."""
+    query_text = DataDictionaryLoader().get_domain_query_text("mssql", domain, query_name) or ""
+
+    assert query_text
+    assert "FOR XML PATH('')" in query_text
 
 
 @pytest.mark.parametrize(
