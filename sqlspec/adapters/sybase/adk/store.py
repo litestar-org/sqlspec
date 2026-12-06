@@ -128,61 +128,23 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
         else:
             params = (session_id, app_name, user_id, to_json(state))
 
-        app_lock_sql = f"UPDATE {_table_ref(self._app_state_table)} SET state = state WHERE {_APP_KEY_WHERE}"
-        app_read_sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE {_APP_KEY_WHERE}"
-        app_update_sql = f"""
-        UPDATE {_table_ref(self._app_state_table)}
-        SET state = %s, update_time = GETUTCDATE()
-        WHERE {_APP_KEY_WHERE}
-        """
-        app_insert_sql = f"""
-        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
-        VALUES (%s, %s, GETUTCDATE())
-        """
-
-        user_lock_sql = f"UPDATE {_table_ref(self._user_state_table)} SET state = state WHERE {_USER_KEY_WHERE}"
-        user_read_sql = f"SELECT state FROM {_table_ref(self._user_state_table)} WHERE {_USER_KEY_WHERE}"
-        user_update_sql = f"""
-        UPDATE {_table_ref(self._user_state_table)}
-        SET state = %s, update_time = GETUTCDATE()
-        WHERE {_USER_KEY_WHERE}
-        """
-        user_insert_sql = f"""
-        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (%s, %s, %s, GETUTCDATE())
-        """
-
         def _operation(cursor: Any, mark_scoped: "Callable[[], None]") -> StoredSession:
             cursor.execute(insert_sql, params)
             cursor.execute(select_sql, _exact_params(app_name, user_id, session_id))
             row = _require_created_session_row(cursor.fetchone())
             mark_scoped()
 
-            merged_app_state: dict[str, Any] | None
-            if app_state_delta:
-                merged_app_state = _apply_state_delta(
-                    cursor, app_lock_sql, app_read_sql, app_update_sql, app_insert_sql, (app_name,), app_state_delta
-                )
-            else:
-                cursor.execute(app_read_sql, _exact_params(app_name))
-                app_row = cursor.fetchone()
-                merged_app_state = _json_dict(_row_value(app_row, "state", 0)) if app_row is not None else None
-
-            merged_user_state: dict[str, Any] | None
-            if user_state_delta:
-                merged_user_state = _apply_state_delta(
-                    cursor,
-                    user_lock_sql,
-                    user_read_sql,
-                    user_update_sql,
-                    user_insert_sql,
-                    (app_name, user_id),
-                    user_state_delta,
-                )
-            else:
-                cursor.execute(user_read_sql, _exact_params(app_name, user_id))
-                user_row = cursor.fetchone()
-                merged_user_state = _json_dict(_row_value(user_row, "state", 0)) if user_row is not None else None
+            merged_app_state = self._apply_scoped_state(
+                cursor, self._app_state_table, ("app_name",), (app_name,), app_state_delta, read_when_empty=True
+            )
+            merged_user_state = self._apply_scoped_state(
+                cursor,
+                self._user_state_table,
+                ("app_name", "user_id"),
+                (app_name, user_id),
+                user_state_delta,
+                read_when_empty=True,
+            )
 
             session = _session_record_from_row(row)
             session["state"] = merge_scoped_state(session["state"], merged_app_state, merged_user_state)
@@ -323,28 +285,6 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
         FROM {_table_ref(self._session_table)}
         WHERE {_SESSION_KEY_WHERE}
         """
-        app_lock_sql = f"UPDATE {_table_ref(self._app_state_table)} SET state = state WHERE {_APP_KEY_WHERE}"
-        app_read_sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE {_APP_KEY_WHERE}"
-        app_update_sql = f"""
-        UPDATE {_table_ref(self._app_state_table)}
-        SET state = %s, update_time = GETUTCDATE()
-        WHERE {_APP_KEY_WHERE}
-        """
-        app_insert_sql = f"""
-        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
-        VALUES (%s, %s, GETUTCDATE())
-        """
-        user_lock_sql = f"UPDATE {_table_ref(self._user_state_table)} SET state = state WHERE {_USER_KEY_WHERE}"
-        user_read_sql = f"SELECT state FROM {_table_ref(self._user_state_table)} WHERE {_USER_KEY_WHERE}"
-        user_update_sql = f"""
-        UPDATE {_table_ref(self._user_state_table)}
-        SET state = %s, update_time = GETUTCDATE()
-        WHERE {_USER_KEY_WHERE}
-        """
-        user_insert_sql = f"""
-        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (%s, %s, %s, GETUTCDATE())
-        """
 
         def _operation(cursor: Any, mark_scoped: "Callable[[], None]") -> StoredSession:
             cursor.execute(update_sql, (to_json(state), *_exact_params(app_name, user_id, session_id)))
@@ -354,25 +294,16 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
                 _raise_session_not_found(session_id)
             cursor.execute(_insert_event_sql(self._events_table), _event_insert_params(event_record))
             mark_scoped()
-            merged_app_state = (
-                _apply_state_delta(
-                    cursor, app_lock_sql, app_read_sql, app_update_sql, app_insert_sql, (app_name,), app_state_delta
-                )
-                if app_state_delta
-                else None
+            merged_app_state = self._apply_scoped_state(
+                cursor, self._app_state_table, ("app_name",), (app_name,), app_state_delta, read_when_empty=False
             )
-            merged_user_state = (
-                _apply_state_delta(
-                    cursor,
-                    user_lock_sql,
-                    user_read_sql,
-                    user_update_sql,
-                    user_insert_sql,
-                    (app_name, user_id),
-                    user_state_delta,
-                )
-                if user_state_delta
-                else None
+            merged_user_state = self._apply_scoped_state(
+                cursor,
+                self._user_state_table,
+                ("app_name", "user_id"),
+                (app_name, user_id),
+                user_state_delta,
+                read_when_empty=False,
             )
             session = _session_record_from_row(row)
             if merged_app_state is not None or merged_user_state is not None:
@@ -407,22 +338,20 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
 
     def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than ``before``."""
-        sql = f"DELETE FROM {_table_ref(self._events_table)} WHERE timestamp < %s"
-        params: list[Any] = [before]
-        if app_name is not None:
-            sql += f" AND {_exact_key_predicate('app_name')}"
-            params.extend(_exact_params(app_name))
-        try:
-            return self._execute(sql, tuple(params), commit=True)
-        except (SybaseError, SQLSpecError) as exc:
-            if _is_sybase_table_missing(exc):
-                return 0
-            raise
+        return self._delete_before(self._events_table, "timestamp", before, app_name)
 
     def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time is older than ``updated_before``."""
-        sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE update_time < %s"
-        params: list[Any] = [updated_before]
+        return self._delete_before(self._session_table, "update_time", updated_before, app_name)
+
+    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete user state rows whose update_time is older than ``updated_before``."""
+        return self._delete_before(self._user_state_table, "update_time", updated_before, app_name)
+
+    def _delete_before(self, table: str, column: str, cutoff: datetime, app_name: "str | None") -> int:
+        """Delete rows whose ``column`` is older than ``cutoff``; a missing table deletes nothing."""
+        sql = f"DELETE FROM {_table_ref(table)} WHERE {column} < %s"
+        params: list[Any] = [cutoff]
         if app_name is not None:
             sql += f" AND {_exact_key_predicate('app_name')}"
             params.extend(_exact_params(app_name))
@@ -433,19 +362,48 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
                 return 0
             raise
 
-    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete user state rows whose update_time is older than ``updated_before``."""
-        sql = f"DELETE FROM {_table_ref(self._user_state_table)} WHERE update_time < %s"
-        params: list[Any] = [updated_before]
-        if app_name is not None:
-            sql += f" AND {_exact_key_predicate('app_name')}"
-            params.extend(_exact_params(app_name))
-        try:
-            return self._execute(sql, tuple(params), commit=True)
-        except (SybaseError, SQLSpecError) as exc:
-            if _is_sybase_table_missing(exc):
-                return 0
-            raise
+    def _apply_scoped_state(
+        self,
+        cursor: Any,
+        table: str,
+        key_columns: "tuple[str, ...]",
+        key_values: "tuple[str, ...]",
+        delta: "dict[str, Any] | None",
+        *,
+        read_when_empty: bool,
+    ) -> "dict[str, Any] | None":
+        """Merge ``delta`` into one scoped-state row under a no-op UPDATE row lock, or read the row when ``delta`` is empty."""
+        table_ref = _table_ref(table)
+        key_where = _exact_where(*key_columns)
+        key_params = _exact_params(*key_values)
+        read_sql = f"SELECT state FROM {table_ref} WHERE {key_where}"
+        if not delta:
+            if not read_when_empty:
+                return None
+            cursor.execute(read_sql, key_params)
+            row = cursor.fetchone()
+            return _json_dict(_row_value(row, "state", 0)) if row is not None else None
+        insert_columns = ", ".join(key_columns)
+        insert_placeholders = ", ".join(["%s"] * (len(key_columns) + 1))
+        update_sql = f"""
+        UPDATE {table_ref}
+        SET state = %s, update_time = GETUTCDATE()
+        WHERE {key_where}
+        """
+        insert_sql = f"""
+        INSERT INTO {table_ref} ({insert_columns}, state, update_time)
+        VALUES ({insert_placeholders}, GETUTCDATE())
+        """
+        cursor.execute(f"UPDATE {table_ref} SET state = state WHERE {key_where}", key_params)
+        cursor.execute(read_sql, key_params)
+        row = cursor.fetchone()
+        if row is not None:
+            merged = {**_json_dict(_row_value(row, "state", 0)), **delta}
+            cursor.execute(update_sql, (to_json(merged), *key_params))
+            return merged
+        merged = dict(delta)
+        cursor.execute(insert_sql, (*key_values, to_json(merged)))
+        return merged
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
@@ -522,7 +480,17 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
 
     def _index_specs(self) -> "list[tuple[str, str, str]]":
         """Return ``(index_name, table, columns)`` specs for session and event indexes."""
-        return [*_sessions_index_specs(self._session_table), *_events_index_specs(self._events_table)]
+        _, session_name = split_schema_and_table(self._session_table)
+        _, events_name = split_schema_and_table(self._events_table)
+        return [
+            (f"idx_{session_name}_app_user", self._session_table, "app_name, user_id"),
+            (f"idx_{session_name}_update_time", self._session_table, "update_time DESC"),
+            (f"idx_{events_name}_scope", self._events_table, "app_name, user_id, session_id, timestamp ASC"),
+            (f"idx_{events_name}_session", self._events_table, "session_id, timestamp ASC"),
+            (f"idx_{events_name}_invocation", self._events_table, "invocation_id"),
+            (f"idx_{events_name}_timestamp", self._events_table, "timestamp ASC"),
+            (f"idx_{events_name}_app_timestamp", self._events_table, "app_name, timestamp ASC"),
+        ]
 
     def _schema_targets(self) -> "list[SchemaTarget]":
         """Construct Sybase ASE SchemaTarget definitions in FK dependency order."""
@@ -556,23 +524,32 @@ class SybaseADKStore(BaseSyncADKStore["SybaseConfig"]):
 
     def _sessions_table_ddl(self) -> str:
         """Return Sybase ASE DDL for the ADK session table."""
-        return _sessions_table_ddl(self._session_table, JSON_COLUMN_TYPE, self._owner_id_column_ddl)
+        return _guard_create_table_sql(
+            self._session_table,
+            _sessions_create_table_sql(self._session_table, JSON_COLUMN_TYPE, self._owner_id_column_ddl),
+        )
 
     def _events_table_ddl(self) -> str:
         """Return Sybase ASE DDL for the ADK event table."""
-        return _events_table_ddl(self._events_table, self._session_table, JSON_COLUMN_TYPE)
+        return _guard_create_table_sql(
+            self._events_table, _events_create_table_sql(self._events_table, self._session_table, JSON_COLUMN_TYPE)
+        )
 
     def _app_states_table_ddl(self) -> str:
         """Return Sybase ASE DDL for the app-scoped state table."""
-        return _app_states_table_ddl(self._app_state_table, JSON_COLUMN_TYPE)
+        return _guard_create_table_sql(
+            self._app_state_table, _app_states_create_table_sql(self._app_state_table, JSON_COLUMN_TYPE)
+        )
 
     def _user_states_table_ddl(self) -> str:
         """Return Sybase ASE DDL for the user-scoped state table."""
-        return _user_states_table_ddl(self._user_state_table, JSON_COLUMN_TYPE)
+        return _guard_create_table_sql(
+            self._user_state_table, _user_states_create_table_sql(self._user_state_table, JSON_COLUMN_TYPE)
+        )
 
     def _metadata_table_ddl(self) -> str:
         """Return Sybase ASE DDL for the ADK metadata table."""
-        return _metadata_table_ddl(self._metadata_table)
+        return _guard_create_table_sql(self._metadata_table, _metadata_create_table_sql(self._metadata_table))
 
     def _drop_app_states_table_sql(self) -> str:
         ref = escape_sql_literal(_table_ref(self._app_state_table))
@@ -803,12 +780,10 @@ class SybaseADKMemoryStore(BaseSyncADKMemoryStore["SybaseConfig"]):
         return [_build_sybase_target(self._memory_table, inner_ddl, self._memory_table_ddl())]
 
     def _memory_table_ddl(self) -> str:
-        table_ref = _table_ref(self._memory_table)
-        escaped_ref = escape_sql_literal(table_ref)
-        create_sql = escape_sql_literal(
-            _memory_create_table_sql(self._memory_table, JSON_COLUMN_TYPE, self._owner_id_column_ddl)
+        return _guard_create_table_sql(
+            self._memory_table,
+            _memory_create_table_sql(self._memory_table, JSON_COLUMN_TYPE, self._owner_id_column_ddl),
         )
-        return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{create_sql}');"
 
     def _memory_index_specs(self) -> "list[tuple[str, str, str]]":
         """Return ``(index_name, table, columns)`` specs for memory-table indexes."""
@@ -883,6 +858,12 @@ def _existing_index_names(driver: "SybaseDriver", index_specs: "list[tuple[str, 
     return existing
 
 
+def _guard_create_table_sql(table: str, create_sql: str) -> str:
+    """Wrap an unguarded CREATE TABLE statement so it runs only when the table is absent."""
+    escaped_ref = escape_sql_literal(_table_ref(table))
+    return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{escape_sql_literal(create_sql)}');"
+
+
 def _sessions_create_table_sql(table: str, json_column_type: str, owner_id_column_ddl: "str | None") -> str:
     owner_line = f", {owner_id_column_ddl}" if owner_id_column_ddl else ""
     table_ref = _table_ref(table)
@@ -897,20 +878,6 @@ def _sessions_create_table_sql(table: str, json_column_type: str, owner_id_colum
         f"CONSTRAINT {_constraint_ref('pk', table, 'id')} PRIMARY KEY (id)"
         ")"
     )
-
-
-def _sessions_table_ddl(table: str, json_column_type: str, owner_id_column_ddl: "str | None") -> str:
-    escaped_ref = escape_sql_literal(_table_ref(table))
-    create_sql = escape_sql_literal(_sessions_create_table_sql(table, json_column_type, owner_id_column_ddl))
-    return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{create_sql}');"
-
-
-def _sessions_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_app_user", table, "app_name, user_id"),
-        (f"idx_{table_name}_update_time", table, "update_time DESC"),
-    ]
 
 
 def _events_create_table_sql(table: str, session_table: str, json_column_type: str) -> str:
@@ -931,23 +898,6 @@ def _events_create_table_sql(table: str, session_table: str, json_column_type: s
     )
 
 
-def _events_table_ddl(table: str, session_table: str, json_column_type: str) -> str:
-    escaped_ref = escape_sql_literal(_table_ref(table))
-    create_sql = escape_sql_literal(_events_create_table_sql(table, session_table, json_column_type))
-    return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{create_sql}');"
-
-
-def _events_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_scope", table, "app_name, user_id, session_id, timestamp ASC"),
-        (f"idx_{table_name}_session", table, "session_id, timestamp ASC"),
-        (f"idx_{table_name}_invocation", table, "invocation_id"),
-        (f"idx_{table_name}_timestamp", table, "timestamp ASC"),
-        (f"idx_{table_name}_app_timestamp", table, "app_name, timestamp ASC"),
-    ]
-
-
 def _app_states_create_table_sql(table: str, json_column_type: str) -> str:
     table_ref = _table_ref(table)
     return (
@@ -958,12 +908,6 @@ def _app_states_create_table_sql(table: str, json_column_type: str) -> str:
         f"CONSTRAINT {_constraint_ref('pk', table, 'app_name')} PRIMARY KEY (app_name)"
         ")"
     )
-
-
-def _app_states_table_ddl(table: str, json_column_type: str) -> str:
-    escaped_ref = escape_sql_literal(_table_ref(table))
-    create_sql = escape_sql_literal(_app_states_create_table_sql(table, json_column_type))
-    return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{create_sql}');"
 
 
 def _user_states_create_table_sql(table: str, json_column_type: str) -> str:
@@ -979,12 +923,6 @@ def _user_states_create_table_sql(table: str, json_column_type: str) -> str:
     )
 
 
-def _user_states_table_ddl(table: str, json_column_type: str) -> str:
-    escaped_ref = escape_sql_literal(_table_ref(table))
-    create_sql = escape_sql_literal(_user_states_create_table_sql(table, json_column_type))
-    return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{create_sql}');"
-
-
 def _metadata_create_table_sql(table: str) -> str:
     table_ref = _table_ref(table)
     return (
@@ -994,12 +932,6 @@ def _metadata_create_table_sql(table: str) -> str:
         f"CONSTRAINT {_constraint_ref('pk', table, 'key')} PRIMARY KEY ([key])"
         ")"
     )
-
-
-def _metadata_table_ddl(table: str) -> str:
-    escaped_ref = escape_sql_literal(_table_ref(table))
-    create_sql = escape_sql_literal(_metadata_create_table_sql(table))
-    return f"IF OBJECT_ID('{escaped_ref}') IS NULL EXECUTE('{create_sql}');"
 
 
 def _memory_create_table_sql(table: str, json_column_type: str, owner_id_column_ddl: "str | None") -> str:
@@ -1290,29 +1222,6 @@ def _session_list_query(
     ORDER BY {column} {direction}, id {direction}{page_clause}
     """
     return sql, tuple(params)
-
-
-def _apply_state_delta(
-    cursor: Any,
-    lock_sql: str,
-    read_sql: str,
-    update_sql: str,
-    insert_sql: str,
-    key_params: "tuple[Any, ...]",
-    delta: "dict[str, Any]",
-) -> "dict[str, Any]":
-    """Acquire an exclusive row lock via a no-op UPDATE, then read, merge, and persist scoped state."""
-    predicate_params = _exact_params(*key_params)
-    cursor.execute(lock_sql, predicate_params)
-    cursor.execute(read_sql, predicate_params)
-    row = cursor.fetchone()
-    if row is not None:
-        merged_state = {**_json_dict(_row_value(row, "state", 0)), **delta}
-        cursor.execute(update_sql, (to_json(merged_state), *predicate_params))
-        return merged_state
-    merged_state = dict(delta)
-    cursor.execute(insert_sql, (*key_params, to_json(merged_state)))
-    return merged_state
 
 
 def _rollback_transaction(conn: Any, cursor: Any, explicit_tx: bool) -> None:
