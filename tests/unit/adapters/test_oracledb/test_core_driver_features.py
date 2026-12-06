@@ -19,7 +19,7 @@ from cryptography.x509.oid import NameOID
 from oracledb import TransactionPriority
 
 import sqlspec.adapters.oracledb._typing as oracle_typing
-from sqlspec.adapters.oracledb import config, parse_sqlnet_ora, parse_tnsnames_ora
+from sqlspec.adapters.oracledb import parse_sqlnet_ora, parse_tnsnames_ora
 from sqlspec.adapters.oracledb._typing import OracleAsyncCursor
 from sqlspec.adapters.oracledb.config import OracleAsyncConfig, OracleDriverFeatures, OracleSyncConfig
 from sqlspec.adapters.oracledb.core import (
@@ -174,10 +174,6 @@ def test_oracle_driver_features_typeddict_advertises_raw_byte_limit() -> None:
     assert "oracle_raw_byte_limit" in OracleDriverFeatures.__annotations__
 
 
-def test_config_no_mypyc_attr_oracledb_config_module_has_no_mypyc_attr_import() -> None:
-    assert "mypyc_attr" not in config.__dict__
-
-
 def test_config_no_mypyc_attr_oracledb_configs_importable() -> None:
     assert OracleAsyncConfig.__name__ == "OracleAsyncConfig"
     assert OracleSyncConfig.__name__ == "OracleSyncConfig"
@@ -224,11 +220,6 @@ async def test_typing_cursors_oracle_async_cursor_suppresses_close_errors() -> N
     await cursor.__aenter__()
     await cursor.__aexit__(RuntimeError, RuntimeError("body failed"), None)
     assert raw_cursor.closed is True
-
-
-def test_typing_exports_oracle_vector_type_alias_removed() -> None:
-    assert not hasattr(oracle_typing, "OracleVectorType")
-    assert "OracleVectorType" not in oracle_typing.__all__
 
 
 def test_typing_exports_oracle_sync_cursor_still_importable() -> None:

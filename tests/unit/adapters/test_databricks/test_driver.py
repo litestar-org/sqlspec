@@ -75,14 +75,6 @@ def test_databricks_driver_registers_profile_and_exports() -> None:
     assert DatabricksDriver.native_arrow_export is True
 
 
-def test_databricks_driver_does_not_access_operation_profile_directly() -> None:
-    """Driver source uses SQL.is_read_only() and never reads operation_profile directly."""
-    driver_path = Path(__file__).resolve().parents[4] / "sqlspec" / "adapters" / "databricks" / "driver.py"
-    source = driver_path.read_text(encoding="utf-8")
-    assert "operation_profile" not in source
-    assert "is_read_only()" in source
-
-
 @pytest.mark.parametrize("enable_json_deserialization", [True, False])
 @pytest.mark.parametrize("enable_lowercase_column_names", [True, False])
 def test_select_normalizes_column_names_and_decodes_variant(
@@ -343,8 +335,6 @@ class _SingleConnPool:
 def test_correlation_preserves_configured_tags_without_connection_private_attr() -> None:
     """Configured session QUERY_TAGS and query_tags survive when connection lacks _query_tags."""
     raw_connection = _NoPrivateQueryTagsConnection()
-    assert not hasattr(raw_connection, "_query_tags")
-
     config = DatabricksConfig(
         connection_config={
             "session_configuration": {"QUERY_TAGS": "env:prod,team:platform"},

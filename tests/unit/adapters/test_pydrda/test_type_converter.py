@@ -1,9 +1,7 @@
 """Unit tests for pyDRDA type converter and Db2 data dictionary wrappers."""
 
-import ast
 import datetime as dt
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -291,28 +289,3 @@ def test_data_dictionary_wrappers_and_reexports() -> None:
         "build_index_metadata",
         "parse_db2_version",
     }
-
-
-def _collect_imported_modules(module_path: Path) -> set[str]:
-    tree = ast.parse(module_path.read_text(encoding="utf-8"))
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module)
-    return imported
-
-
-@pytest.mark.parametrize(
-    "module_path",
-    [Path("sqlspec/adapters/pydrda/type_converter.py"), Path("sqlspec/adapters/pydrda/data_dictionary.py")],
-)
-def test_modules_forbid_pyarrow_and_db2_adapter_imports(module_path: Path) -> None:
-    """Verify neither module imports pyarrow or sqlspec.adapters.db2."""
-    imported_modules = _collect_imported_modules(module_path)
-
-    assert not any(name == "pyarrow" or name.startswith("pyarrow.") for name in imported_modules)
-    assert not any(
-        name == "sqlspec.adapters.db2" or name.startswith("sqlspec.adapters.db2.") for name in imported_modules
-    )

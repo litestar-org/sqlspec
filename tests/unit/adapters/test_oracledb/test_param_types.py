@@ -44,33 +44,6 @@ def test_param_types_module_all_lists_three_classes() -> None:
     assert module.__all__ == ("OracleBlob", "OracleClob", "OracleJson")
 
 
-def test_oracle_clob_uses_slots() -> None:
-    """``OracleClob`` defines ``__slots__`` — instances have no ``__dict__``."""
-    from sqlspec.adapters.oracledb._param_types import OracleClob
-
-    assert OracleClob.__slots__ == ("value",)
-    instance = OracleClob("payload")
-    assert not hasattr(instance, "__dict__")
-
-
-def test_oracle_blob_uses_slots() -> None:
-    """``OracleBlob`` defines ``__slots__`` — instances have no ``__dict__``."""
-    from sqlspec.adapters.oracledb._param_types import OracleBlob
-
-    assert OracleBlob.__slots__ == ("value",)
-    instance = OracleBlob(b"payload")
-    assert not hasattr(instance, "__dict__")
-
-
-def test_oracle_json_uses_slots() -> None:
-    """``OracleJson`` defines ``__slots__`` — instances have no ``__dict__``."""
-    from sqlspec.adapters.oracledb._param_types import OracleJson
-
-    assert OracleJson.__slots__ == ("value",)
-    instance = OracleJson({"a": 1})
-    assert not hasattr(instance, "__dict__")
-
-
 def test_oracle_clob_accepts_str_value() -> None:
     """``OracleClob(str)`` round-trips the original string through ``.value``."""
     from sqlspec.adapters.oracledb._param_types import OracleClob

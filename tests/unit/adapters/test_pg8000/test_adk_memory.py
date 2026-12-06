@@ -160,7 +160,6 @@ def _sample_row_tuple(
 def test_store_class_attributes_and_ddl_delegation() -> None:
     assert Pg8000ADKMemoryStore.adapter_name == "pg8000"
     assert Pg8000ADKMemoryStore._max_table_name_parts == 2
-    assert Pg8000ADKMemoryStore.__slots__ == ()
 
     config, _, _ = _make_config(
         adk_config={

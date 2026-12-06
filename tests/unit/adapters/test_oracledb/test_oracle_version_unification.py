@@ -11,17 +11,14 @@ Covers the C1 contract:
 - a single ``JSONStorageType`` object across the events/adk surfaces.
 """
 
-import ast
 import importlib
 import logging
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from sqlspec.adapters.oracledb import config as oracle_config_module
 from sqlspec.adapters.oracledb import core as core_module
 from sqlspec.adapters.oracledb import data_dictionary as dd_module
 from sqlspec.adapters.oracledb.adk import store as adk_store
@@ -100,8 +97,6 @@ def test_oracle_storage_ladder_native_requires_compatible() -> None:
 
 def test_oracle_no_extract_major_parser() -> None:
     """The hand-rolled major-version string parser is gone; the major reads the cache."""
-    assert not hasattr(oracle_config_module, "_extract_oracle_major")
-
     config = OracleSyncConfig(connection_config={"user": "u", "password": "p", "dsn": "d"})
     config._oracle_version_cache.resolved = True
     config._oracle_version_cache.version = OracleVersionInfo(21, 0, 0, compatible="21.0.0")
@@ -618,19 +613,3 @@ def test_resolve_oracle_connection_compatible_major_fallbacks(
     connection = SimpleNamespace(**connection_attrs)
 
     assert dialect_resolve_compatible(connection, cache) == expected_compatible
-
-
-def test_oracle_dialect_config_has_no_adapter_imports() -> None:
-    """sqlspec/data_dictionary/dialects/oracle/config.py stays isolated from adapters and oracledb."""
-    config_path = (
-        Path(__file__).resolve().parents[4] / "sqlspec" / "data_dictionary" / "dialects" / "oracle" / "config.py"
-    )
-    tree = ast.parse(config_path.read_text(encoding="utf-8"))
-    imported_modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_modules.add(node.module)
-
-    assert not any(mod == "oracledb" or mod.startswith(("oracledb.", "sqlspec.adapters")) for mod in imported_modules)

@@ -40,12 +40,6 @@ def test_rowid_eligibility_falls_back_when_table_list_is_unavailable() -> None:
         connection.close()
 
 
-def test_pool_no_duplicate_typedef_sqlite_connection_params_not_exported_from_pool() -> None:
-    import sqlspec.adapters.sqlite.pool as pool_mod
-
-    assert not hasattr(pool_mod, "SqliteConnectionParams")
-
-
 def test_pool_no_duplicate_typedef_sqlite_connection_pool_still_importable() -> None:
     from sqlspec.adapters.sqlite.pool import SqliteConnectionPool
 

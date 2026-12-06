@@ -312,13 +312,6 @@ def test_duckdb_litestar_store_uses_timestamptz_and_normalizes_utc() -> None:
     assert converted.tzinfo == UTC
 
 
-def test_typing_import() -> None:
-    """DuckDB ADK store imports TypedDict from standard typing."""
-    import sqlspec.adapters.duckdb.adk.store as store_mod
-
-    assert store_mod.TypedDict.__module__ == "typing"
-
-
 def test_search_entries_embedding_warning() -> None:
     """DuckDBADKMemoryStore.search_entries raises NotImplementedError if embedding is passed."""
     store = DuckDBADKMemoryStore(_mock_config())

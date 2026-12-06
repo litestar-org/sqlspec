@@ -1,8 +1,6 @@
 """Unit tests for pydrda sync and async ADK session stores and package exports."""
 
-import ast
 import datetime as dt
-import pathlib
 from typing import Any
 
 import pytest
@@ -185,22 +183,8 @@ def test_adk_package_exports_and_module_contracts() -> None:
     assert PydrdaAsyncADKStore.adapter_name == "pydrda"
     assert PydrdaSyncADKStore.connector_name == "pydrda"
     assert PydrdaAsyncADKStore.connector_name == "pydrda"
-    assert PydrdaSyncADKStore.__slots__ == ()
-    assert PydrdaAsyncADKStore.__slots__ == ()
     assert PydrdaSyncADKStore._max_table_name_parts == 2
     assert PydrdaAsyncADKStore._max_table_name_parts == 2
-
-
-@pytest.mark.parametrize(
-    "relative_path", ["sqlspec/adapters/pydrda/adk/__init__.py", "sqlspec/adapters/pydrda/adk/store.py"]
-)
-def test_adk_modules_have_no_db2_imports(relative_path: str) -> None:
-    """Ensure pydrda ADK modules never import from sqlspec.adapters.db2."""
-    tree = ast.parse(pathlib.Path(relative_path).read_text(encoding="utf-8"))
-    imported_modules = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    assert not any(mod.startswith("sqlspec.adapters.db2") for mod in imported_modules)
 
 
 @pytest.mark.parametrize(

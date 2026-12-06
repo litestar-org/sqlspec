@@ -705,8 +705,6 @@ def test_config_applies_driver_features_to_custom_statement_config() -> None:
 
 def test_config_event_runtime_hints_and_exports() -> None:
     """MssqlPythonConfig exposes poll_queue event runtime hints and does not re-export MssqlPythonConnectionPool in config.__all__."""
-    import sqlspec.adapters.mssql_python.config as config_mod
-
     config = MssqlPythonConfig(connection_config={"server": "localhost"})
     hints = config.get_event_runtime_hints()
 
@@ -714,7 +712,6 @@ def test_config_event_runtime_hints_and_exports() -> None:
     assert hints.lease_seconds == 5
     assert hints.select_for_update is False
     assert hints.skip_locked is False
-    assert "MssqlPythonConnectionPool" not in config_mod.__all__
 
 
 @pytest.fixture

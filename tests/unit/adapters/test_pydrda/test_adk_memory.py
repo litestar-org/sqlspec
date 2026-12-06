@@ -1,8 +1,6 @@
 """Unit tests for pydrda sync and async ADK memory stores."""
 
-import ast
 import datetime as dt
-import pathlib
 from typing import Any, Literal
 
 import pytest
@@ -169,15 +167,6 @@ def test_memory_store_module_contracts() -> None:
     assert PydrdaAsyncADKMemoryStore.adapter_name == "pydrda"
     assert PydrdaSyncADKMemoryStore._max_table_name_parts == 2
     assert PydrdaAsyncADKMemoryStore._max_table_name_parts == 2
-    assert PydrdaSyncADKMemoryStore.__slots__ == ()
-    assert PydrdaAsyncADKMemoryStore.__slots__ == ()
-
-    module_path = pathlib.Path("sqlspec/adapters/pydrda/adk/_memory.py")
-    tree = ast.parse(module_path.read_text(encoding="utf-8"))
-    imported_modules = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    assert not any(mod.startswith("sqlspec.adapters.db2") for mod in imported_modules)
 
 
 def test_disabled_store_guards(

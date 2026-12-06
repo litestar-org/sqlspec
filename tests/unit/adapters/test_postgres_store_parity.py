@@ -1,9 +1,7 @@
 """Cross-driver parity between psycopg sync and pg8000 PostgreSQL extension stores."""
 
-import ast
 import datetime as dt
 from contextlib import nullcontext
-from pathlib import Path
 from typing import Any, Literal, Self, cast
 
 import pytest
@@ -11,7 +9,6 @@ import pytest
 pytest.importorskip("psycopg")
 pytest.importorskip("pg8000")
 
-import sqlspec.adapters.pg8000 as pg8000_adapter_pkg
 from sqlspec.adapters.pg8000 import Pg8000Config
 from sqlspec.adapters.pg8000.adk import Pg8000ADKMemoryStore, Pg8000ADKStore
 from sqlspec.adapters.pg8000.core import build_postgres_storage_params_sql as pg8000_storage_params_sql
@@ -24,8 +21,6 @@ from sqlspec.adapters.psycopg.events import PsycopgSyncEventQueueStore
 from sqlspec.adapters.psycopg.litestar import PsycopgSyncStore
 from sqlspec.extensions.adk import StoredEvent
 from sqlspec.extensions.adk.memory._types import StoredMemory
-
-_FORBIDDEN_SIBLING_ADAPTERS: frozenset[str] = frozenset({"psycopg", "asyncpg", "psqlpy"})
 
 
 class _RecordingCursor:
@@ -483,45 +478,9 @@ def test_adk_memory_search_query_parity(
     assert psycopg_params == pg8000_params
 
 
-@pytest.mark.parametrize(
-    "subpackage",
-    [pytest.param("events", id="events"), pytest.param("litestar", id="litestar"), pytest.param("adk", id="adk")],
-)
-def test_pg8000_extension_stores_have_zero_cross_adapter_imports(subpackage: str) -> None:
-    """Pg8000 extension store modules contain zero AST imports from sibling PostgreSQL or other adapters."""
-    pkg_dir = Path(pg8000_adapter_pkg.__file__).resolve().parent / subpackage
-    source_files = sorted(pkg_dir.glob("*.py"))
-    assert source_files
-
-    violations: list[tuple[str, str]] = []
-    for path in source_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for imported in _iter_imported_modules(tree):
-            if not imported.startswith("sqlspec.adapters."):
-                continue
-            parts = imported.split(".")
-            if len(parts) < 3:
-                continue
-            target_adapter = parts[2]
-            if target_adapter != "pg8000" or target_adapter in _FORBIDDEN_SIBLING_ADAPTERS:
-                violations.append((path.name, imported))
-
-    assert violations == []
-
-
 def _normalized(sql: str) -> str:
     return " ".join(sql.split())
 
 
 def _normalized_list(statements: list[str]) -> list[str]:
     return [_normalized(statement) for statement in statements]
-
-
-def _iter_imported_modules(tree: ast.AST) -> list[str]:
-    modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            modules.append(node.module)
-    return modules

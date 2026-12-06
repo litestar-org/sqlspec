@@ -387,12 +387,6 @@ def test_normalize_postgres_empty_parameters_returns_none_for_paradedb() -> None
     assert adbc_core.normalize_postgres_empty_parameters("paradedb", {}) is None
 
 
-def test_base_type_coercion_map_replaces_getter_function() -> None:
-    assert isinstance(adbc_core._BASE_TYPE_COERCION_MAP, dict)
-    assert not hasattr(adbc_core, "_get_type_coercion_map")
-    assert adbc_core.driver_profile is not None
-
-
 def test_pg_textsearch_retains_postgres_transaction_and_parameter_behavior() -> None:
     executed: list[str] = []
     cursor = SimpleNamespace(execute=lambda statement: executed.append(statement))

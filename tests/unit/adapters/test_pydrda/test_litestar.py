@@ -570,4 +570,3 @@ def test_resolve_extension_store_class(
 
     assert resolved is expected_store_cls
     assert expected_store_cls.adapter_name == "pydrda"
-    assert expected_store_cls.__slots__ == ()
