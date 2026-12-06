@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec.adapters.oracledb.core import format_table_identifier
 from sqlspec.builder import CreateTable, Select, sql
-from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
+from sqlspec.migrations.tracker import (
+    AsyncMigrationTracker,
+    SyncMigrationTracker,
+    _log_migration_recorded,
+    _log_migration_removed,
+    _log_version_updated,
+)
 from sqlspec.migrations.version import parse_version
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -290,6 +296,7 @@ class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTrack
         driver.execute(record_sql)
         if commit:
             driver.commit()
+        _log_migration_recorded(driver, version)
 
     def remove_migration(self, driver: "SyncDriverAdapterBase", version: str, *, commit: bool = True) -> None:
         """Remove a migration record.
@@ -303,6 +310,7 @@ class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTrack
         driver.execute(remove_sql)
         if commit:
             driver.commit()
+        _log_migration_removed(driver, version)
 
     def update_version_record(
         self,
@@ -348,6 +356,7 @@ class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTrack
             raise ValueError(msg)
 
         driver.commit()
+        _log_version_updated(driver, old_version, new_version)
 
     def _migrate_schema_if_needed(self, driver: "SyncDriverAdapterBase") -> None:
         """Check for and add any missing columns to the tracking table.
@@ -519,6 +528,7 @@ class OracleAsyncMigrationTracker(OracleMigrationTrackerMixin, AsyncMigrationTra
         await driver.execute(record_sql)
         if commit:
             await driver.commit()
+        _log_migration_recorded(driver, version)
 
     async def remove_migration(self, driver: "AsyncDriverAdapterBase", version: str, *, commit: bool = True) -> None:
         """Remove a migration record.
@@ -532,6 +542,7 @@ class OracleAsyncMigrationTracker(OracleMigrationTrackerMixin, AsyncMigrationTra
         await driver.execute(remove_sql)
         if commit:
             await driver.commit()
+        _log_migration_removed(driver, version)
 
     async def update_version_record(
         self,
@@ -577,6 +588,7 @@ class OracleAsyncMigrationTracker(OracleMigrationTrackerMixin, AsyncMigrationTra
             raise ValueError(msg)
 
         await driver.commit()
+        _log_version_updated(driver, old_version, new_version)
 
     async def _migrate_schema_if_needed(self, driver: "AsyncDriverAdapterBase") -> None:
         """Check for and add any missing columns to the tracking table.

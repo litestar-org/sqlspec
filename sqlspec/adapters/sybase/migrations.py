@@ -1,12 +1,8 @@
 """Sybase ASE-specific migration tracker."""
 
 import logging
-import os
 from contextlib import suppress
 from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 from sqlspec.adapters.sybase.core import (
     escape_sql_literal,
@@ -16,7 +12,6 @@ from sqlspec.adapters.sybase.core import (
 )
 from sqlspec.builder import CreateTable, sql
 from sqlspec.migrations.tracker import SyncMigrationTracker
-from sqlspec.migrations.version import parse_version
 from sqlspec.observability import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
 
@@ -102,42 +97,6 @@ class SybaseSyncMigrationTracker(SybaseMigrationTrackerMixin, SyncMigrationTrack
         driver.execute_script(self._idempotent_tracking_table_ddl_text())
         self._commit_if_needed(driver)
         self._migrate_schema_if_needed(driver)
-
-    def record_migration(
-        self,
-        driver: "SyncDriverAdapterBase",
-        version: str,
-        description: str,
-        execution_time_ms: int,
-        checksum: str,
-        *,
-        commit: bool = True,
-        replaces: "Sequence[str] | None" = None,
-    ) -> None:
-        """Record a successfully applied migration with Sybase ASE-compatible metadata."""
-        parsed_version = parse_version(version)
-        version_type = parsed_version.type.value
-        result = driver.execute(self._next_execution_sequence_query())
-        next_sequence = result.get_data()[0]["next_seq"] if result.data else 1
-        applied_by = os.environ.get("USER", "unknown")
-        if replaces:
-            statement = self._record_squashed_migration_statement(
-                version,
-                version_type,
-                next_sequence,
-                description,
-                execution_time_ms,
-                checksum,
-                applied_by,
-                ",".join(replaces),
-            )
-        else:
-            statement = self._record_migration_statement(
-                version, version_type, next_sequence, description, execution_time_ms, checksum, applied_by
-            )
-        driver.execute(statement)
-        if commit:
-            self._commit_if_needed(driver)
 
     def _commit_if_needed(self, driver: "SyncDriverAdapterBase") -> None:
         if hasattr(driver, "driver_features"):

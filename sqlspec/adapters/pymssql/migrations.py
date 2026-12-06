@@ -16,8 +16,6 @@ from sqlspec.observability import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from sqlspec.driver import SyncDriverAdapterBase
 
 __all__ = ("PymssqlSyncMigrationTracker",)
@@ -96,32 +94,6 @@ class PymssqlSyncMigrationTracker(PymssqlMigrationTrackerMixin, SyncMigrationTra
         driver.execute_script(self._idempotent_tracking_table_ddl_text())
         self._commit_if_needed(driver)
         self._migrate_schema_if_needed(driver)
-
-    def record_migration(
-        self,
-        driver: "SyncDriverAdapterBase",
-        version: str,
-        description: str,
-        execution_time_ms: int,
-        checksum: str,
-        *,
-        commit: bool = True,
-        replaces: "Sequence[str] | None" = None,
-    ) -> None:
-        """Record a successfully applied migration with T-SQL-compatible metadata.
-
-        Squashed migrations persist their replaced versions in the ``replaces`` column so
-        multi-environment reconciliation can recognize fully applied pre-squash histories.
-        """
-        version_type = self._derive_version_type(version)
-        result = driver.execute(self._next_execution_sequence_query())
-        next_sequence = self._extract_next_sequence(result)
-        statement = self._record_statement(
-            version, version_type, next_sequence, description, execution_time_ms, checksum, self._applied_by(), replaces
-        )
-        driver.execute(statement)
-        if commit:
-            self._commit_if_needed(driver)
 
     def _commit_if_needed(self, driver: "SyncDriverAdapterBase") -> None:
         if hasattr(driver, "driver_features"):
