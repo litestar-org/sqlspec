@@ -10,7 +10,7 @@ import asyncpg
 import pytest
 
 from sqlspec.adapters.asyncpg.core import create_mapped_exception as asyncpg_create_mapped_exception
-from sqlspec.adapters.asyncpg.core import default_statement_config, register_json_codecs
+from sqlspec.adapters.asyncpg.core import default_statement_config
 from sqlspec.adapters.asyncpg.driver import AsyncpgDriver
 from sqlspec.adapters.cockroach_asyncpg import CockroachAsyncpgRetryConfig
 from sqlspec.adapters.cockroach_asyncpg.core import (
@@ -18,6 +18,7 @@ from sqlspec.adapters.cockroach_asyncpg.core import (
     create_mapped_exception,
     is_retryable_error,
     native_export_telemetry,
+    register_json_codecs,
     resolve_follower_read_options,
     sanitize_native_storage_uri,
 )
