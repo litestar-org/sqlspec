@@ -873,3 +873,10 @@ def test_pymysql_search_entries_escapes_like_wildcards() -> None:
     executed_sql, executed_params = cursor.execute.call_args_list[0].args
     assert "LIKE %s ESCAPE '\\\\'" in executed_sql
     assert "%100\\%\\_val\\\\id%" in executed_params
+
+
+def test_pymysql_memory_table_ddl_uses_longtext() -> None:
+    """_memory_table_ddl uses LONGTEXT for content_text."""
+    store = PyMysqlADKMemoryStore(_mock_config())
+    ddl = store._memory_table_ddl()
+    assert "content_text LONGTEXT NOT NULL" in ddl

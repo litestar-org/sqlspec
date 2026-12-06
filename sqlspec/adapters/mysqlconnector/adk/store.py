@@ -64,7 +64,7 @@ _ADK_MEMORY_TABLE_DDL_TEMPLATE_3 = (
     "            author VARCHAR(256){1},\n"
     "            timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
     "            content_json JSON NOT NULL,\n"
-    "            content_text TEXT NOT NULL,\n"
+    "            content_text LONGTEXT NOT NULL,\n"
     "            metadata_json JSON,\n"
     "            inserted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
     "            {2}{3}\n"

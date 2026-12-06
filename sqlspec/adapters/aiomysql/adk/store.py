@@ -1019,7 +1019,7 @@ class AiomysqlADKMemoryStore(BaseAsyncADKMemoryStore["AiomysqlConfig"]):
             author VARCHAR(256){owner_id_line},
             timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             content_json JSON NOT NULL,
-            content_text TEXT NOT NULL,
+            content_text LONGTEXT NOT NULL,
             metadata_json JSON,
             inserted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             UNIQUE KEY {unique_key_name} (app_name, user_id, event_id),

@@ -1225,3 +1225,11 @@ async def test_mysqlconnector_async_search_entries_escapes_like_wildcards() -> N
     executed_sql, executed_params = cursor.execute.call_args_list[0].args
     assert "LIKE %s ESCAPE '\\\\'" in executed_sql
     assert "%100\\%\\_val\\\\id%" in executed_params
+
+
+async def test_mysqlconnector_memory_table_ddl_uses_longtext() -> None:
+    """Sync and async _memory_table_ddl use LONGTEXT for content_text."""
+    async_ddl = await MysqlConnectorAsyncADKMemoryStore(_mock_config())._memory_table_ddl()
+    sync_ddl = MysqlConnectorSyncADKMemoryStore(_mock_config())._memory_table_ddl()
+    assert "content_text LONGTEXT NOT NULL" in async_ddl
+    assert "content_text LONGTEXT NOT NULL" in sync_ddl
