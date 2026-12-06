@@ -141,6 +141,15 @@ class OracleAsyncAQEventBackend:
         self._visibility: int | None = _resolve_visibility_setting(settings.get("aq_visibility"))
         self._wait_seconds: int = int(settings.get("aq_wait_seconds", 5))
         self._hub: OracleAsyncAQHub | None = None
+        log_with_context(
+            logger,
+            logging.DEBUG,
+            "event.listen",
+            adapter_name="oracledb",
+            backend_name=self.backend_name,
+            mode="async",
+            status="backend_ready",
+        )
 
     async def publish(self, channel: str, payload: "dict[str, Any]", metadata: "dict[str, Any] | None" = None) -> str:
         event_id = uuid4().hex
