@@ -1655,6 +1655,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             executor=executor,
             arrow_schema=arrow_schema,
             type_casts=type_casts,
+            regular_stage_table=self._requires_regular_stage_table(),
         )
 
     def load_from_records(
@@ -1714,6 +1715,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 drop_indexes=drop_indexes,
                 concurrent_indexes=concurrent_indexes,
                 type_casts=type_casts,
+                multi_worker=self._requires_regular_stage_table(),
             )
         return self.load_from_arrow(table, arrow_table, overwrite=overwrite)
 

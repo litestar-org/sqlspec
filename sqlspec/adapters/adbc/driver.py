@@ -967,6 +967,17 @@ class AdbcDriver(SyncDriverAdapterBase):
             )
         return self._ingest_arrow(table, source, partitioner=partitioner, overwrite=overwrite, telemetry=telemetry)
 
+    def _requires_regular_stage_table(self) -> bool:
+        """Return whether staged loads through ``load_from_arrow`` need a regular stage table.
+
+        ADBC ingest into an unqualified name targets the main schema on SQLite and DuckDB,
+        so plain ``load_from_arrow`` does not reach a session TEMP stage table.
+
+        Returns:
+            True for the SQLite and DuckDB dialects.
+        """
+        return self._dialect_name in _TEMPORARY_STAGE_DIALECTS
+
     def _load_stage_from_arrow(
         self,
         table: str,
@@ -978,8 +989,8 @@ class AdbcDriver(SyncDriverAdapterBase):
     ) -> "StorageBridgeJob":
         """Ingest Arrow data into a staging table created by the staged-load flow.
 
-        SQLite and DuckDB stage tables are TEMP tables, and ADBC ingests into the main
-        schema unless temporary ingest is requested.
+        Unqualified SQLite and DuckDB stage tables are TEMP tables, and ADBC ingests into the main
+        schema unless temporary ingest is requested. Schema-qualified stage tables are regular tables.
         """
         return self._ingest_arrow(
             table,
@@ -1336,18 +1347,17 @@ def _parse_adbc_ingest_target(
     table: str, *, mode: Literal["append", "create", "replace", "create_append"], temporary: bool = False
 ) -> "tuple[str, dict[str, Any]]":
     kwargs: dict[str, Any] = {"mode": mode}
+    if "." in table:
+        parts = split_qualified_identifier(table, quote_chars='"')
+        if len(parts) == _SCHEMA_QUALIFIED_PARTS:
+            kwargs["db_schema_name"] = parts[0]
+            return parts[1], kwargs
+        if len(parts) >= _CATALOG_QUALIFIED_PARTS:
+            kwargs["catalog_name"] = parts[0]
+            kwargs["db_schema_name"] = parts[1]
+            return parts[-1], kwargs
     if temporary:
         kwargs["temporary"] = True
-    if "." not in table:
-        return table, kwargs
-    parts = split_qualified_identifier(table, quote_chars='"')
-    if len(parts) == _SCHEMA_QUALIFIED_PARTS:
-        kwargs["db_schema_name"] = parts[0]
-        return parts[1], kwargs
-    if len(parts) >= _CATALOG_QUALIFIED_PARTS:
-        kwargs["catalog_name"] = parts[0]
-        kwargs["db_schema_name"] = parts[1]
-        return parts[-1], kwargs
     return table, kwargs
 
 

@@ -1690,6 +1690,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             executor=executor,
             arrow_schema=arrow_schema,
             type_casts=type_casts,
+            regular_stage_table=self._requires_regular_stage_table(),
         )
 
     async def load_from_records(
@@ -1749,6 +1750,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                 drop_indexes=drop_indexes,
                 concurrent_indexes=concurrent_indexes,
                 type_casts=type_casts,
+                multi_worker=self._requires_regular_stage_table(),
             )
         return await self.load_from_arrow(table, arrow_table, overwrite=overwrite)
 

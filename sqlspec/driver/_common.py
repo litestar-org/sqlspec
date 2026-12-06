@@ -3717,6 +3717,14 @@ class CommonDriverAttributesMixin:
         """Create a StorageBridgeJob from telemetry data."""
         return create_storage_job(produced, provided, status=status)
 
+    def _requires_regular_stage_table(self) -> bool:
+        """Return whether staged loads through ``load_from_arrow`` need a regular stage table.
+
+        Returns:
+            False. ``load_from_arrow`` reaches a session TEMP table by its unqualified name.
+        """
+        return False
+
     def _execute_staged_load_sync(
         self,
         table: str,

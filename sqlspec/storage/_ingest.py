@@ -263,6 +263,7 @@ def execute_load_from_storage_sync(
     executor: Literal["thread", "process"] = "thread",
     arrow_schema: Any = None,
     type_casts: Mapping[str, str] | None = None,
+    regular_stage_table: bool = False,
 ) -> StorageBridgeJob:
     """Execute single-shard or multi-shard synchronous storage ingestion with checkpointing, staging, and index management."""
     is_source_sequence, source_str, has_glob_or_prefix = _is_multi_shard_source(source)
@@ -312,6 +313,7 @@ def execute_load_from_storage_sync(
                 executor=executor,
                 arrow_schema=arrow_schema,
                 type_casts=type_casts,
+                regular_stage_table=regular_stage_table,
             )
 
     pipeline = driver._storage_pipeline()
@@ -343,7 +345,9 @@ def execute_load_from_storage_sync(
     effective_target = resolved_stage or table
     if resolved_stage is not None:
         execute_ddl = driver.execute_script if dialect in SAP_DIALECTS else driver.execute
-        for ddl in build_stage_table_ddl(dialect, table, resolved_stage, multi_worker=max_workers > 1):
+        for ddl in build_stage_table_ddl(
+            dialect, table, resolved_stage, multi_worker=max_workers > 1 or regular_stage_table
+        ):
             execute_ddl(ddl)
 
     total_rows = 0
@@ -469,6 +473,7 @@ async def execute_load_from_storage_async(
     executor: Literal["thread", "process"] = "thread",
     arrow_schema: Any = None,
     type_casts: Mapping[str, str] | None = None,
+    regular_stage_table: bool = False,
 ) -> StorageBridgeJob:
     """Execute single-shard or multi-shard asynchronous storage ingestion with checkpointing, staging, and index management."""
     _ = executor
@@ -525,6 +530,7 @@ async def execute_load_from_storage_async(
                 executor=executor,
                 arrow_schema=arrow_schema,
                 type_casts=type_casts,
+                regular_stage_table=regular_stage_table,
             )
         except BaseException as caught:
             index_error = caught
@@ -561,7 +567,9 @@ async def execute_load_from_storage_async(
     effective_target = resolved_stage or table
     if resolved_stage is not None:
         execute_ddl = driver.execute_script if dialect in SAP_DIALECTS else driver.execute
-        for ddl in build_stage_table_ddl(dialect, table, resolved_stage, multi_worker=max_workers > 1):
+        for ddl in build_stage_table_ddl(
+            dialect, table, resolved_stage, multi_worker=max_workers > 1 or regular_stage_table
+        ):
             await execute_ddl(ddl)
 
     total_rows = 0
