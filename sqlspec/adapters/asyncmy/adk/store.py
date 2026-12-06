@@ -187,20 +187,8 @@ class AsyncmyADKStore(BaseAsyncADKStore["AsyncmyConfig"]):
                         row = _require_created_session_row(row)
 
                         if app_state_delta:
-                            await cursor.execute(
-                                _ensure_app_state_row_sql(self._app_state_table), (app_name, empty_state_json)
-                            )
-                            await cursor.execute(_select_app_state_for_update_sql(self._app_state_table), (app_name,))
-                            app_row = await cursor.fetchone()
-                            current_app = (
-                                _json_dict(_row_first_value(app_row, "state"), self._json_deserializer) or {}
-                                if app_row is not None
-                                else {}
-                            )
-                            merged_app_state = {**current_app, **app_state_delta}
-                            await cursor.execute(
-                                _update_app_state_sql(self._app_state_table),
-                                (self._json_serializer(merged_app_state), app_name),
+                            merged_app_state = await self._merge_app_state(
+                                cursor, app_name, app_state_delta, empty_state_json
                             )
                         else:
                             await cursor.execute(_select_app_state_sql(self._app_state_table), (app_name,))
@@ -212,23 +200,8 @@ class AsyncmyADKStore(BaseAsyncADKStore["AsyncmyConfig"]):
                             )
 
                         if user_state_delta:
-                            await cursor.execute(
-                                _ensure_user_state_row_sql(self._user_state_table),
-                                (app_name, user_id, empty_state_json),
-                            )
-                            await cursor.execute(
-                                _select_user_state_for_update_sql(self._user_state_table), (app_name, user_id)
-                            )
-                            user_row = await cursor.fetchone()
-                            current_user = (
-                                _json_dict(_row_first_value(user_row, "state"), self._json_deserializer) or {}
-                                if user_row is not None
-                                else {}
-                            )
-                            merged_user_state = {**current_user, **user_state_delta}
-                            await cursor.execute(
-                                _update_user_state_sql(self._user_state_table),
-                                (self._json_serializer(merged_user_state), app_name, user_id),
+                            merged_user_state = await self._merge_user_state(
+                                cursor, app_name, user_id, user_state_delta, empty_state_json
                             )
                         else:
                             await cursor.execute(_select_user_state_sql(self._user_state_table), (app_name, user_id))
@@ -453,39 +426,12 @@ class AsyncmyADKStore(BaseAsyncADKStore["AsyncmyConfig"]):
                             ),
                         )
                         if app_state_delta:
-                            await cursor.execute(
-                                _ensure_app_state_row_sql(self._app_state_table), (app_name, empty_state_json)
-                            )
-                            await cursor.execute(_select_app_state_for_update_sql(self._app_state_table), (app_name,))
-                            app_row = await cursor.fetchone()
-                            current_app = (
-                                _json_dict(_row_first_value(app_row, "state"), self._json_deserializer) or {}
-                                if app_row is not None
-                                else {}
-                            )
-                            merged_app_state = {**current_app, **app_state_delta}
-                            await cursor.execute(
-                                _update_app_state_sql(self._app_state_table),
-                                (self._json_serializer(merged_app_state), app_name),
+                            merged_app_state = await self._merge_app_state(
+                                cursor, app_name, app_state_delta, empty_state_json
                             )
                         if user_state_delta:
-                            await cursor.execute(
-                                _ensure_user_state_row_sql(self._user_state_table),
-                                (app_name, user_id, empty_state_json),
-                            )
-                            await cursor.execute(
-                                _select_user_state_for_update_sql(self._user_state_table), (app_name, user_id)
-                            )
-                            user_row = await cursor.fetchone()
-                            current_user = (
-                                _json_dict(_row_first_value(user_row, "state"), self._json_deserializer) or {}
-                                if user_row is not None
-                                else {}
-                            )
-                            merged_user_state = {**current_user, **user_state_delta}
-                            await cursor.execute(
-                                _update_user_state_sql(self._user_state_table),
-                                (self._json_serializer(merged_user_state), app_name, user_id),
+                            merged_user_state = await self._merge_user_state(
+                                cursor, app_name, user_id, user_state_delta, empty_state_json
                             )
                         await conn.commit()
                     except Exception:
@@ -554,66 +500,15 @@ class AsyncmyADKStore(BaseAsyncADKStore["AsyncmyConfig"]):
 
     async def delete_expired_events(self, before: "datetime", app_name: "str | None" = None) -> int:
         """Delete events older than the given timestamp."""
-        sql = f"DELETE FROM {_table_ref(self._events_table)} WHERE timestamp < %s"
-        params: list[Any] = [before]
-        if app_name is not None:
-            sql += " AND app_name = %s"
-            params.append(app_name)
-
-        try:
-            async with (
-                self._config.provide_connection() as conn,
-                AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
-            ):
-                await cursor.execute(sql, tuple(params))
-                await conn.commit()
-                return resolve_rowcount(cursor)
-        except AsyncmyProgrammingError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
+        return await self._delete_rows_before(self._events_table, "timestamp", before, app_name)
 
     async def delete_idle_sessions(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time predates the threshold."""
-        sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE update_time < %s"
-        params: list[Any] = [updated_before]
-        if app_name is not None:
-            sql += " AND app_name = %s"
-            params.append(app_name)
-
-        try:
-            async with (
-                self._config.provide_connection() as conn,
-                AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
-            ):
-                await cursor.execute(sql, tuple(params))
-                await conn.commit()
-                return resolve_rowcount(cursor)
-        except AsyncmyProgrammingError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
+        return await self._delete_rows_before(self._session_table, "update_time", updated_before, app_name)
 
     async def delete_idle_user_states(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete user state rows whose update_time predates the threshold."""
-        sql = f"DELETE FROM {_table_ref(self._user_state_table)} WHERE update_time < %s"
-        params: list[Any] = [updated_before]
-        if app_name is not None:
-            sql += " AND app_name = %s"
-            params.append(app_name)
-
-        try:
-            async with (
-                self._config.provide_connection() as conn,
-                AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
-            ):
-                await cursor.execute(sql, tuple(params))
-                await conn.commit()
-                return resolve_rowcount(cursor)
-        except AsyncmyProgrammingError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
+        return await self._delete_rows_before(self._user_state_table, "update_time", updated_before, app_name)
 
     async def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state for an application."""
@@ -654,22 +549,30 @@ class AsyncmyADKStore(BaseAsyncADKStore["AsyncmyConfig"]):
 
     async def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state for an application."""
+        sql = f"""
+        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
+        VALUES (%s, %s, UTC_TIMESTAMP(6))
+        ON DUPLICATE KEY UPDATE state = VALUES(state), update_time = UTC_TIMESTAMP(6)
+        """
         async with (
             self._config.provide_connection() as conn,
             AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
         ):
-            await cursor.execute(_upsert_app_state_sql(self._app_state_table), (app_name, self._json_serializer(state)))
+            await cursor.execute(sql, (app_name, self._json_serializer(state)))
             await conn.commit()
 
     async def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state for an application user."""
+        sql = f"""
+        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
+        VALUES (%s, %s, %s, UTC_TIMESTAMP(6))
+        ON DUPLICATE KEY UPDATE state = VALUES(state), update_time = UTC_TIMESTAMP(6)
+        """
         async with (
             self._config.provide_connection() as conn,
             AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
         ):
-            await cursor.execute(
-                _upsert_user_state_sql(self._user_state_table), (app_name, user_id, self._json_serializer(state))
-            )
+            await cursor.execute(sql, (app_name, user_id, self._json_serializer(state)))
             await conn.commit()
 
     async def get_metadata(self, key: str) -> "str | None":
@@ -691,38 +594,154 @@ class AsyncmyADKStore(BaseAsyncADKStore["AsyncmyConfig"]):
 
     async def set_metadata(self, key: str, value: str) -> None:
         """Set a value in the ADK internal metadata table."""
+        sql = f"""
+        INSERT INTO {_table_ref(self._metadata_table)} (`key`, value)
+        VALUES (%s, %s)
+        ON DUPLICATE KEY UPDATE value = VALUES(value)
+        """
         async with (
             self._config.provide_connection() as conn,
             AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
         ):
-            await cursor.execute(_upsert_metadata_sql(self._metadata_table), (key, value))
+            await cursor.execute(sql, (key, value))
             await conn.commit()
+
+    async def _merge_app_state(
+        self, cursor: Any, app_name: str, delta: "dict[str, Any]", empty_state_json: str
+    ) -> "dict[str, Any]":
+        """Lock the app-scoped state row, merge a delta into it, and return the merged state."""
+        await cursor.execute(_ensure_app_state_row_sql(self._app_state_table), (app_name, empty_state_json))
+        await cursor.execute(_select_app_state_for_update_sql(self._app_state_table), (app_name,))
+        row = await cursor.fetchone()
+        current = _json_dict(_row_first_value(row, "state"), self._json_deserializer) or {} if row is not None else {}
+        merged = {**current, **delta}
+        await cursor.execute(_update_app_state_sql(self._app_state_table), (self._json_serializer(merged), app_name))
+        return merged
+
+    async def _merge_user_state(
+        self, cursor: Any, app_name: str, user_id: str, delta: "dict[str, Any]", empty_state_json: str
+    ) -> "dict[str, Any]":
+        """Lock the user-scoped state row, merge a delta into it, and return the merged state."""
+        await cursor.execute(_ensure_user_state_row_sql(self._user_state_table), (app_name, user_id, empty_state_json))
+        await cursor.execute(_select_user_state_for_update_sql(self._user_state_table), (app_name, user_id))
+        row = await cursor.fetchone()
+        current = _json_dict(_row_first_value(row, "state"), self._json_deserializer) or {} if row is not None else {}
+        merged = {**current, **delta}
+        await cursor.execute(
+            _update_user_state_sql(self._user_state_table), (self._json_serializer(merged), app_name, user_id)
+        )
+        return merged
+
+    async def _delete_rows_before(self, table: str, column: str, threshold: "datetime", app_name: "str | None") -> int:
+        """Delete rows whose ``column`` predates ``threshold``, optionally limited to one application."""
+        sql = f"DELETE FROM {_table_ref(table)} WHERE {column} < %s"
+        params: list[Any] = [threshold]
+        if app_name is not None:
+            sql += " AND app_name = %s"
+            params.append(app_name)
+
+        try:
+            async with (
+                self._config.provide_connection() as conn,
+                AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
+            ):
+                await cursor.execute(sql, tuple(params))
+                await conn.commit()
+                return resolve_rowcount(cursor)
+        except AsyncmyProgrammingError as exc:
+            if _is_table_missing(exc):
+                return 0
+            raise
 
     async def _sessions_table_ddl(self) -> str:
         """Get MySQL CREATE TABLE SQL for sessions."""
-        adk_config = _adk_config(self._config)
-        table_options = _table_options(adk_config, "session_table_options")
-        return _sessions_ddl(self._session_table, self._owner_id_column_ddl, table_options)
+        table_options = _table_options(_adk_config(self._config), "session_table_options")
+        owner_id_line = ""
+        fk_constraint = ""
+        if self._owner_id_column_ddl:
+            col_def, fk_def = _owner_id_column_parts(self._owner_id_column_ddl)
+            owner_id_line = f"\n            {col_def},"
+            if fk_def:
+                fk_constraint = f",\n            {fk_def}"
+
+        indexes_sql = ",\n            ".join(
+            f"{keyword} {index_name} ({columns})"
+            for keyword, index_name, columns in _session_index_specs(self._session_table)
+        )
+
+        return f"""
+        CREATE TABLE IF NOT EXISTS {_table_ref(self._session_table)} (
+            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
+            app_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+            user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,{owner_id_line}
+            state JSON NOT NULL,
+            create_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            update_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+            {indexes_sql}{fk_constraint}
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
+        """
 
     async def _events_table_ddl(self) -> str:
         """Get MySQL CREATE TABLE SQL for events."""
-        return _events_ddl(self._events_table, self._session_table, _adk_config(self._config))
+        adk_config = _adk_config(self._config)
+        generated_columns = ""
+        if adk_config.get("enable_event_generated_columns", False):
+            generated_columns = """,
+            author_gc VARCHAR(256) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(event_data, '$.author'))) STORED,
+            node_path_gc VARCHAR(512) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(event_data, '$.node_info.path'))) STORED"""
+
+        indexes_sql = ",\n            ".join(
+            f"{keyword} {index_name} ({columns})"
+            for keyword, index_name, columns in _event_index_specs(self._events_table, adk_config)
+        )
+        table_options = _table_options(adk_config, "events_table_options")
+
+        return f"""
+        CREATE TABLE IF NOT EXISTS {_table_ref(self._events_table)} (
+            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
+            app_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+            user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+            session_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+            invocation_id VARCHAR(256) NOT NULL,
+            timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            event_data JSON NOT NULL{generated_columns},
+            FOREIGN KEY (session_id) REFERENCES {_table_ref(self._session_table)}(id) ON DELETE CASCADE,
+            {indexes_sql}
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
+        """
 
     async def _app_states_table_ddl(self) -> str:
         """Get MySQL CREATE TABLE SQL for app-scoped state."""
-        adk_config = _adk_config(self._config)
-        table_options = _table_options(adk_config, "app_state_table_options")
-        return _app_state_ddl(self._app_state_table, table_options)
+        table_options = _table_options(_adk_config(self._config), "app_state_table_options")
+        return f"""
+        CREATE TABLE IF NOT EXISTS {_table_ref(self._app_state_table)} (
+            app_name VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
+            state JSON NOT NULL,
+            update_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
+        """
 
     async def _user_states_table_ddl(self) -> str:
         """Get MySQL CREATE TABLE SQL for user-scoped state."""
-        adk_config = _adk_config(self._config)
-        table_options = _table_options(adk_config, "user_state_table_options")
-        return _user_state_ddl(self._user_state_table, table_options)
+        table_options = _table_options(_adk_config(self._config), "user_state_table_options")
+        return f"""
+        CREATE TABLE IF NOT EXISTS {_table_ref(self._user_state_table)} (
+            app_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+            user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+            state JSON NOT NULL,
+            update_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (app_name, user_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
+        """
 
     async def _metadata_table_ddl(self) -> str:
         """Get MySQL CREATE TABLE SQL for ADK metadata."""
-        return _metadata_ddl(self._metadata_table)
+        return f"""
+        CREATE TABLE IF NOT EXISTS {_table_ref(self._metadata_table)} (
+            `key` VARCHAR(128) PRIMARY KEY,
+            value VARCHAR(512) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """
 
     def _drop_app_states_table_sql(self) -> str:
         """Get MySQL DROP TABLE SQL for app-scoped state."""
@@ -816,45 +835,27 @@ class AsyncmyADKMemoryStore(BaseAsyncADKMemoryStore["AsyncmyConfig"]):
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
 
+        owner_value = (owner_id,) if self._owner_id_column_name else ()
         params_list: list[tuple[Any, ...]] = []
         for entry in entries:
             content_json = self._json_serializer(entry["content_json"])
             meta = entry.get("metadata_json")
             metadata_json = self._json_serializer(meta) if meta is not None else None
-            if self._owner_id_column_name:
-                params_list.append((
-                    entry["id"],
-                    entry["session_id"],
-                    entry["app_name"],
-                    entry["user_id"],
-                    entry.get("scope", "user"),
-                    entry["event_id"],
-                    entry.get("author"),
-                    owner_id,
-                    entry["timestamp"],
-                    content_json,
-                    entry["content_text"],
-                    metadata_json,
-                    entry["inserted_at"],
-                ))
-            else:
-                params_list.append((
-                    entry["id"],
-                    entry["session_id"],
-                    entry["app_name"],
-                    entry["user_id"],
-                    entry.get("scope", "user"),
-                    entry["event_id"],
-                    entry.get("author"),
-                    entry["timestamp"],
-                    content_json,
-                    entry["content_text"],
-                    metadata_json,
-                    entry["inserted_at"],
-                ))
-
-        if not params_list:
-            return 0
+            params_list.append((
+                entry["id"],
+                entry["session_id"],
+                entry["app_name"],
+                entry["user_id"],
+                entry.get("scope", "user"),
+                entry["event_id"],
+                entry.get("author"),
+                *owner_value,
+                entry["timestamp"],
+                content_json,
+                entry["content_text"],
+                metadata_json,
+                entry["inserted_at"],
+            ))
 
         async with (
             self._config.provide_connection() as conn,
@@ -937,19 +938,13 @@ class AsyncmyADKMemoryStore(BaseAsyncADKMemoryStore["AsyncmyConfig"]):
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
 
-        clauses = ["session_id = %s"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = %s")
-        params.append(app_name)
-        clauses.append("user_id = %s")
-        params.append(user_id)
-        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {' AND '.join(clauses)}"
+        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE session_id = %s AND app_name = %s AND user_id = %s"
         try:
             async with (
                 self._config.provide_connection() as conn,
                 AsyncmyCursor(conn, cursor_class=AsyncmyRawCursor) as cursor,
             ):
-                await cursor.execute(sql, tuple(params))
+                await cursor.execute(sql, (session_id, app_name, user_id))
                 await conn.commit()
                 return resolve_rowcount(cursor)
         except AsyncmyProgrammingError as exc:
@@ -1247,116 +1242,6 @@ def _missing_index_statements(table: str, specs: list[tuple[str, str, str]], row
         for keyword, index_name, columns in specs
         if not metadata_has_index(rows, bare_table, index_name, schema_name=database_name)
     ]
-
-
-def _sessions_ddl(session_table: str, owner_id_column_ddl: "str | None", table_options: str = "") -> str:
-    owner_id_line = ""
-    fk_constraint = ""
-    if owner_id_column_ddl:
-        col_def, fk_def = _owner_id_column_parts(owner_id_column_ddl)
-        owner_id_line = f"\n            {col_def},"
-        if fk_def:
-            fk_constraint = f",\n            {fk_def}"
-
-    indexes_sql = ",\n            ".join(
-        f"{keyword} {index_name} ({columns})" for keyword, index_name, columns in _session_index_specs(session_table)
-    )
-
-    return f"""
-        CREATE TABLE IF NOT EXISTS {_table_ref(session_table)} (
-            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
-            app_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-            user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,{owner_id_line}
-            state JSON NOT NULL,
-            create_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            update_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-            {indexes_sql}{fk_constraint}
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
-        """
-
-
-def _events_ddl(events_table: str, session_table: str, adk_config: Mapping[str, Any] | None = None) -> str:
-    adk_config = adk_config or {}
-    generated_columns = ""
-    if adk_config.get("enable_event_generated_columns", False):
-        generated_columns = """,
-            author_gc VARCHAR(256) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(event_data, '$.author'))) STORED,
-            node_path_gc VARCHAR(512) GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(event_data, '$.node_info.path'))) STORED"""
-
-    indexes_sql = ",\n            ".join(
-        f"{keyword} {index_name} ({columns})"
-        for keyword, index_name, columns in _event_index_specs(events_table, adk_config)
-    )
-    table_options = _table_options(adk_config, "events_table_options")
-
-    return f"""
-        CREATE TABLE IF NOT EXISTS {_table_ref(events_table)} (
-            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
-            app_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-            user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-            session_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-            invocation_id VARCHAR(256) NOT NULL,
-            timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            event_data JSON NOT NULL{generated_columns},
-            FOREIGN KEY (session_id) REFERENCES {_table_ref(session_table)}(id) ON DELETE CASCADE,
-            {indexes_sql}
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
-        """
-
-
-def _app_state_ddl(app_state_table: str, table_options: str = "") -> str:
-    return f"""
-        CREATE TABLE IF NOT EXISTS {_table_ref(app_state_table)} (
-            app_name VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
-            state JSON NOT NULL,
-            update_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
-        """
-
-
-def _user_state_ddl(user_state_table: str, table_options: str = "") -> str:
-    return f"""
-        CREATE TABLE IF NOT EXISTS {_table_ref(user_state_table)} (
-            app_name VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-            user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-            state JSON NOT NULL,
-            update_time TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (app_name, user_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
-        """
-
-
-def _metadata_ddl(metadata_table: str) -> str:
-    return f"""
-        CREATE TABLE IF NOT EXISTS {_table_ref(metadata_table)} (
-            `key` VARCHAR(128) PRIMARY KEY,
-            value VARCHAR(512) NOT NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-        """
-
-
-def _upsert_app_state_sql(app_state_table: str) -> str:
-    return f"""
-        INSERT INTO {_table_ref(app_state_table)} (app_name, state, update_time)
-        VALUES (%s, %s, UTC_TIMESTAMP(6))
-        ON DUPLICATE KEY UPDATE state = VALUES(state), update_time = UTC_TIMESTAMP(6)
-        """
-
-
-def _upsert_user_state_sql(user_state_table: str) -> str:
-    return f"""
-        INSERT INTO {_table_ref(user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (%s, %s, %s, UTC_TIMESTAMP(6))
-        ON DUPLICATE KEY UPDATE state = VALUES(state), update_time = UTC_TIMESTAMP(6)
-        """
-
-
-def _upsert_metadata_sql(metadata_table: str) -> str:
-    return f"""
-        INSERT INTO {_table_ref(metadata_table)} (`key`, value)
-        VALUES (%s, %s)
-        ON DUPLICATE KEY UPDATE value = VALUES(value)
-        """
 
 
 def _ensure_app_state_row_sql(app_state_table: str) -> str:
