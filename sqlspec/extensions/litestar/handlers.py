@@ -73,6 +73,7 @@ _LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = frozenset({
     "db2",
     "duckdb",
     "psqlpy",
+    "pydrda",
     "snowflake",
     "sybase",
     "teradata",

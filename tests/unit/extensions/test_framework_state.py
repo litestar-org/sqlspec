@@ -58,7 +58,7 @@ _COMMON_FIELDS = [
     "enable_sqlcommenter_middleware",
 ]
 
-_ALL_24_ADAPTER_SPECS: list[tuple[str, str, dict[str, Any], bool, bool]] = [
+_ALL_ADAPTER_SPECS: list[tuple[str, str, dict[str, Any], bool, bool]] = [
     ("adbc", "AdbcConfig", {}, True, False),
     ("aiomysql", "AiomysqlConfig", {}, False, False),
     ("aiosqlite", "AiosqliteConfig", {"connection_config": {"database": ":memory:"}}, False, False),
@@ -75,6 +75,7 @@ _ALL_24_ADAPTER_SPECS: list[tuple[str, str, dict[str, Any], bool, bool]] = [
     ("oracledb", "OracleSyncConfig", {}, False, False),
     ("psqlpy", "PsqlpyConfig", {}, True, False),
     ("psycopg", "PsycopgSyncConfig", {}, False, False),
+    ("pydrda", "PydrdaSyncConfig", {}, True, False),
     ("pymssql", "PymssqlConfig", {}, False, False),
     ("pymysql", "PyMysqlConfig", {}, False, False),
     ("snowflake", "SnowflakeConfig", {}, True, False),
@@ -306,6 +307,7 @@ def test_lazy_begin_adapters_parity(module_path: str) -> None:
         "db2",
         "duckdb",
         "psqlpy",
+        "pydrda",
         "snowflake",
         "sybase",
         "teradata",
@@ -315,8 +317,8 @@ def test_lazy_begin_adapters_parity(module_path: str) -> None:
 
 @pytest.mark.parametrize(
     ("adapter", "cfg_name", "cfg_kwargs", "expect_lazy_begin", "is_client_tx_exception"),
-    _ALL_24_ADAPTER_SPECS,
-    ids=[spec[0] for spec in _ALL_24_ADAPTER_SPECS],
+    _ALL_ADAPTER_SPECS,
+    ids=[spec[0] for spec in _ALL_ADAPTER_SPECS],
 )
 @pytest.mark.parametrize("commit_mode", ["manual", "autocommit", "autocommit_include_redirect"])
 def test_all_24_adapters_lazy_begin_arming_across_commit_modes(
@@ -400,8 +402,8 @@ def test_all_24_adapters_lazy_begin_arming_across_commit_modes(
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "cfg_name", "cfg_kwargs", "expect_lazy_begin", "is_client_tx_exception"),
-    _ALL_24_ADAPTER_SPECS,
-    ids=[spec[0] for spec in _ALL_24_ADAPTER_SPECS],
+    _ALL_ADAPTER_SPECS,
+    ids=[spec[0] for spec in _ALL_ADAPTER_SPECS],
 )
 async def test_all_24_adapters_manual_mode_rollback_and_explicit_commit_contract(
     adapter: str,

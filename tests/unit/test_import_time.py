@@ -215,6 +215,7 @@ ADAPTER_DRIVERS: dict[str, tuple[str, ...]] = {
     "oracledb": ("oracledb",),
     "psqlpy": ("psqlpy",),
     "psycopg": ("psycopg",),
+    "pydrda": ("drda",),
     "pymssql": ("pymssql",),
     "pymysql": ("pymysql",),
     "snowflake": ("snowflake.connector",),

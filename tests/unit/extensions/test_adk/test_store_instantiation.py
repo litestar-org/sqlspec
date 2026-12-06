@@ -51,6 +51,8 @@ SESSION_STORE_CLASSES = [
     "sqlspec.adapters.sqlite.adk.SqliteADKStore",
     "sqlspec.adapters.sybase.adk.SybaseADKStore",
     "sqlspec.adapters.teradata.adk.TeradataADKStore",
+    "sqlspec.adapters.pydrda.adk.PydrdaAsyncADKStore",
+    "sqlspec.adapters.pydrda.adk.PydrdaSyncADKStore",
 ]
 
 MEMORY_STORE_CLASSES = [
@@ -83,6 +85,8 @@ MEMORY_STORE_CLASSES = [
     "sqlspec.adapters.sqlite.adk.SqliteADKMemoryStore",
     "sqlspec.adapters.sybase.adk.SybaseADKMemoryStore",
     "sqlspec.adapters.teradata.adk.TeradataADKMemoryStore",
+    "sqlspec.adapters.pydrda.adk.PydrdaAsyncADKMemoryStore",
+    "sqlspec.adapters.pydrda.adk.PydrdaSyncADKMemoryStore",
 ]
 
 ALL_STORE_CLASSES = SESSION_STORE_CLASSES + MEMORY_STORE_CLASSES
@@ -102,6 +106,7 @@ SYNC_SESSION_STORE_CLASSES = [
     "sqlspec.adapters.spanner.adk.SpannerSyncADKStore",
     "sqlspec.adapters.sqlite.adk.SqliteADKStore",
     "sqlspec.adapters.teradata.adk.TeradataADKStore",
+    "sqlspec.adapters.pydrda.adk.PydrdaSyncADKStore",
 ]
 
 SYNC_MEMORY_STORE_CLASSES = [
@@ -119,6 +124,7 @@ SYNC_MEMORY_STORE_CLASSES = [
     "sqlspec.adapters.spanner.adk.SpannerSyncADKMemoryStore",
     "sqlspec.adapters.sqlite.adk.SqliteADKMemoryStore",
     "sqlspec.adapters.teradata.adk.TeradataADKMemoryStore",
+    "sqlspec.adapters.pydrda.adk.PydrdaSyncADKMemoryStore",
 ]
 
 
@@ -237,6 +243,8 @@ def test_adk_store_registration_validator_resolves_duckdb_store_classes() -> Non
         ("snowflake", "Snowflake", "snowflake"),
         ("sqlanywhere", "Sqlanywhere", "sqlanywhere"),
         ("teradata", "Teradata", "teradata"),
+        ("pydrda", "PydrdaSync", "db2"),
+        ("pydrda", "PydrdaAsync", "db2"),
     ],
 )
 def test_qualified_table_names_reach_supporting_adk_stores(adapter: str, prefix: str, dialect: str) -> None:
