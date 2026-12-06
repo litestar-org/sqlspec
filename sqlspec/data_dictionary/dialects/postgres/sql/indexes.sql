@@ -74,28 +74,33 @@ ORDER BY tn.nspname, tbl.relname, idx.relname;
 -- name: by_table
 -- dialect: postgres
 SELECT
-    i.relname as index_name,
-    t.relname as table_name,
-    ix.indisunique as is_unique,
-    ix.indisprimary as is_primary,
-    array_agg(a.attname::text ORDER BY array_position(ix.indkey, a.attnum)) as columns
-FROM
-    pg_class t,
-    pg_class i,
-    pg_index ix,
-    pg_attribute a,
-    pg_namespace n
-WHERE
-    t.oid = ix.indrelid
-    AND i.oid = ix.indexrelid
-    AND a.attrelid = t.oid
-    AND a.attnum = ANY(ix.indkey)
-    AND t.relkind IN ('r', 'p')
-    AND t.relnamespace = n.oid
-    AND n.nspname = :schema_name
-    AND t.relname = :table_name
-GROUP BY
-    t.relname,
-    i.relname,
-    ix.indisunique,
-    ix.indisprimary;
+    i.relname::text AS index_name,
+    t.relname::text AS table_name,
+    ix.indisunique AS is_unique,
+    ix.indisprimary AS is_primary,
+    pg_catalog.pg_get_indexdef(i.oid)::text AS definition,
+    pg_catalog.pg_get_expr(ix.indpred, ix.indrelid)::text AS predicate,
+    COALESCE(key_cols.columns, ARRAY[]::text[]) AS columns,
+    COALESCE(inc_cols.included_columns, ARRAY[]::text[]) AS included_columns
+FROM pg_catalog.pg_index ix
+JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+LEFT JOIN LATERAL (
+    SELECT array_agg(
+        COALESCE(att.attname::text, pg_catalog.pg_get_indexdef(i.oid, keys.ord::integer, true)::text)
+        ORDER BY keys.ord
+    ) AS columns
+    FROM unnest(ix.indkey) WITH ORDINALITY AS keys(attnum, ord)
+    LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = t.oid AND att.attnum = keys.attnum
+    WHERE keys.ord <= ix.indnkeyatts
+) AS key_cols ON TRUE
+LEFT JOIN LATERAL (
+    SELECT array_agg(pg_catalog.pg_get_indexdef(i.oid, keys.ord::integer, true)::text ORDER BY keys.ord) AS included_columns
+    FROM unnest(ix.indkey) WITH ORDINALITY AS keys(attnum, ord)
+    WHERE keys.ord > ix.indnkeyatts
+) AS inc_cols ON TRUE
+WHERE t.relkind IN ('r', 'p')
+  AND n.nspname = :schema_name
+  AND t.relname = :table_name
+ORDER BY i.relname;

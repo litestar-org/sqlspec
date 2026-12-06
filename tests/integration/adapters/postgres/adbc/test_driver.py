@@ -4,7 +4,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Barrier
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -498,6 +498,33 @@ def test_postgresql_migration_advisory_lock_contention_and_release(
             )
             == 0
         )
+
+
+@pytest.mark.xdist_group("postgres")
+@pytest.mark.adbc
+def test_postgresql_get_indexes_by_table_reports_key_include_and_expression_parts(
+    postgresql_session: AdbcDriver,
+) -> None:
+    """ADBC get_indexes(table=...) separates key and INCLUDE columns and includes expression and partial indexes."""
+    postgresql_session.execute_script(
+        "DROP TABLE IF EXISTS adbc_idx_shape;"
+        "CREATE TABLE adbc_idx_shape (a INT, b INT, c TEXT);"
+        "CREATE INDEX adbc_idx_shape_inc ON adbc_idx_shape (a) INCLUDE (b);"
+        "CREATE INDEX adbc_idx_shape_expr ON adbc_idx_shape (lower(c));"
+        "CREATE INDEX adbc_idx_shape_part ON adbc_idx_shape (b) WHERE b > 0;"
+    )
+    try:
+        indexes: dict[str, dict[str, Any]] = {
+            str(row.get("index_name", "")): cast("dict[str, Any]", row)
+            for row in postgresql_session.data_dictionary.get_indexes(postgresql_session, table="adbc_idx_shape")
+        }
+
+        assert list(indexes["adbc_idx_shape_inc"]["columns"]) == ["a"]
+        assert list(indexes["adbc_idx_shape_inc"]["included_columns"]) == ["b"]
+        assert list(indexes["adbc_idx_shape_expr"]["columns"]) == ["lower(c)"]
+        assert "WHERE (b > 0)" in indexes["adbc_idx_shape_part"]["definition"]
+    finally:
+        postgresql_session.execute_script("DROP TABLE IF EXISTS adbc_idx_shape;")
 
 
 @contextmanager

@@ -30,6 +30,7 @@ important operational fixes.
 * Keep MySQL functional indexes in place during bulk loads that drop and rebuild indexes. Their expression key parts were rebuilt as quoted column names; MySQL index metadata now reports them in `expressions`.
 * Keep Oracle 12.1 support in data dictionary constraint and index queries by removing the 12.2-only `ON OVERFLOW TRUNCATE` clause from `LISTAGG`.
 * Restore SQL Server 2016 support in data dictionary constraint, index, and generated index DDL queries by aggregating key and included column names with `FOR XML PATH` instead of `STRING_AGG`.
+* Report only key columns, separate `INCLUDE` columns, expression key parts, and the index definition from the PostgreSQL `indexes` `by_table` query used by ADBC, so `without_indexes()` rebuilds `INCLUDE`, partial, and expression indexes exactly.
 
 **Changed:**
 
