@@ -15,10 +15,6 @@ class DatabricksEventQueueStore(BaseEventQueueStore[DatabricksConfig]):
     adapter_name: ClassVar[str | None] = "databricks"
     dialect: ClassVar[str] = "databricks"
 
-    def drop_statements(self) -> list[str]:
-        """Return the queue table drop statement."""
-        return [f"DROP TABLE IF EXISTS {self.table_name}"]
-
     def _column_types(self) -> tuple[str, str, str]:
         return "STRING", "STRING", "TIMESTAMP"
 
