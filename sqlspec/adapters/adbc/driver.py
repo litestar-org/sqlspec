@@ -949,10 +949,15 @@ class AdbcDriver(SyncDriverAdapterBase):
                 table, source, conflict_keys, exclude_update_columns, type_casts
             )
         if stage_table or conflict_keys or drop_indexes:
+            uses_stage = (
+                (isinstance(stage_table, str) and bool(stage_table.strip()))
+                or stage_table is True
+                or (stage_table is None and bool(conflict_keys))
+            )
             return self._execute_staged_load_sync(
                 table,
                 source,
-                raw_loader=self._load_stage_from_arrow if stage_table or conflict_keys else self._ingest_arrow,
+                raw_loader=self._load_stage_from_arrow if uses_stage else self._ingest_arrow,
                 partitioner=partitioner,
                 overwrite=overwrite,
                 telemetry=telemetry,
@@ -1347,18 +1352,17 @@ def _parse_adbc_ingest_target(
     table: str, *, mode: Literal["append", "create", "replace", "create_append"], temporary: bool = False
 ) -> "tuple[str, dict[str, Any]]":
     kwargs: dict[str, Any] = {"mode": mode}
-    if "." in table:
-        parts = split_qualified_identifier(table, quote_chars='"')
-        if len(parts) == _SCHEMA_QUALIFIED_PARTS:
-            kwargs["db_schema_name"] = parts[0]
-            return parts[1], kwargs
-        if len(parts) >= _CATALOG_QUALIFIED_PARTS:
-            kwargs["catalog_name"] = parts[0]
-            kwargs["db_schema_name"] = parts[1]
-            return parts[-1], kwargs
+    parts = split_qualified_identifier(table, quote_chars='"')
+    if len(parts) == _SCHEMA_QUALIFIED_PARTS:
+        kwargs["db_schema_name"] = parts[0]
+        return parts[1], kwargs
+    if len(parts) >= _CATALOG_QUALIFIED_PARTS:
+        kwargs["catalog_name"] = parts[0]
+        kwargs["db_schema_name"] = parts[1]
+        return parts[-1], kwargs
     if temporary:
         kwargs["temporary"] = True
-    return table, kwargs
+    return (parts[0] if parts else table), kwargs
 
 
 class _AdbcArrowStreamOwner:
