@@ -52,14 +52,9 @@ class OracleMigrationTrackerMixin:
     version_table_schema: str | None
 
     @staticmethod
-    def _normalize_oracle_identifier(identifier: str) -> str:
-        """Return an Oracle metadata identifier without SQL quoting."""
-        return normalize_identifier(identifier, "oracle")
-
-    @classmethod
-    def _quote_oracle_identifier(cls, identifier: str) -> str:
+    def _quote_oracle_identifier(identifier: str) -> str:
         """Return a quoted Oracle identifier after dialect normalization."""
-        return quote_identifier(cls._normalize_oracle_identifier(identifier))
+        return quote_identifier(normalize_identifier(identifier, "oracle"))
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         """Return a safely quoted Oracle tracker table name."""
@@ -73,10 +68,6 @@ class OracleMigrationTrackerMixin:
         formatted_table = format_table_identifier(self.version_table)
         return formatted_table.replace("'", "''")
 
-    def _tracking_table_builder(self) -> CreateTable:
-        """Return an Oracle CREATE TABLE builder for the tracker table."""
-        return sql.create_table(self.version_table)
-
     def _tracking_table_ddl(self) -> CreateTable:
         """Get Oracle-specific SQL builder for creating the tracking table.
 
@@ -89,8 +80,7 @@ class OracleMigrationTrackerMixin:
             SQL builder object for Oracle table creation.
         """
         return (
-            self
-            ._tracking_table_builder()
+            CreateTable(self.version_table)
             .column("version_num", "VARCHAR2(32)", primary_key=True)
             .column("version_type", "VARCHAR2(16)")
             .column("execution_sequence", "INTEGER")
@@ -177,35 +167,10 @@ class OracleMigrationTrackerMixin:
         """Return the operating-system user recorded as having applied a migration."""
         return getpass.getuser()
 
-    def _detect_missing_columns(self, existing_columns: "set[str]") -> "set[str]":
-        """Detect which columns are missing from the current schema.
-
-        Args:
-            existing_columns: Set of existing column names (uppercase).
-
-        Returns:
-            Set of missing column names (lowercase).
-        """
-        target_create = self._tracking_table_ddl()
-        target_columns = {col.name.lower() for col in target_create.columns}
-        existing_lower = {col.lower() for col in existing_columns}
-        return target_columns - existing_lower
-
-
-class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTracker):
-    """Oracle-specific sync migration tracker."""
-
-    def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
-        """Create the migration tracking table if it doesn't exist.
-
-        Uses a PL/SQL block to make the operation atomic and prevent race conditions.
-        Also checks for and adds missing columns to support schema migrations.
-
-        Args:
-            driver: The database driver to use.
-        """
+    def _create_tracking_table_script(self) -> str:
+        """Return the PL/SQL block that creates the Oracle tracking table if missing."""
         escaped_table = self._escaped_plsql_version_table()
-        create_script = f"""
+        return f"""
         BEGIN
             EXECUTE IMMEDIATE '
             CREATE TABLE {escaped_table} (
@@ -228,6 +193,39 @@ class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTrack
                 END IF;
         END;
         """
+
+    def _add_column_sql(self, column_name: str) -> "str | None":
+        """Return the ALTER TABLE DDL for a missing migration-tracker column, or None if unknown."""
+        target_create = self._tracking_table_ddl()
+        column_def = next((col for col in target_create.columns if col.name.lower() == column_name), None)
+
+        if not column_def:
+            return None
+
+        formatted_table = format_table_identifier(self.version_table)
+        quoted_col = self._quote_oracle_identifier(column_def.name)
+        default_clause = f" DEFAULT {column_def.default}" if column_def.default else ""
+        not_null_clause = " NOT NULL" if column_def.not_null else ""
+
+        return f"""
+            ALTER TABLE {formatted_table}
+            ADD {quoted_col} {column_def.dtype}{default_clause}{not_null_clause}
+        """
+
+
+class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTracker):
+    """Oracle-specific sync migration tracker."""
+
+    def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
+        """Create the migration tracking table if it doesn't exist.
+
+        Uses a PL/SQL block to make the operation atomic and prevent race conditions.
+        Also checks for and adds missing columns to support schema migrations.
+
+        Args:
+            driver: The database driver to use.
+        """
+        create_script = self._create_tracking_table_script()
         driver.execute_script(create_script)
         driver.commit()
 
@@ -403,21 +401,9 @@ class OracleSyncMigrationTracker(OracleMigrationTrackerMixin, SyncMigrationTrack
             driver: The database driver to use.
             column_name: Name of the column to add (lowercase).
         """
-        target_create = self._tracking_table_ddl()
-        column_def = next((col for col in target_create.columns if col.name.lower() == column_name), None)
-
-        if not column_def:
+        alter_sql = self._add_column_sql(column_name)
+        if not alter_sql:
             return
-
-        formatted_table = format_table_identifier(self.version_table)
-        quoted_col = self._quote_oracle_identifier(column_def.name)
-        default_clause = f" DEFAULT {column_def.default}" if column_def.default else ""
-        not_null_clause = " NOT NULL" if column_def.not_null else ""
-
-        alter_sql = f"""
-            ALTER TABLE {formatted_table}
-            ADD {quoted_col} {column_def.dtype}{default_clause}{not_null_clause}
-        """
 
         driver.execute(alter_sql)
         logger.debug("Added column %s to tracking table", column_name)
@@ -435,30 +421,7 @@ class OracleAsyncMigrationTracker(OracleMigrationTrackerMixin, AsyncMigrationTra
         Args:
             driver: The database driver to use.
         """
-        escaped_table = self._escaped_plsql_version_table()
-        create_script = f"""
-        BEGIN
-            EXECUTE IMMEDIATE '
-            CREATE TABLE {escaped_table} (
-                version_num VARCHAR2(32) PRIMARY KEY,
-                version_type VARCHAR2(16),
-                execution_sequence INTEGER,
-                description VARCHAR2(2000),
-                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                execution_time_ms INTEGER,
-                checksum VARCHAR2(64),
-                applied_by VARCHAR2(255),
-                replaces VARCHAR2(4000)
-            )';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE = -955 THEN
-                    NULL; -- Table already exists
-                ELSE
-                    RAISE;
-                END IF;
-        END;
-        """
+        create_script = self._create_tracking_table_script()
         await driver.execute_script(create_script)
         await driver.commit()
 
@@ -635,21 +598,9 @@ class OracleAsyncMigrationTracker(OracleMigrationTrackerMixin, AsyncMigrationTra
             driver: The database driver to use.
             column_name: Name of the column to add (lowercase).
         """
-        target_create = self._tracking_table_ddl()
-        column_def = next((col for col in target_create.columns if col.name.lower() == column_name), None)
-
-        if not column_def:
+        alter_sql = self._add_column_sql(column_name)
+        if not alter_sql:
             return
-
-        formatted_table = format_table_identifier(self.version_table)
-        quoted_col = self._quote_oracle_identifier(column_def.name)
-        default_clause = f" DEFAULT {column_def.default}" if column_def.default else ""
-        not_null_clause = " NOT NULL" if column_def.not_null else ""
-
-        alter_sql = f"""
-            ALTER TABLE {formatted_table}
-            ADD {quoted_col} {column_def.dtype}{default_clause}{not_null_clause}
-        """
 
         await driver.execute(alter_sql)
         logger.debug("Added column %s to tracking table", column_name)
