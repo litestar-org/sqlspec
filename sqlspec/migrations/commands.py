@@ -3947,7 +3947,7 @@ def _output_info(
     else:
         if not echo:
             return
-        console.print(rich_message or message % args if args else message)
+        console.print(rich_message or (message % args if args else message))
 
 
 def _output_error(
@@ -3959,7 +3959,7 @@ def _output_error(
     else:
         if not echo:
             return
-        console.print(rich_message or message % args if args else message)
+        console.print(rich_message or (message % args if args else message))
 
 
 def _log_command_summary(

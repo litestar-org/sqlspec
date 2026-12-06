@@ -339,3 +339,32 @@ def test_dry_run_with_use_logger_sync_downgrade_dry_run_uses_logger(sync_config:
         commands.downgrade(dry_run=True, use_logger=True)
         logger_calls = [str(call) for call in mock_logger.info.call_args_list]
         assert any("DRY RUN MODE" in call for call in logger_calls)
+
+
+@pytest.mark.parametrize("helper_name", ["_output_info", "_output_error"])
+def test_console_output_prefers_rich_message_without_format_args(helper_name: str) -> None:
+    """Console helpers should print rich_message even when no format args are supplied."""
+    from sqlspec.migrations import commands
+
+    helper = getattr(commands, helper_name)
+    with patch("sqlspec.migrations.commands.console") as mock_console:
+        helper(False, True, False, "plain text", rich_message="[bold]rich text[/]")
+
+    mock_console.print.assert_called_once_with("[bold]rich text[/]")
+
+
+def test_sync_downgrade_console_prints_rich_no_migrations_message(sync_config: SqliteConfig) -> None:
+    """Sync downgrade console output should retain Rich markup when no migrations are applied."""
+    commands = SyncMigrationCommands(sync_config)
+    mock_driver = MagicMock()
+    with (
+        patch.object(sync_config, "provide_session") as mock_session,
+        patch("sqlspec.migrations.commands.console") as mock_console,
+        patch("sqlspec.migrations.commands.logger"),
+        patch.object(commands.tracker, "get_applied_migrations", return_value=[]),
+    ):
+        mock_session.return_value.__enter__.return_value = mock_driver
+        commands.downgrade(use_logger=False)
+
+    printed = [call.args[0] for call in mock_console.print.call_args_list if call.args]
+    assert "[yellow]No migrations to downgrade[/]" in printed
