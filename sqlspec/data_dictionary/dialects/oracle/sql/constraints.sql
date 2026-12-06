@@ -18,7 +18,7 @@ SELECT
     c.bad,
     c.rely,
     c.last_change,
-    LISTAGG(cc.column_name, ',' ON OVERFLOW TRUNCATE) WITHIN GROUP (ORDER BY cc.position) AS columns
+    LISTAGG(cc.column_name, ',') WITHIN GROUP (ORDER BY cc.position) AS columns
 FROM all_constraints c
 LEFT JOIN all_cons_columns cc
   ON cc.owner = c.owner

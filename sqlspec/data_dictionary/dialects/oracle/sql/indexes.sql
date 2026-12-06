@@ -20,7 +20,7 @@ SELECT
     i.avg_leaf_blocks_per_key,
     i.avg_data_blocks_per_key,
     i.clustering_factor,
-    LISTAGG(ic.column_name, ',' ON OVERFLOW TRUNCATE) WITHIN GROUP (ORDER BY ic.column_position) AS columns
+    LISTAGG(ic.column_name, ',') WITHIN GROUP (ORDER BY ic.column_position) AS columns
 FROM all_indexes i
 LEFT JOIN all_ind_columns ic
   ON ic.index_owner = i.owner
@@ -63,7 +63,7 @@ SELECT
         WHEN MAX(CASE WHEN c.constraint_type = 'P' THEN 1 ELSE 0 END) = 1 THEN 1
         ELSE 0
     END AS is_primary,
-    LISTAGG(ic.column_name, ',' ON OVERFLOW TRUNCATE) WITHIN GROUP (ORDER BY ic.column_position) AS columns
+    LISTAGG(ic.column_name, ',') WITHIN GROUP (ORDER BY ic.column_position) AS columns
 FROM all_indexes i
 JOIN all_ind_columns ic
   ON i.owner = ic.index_owner
