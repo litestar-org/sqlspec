@@ -658,7 +658,7 @@ def _copy_local_path(src: "Path", dst: "Path") -> None:
 
 
 def _prepare_local_arrow_write(kwargs: "dict[str, Any]") -> "tuple[StorageFormat, str | None, dict[str, Any]]":
-    """Validate and extract format_hint, compression, and writer options for LocalStore Arrow writes."""
+    """Validate and extract format_hint, compression, and writer options for LocalStore and FSSpecBackend Arrow writes."""
     import_pyarrow()
     format_hint: StorageFormat = kwargs.pop("format_hint", "parquet")
     if format_hint == "parquet":
