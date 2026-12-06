@@ -1,6 +1,5 @@
 """AsyncPG adapter compiled helpers."""
 
-import asyncio
 import contextlib
 import datetime as dt
 import re
@@ -81,7 +80,6 @@ __all__ = (
 )
 
 ASYNC_PG_STATUS_REGEX: "re.Pattern[str]" = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
-EXPECTED_REGEX_GROUPS = 3
 
 logger = get_logger("sqlspec.adapters.asyncpg.core")
 _PGVECTOR_MISSING_LOGGED = False
@@ -175,39 +173,21 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         Dictionary with connection parameters.
     """
     config = dict(connection_config)
-    found_dsn = False
-    dsn_val = None
-    for key in ("dsn", "conninfo", "url", "connection_string"):
-        if key in config:
-            val = config.pop(key)
-            if not found_dsn:
-                dsn_val = val
-                found_dsn = True
-    if found_dsn:
-        config["dsn"] = dsn_val
-
-    found_database = False
-    database_val = None
-    for key in ("database", "dbname", "db"):
-        if key in config:
-            val = config.pop(key)
-            if not found_database:
-                database_val = val
-                found_database = True
-    if found_database:
-        config["database"] = database_val
-
-    found_user = False
-    user_val = None
-    for key in ("user", "username"):
-        if key in config:
-            val = config.pop(key)
-            if not found_user:
-                user_val = val
-                found_user = True
-    if found_user:
-        config["user"] = user_val
-
+    for target, aliases in (
+        ("dsn", ("dsn", "conninfo", "url", "connection_string")),
+        ("database", ("database", "dbname", "db")),
+        ("user", ("user", "username")),
+    ):
+        found = False
+        selected = None
+        for key in aliases:
+            if key in config:
+                value = config.pop(key)
+                if not found:
+                    selected = value
+                    found = True
+        if found:
+            config[target] = selected
     return config
 
 
@@ -281,22 +261,12 @@ def build_statement_config(
 ) -> "StatementConfig":
     """Construct the AsyncPG statement configuration with optional JSON codecs."""
 
-    effective_serializer = json_serializer or to_json
-    effective_deserializer = json_deserializer or from_json
-
-    profile = driver_profile
-    base_config = build_statement_config_from_profile(
-        profile,
+    return build_statement_config_from_profile(
+        driver_profile,
         statement_overrides={"dialect": "postgres"},
-        json_serializer=effective_serializer,
-        json_deserializer=effective_deserializer,
+        json_serializer=json_serializer or to_json,
+        json_deserializer=json_deserializer or from_json,
     )
-
-    parameter_config = configure_parameter_serializers(
-        base_config.parameter_config, effective_serializer, deserializer=effective_deserializer
-    )
-
-    return base_config.replace(parameter_config=parameter_config)
 
 
 async def register_json_codecs(connection: Any, encoder: Any, decoder: Any) -> None:
@@ -391,15 +361,12 @@ def parse_status(status: Any) -> int:
         return 0
 
     match = ASYNC_PG_STATUS_REGEX.fullmatch(status.strip())
-    if match:
-        groups = match.groups()
-        if len(groups) >= EXPECTED_REGEX_GROUPS:
-            try:
-                return int(groups[-1])
-            except (ValueError, IndexError):
-                pass
-
-    return 0
+    if match is None:
+        return 0
+    try:
+        return int(match.group(3))
+    except ValueError:
+        return 0
 
 
 def is_transient_connector_error(error: BaseException) -> bool:
@@ -537,13 +504,11 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         A SQLSpec exception that wraps the original error
     """
     _ = logger
-    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+    if isinstance(error, TimeoutError):
         timeout_error = QueryTimeoutError(str(error))
         timeout_error.__cause__ = error
         return timeout_error
-    if isinstance(error, OSError) or (
-        asyncpg is not None and isinstance(error, getattr(asyncpg, "InterfaceError", ()))
-    ):
+    if isinstance(error, (OSError, AsyncpgInterfaceError)):
         connection_error = DatabaseConnectionError(str(error))
         connection_error.__cause__ = error if isinstance(error, BaseException) else None
         return connection_error
@@ -556,8 +521,7 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
             return _create_postgres_error(error, error_code, termination_class, description)
         return _create_postgres_error(error, error_code, error_class, description)
 
-    sqlstate_attr = error.sqlstate if has_sqlstate(error) else None
-    sqlstate_code: str | None = sqlstate_attr if sqlstate_attr is not None else None
+    sqlstate_code: str | None = error.sqlstate if has_sqlstate(error) else None
     if sqlstate_code == "25006":
         return _create_postgres_error(error, sqlstate_code, ReadOnlyTransactionError, "read-only transaction")
     if sqlstate_code:
@@ -657,10 +621,8 @@ async def execute_cache_hit(
     except Exception as exc:
         if isinstance(exc, SQLSpecError):
             raise
-        if (
-            isinstance(exc, (AsyncpgPostgresError, TimeoutError, OSError))
-            or hasattr(exc, "sqlstate")
-            or (asyncpg is not None and isinstance(exc, getattr(asyncpg, "InterfaceError", ())))
+        if isinstance(exc, (AsyncpgPostgresError, AsyncpgInterfaceError, TimeoutError, OSError)) or hasattr(
+            exc, "sqlstate"
         ):
             mapped_error = create_mapped_exception(exc)
             mapped_error.__cause__ = exc
