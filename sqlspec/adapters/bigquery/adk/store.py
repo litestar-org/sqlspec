@@ -114,7 +114,7 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
         )
         self._last_dml_affected_rows: int = 0
 
-        dataset_id = _resolve_config_dataset_id(config)
+        dataset_id = resolve_dataset_id(config)
         self._dataset_qualifier: str = f"{dataset_id}." if dataset_id else ""
 
     def create_tables(self) -> None:
@@ -123,7 +123,14 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        for statement in (
+            self._sessions_table_ddl(),
+            self._events_table_ddl(),
+            self._app_states_table_ddl(),
+            self._user_states_table_ddl(),
+            self._metadata_table_ddl(),
+        ):
+            self._run_query(statement)
 
     def create_session(
         self,
@@ -137,176 +144,6 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
         user_state_delta: "dict[str, Any] | None" = None,
     ) -> StoredSession:
         """Create or refresh a session row for the analytics replica."""
-        return self._create_session(
-            session_id,
-            app_name,
-            user_id,
-            state,
-            owner_id,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
-
-    def get_session(
-        self, app_name: str, user_id: str, session_id: str, *, renew_for: "int | timedelta | None" = None
-    ) -> "StoredSession | None":
-        """Get a session by app, user, and session identifier."""
-        return self._get_session(app_name, user_id, session_id, renew_for=renew_for, read=renew_for is None)
-
-    def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
-        """Replace the durable session state snapshot."""
-        self._update_session_state(app_name, user_id, session_id, state)
-
-    def list_sessions(
-        self,
-        app_name: str,
-        user_id: "str | None" = None,
-        *,
-        order_by: "SessionOrderBy" = "update_time",
-        descending: bool = True,
-        limit: "int | None" = None,
-        offset: "int | None" = None,
-    ) -> "list[StoredSession]":
-        """List sessions for an app, optionally filtered by user."""
-        return self._list_sessions(
-            app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset, read=True
-        )
-
-    def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
-        """Delete a session and its replicated events."""
-        self._delete_session(app_name, user_id, session_id)
-
-    def append_event(self, event_record: StoredEvent) -> None:
-        """Append an ADK event blob."""
-        self._append_event(event_record)
-
-    def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: "dict[str, Any]",
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Append an event and then update analytics-replica state.
-
-        BigQuery has no cross-statement transaction for this path. The method
-        preserves the shared ADK store API while keeping BigQuery positioned as
-        a replay/analytics replica rather than live state storage.
-        """
-        return self._append_event_and_update_state(
-            event_record,
-            app_name,
-            user_id,
-            session_id,
-            state,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
-
-    def get_events(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-    ) -> "list[StoredEvent]":
-        """Get events for a session."""
-        return self._get_events(app_name, user_id, session_id, after_timestamp, limit, read=True)
-
-    def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
-        """Delete events older than a timestamp, optionally scoped to one application."""
-        return self._delete_expired_events(before, app_name)
-
-    def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete idle sessions older than a timestamp, optionally scoped to one application."""
-        return self._delete_idle_sessions(updated_before, app_name)
-
-    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete idle user-scoped state rows older than a timestamp, optionally scoped to one application."""
-        return self._delete_idle_user_states(updated_before, app_name)
-
-    def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        """Return app-scoped state."""
-        return self._get_app_state(app_name)
-
-    def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        """Return user-scoped state."""
-        return self._get_user_state(app_name, user_id)
-
-    def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
-        """Insert or replace app-scoped state."""
-        self._upsert_app_state(app_name, state)
-
-    def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-        """Insert or replace user-scoped state."""
-        self._upsert_user_state(app_name, user_id, state)
-
-    def get_metadata(self, key: str) -> "str | None":
-        """Return a metadata value."""
-        return self._get_metadata(key)
-
-    def set_metadata(self, key: str, value: str) -> None:
-        """Set a metadata value."""
-        self._set_metadata(key, value)
-
-    def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
-        """Return ordered BigQuery ADK SchemaTarget definitions."""
-        del driver
-        return self._schema_targets()
-
-    def _qualified(self, table: str) -> str:
-        """Return the dataset-qualified table identifier when available."""
-        if "." in table:
-            return table
-        return f"{self._dataset_qualifier}{table}"
-
-    def _partition_filter(self, column: str, *, alias: str | None = None) -> str:
-        """Return a broad partition predicate for opt-in required-filter mode."""
-        if not self._require_partition_filter:
-            return ""
-        qualified_column = f"{alias}.{column}" if alias else column
-        return f" AND {qualified_column} IS NOT NULL"
-
-    def _run_query(
-        self, sql: str, parameters: "Iterable[Any] | None" = None, *, read: bool = False
-    ) -> "list[dict[str, Any]]":
-        with self._provide_replica_connection(primary=not read) as client:
-            job_config = bigquery.QueryJobConfig(query_parameters=list(parameters)) if parameters is not None else None
-            retry_deadline = self._config.driver_features.get("job_retry_deadline")
-            result_kwargs: dict[str, Any] = {}
-            if retry_deadline is not None and float(retry_deadline) <= 0:
-                result_kwargs["job_retry"] = None
-            try:
-                job = client.query(sql, job_config=job_config)
-                rows = [dict(row) for row in job.result(**result_kwargs)]
-            except (GoogleCloudError, GoogleAPIError) as exc:
-                raise create_mapped_exception(exc) from exc
-            self._last_dml_affected_rows = build_dml_rowcount(job, 0)
-            return rows
-
-    def _query_param(self, name: str, value: Any, *, bq_type: str = "STRING") -> Any:
-        return bigquery.ScalarQueryParameter(name, bq_type, value)
-
-    def _json_param(self, name: str, value: "dict[str, Any] | None") -> Any:
-        normalized = from_json(self._json_serializer(value)) if value is not None else None
-        return bigquery.ScalarQueryParameter(name, "JSON", normalized)
-
-    def _create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: "dict[str, Any]",
-        owner_id: "Any | None" = None,
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
         now = datetime.now(UTC)
         session_state = dict(state)
         owner_column = f", {self._owner_id_column_name}" if self._owner_id_column_name else ""
@@ -354,6 +191,291 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
             "create_time": now,
             "update_time": now,
         }
+
+    def get_session(
+        self, app_name: str, user_id: str, session_id: str, *, renew_for: "int | timedelta | None" = None
+    ) -> "StoredSession | None":
+        """Get a session by app, user, and session identifier."""
+        return self._get_session(app_name, user_id, session_id, renew_for=renew_for, read=renew_for is None)
+
+    def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
+        """Replace the durable session state snapshot."""
+        self._update_session_state(app_name, user_id, session_id, state)
+
+    def list_sessions(
+        self,
+        app_name: str,
+        user_id: "str | None" = None,
+        *,
+        order_by: "SessionOrderBy" = "update_time",
+        descending: bool = True,
+        limit: "int | None" = None,
+        offset: "int | None" = None,
+    ) -> "list[StoredSession]":
+        """List sessions for an app, optionally filtered by user."""
+        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
+        if page_limit == 0:
+            return []
+
+        window_start = datetime.now(UTC) - timedelta(days=self._lookup_window_days)
+        sql = f"""
+        SELECT id, app_name, user_id, state, create_time, update_time
+        FROM {self._qualified(self._session_table)}
+        WHERE app_name = @app_name
+          AND create_time >= @window_start
+        """
+        params = [
+            self._query_param("app_name", app_name),
+            self._query_param("window_start", window_start, bq_type="TIMESTAMP"),
+        ]
+        if user_id is not None:
+            sql += " AND user_id = @user_id"
+            params.append(self._query_param("user_id", user_id))
+        sql += f" ORDER BY {column} {direction}, id {direction}"
+        if page_limit is not None:
+            sql += " LIMIT @limit OFFSET @offset"
+            params.append(self._query_param("limit", page_limit, bq_type="INT64"))
+            params.append(self._query_param("offset", page_offset, bq_type="INT64"))
+        rows = self._run_query(sql, params, read=True)
+        return [_session_record_from_row(row, deserializer=self._json_deserializer) for row in rows]
+
+    def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
+        """Delete a session and its replicated events."""
+        events_sql = f"DELETE FROM {self._qualified(self._events_table)} WHERE app_name = @app_name AND user_id = @user_id AND session_id = @id{self._partition_filter('timestamp')}"
+        sessions_sql = f"DELETE FROM {self._qualified(self._session_table)} WHERE app_name = @app_name AND user_id = @user_id AND id = @id{self._partition_filter('create_time')}"
+        params = [
+            self._query_param("app_name", app_name),
+            self._query_param("user_id", user_id),
+            self._query_param("id", session_id),
+        ]
+        self._run_query(events_sql, params)
+        self._run_query(sessions_sql, params)
+
+    def append_event(self, event_record: StoredEvent) -> None:
+        """Append an ADK event blob."""
+        app_name = event_record["app_name"]
+        user_id = event_record["user_id"]
+        session_id = event_record["session_id"]
+        ownership_sql = f"""
+        SELECT 1
+        FROM {self._qualified(self._session_table)}
+        WHERE id = @id AND app_name = @app_name AND user_id = @user_id{self._partition_filter("create_time")}
+        LIMIT 1
+        """
+        ownership_rows = self._run_query(
+            ownership_sql,
+            [
+                self._query_param("id", session_id),
+                self._query_param("app_name", app_name),
+                self._query_param("user_id", user_id),
+            ],
+        )
+        if not ownership_rows:
+            msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
+            raise ValueError(msg)
+        self._insert_event_row(event_record)
+
+    def append_event_and_update_state(
+        self,
+        event_record: StoredEvent,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        state: "dict[str, Any]",
+        *,
+        app_state_delta: "dict[str, Any] | None" = None,
+        user_state_delta: "dict[str, Any] | None" = None,
+    ) -> StoredSession:
+        """Append an event and then update analytics-replica state.
+
+        BigQuery has no cross-statement transaction for this path. The method
+        preserves the shared ADK store API while keeping BigQuery positioned as
+        a replay/analytics replica rather than live state storage.
+        """
+        _validate_event_belongs_to_session(event_record, app_name, user_id, session_id)
+        session_state = dict(state)
+        self._update_session_state(app_name, user_id, session_id, session_state)
+        record = self._get_session(app_name, user_id, session_id)
+        if record is None:
+            msg = f"Session {session_id} not found during append_event_and_update_state."
+            raise ValueError(msg)
+
+        self._insert_event_row(event_record)
+        merged_app_state = self._apply_app_state_delta(app_name, app_state_delta) if app_state_delta else None
+        merged_user_state = (
+            self._apply_user_state_delta(app_name, user_id, user_state_delta) if user_state_delta else None
+        )
+        record["state"] = merge_scoped_state(record["state"], merged_app_state, merged_user_state)
+        return record
+
+    def get_events(
+        self,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        after_timestamp: "datetime | None" = None,
+        limit: "int | None" = None,
+    ) -> "list[StoredEvent]":
+        """Get events for a session."""
+        if limit is not None and (isinstance(limit, bool) or limit < 0):
+            msg = "limit must be non-negative"
+            raise ValueError(msg)
+        if limit == 0:
+            return []
+        sql = f"""
+        SELECT e.id, e.app_name, e.user_id, e.session_id, e.invocation_id, e.timestamp, e.event_data
+        FROM {self._qualified(self._events_table)} e
+        JOIN {self._qualified(self._session_table)} s
+            ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
+        WHERE s.app_name = @app_name AND s.user_id = @user_id AND s.id = @session_id{self._partition_filter("timestamp", alias="e")}{self._partition_filter("create_time", alias="s")}
+        """
+        params = [
+            self._query_param("app_name", app_name),
+            self._query_param("user_id", user_id),
+            self._query_param("session_id", session_id),
+        ]
+        if after_timestamp is not None:
+            sql += " AND e.timestamp > @after_timestamp"
+            params.append(self._query_param("after_timestamp", after_timestamp, bq_type="TIMESTAMP"))
+        if limit is not None:
+            sql += " ORDER BY e.timestamp DESC, e.id DESC LIMIT @row_limit"
+            params.append(self._query_param("row_limit", limit, bq_type="INT64"))
+        else:
+            sql += " ORDER BY e.timestamp ASC, e.id ASC"
+        rows = self._run_query(sql, params, read=True)
+        if limit is not None:
+            rows = list(reversed(rows))
+        return [_event_record_from_row(row, deserializer=self._json_deserializer) for row in rows]
+
+    def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
+        """Delete events older than a timestamp, optionally scoped to one application."""
+        sql = f"DELETE FROM {self._qualified(self._events_table)} WHERE timestamp < @before{self._partition_filter('timestamp')}"
+        params = [self._query_param("before", before, bq_type="TIMESTAMP")]
+        if app_name is not None:
+            sql += " AND app_name = @app_name"
+            params.append(self._query_param("app_name", app_name))
+        self._last_dml_affected_rows = 0
+        self._run_query(sql, params)
+        return self._last_dml_affected_rows
+
+    def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete idle sessions older than a timestamp, optionally scoped to one application."""
+        sql = f"DELETE FROM {self._qualified(self._session_table)} WHERE update_time < @before{self._partition_filter('create_time')}"
+        params = [self._query_param("before", updated_before, bq_type="TIMESTAMP")]
+        if app_name is not None:
+            sql += " AND app_name = @app_name"
+            params.append(self._query_param("app_name", app_name))
+        self._last_dml_affected_rows = 0
+        self._run_query(sql, params)
+        return self._last_dml_affected_rows
+
+    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete idle user-scoped state rows older than a timestamp, optionally scoped to one application."""
+        sql = f"DELETE FROM {self._qualified(self._user_state_table)} WHERE update_time < @before"
+        params = [self._query_param("before", updated_before, bq_type="TIMESTAMP")]
+        if app_name is not None:
+            sql += " AND app_name = @app_name"
+            params.append(self._query_param("app_name", app_name))
+        self._last_dml_affected_rows = 0
+        self._run_query(sql, params)
+        return self._last_dml_affected_rows
+
+    def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
+        """Return app-scoped state."""
+        return self._get_app_state(app_name)
+
+    def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
+        """Return user-scoped state."""
+        return self._get_user_state(app_name, user_id)
+
+    def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
+        """Insert or replace app-scoped state."""
+        sql = f"""
+        MERGE {self._qualified(self._app_state_table)} target
+        USING (SELECT @app_name AS app_name) source
+        ON target.app_name = source.app_name
+        WHEN MATCHED THEN
+            UPDATE SET state = @state, update_time = CURRENT_TIMESTAMP()
+        WHEN NOT MATCHED THEN
+            INSERT (app_name, state, update_time)
+            VALUES (source.app_name, @state, CURRENT_TIMESTAMP())
+        """
+        self._run_query(sql, [self._query_param("app_name", app_name), self._json_param("state", state)])
+
+    def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
+        """Insert or replace user-scoped state."""
+        sql = f"""
+        MERGE {self._qualified(self._user_state_table)} target
+        USING (SELECT @app_name AS app_name, @user_id AS user_id) source
+        ON target.app_name = source.app_name AND target.user_id = source.user_id
+        WHEN MATCHED THEN
+            UPDATE SET state = @state, update_time = CURRENT_TIMESTAMP()
+        WHEN NOT MATCHED THEN
+            INSERT (app_name, user_id, state, update_time)
+            VALUES (source.app_name, source.user_id, @state, CURRENT_TIMESTAMP())
+        """
+        self._run_query(
+            sql,
+            [
+                self._query_param("app_name", app_name),
+                self._query_param("user_id", user_id),
+                self._json_param("state", state),
+            ],
+        )
+
+    def get_metadata(self, key: str) -> "str | None":
+        """Return a metadata value."""
+        sql = f"SELECT value FROM {self._qualified(self._metadata_table)} WHERE key = @key LIMIT 1"
+        rows = self._run_query(sql, [self._query_param("key", key)])
+        return rows[0]["value"] if rows else None
+
+    def set_metadata(self, key: str, value: str) -> None:
+        """Set a metadata value."""
+        sql = f"""
+        MERGE {self._qualified(self._metadata_table)} target
+        USING (SELECT @key AS key) source
+        ON target.key = source.key
+        WHEN MATCHED THEN UPDATE SET value = @value
+        WHEN NOT MATCHED THEN INSERT (key, value) VALUES (source.key, @value)
+        """
+        self._run_query(sql, [self._query_param("key", key), self._query_param("value", value)])
+
+    def _qualified(self, table: str) -> str:
+        """Return the dataset-qualified table identifier when available."""
+        if "." in table:
+            return table
+        return f"{self._dataset_qualifier}{table}"
+
+    def _partition_filter(self, column: str, *, alias: str | None = None) -> str:
+        """Return a broad partition predicate for opt-in required-filter mode."""
+        if not self._require_partition_filter:
+            return ""
+        qualified_column = f"{alias}.{column}" if alias else column
+        return f" AND {qualified_column} IS NOT NULL"
+
+    def _run_query(
+        self, sql: str, parameters: "Iterable[Any] | None" = None, *, read: bool = False
+    ) -> "list[dict[str, Any]]":
+        with self._provide_replica_connection(primary=not read) as client:
+            job_config = bigquery.QueryJobConfig(query_parameters=list(parameters)) if parameters is not None else None
+            retry_deadline = self._config.driver_features.get("job_retry_deadline")
+            result_kwargs: dict[str, Any] = {}
+            if retry_deadline is not None and float(retry_deadline) <= 0:
+                result_kwargs["job_retry"] = None
+            try:
+                job = client.query(sql, job_config=job_config)
+                rows = [dict(row) for row in job.result(**result_kwargs)]
+            except (GoogleCloudError, GoogleAPIError) as exc:
+                raise create_mapped_exception(exc) from exc
+            self._last_dml_affected_rows = build_dml_rowcount(job, 0)
+            return rows
+
+    def _query_param(self, name: str, value: Any, *, bq_type: str = "STRING") -> Any:
+        return bigquery.ScalarQueryParameter(name, bq_type, value)
+
+    def _json_param(self, name: str, value: "dict[str, Any] | None") -> Any:
+        normalized = from_json(self._json_serializer(value)) if value is not None else None
+        return bigquery.ScalarQueryParameter(name, "JSON", normalized)
 
     def _get_session(
         self,
@@ -421,54 +543,6 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
             ],
         )
 
-    def _list_sessions(
-        self,
-        app_name: str,
-        user_id: "str | None" = None,
-        *,
-        order_by: "SessionOrderBy" = "update_time",
-        descending: bool = True,
-        limit: "int | None" = None,
-        offset: "int | None" = None,
-        read: bool = False,
-    ) -> "list[StoredSession]":
-        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if page_limit == 0:
-            return []
-
-        window_start = datetime.now(UTC) - timedelta(days=self._lookup_window_days)
-        sql = f"""
-        SELECT id, app_name, user_id, state, create_time, update_time
-        FROM {self._qualified(self._session_table)}
-        WHERE app_name = @app_name
-          AND create_time >= @window_start
-        """
-        params = [
-            self._query_param("app_name", app_name),
-            self._query_param("window_start", window_start, bq_type="TIMESTAMP"),
-        ]
-        if user_id is not None:
-            sql += " AND user_id = @user_id"
-            params.append(self._query_param("user_id", user_id))
-        sql += f" ORDER BY {column} {direction}, id {direction}"
-        if page_limit is not None:
-            sql += " LIMIT @limit OFFSET @offset"
-            params.append(self._query_param("limit", page_limit, bq_type="INT64"))
-            params.append(self._query_param("offset", page_offset, bq_type="INT64"))
-        rows = self._run_query(sql, params, read=read)
-        return [_session_record_from_row(row, deserializer=self._json_deserializer) for row in rows]
-
-    def _delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
-        events_sql = f"DELETE FROM {self._qualified(self._events_table)} WHERE app_name = @app_name AND user_id = @user_id AND session_id = @id{self._partition_filter('timestamp')}"
-        sessions_sql = f"DELETE FROM {self._qualified(self._session_table)} WHERE app_name = @app_name AND user_id = @user_id AND id = @id{self._partition_filter('create_time')}"
-        params = [
-            self._query_param("app_name", app_name),
-            self._query_param("user_id", user_id),
-            self._query_param("id", session_id),
-        ]
-        self._run_query(events_sql, params)
-        self._run_query(sessions_sql, params)
-
     def _insert_event_row(self, event_record: StoredEvent) -> None:
         sql = f"""
         INSERT INTO {self._qualified(self._events_table)}
@@ -486,126 +560,6 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
         ]
         self._run_query(sql, params)
 
-    def _append_event(self, event_record: StoredEvent) -> None:
-        app_name = event_record["app_name"]
-        user_id = event_record["user_id"]
-        session_id = event_record["session_id"]
-        ownership_sql = f"""
-        SELECT 1
-        FROM {self._qualified(self._session_table)}
-        WHERE id = @id AND app_name = @app_name AND user_id = @user_id{self._partition_filter("create_time")}
-        LIMIT 1
-        """
-        ownership_rows = self._run_query(
-            ownership_sql,
-            [
-                self._query_param("id", session_id),
-                self._query_param("app_name", app_name),
-                self._query_param("user_id", user_id),
-            ],
-        )
-        if not ownership_rows:
-            msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
-            raise ValueError(msg)
-        self._insert_event_row(event_record)
-
-    def _append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: "dict[str, Any]",
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        _validate_event_belongs_to_session(event_record, app_name, user_id, session_id)
-        session_state = dict(state)
-        self._update_session_state(app_name, user_id, session_id, session_state)
-        record = self._get_session(app_name, user_id, session_id)
-        if record is None:
-            msg = f"Session {session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-
-        self._insert_event_row(event_record)
-        merged_app_state = self._apply_app_state_delta(app_name, app_state_delta) if app_state_delta else None
-        merged_user_state = (
-            self._apply_user_state_delta(app_name, user_id, user_state_delta) if user_state_delta else None
-        )
-        record["state"] = merge_scoped_state(record["state"], merged_app_state, merged_user_state)
-        return record
-
-    def _get_events(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-        *,
-        read: bool = False,
-    ) -> "list[StoredEvent]":
-        if limit is not None and (isinstance(limit, bool) or limit < 0):
-            msg = "limit must be non-negative"
-            raise ValueError(msg)
-        if limit == 0:
-            return []
-        sql = f"""
-        SELECT e.id, e.app_name, e.user_id, e.session_id, e.invocation_id, e.timestamp, e.event_data
-        FROM {self._qualified(self._events_table)} e
-        JOIN {self._qualified(self._session_table)} s
-            ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-        WHERE s.app_name = @app_name AND s.user_id = @user_id AND s.id = @session_id{self._partition_filter("timestamp", alias="e")}{self._partition_filter("create_time", alias="s")}
-        """
-        params = [
-            self._query_param("app_name", app_name),
-            self._query_param("user_id", user_id),
-            self._query_param("session_id", session_id),
-        ]
-        if after_timestamp is not None:
-            sql += " AND e.timestamp > @after_timestamp"
-            params.append(self._query_param("after_timestamp", after_timestamp, bq_type="TIMESTAMP"))
-        if limit is not None:
-            sql += " ORDER BY e.timestamp DESC, e.id DESC LIMIT @row_limit"
-            params.append(self._query_param("row_limit", limit, bq_type="INT64"))
-        else:
-            sql += " ORDER BY e.timestamp ASC, e.id ASC"
-        rows = self._run_query(sql, params, read=read)
-        if limit is not None:
-            rows = list(reversed(rows))
-        return [_event_record_from_row(row, deserializer=self._json_deserializer) for row in rows]
-
-    def _delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
-        sql = f"DELETE FROM {self._qualified(self._events_table)} WHERE timestamp < @before{self._partition_filter('timestamp')}"
-        params = [self._query_param("before", before, bq_type="TIMESTAMP")]
-        if app_name is not None:
-            sql += " AND app_name = @app_name"
-            params.append(self._query_param("app_name", app_name))
-        self._last_dml_affected_rows = 0
-        self._run_query(sql, params)
-        return self._last_dml_affected_rows
-
-    def _delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        sql = f"DELETE FROM {self._qualified(self._session_table)} WHERE update_time < @before{self._partition_filter('create_time')}"
-        params = [self._query_param("before", updated_before, bq_type="TIMESTAMP")]
-        if app_name is not None:
-            sql += " AND app_name = @app_name"
-            params.append(self._query_param("app_name", app_name))
-        self._last_dml_affected_rows = 0
-        self._run_query(sql, params)
-        return self._last_dml_affected_rows
-
-    def _delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        sql = f"DELETE FROM {self._qualified(self._user_state_table)} WHERE update_time < @before"
-        params = [self._query_param("before", updated_before, bq_type="TIMESTAMP")]
-        if app_name is not None:
-            sql += " AND app_name = @app_name"
-            params.append(self._query_param("app_name", app_name))
-        self._last_dml_affected_rows = 0
-        self._run_query(sql, params)
-        return self._last_dml_affected_rows
-
     def _get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         sql = f"""
         SELECT state FROM {self._qualified(self._app_state_table)} WHERE app_name = @app_name LIMIT 1
@@ -621,39 +575,6 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
         """
         rows = self._run_query(sql, [self._query_param("app_name", app_name), self._query_param("user_id", user_id)])
         return self._decode_json(rows[0]["state"], deserializer=self._json_deserializer) if rows else None
-
-    def _upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
-        sql = f"""
-        MERGE {self._qualified(self._app_state_table)} target
-        USING (SELECT @app_name AS app_name) source
-        ON target.app_name = source.app_name
-        WHEN MATCHED THEN
-            UPDATE SET state = @state, update_time = CURRENT_TIMESTAMP()
-        WHEN NOT MATCHED THEN
-            INSERT (app_name, state, update_time)
-            VALUES (source.app_name, @state, CURRENT_TIMESTAMP())
-        """
-        self._run_query(sql, [self._query_param("app_name", app_name), self._json_param("state", state)])
-
-    def _upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-        sql = f"""
-        MERGE {self._qualified(self._user_state_table)} target
-        USING (SELECT @app_name AS app_name, @user_id AS user_id) source
-        ON target.app_name = source.app_name AND target.user_id = source.user_id
-        WHEN MATCHED THEN
-            UPDATE SET state = @state, update_time = CURRENT_TIMESTAMP()
-        WHEN NOT MATCHED THEN
-            INSERT (app_name, user_id, state, update_time)
-            VALUES (source.app_name, source.user_id, @state, CURRENT_TIMESTAMP())
-        """
-        self._run_query(
-            sql,
-            [
-                self._query_param("app_name", app_name),
-                self._query_param("user_id", user_id),
-                self._json_param("state", state),
-            ],
-        )
 
     def _apply_app_state_delta(self, app_name: str, delta: "dict[str, Any]") -> "dict[str, Any]":
         return self._apply_state_delta(
@@ -739,21 +660,6 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
                 return merged
         msg = f"Failed to merge {label} after {_MAX_STATE_MERGE_ATTEMPTS} compare-and-swap attempts."
         raise SerializationConflictError(msg)
-
-    def _get_metadata(self, key: str) -> "str | None":
-        sql = f"SELECT value FROM {self._qualified(self._metadata_table)} WHERE key = @key LIMIT 1"
-        rows = self._run_query(sql, [self._query_param("key", key)])
-        return rows[0]["value"] if rows else None
-
-    def _set_metadata(self, key: str, value: str) -> None:
-        sql = f"""
-        MERGE {self._qualified(self._metadata_table)} target
-        USING (SELECT @key AS key) source
-        ON target.key = source.key
-        WHEN MATCHED THEN UPDATE SET value = @value
-        WHEN NOT MATCHED THEN INSERT (key, value) VALUES (source.key, @value)
-        """
-        self._run_query(sql, [self._query_param("key", key), self._query_param("value", value)])
 
     def _partition_options(self, *, include_expiration: bool = False) -> str:
         parts: list[str] = []
@@ -841,16 +747,6 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
             f"DROP TABLE IF EXISTS {self._qualified(self._metadata_table)}",
         ]
 
-    def _create_tables(self) -> None:
-        for statement in (
-            self._sessions_table_ddl(),
-            self._events_table_ddl(),
-            self._app_states_table_ddl(),
-            self._user_states_table_ddl(),
-            self._metadata_table_ddl(),
-        ):
-            self._run_query(statement)
-
     def _schema_targets(self) -> "list[SchemaTarget]":
         ddl_targets = (
             (self._qualified(self._session_table), self._sessions_table_ddl()),
@@ -894,10 +790,6 @@ def _next_monotonic_timestamp(previous: "datetime | None") -> datetime:
     if now <= comparable:
         return comparable + timedelta(microseconds=1)
     return now
-
-
-def _resolve_config_dataset_id(config: BigQueryConfig) -> str | None:
-    return resolve_dataset_id(config)
 
 
 def _session_record_from_row(
