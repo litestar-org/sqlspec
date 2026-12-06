@@ -21,12 +21,12 @@ EXPECTED_TRACKING_DDL = """CREATE TABLE ddl_migrations (
   version_num VARCHAR(32) NOT NULL PRIMARY KEY,
   version_type VARCHAR(16),
   execution_sequence INTEGER,
-  description CLOB,
+  description VARCHAR(2000),
   applied_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
   execution_time_ms INTEGER,
   checksum VARCHAR(64),
   applied_by VARCHAR(255),
-  replaces CLOB
+  replaces VARCHAR(1000)
 )"""
 
 
@@ -82,7 +82,7 @@ class _AsyncProbeDriver(_ProbeDriver):
 def test_tracking_table_ddl_renders_db2_columns_and_default(
     tracker_cls: "type[PydrdaSyncMigrationTracker | PydrdaAsyncMigrationTracker]",
 ) -> None:
-    """Tracking table DDL renders Db2 CLOB columns and DEFAULT CURRENT TIMESTAMP."""
+    """Tracking table DDL renders Db2 VARCHAR columns and DEFAULT CURRENT TIMESTAMP."""
     tracker = tracker_cls()
     assert isinstance(tracker, PydrdaMigrationTrackerMixin)
     built = tracker._tracking_table_ddl().build(dialect="db2")

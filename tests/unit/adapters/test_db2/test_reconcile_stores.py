@@ -77,8 +77,8 @@ def _event_column_rows(table: str = "SQLSPEC_EVENT_QUEUE") -> list[tuple[Any, ..
     return [
         _col_row(table, "EVENT_ID", "VARCHAR", nullable=False, ordinal=1, primary=True),
         _col_row(table, "CHANNEL", "VARCHAR", nullable=False, ordinal=2),
-        _col_row(table, "PAYLOAD_JSON", "CLOB", nullable=False, ordinal=3),
-        _col_row(table, "METADATA_JSON", "CLOB", nullable=True, ordinal=4),
+        _col_row(table, "PAYLOAD_JSON", "VARCHAR", nullable=False, ordinal=3),
+        _col_row(table, "METADATA_JSON", "VARCHAR", nullable=True, ordinal=4),
         _col_row(table, "STATUS", "VARCHAR", nullable=False, ordinal=5),
         _col_row(table, "AVAILABLE_AT", "TIMESTAMP", nullable=False, ordinal=6),
         _col_row(table, "LEASE_EXPIRES_AT", "TIMESTAMP", nullable=True, ordinal=7),

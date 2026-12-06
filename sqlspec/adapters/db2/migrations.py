@@ -66,12 +66,12 @@ class Db2MigrationTrackerMixin:
             .column("version_num", "VARCHAR(32)", primary_key=True, not_null=True)
             .column("version_type", "VARCHAR(16)")
             .column("execution_sequence", "INTEGER")
-            .column("description", "CLOB")
+            .column("description", "VARCHAR(2000)")
             .column("applied_at", "TIMESTAMP", default="CURRENT_TIMESTAMP", not_null=True)
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
-            .column("replaces", "CLOB")
+            .column("replaces", "VARCHAR(1000)")
         )
 
     def catalog_schema_name(self) -> "str | None":

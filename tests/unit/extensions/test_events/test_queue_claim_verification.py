@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
+import pytest
+
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.aiosqlite.events.store import AiosqliteEventQueueStore
 from sqlspec.adapters.sqlite import SqliteConfig
@@ -90,8 +92,11 @@ def test_sync_dequeue_by_event_id_delivers_when_rows_affected_unreported(tmp_pat
 
 
 @requires_interpreted
-def test_sync_dequeue_ignores_claim_owned_by_other_consumer(tmp_path: Any, monkeypatch: Any) -> None:
-    """A zero rowcount with a foreign lease token is a genuinely lost claim."""
+@pytest.mark.parametrize("reported_rowcount", [0, -1], ids=["zero", "unknown-negative"])
+def test_sync_dequeue_ignores_claim_owned_by_other_consumer(
+    tmp_path: Any, monkeypatch: Any, reported_rowcount: int
+) -> None:
+    """A zero or negative rowcount with a foreign lease token is a genuinely lost claim."""
     config, queue = _create_sync_claim_queue(tmp_path)
     try:
         queue.publish("alerts", {"type": "alert"})
@@ -101,7 +106,7 @@ def test_sync_dequeue_ignores_claim_owned_by_other_consumer(tmp_path: Any, monke
         def _rival_claim(self: Any, driver: Any, sql: str, parameters: "dict[str, Any]") -> int:
             if sql == self._claim_statement:
                 original(self, driver, sql, {**parameters, "lease_expires_at": rival_lease})
-                return 0
+                return reported_rowcount
             return original(self, driver, sql, parameters)
 
         monkeypatch.setattr(SyncTableEventQueue, "_execute_with_driver", _rival_claim)
@@ -131,8 +136,9 @@ async def test_async_dequeue_delivers_when_rows_affected_unreported(tmp_path: An
         await config.close_pool()
 
 
-async def test_async_locked_candidate_verifies_claim_when_rowcount_unreported() -> None:
-    """Locking async queues (FOR UPDATE) verify claim ownership when UPDATE reports zero rows."""
+@pytest.mark.parametrize("reported_rowcount", [0, -1], ids=["zero", "unknown-negative"])
+async def test_async_locked_candidate_verifies_claim_when_rowcount_unreported(reported_rowcount: int) -> None:
+    """Locking async queues (FOR UPDATE) verify claim ownership when UPDATE reports zero or negative rows."""
     now = datetime(2026, 11, 11, 12, 0, tzinfo=UTC)
     candidate_row: dict[str, Any] = {
         "event_id": "evt-locked-1",
@@ -147,7 +153,7 @@ async def test_async_locked_candidate_verifies_claim_when_rowcount_unreported() 
 
     async def execute_claim(stmt: Any) -> Any:
         candidate_row["lease_expires_at"] = stmt.named_parameters["lease_expires_at"]
-        return SimpleNamespace(rows_affected=0)
+        return SimpleNamespace(rows_affected=reported_rowcount)
 
     driver = SimpleNamespace(
         select_one_or_none=AsyncMock(return_value=candidate_row),
@@ -166,10 +172,13 @@ async def test_async_locked_candidate_verifies_claim_when_rowcount_unreported() 
         provide_session=provide_session,
         get_observability_runtime=lambda: SimpleNamespace(increment_metric=lambda *_a, **_k: None),
     )
-    queue = AsyncTableEventQueue(cast("Any", config_stub), queue_table=_QUEUE_TABLE)
+    queue = AsyncTableEventQueue(
+        cast("Any", config_stub), queue_table=_QUEUE_TABLE, select_for_update=True, skip_locked=True
+    )
     claimed = await queue.dequeue("alerts")
     assert getattr(claimed, "event_id", None) == "evt-locked-1"
     driver.commit.assert_awaited_once()
+    assert driver.select_one_or_none.await_count == 2
 
 
 @requires_interpreted

@@ -27,6 +27,9 @@ _LOBS_TABLE_EXISTS_SQL = (
     "SELECT COUNT(*) FROM SYSCAT.TABLES WHERE TABSCHEMA = CURRENT SCHEMA AND TABNAME = 'TEST_PYDRDA_LOBS'"
 )
 _LOB_PAYLOAD_BYTES = 8192
+_PYDRDA_PARAM_LOB_XFAIL_REASON = (
+    "Upstream pydrda omits EXTDTA on parameterized SELECT (packOPNQRY_with_params sends DYNDTAFMT=0xF1 separately)"
+)
 
 
 @pytest.fixture
@@ -177,6 +180,7 @@ async def test_pydrda_async_savepoint_rollback_retains_open_cursor(
     assert await pydrda_async_session.select_value("SELECT COUNT(*) FROM TEST_PYDRDA_ITEMS WHERE id = ?", (42,)) == 0
 
 
+@pytest.mark.xfail(reason=_PYDRDA_PARAM_LOB_XFAIL_REASON, strict=False)
 @pytest.mark.parametrize(
     ("row_id", "blob_payload", "clob_payload"),
     [(1, b"x" * _LOB_PAYLOAD_BYTES, "a" * _LOB_PAYLOAD_BYTES)],
@@ -198,6 +202,7 @@ def test_pydrda_sync_large_lob_round_trip(
 
 
 @pytest.mark.anyio
+@pytest.mark.xfail(reason=_PYDRDA_PARAM_LOB_XFAIL_REASON, strict=False)
 @pytest.mark.parametrize(
     ("row_id", "blob_payload", "clob_payload"),
     [(2, b"x" * _LOB_PAYLOAD_BYTES, "a" * _LOB_PAYLOAD_BYTES)],

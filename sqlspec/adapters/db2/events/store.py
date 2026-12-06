@@ -14,7 +14,7 @@ __all__ = ("Db2AsyncEventQueueStore", "Db2SyncEventQueueStore")
 
 DB2_EVENT_TABLE_DDL: Final[str] = (
     "CREATE TABLE {table} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, channel VARCHAR(128) NOT NULL, "
-    "payload_json CLOB NOT NULL, metadata_json CLOB, status VARCHAR(32) NOT NULL DEFAULT 'pending', "
+    "payload_json VARCHAR(2048) NOT NULL, metadata_json VARCHAR(1024), status VARCHAR(32) NOT NULL DEFAULT 'pending', "
     "available_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP, lease_expires_at TIMESTAMP, "
     "attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP, "
     "acknowledged_at TIMESTAMP)"
@@ -39,7 +39,7 @@ class _Db2EventStoreMixin:
 
     def _column_types(self) -> "tuple[str, str, str]":
         """Return the payload, metadata, and timestamp column types."""
-        return "CLOB", "CLOB", "TIMESTAMP"
+        return "VARCHAR(2048)", "VARCHAR(1024)", "TIMESTAMP"
 
     def _table_ddl(self) -> str:
         """Return the queue table DDL with a NOT NULL primary key."""

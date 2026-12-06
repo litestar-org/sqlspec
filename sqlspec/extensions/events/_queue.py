@@ -486,9 +486,8 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                 return None
             now = self._utcnow()
             leased_until = self._lease_deadline(now)
-            claimed = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-            if not claimed:
-                claimed = claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
+            rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+            claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
                 self._reset_empty_poll_delay(channel)
                 return self._hydrate_claimed_event(row, leased_until)
@@ -501,9 +500,8 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             return None
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
-        claimed = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-        if not claimed:
-            claimed = claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
+        rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+        claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
             event = self._hydrate_claimed_event(row, leased_until)
             self._reset_empty_poll_delay(event.channel)
@@ -644,9 +642,10 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                     return None
                 now = self._utcnow()
                 leased_until = self._lease_deadline(now)
-                claimed = self._execute_with_driver(
+                rows_affected = self._execute_with_driver(
                     driver, self._claim_statement, self._claim_parameters(row, now, leased_until)
                 )
+                claimed = rows_affected > 0
                 if not claimed:
                     verify_row = driver.select_one_or_none(
                         SQL(
@@ -797,9 +796,8 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
                 return None
             now = self._utcnow()
             leased_until = self._lease_deadline(now)
-            claimed = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-            if not claimed:
-                claimed = claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
+            rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+            claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
                 self._reset_empty_poll_delay(channel)
                 return await self._hydrate_claimed_event(row, leased_until)
@@ -812,9 +810,8 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             return None
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
-        claimed = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-        if not claimed:
-            claimed = claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
+        rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
+        claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
             event = await self._hydrate_claimed_event(row, leased_until)
             self._reset_empty_poll_delay(event.channel)
@@ -992,9 +989,10 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             return None
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
-        claimed = await self._execute_with_driver(
+        rows_affected = await self._execute_with_driver(
             driver, self._claim_statement, self._claim_parameters(row, now, leased_until)
         )
+        claimed = rows_affected > 0
         if not claimed:
             verify_row = await driver.select_one_or_none(
                 SQL(
