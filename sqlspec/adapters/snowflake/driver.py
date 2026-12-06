@@ -95,20 +95,17 @@ def _session_query_tag(connection: Any) -> str | None:
     return tag if isinstance(tag, str) and tag else None
 
 
-def _normalize_arrow_table(table: Any, features: Mapping[str, Any]) -> Any:
-    names = normalize_column_names(
-        table.column_names, enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True))
-    )
-    return table.rename_columns(names) if names != table.column_names else table
-
-
 def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any]:
     from snowflake.connector.errors import NotSupportedError
 
     row_fallback = False
     try:
         for table in cursor.fetch_arrow_batches():
-            yield _normalize_arrow_table(table, features)
+            names = normalize_column_names(
+                table.column_names,
+                enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True)),
+            )
+            yield table.rename_columns(names) if names != table.column_names else table
     except NotSupportedError:
         row_fallback = True
     if row_fallback:
@@ -132,16 +129,6 @@ def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any
                 for row in rows
             ]
             yield pa.Table.from_pylist(dictionaries)
-
-
-def materialize_arrow_table_from_batches(cursor: Any, driver_features: Mapping[str, Any]) -> Any:
-    """Read native Arrow batches, preserving metadata for empty and JSON results."""
-    pa = import_pyarrow()
-
-    tables = list(_iter_arrow_tables(cursor, driver_features))
-    if not tables:
-        return build_empty_arrow_table_from_description(cursor.description, driver_features)
-    return tables[0] if len(tables) == 1 else pa.concat_tables(tables, promote_options="default")
 
 
 def build_arrow_reader_from_cursor(
@@ -251,10 +238,6 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         """Create a deferred connector exception handler."""
         return SnowflakeExceptionHandler()
 
-    def _binding_mode(self) -> str:
-        """Return the connection's connector paramstyle, which decides server or client binding."""
-        return self._paramstyle
-
     def _track_stream_cursor(self, cursor: Any) -> Callable[[], None]:
         self._active_stream_cursors[id(cursor)] = cursor
 
@@ -274,9 +257,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
 
     def _execute_cursor(self, cursor: Any, sql: str, params: Any) -> None:
         cursor.execute(
-            sql,
-            normalize_execute_parameters(params, paramstyle=self._binding_mode()),
-            **self._statement_execute_options(),
+            sql, normalize_execute_parameters(params, paramstyle=self._paramstyle), **self._statement_execute_options()
         )
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
@@ -333,7 +314,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
     def dispatch_execute_many(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Batch VALUES inserts and scalar-bind SELECT inserts under caller transaction control."""
         sql, params = self._compiled_sql(statement, self.statement_config)
-        rows = normalize_many_parameters(params, paramstyle=self._binding_mode())
+        rows = normalize_many_parameters(params, paramstyle=self._paramstyle)
         affected = 0
         if rows and _insert_uses_select(sql):
             known_count = True
@@ -458,7 +439,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             with handler, self.with_cursor(self.connection) as cursor:
                 cursor.execute_async(
                     sql,
-                    normalize_execute_parameters(params, paramstyle=self._binding_mode()),
+                    normalize_execute_parameters(params, paramstyle=self._paramstyle),
                     **self._statement_execute_options(),
                 )
                 if cursor.sfqid:
@@ -600,7 +581,12 @@ class SnowflakeDriver(SyncDriverAdapterBase):
                     )
                     reader_owned = True
                 else:
-                    table = materialize_arrow_table_from_batches(cursor, self.driver_features)
+                    pa = import_pyarrow()
+                    tables = list(_iter_arrow_tables(cursor, self.driver_features))
+                    if not tables:
+                        table = build_empty_arrow_table_from_description(cursor.description, self.driver_features)
+                    else:
+                        table = tables[0] if len(tables) == 1 else pa.concat_tables(tables, promote_options="default")
                     result = build_arrow_result_from_table(
                         prepared, table, return_format=return_format, batch_size=batch_size, arrow_schema=arrow_schema
                     )

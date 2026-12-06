@@ -678,13 +678,7 @@ class SnowflakeADKMemoryStore(BaseSyncADKMemoryStore[SnowflakeConfig]):
 
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memories originating from the specified session, owned by an app and user."""
-        predicate = "session_id = ?"
-        parameters: list[Any] = [session_id]
-        predicate += " AND app_name = ?"
-        parameters.append(app_name)
-        predicate += " AND user_id = ?"
-        parameters.append(user_id)
-        return self._delete(predicate, parameters)
+        return self._delete("session_id = ? AND app_name = ? AND user_id = ?", [session_id, app_name, user_id])
 
     def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Delete memories older than the cutoff within optional scope filters."""
