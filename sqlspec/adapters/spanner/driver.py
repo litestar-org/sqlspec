@@ -191,7 +191,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         if statement.is_modifying_operation() and not supports_write(cursor):
             raise ReadOnlyTransactionError(_READ_ONLY_SNAPSHOT_ERROR_MESSAGE)
         dict_params = cast("dict[str, Any]", params) if isinstance(params, dict) else None
-        param_types_map = self._infer_param_types(dict_params)
+        param_types_map = infer_param_types(dict_params)
         coerced_params = self._coerce_params(dict_params)
 
         if statement.returns_rows():
@@ -232,7 +232,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
             return None
         sql, params = self._compiled_sql(statement, self.statement_config)
         dict_params = cast("dict[str, Any]", params) if isinstance(params, dict) else None
-        param_types_map = self._infer_param_types(dict_params)
+        param_types_map = infer_param_types(dict_params)
         coerced_params = self._coerce_params(dict_params)
         return SyncRowStream(
             SpannerSyncStreamSource(
@@ -255,7 +255,6 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
             raise SQLConversionError(msg)
 
         _coerce = self._coerce_params
-        _infer = self._infer_param_types
         execute_kwargs = self._execute_kwargs(for_batch=True)
         param_types_cache: dict[tuple[tuple[str, type[Any], Any], ...], dict[str, Any]] = {}
         empty_param_types: dict[str, Any] = {}
@@ -270,7 +269,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
             signature = build_param_type_signature(raw_params)
             param_types = param_types_cache.get(signature)
             if param_types is None:
-                param_types = _infer(raw_params)
+                param_types = infer_param_types(raw_params)
                 param_types_cache[signature] = param_types
             append_batch_arg((sql, coerced_params, param_types))
 
@@ -314,7 +313,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
                 cursor = self.connection
                 reader = cast("_SpannerReadProtocol", cursor)
             script_params = cast("dict[str, Any]", params) if isinstance(params, dict) else None
-            param_types_map = self._infer_param_types(script_params)
+            param_types_map = infer_param_types(script_params)
             coerced_params = self._coerce_params(script_params)
             is_select = is_query_statement(stmt, dialect_str)
             if not is_select and not is_transaction:
@@ -828,9 +827,6 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
             enable_uuid_conversion=self.driver_features.get("enable_uuid_conversion", True),
         )
 
-    def _infer_param_types(self, params: "dict[str, Any] | list[Any] | tuple[Any, ...] | None") -> "dict[str, Any]":
-        return infer_param_types(params)
-
     def _resolve_row_plan(self, fields: Any) -> "tuple[list[str], tuple[tuple[int, Any], ...] | None]":
         json_deserializer = cast("Callable[[str], Any]", self.driver_features.get("json_deserializer", from_json))
         if json_deserializer is not self._row_plan_deserializer:
@@ -844,13 +840,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
     """Asynchronous Spanner driver operating on AsyncSnapshot or AsyncTransaction contexts."""
 
     dialect: "DialectType | None" = "spanner"
-    __slots__ = (
-        "_data_dictionary",
-        "_owns_transaction",
-        "_pending_execute_options",
-        "_row_plan_cache",
-        "_row_plan_deserializer",
-    )
+    __slots__ = ("_data_dictionary", "_owns_transaction", "_row_plan_cache", "_row_plan_deserializer")
 
     def __init__(
         self,
@@ -865,7 +855,6 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         super().__init__(connection=connection, statement_config=statement_config, driver_features=features)
         self._data_dictionary: SpannerAsyncDataDictionary | None = None
         self._owns_transaction = True
-        self._pending_execute_options: SpannerExecuteOptions | None = None
         self._row_plan_cache: dict[int, tuple[Any, list[str], tuple[tuple[int, Any], ...] | None]] = {}
         self._row_plan_deserializer = cast("Callable[[str], Any]", features.get("json_deserializer", from_json))
 
@@ -889,7 +878,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         if statement.is_modifying_operation() and not supports_write(cursor):
             raise ReadOnlyTransactionError(_READ_ONLY_ASYNC_SNAPSHOT_ERROR_MESSAGE)
         dict_params = cast("dict[str, Any]", params) if isinstance(params, dict) else None
-        param_types_map = self._infer_param_types(dict_params)
+        param_types_map = infer_param_types(dict_params)
         coerced_params = self._coerce_params(dict_params)
 
         if statement.returns_rows():
@@ -934,7 +923,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
             return None
         sql, params = self._compiled_sql(statement, self.statement_config)
         dict_params = cast("dict[str, Any]", params) if isinstance(params, dict) else None
-        param_types_map = self._infer_param_types(dict_params)
+        param_types_map = infer_param_types(dict_params)
         coerced_params = self._coerce_params(dict_params)
         return AsyncRowStream(
             SpannerAsyncStreamSource(
@@ -957,7 +946,6 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
             raise SQLConversionError(msg)
 
         _coerce = self._coerce_params
-        _infer = self._infer_param_types
         execute_kwargs = self._execute_kwargs(for_batch=True)
         param_types_cache: dict[tuple[tuple[str, type[Any], Any], ...], dict[str, Any]] = {}
         empty_param_types: dict[str, Any] = {}
@@ -972,7 +960,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
             signature = build_param_type_signature(raw_params)
             param_types = param_types_cache.get(signature)
             if param_types is None:
-                param_types = _infer(raw_params)
+                param_types = infer_param_types(raw_params)
                 param_types_cache[signature] = param_types
             append_batch_arg((sql, coerced_params, param_types))
 
@@ -1016,7 +1004,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
                 cursor = self.connection
                 reader = cast("_SpannerAsyncReadProtocol", cursor)
             script_params = cast("dict[str, Any]", params) if isinstance(params, dict) else None
-            param_types_map = self._infer_param_types(script_params)
+            param_types_map = infer_param_types(script_params)
             coerced_params = self._coerce_params(script_params)
             is_select = is_query_statement(stmt, dialect_str)
             if not is_select and not is_transaction:
@@ -1485,7 +1473,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
             raise with_cause(create_mapped_exception(exc), exc) from exc
 
     def _execute_kwargs(self, *, for_read: bool = False, for_batch: bool = False) -> dict[str, Any]:
-        options = _pending_spanner_options.get() or self._pending_execute_options
+        options = _pending_spanner_options.get()
         return build_execute_kwargs(self.driver_features, options, for_read=for_read, for_batch=for_batch)
 
     def _chunk_mutation_rows(self, columns: "list[str]", records: "list[tuple[Any, ...]]") -> "list[list[list[Any]]]":
@@ -1557,9 +1545,6 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
             json_serializer=self.driver_features.get("json_serializer"),
             enable_uuid_conversion=self.driver_features.get("enable_uuid_conversion", True),
         )
-
-    def _infer_param_types(self, params: "dict[str, Any] | list[Any] | tuple[Any, ...] | None") -> "dict[str, Any]":
-        return infer_param_types(params)
 
     def _resolve_row_plan(self, fields: Any) -> "tuple[list[str], tuple[tuple[int, Any], ...] | None]":
         json_deserializer = cast("Callable[[str], Any]", self.driver_features.get("json_deserializer", from_json))
