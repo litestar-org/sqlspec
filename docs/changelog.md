@@ -35,6 +35,7 @@ important operational fixes.
 * Log the Oracle sync ADK store's table-creation message at DEBUG, as the async store does, instead of INFO.
 * Load glob patterns, prefixes, directories, and path lists with `load_from_storage()` on Spanner, Sybase ASE, SQL Anywhere, Teradata, pymssql, and Oracle (without a `DBMS_CLOUD` credential) when no extra keyword arguments are passed. These calls now load every matching file instead of failing in the single-file reader.
 * Match `%`, `_`, and `\` literally in the non-FTS ADK memory search on aiomysql, pymysql, and mysql-connector, as asyncmy does. A query such as `100%` no longer matches rows that only contain `100`.
+* Load into a database-qualified table such as `main.events` with `load_from_arrow()` on ADBC SQLite, plain or staged. The qualifier is now sent as the ADBC catalog name, which the SQLite driver accepts, instead of the schema name it rejects.
 
 **Changed:**
 

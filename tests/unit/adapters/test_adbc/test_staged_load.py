@@ -114,8 +114,6 @@ def test_storage_staged_load_reaches_target(
 
 def test_schema_qualified_staged_load_leaves_no_stage_table(adbc_session: "tuple[Any, str]") -> None:
     session, dialect = adbc_session
-    if dialect == "sqlite":
-        pytest.skip("The ADBC SQLite driver does not accept a schema name for ingest")
 
     session.load_from_arrow("main.t", pa.table({"id": [1, 2], "name": ["a", "b"]}), stage_table=True)
 
@@ -146,4 +144,13 @@ def test_disabled_stage_load_writes_main_target_without_temp_shadow(
 
     rows = [(row["id"], row["name"]) for row in session.select("SELECT id, name FROM main.t ORDER BY id")]
     assert rows == [(1, "a"), (2, "b")]
+    assert _table_names(session, dialect) == ["t"]
+
+
+def test_qualified_plain_load_reaches_target(adbc_session: "tuple[Any, str]") -> None:
+    session, dialect = adbc_session
+
+    session.load_from_arrow("main.t", pa.table({"id": [1, 2], "name": ["a", "b"]}))
+
+    assert _rows(session) == [(1, "a"), (2, "b")]
     assert _table_names(session, dialect) == ["t"]

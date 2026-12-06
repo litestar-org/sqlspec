@@ -1021,7 +1021,9 @@ class AdbcDriver(SyncDriverAdapterBase):
         source_data: Any = source.get_data() if hasattr(source, "get_data") else source
         ingest_mode: Literal["append", "create", "replace", "create_append"]
         ingest_mode = "replace" if overwrite else "create_append"
-        target_table, ingest_kwargs = _parse_adbc_ingest_target(table, mode=ingest_mode, temporary=temporary)
+        target_table, ingest_kwargs = _parse_adbc_ingest_target(
+            table, mode=ingest_mode, temporary=temporary, catalog_qualifier=self._dialect_name == "sqlite"
+        )
 
         if hasattr(source_data, "read_next_batch"):
             row_count = 0
@@ -1349,12 +1351,16 @@ class AdbcDriver(SyncDriverAdapterBase):
 
 
 def _parse_adbc_ingest_target(
-    table: str, *, mode: Literal["append", "create", "replace", "create_append"], temporary: bool = False
+    table: str,
+    *,
+    mode: Literal["append", "create", "replace", "create_append"],
+    temporary: bool = False,
+    catalog_qualifier: bool = False,
 ) -> "tuple[str, dict[str, Any]]":
     kwargs: dict[str, Any] = {"mode": mode}
     parts = split_qualified_identifier(table, quote_chars='"')
     if len(parts) == _SCHEMA_QUALIFIED_PARTS:
-        kwargs["db_schema_name"] = parts[0]
+        kwargs["catalog_name" if catalog_qualifier else "db_schema_name"] = parts[0]
         return parts[1], kwargs
     if len(parts) >= _CATALOG_QUALIFIED_PARTS:
         kwargs["catalog_name"] = parts[0]
