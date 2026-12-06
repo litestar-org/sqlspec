@@ -3130,12 +3130,13 @@ class OracleAsyncADKMemoryStore(BaseAsyncADKMemoryStore["OracleAsyncConfig"]):
                    timestamp, content_json, content_text, metadata_json, inserted_at, {embedding_column}
             FROM {self._memory_table}
             WHERE {where_scope}
-              AND LOWER(content_text) LIKE :pattern
+              AND LOWER(content_text) LIKE :pattern ESCAPE '!'
             ORDER BY timestamp DESC
         )
         WHERE ROWNUM <= :limit
         """
-        pattern = f"%{query.lower()}%"
+        escaped_query = query.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped_query}%"
         params = {**scope_params, "pattern": pattern, "limit": limit}
         async with self._provide_replica_connection(primary=not read) as conn:
             with conn.cursor() as cursor:
@@ -3650,12 +3651,13 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
                    timestamp, content_json, content_text, metadata_json, inserted_at, {embedding_column}
             FROM {self._memory_table}
             WHERE {where_scope}
-              AND LOWER(content_text) LIKE :pattern
+              AND LOWER(content_text) LIKE :pattern ESCAPE '!'
             ORDER BY timestamp DESC
         )
         WHERE ROWNUM <= :limit
         """
-        pattern = f"%{query.lower()}%"
+        escaped_query = query.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped_query}%"
         params = {**scope_params, "pattern": pattern, "limit": limit}
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)

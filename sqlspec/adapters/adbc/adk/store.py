@@ -3275,11 +3275,17 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             match_clause = "POSSTR(LOWER(content_text), LOWER(?)) > 0"
             search_param = query
         elif self._dialect == DIALECT_SNOWFLAKE:
-            match_clause = "content_text ILIKE ?"
-            search_param = f"%{query.strip()}%"
-        else:
+            match_clause = "content_text ILIKE ? ESCAPE '!'"
+            escaped_query = query.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            search_param = f"%{escaped_query}%"
+        elif self._dialect == DIALECT_BIGQUERY:
             match_clause = "content_text LIKE ?"
-            search_param = f"%{query}%"
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            search_param = f"%{escaped_query}%"
+        else:
+            match_clause = "content_text LIKE ? ESCAPE '!'"
+            escaped_query = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            search_param = f"%{escaped_query}%"
 
         if self._dialect == DIALECT_TERADATA:
             limit_clause = ""

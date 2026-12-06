@@ -1475,11 +1475,12 @@ class DuckDBADKMemoryStore(BaseSyncADKMemoryStore["DuckDBConfig"]):
                 where_scope, scope_params = _build_duckdb_scope_where(app_name, user_id, scope_filter)
                 sql = f"""
             SELECT * FROM {self._memory_table}
-            WHERE {where_scope} AND content_text ILIKE ?
+            WHERE {where_scope} AND content_text ILIKE ? ESCAPE '!'
             ORDER BY timestamp DESC
             LIMIT ?
             """
-                params = (*scope_params, f"%{query}%", limit_value)
+                escaped_query = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                params = (*scope_params, f"%{escaped_query}%", limit_value)
                 try:
                     rows = cast("list[Any]", conn.execute(sql, params).fetchall())
                     columns = [col[0] for col in conn.description or []]

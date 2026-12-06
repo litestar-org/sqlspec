@@ -1161,11 +1161,12 @@ class AiosqliteADKMemoryStore(BaseAsyncADKMemoryStore["AiosqliteConfig"]):
                 if has_query:
                     sql = f"""
                     SELECT * FROM {self._memory_table}
-                    WHERE {where_scope} AND content_text LIKE ?
+                    WHERE {where_scope} AND content_text LIKE ? ESCAPE '!'
                     ORDER BY timestamp DESC
                     LIMIT ?
                     """
-                    params = (*scope_params, f"%{query}%", fetch_limit)
+                    escaped_query = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                    params = (*scope_params, f"%{escaped_query}%", fetch_limit)
                 else:
                     sql = f"""
                     SELECT * FROM {self._memory_table}

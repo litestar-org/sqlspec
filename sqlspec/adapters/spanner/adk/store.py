@@ -1924,7 +1924,8 @@ CREATE TABLE {self._memory_table} (
         ORDER BY timestamp DESC
         LIMIT @limit
         """
-        pattern = f"%{query.lower()}%"
+        escaped_query = query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         params = {**scope_params, "pattern": pattern, "limit": limit}
         types = {**scope_types, "pattern": SPANNER_PARAM_TYPES.STRING, "limit": SPANNER_PARAM_TYPES.INT64}
         return (sql, params, types)

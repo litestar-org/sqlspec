@@ -628,3 +628,16 @@ def test_memory_delete_entries_by_session_scopes_owner_predicates_and_composite_
 
     assert store.delete_entries_by_session("s1", app_name=app_name, user_id=user_id) == 1
     assert driver.execute.call_args.args == (expected_sql, expected_params)
+
+
+@pytest.mark.parametrize(("query", "expected_pattern"), [("100%_x", "%100!%!_x%"), ("a!b", "%a!!b%")])
+def test_memory_search_escapes_like_wildcards(
+    monkeypatch: pytest.MonkeyPatch, query: str, expected_pattern: str
+) -> None:
+    """Memory search escapes %, _, and ! with ESCAPE '!' for Snowflake ILIKE."""
+    config, driver = store_config(monkeypatch)
+    driver.select.return_value = []
+    SnowflakeADKMemoryStore(config).search_entries(query, "app", "u1", limit=5)
+    sql, parameters = driver.select.call_args.args
+    assert "content_text ILIKE ? ESCAPE '!'" in sql
+    assert parameters[-2:] == [expected_pattern, 5]

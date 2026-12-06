@@ -1414,11 +1414,12 @@ class SqliteADKMemoryStore(BaseSyncADKMemoryStore["SqliteConfig"]):
         SELECT *
         FROM {self._memory_table}
         WHERE {where_scope}
-          AND content_text LIKE ?
+          AND content_text LIKE ? ESCAPE '!'
         ORDER BY timestamp DESC
         LIMIT ?
         """
-        pattern = f"%{query}%"
+        escaped_query = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped_query}%"
         params = (*scope_params, pattern, limit)
         return self._fetch_records(sql, params)
 
