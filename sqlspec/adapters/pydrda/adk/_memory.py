@@ -137,7 +137,7 @@ class PydrdaSyncADKMemoryStore(_PydrdaADKMemoryStoreMixin, BaseSyncADKMemoryStor
             self._memory_table, query, app_name, user_id, scope_filter, effective_limit
         )
         try:
-            rows = self._execute_fetchall(sql, params, read=True)
+            rows = self._execute_fetchall(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return []
@@ -169,8 +169,8 @@ class PydrdaSyncADKMemoryStore(_PydrdaADKMemoryStoreMixin, BaseSyncADKMemoryStor
             return []
         return [db2_schema_target(self._memory_table, self._memory_table_ddl())]
 
-    def _execute_fetchall(self, sql: str, params: tuple[Any, ...] = (), *, read: bool = False) -> list[dict[str, Any]]:
-        with self._provide_replica_session(primary=not read) as driver:
+    def _execute_fetchall(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        with self._provide_replica_session(primary=False) as driver:
             return cast("list[dict[str, Any]]", driver.select(sql, params))
 
     def _delete_counted(self, count_sql: str, delete_sql: str, params: tuple[Any, ...]) -> int:
@@ -270,7 +270,7 @@ class PydrdaAsyncADKMemoryStore(_PydrdaADKMemoryStoreMixin, BaseAsyncADKMemorySt
             self._memory_table, query, app_name, user_id, scope_filter, effective_limit
         )
         try:
-            rows = await self._execute_fetchall(sql, params, read=True)
+            rows = await self._execute_fetchall(sql, params)
         except SQLSpecError as exc:
             if is_table_missing(exc):
                 return []
@@ -302,10 +302,8 @@ class PydrdaAsyncADKMemoryStore(_PydrdaADKMemoryStoreMixin, BaseAsyncADKMemorySt
             return []
         return [db2_schema_target(self._memory_table, await self._memory_table_ddl())]
 
-    async def _execute_fetchall(
-        self, sql: str, params: tuple[Any, ...] = (), *, read: bool = False
-    ) -> list[dict[str, Any]]:
-        async with self._provide_replica_session(primary=not read) as driver:
+    async def _execute_fetchall(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        async with self._provide_replica_session(primary=False) as driver:
             return cast("list[dict[str, Any]]", await driver.select(sql, params))
 
     async def _delete_counted(self, count_sql: str, delete_sql: str, params: tuple[Any, ...]) -> int:
