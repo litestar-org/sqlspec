@@ -29,7 +29,6 @@ logger = get_logger("sqlspec.events.oracle")
 
 
 _DEFAULT_QUEUE_NAME = "SQLSPEC_EVENTS_QUEUE"
-_DEFAULT_VISIBILITY: int | None = None
 _VISIBILITY_LOOKUP = {"DEQ_IMMEDIATE": DEQ_IMMEDIATE, "DEQ_ON_COMMIT": DEQ_ON_COMMIT}
 
 
@@ -111,7 +110,7 @@ class OracleSyncAQEventBackend:
                 self._config,
                 queue_name_template=self._queue_name,
                 visibility=self._visibility,
-                default_visibility=_DEFAULT_VISIBILITY,
+                default_visibility=None,
                 wait_ceiling=self._wait_seconds,
                 backend_name=self.backend_name,
             )
@@ -196,7 +195,7 @@ class OracleAsyncAQEventBackend:
                 self._config,
                 queue_name_template=self._queue_name,
                 visibility=self._visibility,
-                default_visibility=_DEFAULT_VISIBILITY,
+                default_visibility=None,
                 wait_ceiling=self._wait_seconds,
                 backend_name=self.backend_name,
             )
@@ -228,29 +227,20 @@ def create_event_backend(
 ) -> "OracleSyncAQEventBackend | OracleAsyncAQEventBackend | None":
     """EventChannel factory for the Oracle AQ backend."""
     is_async = config.is_async
-    match (backend_name, is_async):
-        case ("aq", False):
-            try:
+    try:
+        match (backend_name, is_async):
+            case ("aq", False):
                 return OracleSyncAQEventBackend(cast("OracleSyncConfig", config), extension_settings)
-            except (ImproperConfigurationError, MissingDependencyError):
-                return None
-        case ("aq", True):
-            try:
+            case ("aq", True):
                 return OracleAsyncAQEventBackend(cast("OracleAsyncConfig", config), extension_settings)
-            except (ImproperConfigurationError, MissingDependencyError):
-                return None
-        case ("txeventq", False):
-            try:
+            case ("txeventq", False):
                 return OracleSyncTxEventQEventBackend(cast("OracleSyncConfig", config), extension_settings)
-            except (ImproperConfigurationError, MissingDependencyError):
-                return None
-        case ("txeventq", True):
-            try:
+            case ("txeventq", True):
                 return OracleAsyncTxEventQEventBackend(cast("OracleAsyncConfig", config), extension_settings)
-            except (ImproperConfigurationError, MissingDependencyError):
+            case _:
                 return None
-        case _:
-            return None
+    except (ImproperConfigurationError, MissingDependencyError):
+        return None
 
 
 def _resolve_visibility_setting(value: Any) -> "int | None":
