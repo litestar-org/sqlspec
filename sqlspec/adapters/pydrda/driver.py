@@ -348,9 +348,7 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.commit()
         except PYDRDA_DRIVER_ERRORS as exc:
-            mapped_error = create_mapped_exception(exc, logger=logger)
-            mapped_error.__cause__ = exc
-            raise mapped_error from exc
+            raise create_mapped_exception(exc, logger=logger) from exc
         self._in_transaction = False
         self._sync_autocommit_state()
 
@@ -363,9 +361,7 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.rollback()
         except PYDRDA_DRIVER_ERRORS as exc:
-            mapped_error = create_mapped_exception(exc, logger=logger)
-            mapped_error.__cause__ = exc
-            raise mapped_error from exc
+            raise create_mapped_exception(exc, logger=logger) from exc
         finally:
             self._in_transaction = False
             self._sync_autocommit_state()
@@ -829,9 +825,7 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
         try:
             await self.connection.commit()
         except PYDRDA_DRIVER_ERRORS as exc:
-            mapped_error = create_mapped_exception(exc, logger=logger)
-            mapped_error.__cause__ = exc
-            raise mapped_error from exc
+            raise create_mapped_exception(exc, logger=logger) from exc
         self._in_transaction = False
         self._sync_autocommit_state()
 
@@ -850,9 +844,7 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
             self._in_transaction = False
             self._sync_autocommit_state()
         if rollback_error is not None:
-            mapped_error = create_mapped_exception(rollback_error, logger=logger)
-            mapped_error.__cause__ = rollback_error
-            raise mapped_error from rollback_error
+            raise create_mapped_exception(rollback_error, logger=logger) from rollback_error
 
     def with_cursor(self, connection: Any) -> "PydrdaAsyncCursor":
         """Wrap the connection in an asynchronous pyDRDA cursor context manager."""
