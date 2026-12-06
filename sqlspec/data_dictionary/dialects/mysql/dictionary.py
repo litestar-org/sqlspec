@@ -59,7 +59,7 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
 
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> "VersionInfo | None":
         """Get MySQL database version information."""
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._version_fetch_attempted:
             return self._version_cache.get(cache_key)
 
@@ -82,8 +82,7 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", domains: "Sequence[str] | None" = None
     ) -> "MetadataCapabilityProfile":
         """Get data-dictionary capability profile."""
-        engine_version = await self._get_engine_version(driver)
-        dialect = engine_version.engine_family if engine_version is not None else type(self).dialect
+        dialect = await self._get_metadata_dialect(driver)
         requested_domains = None if domains is None else tuple(domains)
         return build_mysql_metadata_capability_profile(dialect, type(self).__name__, requested_domains)
 
@@ -315,7 +314,7 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         return schema_name or None
 
     async def _get_engine_version(self, driver: "AsyncDriverAdapterBase") -> "MySQLEngineVersion | None":
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._engine_version_cache:
             return self._engine_version_cache[cache_key]
         if len(self._engine_version_cache) >= _MAX_ENGINE_VERSION_CACHE_SIZE:
@@ -372,7 +371,7 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> "VersionInfo | None":
         """Get MySQL database version information."""
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._version_fetch_attempted:
             return self._version_cache.get(cache_key)
 
@@ -395,8 +394,7 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", domains: "Sequence[str] | None" = None
     ) -> "MetadataCapabilityProfile":
         """Get data-dictionary capability profile."""
-        engine_version = self._get_engine_version(driver)
-        dialect = engine_version.engine_family if engine_version is not None else type(self).dialect
+        dialect = self._get_metadata_dialect(driver)
         requested_domains = None if domains is None else tuple(domains)
         return build_mysql_metadata_capability_profile(dialect, type(self).__name__, requested_domains)
 
@@ -628,7 +626,7 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         return schema_name or None
 
     def _get_engine_version(self, driver: "SyncDriverAdapterBase") -> "MySQLEngineVersion | None":
-        cache_key = _get_driver_cache_key(driver)
+        cache_key = id(driver)
         if cache_key in self._engine_version_cache:
             return self._engine_version_cache[cache_key]
         if len(self._engine_version_cache) >= _MAX_ENGINE_VERSION_CACHE_SIZE:
@@ -671,8 +669,3 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
             params["object_name"] = object_name
         rows = driver.select(query.sql, **params)
         return MetadataResult(domain, capability=capability, items=tuple(rows))
-
-
-def _get_driver_cache_key(driver: Any) -> int:
-    """Resolve a cache key for engine version caching."""
-    return id(driver)
