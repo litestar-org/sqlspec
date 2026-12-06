@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 from threading import Thread
 from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -931,5 +931,29 @@ async def test_end_transaction_skips_worker_hop_on_clean_idle_commit(monkeypatch
 
             await aiosqlite_core.end_transaction(conn, commit=False)
             assert worker_calls == 1
+    finally:
+        await pool.close()
+
+
+async def test_checked_release_retires_connection_when_reset_is_cancelled(tmp_path: Path) -> None:
+    """Cancelling session reset during checked release retires the connection and re-raises."""
+    pool = AiosqliteConnectionPool(
+        {"database": tmp_path / "cancel.db"}, pool_size=1, reset_session_on_release=True, operation_timeout=2
+    )
+
+    async def cancelled_reset(self: Any, raw_connection: Any) -> None:
+        raise asyncio.CancelledError
+
+    try:
+        with patch.object(AiosqliteConnectionPool, "_reset_connection", cancelled_reset):
+            with pytest.raises(asyncio.CancelledError):
+                async with pool.get_connection() as connection:
+                    await connection.execute("SELECT 1")
+
+        assert pool.size() == 0
+        assert pool.checked_out() == 0
+        async with asyncio.timeout(1.5):
+            async with pool.get_connection() as connection:
+                await connection.execute("SELECT 1")
     finally:
         await pool.close()
