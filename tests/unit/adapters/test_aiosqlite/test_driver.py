@@ -176,7 +176,7 @@ async def test_begin_retries_native_error_until_success(monkeypatch: pytest.Monk
         return None
 
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("sqlspec.adapters.aiosqlite.driver.random.uniform", lambda *_args: 0.0)
+    monkeypatch.setattr("sqlspec.adapters.aiosqlite.driver._SYSTEM_RANDOM.uniform", lambda *_args: 0.0)
 
     await driver.begin()
 
@@ -191,7 +191,7 @@ async def test_begin_raises_original_error_after_retry_exhaustion(monkeypatch: p
         return None
 
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("sqlspec.adapters.aiosqlite.driver.random.uniform", lambda *_args: 0.0)
+    monkeypatch.setattr("sqlspec.adapters.aiosqlite.driver._SYSTEM_RANDOM.uniform", lambda *_args: 0.0)
 
     with pytest.raises(SQLSpecError, match="Failed to begin transaction after retries") as exc_info:
         await driver.begin()

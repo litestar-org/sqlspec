@@ -62,7 +62,7 @@ __all__ = (
     "AiosqliteSessionContext",
 )
 
-random = secrets.SystemRandom()
+_SYSTEM_RANDOM = secrets.SystemRandom()
 _NO_CURSOR: Any = None
 _DISPATCH_HOOKS: Final[tuple[str, ...]] = (
     "with_cursor",
@@ -532,7 +532,7 @@ async def _retry_begin_with_backoff(
         raise with_cause(create_mapped_exception(initial_error), initial_error) from initial_error
 
     for attempt in range(max_retries):
-        delay = 0.01 * (2**attempt) + random.uniform(0, 0.01)
+        delay = 0.01 * (2**attempt) + _SYSTEM_RANDOM.uniform(0, 0.01)
         await asyncio.sleep(delay)
         try:
             cursor = await connection.execute(statement)
