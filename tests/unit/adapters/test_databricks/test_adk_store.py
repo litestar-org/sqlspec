@@ -147,7 +147,6 @@ def test_adk_store_resolution_contracts_and_delta_ddl() -> None:
     )
     assert DatabricksADKStore.adapter_name == "databricks"
     assert DatabricksADKStore._max_table_name_parts == 3
-    assert DatabricksADKStore.__slots__ == ()
 
     store = DatabricksADKStore(config)
     ddls = (

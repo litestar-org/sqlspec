@@ -1181,3 +1181,25 @@ async def test_mysqlconnector_companions_restore_fk_checks_on_alter_failure_and_
     )
     await _run_mysqlconnector_companion(mode, store, bin_driver)
     bin_driver.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mysqlconnector_search_entries_escapes_like_wildcards(mode: str) -> None:
+    """Sync and async search_entries escape %, _, and \\ wildcards and append ESCAPE clause."""
+    _, mem_store, _, cursor = _make_mysqlconnector_scoping_mocks(mode)
+    cursor.description = []
+
+    await _invoke(mode, mem_store, "search_entries", "100%_val\\id", "app", "user-1")
+
+    assert cursor.execute.call_count == 1
+    executed_sql, executed_params = cursor.execute.call_args_list[0].args
+    assert "LIKE %s ESCAPE '\\\\'" in executed_sql
+    assert "%100\\%\\_val\\\\id%" in executed_params
+
+
+async def test_mysqlconnector_memory_table_ddl_uses_longtext() -> None:
+    """Sync and async _memory_table_ddl use LONGTEXT for content_text."""
+    async_ddl = await MysqlConnectorAsyncADKMemoryStore(_mock_config())._memory_table_ddl()
+    sync_ddl = MysqlConnectorSyncADKMemoryStore(_mock_config())._memory_table_ddl()
+    assert "content_text LONGTEXT NOT NULL" in async_ddl
+    assert "content_text LONGTEXT NOT NULL" in sync_ddl

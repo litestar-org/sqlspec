@@ -363,3 +363,41 @@ def test_events_store_ddl_error_mapping() -> None:
             store.create_table()
 
     mock_db.update_ddl.assert_called_once()
+
+
+@pytest.mark.parametrize("store_cls", [SpannerSyncEventQueueStore, SpannerAsyncEventQueueStore])
+def test_table_and_index_options_render_on_googlesql(store_cls: Any) -> None:
+    """Verify table_options and index_options render as trailing OPTIONS clauses on GoogleSQL."""
+    store = store_cls(
+        _mock_spanner_config({"table_options": "locality_group = 'hot'", "index_options": "locality_group = 'idx'"})
+    )
+
+    assert store._table_ddl().endswith(
+        ") PRIMARY KEY (event_id), ROW DELETION POLICY (OLDER_THAN(acknowledged_at, INTERVAL 1 DAY)), "
+        "OPTIONS (locality_group = 'hot')"
+    )
+    assert store._index_ddl().endswith(
+        "STORING (payload_json, metadata_json, attempts, lease_expires_at) OPTIONS (locality_group = 'idx')"
+    )
+    assert store._schema_target().table_name == "test_events"
+
+    no_ttl_store = store_cls(_mock_spanner_config({"retention_seconds": 0, "table_options": "locality_group = 'hot'"}))
+    assert no_ttl_store._table_ddl().endswith(") PRIMARY KEY (event_id), OPTIONS (locality_group = 'hot')")
+
+
+@pytest.mark.parametrize("store_cls", [SpannerSyncEventQueueStore, SpannerAsyncEventQueueStore])
+def test_table_and_index_options_ignored_on_spangres(store_cls: Any) -> None:
+    """Verify table_options and index_options are not applied on PostgreSQL-dialect Spanner databases."""
+    store = store_cls(
+        _mock_spanner_config(
+            {"table_options": "locality_group = 'hot'", "index_options": "locality_group = 'idx'"}, dialect="spangres"
+        )
+    )
+
+    table_sql = store._table_ddl()
+    index_sql = store._index_ddl()
+
+    assert "OPTIONS" not in table_sql
+    assert table_sql.endswith("TTL INTERVAL '1 days' ON acknowledged_at")
+    assert "OPTIONS" not in index_sql
+    assert index_sql.endswith("INCLUDE (payload_json, metadata_json, attempts, lease_expires_at)")

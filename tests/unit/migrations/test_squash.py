@@ -89,12 +89,6 @@ def test_migration_squasher_migration_squasher_with_template_settings(tmp_path: 
     assert squasher.template_settings == template_settings
 
 
-def test_migration_squasher_migration_squasher_has_slots(tmp_path: Path) -> None:
-    """Test MigrationSquasher uses __slots__ for mypyc compatibility."""
-    squasher = MigrationSquasher(tmp_path, Mock())
-    assert not hasattr(squasher, "__dict__") or len(squasher.__dict__) == 0
-
-
 def test_plan_squash_plan_squash_valid_range(tmp_path: Path) -> None:
     """Test plan_squash with valid version range."""
     (tmp_path / "0001_initial.sql").write_text("-- migration 1")

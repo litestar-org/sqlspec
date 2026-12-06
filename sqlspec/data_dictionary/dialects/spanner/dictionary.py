@@ -305,25 +305,8 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         """Return Spanner DDL through the Database Admin API."""
         _ = include_dependencies, redact
         ddl_statements = _get_spanner_ddl_statements(driver)
-        identity = ObjectIdentity(
-            name=object_name,
-            object_type=object_type,
-            schema=schema,
-            dialect=self.dialect,
-            source=MetadataSource.NATIVE_API,
-        )
-        if not ddl_statements:
-            return DDLResult.unsupported(identity, source=MetadataSource.NATIVE_API, warnings=_SPANNER_DDL_WARNINGS)
-        ddl = _select_spanner_ddl_for_object(ddl_statements, object_name, object_type=object_type)
-        if ddl is None:
-            return DDLResult.unsupported(identity, source=MetadataSource.NATIVE_API, warnings=_SPANNER_DDL_WARNINGS)
-        return DDLResult(
-            identity=identity,
-            status=MetadataSupport.SUPPORTED,
-            fidelity=MetadataFidelity.NATIVE,
-            source=MetadataSource.NATIVE_API,
-            ddl=ddl,
-            warnings=_SPANNER_DDL_WARNINGS,
+        return _spanner_ddl_result(
+            ddl_statements, object_name, schema=schema, object_type=object_type, dialect=self.dialect
         )
 
     def _build_domain_result(self, domain: str, rows: list[Any]) -> MetadataResult:
@@ -563,25 +546,8 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         """Return Spanner DDL through the Database Admin API."""
         _ = include_dependencies, redact
         ddl_statements = await _get_spanner_ddl_statements_async(driver)
-        identity = ObjectIdentity(
-            name=object_name,
-            object_type=object_type,
-            schema=schema,
-            dialect=self.dialect,
-            source=MetadataSource.NATIVE_API,
-        )
-        if not ddl_statements:
-            return DDLResult.unsupported(identity, source=MetadataSource.NATIVE_API, warnings=_SPANNER_DDL_WARNINGS)
-        ddl = _select_spanner_ddl_for_object(ddl_statements, object_name, object_type=object_type)
-        if ddl is None:
-            return DDLResult.unsupported(identity, source=MetadataSource.NATIVE_API, warnings=_SPANNER_DDL_WARNINGS)
-        return DDLResult(
-            identity=identity,
-            status=MetadataSupport.SUPPORTED,
-            fidelity=MetadataFidelity.NATIVE,
-            source=MetadataSource.NATIVE_API,
-            ddl=ddl,
-            warnings=_SPANNER_DDL_WARNINGS,
+        return _spanner_ddl_result(
+            ddl_statements, object_name, schema=schema, object_type=object_type, dialect=self.dialect
         )
 
     def _build_domain_result(self, domain: str, rows: list[Any]) -> MetadataResult:
@@ -689,11 +655,32 @@ def _get_spanner_database_admin_api(database: Any) -> Any:
     return getattr(client, "database_admin_api", None)
 
 
+def _spanner_ddl_result(
+    ddl_statements: "tuple[str, ...]", object_name: str, *, schema: "str | None", object_type: str, dialect: str
+) -> DDLResult:
+    identity = ObjectIdentity(
+        name=object_name, object_type=object_type, schema=schema, dialect=dialect, source=MetadataSource.NATIVE_API
+    )
+    ddl = (
+        _select_spanner_ddl_for_object(ddl_statements, object_name, object_type=object_type) if ddl_statements else None
+    )
+    if ddl is None:
+        return DDLResult.unsupported(identity, source=MetadataSource.NATIVE_API, warnings=_SPANNER_DDL_WARNINGS)
+    return DDLResult(
+        identity=identity,
+        status=MetadataSupport.SUPPORTED,
+        fidelity=MetadataFidelity.NATIVE,
+        source=MetadataSource.NATIVE_API,
+        ddl=ddl,
+        warnings=_SPANNER_DDL_WARNINGS,
+    )
+
+
 def _select_spanner_ddl_for_object(
     statements: "tuple[str, ...]", object_name: str, *, object_type: str = "table"
 ) -> str | None:
     escaped_name = re.escape(object_name.strip('`"'))
-    normalized_type = object_type.strip().replace("_", r"\s+")
+    normalized_type = r"\s+".join(re.escape(part) for part in object_type.strip().split("_"))
     typed_pattern = re.compile(
         rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:UNIQUE|NULL_FILTERED|SEARCH|VECTOR|PROPERTY)\s+)*"
         rf"{normalized_type}\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[`\"]?\w+[`\"]?\.)?[`\"]?{escaped_name}[`\"]?(?=\s|\(|;|$)",

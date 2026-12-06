@@ -1,6 +1,5 @@
 """SQLite adapter compiled helpers."""
 
-import contextlib
 import re
 import sys
 from collections.abc import Mapping
@@ -103,7 +102,6 @@ SQLITE_BUSY_CODE = 5
 SQLITE_LOCKED_CODE = 6
 SQLITE_INTERRUPT_CODE = 9
 SQLITE_PERM_CODE = 3
-SQLITE_READONLY_CODE = 8
 SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT = sys.version_info >= (3, 12)
 SQLITE_DATABASE_LIST_MIN_COLUMNS = 2
 SQLITE_TABLE_LIST_MIN_COLUMNS = 5
@@ -164,8 +162,7 @@ def end_transaction(
         return
     if supports_autocommit and getattr(connection, "autocommit", None) is True:
         cursor = connection.execute("COMMIT" if commit else "ROLLBACK")
-        with contextlib.suppress(Exception):
-            cursor.close()
+        _close_cursor(cursor)
         return
     if commit:
         connection.commit()
@@ -200,8 +197,7 @@ def extension_pragma_statements(config: Any, extension_name: str) -> "tuple[str,
 def apply_extension_pragmas(connection: Any, statements: "tuple[str, ...]") -> None:
     for statement in statements:
         cursor = connection.execute(statement)
-        with contextlib.suppress(Exception):
-            cursor.close()
+        _close_cursor(cursor)
 
 
 def render_pragmas(pragmas: "Mapping[str, Any]") -> "list[tuple[str, str]]":
@@ -526,8 +522,7 @@ class SqliteStreamSource:
         cursor = self._cursor
         self._cursor = None
         if cursor is not None:
-            with contextlib.suppress(Exception):
-                cursor.close()
+            _close_cursor(cursor)
 
 
 def normalize_execute_many_parameters(parameters: Any) -> Any:
@@ -678,21 +673,12 @@ def create_mapped_exception(error: BaseException, *, logger: Any | None = None) 
 
     if primary_code == SQLITE_INTERRUPT_CODE or error_name == "SQLITE_INTERRUPT":
         return _create_sqlite_error(error, error_code, OperationCancelledError, "query interrupted")
-    if error_code is None and ("query was interrupted" in error_msg or "interrupted" in error_msg):
+    if error_code is None and "interrupted" in error_msg:
         return _create_sqlite_error(error, 0, OperationCancelledError, "query interrupted")
 
     if primary_code == SQLITE_PERM_CODE or error_name == "SQLITE_PERM":
         return _create_sqlite_error(error, error_code, PermissionDeniedError, "permission denied")
-    if primary_code == SQLITE_READONLY_CODE or (
-        isinstance(error_name, str) and error_name.startswith("SQLITE_READONLY")
-    ):
-        return _create_sqlite_error(error, error_code, PermissionDeniedError, "database is read-only")
-    if error_code is None and (
-        "attempt to write a readonly database" in error_msg
-        or "readonly database" in error_msg
-        or "permission denied" in error_msg
-        or "access permission denied" in error_msg
-    ):
+    if error_code is None and "permission denied" in error_msg:
         return _create_sqlite_error(error, 0, PermissionDeniedError, "permission denied")
 
     if primary_code in (SQLITE_CANTOPEN_CODE, SQLITE_NOTADB_CODE) or (
@@ -840,8 +826,7 @@ def _target_supports_rowid(connection: Any, target: "tuple[str | None, str]") ->
         try:
             table_rows = [_normalize_metadata_row(row) for row in table_cursor.fetchall()]
         finally:
-            with contextlib.suppress(Exception):
-                table_cursor.close()
+            _close_cursor(table_cursor)
     except sqlite3.Error:
         return _target_supports_rowid_legacy(connection, target)
 
@@ -874,8 +859,7 @@ def _target_supports_rowid(connection: Any, target: "tuple[str | None, str]") ->
                     if len(row) >= SQLITE_DATABASE_LIST_MIN_COLUMNS and isinstance(row[1], str)
                 )
             finally:
-                with contextlib.suppress(Exception):
-                    database_cursor.close()
+                _close_cursor(database_cursor)
         except sqlite3.Error:
             return False
 
@@ -902,8 +886,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
                     and row[1] not in {"main", "temp"}
                 )
             finally:
-                with contextlib.suppress(Exception):
-                    database_cursor.close()
+                _close_cursor(database_cursor)
         except sqlite3.Error:
             return False
 
@@ -923,8 +906,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
             pass
         finally:
             if schema_cursor is not None:
-                with contextlib.suppress(Exception):
-                    schema_cursor.close()
+                _close_cursor(schema_cursor)
         if schema_row is None:
             continue
         if not schema_row or schema_row[0] != "table":
@@ -945,8 +927,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
             return False
         finally:
             if table_info_cursor is not None:
-                with contextlib.suppress(Exception):
-                    table_info_cursor.close()
+                _close_cursor(table_info_cursor)
         hidden_alias = next((alias for alias in SQLITE_ROWID_ALIASES if alias not in column_names), None)
         if hidden_alias is None:
             return False
@@ -957,8 +938,7 @@ def _target_supports_rowid_legacy(connection: Any, target: "tuple[str | None, st
             return False
         finally:
             if probe_cursor is not None:
-                with contextlib.suppress(Exception):
-                    probe_cursor.close()
+                _close_cursor(probe_cursor)
         return True
     return False
 

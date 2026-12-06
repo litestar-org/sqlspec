@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlspec.adapters.oracledb._typing import DB_TYPE_VECTOR, OracleSparseVector
 from sqlspec.adapters.oracledb.core import chain_input_handler, chain_output_handler, resolve_oracle_connection_major
 from sqlspec.typing import NUMPY_INSTALLED
-from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
@@ -36,9 +35,6 @@ __all__ = (
     "numpy_output_type_handler",
     "register_numpy_handlers",
 )
-
-
-logger = get_logger(__name__)
 
 
 _TYPECODE_FLOAT64 = "d"
@@ -142,14 +138,8 @@ def register_numpy_handlers(connection: "Connection | AsyncConnection") -> None:
     Args:
         connection: Oracle connection (sync or async).
     """
-    try:
-        existing_input = connection.inputtypehandler
-    except AttributeError:
-        existing_input = None
-    try:
-        existing_output = connection.outputtypehandler
-    except AttributeError:
-        existing_output = None
+    existing_input = getattr(connection, "inputtypehandler", None)
+    existing_output = getattr(connection, "outputtypehandler", None)
 
     connection.inputtypehandler = chain_input_handler(_input_type_handler, existing_input)
     connection.outputtypehandler = chain_output_handler(_output_type_handler, existing_output)

@@ -219,9 +219,6 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
         affected_rows = resolve_many_rowcount(cursor, prepared_parameters, fallback_count=parameter_count)
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
-    def dispatch_execute_script(self, cursor: "MssqlPythonRawCursor", statement: "SQL") -> "ExecutionResult":
-        return super().dispatch_execute_script(cursor, statement)
-
     def collect_rows(self, cursor: "MssqlPythonRawCursor", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         column_names = resolve_column_names(cursor.description, self._column_name_cache)
         rows = materialize_tuple_rows(fetched)

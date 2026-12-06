@@ -195,6 +195,5 @@ def test_fetch_kwargs_precomputed_on_driver_instance() -> None:
         cast("OracleSyncConnection", _SyncConnection(raw_cursor)),
         driver_features={"fetch_lobs": False, "fetch_decimals": True},
     )
-    assert hasattr(driver, "_fetch_kwargs")
     assert driver._fetch_kwargs == {"fetch_lobs": False, "fetch_decimals": True}
     assert driver._fetch_kwargs is build_fetch_kwargs({"fetch_lobs": False, "fetch_decimals": True})

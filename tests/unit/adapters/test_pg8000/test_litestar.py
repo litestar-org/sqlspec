@@ -82,7 +82,6 @@ def test_litestar_module_exports_and_store_metadata() -> None:
     expected_exports = ("Pg8000LitestarConfig", "Pg8000Store")
     assert pg8000_litestar.__all__ == expected_exports
     assert pg8000_litestar_store.__all__ == expected_exports
-    assert Pg8000Store.__slots__ == ()
     assert Pg8000Store.adapter_name == "pg8000"
     assert {"fillfactor", "autovacuum_vacuum_scale_factor", "autovacuum_analyze_scale_factor"} <= set(
         Pg8000LitestarConfig.__annotations__

@@ -13,6 +13,7 @@ from sqlspec.adapters.duckdb.core import (
     ARROW_MIN_ROWS,
     _build_storage_copy_sql,
     _build_storage_read_sql,
+    _close_relation,
     _DuckDBStreamSource,
     _resolve_native_storage_target,
     _restore_uuid_columns,
@@ -531,11 +532,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
                                 )
                             )
                         finally:
-                            if relation is not None:
-                                close_rel = getattr(relation, "close", None)
-                                if callable(close_rel):
-                                    with contextlib.suppress(Exception):
-                                        close_rel()
+                            _close_relation(relation)
                     else:
                         stream_cursor.execute(sql, driver_params or ())
                         arrow_table = stream_cursor.to_arrow_table()
@@ -869,10 +866,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
                     self._cache_holder.set_row_count_hint(cache_key, row_count)
                 return data, column_names, row_count, "dict"
             finally:
-                close_method = getattr(relation, "close", None)
-                if callable(close_method):
-                    with contextlib.suppress(Exception):
-                        close_method()
+                _close_relation(relation)
 
         cursor.execute(wire_sql, normalize_execute_parameters(parameters))
         if callable(sql_method) or profiling_enabled or (hint is not None and hint < ARROW_MIN_ROWS):
@@ -983,8 +977,14 @@ class DuckDBDriver(SyncDriverAdapterBase):
 
         rows = prepared_parameters
         column_names = [column.name for column in expression.this.expressions]
-        arrow_table = self._build_arrow_table(rows, column_names)
-        if arrow_table is None:
+        if not PYARROW_INSTALLED or any(
+            not isinstance(row, (list, tuple)) or len(row) != len(column_names) for row in rows
+        ):
+            return None
+        try:
+            pa = import_pyarrow()
+            arrow_table = pa.Table.from_arrays([pa.array(col) for col in zip(*rows, strict=True)], names=column_names)
+        except Exception:
             return None
 
         cache_key = compiled_sql or (str(expression._meta.get("compiled_sql", "")) if expression._meta else "")
@@ -1008,28 +1008,6 @@ class DuckDBDriver(SyncDriverAdapterBase):
         self._check_pending_exception(exc_handler)
 
         return DMLResult("INSERT", len(rows))
-
-    @staticmethod
-    def _build_arrow_table(rows: "list[Any]", column_names: "list[str]") -> Any | None:
-        """Build a pyarrow table from batch rows when they share a stable shape."""
-        if not rows or not PYARROW_INSTALLED:
-            return None
-        first_row = rows[0]
-
-        if isinstance(first_row, (list, tuple)):
-            values = list(first_row)
-            if not column_names:
-                column_names = [f"col_{index}" for index in range(len(values))]
-            if any(not isinstance(row, (list, tuple)) or len(row) != len(column_names) for row in rows):
-                return None
-            try:
-                pa = import_pyarrow()
-
-                return pa.Table.from_arrays([pa.array(col) for col in zip(*rows, strict=True)], names=column_names)
-            except Exception:
-                return None
-
-        return None
 
     def _switch_migration_search_path(self, schema: str) -> None:
         if self._migration_schema_restore is None:

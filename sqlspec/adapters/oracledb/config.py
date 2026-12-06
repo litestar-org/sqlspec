@@ -774,49 +774,10 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
 
         return EventRuntimeHints(select_for_update=True, skip_locked=True)
 
-    def _warn_if_thin_sharding(self, pool: Any, options: OracleAcquireOptions) -> None:
-        if (
-            not self._thin_sharding_warned
-            and getattr(pool, "thin", None) is not False
-            and (
-                options.sharding_key is not None
-                or self.connection_config.get("shardingkey")
-                or self.connection_config.get("max_sessions_per_shard")
-            )
-        ):
-            logger.warning(
-                "Oracle Thin mode ignores sharding keys and max_sessions_per_shard; use Thick mode for shard routing"
-            )
-            self._thin_sharding_warned = True
-
     def _build_pool_acquire_kwargs(
         self, options: OracleAcquireOptions | None = None, *, pool: Any = None, session_hook: Any = None
     ) -> dict[str, Any]:
-        options = options or OracleAcquireOptions()
-        self._warn_if_thin_sharding(pool, options)
-        result: dict[str, Any] = {}
-        for attr, key in (
-            ("sharding_key", "shardingkey"),
-            ("super_sharding_key", "supershardingkey"),
-            ("cclass", "cclass"),
-            ("purity", "purity"),
-        ):
-            value = getattr(options, attr)
-            if value is not None and (
-                attr not in {"sharding_key", "super_sharding_key"} or getattr(pool, "thin", None) is False
-            ):
-                result[key] = value
-        if getattr(pool, "thin", None) is False:
-            if options.tag is not None:
-                result["tag"] = options.tag
-                result["matchanytag"] = options.match_any_tag
-            elif self.driver_features.get("enable_auto_state_tagging", True):
-                desired = synthesize_session_state_tag(session_hook)
-                if desired is not None:
-                    result.update(tag=desired, matchanytag=True)
-            elif options.match_any_tag:
-                result["matchanytag"] = True
-        return result
+        return _build_oracle_pool_acquire_kwargs(self, options, pool=pool, session_hook=session_hook)
 
     def _provide_connection_impl(
         self,
@@ -914,27 +875,7 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
             connection: Oracle connection to initialize.
             tag: Connection tag for session state.
         """
-        server_major = resolve_oracle_connection_major(connection, self._oracle_version_cache)
-        compatible_major = resolve_oracle_connection_compatible_major(connection, self._oracle_version_cache)
-        enable_vectors = bool(self.driver_features.get("enable_numpy_vectors", True))
-
-        conn_any = cast("Any", connection)
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_oracle_major = server_major
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_oracle_compatible_major = compatible_major
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_vector_return_format = self.driver_features.get("vector_return_format")
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_enable_numpy_vectors = enable_vectors
-
-        if enable_vectors and (server_major is None or server_major >= _ORACLE_VECTOR_MIN_MAJOR):
-            register_numpy_handlers(connection)
-
-        register_json_handlers(connection)
-
-        if self.driver_features.get("enable_uuid_binary", False):
-            register_uuid_handlers(connection)
+        _register_oracle_connection_handlers(self, connection)
 
         if (
             self._owns_pool_session_callback
@@ -1372,49 +1313,10 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
 
         return EventRuntimeHints(select_for_update=True, skip_locked=True)
 
-    def _warn_if_thin_sharding(self, pool: Any, options: OracleAcquireOptions) -> None:
-        if (
-            not self._thin_sharding_warned
-            and getattr(pool, "thin", None) is not False
-            and (
-                options.sharding_key is not None
-                or self.connection_config.get("shardingkey")
-                or self.connection_config.get("max_sessions_per_shard")
-            )
-        ):
-            logger.warning(
-                "Oracle Thin mode ignores sharding keys and max_sessions_per_shard; use Thick mode for shard routing"
-            )
-            self._thin_sharding_warned = True
-
     def _build_pool_acquire_kwargs(
         self, options: OracleAcquireOptions | None = None, *, pool: Any = None, session_hook: Any = None
     ) -> dict[str, Any]:
-        options = options or OracleAcquireOptions()
-        self._warn_if_thin_sharding(pool, options)
-        result: dict[str, Any] = {}
-        for attr, key in (
-            ("sharding_key", "shardingkey"),
-            ("super_sharding_key", "supershardingkey"),
-            ("cclass", "cclass"),
-            ("purity", "purity"),
-        ):
-            value = getattr(options, attr)
-            if value is not None and (
-                attr not in {"sharding_key", "super_sharding_key"} or getattr(pool, "thin", None) is False
-            ):
-                result[key] = value
-        if getattr(pool, "thin", None) is False:
-            if options.tag is not None:
-                result["tag"] = options.tag
-                result["matchanytag"] = options.match_any_tag
-            elif self.driver_features.get("enable_auto_state_tagging", True):
-                desired = synthesize_session_state_tag(session_hook)
-                if desired is not None:
-                    result.update(tag=desired, matchanytag=True)
-            elif options.match_any_tag:
-                result["matchanytag"] = True
-        return result
+        return _build_oracle_pool_acquire_kwargs(self, options, pool=pool, session_hook=session_hook)
 
     def _provide_connection_impl(
         self,
@@ -1511,27 +1413,7 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
             connection: Oracle async connection to initialize.
             tag: Connection tag for session state.
         """
-        server_major = resolve_oracle_connection_major(connection, self._oracle_version_cache)
-        compatible_major = resolve_oracle_connection_compatible_major(connection, self._oracle_version_cache)
-        enable_vectors = bool(self.driver_features.get("enable_numpy_vectors", True))
-
-        conn_any = cast("Any", connection)
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_oracle_major = server_major
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_oracle_compatible_major = compatible_major
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_vector_return_format = self.driver_features.get("vector_return_format")
-        with contextlib.suppress(AttributeError):
-            conn_any._sqlspec_enable_numpy_vectors = enable_vectors
-
-        if enable_vectors and (server_major is None or server_major >= _ORACLE_VECTOR_MIN_MAJOR):
-            register_numpy_handlers(connection)
-
-        register_json_handlers(connection)
-
-        if self.driver_features.get("enable_uuid_binary", False):
-            register_uuid_handlers(connection)
+        _register_oracle_connection_handlers(self, connection)
 
         if self._owns_pool_session_callback and not self.driver_features.get("tenant_strategy"):
             static_hook = extract_static_alter_session_config(self.driver_features.get("session_context_hook"))
@@ -1750,6 +1632,79 @@ def _derive_oracle_pool_kwargs(
         if observability_config is None
         else observability_config,
     }
+
+
+def _warn_if_thin_sharding(config: Any, pool: Any, options: OracleAcquireOptions) -> None:
+    """Warn once per config when Thin mode ignores sharding settings."""
+    if (
+        not config._thin_sharding_warned
+        and getattr(pool, "thin", None) is not False
+        and (
+            options.sharding_key is not None
+            or config.connection_config.get("shardingkey")
+            or config.connection_config.get("max_sessions_per_shard")
+        )
+    ):
+        logger.warning(
+            "Oracle Thin mode ignores sharding keys and max_sessions_per_shard; use Thick mode for shard routing"
+        )
+        config._thin_sharding_warned = True
+
+
+def _build_oracle_pool_acquire_kwargs(
+    config: Any, options: OracleAcquireOptions | None = None, *, pool: Any = None, session_hook: Any = None
+) -> dict[str, Any]:
+    """Build pool.acquire keyword arguments from acquire options and pool mode."""
+    options = options or OracleAcquireOptions()
+    _warn_if_thin_sharding(config, pool, options)
+    result: dict[str, Any] = {}
+    for attr, key in (
+        ("sharding_key", "shardingkey"),
+        ("super_sharding_key", "supershardingkey"),
+        ("cclass", "cclass"),
+        ("purity", "purity"),
+    ):
+        value = getattr(options, attr)
+        if value is not None and (
+            attr not in {"sharding_key", "super_sharding_key"} or getattr(pool, "thin", None) is False
+        ):
+            result[key] = value
+    if getattr(pool, "thin", None) is False:
+        if options.tag is not None:
+            result["tag"] = options.tag
+            result["matchanytag"] = options.match_any_tag
+        elif config.driver_features.get("enable_auto_state_tagging", True):
+            desired = synthesize_session_state_tag(session_hook)
+            if desired is not None:
+                result.update(tag=desired, matchanytag=True)
+        elif options.match_any_tag:
+            result["matchanytag"] = True
+    return result
+
+
+def _register_oracle_connection_handlers(config: Any, connection: Any) -> None:
+    """Cache server metadata on the connection and register the enabled type handlers."""
+    server_major = resolve_oracle_connection_major(connection, config._oracle_version_cache)
+    compatible_major = resolve_oracle_connection_compatible_major(connection, config._oracle_version_cache)
+    enable_vectors = bool(config.driver_features.get("enable_numpy_vectors", True))
+
+    conn_any = cast("Any", connection)
+    with contextlib.suppress(AttributeError):
+        conn_any._sqlspec_oracle_major = server_major
+    with contextlib.suppress(AttributeError):
+        conn_any._sqlspec_oracle_compatible_major = compatible_major
+    with contextlib.suppress(AttributeError):
+        conn_any._sqlspec_vector_return_format = config.driver_features.get("vector_return_format")
+    with contextlib.suppress(AttributeError):
+        conn_any._sqlspec_enable_numpy_vectors = enable_vectors
+
+    if enable_vectors and (server_major is None or server_major >= _ORACLE_VECTOR_MIN_MAJOR):
+        register_numpy_handlers(connection)
+
+    register_json_handlers(connection)
+
+    if config.driver_features.get("enable_uuid_binary", False):
+        register_uuid_handlers(connection)
 
 
 def _oracle_checkout_state(

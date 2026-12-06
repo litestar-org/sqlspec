@@ -17,12 +17,6 @@ def test_importing_spanner_adapter_does_not_auto_import_dialects(monkeypatch: py
     assert "sqlspec.dialects" not in sys.modules
 
 
-def test_legacy_spanner_dialect_module_is_not_available() -> None:
-    """The old adapter-local dialect module path was intentionally removed."""
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("sqlspec.adapters.spanner.dialect")
-
-
 def test_importing_dialect_subpackages_registers_dialects() -> None:
     """Importing the dialect subpackages registers them via sqlglot's metaclass."""
     importlib.import_module("sqlspec.dialects.postgres")

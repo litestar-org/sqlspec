@@ -297,7 +297,6 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         catalog_name, schema_name, _ = self._catalog_scope(driver, schema, None, operation="routines")
         if _is_hive_metastore(catalog_name):
             return MetadataResult("routines", capability=_capability("routines"), items=())
-        should_fallback = False
         rows: list[Any] = []
         try:
             rows = driver.select(
@@ -306,9 +305,6 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         except Exception as exc:
             if not _should_fallback_to_show(exc):
                 raise
-            should_fallback = True
-        if should_fallback:
-            return MetadataResult("routines", capability=_capability("routines"), items=())
         return MetadataResult("routines", capability=_capability("routines"), items=tuple(rows))
 
     def resolve_ddl_object_name(self, driver: Any, object_name: str, schema: str | None) -> tuple[str, str | None]:
@@ -356,7 +352,8 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
             self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation=operation)
 
     def _show_tables(self, driver: Any, *, catalog_name: str | None, schema_name: str | None) -> list[TableMetadata]:
-        rows = driver.select(_format_show_tables_sql(catalog_name, schema_name))
+        scope = _format_schema_scope(catalog_name, schema_name)
+        rows = driver.select(f"SHOW TABLES IN {scope}" if scope is not None else "SHOW TABLES")
         return parse_databricks_show_tables(rows, catalog_name=catalog_name, schema_name=schema_name)
 
     def _show_objects(self, driver: Any, *, catalog_name: str | None, schema_name: str | None) -> list[dict[str, Any]]:
@@ -374,7 +371,8 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
         ]
 
     def _show_views(self, driver: Any, *, catalog_name: str | None, schema_name: str | None) -> list[dict[str, Any]]:
-        rows = driver.select(_format_show_views_sql(catalog_name, schema_name))
+        scope = _format_schema_scope(catalog_name, schema_name)
+        rows = driver.select(f"SHOW VIEWS IN {scope}" if scope is not None else "SHOW VIEWS")
         return _parse_show_views(rows, catalog_name=catalog_name, schema_name=schema_name)
 
     def _describe_columns(
@@ -475,22 +473,6 @@ def _format_show_schemas_sql(catalog_name: str | None) -> str:
     if catalog_name is not None:
         return f"SHOW SCHEMAS IN {quote_databricks_identifier(catalog_name)}"
     return "SHOW SCHEMAS"
-
-
-def _format_show_tables_sql(catalog_name: str | None, schema_name: str | None) -> str:
-    if catalog_name is not None and schema_name is not None:
-        return f"SHOW TABLES IN {quote_databricks_identifier(catalog_name)}.{quote_databricks_identifier(schema_name)}"
-    if schema_name is not None:
-        return f"SHOW TABLES IN {quote_databricks_identifier(schema_name)}"
-    return "SHOW TABLES"
-
-
-def _format_show_views_sql(catalog_name: str | None, schema_name: str | None) -> str:
-    if catalog_name is not None and schema_name is not None:
-        return f"SHOW VIEWS IN {quote_databricks_identifier(catalog_name)}.{quote_databricks_identifier(schema_name)}"
-    if schema_name is not None:
-        return f"SHOW VIEWS IN {quote_databricks_identifier(schema_name)}"
-    return "SHOW VIEWS"
 
 
 def _format_schema_scope(catalog_name: str | None, schema_name: str | None) -> str | None:

@@ -500,49 +500,14 @@ class SyncStoragePipeline(_StoragePipelineBase):
     ) -> StorageTelemetry:
         """Write an Arrow table to storage using zero-copy buffers."""
 
-        format_choice = format_hint or "parquet"
-        _validate_arrow_write_format(format_choice)
-        resolved_write_options = _resolve_arrow_write_options(
-            format_choice, write_options, storage_options, self._csv_write_options
-        )
-        backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
-        target = self._backend(destination, backend_options)
-        backend, path, backend_name = target
-        if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
-            format_choice, overwrite=overwrite
-        ):
-            start = perf_counter()
-            with backend.open_write_stream_sync(path, overwrite=overwrite) as sink:
-                bytes_written, rows_written = encode_arrow_to_sink(
-                    table,
-                    sink,
-                    format_hint=format_choice,
-                    compression=compression,
-                    write_options=resolved_write_options,
-                )
-            elapsed = perf_counter() - start
-            _METRICS.record_bytes(bytes_written)
-            telemetry: StorageTelemetry = {
-                "destination": path,
-                "bytes_processed": bytes_written,
-                "rows_processed": rows_written,
-                "duration_s": elapsed,
-                "format": format_choice,
-                "backend": backend_name,
-            }
-            return telemetry
-
-        payload, rows_written = _encode_arrow_source_to_bytes(
-            table, format_choice, compression=compression, write_options=resolved_write_options
-        )
-        return self._write_bytes(
-            payload,
+        return self._write_arrow_source(
+            table,
             destination,
-            rows=rows_written,
-            format_label=format_choice,
-            storage_options=backend_options,
+            format_choice=format_hint or "parquet",
+            storage_options=storage_options,
+            compression=compression,
+            write_options=write_options,
             overwrite=overwrite,
-            resolved_target=target,
         )
 
     def read_arrow(
@@ -619,48 +584,14 @@ class SyncStoragePipeline(_StoragePipelineBase):
     ) -> StorageTelemetry:
         """Write Arrow record batches to storage synchronously."""
         try:
-            _validate_arrow_write_format(file_format)
-            resolved_write_options = _resolve_arrow_write_options(
-                file_format, write_options, storage_options, self._csv_write_options
-            )
-            backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
-            target = self._backend(destination, backend_options)
-            backend, path, backend_name = target
-            if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
-                file_format, overwrite=overwrite
-            ):
-                start = perf_counter()
-                with backend.open_write_stream_sync(path, overwrite=overwrite) as sink:
-                    bytes_written, rows_written = encode_arrow_to_sink(
-                        batches,
-                        sink,
-                        format_hint=file_format,
-                        compression=compression,
-                        write_options=resolved_write_options,
-                    )
-                elapsed = perf_counter() - start
-                _METRICS.record_bytes(bytes_written)
-                telemetry: StorageTelemetry = {
-                    "destination": path,
-                    "bytes_processed": bytes_written,
-                    "rows_processed": rows_written,
-                    "duration_s": elapsed,
-                    "format": file_format,
-                    "backend": backend_name,
-                }
-                return telemetry
-
-            payload, rows_written = _encode_arrow_source_to_bytes(
-                batches, file_format, compression=compression, write_options=resolved_write_options
-            )
-            return self._write_bytes(
-                payload,
+            return self._write_arrow_source(
+                batches,
                 destination,
-                rows=rows_written,
-                format_label=file_format,
-                storage_options=backend_options,
+                format_choice=file_format,
+                storage_options=storage_options,
+                compression=compression,
+                write_options=write_options,
                 overwrite=overwrite,
-                resolved_target=target,
             )
         finally:
             close_sync_arrow_source(batches)
@@ -674,6 +605,61 @@ class SyncStoragePipeline(_StoragePipelineBase):
     ) -> "list[str]":
         """Expand a single URI, directory prefix, or glob pattern into sorted source URIs."""
         return _resolve_storage_sources_sync(self, source, file_format=file_format, storage_options=storage_options)
+
+    def _write_arrow_source(
+        self,
+        source: Any,
+        destination: StorageDestination,
+        *,
+        format_choice: StorageFormat,
+        storage_options: "dict[str, Any] | None",
+        compression: str | None,
+        write_options: "dict[str, Any] | None",
+        overwrite: bool,
+    ) -> StorageTelemetry:
+        _validate_arrow_write_format(format_choice)
+        resolved_write_options = _resolve_arrow_write_options(
+            format_choice, write_options, storage_options, self._csv_write_options
+        )
+        backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
+        target = self._backend(destination, backend_options)
+        backend, path, backend_name = target
+        if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
+            format_choice, overwrite=overwrite
+        ):
+            start = perf_counter()
+            with backend.open_write_stream_sync(path, overwrite=overwrite) as sink:
+                bytes_written, rows_written = encode_arrow_to_sink(
+                    source,
+                    sink,
+                    format_hint=format_choice,
+                    compression=compression,
+                    write_options=resolved_write_options,
+                )
+            elapsed = perf_counter() - start
+            _METRICS.record_bytes(bytes_written)
+            telemetry: StorageTelemetry = {
+                "destination": path,
+                "bytes_processed": bytes_written,
+                "rows_processed": rows_written,
+                "duration_s": elapsed,
+                "format": format_choice,
+                "backend": backend_name,
+            }
+            return telemetry
+
+        payload, rows_written = _encode_arrow_source_to_bytes(
+            source, format_choice, compression=compression, write_options=resolved_write_options
+        )
+        return self._write_bytes(
+            payload,
+            destination,
+            rows=rows_written,
+            format_label=format_choice,
+            storage_options=backend_options,
+            overwrite=overwrite,
+            resolved_target=target,
+        )
 
     def _write_bytes(
         self,
@@ -745,57 +731,15 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         write_options: "dict[str, Any] | None" = None,
         overwrite: bool = True,
     ) -> StorageTelemetry:
-        format_choice = format_hint or "parquet"
-        _validate_arrow_write_format(format_choice)
-        resolved_write_options = _resolve_arrow_write_options(
-            format_choice, write_options, storage_options, self._csv_write_options
-        )
-        backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
-        target = self._backend(destination, backend_options)
-        backend, path, backend_name = target
-        if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
-            format_choice, overwrite=overwrite
-        ):
-            start = perf_counter()
-            stream_context = backend.open_write_stream_async(path, overwrite=overwrite)
-            sink = await stream_context.__aenter__()
-            stream_error: BaseException | None = None
-            bytes_written = 0
-            rows_written = 0
-            try:
-                bytes_written, rows_written = await encode_arrow_to_async_sink(
-                    table,
-                    sink,
-                    format_hint=format_choice,
-                    compression=compression,
-                    write_options=resolved_write_options,
-                )
-            except BaseException as caught:
-                stream_error = caught
-            await exit_async_context(stream_context, stream_error)
-            elapsed = perf_counter() - start
-            _METRICS.record_bytes(bytes_written)
-            telemetry: StorageTelemetry = {
-                "destination": path,
-                "bytes_processed": bytes_written,
-                "rows_processed": rows_written,
-                "duration_s": elapsed,
-                "format": format_choice,
-                "backend": backend_name,
-            }
-            return telemetry
-
-        payload, rows_written = await async_(_encode_arrow_source_to_bytes)(
-            table, format_choice, compression=compression, write_options=resolved_write_options
-        )
-        return await self._write_bytes_async(
-            payload,
+        return await self._write_arrow_source_async(
+            table,
             destination,
-            rows=rows_written,
-            format_label=format_choice,
-            storage_options=backend_options,
+            format_choice=format_hint or "parquet",
+            storage_options=storage_options,
+            compression=compression,
+            write_options=write_options,
             overwrite=overwrite,
-            resolved_target=target,
+            collect_async_source=False,
         )
 
     async def read_arrow_async(
@@ -867,57 +811,16 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         telemetry: StorageTelemetry | None = None
         pending_exc: BaseException | None = None
         try:
-            _validate_arrow_write_format(file_format)
-            resolved_write_options = _resolve_arrow_write_options(
-                file_format, write_options, storage_options, self._csv_write_options
+            telemetry = await self._write_arrow_source_async(
+                batches,
+                destination,
+                format_choice=file_format,
+                storage_options=storage_options,
+                compression=compression,
+                write_options=write_options,
+                overwrite=overwrite,
+                collect_async_source=True,
             )
-            backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
-            target = self._backend(destination, backend_options)
-            backend, path, backend_name = target
-            if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
-                file_format, overwrite=overwrite
-            ):
-                start = perf_counter()
-                stream_context = backend.open_write_stream_async(path, overwrite=overwrite)
-                sink = await stream_context.__aenter__()
-                stream_error: BaseException | None = None
-                bytes_written = 0
-                rows_written = 0
-                try:
-                    bytes_written, rows_written = await encode_arrow_to_async_sink(
-                        batches,
-                        sink,
-                        format_hint=file_format,
-                        compression=compression,
-                        write_options=resolved_write_options,
-                    )
-                except BaseException as caught:
-                    stream_error = caught
-                await exit_async_context(stream_context, stream_error)
-                elapsed = perf_counter() - start
-                _METRICS.record_bytes(bytes_written)
-                telemetry = {
-                    "destination": path,
-                    "bytes_processed": bytes_written,
-                    "rows_processed": rows_written,
-                    "duration_s": elapsed,
-                    "format": file_format,
-                    "backend": backend_name,
-                }
-            else:
-                buffered_source = await _collect_async_batches(batches) if hasattr(batches, "__aiter__") else batches
-                payload, rows_written = await async_(_encode_arrow_source_to_bytes)(
-                    buffered_source, file_format, compression=compression, write_options=resolved_write_options
-                )
-                telemetry = await self._write_bytes_async(
-                    payload,
-                    destination,
-                    rows=rows_written,
-                    format_label=file_format,
-                    storage_options=backend_options,
-                    overwrite=overwrite,
-                    resolved_target=target,
-                )
         except BaseException as exc:
             pending_exc = exc
         cleanup_cancel: asyncio.CancelledError | None = None
@@ -944,6 +847,72 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         """Expand a single URI, directory prefix, or glob pattern into sorted source URIs asynchronously."""
         return await async_(_resolve_storage_sources_sync)(
             self, source, file_format=file_format, storage_options=storage_options
+        )
+
+    async def _write_arrow_source_async(
+        self,
+        source: Any,
+        destination: StorageDestination,
+        *,
+        format_choice: StorageFormat,
+        storage_options: "dict[str, Any] | None",
+        compression: str | None,
+        write_options: "dict[str, Any] | None",
+        overwrite: bool,
+        collect_async_source: bool,
+    ) -> StorageTelemetry:
+        _validate_arrow_write_format(format_choice)
+        resolved_write_options = _resolve_arrow_write_options(
+            format_choice, write_options, storage_options, self._csv_write_options
+        )
+        backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
+        target = self._backend(destination, backend_options)
+        backend, path, backend_name = target
+        if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
+            format_choice, overwrite=overwrite
+        ):
+            start = perf_counter()
+            stream_context = backend.open_write_stream_async(path, overwrite=overwrite)
+            sink = await stream_context.__aenter__()
+            stream_error: BaseException | None = None
+            bytes_written = 0
+            rows_written = 0
+            try:
+                bytes_written, rows_written = await encode_arrow_to_async_sink(
+                    source,
+                    sink,
+                    format_hint=format_choice,
+                    compression=compression,
+                    write_options=resolved_write_options,
+                )
+            except BaseException as caught:
+                stream_error = caught
+            await exit_async_context(stream_context, stream_error)
+            elapsed = perf_counter() - start
+            _METRICS.record_bytes(bytes_written)
+            telemetry: StorageTelemetry = {
+                "destination": path,
+                "bytes_processed": bytes_written,
+                "rows_processed": rows_written,
+                "duration_s": elapsed,
+                "format": format_choice,
+                "backend": backend_name,
+            }
+            return telemetry
+
+        if collect_async_source and hasattr(source, "__aiter__"):
+            source = await _collect_async_batches(source)
+        payload, rows_written = await async_(_encode_arrow_source_to_bytes)(
+            source, format_choice, compression=compression, write_options=resolved_write_options
+        )
+        return await self._write_bytes_async(
+            payload,
+            destination,
+            rows=rows_written,
+            format_label=format_choice,
+            storage_options=backend_options,
+            overwrite=overwrite,
+            resolved_target=target,
         )
 
     async def _write_bytes_async(

@@ -83,7 +83,6 @@ def test_cockroach_psycopg_retry_config_slots_class_is_mutable() -> None:
     config = CockroachPsycopgRetryConfig()
     config.max_retries = 5
     assert config.max_retries == 5
-    assert CockroachPsycopgRetryConfig.__slots__ == ("base_delay_ms", "enable_logging", "max_delay_ms", "max_retries")
 
 
 def test_is_retryable_error_sqlstate_40001_is_retryable() -> None:

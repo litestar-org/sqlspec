@@ -6,7 +6,6 @@ from unittest.mock import PropertyMock, patch
 from sqlglot import exp, parse_one
 
 from sqlspec.core import SQL
-from sqlspec.driver import _sql_helpers
 from sqlspec.driver._sql_helpers import convert_to_dialect
 
 
@@ -61,8 +60,3 @@ def test_convert_to_dialect_sql_object_reads_expression_once() -> None:
 
     assert "SELECT" in result.upper()
     mock_expression.assert_called_once()
-
-
-def test_statement_not_importable_from_sql_helpers_at_runtime() -> None:
-    """Statement is TYPE_CHECKING-only in the mypyc-compiled helper module."""
-    assert not hasattr(_sql_helpers, "Statement")

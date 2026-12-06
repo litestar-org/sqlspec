@@ -1,9 +1,8 @@
 """Psqlpy ADK store for Google Agent Development Kit session/event storage."""
 
-import re
 import struct
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, NotRequired, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, cast
 
 from sqlspec.adapters.psqlpy._typing import PsqlpyConnectionExecuteError, PsqlpyDatabaseError
 from sqlspec.adapters.psqlpy.core import build_postgres_storage_params_sql
@@ -16,7 +15,6 @@ from sqlspec.extensions.adk.converters import merge_scoped_state
 from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers import from_json, to_json
-from sqlspec.utils.type_guards import has_query_result_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,8 +27,6 @@ if TYPE_CHECKING:
 __all__ = ("PsqlpyADKConfig", "PsqlpyADKMemoryStore", "PsqlpyADKStore", "decode_postgres_vector")
 
 logger = get_logger("sqlspec.adapters.psqlpy.adk.store")
-
-PSQLPY_STATUS_REGEX: Final[re.Pattern[str]] = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
 
 
 class PsqlpyADKConfig(ADKConfig):
@@ -866,6 +862,22 @@ class PsqlpyADKMemoryStore(BaseAsyncADKMemoryStore["PsqlpyConfig"]):
             for entry in entries
         ]
 
+        params: list[Any] = [
+            ids,
+            session_ids,
+            app_names,
+            user_ids,
+            scopes,
+            event_ids,
+            authors,
+            timestamps,
+            content_jsons,
+            content_texts,
+            metadata_jsons,
+            inserted_ats,
+            embeddings,
+        ]
+
         if self._owner_id_column_name:
             sql = f"""
             INSERT INTO {self._memory_table} (
@@ -884,22 +896,7 @@ class PsqlpyADKMemoryStore(BaseAsyncADKMemoryStore["PsqlpyConfig"]):
             ON CONFLICT DO NOTHING
             RETURNING 1
             """
-            params = [
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-                embeddings,
-                owner_id,
-            ]
+            params.append(owner_id)
         else:
             sql = f"""
             INSERT INTO {self._memory_table} (
@@ -917,21 +914,6 @@ class PsqlpyADKMemoryStore(BaseAsyncADKMemoryStore["PsqlpyConfig"]):
             ON CONFLICT DO NOTHING
             RETURNING 1
             """
-            params = [
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-                embeddings,
-            ]
 
         async with self._config.provide_connection() as conn:
             result = await conn.fetch(sql, params)
@@ -1228,7 +1210,8 @@ class PsqlpyADKMemoryStore(BaseAsyncADKMemoryStore["PsqlpyConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        pattern = f"%{query}%"
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         if scope_filter == "all":
             where_scope = "app_name = $1 AND ((scope = 'user' AND user_id = $2) OR scope = 'app')"
             scope_params = [app_name, user_id, pattern]
@@ -1263,34 +1246,6 @@ class PsqlpyADKMemoryStore(BaseAsyncADKMemoryStore["PsqlpyConfig"]):
     def _decode_row(row: "Mapping[str, Any]") -> "StoredMemory":
         """Decode a single psqlpy row dictionary into a ``StoredMemory`` record."""
         return _decode_row(row)
-
-    def _extract_rows_affected(self, result: Any) -> int:
-        """Extract rows affected from psqlpy result."""
-        try:
-            if has_query_result_metadata(result):
-                if result.tag:
-                    return self._parse_command_tag(result.tag)
-                if result.status:
-                    return self._parse_command_tag(result.status)
-            if isinstance(result, str):
-                return self._parse_command_tag(result)
-        except Exception as e:
-            logger.debug("Failed to parse psqlpy command tag: %s", e)
-        return -1
-
-    def _parse_command_tag(self, tag: str) -> int:
-        """Parse PostgreSQL command tag to extract rows affected."""
-        if not tag:
-            return -1
-
-        match = PSQLPY_STATUS_REGEX.fullmatch(tag.strip())
-        if match:
-            command = match.group(1).upper()
-            if command == "INSERT" and match.group(3):
-                return int(match.group(3))
-            if command in {"UPDATE", "DELETE"} and match.group(3):
-                return int(match.group(3))
-        return -1
 
 
 _PGVECTOR_BINARY_HEADER_BYTES = 4

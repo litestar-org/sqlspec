@@ -73,23 +73,10 @@ def resolve_postgres_extension_state(
 ) -> "tuple[StatementConfig, bool, bool]":
     """Resolve detected PostgreSQL extension flags and promoted dialect."""
     detected = detected_extensions or set()
-    pgvector_available = bool(
-        driver_features and driver_features.get("enable_pgvector", False) and "vector" in detected
-    )
-    paradedb_available = bool(
-        driver_features and driver_features.get("enable_paradedb", False) and "pg_search" in detected
-    )
-    pg_textsearch_available = bool(
-        driver_features and driver_features.get("enable_pg_textsearch", False) and "pg_textsearch" in detected
-    )
-
-    active_extensions: set[str] = set()
-    if pgvector_available:
-        active_extensions.add("vector")
-    if paradedb_available:
-        active_extensions.add("pg_search")
-    if pg_textsearch_available:
-        active_extensions.add("pg_textsearch")
+    active_extensions = {name for name in build_postgres_extension_probe_names(driver_features) if name in detected}
+    pgvector_available = "vector" in active_extensions
+    paradedb_available = "pg_search" in active_extensions
+    pg_textsearch_available = "pg_textsearch" in active_extensions
 
     if driver_features is not None:
         driver_features["active_extensions"] = active_extensions

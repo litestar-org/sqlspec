@@ -843,3 +843,14 @@ async def test_psqlpy_get_events_limit_queries_desc_and_reverses_to_asc() -> Non
     assert "ORDER BY e.timestamp DESC, e.id DESC LIMIT $5" in _normalized(sql)
     assert params == ("app", "u1", "s1", datetime(2026, 1, 1, tzinfo=UTC), 2)
     assert [e["id"] for e in events] == ["evt-2", "evt-3"]
+
+
+async def test_psqlpy_memory_simple_search_escapes_like_wildcards() -> None:
+    """Simple ILIKE memory search escapes backslash, percent, and underscore."""
+    conn = _FakeMemoryConnection([])
+    config = _mock_config({})
+    config.provide_connection = lambda *_a, **_k: conn
+
+    await PsqlpyADKMemoryStore(config)._search_entries_simple("100%_x\\y", "app", "user-1", 5)
+
+    assert "%100\\%\\_x\\\\y%" in conn.fetch_calls[0][1]

@@ -18,7 +18,6 @@ from sqlspec.storage._arrow_payload import (
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
     join_shielded,
-    validate_arrow_write_options,
 )
 from sqlspec.storage._arrow_stream import iter_parquet_row_groups, validate_parquet_stream_options
 from sqlspec.storage._paths import (
@@ -30,13 +29,15 @@ from sqlspec.storage._paths import (
     reject_parent_traversal,
     resolve_storage_path,
 )
-from sqlspec.storage._utils import import_fsspec, import_pyarrow, import_pyarrow_parquet, log_storage_event
+from sqlspec.storage._utils import import_fsspec, import_pyarrow_parquet, log_storage_event
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator, AsyncThreadedBytesIterator
 from sqlspec.storage.backends.local import (
+    _LOCAL_ARROW_FORMATS,
     _STAGE_PREFIX,
     _abort_local_stage,
     _close_and_publish_local_stage,
     _open_local_stage,
+    _prepare_local_arrow_write,
 )
 from sqlspec.storage.errors import execute_async_storage_operation, execute_sync_storage_operation, raise_storage_error
 from sqlspec.utils.sync_tools import async_, exit_async_context
@@ -58,7 +59,6 @@ _FSSPEC_BASIC_OPEN_OPTIONS: Final[frozenset[str]] = frozenset({
     "cache_options",
     "compression",
 })
-_FSSPEC_ARROW_FORMATS: Final[frozenset[str]] = frozenset({"parquet", "arrow-ipc", "csv"})
 _COMMIT_PROTOCOLS: Final[frozenset[str]] = frozenset({"s3", "s3a", "gs", "gcs"})
 _BLOCK_PROTOCOLS: Final[frozenset[str]] = frozenset({"az", "abfs", "abfss"})
 _LOCAL_PROTOCOLS: Final[frozenset[str]] = frozenset({"file", "local"})
@@ -162,7 +162,7 @@ class FSSpecBackend:
             True when the format and protocol strategy support direct streaming.
         """
         strategy = _fsspec_write_strategy(self.protocol)
-        return file_format in _FSSPEC_ARROW_FORMATS and (overwrite or strategy != "staged")
+        return file_format in _LOCAL_ARROW_FORMATS and (overwrite or strategy != "staged")
 
     def open_write_stream_sync(
         self, path: "str | Path", *, overwrite: bool = True, **kwargs: Any
@@ -392,7 +392,7 @@ class FSSpecBackend:
 
     def write_arrow_sync(self, path: str | Path, table: "ArrowTable", *, overwrite: bool = True, **kwargs: Any) -> None:
         """Write an Arrow table to storage synchronously."""
-        format_hint, compression, merged_write_options = _prepare_fsspec_arrow_write(kwargs)
+        format_hint, compression, merged_write_options = _prepare_local_arrow_write(kwargs)
         resolved_path = self._resolve_path(path)
 
         if self.supports_direct_arrow_write(format_hint, overwrite=overwrite):
@@ -722,7 +722,7 @@ class FSSpecBackend:
         self, path: str | Path, table: "ArrowTable", *, overwrite: bool = True, **kwargs: Any
     ) -> None:
         """Write an Arrow table to storage asynchronously."""
-        format_hint, compression, merged_write_options = _prepare_fsspec_arrow_write(kwargs)
+        format_hint, compression, merged_write_options = _prepare_local_arrow_write(kwargs)
         resolved_path = self._resolve_path(path)
 
         if self.supports_direct_arrow_write(format_hint, overwrite=overwrite):
@@ -913,37 +913,6 @@ def _write_fsspec_bytes(fs: Any, resolved_path: str, data: bytes, open_mode: str
     """Write raw bytes via an fsspec filesystem handle."""
     with fs.open(resolved_path, mode=open_mode, **options) as file_obj:
         file_obj.write(data)  # pyright: ignore
-
-
-def _prepare_fsspec_arrow_write(kwargs: "dict[str, Any]") -> "tuple[StorageFormat, str | None, dict[str, Any]]":
-    """Validate and extract format_hint, compression, and writer options for FSSpecBackend Arrow writes."""
-    import_pyarrow()
-    format_hint: StorageFormat = kwargs.pop("format_hint", "parquet")
-    if format_hint == "parquet":
-        import_pyarrow_parquet()
-    if format_hint not in _FSSPEC_ARROW_FORMATS:
-        msg = f"Arrow storage writes support only Parquet, Arrow IPC, and CSV formats, got {format_hint!r}"
-        raise StorageCapabilityError(
-            msg, capability="arrow_write", remediation="Write row payloads with the row storage APIs instead."
-        )
-
-    write_options_arg = kwargs.pop("write_options", None)
-    merged_write_options: dict[str, Any] = dict(write_options_arg) if write_options_arg else {}
-    has_compression_in_kwargs = "compression" in kwargs
-    compression_arg = kwargs.pop("compression", None)
-    merged_write_options.update(kwargs)
-
-    if has_compression_in_kwargs:
-        compression: str | None = compression_arg
-    elif "compression" in merged_write_options:
-        compression = merged_write_options.get("compression")
-    elif format_hint == "parquet":
-        compression = "snappy"
-    else:
-        compression = None
-
-    validate_arrow_write_options(format_hint, merged_write_options)
-    return format_hint, compression, merged_write_options
 
 
 def _fsspec_write_strategy(protocol: str) -> "_FsspecStrategy":

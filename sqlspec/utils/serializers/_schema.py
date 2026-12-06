@@ -205,14 +205,7 @@ def schema_dump(data: Any, *, exclude_unset: bool = True, wire_format: bool = Fa
     return serializer.dump_one(data)
 
 
-def _is_truthy(value: "str | None") -> bool:
-    if value is None:
-        return False
-    normalized = value.strip().lower()
-    return normalized in {"1", "true", "yes", "on"}
-
-
-_METRICS_ENABLED: Final[bool] = _is_truthy(os.getenv(DEBUG_ENV_FLAG))
+_METRICS_ENABLED: Final[bool] = (os.getenv(DEBUG_ENV_FLAG) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _make_serializer_key(sample: Any, exclude_unset: bool, wire_format: bool) -> "tuple[type[Any] | None, bool, bool]":
@@ -308,31 +301,26 @@ def _dump_mapping(value: Any) -> "dict[str, Any]":
     return dict(value)
 
 
-def _msgspec_dump_function(sample: Any, *, exclude_unset: bool, wire_format: bool) -> "Callable[[Any], dict[str, Any]]":
-    field_pairs = _msgspec_field_pairs(type(sample), wire_format=wire_format)
-    return cast(
-        "Callable[[Any], dict[str, Any]]",
-        partial(_dump_msgspec_struct, field_pairs=field_pairs, exclude_unset=exclude_unset, wire_format=wire_format),
-    )
-
-
-def _dataclass_dump_function(sample: Any, *, exclude_unset: bool) -> "Callable[[Any], dict[str, Any]]":
-    field_tuple = _dataclass_fields(type(sample))
-    return cast(
-        "Callable[[Any], dict[str, Any]]",
-        partial(_dump_dataclass, dataclass_fields=field_tuple, exclude_unset=exclude_unset),
-    )
-
-
 def _dump_function(sample: Any, exclude_unset: bool, wire_format: bool) -> "Callable[[Any], dict[str, Any]]":
     if sample is None or isinstance(sample, dict):
         return _dump_identity_dict
     if is_dataclass_instance(sample):
-        return _dataclass_dump_function(sample, exclude_unset=exclude_unset)
+        return cast(
+            "Callable[[Any], dict[str, Any]]",
+            partial(_dump_dataclass, dataclass_fields=_dataclass_fields(type(sample)), exclude_unset=exclude_unset),
+        )
     if is_pydantic_model(sample):
         return cast("Callable[[Any], dict[str, Any]]", partial(_dump_pydantic, exclude_unset=exclude_unset))
     if is_msgspec_struct(sample):
-        return _msgspec_dump_function(sample, exclude_unset=exclude_unset, wire_format=wire_format)
+        return cast(
+            "Callable[[Any], dict[str, Any]]",
+            partial(
+                _dump_msgspec_struct,
+                field_pairs=_msgspec_field_pairs(type(sample), wire_format=wire_format),
+                exclude_unset=exclude_unset,
+                wire_format=wire_format,
+            ),
+        )
     if is_attrs_instance(sample):
         return _dump_attrs
     if has_dict_attribute(sample):

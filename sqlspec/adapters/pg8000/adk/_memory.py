@@ -227,21 +227,17 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
 
         try:
             if embedding is not None and self._enable_bm25 and has_query:
-                return self._search_entries_hybrid(
-                    query, app_name, user_id, effective_limit, scope_filter, embedding, read=True
-                )
+                return self._search_entries_hybrid(query, app_name, user_id, effective_limit, scope_filter, embedding)
             if embedding is not None:
-                return self._search_entries_vector(
-                    app_name, user_id, effective_limit, scope_filter, embedding, read=True
-                )
+                return self._search_entries_vector(app_name, user_id, effective_limit, scope_filter, embedding)
             if self._use_fts:
                 try:
-                    return self._search_entries_fts(query, app_name, user_id, effective_limit, scope_filter, read=True)
+                    return self._search_entries_fts(query, app_name, user_id, effective_limit, scope_filter)
                 except Exception as exc:
                     if is_undefined_table_error(exc):
                         raise
                     logger.warning("FTS search failed; falling back to simple search: %s", exc)
-            return self._search_entries_simple(query, app_name, user_id, effective_limit, scope_filter, read=True)
+            return self._search_entries_simple(query, app_name, user_id, effective_limit, scope_filter)
         except Exception as exc:
             if is_undefined_table_error(exc):
                 return []
@@ -365,10 +361,10 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         raise ImproperConfigurationError(msg)
 
     def _execute_search(
-        self, sql: str, params: "tuple[Any, ...]", *, read: bool, require_pg_textsearch: bool = False
+        self, sql: str, params: "tuple[Any, ...]", *, require_pg_textsearch: bool = False
     ) -> "list[StoredMemory]":
-        target_config = self._read_config if (read and self._read_config is not None) else self._config
-        with self._provide_replica_connection(primary=not read) as conn:
+        target_config = self._read_config if self._read_config is not None else self._config
+        with self._provide_replica_connection(primary=False) as conn:
             if require_pg_textsearch:
                 self._ensure_pg_textsearch_available(target_config)
             cur = conn.cursor()
@@ -390,8 +386,6 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         limit: int,
         scope_filter: Literal["all", "user", "app"],
         embedding: "Sequence[float]",
-        *,
-        read: bool = False,
     ) -> "list[StoredMemory]":
         where_scope, scope_params = scope_where_clause(app_name, user_id, scope_filter)
         candidate_limit = max(limit * 2, 50)
@@ -419,7 +413,7 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         """
         embedding_param = [float(v) for v in embedding]
         params = (embedding_param, *scope_params, candidate_limit, query, *scope_params, candidate_limit, limit)
-        return self._execute_search(sql, params, read=read, require_pg_textsearch=True)
+        return self._execute_search(sql, params, require_pg_textsearch=True)
 
     def _search_entries_vector(
         self,
@@ -428,8 +422,6 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         limit: int,
         scope_filter: Literal["all", "user", "app"],
         embedding: "Sequence[float]",
-        *,
-        read: bool = False,
     ) -> "list[StoredMemory]":
         where_scope, scope_params = scope_where_clause(app_name, user_id, scope_filter)
         table_sql = format_dml_identifier(self._memory_table)
@@ -441,17 +433,10 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
         """
         embedding_param = [float(v) for v in embedding]
         params = (*scope_params, embedding_param, limit)
-        return self._execute_search(sql, params, read=read)
+        return self._execute_search(sql, params)
 
     def _search_entries_fts(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: int,
-        scope_filter: Literal["all", "user", "app"] = "all",
-        *,
-        read: bool = False,
+        self, query: str, app_name: str, user_id: str, limit: int, scope_filter: Literal["all", "user", "app"] = "all"
     ) -> "list[StoredMemory]":
         where_scope, scope_params = scope_where_clause(app_name, user_id, scope_filter)
         table_sql = format_dml_identifier(self._memory_table)
@@ -466,17 +451,10 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             LIMIT %s
         """
         params = (query, *scope_params, query, limit)
-        return self._execute_search(sql, params, read=read)
+        return self._execute_search(sql, params)
 
     def _search_entries_simple(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: int,
-        scope_filter: Literal["all", "user", "app"] = "all",
-        *,
-        read: bool = False,
+        self, query: str, app_name: str, user_id: str, limit: int, scope_filter: Literal["all", "user", "app"] = "all"
     ) -> "list[StoredMemory]":
         where_scope, scope_params = scope_where_clause(app_name, user_id, scope_filter)
         table_sql = format_dml_identifier(self._memory_table)
@@ -489,9 +467,10 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             ORDER BY timestamp DESC
             LIMIT %s
         """
-        pattern = f"%{query}%"
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         params = (*scope_params, pattern, limit)
-        return self._execute_search(sql, params, read=read)
+        return self._execute_search(sql, params)
 
     @staticmethod
     def _decode_row(row: "Mapping[str, Any]") -> "StoredMemory":

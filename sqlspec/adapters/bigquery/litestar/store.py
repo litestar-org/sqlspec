@@ -77,7 +77,7 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
             settings.get("partition_expiration_days"), "partition_expiration_days"
         )
         self._require_partition_filter = bool(settings.get("require_partition_filter", False))
-        dataset_id = _resolve_litestar_dataset_id(config)
+        dataset_id = resolve_dataset_id(config)
         if dataset_id and "." not in self._table_name:
             self._table_name = f"{dataset_id}.{self._table_name}"
 
@@ -200,8 +200,8 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
         prefix = f"{qualifier}." if qualifier else ""
         return f" AND ({prefix}expires_at IS NULL OR {prefix}expires_at >= TIMESTAMP('1970-01-01 00:00:00+00'))"
 
-    def _datetime_to_timestamp(self, dt: "datetime | None") -> "datetime | None":
-        """Convert datetime to BigQuery TIMESTAMP.
+    def _ensure_utc(self, dt: "datetime | None") -> "datetime | None":
+        """Return the datetime as UTC-aware, attaching UTC to a naive value.
 
         Args:
             dt: Datetime to convert (must be UTC-aware).
@@ -214,21 +214,6 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
         if dt.tzinfo is None:
             return dt.replace(tzinfo=UTC)
         return dt
-
-    def _timestamp_to_datetime(self, ts: "datetime | None") -> "datetime | None":
-        """Convert TIMESTAMP back to datetime.
-
-        Args:
-            ts: Datetime object from BigQuery.
-
-        Returns:
-            UTC-aware datetime, or None if ts is None.
-        """
-        if ts is None:
-            return None
-        if ts.tzinfo is None:
-            return ts.replace(tzinfo=UTC)
-        return ts
 
     def _create_table(self) -> None:
         """Synchronous implementation of create_table."""
@@ -256,7 +241,7 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
 
             if self._is_renewal_requested(renew_for) and expires_at is not None:
                 new_expires_at = self._calculate_expires_at(renew_for)
-                new_expires_at_ts = self._datetime_to_timestamp(new_expires_at)
+                new_expires_at_ts = self._ensure_utc(new_expires_at)
                 if new_expires_at_ts is not None:
                     update_sql = f"""
                     UPDATE {self._table_name}
@@ -271,7 +256,7 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
         """Synchronous implementation of set."""
         data = self._value_to_bytes(value)
         expires_at = self._calculate_expires_at(expires_in)
-        expires_at_ts = self._datetime_to_timestamp(expires_at)
+        expires_at_ts = self._ensure_utc(expires_at)
 
         sql = f"""
         MERGE {self._table_name} AS target
@@ -332,7 +317,7 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
             if expires_at is None:
                 return None
 
-            expires_at_dt = self._timestamp_to_datetime(expires_at)
+            expires_at_dt = self._ensure_utc(expires_at)
             if expires_at_dt is None:
                 return None
 
@@ -353,7 +338,3 @@ class BigQueryStore(BaseSQLSpecStore["BigQueryConfig"]):
             if count > 0:
                 self._log_delete_expired(count)
             return count
-
-
-def _resolve_litestar_dataset_id(config: "BigQueryConfig") -> "str | None":
-    return resolve_dataset_id(config)

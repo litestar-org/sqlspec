@@ -284,7 +284,7 @@ jobs:
           - shard: mysql-mariadb-embedded
             install_odbc: false
             images: "mysql:8.4 rustfs/rustfs:latest rustfs/rc:latest mariadb:11.8"
-            pytest_targets: "tests/integration/adapters/mysql tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/migrations"
+            pytest_targets: "tests/integration/adapters/mysql tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/migrations tests/integration/builder tests/integration/adapters/test_collection_groups.py"
             extra_pytest_flags: ""
           - shard: oracle
             install_odbc: false
@@ -294,7 +294,7 @@ jobs:
           - shard: mssql-db2
             install_odbc: true
             images: "mcr.microsoft.com/mssql/server:2022-latest icr.io/db2_community/db2:11.5.9.0"
-            pytest_targets: "tests/integration/adapters/mssql tests/integration/adapters/db2"
+            pytest_targets: "tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda"
             extra_pytest_flags: ""
           - shard: cloud-adbc-storage
             install_odbc: false

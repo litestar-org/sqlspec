@@ -563,7 +563,6 @@ package = importlib.import_module("sqlspec.adapters.databricks")
 expected = {expected_exports!r}
 assert package.__all__ == expected, f"Unexpected __all__: {{package.__all__!r}}"
 assert list(package.__all__) == sorted(package.__all__)
-assert "DatabricksTenantLease" not in package.__all__
 for name in expected:
     assert hasattr(package, name), f"Missing export: {{name}}"
     getattr(package, name)

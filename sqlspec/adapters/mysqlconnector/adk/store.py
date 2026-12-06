@@ -50,9 +50,9 @@ _MYSQL_APP_STATE_IDENTITY_COLUMNS: Final = ("app_name",)
 _MYSQL_USER_STATE_IDENTITY_COLUMNS: Final = ("app_name", "user_id")
 _MYSQL_MEMORY_IDENTITY_COLUMNS: Final = ("id", "session_id", "app_name", "user_id", "event_id")
 
-_ADK_MEMORY_TABLE_DDL_TEMPLATE = ",\n            {0}"
+_ADK_MYSQL_TRAILING_CLAUSE_TEMPLATE = ",\n            {0}"
 
-_ADK_MEMORY_TABLE_DDL_TEMPLATE_3 = (
+_ADK_MYSQL_MEMORY_TABLE_DDL_TEMPLATE = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,\n"
@@ -64,7 +64,7 @@ _ADK_MEMORY_TABLE_DDL_TEMPLATE_3 = (
     "            author VARCHAR(256){1},\n"
     "            timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
     "            content_json JSON NOT NULL,\n"
-    "            content_text TEXT NOT NULL,\n"
+    "            content_text LONGTEXT NOT NULL,\n"
     "            metadata_json JSON,\n"
     "            inserted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
     "            {2}{3}\n"
@@ -72,9 +72,9 @@ _ADK_MEMORY_TABLE_DDL_TEMPLATE_3 = (
     "        "
 )
 
-_ADK_MYSQL_SESSIONS_DDL_TEMPLATE = "\n            {0},"
+_ADK_MYSQL_SESSIONS_OWNER_COLUMN_TEMPLATE = "\n            {0},"
 
-_ADK_MYSQL_SESSIONS_DDL_TEMPLATE_2 = (
+_ADK_MYSQL_SESSIONS_TABLE_DDL_TEMPLATE = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,\n"
@@ -88,7 +88,7 @@ _ADK_MYSQL_SESSIONS_DDL_TEMPLATE_2 = (
     "        "
 )
 
-_ADK_MYSQL_EVENTS_DDL_TEMPLATE_2 = (
+_ADK_MYSQL_EVENTS_TABLE_DDL_TEMPLATE = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,\n"
@@ -175,16 +175,7 @@ class MysqlConnectorAsyncADKStore(BaseAsyncADKStore["MysqlConnectorAsyncConfig"]
         self, config: "MysqlConnectorAsyncConfig", *, read_config: "MysqlConnectorAsyncConfig | None" = None
     ) -> None:
         super().__init__(config, read_config=read_config)
-        driver_features = getattr(config, "driver_features", None)
-        features = driver_features if isinstance(driver_features, Mapping) else {}
-        serializer = features.get("json_serializer")
-        deserializer = features.get("json_deserializer")
-        self._json_serializer: Callable[[Any], str] = (
-            cast("Callable[[Any], str]", serializer) if callable(serializer) else to_json
-        )
-        self._json_deserializer: Callable[[Any], Any] = (
-            cast("Callable[[Any], Any]", deserializer) if callable(deserializer) else from_json
-        )
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
     async def create_tables(self) -> None:
         if not self.create_schema_enabled:
@@ -455,13 +446,7 @@ class MysqlConnectorAsyncADKStore(BaseAsyncADKStore["MysqlConnectorAsyncConfig"]
 
     async def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE app_name = %s AND user_id = %s AND id = %s"
-        async with self._config.provide_connection() as conn:
-            cursor = await conn.cursor()
-            try:
-                await cursor.execute(sql, (app_name, user_id, session_id))
-            finally:
-                await cursor.close()
-            await conn.commit()
+        await _async_execute_commit(self, sql, (app_name, user_id, session_id))
 
     async def append_event(self, event_record: StoredEvent) -> None:
         app_name = event_record["app_name"]
@@ -677,10 +662,39 @@ class MysqlConnectorAsyncADKStore(BaseAsyncADKStore["MysqlConnectorAsyncConfig"]
         return await _async_delete_before(self, self._user_state_table, "update_time", updated_before, app_name)
 
     async def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        return await _get_state_async(self, self._app_state_table, "app_name = %s", (app_name,))
+        sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE app_name = %s LIMIT 1"
+        try:
+            async with self._config.provide_connection() as conn:
+                cursor = await conn.cursor()
+                try:
+                    await cursor.execute(sql, (app_name,))
+                    row = await cursor.fetchone()
+                finally:
+                    await cursor.close()
+            return _json_dict(row[0], deserializer=self._json_deserializer) if row is not None else None
+        except MysqlConnectorError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     async def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        return await _get_user_state_async(self, app_name, user_id)
+        sql = (
+            f"SELECT app_name, user_id, state FROM {_table_ref(self._user_state_table)} "
+            "WHERE app_name = %s AND user_id = %s LIMIT 1"
+        )
+        try:
+            async with self._config.provide_connection() as conn:
+                cursor = await conn.cursor()
+                try:
+                    await cursor.execute(sql, (app_name, user_id))
+                    row = await cursor.fetchone()
+                finally:
+                    await cursor.close()
+            return _user_state_from_row(row, app_name, user_id, deserializer=self._json_deserializer)
+        except MysqlConnectorError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     async def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         await _async_execute_commit(
@@ -763,16 +777,7 @@ class MysqlConnectorSyncADKStore(BaseSyncADKStore["MysqlConnectorSyncConfig"]):
         self, config: "MysqlConnectorSyncConfig", *, read_config: "MysqlConnectorSyncConfig | None" = None
     ) -> None:
         super().__init__(config, read_config=read_config)
-        driver_features = getattr(config, "driver_features", None)
-        features = driver_features if isinstance(driver_features, Mapping) else {}
-        serializer = features.get("json_serializer")
-        deserializer = features.get("json_deserializer")
-        self._json_serializer: Callable[[Any], str] = (
-            cast("Callable[[Any], str]", serializer) if callable(serializer) else to_json
-        )
-        self._json_deserializer: Callable[[Any], Any] = (
-            cast("Callable[[Any], Any]", deserializer) if callable(deserializer) else from_json
-        )
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
     def create_tables(self) -> None:
         """Create tables if they don't exist."""
@@ -1048,13 +1053,7 @@ class MysqlConnectorSyncADKStore(BaseSyncADKStore["MysqlConnectorSyncConfig"]):
     def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete session and associated events."""
         sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE app_name = %s AND user_id = %s AND id = %s"
-        with self._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, (app_name, user_id, session_id))
-            finally:
-                cursor.close()
-            conn.commit()
+        _sync_execute_commit(self, sql, (app_name, user_id, session_id))
 
     def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session."""
@@ -1279,11 +1278,40 @@ class MysqlConnectorSyncADKStore(BaseSyncADKStore["MysqlConnectorSyncConfig"]):
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state for an application."""
-        return _get_state_sync(self, self._app_state_table, "app_name = %s", (app_name,))
+        sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE app_name = %s LIMIT 1"
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, (app_name,))
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+            return _json_dict(row[0], deserializer=self._json_deserializer) if row is not None else None
+        except MysqlConnectorError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
         """Return user-scoped state for an application user."""
-        return _get_user_state_sync(self, app_name, user_id)
+        sql = (
+            f"SELECT app_name, user_id, state FROM {_table_ref(self._user_state_table)} "
+            "WHERE app_name = %s AND user_id = %s LIMIT 1"
+        )
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, (app_name, user_id))
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+            return _user_state_from_row(row, app_name, user_id, deserializer=self._json_deserializer)
+        except MysqlConnectorError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state for an application."""
@@ -1370,16 +1398,7 @@ class MysqlConnectorAsyncADKMemoryStore(BaseAsyncADKMemoryStore["MysqlConnectorA
         self, config: "MysqlConnectorAsyncConfig", *, read_config: "MysqlConnectorAsyncConfig | None" = None
     ) -> None:
         super().__init__(config, read_config=read_config)
-        driver_features = getattr(config, "driver_features", None)
-        features = driver_features if isinstance(driver_features, Mapping) else {}
-        serializer = features.get("json_serializer")
-        deserializer = features.get("json_deserializer")
-        self._json_serializer: Callable[[Any], str] = (
-            cast("Callable[[Any], str]", serializer) if callable(serializer) else to_json
-        )
-        self._json_deserializer: Callable[[Any], Any] = (
-            cast("Callable[[Any], Any]", deserializer) if callable(deserializer) else from_json
-        )
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
     async def create_tables(self) -> None:
         if not self.create_schema_enabled:
@@ -1437,45 +1456,12 @@ class MysqlConnectorAsyncADKMemoryStore(BaseAsyncADKMemoryStore["MysqlConnectorA
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
 
+        owner_params: tuple[Any, ...] = (owner_id,) if self._owner_id_column_name else ()
         async with self._config.provide_connection() as conn:
             cursor = await conn.cursor()
             try:
                 for entry in entries:
-                    params: tuple[Any, ...]
-                    content_json = self._json_serializer(entry["content_json"])
-                    metadata_val = entry.get("metadata_json")
-                    metadata_json = self._json_serializer(metadata_val) if metadata_val is not None else None
-                    if self._owner_id_column_name:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            owner_id,
-                            entry["timestamp"],
-                            content_json,
-                            entry["content_text"],
-                            metadata_json,
-                            entry["inserted_at"],
-                        )
-                    else:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            entry["timestamp"],
-                            content_json,
-                            entry["content_text"],
-                            metadata_json,
-                            entry["inserted_at"],
-                        )
+                    params = _memory_insert_params(entry, owner_params, self._json_serializer)
                     await cursor.execute(sql, params)
                     inserted_count += max(0, int(cursor.rowcount or 0))
             finally:
@@ -1511,13 +1497,14 @@ class MysqlConnectorAsyncADKMemoryStore(BaseAsyncADKMemoryStore["MysqlConnectorA
             """
             params = (*scope_params, query, limit_value)
         else:
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             sql = f"""
             SELECT * FROM {_table_ref(self._memory_table)}
-            WHERE {where_scope} AND content_text LIKE %s
+            WHERE {where_scope} AND content_text LIKE %s ESCAPE '\\\\'
             ORDER BY timestamp DESC
             LIMIT %s
             """
-            params = (*scope_params, f"%{query}%", limit_value)
+            params = (*scope_params, f"%{escaped_query}%", limit_value)
 
         try:
             async with self._provide_replica_connection(primary=False) as conn:
@@ -1553,26 +1540,8 @@ class MysqlConnectorAsyncADKMemoryStore(BaseAsyncADKMemoryStore["MysqlConnectorA
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
 
-        clauses = ["session_id = %s"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = %s")
-        params.append(app_name)
-        clauses.append("user_id = %s")
-        params.append(user_id)
-        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {' AND '.join(clauses)}"
-        try:
-            async with self._config.provide_connection() as conn:
-                cursor = await conn.cursor()
-                try:
-                    await cursor.execute(sql, tuple(params))
-                    await conn.commit()
-                    return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    await cursor.close()
-        except MysqlConnectorError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
+        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE session_id = %s AND app_name = %s AND user_id = %s"
+        return await self._execute_delete(sql, (session_id, app_name, user_id))
 
     async def delete_entries_older_than(
         self, days: int, app_name: "str | None" = None, scope: "str | None" = None
@@ -1592,11 +1561,14 @@ class MysqlConnectorAsyncADKMemoryStore(BaseAsyncADKMemoryStore["MysqlConnectorA
 
         where_sql = " AND ".join(clauses)
         sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {where_sql}"
+        return await self._execute_delete(sql, tuple(params))
+
+    async def _execute_delete(self, sql: str, params: "tuple[Any, ...]") -> int:
         try:
             async with self._config.provide_connection() as conn:
                 cursor = await conn.cursor()
                 try:
-                    await cursor.execute(sql, tuple(params))
+                    await cursor.execute(sql, params)
                     await conn.commit()
                     return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
                 finally:
@@ -1630,16 +1602,7 @@ class MysqlConnectorSyncADKMemoryStore(BaseSyncADKMemoryStore["MysqlConnectorSyn
         self, config: "MysqlConnectorSyncConfig", *, read_config: "MysqlConnectorSyncConfig | None" = None
     ) -> None:
         super().__init__(config, read_config=read_config)
-        driver_features = getattr(config, "driver_features", None)
-        features = driver_features if isinstance(driver_features, Mapping) else {}
-        serializer = features.get("json_serializer")
-        deserializer = features.get("json_deserializer")
-        self._json_serializer: Callable[[Any], str] = (
-            cast("Callable[[Any], str]", serializer) if callable(serializer) else to_json
-        )
-        self._json_deserializer: Callable[[Any], Any] = (
-            cast("Callable[[Any], Any]", deserializer) if callable(deserializer) else from_json
-        )
+        self._json_serializer, self._json_deserializer = _resolve_json_codecs(config)
 
     def create_tables(self) -> None:
         """Create tables if they don't exist."""
@@ -1698,46 +1661,13 @@ class MysqlConnectorSyncADKMemoryStore(BaseSyncADKMemoryStore["MysqlConnectorSyn
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
 
+        owner_params: tuple[Any, ...] = (owner_id,) if self._owner_id_column_name else ()
         with self._config.provide_connection() as conn:
             cursor = conn.cursor()
             try:
                 for entry in entries:
-                    params: tuple[Any, ...]
-                    content_json = self._json_serializer(entry["content_json"])
-                    metadata_val = entry.get("metadata_json")
-                    metadata_json = self._json_serializer(metadata_val) if metadata_val is not None else None
-                    if self._owner_id_column_name:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            owner_id,
-                            entry["timestamp"],
-                            content_json,
-                            entry["content_text"],
-                            metadata_json,
-                            entry["inserted_at"],
-                        )
-                    else:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            entry["timestamp"],
-                            content_json,
-                            entry["content_text"],
-                            metadata_json,
-                            entry["inserted_at"],
-                        )
-                    cursor.execute(sql, cast("tuple[Any, ...]", params))
+                    params = _memory_insert_params(entry, owner_params, self._json_serializer)
+                    cursor.execute(sql, params)
                     inserted_count += max(0, int(cursor.rowcount or 0))
             finally:
                 cursor.close()
@@ -1773,13 +1703,14 @@ class MysqlConnectorSyncADKMemoryStore(BaseSyncADKMemoryStore["MysqlConnectorSyn
             """
             params = (*scope_params, query, limit_value)
         else:
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             sql = f"""
             SELECT * FROM {_table_ref(self._memory_table)}
-            WHERE {where_scope} AND content_text LIKE %s
+            WHERE {where_scope} AND content_text LIKE %s ESCAPE '\\\\'
             ORDER BY timestamp DESC
             LIMIT %s
             """
-            params = (*scope_params, f"%{query}%", limit_value)
+            params = (*scope_params, f"%{escaped_query}%", limit_value)
 
         try:
             with self._provide_replica_connection(primary=False) as conn:
@@ -1815,26 +1746,8 @@ class MysqlConnectorSyncADKMemoryStore(BaseSyncADKMemoryStore["MysqlConnectorSyn
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
 
-        clauses = ["session_id = %s"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = %s")
-        params.append(app_name)
-        clauses.append("user_id = %s")
-        params.append(user_id)
-        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {' AND '.join(clauses)}"
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.cursor()
-                try:
-                    cursor.execute(sql, tuple(params))
-                    conn.commit()
-                    return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    cursor.close()
-        except MysqlConnectorError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
+        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE session_id = %s AND app_name = %s AND user_id = %s"
+        return self._execute_delete(sql, (session_id, app_name, user_id))
 
     def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
         """Delete memory entries older than specified days."""
@@ -1853,11 +1766,14 @@ class MysqlConnectorSyncADKMemoryStore(BaseSyncADKMemoryStore["MysqlConnectorSyn
 
         where_sql = " AND ".join(clauses)
         sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {where_sql}"
+        return self._execute_delete(sql, tuple(params))
+
+    def _execute_delete(self, sql: str, params: "tuple[Any, ...]") -> int:
         try:
             with self._config.provide_connection() as conn:
                 cursor = conn.cursor()
                 try:
-                    cursor.execute(sql, tuple(params))
+                    cursor.execute(sql, params)
                     conn.commit()
                     return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
                 finally:
@@ -1923,6 +1839,18 @@ def _adk_config(config: Any) -> MysqlConnectorADKConfig:
     if not isinstance(adk_config, dict):
         return {}
     return cast("MysqlConnectorADKConfig", adk_config)
+
+
+def _resolve_json_codecs(config: Any) -> "tuple[Callable[[Any], str], Callable[[Any], Any]]":
+    """Return the JSON serializer and deserializer configured in ``driver_features``."""
+    driver_features = getattr(config, "driver_features", None)
+    features = driver_features if isinstance(driver_features, Mapping) else {}
+    serializer = features.get("json_serializer")
+    deserializer = features.get("json_deserializer")
+    return (
+        cast("Callable[[Any], str]", serializer) if callable(serializer) else to_json,
+        cast("Callable[[Any], Any]", deserializer) if callable(deserializer) else from_json,
+    )
 
 
 def _table_options(adk_config: Mapping[str, Any], key: str) -> str:
@@ -2007,6 +1935,29 @@ def _event_insert_params(event_record: StoredEvent, *, serializer: Callable[[Any
     )
 
 
+def _memory_insert_params(
+    entry: "StoredMemory", owner_params: "tuple[Any, ...]", serializer: Callable[[Any], str]
+) -> "tuple[Any, ...]":
+    content_json = serializer(entry["content_json"])
+    metadata_val = entry.get("metadata_json")
+    metadata_json = serializer(metadata_val) if metadata_val is not None else None
+    return (
+        entry["id"],
+        entry["session_id"],
+        entry["app_name"],
+        entry["user_id"],
+        entry.get("scope", "user"),
+        entry["event_id"],
+        entry.get("author"),
+        *owner_params,
+        entry["timestamp"],
+        content_json,
+        entry["content_text"],
+        metadata_json,
+        entry["inserted_at"],
+    )
+
+
 def _raise_session_not_found(session_id: str) -> None:
     msg = f"Session {session_id} not found during append_event_and_update_state."
     raise ValueError(msg)
@@ -2049,48 +2000,6 @@ async def _async_delete_before(
         return rowcount if rowcount and rowcount > 0 else 0
 
 
-async def _get_state_async(
-    store: MysqlConnectorAsyncADKStore, table_name: str, where_clause: str, params: "tuple[Any, ...]"
-) -> "dict[str, Any] | None":
-
-    sql = f"SELECT state FROM {_table_ref(table_name)} WHERE {where_clause} LIMIT 1"
-    try:
-        async with store._config.provide_connection() as conn:
-            cursor = await conn.cursor()
-            try:
-                await cursor.execute(sql, params)
-                row = await cursor.fetchone()
-            finally:
-                await cursor.close()
-        return _json_dict(row[0], deserializer=store._json_deserializer) if row is not None else None
-    except MysqlConnectorError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
-
-
-async def _get_user_state_async(
-    store: MysqlConnectorAsyncADKStore, app_name: str, user_id: str
-) -> "dict[str, Any] | None":
-    sql = (
-        f"SELECT app_name, user_id, state FROM {_table_ref(store._user_state_table)} "
-        "WHERE app_name = %s AND user_id = %s LIMIT 1"
-    )
-    try:
-        async with store._config.provide_connection() as conn:
-            cursor = await conn.cursor()
-            try:
-                await cursor.execute(sql, (app_name, user_id))
-                row = await cursor.fetchone()
-            finally:
-                await cursor.close()
-        return _user_state_from_row(row, app_name, user_id, deserializer=store._json_deserializer)
-    except MysqlConnectorError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
-
-
 async def _async_execute_commit(store: MysqlConnectorAsyncADKStore, sql: str, params: "tuple[Any, ...]") -> None:
     async with store._config.provide_connection() as conn:
         cursor = await conn.cursor()
@@ -2129,46 +2038,6 @@ def _sync_delete_before(
         raise
     else:
         return rowcount if rowcount and rowcount > 0 else 0
-
-
-def _get_state_sync(
-    store: MysqlConnectorSyncADKStore, table_name: str, where_clause: str, params: "tuple[Any, ...]"
-) -> "dict[str, Any] | None":
-
-    sql = f"SELECT state FROM {_table_ref(table_name)} WHERE {where_clause} LIMIT 1"
-    try:
-        with store._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, params)
-                row = cursor.fetchone()
-            finally:
-                cursor.close()
-        return _json_dict(row[0], deserializer=store._json_deserializer) if row is not None else None
-    except MysqlConnectorError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
-
-
-def _get_user_state_sync(store: MysqlConnectorSyncADKStore, app_name: str, user_id: str) -> "dict[str, Any] | None":
-    sql = (
-        f"SELECT app_name, user_id, state FROM {_table_ref(store._user_state_table)} "
-        "WHERE app_name = %s AND user_id = %s LIMIT 1"
-    )
-    try:
-        with store._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, (app_name, user_id))
-                row = cursor.fetchone()
-            finally:
-                cursor.close()
-        return _user_state_from_row(row, app_name, user_id, deserializer=store._json_deserializer)
-    except MysqlConnectorError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
 
 
 def _sync_execute_commit(store: MysqlConnectorSyncADKStore, sql: str, params: "tuple[Any, ...]") -> None:
@@ -2234,9 +2103,9 @@ def _memory_ddl(memory_table: str, owner_id_column_ddl: "str | None", *, use_fts
     fk_constraint = ""
     if owner_id_column_ddl:
         col_def, fk_def = _owner_id_column_parts(owner_id_column_ddl)
-        owner_id_line = _ADK_MEMORY_TABLE_DDL_TEMPLATE.format(col_def)
+        owner_id_line = _ADK_MYSQL_TRAILING_CLAUSE_TEMPLATE.format(col_def)
         if fk_def:
-            fk_constraint = _ADK_MEMORY_TABLE_DDL_TEMPLATE.format(fk_def)
+            fk_constraint = _ADK_MYSQL_TRAILING_CLAUSE_TEMPLATE.format(fk_def)
 
     index_clauses = [
         f"UNIQUE KEY {_index_name(memory_table, 'app_user_event')} (app_name, user_id, event_id)",
@@ -2246,7 +2115,7 @@ def _memory_ddl(memory_table: str, owner_id_column_ddl: "str | None", *, use_fts
         ),
     ]
     indexes_sql = ",\n            ".join(index_clauses)
-    return _ADK_MEMORY_TABLE_DDL_TEMPLATE_3.format(
+    return _ADK_MYSQL_MEMORY_TABLE_DDL_TEMPLATE.format(
         _table_ref(memory_table), owner_id_line, indexes_sql, fk_constraint, table_options
     )
 
@@ -2256,15 +2125,15 @@ def _sessions_ddl(session_table: str, owner_id_column_ddl: "str | None", table_o
     fk_constraint = ""
     if owner_id_column_ddl:
         col_def, fk_def = _owner_id_column_parts(owner_id_column_ddl)
-        owner_id_line = _ADK_MYSQL_SESSIONS_DDL_TEMPLATE.format(col_def)
+        owner_id_line = _ADK_MYSQL_SESSIONS_OWNER_COLUMN_TEMPLATE.format(col_def)
         if fk_def:
-            fk_constraint = _ADK_MEMORY_TABLE_DDL_TEMPLATE.format(fk_def)
+            fk_constraint = _ADK_MYSQL_TRAILING_CLAUSE_TEMPLATE.format(fk_def)
 
     indexes_sql = ",\n            ".join(
         f"{keyword} {index_name} ({columns})" for keyword, index_name, columns in _session_index_specs(session_table)
     )
 
-    return _ADK_MYSQL_SESSIONS_DDL_TEMPLATE_2.format(
+    return _ADK_MYSQL_SESSIONS_TABLE_DDL_TEMPLATE.format(
         _table_ref(session_table), owner_id_line, indexes_sql, fk_constraint, table_options
     )
 
@@ -2283,7 +2152,7 @@ def _events_ddl(events_table: str, session_table: str, adk_config: Mapping[str, 
     )
     table_options = _table_options(adk_config, "events_table_options")
 
-    return _ADK_MYSQL_EVENTS_DDL_TEMPLATE_2.format(
+    return _ADK_MYSQL_EVENTS_TABLE_DDL_TEMPLATE.format(
         _table_ref(events_table), generated_columns, _table_ref(session_table), indexes_sql, table_options
     )
 

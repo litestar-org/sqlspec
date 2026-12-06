@@ -400,7 +400,7 @@ class SQLFactory:
                     "Use sql.{detected_lower}() if a dedicated builder exists, or ensure the SQL is SELECT/WITH.",
                 )
                 select_builder = Select(dialect=builder_dialect)
-                return self._populate_builder_from_sql(select_builder, sql_candidate, exp.Select, parsed_expr)
+                return self._populate_builder_from_sql(select_builder, exp.Select, parsed_expr)
         select_builder = Select(dialect=builder_dialect)
         if columns_or_sql:
             select_builder.select(*columns_or_sql)
@@ -418,7 +418,7 @@ class SQLFactory:
                     "sql.insert() expects INSERT or SELECT (for insert-from-select), got {detected}. "
                     "Use sql.{detected_lower}() if a dedicated builder exists, or ensure the SQL is INSERT/SELECT.",
                 )
-                return self._populate_builder_from_sql(builder, table_or_sql, exp.Insert, parsed_expr)
+                return self._populate_builder_from_sql(builder, exp.Insert, parsed_expr)
             return builder.into(table_or_sql)
         return builder
 
@@ -434,7 +434,7 @@ class SQLFactory:
                     "sql.update() expects UPDATE statement, got {detected}. "
                     "Use sql.{detected_lower}() if a dedicated builder exists.",
                 )
-                return self._populate_builder_from_sql(builder, table_or_sql, exp.Update, parsed_expr)
+                return self._populate_builder_from_sql(builder, exp.Update, parsed_expr)
             return builder.table(table_or_sql)
         return builder
 
@@ -449,7 +449,7 @@ class SQLFactory:
                 "sql.delete() expects DELETE statement, got {detected}. "
                 "Use sql.{detected_lower}() if a dedicated builder exists.",
             )
-            return self._populate_builder_from_sql(builder, table_or_sql, exp.Delete, parsed_expr)
+            return self._populate_builder_from_sql(builder, exp.Delete, parsed_expr)
 
         return Delete(table_or_sql, dialect=builder_dialect) if table_or_sql else Delete(dialect=builder_dialect)
 
@@ -464,7 +464,7 @@ class SQLFactory:
                 "sql.merge() expects MERGE statement, got {detected}. "
                 "Use sql.{detected_lower}() if a dedicated builder exists.",
             )
-            return self._populate_builder_from_sql(builder, table_or_sql, exp.Merge, parsed_expr)
+            return self._populate_builder_from_sql(builder, exp.Merge, parsed_expr)
 
         return Merge(table_or_sql, dialect=builder_dialect) if table_or_sql else Merge(dialect=builder_dialect)
 
@@ -1629,12 +1629,11 @@ class SQLFactory:
         return None
 
     @staticmethod
-    def _looks_like_sql(candidate: str, expected_type: str | None = None) -> bool:
+    def _looks_like_sql(candidate: str) -> bool:
         """Determine if a string looks like SQL.
 
         Args:
             candidate: String to check
-            expected_type: Expected SQL statement type (SELECT, INSERT, etc.)
 
         Returns:
             True if the string appears to be SQL
@@ -1644,9 +1643,6 @@ class SQLFactory:
 
         candidate_upper = candidate.strip().upper()
 
-        if expected_type:
-            return candidate_upper.startswith(expected_type.upper())
-
         first_word = _FIRST_WORD_RE.match(candidate_upper)
         if first_word is not None and first_word.group() in SQL_STARTERS:
             return " " in candidate
@@ -1654,14 +1650,11 @@ class SQLFactory:
         return False
 
     def _populate_builder_from_sql(
-        self, builder: BuilderT, sql_string: str, expected_type: type[exp.Expr], parsed_expr: "exp.Expr | None" = None
+        self, builder: BuilderT, expected_type: type[exp.Expr], parsed_expr: exp.Expr
     ) -> BuilderT:
-        """Parse SQL string and populate a builder using SQLGlot directly."""
+        """Populate a builder from a parsed SQL statement."""
         builder_name = expected_type.__name__.lower()
         try:
-            if parsed_expr is None:
-                parsed_expr = exp.maybe_parse(sql_string, dialect=self.dialect)
-
             if expected_type is exp.Select and isinstance(parsed_expr, exp.With):
                 base_expression = parsed_expr.this
                 if isinstance(builder, Select) and isinstance(base_expression, exp.Select):
@@ -1697,10 +1690,10 @@ class SQLFactory:
 
     def _detect_or_raise(
         self, sql_string: str, dialect: DialectType, expected_types: set[str], error_message: str
-    ) -> exp.Expr | None:
+    ) -> exp.Expr:
         parsed_expr = self._parse_sql_expression(sql_string, dialect)
         detected = "COMMAND" if parsed_expr is None else self._detect_type_from_expression(parsed_expr)
-        if detected not in expected_types:
+        if parsed_expr is None or detected not in expected_types:
             raise SQLBuilderError(error_message.format(detected=detected, detected_lower=detected.lower()))
         return parsed_expr
 

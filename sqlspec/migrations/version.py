@@ -415,27 +415,15 @@ def generate_conversion_map(migrations: "list[tuple[str, Path]]") -> "dict[str, 
     if not timestamp_migrations:
         return {}
 
-    core_timestamps = [m for m in timestamp_migrations if m.extension is None]
-    ext_timestamps_by_name: dict[str, list[MigrationVersion]] = {}
+    timestamps_by_extension: dict[str | None, list[MigrationVersion]] = {}
     for m in timestamp_migrations:
-        if m.extension:
-            ext_timestamps_by_name.setdefault(m.extension, []).append(m)
+        timestamps_by_extension.setdefault(m.extension, []).append(m)
 
     conversion_map: dict[str, str] = {}
-
-    if core_timestamps:
-        next_seq = get_next_sequential_number(parsed_versions)
-        for timestamp_version in core_timestamps:
-            sequential_version = convert_to_sequential_version(timestamp_version, next_seq)
-            conversion_map[timestamp_version.raw] = sequential_version
-            next_seq += 1
-
-    for ext_name, ext_migrations in ext_timestamps_by_name.items():
-        ext_parsed = [v for v in parsed_versions if v.extension == ext_name]
-        next_seq = get_next_sequential_number(ext_parsed, extension=ext_name)
-        for timestamp_version in ext_migrations:
-            sequential_version = convert_to_sequential_version(timestamp_version, next_seq)
-            conversion_map[timestamp_version.raw] = sequential_version
+    for extension, extension_timestamps in timestamps_by_extension.items():
+        next_seq = get_next_sequential_number(parsed_versions, extension=extension)
+        for timestamp_version in extension_timestamps:
+            conversion_map[timestamp_version.raw] = convert_to_sequential_version(timestamp_version, next_seq)
             next_seq += 1
 
     return conversion_map

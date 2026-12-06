@@ -115,16 +115,8 @@ async def _async_paginate(
     pending = statement.filters if isinstance(statement, SQL) else []
     limit_offset: LimitOffsetFilter | None = find_filter(LimitOffsetFilter, (*pending, *parameters))
 
-    if schema_type is None:
-        return OffsetPagination(
-            items=cast("list[dict[str, Any]]", items),
-            limit=limit_offset.limit if limit_offset is not None else len(items),
-            offset=limit_offset.offset if limit_offset is not None else 0,
-            total=total,
-        )
-
     return OffsetPagination(
-        items=cast("list[SchemaT]", items),
+        items=cast("list[Any]", items),
         limit=limit_offset.limit if limit_offset is not None else len(items),
         offset=limit_offset.offset if limit_offset is not None else 0,
         total=total,
@@ -264,16 +256,8 @@ def _sync_paginate(
             statement, *parameters, schema_type=schema_type, count_with_window=count_with_window, **kwargs
         )
 
-        if schema_type is None:
-            return OffsetPagination(
-                items=cast("list[dict[str, Any]]", items),
-                limit=limit_offset.limit if limit_offset is not None else len(items),
-                offset=limit_offset.offset if limit_offset is not None else 0,
-                total=total,
-            )
-
         return OffsetPagination(
-            items=cast("list[SchemaT]", items),
+            items=cast("list[Any]", items),
             limit=limit_offset.limit if limit_offset is not None else len(items),
             offset=limit_offset.offset if limit_offset is not None else 0,
             total=total,

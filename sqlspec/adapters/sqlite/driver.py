@@ -403,9 +403,14 @@ class SqliteDriver(SyncDriverAdapterBase):
 
         Under that mode ``Connection.commit`` and ``Connection.rollback`` are
         no-ops, so a manually started transaction has to be ended with an
-        explicit statement.
+        explicit statement. A closed connection reports False.
         """
-        return SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT and getattr(self.connection, "autocommit", None) is True
+        if not SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT:
+            return False
+        try:
+            return getattr(self.connection, "autocommit", None) is True
+        except sqlite3.ProgrammingError:
+            return False
 
     def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"

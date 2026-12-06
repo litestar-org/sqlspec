@@ -637,13 +637,14 @@ class SnowflakeADKMemoryStore(BaseSyncADKMemoryStore[SnowflakeConfig]):
         else:
             msg = "scope_filter must be 'all', 'user', or 'app'"
             raise ValueError(msg)
-        parameters.extend((f"%{query.strip()}%", self._max_results if limit is None else limit))
+        escaped_query = query.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        parameters.extend((f"%{escaped_query}%", self._max_results if limit is None else limit))
         columns = "id, session_id, app_name, user_id, scope, event_id, author, timestamp, content_json, content_text, metadata_json, inserted_at"
         try:
             with self._provide_replica_session(primary=False) as driver:
                 rows = driver.select(
                     f"SELECT {columns} FROM {self._memory_table} WHERE {predicate} "
-                    "AND content_text ILIKE ? ORDER BY timestamp DESC, id DESC LIMIT ?",
+                    "AND content_text ILIKE ? ESCAPE '!' ORDER BY timestamp DESC, id DESC LIMIT ?",
                     parameters,
                 )
             memories: list[StoredMemory] = []
@@ -677,13 +678,7 @@ class SnowflakeADKMemoryStore(BaseSyncADKMemoryStore[SnowflakeConfig]):
 
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memories originating from the specified session, owned by an app and user."""
-        predicate = "session_id = ?"
-        parameters: list[Any] = [session_id]
-        predicate += " AND app_name = ?"
-        parameters.append(app_name)
-        predicate += " AND user_id = ?"
-        parameters.append(user_id)
-        return self._delete(predicate, parameters)
+        return self._delete("session_id = ? AND app_name = ? AND user_id = ?", [session_id, app_name, user_id])
 
     def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Delete memories older than the cutoff within optional scope filters."""

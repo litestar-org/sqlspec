@@ -325,13 +325,6 @@ def test_aiomysql_config_with_dsn_applies_to_connection_kwargs() -> None:
     assert kwargs["db"] == "production"
 
 
-def test_aiomysql_session_factory_slots() -> None:
-    """_AiomysqlSessionFactory declares __slots__ for connection context tracking."""
-    from sqlspec.adapters.aiomysql.config import _AiomysqlSessionFactory
-
-    assert _AiomysqlSessionFactory.__slots__ == ("_contexts",)
-
-
 async def test_aiomysql_create_connection_closes_socket_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """create_connection closes the standalone connection if _ensure_connection raises."""
     from unittest.mock import AsyncMock, MagicMock

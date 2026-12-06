@@ -839,9 +839,7 @@ def execute_cache_hit(
             with contextlib.suppress(Exception):
                 cursor.close()
     except PYDRDA_DRIVER_ERRORS as exc:
-        mapped_error = create_mapped_exception(exc, logger=logger)
-        mapped_error.__cause__ = exc
-        raise mapped_error from exc
+        raise create_mapped_exception(exc, logger=logger) from exc
 
 
 async def execute_cache_hit_async(
@@ -929,9 +927,7 @@ async def execute_cache_hit_async(
         if error is not None:
             raise error
     except PYDRDA_DRIVER_ERRORS as exc:
-        mapped_error = create_mapped_exception(exc, logger=logger)
-        mapped_error.__cause__ = exc
-        raise mapped_error from exc
+        raise create_mapped_exception(exc, logger=logger) from exc
     else:
         return cast("SQLResult", result)
 

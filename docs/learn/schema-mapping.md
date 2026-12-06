@@ -120,6 +120,14 @@ rows = session.select("SELECT struct_pack(item_name := ?) AS item", "Pencil")
 inventory = session.to_schema(rows, schema_type=InventoryRow)
 ```
 
+`schema_type=` on `select()`, `select_one()`, `select_one_or_none()`,
+`select_stream()`, and on result methods such as `get_data()`, `all()`, and
+`one()` reads nested values by their encoded names only. Fetch plain rows and
+call `session.to_schema()` when nested values use Python field names, as in the
+example above. `select_with_total(..., count_with_window=True)` and cursor
+pagination on a service map rows through `session.to_schema()`, so they accept
+Python field names in nested values.
+
 The option follows declared Struct fields through optional fields, lists, tuples,
 and mapping values. Use encoded names inside tagged unions. When the Python and
 encoded names both appear, the encoded name wins.

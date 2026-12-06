@@ -728,3 +728,29 @@ def test_cli_fix_target_collision_exits_nonzero_without_traceback(
         cfg.close_pool()
     _assert_cli_error(res, "Target file already exists")
     assert "Traceback" not in res.output
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_prompt"),
+    [
+        ("upgrade", "Are you sure you want to migrate the database to the `head` revision?"),
+        ("init", "Are you sure you want to initialize migrations for the project?"),
+    ],
+)
+def test_confirmation_prompts_are_grammatical(command: str, expected_prompt: str) -> None:
+    """Single-config upgrade and init confirmation prompts use grammatical wording."""
+    config = SqliteConfig(
+        bind_key="primary",
+        connection_config={"database": ":memory:"},
+        migration_config={"enabled": True, "script_location": "migrations"},
+    )
+    with (
+        patch("sqlspec.cli.resolve_config_sync", return_value=config),
+        patch("sqlspec.migrations.commands.create_migration_commands") as create_commands,
+    ):
+        result = CliRunner().invoke(add_migration_commands(), ["--config", "test.config", command], input="n\n")
+
+    assert result.exit_code == 0, result.output
+    assert expected_prompt in result.output
+    create_commands.return_value.upgrade.assert_not_called()
+    create_commands.return_value.init.assert_not_called()

@@ -70,243 +70,130 @@ ORACLE_DEFAULT_METADATA_TABLE: Final = "adk_internal_metadata"
 _EMBEDDING_COLUMN_INDEX: Final = 12
 
 
+def _plsql_create_if_missing(ddl: str) -> str:
+    """Return a PL/SQL block that runs CREATE DDL and ignores ORA-00955."""
+    return (
+        "\n"
+        "        BEGIN\n"
+        f"            EXECUTE IMMEDIATE '{ddl}';\n"
+        "        EXCEPTION\n"
+        "            WHEN OTHERS THEN\n"
+        "                IF SQLCODE != -955 THEN\n"
+        "                    RAISE;\n"
+        "                END IF;\n"
+        "        END;\n"
+    )
+
+
 _ADK_METADATA_TABLE_DDL_TEMPLATE = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE TABLE {0} (\n"
-    "                key VARCHAR2(128) PRIMARY KEY,\n"
-    "                value VARCHAR2(512) NOT NULL\n"
-    "            )';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "        "
+    _plsql_create_if_missing(
+        "CREATE TABLE {table} (\n"
+        "                key VARCHAR2(128) PRIMARY KEY,\n"
+        "                value VARCHAR2(512) NOT NULL\n"
+        "            )"
+    )
+    + "        "
 )
 
-
-_ADK_SESSIONS_TABLE_DDL_FOR_TYPE_TEMPLATE = ", {0}"
-
 _ADK_SESSIONS_TABLE_DDL_FOR_TYPE_TEMPLATE_2 = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE TABLE {0} (\n"
-    "                id VARCHAR2(128) PRIMARY KEY,\n"
-    "                app_name VARCHAR2(128) NOT NULL,\n"
-    "                user_id VARCHAR2(128) NOT NULL,\n"
-    "                {1},\n"
-    "                create_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
-    "                update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL{2}\n"
-    "            ){3}';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{4}_app_user\n"
-    "                ON {5}(app_name, user_id)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{6}_update_time\n"
-    "                ON {7}(update_time DESC)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "        "
+    _plsql_create_if_missing(
+        "CREATE TABLE {table} (\n"
+        "                id VARCHAR2(128) PRIMARY KEY,\n"
+        "                app_name VARCHAR2(128) NOT NULL,\n"
+        "                user_id VARCHAR2(128) NOT NULL,\n"
+        "                {state_column},\n"
+        "                create_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
+        "                update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL{owner_id_column}\n"
+        "            ){table_clauses}"
+    )
+    + _plsql_create_if_missing("CREATE INDEX idx_{table}_app_user\n                ON {table}(app_name, user_id)")
+    + _plsql_create_if_missing("CREATE INDEX idx_{table}_update_time\n                ON {table}(update_time DESC)")
+    + "        "
 )
 
 _ADK_EVENTS_TABLE_DDL_FOR_TYPE_TEMPLATE = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE TABLE {0} (\n"
-    "                id VARCHAR2(128) PRIMARY KEY,\n"
-    "                app_name VARCHAR2(128) NOT NULL,\n"
-    "                user_id VARCHAR2(128) NOT NULL,\n"
-    "                session_id VARCHAR2(128) NOT NULL,\n"
-    "                invocation_id VARCHAR2(256),\n"
-    "                timestamp TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
-    "                {1},\n"
-    "                CONSTRAINT fk_{2}_session FOREIGN KEY (session_id)\n"
-    "                    REFERENCES {3}(id) ON DELETE CASCADE\n"
-    "            ){4}';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{5}_session\n"
-    "                ON {6}(session_id, timestamp ASC)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{7}_invocation\n"
-    "                ON {8}(invocation_id)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{9}_timestamp\n"
-    "                ON {10}(timestamp ASC)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{11}_app_timestamp\n"
-    "                ON {12}(app_name, timestamp ASC)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "        "
+    _plsql_create_if_missing(
+        "CREATE TABLE {table} (\n"
+        "                id VARCHAR2(128) PRIMARY KEY,\n"
+        "                app_name VARCHAR2(128) NOT NULL,\n"
+        "                user_id VARCHAR2(128) NOT NULL,\n"
+        "                session_id VARCHAR2(128) NOT NULL,\n"
+        "                invocation_id VARCHAR2(256),\n"
+        "                timestamp TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
+        "                {event_data_column},\n"
+        "                CONSTRAINT fk_{table}_session FOREIGN KEY (session_id)\n"
+        "                    REFERENCES {session_table}(id) ON DELETE CASCADE\n"
+        "            ){table_clauses}"
+    )
+    + _plsql_create_if_missing(
+        "CREATE INDEX idx_{table}_session\n                ON {table}(session_id, timestamp ASC)"
+    )
+    + _plsql_create_if_missing("CREATE INDEX idx_{table}_invocation\n                ON {table}(invocation_id)")
+    + _plsql_create_if_missing("CREATE INDEX idx_{table}_timestamp\n                ON {table}(timestamp ASC)")
+    + _plsql_create_if_missing(
+        "CREATE INDEX idx_{table}_app_timestamp\n                ON {table}(app_name, timestamp ASC)"
+    )
+    + "        "
 )
 
 _ADK_APP_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE TABLE {0} (\n"
-    "                app_name VARCHAR2(128) PRIMARY KEY,\n"
-    "                {1},\n"
-    "                update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL\n"
-    "            ){2}';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "        "
+    _plsql_create_if_missing(
+        "CREATE TABLE {table} (\n"
+        "                app_name VARCHAR2(128) PRIMARY KEY,\n"
+        "                {state_column},\n"
+        "                update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL\n"
+        "            ){table_clauses}"
+    )
+    + "        "
 )
 
 _ADK_USER_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE TABLE {0} (\n"
-    "                app_name VARCHAR2(128) NOT NULL,\n"
-    "                user_id VARCHAR2(128) NOT NULL,\n"
-    "                {1},\n"
-    "                update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
-    "                PRIMARY KEY (app_name, user_id)\n"
-    "            ){2}';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "        "
+    _plsql_create_if_missing(
+        "CREATE TABLE {table} (\n"
+        "                app_name VARCHAR2(128) NOT NULL,\n"
+        "                user_id VARCHAR2(128) NOT NULL,\n"
+        "                {state_column},\n"
+        "                update_time TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
+        "                PRIMARY KEY (app_name, user_id)\n"
+        "            ){table_clauses}"
+    )
+    + "        "
 )
 
-_ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE = ",\n                {0}"
-
 _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_2 = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{0}_fts\n"
-    "                ON {1}(content_text) INDEXTYPE IS CTXSYS.CONTEXT';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "            "
+    _plsql_create_if_missing(
+        "CREATE INDEX idx_{table}_fts\n                ON {table}(content_text) INDEXTYPE IS CTXSYS.CONTEXT"
+    )
+    + "            "
 )
 
 _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_3 = (
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE TABLE {0} (\n"
-    "                id VARCHAR2(128) PRIMARY KEY,\n"
-    "                session_id VARCHAR2(128) NOT NULL,\n"
-    "                app_name VARCHAR2(128) NOT NULL,\n"
-    "                user_id VARCHAR2(128) NOT NULL,\n"
-    "                scope VARCHAR2(16) DEFAULT ''user'' NOT NULL,\n"
-    "                event_id VARCHAR2(128) NOT NULL,\n"
-    "                author VARCHAR2(256){1},\n"
-    "                timestamp TIMESTAMP WITH TIME ZONE NOT NULL,\n"
-    "                {11}"
-    "                {2},\n"
-    "                content_text CLOB NOT NULL,\n"
-    "                inserted_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
-    "                UNIQUE (app_name, user_id, event_id)\n"
-    "            ){3}';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{4}_app_scope_user_time\n"
-    "                ON {5}(app_name, scope, user_id, timestamp DESC)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{6}_scope\n"
-    "                ON {7}(app_name, scope)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "\n"
-    "        BEGIN\n"
-    "            EXECUTE IMMEDIATE 'CREATE INDEX idx_{8}_session\n"
-    "                ON {9}(session_id)';\n"
-    "        EXCEPTION\n"
-    "            WHEN OTHERS THEN\n"
-    "                IF SQLCODE != -955 THEN\n"
-    "                    RAISE;\n"
-    "                END IF;\n"
-    "        END;\n"
-    "        {10}\n"
-    "        "
+    _plsql_create_if_missing(
+        "CREATE TABLE {table} (\n"
+        "                id VARCHAR2(128) PRIMARY KEY,\n"
+        "                session_id VARCHAR2(128) NOT NULL,\n"
+        "                app_name VARCHAR2(128) NOT NULL,\n"
+        "                user_id VARCHAR2(128) NOT NULL,\n"
+        "                scope VARCHAR2(16) DEFAULT ''user'' NOT NULL,\n"
+        "                event_id VARCHAR2(128) NOT NULL,\n"
+        "                author VARCHAR2(256){owner_id_line},\n"
+        "                timestamp TIMESTAMP WITH TIME ZONE NOT NULL,\n"
+        "                {embedding_column}"
+        "                {json_columns},\n"
+        "                content_text CLOB NOT NULL,\n"
+        "                inserted_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,\n"
+        "                UNIQUE (app_name, user_id, event_id)\n"
+        "            ){table_clauses}"
+    )
+    + _plsql_create_if_missing(
+        "CREATE INDEX idx_{table}_app_scope_user_time\n"
+        "                ON {table}(app_name, scope, user_id, timestamp DESC)"
+    )
+    + _plsql_create_if_missing("CREATE INDEX idx_{table}_scope\n                ON {table}(app_name, scope)")
+    + _plsql_create_if_missing("CREATE INDEX idx_{table}_session\n                ON {table}(session_id)")
+    + "        {fts_index}\n"
+    + "        "
 )
-
-_ADK_JSON_COLUMN_DDL_TEMPLATE = "{0} JSON NOT NULL"
-
-_ADK_JSON_COLUMN_DDL_TEMPLATE_2 = "{0} BLOB CHECK ({1} IS JSON) NOT NULL"
-
-_ADK_JSON_COLUMN_DDL_TEMPLATE_3 = "{0} BLOB NOT NULL"
 
 
 class OracleADKCompressionConfig(TypedDict):
@@ -388,7 +275,7 @@ class OracleADKConfig(ADKConfig):
 
 
 def coerce_decimal_values(value: Any) -> Any:
-    return _coerce_decimal_values(value)
+    return _normalize_decimals(value)
 
 
 class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
@@ -937,46 +824,22 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
             raise
 
     async def delete_expired_events(self, before: "datetime", app_name: "str | None" = None) -> int:
-        sql = f"DELETE FROM {self._events_table} WHERE timestamp < :before"
-        params: dict[str, Any] = {"before": before}
-        if app_name is not None:
-            sql += " AND app_name = :app_name"
-            params["app_name"] = app_name
-
-        try:
-            async with self._config.provide_connection() as conn:
-                with conn.cursor() as cursor:
-                    await cursor.execute(sql, params)
-                    await conn.commit()
-                    return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-        except OracleDatabaseError as e:
-            error_obj = e.args[0] if e.args else None
-            if error_obj and error_obj.code == ORACLE_TABLE_NOT_FOUND_ERROR:
-                return 0
-            raise
+        return await self._delete_before(self._events_table, "timestamp", "before", before, app_name)
 
     async def delete_idle_sessions(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
-        sql = f"DELETE FROM {self._session_table} WHERE update_time < :updated_before"
-        params: dict[str, Any] = {"updated_before": updated_before}
-        if app_name is not None:
-            sql += " AND app_name = :app_name"
-            params["app_name"] = app_name
-
-        try:
-            async with self._config.provide_connection() as conn:
-                with conn.cursor() as cursor:
-                    await cursor.execute(sql, params)
-                    await conn.commit()
-                    return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-        except OracleDatabaseError as e:
-            error_obj = e.args[0] if e.args else None
-            if error_obj and error_obj.code == ORACLE_TABLE_NOT_FOUND_ERROR:
-                return 0
-            raise
+        return await self._delete_before(self._session_table, "update_time", "updated_before", updated_before, app_name)
 
     async def delete_idle_user_states(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
-        sql = f"DELETE FROM {self._user_state_table} WHERE update_time < :updated_before"
-        params: dict[str, Any] = {"updated_before": updated_before}
+        return await self._delete_before(
+            self._user_state_table, "update_time", "updated_before", updated_before, app_name
+        )
+
+    async def _delete_before(
+        self, table: str, column: str, bind_name: str, cutoff: "datetime", app_name: "str | None"
+    ) -> int:
+        """Delete rows older than a cutoff and return the affected row count."""
+        sql = f"DELETE FROM {table} WHERE {column} < :{bind_name}"
+        params: dict[str, Any] = {bind_name: cutoff}
         if app_name is not None:
             sql += " AND app_name = :app_name"
             params["app_name"] = app_name
@@ -1232,7 +1095,7 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
 
     async def _metadata_table_ddl(self) -> str:
         """Get Oracle CREATE TABLE SQL for ADK internal metadata."""
-        return _ADK_METADATA_TABLE_DDL_TEMPLATE.format(self._metadata_table)
+        return _ADK_METADATA_TABLE_DDL_TEMPLATE.format(table=self._metadata_table)
 
     async def _detect_json_storage_type(self) -> JSONStorageType:
         """Resolve the JSON storage type from the pool-scoped Oracle version.
@@ -1281,16 +1144,7 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
         elif is_readable(data):
             data = data.read()
 
-        if isinstance(data, dict):
-            return cast("dict[str, Any]", _coerce_decimal_values(data))
-
-        if isinstance(data, bytes):
-            return cast("dict[str, Any]", from_json(data))
-
-        if isinstance(data, str):
-            return cast("dict[str, Any]", from_json(data))
-
-        return cast("dict[str, Any]", from_json(str(data)))
+        return _extract_json_value(data)
 
     async def _deserialize_json_field(self, data: Any) -> "dict[str, Any] | None":
         """Deserialize JSON payloads from Oracle JSON/BLOB/LOB values."""
@@ -1337,18 +1191,8 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
         Returns:
             SQL statement to create adk_session table.
         """
-        if storage_type == JSONStorageType.JSON_NATIVE:
-            state_column = "state JSON NOT NULL"
-        elif storage_type == JSONStorageType.BLOB_JSON:
-            state_column = "state BLOB CHECK (state IS JSON) NOT NULL"
-        else:
-            state_column = "state BLOB NOT NULL"
-
-        owner_id_column_sql = (
-            _ADK_SESSIONS_TABLE_DDL_FOR_TYPE_TEMPLATE.format(self._owner_id_column_ddl.replace("'", "''"))
-            if self._owner_id_column_ddl
-            else ""
-        )
+        escaped_owner_id_ddl = self._owner_id_column_ddl.replace("'", "''") if self._owner_id_column_ddl else ""
+        owner_id_column_sql = f", {escaped_owner_id_ddl}" if escaped_owner_id_ddl else ""
         table_clauses = _adk_table_feature_clause(
             self._config,
             "session",
@@ -1358,14 +1202,10 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
         )
 
         return _ADK_SESSIONS_TABLE_DDL_FOR_TYPE_TEMPLATE_2.format(
-            self._session_table,
-            state_column,
-            owner_id_column_sql,
-            table_clauses,
-            self._session_table,
-            self._session_table,
-            self._session_table,
-            self._session_table,
+            table=self._session_table,
+            state_column=_json_column_ddl("state", storage_type),
+            owner_id_column=owner_id_column_sql,
+            table_clauses=table_clauses,
         )
 
     def _events_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
@@ -1380,7 +1220,6 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
         Returns:
             SQL statement to create adk_event table.
         """
-        event_data_col = _event_data_column_ddl(storage_type)
         table_clauses = _adk_table_feature_clause(
             self._config,
             "events",
@@ -1390,24 +1229,14 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
         )
 
         return _ADK_EVENTS_TABLE_DDL_FOR_TYPE_TEMPLATE.format(
-            self._events_table,
-            event_data_col,
-            self._events_table,
-            self._session_table,
-            table_clauses,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
+            table=self._events_table,
+            event_data_column=_event_data_column_ddl(storage_type),
+            session_table=self._session_table,
+            table_clauses=table_clauses,
         )
 
     def _app_states_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
         """Get Oracle CREATE TABLE SQL for app-scoped state with specified storage type."""
-        state_column = _json_column_ddl("state", storage_type)
         table_clauses = _adk_table_feature_clause(
             self._config,
             "app_state",
@@ -1416,11 +1245,14 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
             range_partition_key="update_time",
         )
 
-        return _ADK_APP_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(self._app_state_table, state_column, table_clauses)
+        return _ADK_APP_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(
+            table=self._app_state_table,
+            state_column=_json_column_ddl("state", storage_type),
+            table_clauses=table_clauses,
+        )
 
     def _user_states_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
         """Get Oracle CREATE TABLE SQL for user-scoped state with specified storage type."""
-        state_column = _json_column_ddl("state", storage_type)
         table_clauses = _adk_table_feature_clause(
             self._config,
             "user_state",
@@ -1429,43 +1261,20 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
             range_partition_key="update_time",
         )
 
-        return _ADK_USER_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(self._user_state_table, state_column, table_clauses)
+        return _ADK_USER_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(
+            table=self._user_state_table,
+            state_column=_json_column_ddl("state", storage_type),
+            table_clauses=table_clauses,
+        )
 
     def _drop_app_states_table_sql(self) -> str:
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP TABLE {self._app_state_table}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -942 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _plsql_drop(f"DROP TABLE {self._app_state_table}", -942, indent="        ")
 
     def _drop_user_states_table_sql(self) -> str:
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP TABLE {self._user_state_table}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -942 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _plsql_drop(f"DROP TABLE {self._user_state_table}", -942, indent="        ")
 
     def _drop_metadata_table_sql(self) -> str:
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP TABLE {self._metadata_table}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -942 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _plsql_drop(f"DROP TABLE {self._metadata_table}", -942, indent="        ")
 
     def _drop_tables_sql(self) -> "list[str]":
         """Get Oracle DROP TABLE SQL statements.
@@ -1481,56 +1290,11 @@ class OracleAsyncADKStore(BaseAsyncADKStore["OracleAsyncConfig"]):
             self._drop_metadata_table_sql(),
             self._drop_user_states_table_sql(),
             self._drop_app_states_table_sql(),
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._events_table}_session';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._session_table}_update_time';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._session_table}_app_user';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP TABLE {self._events_table}';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -942 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP TABLE {self._session_table}';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -942 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
+            _plsql_drop(f"DROP INDEX idx_{self._events_table}_session", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._session_table}_update_time", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._session_table}_app_user", -1418),
+            _plsql_drop(f"DROP TABLE {self._events_table}", -942),
+            _plsql_drop(f"DROP TABLE {self._session_table}", -942),
         ]
 
 
@@ -1541,7 +1305,7 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
     using Oracle Database via the python-oracledb synchronous driver. Provides:
     - Session state management with version-specific JSON storage
     - Full-fidelity event storage via ``event_data`` column
-    - Atomic ``create_event_and_update_state`` for durable session mutations
+    - Atomic ``append_event_and_update_state`` for durable session mutations
     - TIMESTAMP WITH TIME ZONE for timezone-aware timestamps
     - Foreign key constraints with cascade delete
     - Efficient upserts using MERGE statement
@@ -1594,7 +1358,7 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
             return
 
         storage_type = self._detect_json_storage_type()
-        logger.info("Creating ADK tables with storage type: %s", storage_type)
+        logger.debug("Creating ADK tables with storage type: %s", storage_type)
 
         with self._config.provide_session() as driver:
             existing = _existing_table_names(driver.data_dictionary.get_tables(driver))
@@ -2065,46 +1829,22 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
 
     def delete_expired_events(self, before: "datetime", app_name: "str | None" = None) -> int:
         """Delete events older than the given timestamp, optionally scoped to one application."""
-        sql = f"DELETE FROM {self._events_table} WHERE timestamp < :before"
-        params: dict[str, Any] = {"before": before}
-        if app_name is not None:
-            sql += " AND app_name = :app_name"
-            params["app_name"] = app_name
-
-        try:
-            with self._config.provide_connection() as conn, conn.cursor() as cursor:
-                cursor.execute(sql, params)
-                conn.commit()
-                return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-        except OracleDatabaseError as e:
-            error_obj = e.args[0] if e.args else None
-            if error_obj and error_obj.code == ORACLE_TABLE_NOT_FOUND_ERROR:
-                return 0
-            raise
+        return self._delete_before(self._events_table, "timestamp", "before", before, app_name)
 
     def delete_idle_sessions(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time predates the given threshold, optionally scoped to one application."""
-        sql = f"DELETE FROM {self._session_table} WHERE update_time < :updated_before"
-        params: dict[str, Any] = {"updated_before": updated_before}
-        if app_name is not None:
-            sql += " AND app_name = :app_name"
-            params["app_name"] = app_name
-
-        try:
-            with self._config.provide_connection() as conn, conn.cursor() as cursor:
-                cursor.execute(sql, params)
-                conn.commit()
-                return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-        except OracleDatabaseError as e:
-            error_obj = e.args[0] if e.args else None
-            if error_obj and error_obj.code == ORACLE_TABLE_NOT_FOUND_ERROR:
-                return 0
-            raise
+        return self._delete_before(self._session_table, "update_time", "updated_before", updated_before, app_name)
 
     def delete_idle_user_states(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete user-scoped state rows whose update_time predates the given threshold, optionally scoped to one application."""
-        sql = f"DELETE FROM {self._user_state_table} WHERE update_time < :updated_before"
-        params: dict[str, Any] = {"updated_before": updated_before}
+        return self._delete_before(self._user_state_table, "update_time", "updated_before", updated_before, app_name)
+
+    def _delete_before(
+        self, table: str, column: str, bind_name: str, cutoff: "datetime", app_name: "str | None"
+    ) -> int:
+        """Delete rows older than a cutoff and return the affected row count."""
+        sql = f"DELETE FROM {table} WHERE {column} < :{bind_name}"
+        params: dict[str, Any] = {bind_name: cutoff}
         if app_name is not None:
             sql += " AND app_name = :app_name"
             params["app_name"] = app_name
@@ -2349,7 +2089,7 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
 
     def _metadata_table_ddl(self) -> str:
         """Get Oracle CREATE TABLE SQL for ADK internal metadata."""
-        return _ADK_METADATA_TABLE_DDL_TEMPLATE.format(self._metadata_table)
+        return _ADK_METADATA_TABLE_DDL_TEMPLATE.format(table=self._metadata_table)
 
     def _detect_json_storage_type(self) -> JSONStorageType:
         """Resolve the JSON storage type from the pool-scoped Oracle version.
@@ -2396,16 +2136,7 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
         if is_readable(data):
             data = data.read()
 
-        if isinstance(data, dict):
-            return cast("dict[str, Any]", _coerce_decimal_values(data))
-
-        if isinstance(data, bytes):
-            return cast("dict[str, Any]", from_json(data))
-
-        if isinstance(data, str):
-            return cast("dict[str, Any]", from_json(data))
-
-        return cast("dict[str, Any]", from_json(str(data)))
+        return _extract_json_value(data)
 
     def _deserialize_json_field(self, data: Any) -> "dict[str, Any] | None":
         """Deserialize JSON payloads from Oracle JSON/BLOB/LOB values."""
@@ -2421,26 +2152,6 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
             return to_json(event_data)
         return to_json(event_data, as_bytes=True)
 
-    def _read_event_data(self, data: Any) -> str:
-        """Read event_data from database, handling LOB types.
-
-        Args:
-            data: Data from database (may be LOB, str, or dict).
-
-        Returns:
-            JSON string.
-        """
-        if is_readable(data):
-            data = data.read()
-
-        if isinstance(data, dict):
-            return to_json(data)
-
-        if isinstance(data, bytes):
-            return data.decode("utf-8")
-
-        return str(data)
-
     def _sessions_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
         """Get Oracle CREATE TABLE SQL for sessions with specified storage type.
 
@@ -2450,17 +2161,8 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
         Returns:
             SQL statement to create adk_session table.
         """
-        if storage_type == JSONStorageType.JSON_NATIVE:
-            state_column = "state JSON NOT NULL"
-        elif storage_type == JSONStorageType.BLOB_JSON:
-            state_column = "state BLOB CHECK (state IS JSON) NOT NULL"
-        else:
-            state_column = "state BLOB NOT NULL"
-
         escaped_owner_id_ddl = self._owner_id_column_ddl.replace("'", "''") if self._owner_id_column_ddl else ""
-        owner_id_column_sql = (
-            _ADK_SESSIONS_TABLE_DDL_FOR_TYPE_TEMPLATE.format(escaped_owner_id_ddl) if escaped_owner_id_ddl else ""
-        )
+        owner_id_column_sql = f", {escaped_owner_id_ddl}" if escaped_owner_id_ddl else ""
         table_clauses = _adk_table_feature_clause(
             self._config,
             "session",
@@ -2470,14 +2172,10 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
         )
 
         return _ADK_SESSIONS_TABLE_DDL_FOR_TYPE_TEMPLATE_2.format(
-            self._session_table,
-            state_column,
-            owner_id_column_sql,
-            table_clauses,
-            self._session_table,
-            self._session_table,
-            self._session_table,
-            self._session_table,
+            table=self._session_table,
+            state_column=_json_column_ddl("state", storage_type),
+            owner_id_column=owner_id_column_sql,
+            table_clauses=table_clauses,
         )
 
     def _events_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
@@ -2492,7 +2190,6 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
         Returns:
             SQL statement to create adk_event table.
         """
-        event_data_col = _event_data_column_ddl(storage_type)
         table_clauses = _adk_table_feature_clause(
             self._config,
             "events",
@@ -2502,24 +2199,14 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
         )
 
         return _ADK_EVENTS_TABLE_DDL_FOR_TYPE_TEMPLATE.format(
-            self._events_table,
-            event_data_col,
-            self._events_table,
-            self._session_table,
-            table_clauses,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
-            self._events_table,
+            table=self._events_table,
+            event_data_column=_event_data_column_ddl(storage_type),
+            session_table=self._session_table,
+            table_clauses=table_clauses,
         )
 
     def _app_states_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
         """Get Oracle CREATE TABLE SQL for app-scoped state with specified storage type."""
-        state_column = _json_column_ddl("state", storage_type)
         table_clauses = _adk_table_feature_clause(
             self._config,
             "app_state",
@@ -2528,11 +2215,14 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
             range_partition_key="update_time",
         )
 
-        return _ADK_APP_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(self._app_state_table, state_column, table_clauses)
+        return _ADK_APP_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(
+            table=self._app_state_table,
+            state_column=_json_column_ddl("state", storage_type),
+            table_clauses=table_clauses,
+        )
 
     def _user_states_table_ddl_for_type(self, storage_type: JSONStorageType) -> str:
         """Get Oracle CREATE TABLE SQL for user-scoped state with specified storage type."""
-        state_column = _json_column_ddl("state", storage_type)
         table_clauses = _adk_table_feature_clause(
             self._config,
             "user_state",
@@ -2541,43 +2231,20 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
             range_partition_key="update_time",
         )
 
-        return _ADK_USER_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(self._user_state_table, state_column, table_clauses)
+        return _ADK_USER_STATES_TABLE_DDL_FOR_TYPE_TEMPLATE.format(
+            table=self._user_state_table,
+            state_column=_json_column_ddl("state", storage_type),
+            table_clauses=table_clauses,
+        )
 
     def _drop_app_states_table_sql(self) -> str:
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP TABLE {self._app_state_table}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -942 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _plsql_drop(f"DROP TABLE {self._app_state_table}", -942, indent="        ")
 
     def _drop_user_states_table_sql(self) -> str:
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP TABLE {self._user_state_table}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -942 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _plsql_drop(f"DROP TABLE {self._user_state_table}", -942, indent="        ")
 
     def _drop_metadata_table_sql(self) -> str:
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP TABLE {self._metadata_table}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -942 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _plsql_drop(f"DROP TABLE {self._metadata_table}", -942, indent="        ")
 
     def _drop_tables_sql(self) -> "list[str]":
         """Get Oracle DROP TABLE SQL statements.
@@ -2593,56 +2260,11 @@ class OracleSyncADKStore(BaseSyncADKStore["OracleSyncConfig"]):
             self._drop_metadata_table_sql(),
             self._drop_user_states_table_sql(),
             self._drop_app_states_table_sql(),
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._events_table}_session';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._session_table}_update_time';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._session_table}_app_user';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP TABLE {self._events_table}';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -942 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP TABLE {self._session_table}';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -942 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
+            _plsql_drop(f"DROP INDEX idx_{self._events_table}_session", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._session_table}_update_time", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._session_table}_app_user", -1418),
+            _plsql_drop(f"DROP TABLE {self._events_table}", -942),
+            _plsql_drop(f"DROP TABLE {self._session_table}", -942),
         ]
 
 
@@ -2867,7 +2489,7 @@ class OracleAsyncADKMemoryStore(BaseAsyncADKMemoryStore["OracleAsyncConfig"]):
             return None
 
         if is_async_readable(data) or is_readable(data):
-            data = await _read_lob_async(data)
+            data = await read_oracle_lob_async(data)
 
         return _extract_json_value(data)
 
@@ -2895,9 +2517,7 @@ class OracleAsyncADKMemoryStore(BaseAsyncADKMemoryStore["OracleAsyncConfig"]):
             """
 
         escaped_owner_id_ddl = self._owner_id_column_ddl.replace("'", "''") if self._owner_id_column_ddl else ""
-        owner_id_line = (
-            _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE.format(escaped_owner_id_ddl) if escaped_owner_id_ddl else ""
-        )
+        owner_id_line = f",\n                {escaped_owner_id_ddl}" if escaped_owner_id_ddl else ""
         table_clauses = _adk_table_feature_clause(
             self._config,
             "memory",
@@ -2906,95 +2526,29 @@ class OracleAsyncADKMemoryStore(BaseAsyncADKMemoryStore["OracleAsyncConfig"]):
             range_partition_key="inserted_at",
         )
 
-        fts_index = ""
-        if self._use_fts:
-            fts_index = _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_2.format(self._memory_table, self._memory_table)
+        fts_index = _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_2.format(table=self._memory_table) if self._use_fts else ""
 
         return _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_3.format(
-            self._memory_table,
-            owner_id_line,
-            json_columns,
-            table_clauses,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            fts_index,
-            f"embedding VECTOR({self._vector_dimensions}, FLOAT32),\n                " if supports_vectors else "",
+            table=self._memory_table,
+            owner_id_line=owner_id_line,
+            embedding_column=(
+                f"embedding VECTOR({self._vector_dimensions}, FLOAT32),\n                " if supports_vectors else ""
+            ),
+            json_columns=json_columns,
+            table_clauses=table_clauses,
+            fts_index=fts_index,
         )
 
     def _drop_memory_table_sql(self) -> "list[str]":
         statements = [
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_session';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_app_scope_user_time';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_scope';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
+            _plsql_drop(f"DROP INDEX idx_{self._memory_table}_session", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._memory_table}_app_scope_user_time", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._memory_table}_scope", -1418),
         ]
         if self._use_fts:
-            statements.append(
-                f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_fts';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """
-            )
-        statements.append(
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP TABLE {self._memory_table}';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -942 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """
-        )
+            statements.append(_plsql_drop(f"DROP INDEX idx_{self._memory_table}_fts", -1418))
+        statements.append(_plsql_drop(f"DROP TABLE {self._memory_table}", -942))
         return statements
-
-    async def _execute_insert_entry(self, cursor: Any, sql: str, params: "dict[str, Any]") -> bool:
-        """Execute an insert and skip duplicate key errors."""
-        try:
-            await cursor.execute(sql, params)
-        except OracleDatabaseError as exc:
-            error_obj = exc.args[0] if exc.args else None
-            if error_obj and error_obj.code == ORACLE_DUPLICATE_KEY_ERROR:
-                return False
-            raise
-        return True
 
     async def _search_entries_fts(
         self,
@@ -3130,12 +2684,13 @@ class OracleAsyncADKMemoryStore(BaseAsyncADKMemoryStore["OracleAsyncConfig"]):
                    timestamp, content_json, content_text, metadata_json, inserted_at, {embedding_column}
             FROM {self._memory_table}
             WHERE {where_scope}
-              AND LOWER(content_text) LIKE :pattern
+              AND LOWER(content_text) LIKE :pattern ESCAPE '!'
             ORDER BY timestamp DESC
         )
         WHERE ROWNUM <= :limit
         """
-        pattern = f"%{query.lower()}%"
+        escaped_query = query.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped_query}%"
         params = {**scope_params, "pattern": pattern, "limit": limit}
         async with self._provide_replica_connection(primary=not read) as conn:
             with conn.cursor() as cursor:
@@ -3150,7 +2705,7 @@ class OracleAsyncADKMemoryStore(BaseAsyncADKMemoryStore["OracleAsyncConfig"]):
             metadata_json = await self._deserialize_json_field(row[10])
             content_text = row[9]
             if is_async_readable(content_text) or is_readable(content_text):
-                content_text = await _read_lob_async(content_text)
+                content_text = await read_oracle_lob_async(content_text)
             embedding_val = row[_EMBEDDING_COLUMN_INDEX] if len(row) > _EMBEDDING_COLUMN_INDEX else None
             embedding = [float(x) for x in embedding_val] if embedding_val is not None else None
             records.append({
@@ -3393,7 +2948,7 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
             return None
 
         if is_readable(data):
-            data = _read_lob_sync(data)
+            data = read_oracle_lob_sync(data)
 
         return _extract_json_value(data)
 
@@ -3421,9 +2976,7 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
             """
 
         escaped_owner_id_ddl = self._owner_id_column_ddl.replace("'", "''") if self._owner_id_column_ddl else ""
-        owner_id_line = (
-            _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE.format(escaped_owner_id_ddl) if escaped_owner_id_ddl else ""
-        )
+        owner_id_line = f",\n                {escaped_owner_id_ddl}" if escaped_owner_id_ddl else ""
         table_clauses = _adk_table_feature_clause(
             self._config,
             "memory",
@@ -3432,95 +2985,29 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
             range_partition_key="inserted_at",
         )
 
-        fts_index = ""
-        if self._use_fts:
-            fts_index = _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_2.format(self._memory_table, self._memory_table)
+        fts_index = _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_2.format(table=self._memory_table) if self._use_fts else ""
 
         return _ADK_MEMORY_TABLE_DDL_FOR_TYPE_TEMPLATE_3.format(
-            self._memory_table,
-            owner_id_line,
-            json_columns,
-            table_clauses,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            self._memory_table,
-            fts_index,
-            f"embedding VECTOR({self._vector_dimensions}, FLOAT32),\n                " if supports_vectors else "",
+            table=self._memory_table,
+            owner_id_line=owner_id_line,
+            embedding_column=(
+                f"embedding VECTOR({self._vector_dimensions}, FLOAT32),\n                " if supports_vectors else ""
+            ),
+            json_columns=json_columns,
+            table_clauses=table_clauses,
+            fts_index=fts_index,
         )
 
     def _drop_memory_table_sql(self) -> "list[str]":
         statements = [
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_session';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_app_scope_user_time';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_scope';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """,
+            _plsql_drop(f"DROP INDEX idx_{self._memory_table}_session", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._memory_table}_app_scope_user_time", -1418),
+            _plsql_drop(f"DROP INDEX idx_{self._memory_table}_scope", -1418),
         ]
         if self._use_fts:
-            statements.append(
-                f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP INDEX idx_{self._memory_table}_fts';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1418 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """
-            )
-        statements.append(
-            f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'DROP TABLE {self._memory_table}';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -942 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """
-        )
+            statements.append(_plsql_drop(f"DROP INDEX idx_{self._memory_table}_fts", -1418))
+        statements.append(_plsql_drop(f"DROP TABLE {self._memory_table}", -942))
         return statements
-
-    def _execute_insert_entry(self, cursor: Any, sql: str, params: "dict[str, Any]") -> bool:
-        """Execute an insert and skip duplicate key errors."""
-        try:
-            cursor.execute(sql, params)
-        except OracleDatabaseError as exc:
-            error_obj = exc.args[0] if exc.args else None
-            if error_obj and error_obj.code == ORACLE_DUPLICATE_KEY_ERROR:
-                return False
-            raise
-        return True
 
     def _search_entries_fts(
         self,
@@ -3650,12 +3137,13 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
                    timestamp, content_json, content_text, metadata_json, inserted_at, {embedding_column}
             FROM {self._memory_table}
             WHERE {where_scope}
-              AND LOWER(content_text) LIKE :pattern
+              AND LOWER(content_text) LIKE :pattern ESCAPE '!'
             ORDER BY timestamp DESC
         )
         WHERE ROWNUM <= :limit
         """
-        pattern = f"%{query.lower()}%"
+        escaped_query = query.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped_query}%"
         params = {**scope_params, "pattern": pattern, "limit": limit}
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor() as cursor:
             cursor.execute(sql, params)
@@ -3669,7 +3157,7 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
             metadata_json = self._deserialize_json_field(row[10])
             content_text = row[9]
             if is_readable(content_text):
-                content_text = _read_lob_sync(content_text)
+                content_text = read_oracle_lob_sync(content_text)
             embedding_val = row[_EMBEDDING_COLUMN_INDEX] if len(row) > _EMBEDDING_COLUMN_INDEX else None
             embedding = [float(x) for x in embedding_val] if embedding_val is not None else None
             records.append({
@@ -3688,6 +3176,21 @@ class OracleSyncADKMemoryStore(BaseSyncADKMemoryStore["OracleSyncConfig"]):
                 "embedding": embedding,
             })
         return records
+
+
+def _plsql_drop(statement: str, ignored_sqlcode: int, indent: str = "            ") -> str:
+    """Return a PL/SQL block that runs a DROP statement and ignores one SQLCODE."""
+    return (
+        f"\n{indent}BEGIN\n"
+        f"{indent}    EXECUTE IMMEDIATE '{statement}';\n"
+        f"{indent}EXCEPTION\n"
+        f"{indent}    WHEN OTHERS THEN\n"
+        f"{indent}        IF SQLCODE != {ignored_sqlcode} THEN\n"
+        f"{indent}            RAISE;\n"
+        f"{indent}        END IF;\n"
+        f"{indent}END;\n"
+        f"{indent}"
+    )
 
 
 def _rollback_sync(conn: Any) -> None:
@@ -3829,10 +3332,6 @@ def _raise_session_not_found_for_user(session_id: str, app_name: str, user_id: s
 _normalize_decimals = build_nested_decimal_normalizer(mode="float")
 
 
-def _coerce_decimal_values(value: Any) -> Any:
-    return _normalize_decimals(value)
-
-
 def _oracle_text_value(value: Any) -> str:
     """Normalize Oracle VARCHAR2 values back to Python strings.
 
@@ -3847,29 +3346,23 @@ def _extract_json_value(data: Any) -> "dict[str, Any]":
     """Extract and coerce a dictionary from a database JSON payload."""
     if isinstance(data, dict):
         return cast("dict[str, Any]", coerce_decimal_values(data))
-    if isinstance(data, bytes):
-        return cast("dict[str, Any]", from_json(data))
-    if isinstance(data, str):
+    if isinstance(data, (bytes, str)):
         return cast("dict[str, Any]", from_json(data))
     return cast("dict[str, Any]", from_json(str(data)))
 
 
 def _event_data_column_ddl(storage_type: JSONStorageType) -> str:
     """Return the DDL fragment for the event_data column."""
-    if storage_type == JSONStorageType.JSON_NATIVE:
-        return "event_data JSON NOT NULL"
-    if storage_type == JSONStorageType.BLOB_JSON:
-        return "event_data BLOB CHECK (event_data IS JSON) NOT NULL"
-    return "event_data BLOB NOT NULL"
+    return _json_column_ddl("event_data", storage_type)
 
 
 def _json_column_ddl(column_name: str, storage_type: JSONStorageType) -> str:
     """Return an Oracle JSON column DDL fragment for the configured storage type."""
     if storage_type == JSONStorageType.JSON_NATIVE:
-        return _ADK_JSON_COLUMN_DDL_TEMPLATE.format(column_name)
+        return f"{column_name} JSON NOT NULL"
     if storage_type == JSONStorageType.BLOB_JSON:
-        return _ADK_JSON_COLUMN_DDL_TEMPLATE_2.format(column_name, column_name)
-    return _ADK_JSON_COLUMN_DDL_TEMPLATE_3.format(column_name)
+        return f"{column_name} BLOB CHECK ({column_name} IS JSON) NOT NULL"
+    return f"{column_name} BLOB NOT NULL"
 
 
 def _bare_table_name(name: str) -> str:
@@ -3905,14 +3398,6 @@ def _adk_table_feature_clause(
         range_partition_key=range_partition_key,
     )
     return report["plsql_clause"]
-
-
-async def _read_lob_async(data: Any) -> Any:
-    return await read_oracle_lob_async(data)
-
-
-def _read_lob_sync(data: Any) -> Any:
-    return read_oracle_lob_sync(data)
 
 
 def _build_oracle_scope_where(

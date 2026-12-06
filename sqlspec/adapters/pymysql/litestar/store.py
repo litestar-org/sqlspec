@@ -42,8 +42,8 @@ class PyMysqlStore(BaseSQLSpecStore["PyMysqlConfig"]):
     def __init__(self, config: "PyMysqlConfig") -> None:
         super().__init__(config)
         litestar_config = cast("dict[str, Any]", config.extension_config.get("litestar", {}))
-        self._index_options: str = _mysql_index_options(litestar_config)
-        self._table_options: str = _mysql_table_options(litestar_config)
+        self._index_options: str = _mysql_ddl_option(litestar_config, "index_options")
+        self._table_options: str = _mysql_ddl_option(litestar_config, "table_options")
 
     async def create_table(self) -> None:
         if not self.create_schema_enabled:
@@ -268,32 +268,21 @@ class PyMysqlStore(BaseSQLSpecStore["PyMysqlConfig"]):
             raise
 
 
-def _mysql_table_options(litestar_config: "dict[str, Any]") -> str:
-    """Format the litestar ``table_options`` config value for DDL interpolation.
+def _mysql_ddl_option(litestar_config: "dict[str, Any]", key: str) -> str:
+    """Format one litestar DDL option config value for interpolation.
 
     Args:
         litestar_config: The ``extension_config["litestar"]`` mapping.
+        key: The option name, ``table_options`` or ``index_options``.
 
     Returns:
         A leading-space-prefixed options string, or an empty string when unset.
     """
-    value = litestar_config.get("table_options")
+    value = litestar_config.get(key)
     if value is None:
         return ""
     if not isinstance(value, str):
-        msg = "extension_config['litestar']['table_options'] must be a string"
-        raise ImproperConfigurationError(msg)
-    value = value.strip()
-    return f" {value}" if value else ""
-
-
-def _mysql_index_options(litestar_config: "dict[str, Any]") -> str:
-    """Format the litestar ``index_options`` config value for inline index DDL."""
-    value = litestar_config.get("index_options")
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        msg = "extension_config['litestar']['index_options'] must be a string"
+        msg = f"extension_config['litestar']['{key}'] must be a string"
         raise ImproperConfigurationError(msg)
     value = value.strip()
     return f" {value}" if value else ""

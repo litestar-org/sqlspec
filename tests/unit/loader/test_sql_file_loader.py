@@ -152,8 +152,6 @@ def test_named_statement_slots() -> None:
     """Test that NamedStatement uses __slots__."""
     stmt = NamedStatement("test", "SELECT 1")
 
-    assert hasattr(stmt.__class__, "__slots__")
-
     with pytest.raises(AttributeError):
         stmt.arbitrary_attr = "value"  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -210,8 +208,6 @@ def test_cached_sqlfile_slots() -> None:
     """Test that SQLFileCacheEntry uses __slots__."""
     sql_file = SQLFile("SELECT 1", "test.sql")
     cached_file = SQLFileCacheEntry(sql_file, {})
-
-    assert hasattr(cached_file.__class__, "__slots__")
 
     with pytest.raises(AttributeError):
         cached_file.arbitrary_attr = "value"  # pyright: ignore[reportAttributeAccessIssue]

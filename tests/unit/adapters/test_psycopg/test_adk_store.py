@@ -1496,3 +1496,17 @@ async def test_psycopg_get_events_limit_queries_desc_and_reverses_to_asc(
     assert "ORDER BY e.timestamp DESC, e.id DESC LIMIT %s" in rendered
     assert params == ("app", "u1", "s1", datetime(2026, 1, 1, tzinfo=UTC), 2)
     assert [e["id"] for e in events] == ["evt-2", "evt-3"]
+
+
+@pytest.mark.parametrize(
+    ("store_cls", "is_async", "_prep_s", "_prep_r", "_companion", "_finalize"), _MEMORY_STORE_MODES
+)
+async def test_psycopg_memory_simple_search_escapes_like_wildcards(
+    store_cls: Any, is_async: bool, _prep_s: str, _prep_r: str, _companion: str, _finalize: str
+) -> None:
+    """Simple ILIKE memory search escapes backslash, percent, and underscore."""
+    store, cursor, _ = _build_psycopg_memory_store(store_cls, is_async=is_async, adk_config={})
+
+    await _await_if_needed(store.search_entries("100%_x\\y", "app", "u1"))
+
+    assert "%100\\%\\_x\\\\y%" in cursor.execute_calls[0][1]

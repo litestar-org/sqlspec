@@ -49,8 +49,6 @@ __all__ = (
 
 TypeCoercionFallback = tuple[type, Callable[[Any], Any]]
 
-_EXECUTE_MANY_SAMPLE_THRESHOLD: Final[int] = 10
-_EXECUTE_MANY_SAMPLE_SIZE: Final[int] = 3
 _FALLBACK_CACHE_MAX_SIZE: Final[int] = 256
 _NONE_TYPE: Final[type] = type(None)
 
@@ -920,14 +918,11 @@ class ParameterProcessor:
         if len(current_styles) > 1:
             return True
 
-        if len(current_styles) == 1:
-            current_style = next(iter(current_styles))
-            supported_styles = config.supported_execution_parameter_styles
-            if supported_styles is None:
-                return True
-            return current_style not in supported_styles
-
-        return True
+        current_style = next(iter(current_styles))
+        supported_styles = config.supported_execution_parameter_styles
+        if supported_styles is None:
+            return True
+        return current_style not in supported_styles
 
     def _needs_parse_normalization(self, param_info: "list[ParameterInfo]", config: "ParameterStyleConfig") -> bool:
         """Check if SQL needs normalization before sqlglot parsing.
@@ -1184,16 +1179,9 @@ def _coerce_parameter_set(
             cast("dict[Any, Any]", param_set), type_coercion_map, fallback_items, dispatcher
         )
     if isinstance(param_set, Sequence) and not isinstance(param_set, (str, bytes)):
-        seq_fallback = param_set
-        coerced_seq = _coerce_sequence_if_needed(seq_fallback, type_coercion_map, fallback_items, dispatcher)
-        if coerced_seq is seq_fallback:
-            return param_set
-        return coerced_seq
+        return _coerce_sequence_if_needed(param_set, type_coercion_map, fallback_items, dispatcher)
     if isinstance(param_set, Mapping):
-        coerced_mapping = _coerce_mapping_if_needed(param_set, type_coercion_map, fallback_items, dispatcher)
-        if coerced_mapping is param_set:
-            return param_set
-        return coerced_mapping
+        return _coerce_mapping_if_needed(param_set, type_coercion_map, fallback_items, dispatcher)
     return _coerce_parameter_value(param_set, type_coercion_map, fallback_items)
 
 
@@ -1375,7 +1363,10 @@ def _named_row_to_positional(
     generated = [name for name in dict.fromkeys(named_order) if name not in row and _is_generated_name(name)]
     if not generated:
         if strict:
-            _validate_missing_parameters(named_order, row)
+            missing = [name for name in named_order if name not in row]
+            if missing:
+                msg = f"Missing required parameters: {missing}"
+                raise SQLSpecError(msg)
         return tuple(row.get(name) for name in named_order)
 
     reserved = set(named_order)
@@ -1478,22 +1469,6 @@ def _named_parameters_for_style(
     ):
         return tuple(sorted(unique_names, key=int))
     return unique_names
-
-
-def _validate_missing_parameters(named_order: Sequence[str], parameters: Mapping[str, Any]) -> None:
-    """Validate that all required parameters are present in parameters mapping.
-
-    Args:
-        named_order: Expected parameter names in order.
-        parameters: Parameter mapping to validate.
-
-    Raises:
-        SQLSpecError: If any required parameters are missing.
-    """
-    missing = [name for name in named_order if name not in parameters]
-    if missing:
-        msg = f"Missing required parameters: {missing}"
-        raise SQLSpecError(msg)
 
 
 def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:

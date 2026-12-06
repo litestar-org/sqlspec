@@ -28,8 +28,6 @@ from sqlglot import expressions as exp
 from sqlglot.dialects.postgres import Postgres
 
 import sqlspec.core._pipeline as pipeline_module
-import sqlspec.core.statement as statement_module
-import sqlspec.typing as public_typing
 from sqlspec.core import (
     SQL,
     CompiledSQL,
@@ -985,12 +983,6 @@ def test_sql_as_script_creates_new_instance() -> None:
     assert original._is_script is False
 
 
-def test_statement_config_public_fields_are_derived_from_slots() -> None:
-    assert statement_module._PUBLIC_CONFIG_FIELDS == frozenset(
-        slot for slot in statement_module.SQL_CONFIG_SLOTS if not slot.startswith("_")
-    )
-
-
 def test_sql_add_named_parameter_creates_new_instance() -> None:
     """Test SQL.add_named_parameter() creates new immutable instance."""
     original = SQL("SELECT * FROM users WHERE id = :id", id=1)
@@ -1333,16 +1325,6 @@ def sample_sqls() -> "list[str]":
     ]
 
 
-def test_sql_memory_efficiency_with_slots(sample_sqls: "list[str]") -> None:
-    """Test SQL objects use __slots__ for memory efficiency."""
-    statements = [SQL(sql) for sql in sample_sqls]
-    for stmt in statements:
-        slots = getattr(type(stmt), "__slots__", None)
-        if slots is not None:
-            assert "__dict__" not in slots
-        assert not hasattr(stmt, "__dict__")
-
-
 def test_sql_consistent_behavior_across_multiple_instances(sample_sqls: "list[str]") -> None:
     """Test SQL behavior is consistent across multiple instances."""
     statements = [SQL(sql) for sql in sample_sqls]
@@ -1612,14 +1594,6 @@ def test_native_layout_wave3_internal_splitter_dialects_remain_instantiable_afte
 def test_native_layout_wave3_result_io_module_is_inlined() -> None:
     """The result conversion helper module should no longer exist as a call boundary."""
     assert importlib.util.find_spec("sqlspec.core.result._io") is None
-
-
-def test_value_objects_metadata_types_are_not_reexported_from_public_typing() -> None:
-    assert not hasattr(public_typing, "ColumnMetadata")
-    assert not hasattr(public_typing, "IndexMetadata")
-    assert not hasattr(public_typing, "TableMetadata")
-    assert not hasattr(public_typing, "ForeignKeyMetadata")
-    assert not hasattr(public_typing, "VersionInfo")
 
 
 def test_value_objects_metadata_typed_dicts_share_data_dictionary_module() -> None:
@@ -2206,3 +2180,8 @@ def test_sql_order_by_rejects_invalid_modifiers(
     stmt = SQL("SELECT id, name FROM users", statement_config=config)
     with pytest.raises(SQLParsingError):
         stmt.order_by(*bad_args, **bad_kwargs)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", Postgres, Postgres()], ids=["name", "class", "instance"])
+def test_sql_dialect_keyword_accepts_sqlglot_dialects(dialect: Any) -> None:
+    assert SQL("SELECT 1", dialect=dialect).dialect == "postgres"

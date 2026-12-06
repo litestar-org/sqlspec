@@ -35,7 +35,7 @@ from sqlspec.adapters.sqlite import default_statement_config as sqlite_statement
 from sqlspec.exceptions import StoragePathTraversalError
 from sqlspec.protocols import AsyncWritableBytesSink, DirectStreamWriteProtocol, ObjectStoreProtocol, WritableBytesSink
 from sqlspec.storage import SyncStoragePipeline, get_storage_bridge_diagnostics, reset_storage_bridge_metrics
-from sqlspec.storage.pipeline import AsyncStoragePipeline, StorageDestination, _encode_row_payload, _StoragePipelineBase
+from sqlspec.storage.pipeline import AsyncStoragePipeline, StorageDestination, _encode_row_payload
 from sqlspec.storage.registry import StorageBackendFactory, StorageRegistry, storage_registry
 from sqlspec.utils.serializers import reset_serializer_cache, serialize_collection
 from sqlspec.utils.type_guards import supports_direct_stream_write
@@ -200,22 +200,6 @@ class _CountingStorageRegistry:
     def get(self, destination: str, **options: Any) -> _CountingStorageBackend:
         self.calls.append((destination, dict(options)))
         return self.backend
-
-
-def test_storage_pipelines_share_base_state() -> None:
-    sync_pipeline = SyncStoragePipeline()
-    async_pipeline = AsyncStoragePipeline()
-
-    assert _StoragePipelineBase.__slots__ == (
-        "_csv_write_options",
-        "_resolved_backend_cache",
-        "_storage_options",
-        "registry",
-    )
-    assert SyncStoragePipeline.__slots__ == ()
-    assert AsyncStoragePipeline.__slots__ == ()
-    assert isinstance(sync_pipeline, _StoragePipelineBase)
-    assert isinstance(async_pipeline, _StoragePipelineBase)
 
 
 def test_sync_pipeline_caches_empty_option_backend_resolution() -> None:

@@ -159,8 +159,7 @@ class ExplainOptions:
     def __repr__(self) -> str:
         """String representation of ExplainOptions."""
         parts = []
-        for field_name in EXPLAIN_OPTION_FIELDS:
-            value = self._field_value(field_name)
+        for field_name, value in zip(EXPLAIN_OPTION_FIELDS, self._key(), strict=True):
             if field_name in ("analyze", "verbose"):
                 if value is not True:
                     continue
@@ -241,8 +240,7 @@ class ExplainOptions:
             Dictionary of option names to values
         """
         result: dict[str, Any] = {}
-        for field_name in EXPLAIN_OPTION_FIELDS:
-            value = self._field_value(field_name)
+        for field_name, value in zip(EXPLAIN_OPTION_FIELDS, self._key(), strict=True):
             if field_name in ("analyze", "verbose"):
                 if value is not True:
                     continue
@@ -252,33 +250,18 @@ class ExplainOptions:
         return result
 
     def _key(self) -> "tuple[Any, ...]":
-        return tuple(self._field_value(field_name) for field_name in EXPLAIN_OPTION_FIELDS)
-
-    def _field_value(self, field_name: str) -> Any:
-        if field_name == "analyze":
-            return self.analyze
-        if field_name == "verbose":
-            return self.verbose
-        if field_name == "format":
-            return self.format
-        if field_name == "costs":
-            return self.costs
-        if field_name == "buffers":
-            return self.buffers
-        if field_name == "timing":
-            return self.timing
-        if field_name == "summary":
-            return self.summary
-        if field_name == "memory":
-            return self.memory
-        if field_name == "settings":
-            return self.settings
-        if field_name == "wal":
-            return self.wal
-        if field_name == "generic_plan":
-            return self.generic_plan
-        if field_name == "display_cursor":
-            return self.display_cursor
-        if field_name == "xplan_format":
-            return self.xplan_format
-        return None
+        return (
+            self.analyze,
+            self.verbose,
+            self.format,
+            self.costs,
+            self.buffers,
+            self.timing,
+            self.summary,
+            self.memory,
+            self.settings,
+            self.wal,
+            self.generic_plan,
+            self.display_cursor,
+            self.xplan_format,
+        )

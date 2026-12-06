@@ -797,3 +797,29 @@ async def test_cockroach_asyncpg_get_events_limit_queries_desc_and_reverses_to_a
     assert "ORDER BY e.timestamp DESC, e.id DESC LIMIT $5" in _normalized(sql)
     assert params == ("app", "u1", "s1", datetime(2026, 1, 1, tzinfo=UTC), 2)
     assert [e["id"] for e in events] == ["evt-2", "evt-3"]
+
+
+async def test_cockroach_asyncpg_memory_simple_search_escapes_like_wildcards() -> None:
+    """Simple ILIKE memory search escapes backslash, percent, and underscore."""
+    executed_sql: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeConn:
+        async def fetch(self, sql: str, *params: Any) -> list[Any]:
+            executed_sql.append((sql, params))
+            return []
+
+    class _FakeCtx:
+        async def __aenter__(self) -> _FakeConn:
+            return _FakeConn()
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+    config = CockroachAsyncpgConfig(extension_config={"adk": {"enable_memory": True, "memory_use_fts": False}})
+    object.__setattr__(config, "provide_connection", MagicMock(return_value=_FakeCtx()))
+    store = CockroachAsyncpgADKMemoryStore(config)
+
+    await store.search_entries(query="100%_x\\y", app_name="app", user_id="u1")
+
+    _, params = executed_sql[0]
+    assert params[2] == "%100\\%\\_x\\\\y%"

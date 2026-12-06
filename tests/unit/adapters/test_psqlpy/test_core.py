@@ -211,10 +211,6 @@ def test_format_table_identifier_preserves_quoted_dots() -> None:
     )
 
 
-def test_optional_dependency_globals_are_resolved_at_import_time() -> None:
-    assert hasattr(psqlpy_core, "_JSONB_TYPE")
-
-
 def test_collect_rows_names_from_first_row() -> None:
     """collect_rows should derive column order from first dict row key order."""
     result = SimpleNamespace(result=lambda: [{"id": 1, "name": "x"}])

@@ -932,11 +932,7 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
-        if schema_type is not None:
-            return self.select(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
-            )
-        return self.select(statement, *parameters, schema_type=None, statement_config=statement_config, **kwargs)
+        return self.select(statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs)
 
     @overload
     def fetch_one(
@@ -970,11 +966,9 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any]":
         """Execute a select statement and return exactly one row."""
-        if schema_type is not None:
-            return self.select_one(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
-            )
-        return self.select_one(statement, *parameters, schema_type=None, statement_config=statement_config, **kwargs)
+        return self.select_one(
+            statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+        )
 
     @overload
     def fetch_one_or_none(
@@ -1008,12 +1002,8 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any] | None":
         """Execute a select statement and return at most one row."""
-        if schema_type is not None:
-            return self.select_one_or_none(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
-            )
         return self.select_one_or_none(
-            statement, *parameters, schema_type=None, statement_config=statement_config, **kwargs
+            statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
         )
 
     @overload
@@ -1048,11 +1038,9 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any":
         """Execute a select statement and return a single scalar value."""
-        if value_type is not None:
-            return self.select_value(
-                statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
-            )
-        return self.select_value(statement, *parameters, statement_config=statement_config, **kwargs)
+        return self.select_value(
+            statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+        )
 
     @overload
     def fetch_value_or_none(
@@ -1086,11 +1074,9 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any | None":
         """Execute a select statement and return a single scalar value or None."""
-        if value_type is not None:
-            return self.select_value_or_none(
-                statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
-            )
-        return self.select_value_or_none(statement, *parameters, statement_config=statement_config, **kwargs)
+        return self.select_value_or_none(
+            statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+        )
 
     @overload
     def fetch_with_total(
@@ -1127,17 +1113,13 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "tuple[list[SchemaT] | list[dict[str, Any]], int]":
         """Execute a select statement and return both the data and total count."""
-        if schema_type is not None:
-            return self.select_with_total(
-                statement,
-                *parameters,
-                schema_type=schema_type,
-                statement_config=statement_config,
-                count_with_window=count_with_window,
-                **kwargs,
-            )
         return self.select_with_total(
-            statement, *parameters, statement_config=statement_config, count_with_window=count_with_window, **kwargs
+            statement,
+            *parameters,
+            schema_type=schema_type,
+            statement_config=statement_config,
+            count_with_window=count_with_window,
+            **kwargs,
         )
 
     def fetch_to_arrow(
@@ -1202,19 +1184,10 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "SyncRowStream[SchemaT] | SyncRowStream[dict[str, Any]]":
         """Execute a query and stream rows in chunks."""
-        if schema_type is not None:
-            return self.select_stream(
-                statement,
-                *parameters,
-                schema_type=schema_type,
-                statement_config=statement_config,
-                chunk_size=chunk_size,
-                native_only=native_only,
-                **kwargs,
-            )
         return self.select_stream(
             statement,
             *parameters,
+            schema_type=schema_type,
             statement_config=statement_config,
             chunk_size=chunk_size,
             native_only=native_only,
@@ -1315,7 +1288,7 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
             except BaseException:
                 try:
                     if entered_context is not None:
-                        entered_context._close_on_error(*sys.exc_info())
+                        entered_context.__exit__(*sys.exc_info())
                 finally:
                     lease_stack.close()
                 raise
@@ -1973,11 +1946,9 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
-        if schema_type is not None:
-            return await self.select(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
-            )
-        return await self.select(statement, *parameters, schema_type=None, statement_config=statement_config, **kwargs)
+        return await self.select(
+            statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+        )
 
     @overload
     async def fetch_one(
@@ -2011,12 +1982,8 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any]":
         """Execute a select statement and return exactly one row."""
-        if schema_type is not None:
-            return await self.select_one(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
-            )
         return await self.select_one(
-            statement, *parameters, schema_type=None, statement_config=statement_config, **kwargs
+            statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
         )
 
     @overload
@@ -2051,12 +2018,8 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any] | None":
         """Execute a select statement and return at most one row."""
-        if schema_type is not None:
-            return await self.select_one_or_none(
-                statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
-            )
         return await self.select_one_or_none(
-            statement, *parameters, schema_type=None, statement_config=statement_config, **kwargs
+            statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
         )
 
     @overload
@@ -2091,11 +2054,9 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any":
         """Execute a select statement and return a single scalar value."""
-        if value_type is not None:
-            return await self.select_value(
-                statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
-            )
-        return await self.select_value(statement, *parameters, statement_config=statement_config, **kwargs)
+        return await self.select_value(
+            statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+        )
 
     @overload
     async def fetch_value_or_none(
@@ -2129,11 +2090,9 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any | None":
         """Execute a select statement and return a single scalar value or None."""
-        if value_type is not None:
-            return await self.select_value_or_none(
-                statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
-            )
-        return await self.select_value_or_none(statement, *parameters, statement_config=statement_config, **kwargs)
+        return await self.select_value_or_none(
+            statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+        )
 
     @overload
     async def fetch_with_total(
@@ -2170,19 +2129,10 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "tuple[list[SchemaT] | list[dict[str, Any]], int]":
         """Execute a select statement and return both the data and total count."""
-        if schema_type is not None:
-            return await self.select_with_total(
-                statement,
-                *parameters,
-                schema_type=schema_type,
-                statement_config=statement_config,
-                count_with_window=count_with_window,
-                **kwargs,
-            )
         return await self.select_with_total(
             statement,
             *parameters,
-            schema_type=None,
+            schema_type=schema_type,
             statement_config=statement_config,
             count_with_window=count_with_window,
             **kwargs,
@@ -2250,19 +2200,10 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "AsyncRowStream[SchemaT] | AsyncRowStream[dict[str, Any]]":
         """Execute a query and stream rows in chunks."""
-        if schema_type is not None:
-            return self.select_stream(
-                statement,
-                *parameters,
-                schema_type=schema_type,
-                statement_config=statement_config,
-                chunk_size=chunk_size,
-                native_only=native_only,
-                **kwargs,
-            )
         return self.select_stream(
             statement,
             *parameters,
+            schema_type=schema_type,
             statement_config=statement_config,
             chunk_size=chunk_size,
             native_only=native_only,
@@ -2368,7 +2309,7 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
                 close_error: BaseException | None = None
                 if entered_context is not None:
                     try:
-                        await entered_context._close_on_error(*enter_exc_info)
+                        await entered_context.__aexit__(*enter_exc_info)
                     except BaseException as exc:
                         close_error = exc
                 await lease_stack.aclose()
@@ -2804,13 +2745,6 @@ class _EnteredReadSyncContext:
         self._closed = True
         return self._context.__exit__(exc_type, exc_val, exc_tb)
 
-    def _close_on_error(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
-    ) -> None:
-        if not self._closed:
-            self._closed = True
-            self._context.__exit__(exc_type, exc_val, exc_tb)
-
 
 class _EnteredReadAsyncContext:
     """Adapt an already-entered async read context onto a lifetime stack."""
@@ -2833,13 +2767,6 @@ class _EnteredReadAsyncContext:
             return None
         self._closed = True
         return await self._context.__aexit__(exc_type, exc_val, exc_tb)
-
-    async def _close_on_error(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
-    ) -> None:
-        if not self._closed:
-            self._closed = True
-            await self._context.__aexit__(exc_type, exc_val, exc_tb)
 
 
 class _AsyncRoutingTransactionContext:

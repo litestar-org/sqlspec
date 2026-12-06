@@ -20,18 +20,16 @@ from sqlspec.builder._vector_distance import (
     render_vector_distance_postgres,
     vector_distance_metric,
 )
-from sqlspec.dialects.postgres._operators import is_postgres_extension_operator, postgres_extension_operator
+from sqlspec.dialects.postgres._operators import (
+    _POSTGRES_EXTENSION_DIALECT_NAMES,
+    is_postgres_extension_operator,
+    postgres_extension_operator,
+)
 
 __all__ = ("PGTextSearchGenerator", "PGVectorGenerator", "ParadeDBGenerator")
 
 _GENERATOR_TRANSFORMS_REGISTERED_ATTR: Final[str] = "_sqlspec_postgres_generator_transforms"
 _ORIGINAL_OPERATOR_TRANSFORM_ATTR: Final[str] = "_sqlspec_postgres_original_operator_transform"
-_POSTGRES_EXTENSION_DIALECT_NAMES: Final[frozenset[str]] = frozenset({
-    "Postgres",
-    "PGVector",
-    "ParadeDB",
-    "PGTextSearch",
-})
 
 if not hasattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR):
     setattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR, Postgres.Generator.TRANSFORMS[exp.Operator])

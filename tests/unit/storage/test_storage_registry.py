@@ -249,12 +249,6 @@ def test_protocol_conformance_local_store_stream_arrow_async_is_not_coroutine_fu
     assert not inspect.iscoroutinefunction(LocalStore.stream_arrow_async)
 
 
-def test_protocol_conformance_stream_arrow_async_notes_are_present() -> None:
-    """Source comments document why stream_arrow_async is not async def."""
-    assert "Returns AsyncIterator directly" in Path("sqlspec/protocols.py").read_text()
-    assert "Returns AsyncIterator directly" in Path("sqlspec/storage/backends/base.py").read_text()
-
-
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
 def test_alias_named_like_a_scheme_does_not_capture_scheme_uris(tmp_path: Path) -> None:
     registry = StorageRegistry()

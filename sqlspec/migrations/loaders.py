@@ -453,7 +453,7 @@ class PythonFileLoader(BaseMigrationLoader):
             context: Optional migration context to pass to functions.
         """
         self.migrations_dir = migrations_dir
-        self.project_root = project_root if project_root is not None else self._find_project_root(migrations_dir)
+        self.project_root = project_root if project_root is not None else find_project_root(migrations_dir)
         self.context = context
         self._module_cache: dict[str, tuple[int, int, types.ModuleType]] = {}
 
@@ -469,7 +469,7 @@ class PythonFileLoader(BaseMigrationLoader):
         Raises:
             MigrationLoadError: If function is missing or execution fails.
         """
-        with self._temporary_project_path():
+        with temporary_project_path(self.project_root):
             module = self._load_module_from_path(path)
 
             upgrade_func = _get_callable_attr(module, "up")
@@ -501,7 +501,7 @@ class PythonFileLoader(BaseMigrationLoader):
             List of SQL statements for downgrade, which may be empty. None when the
             module defines no downgrade function or returns None.
         """
-        with self._temporary_project_path():
+        with temporary_project_path(self.project_root):
             module = self._load_module_from_path(path)
 
             downgrade_func = _get_callable_attr(module, "down")
@@ -557,23 +557,6 @@ class PythonFileLoader(BaseMigrationLoader):
         if isinstance(binding, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return not _is_literal_none_return_ast(binding)
         return True
-
-    def _find_project_root(self, start_path: Path) -> Path:
-        """Find project root by searching upwards for marker files.
-
-        Args:
-            start_path: Directory to start searching from.
-
-        Returns:
-            Path to project root or parent directory.
-        """
-        return find_project_root(start_path)
-
-    @contextmanager
-    def _temporary_project_path(self) -> Generator[None, None, None]:
-        """Temporarily add project root to sys.path for imports."""
-        with temporary_project_path(self.project_root):
-            yield
 
     def _load_module_from_path(self, path: Path) -> Any:
         """Load a Python module from file path.
@@ -811,18 +794,6 @@ def _is_literal_none_return_ast(node: ast.FunctionDef | ast.AsyncFunctionDef) ->
     if len(body) == 1 and isinstance(body[0], ast.Return):
         ret_val = body[0].value
         return ret_val is None or (isinstance(ret_val, ast.Constant) and ret_val.value is None)
-    return False
-
-
-def _is_literal_none_return_function(path: Path, func_name: str) -> bool:
-    """Return True when a top-level function body only returns None."""
-    try:
-        tree = _parse_python_migration_ast(path)
-    except (OSError, SyntaxError):
-        return False
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
-            return _is_literal_none_return_ast(node)
     return False
 
 

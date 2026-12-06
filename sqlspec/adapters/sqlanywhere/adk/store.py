@@ -114,34 +114,6 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
         else:
             params = (session_id, app_name, user_id, to_json(state))
 
-        app_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE {_APP_KEY_WHERE} FOR UPDATE BY LOCK"
-        )
-        app_read_sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE {_APP_KEY_WHERE}"
-        app_update_sql = f"""
-        UPDATE {_table_ref(self._app_state_table)}
-        SET state = ?, update_time = CURRENT UTC TIMESTAMP
-        WHERE {_APP_KEY_WHERE}
-        """
-        app_insert_sql = f"""
-        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
-        VALUES (?, ?, CURRENT UTC TIMESTAMP)
-        """
-
-        user_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._user_state_table)} WHERE {_USER_KEY_WHERE} FOR UPDATE BY LOCK"
-        )
-        user_read_sql = f"SELECT state FROM {_table_ref(self._user_state_table)} WHERE {_USER_KEY_WHERE}"
-        user_update_sql = f"""
-        UPDATE {_table_ref(self._user_state_table)}
-        SET state = ?, update_time = CURRENT UTC TIMESTAMP
-        WHERE {_USER_KEY_WHERE}
-        """
-        user_insert_sql = f"""
-        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (?, ?, ?, CURRENT UTC TIMESTAMP)
-        """
-
         merged_app_state: dict[str, Any] | None = None
         merged_user_state: dict[str, Any] | None = None
         with self._config.provide_connection() as conn, SqlanywhereCursor(conn) as cursor:
@@ -151,33 +123,17 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
                 row = cursor.fetchone()
                 row = _require_created_session_row(row)
 
-                if app_state_delta:
-                    cursor.execute(app_lock_sql, _exact_params(app_name))
-                    app_row = cursor.fetchone()
-                    if app_row is not None:
-                        merged_app_state = {**_json_dict(_row_value(app_row, "state", 0)), **app_state_delta}
-                        cursor.execute(app_update_sql, (to_json(merged_app_state), *_exact_params(app_name)))
-                    else:
-                        merged_app_state = dict(app_state_delta)
-                        cursor.execute(app_insert_sql, (app_name, to_json(merged_app_state)))
-                else:
-                    cursor.execute(app_read_sql, _exact_params(app_name))
-                    app_row = cursor.fetchone()
-                    merged_app_state = _json_dict(_row_value(app_row, "state", 0)) if app_row is not None else None
-
-                if user_state_delta:
-                    cursor.execute(user_lock_sql, _exact_params(app_name, user_id))
-                    user_row = cursor.fetchone()
-                    if user_row is not None:
-                        merged_user_state = {**_json_dict(_row_value(user_row, "state", 0)), **user_state_delta}
-                        cursor.execute(user_update_sql, (to_json(merged_user_state), *_exact_params(app_name, user_id)))
-                    else:
-                        merged_user_state = dict(user_state_delta)
-                        cursor.execute(user_insert_sql, (app_name, user_id, to_json(merged_user_state)))
-                else:
-                    cursor.execute(user_read_sql, _exact_params(app_name, user_id))
-                    user_row = cursor.fetchone()
-                    merged_user_state = _json_dict(_row_value(user_row, "state", 0)) if user_row is not None else None
+                merged_app_state = self._apply_scoped_state(
+                    cursor, self._app_state_table, ("app_name",), (app_name,), app_state_delta, read_when_empty=True
+                )
+                merged_user_state = self._apply_scoped_state(
+                    cursor,
+                    self._user_state_table,
+                    ("app_name", "user_id"),
+                    (app_name, user_id),
+                    user_state_delta,
+                    read_when_empty=True,
+                )
             except Exception:
                 conn.rollback()
                 raise
@@ -311,31 +267,6 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
         FROM {_table_ref(self._session_table)}
         WHERE {_SESSION_KEY_WHERE}
         """
-        app_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE {_APP_KEY_WHERE} FOR UPDATE BY LOCK"
-        )
-        app_update_sql = f"""
-        UPDATE {_table_ref(self._app_state_table)}
-        SET state = ?, update_time = CURRENT UTC TIMESTAMP
-        WHERE {_APP_KEY_WHERE}
-        """
-        app_insert_sql = f"""
-        INSERT INTO {_table_ref(self._app_state_table)} (app_name, state, update_time)
-        VALUES (?, ?, CURRENT UTC TIMESTAMP)
-        """
-        user_lock_sql = (
-            f"SELECT state FROM {_table_ref(self._user_state_table)} WHERE {_USER_KEY_WHERE} FOR UPDATE BY LOCK"
-        )
-        user_update_sql = f"""
-        UPDATE {_table_ref(self._user_state_table)}
-        SET state = ?, update_time = CURRENT UTC TIMESTAMP
-        WHERE {_USER_KEY_WHERE}
-        """
-        user_insert_sql = f"""
-        INSERT INTO {_table_ref(self._user_state_table)} (app_name, user_id, state, update_time)
-        VALUES (?, ?, ?, CURRENT UTC TIMESTAMP)
-        """
-
         merged_app_state: dict[str, Any] | None = None
         merged_user_state: dict[str, Any] | None = None
         with self._config.provide_connection() as conn, SqlanywhereCursor(conn) as cursor:
@@ -346,24 +277,17 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
                 if row is None:
                     _raise_session_not_found(session_id)
                 cursor.execute(_insert_event_sql(self._events_table), _event_insert_params(event_record))
-                if app_state_delta:
-                    cursor.execute(app_lock_sql, _exact_params(app_name))
-                    app_row = cursor.fetchone()
-                    if app_row is not None:
-                        merged_app_state = {**_json_dict(_row_value(app_row, "state", 0)), **app_state_delta}
-                        cursor.execute(app_update_sql, (to_json(merged_app_state), *_exact_params(app_name)))
-                    else:
-                        merged_app_state = dict(app_state_delta)
-                        cursor.execute(app_insert_sql, (app_name, to_json(merged_app_state)))
-                if user_state_delta:
-                    cursor.execute(user_lock_sql, _exact_params(app_name, user_id))
-                    user_row = cursor.fetchone()
-                    if user_row is not None:
-                        merged_user_state = {**_json_dict(_row_value(user_row, "state", 0)), **user_state_delta}
-                        cursor.execute(user_update_sql, (to_json(merged_user_state), *_exact_params(app_name, user_id)))
-                    else:
-                        merged_user_state = dict(user_state_delta)
-                        cursor.execute(user_insert_sql, (app_name, user_id, to_json(merged_user_state)))
+                merged_app_state = self._apply_scoped_state(
+                    cursor, self._app_state_table, ("app_name",), (app_name,), app_state_delta, read_when_empty=False
+                )
+                merged_user_state = self._apply_scoped_state(
+                    cursor,
+                    self._user_state_table,
+                    ("app_name", "user_id"),
+                    (app_name, user_id),
+                    user_state_delta,
+                    read_when_empty=False,
+                )
             except Exception:
                 conn.rollback()
                 raise
@@ -398,22 +322,20 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
 
     def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than ``before``."""
-        sql = f"DELETE FROM {_table_ref(self._events_table)} WHERE timestamp < ?"
-        params: list[Any] = [before]
-        if app_name is not None:
-            sql += f" AND {_exact_key_predicate('app_name')}"
-            params.extend(_exact_params(app_name))
-        try:
-            return self._execute(sql, tuple(params), commit=True)
-        except SqlanywhereError as exc:
-            if _is_sqlanywhere_table_missing(exc):
-                return 0
-            raise
+        return self._delete_before(self._events_table, "timestamp", before, app_name)
 
     def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time is older than ``updated_before``."""
-        sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE update_time < ?"
-        params: list[Any] = [updated_before]
+        return self._delete_before(self._session_table, "update_time", updated_before, app_name)
+
+    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete user state rows whose update_time is older than ``updated_before``."""
+        return self._delete_before(self._user_state_table, "update_time", updated_before, app_name)
+
+    def _delete_before(self, table: str, column: str, cutoff: datetime, app_name: "str | None") -> int:
+        """Delete rows whose ``column`` is older than ``cutoff``; a missing table deletes nothing."""
+        sql = f"DELETE FROM {_table_ref(table)} WHERE {column} < ?"
+        params: list[Any] = [cutoff]
         if app_name is not None:
             sql += f" AND {_exact_key_predicate('app_name')}"
             params.extend(_exact_params(app_name))
@@ -424,19 +346,47 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
                 return 0
             raise
 
-    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete user state rows whose update_time is older than ``updated_before``."""
-        sql = f"DELETE FROM {_table_ref(self._user_state_table)} WHERE update_time < ?"
-        params: list[Any] = [updated_before]
-        if app_name is not None:
-            sql += f" AND {_exact_key_predicate('app_name')}"
-            params.extend(_exact_params(app_name))
-        try:
-            return self._execute(sql, tuple(params), commit=True)
-        except SqlanywhereError as exc:
-            if _is_sqlanywhere_table_missing(exc):
-                return 0
-            raise
+    def _apply_scoped_state(
+        self,
+        cursor: Any,
+        table: str,
+        key_columns: "tuple[str, ...]",
+        key_values: "tuple[str, ...]",
+        delta: "dict[str, Any] | None",
+        *,
+        read_when_empty: bool,
+    ) -> "dict[str, Any] | None":
+        """Merge ``delta`` into one scoped-state row under a FOR UPDATE BY LOCK row lock, or read the row when ``delta`` is empty."""
+        table_ref = _table_ref(table)
+        key_where = _exact_where(*key_columns)
+        key_params = _exact_params(*key_values)
+        read_sql = f"SELECT state FROM {table_ref} WHERE {key_where}"
+        if not delta:
+            if not read_when_empty:
+                return None
+            cursor.execute(read_sql, key_params)
+            row = cursor.fetchone()
+            return _json_dict(_row_value(row, "state", 0)) if row is not None else None
+        insert_columns = ", ".join(key_columns)
+        insert_placeholders = ", ".join(["?"] * (len(key_columns) + 1))
+        update_sql = f"""
+        UPDATE {table_ref}
+        SET state = ?, update_time = CURRENT UTC TIMESTAMP
+        WHERE {key_where}
+        """
+        insert_sql = f"""
+        INSERT INTO {table_ref} ({insert_columns}, state, update_time)
+        VALUES ({insert_placeholders}, CURRENT UTC TIMESTAMP)
+        """
+        cursor.execute(f"SELECT state FROM {table_ref} WHERE {key_where} FOR UPDATE BY LOCK", key_params)
+        row = cursor.fetchone()
+        if row is not None:
+            merged = {**_json_dict(_row_value(row, "state", 0)), **delta}
+            cursor.execute(update_sql, (to_json(merged), *key_params))
+            return merged
+        merged = dict(delta)
+        cursor.execute(insert_sql, (*key_values, to_json(merged)))
+        return merged
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
@@ -506,7 +456,17 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
 
     def _index_specs(self) -> "list[tuple[str, str, str]]":
         """Return ``(index_name, table, columns)`` specs for session and event indexes."""
-        return [*_sessions_index_specs(self._session_table), *_events_index_specs(self._events_table)]
+        _, session_name = split_schema_and_table(self._session_table)
+        _, events_name = split_schema_and_table(self._events_table)
+        return [
+            (f"idx_{session_name}_app_user", self._session_table, "app_name, user_id"),
+            (f"idx_{session_name}_update_time", self._session_table, "update_time DESC"),
+            (f"idx_{events_name}_scope", self._events_table, "app_name, user_id, session_id, timestamp ASC"),
+            (f"idx_{events_name}_session", self._events_table, "session_id, timestamp ASC"),
+            (f"idx_{events_name}_invocation", self._events_table, "invocation_id"),
+            (f"idx_{events_name}_timestamp", self._events_table, "timestamp ASC"),
+            (f"idx_{events_name}_app_timestamp", self._events_table, "app_name, timestamp ASC"),
+        ]
 
     def _schema_targets(self) -> "list[SchemaTarget]":
         """Construct SQL Anywhere SchemaTarget definitions in FK dependency order."""
@@ -521,23 +481,77 @@ class SqlanywhereADKStore(BaseSyncADKStore["SqlanywhereConfig"]):
 
     def _sessions_table_ddl(self) -> str:
         """Return SQL Anywhere DDL for the ADK session table."""
-        return _sessions_table_ddl(self._session_table, JSON_COLUMN_TYPE, self._owner_id_column_ddl)
+        owner_line = f", {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
+        table_ref = _table_ref(self._session_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "id VARCHAR(128) NOT NULL, "
+            "app_name VARCHAR(128) NOT NULL, "
+            f"user_id VARCHAR(128) NOT NULL{owner_line}, "
+            f"state {JSON_COLUMN_TYPE} NOT NULL, "
+            "create_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
+            "update_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._session_table, 'id')} PRIMARY KEY (id)"
+            ");"
+        )
 
     def _events_table_ddl(self) -> str:
         """Return SQL Anywhere DDL for the ADK event table."""
-        return _events_table_ddl(self._events_table, self._session_table, JSON_COLUMN_TYPE)
+        table_ref = _table_ref(self._events_table)
+        session_ref = _table_ref(self._session_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "id VARCHAR(128) NOT NULL, "
+            "app_name VARCHAR(128) NOT NULL, "
+            "user_id VARCHAR(128) NOT NULL, "
+            "session_id VARCHAR(128) NOT NULL, "
+            "invocation_id VARCHAR(256) NOT NULL, "
+            "timestamp TIMESTAMP NOT NULL, "
+            f"event_data {JSON_COLUMN_TYPE} NOT NULL, "
+            "actions LONG BINARY NULL, "
+            "partial BIT NULL, "
+            "turn_complete BIT NULL, "
+            "interrupted BIT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._events_table, 'id')} PRIMARY KEY (id), "
+            f"CONSTRAINT {_constraint_ref('fk', self._events_table, 'session')} FOREIGN KEY (session_id) REFERENCES {session_ref}(id)"
+            ");"
+        )
 
     def _app_states_table_ddl(self) -> str:
         """Return SQL Anywhere DDL for the app-scoped state table."""
-        return _app_states_table_ddl(self._app_state_table, JSON_COLUMN_TYPE)
+        table_ref = _table_ref(self._app_state_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "app_name VARCHAR(128) NOT NULL, "
+            f"state {JSON_COLUMN_TYPE} NOT NULL, "
+            "update_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._app_state_table, 'app_name')} PRIMARY KEY (app_name)"
+            ");"
+        )
 
     def _user_states_table_ddl(self) -> str:
         """Return SQL Anywhere DDL for the user-scoped state table."""
-        return _user_states_table_ddl(self._user_state_table, JSON_COLUMN_TYPE)
+        table_ref = _table_ref(self._user_state_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            "app_name VARCHAR(128) NOT NULL, "
+            "user_id VARCHAR(128) NOT NULL, "
+            f"state {JSON_COLUMN_TYPE} NOT NULL, "
+            "update_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
+            f"CONSTRAINT {_constraint_ref('pk', self._user_state_table, 'app_user')} PRIMARY KEY (app_name, user_id)"
+            ");"
+        )
 
     def _metadata_table_ddl(self) -> str:
         """Return SQL Anywhere DDL for the ADK metadata table."""
-        return _metadata_table_ddl(self._metadata_table)
+        table_ref = _table_ref(self._metadata_table)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            '"key" VARCHAR(128) NOT NULL, '
+            "value VARCHAR(512) NOT NULL, "
+            f'CONSTRAINT {_constraint_ref("pk", self._metadata_table, "key")} PRIMARY KEY ("key")'
+            ");"
+        )
 
     def _drop_app_states_table_sql(self) -> str:
         return f"DROP TABLE IF EXISTS {_table_ref(self._app_state_table)}"
@@ -798,99 +812,6 @@ class SqlanywhereADKMemoryStore(BaseSyncADKMemoryStore["SqlanywhereConfig"]):
             if commit:
                 conn.commit()
             return rowcount
-
-
-def _sessions_table_ddl(table: str, json_column_type: str, owner_id_column_ddl: "str | None") -> str:
-    owner_line = f", {owner_id_column_ddl}" if owner_id_column_ddl else ""
-    table_ref = _table_ref(table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "id VARCHAR(128) NOT NULL, "
-        "app_name VARCHAR(128) NOT NULL, "
-        f"user_id VARCHAR(128) NOT NULL{owner_line}, "
-        f"state {json_column_type} NOT NULL, "
-        "create_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
-        "update_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'id')} PRIMARY KEY (id)"
-        ");"
-    )
-
-
-def _sessions_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_app_user", table, "app_name, user_id"),
-        (f"idx_{table_name}_update_time", table, "update_time DESC"),
-    ]
-
-
-def _events_table_ddl(table: str, session_table: str, json_column_type: str) -> str:
-    table_ref = _table_ref(table)
-    session_ref = _table_ref(session_table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "id VARCHAR(128) NOT NULL, "
-        "app_name VARCHAR(128) NOT NULL, "
-        "user_id VARCHAR(128) NOT NULL, "
-        "session_id VARCHAR(128) NOT NULL, "
-        "invocation_id VARCHAR(256) NOT NULL, "
-        "timestamp TIMESTAMP NOT NULL, "
-        f"event_data {json_column_type} NOT NULL, "
-        "actions LONG BINARY NULL, "
-        "partial BIT NULL, "
-        "turn_complete BIT NULL, "
-        "interrupted BIT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'id')} PRIMARY KEY (id), "
-        f"CONSTRAINT {_constraint_ref('fk', table, 'session')} FOREIGN KEY (session_id) REFERENCES {session_ref}(id)"
-        ");"
-    )
-
-
-def _events_index_specs(table: str) -> "list[tuple[str, str, str]]":
-    _, table_name = split_schema_and_table(table)
-    return [
-        (f"idx_{table_name}_scope", table, "app_name, user_id, session_id, timestamp ASC"),
-        (f"idx_{table_name}_session", table, "session_id, timestamp ASC"),
-        (f"idx_{table_name}_invocation", table, "invocation_id"),
-        (f"idx_{table_name}_timestamp", table, "timestamp ASC"),
-        (f"idx_{table_name}_app_timestamp", table, "app_name, timestamp ASC"),
-    ]
-
-
-def _app_states_table_ddl(table: str, json_column_type: str) -> str:
-    table_ref = _table_ref(table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "app_name VARCHAR(128) NOT NULL, "
-        f"state {json_column_type} NOT NULL, "
-        "update_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'app_name')} PRIMARY KEY (app_name)"
-        ");"
-    )
-
-
-def _user_states_table_ddl(table: str, json_column_type: str) -> str:
-    table_ref = _table_ref(table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        "app_name VARCHAR(128) NOT NULL, "
-        "user_id VARCHAR(128) NOT NULL, "
-        f"state {json_column_type} NOT NULL, "
-        "update_time TIMESTAMP DEFAULT CURRENT UTC TIMESTAMP NOT NULL, "
-        f"CONSTRAINT {_constraint_ref('pk', table, 'app_user')} PRIMARY KEY (app_name, user_id)"
-        ");"
-    )
-
-
-def _metadata_table_ddl(table: str) -> str:
-    table_ref = _table_ref(table)
-    return (
-        f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-        '"key" VARCHAR(128) NOT NULL, '
-        "value VARCHAR(512) NOT NULL, "
-        f'CONSTRAINT {_constraint_ref("pk", table, "key")} PRIMARY KEY ("key")'
-        ");"
-    )
 
 
 def _create_index_sql(table: str, index_name: str, columns: str) -> str:

@@ -738,13 +738,11 @@ def memory_session_delete_statements(
     table: str, session_id: str, app_name: str, user_id: str
 ) -> tuple[str, str, tuple[Any, ...]]:
     """Return count and delete statements removing memory rows for a session."""
-    clauses = ["session_id = ?", "app_name = ?", "user_id = ?"]
-    params: list[Any] = [session_id, app_name, user_id]
-    where_sql = " AND ".join(clauses)
+    where_sql = "session_id = ? AND app_name = ? AND user_id = ?"
     return (
         f"SELECT COUNT(*) AS row_count FROM {table} WHERE {where_sql}",
         f"DELETE FROM {table} WHERE {where_sql}",
-        tuple(params),
+        (session_id, app_name, user_id),
     )
 
 

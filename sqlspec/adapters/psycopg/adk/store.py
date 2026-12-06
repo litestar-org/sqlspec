@@ -50,9 +50,9 @@ logger = get_logger("sqlspec.adapters.psycopg.adk.store")
 _SIMPLE_LOWER_IDENTIFIER: Final[re.Pattern[str]] = re.compile(r"\A[a-z_][a-z0-9_]*\Z")
 
 
-_ADK_SESSIONS_TABLE_DDL_TEMPLATE = ",\n            {0}"
+_OWNER_ID_COLUMN_LINE_TEMPLATE = ",\n            {0}"
 
-_ADK_SESSIONS_TABLE_DDL_TEMPLATE_2 = (
+_ADK_SESSIONS_TABLE_DDL_TEMPLATE = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) PRIMARY KEY,\n"
@@ -116,7 +116,7 @@ _ADK_METADATA_TABLE_DDL_TEMPLATE = (
 )
 
 
-_ADK_MEMORY_TABLE_DDL_TEMPLATE_2 = (
+_ADK_MEMORY_TABLE_DDL_TEMPLATE = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) PRIMARY KEY,\n"
@@ -550,33 +550,8 @@ class PsycopgAsyncADKStore(BaseAsyncADKStore["PsycopgAsyncConfig"]):
         if limit == 0:
             return []
 
-        where_clauses = [pg_sql.SQL("s.app_name = %s"), pg_sql.SQL("s.user_id = %s"), pg_sql.SQL("s.id = %s")]
-        params: list[Any] = [app_name, user_id, session_id]
-
-        if after_timestamp is not None:
-            where_clauses.append(pg_sql.SQL("e.timestamp > %s"))
-            params.append(after_timestamp)
-
-        where_clause = pg_sql.SQL(" AND ").join(where_clauses)
-        if limit is not None:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp DESC, e.id DESC LIMIT %s")
-            params.append(limit)
-        else:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp ASC, e.id ASC")
-
-        query = pg_sql.SQL(
-            """
-        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
-        FROM {events_table} e
-        JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-        WHERE {where_clause}
-        {order_clause}
-        """
-        ).format(
-            events_table=_build_table_identifier(self._events_table),
-            session_table=_build_table_identifier(self._session_table),
-            where_clause=where_clause,
-            order_clause=order_clause,
+        query, params = _events_query(
+            self._events_table, self._session_table, app_name, user_id, session_id, after_timestamp, limit
         )
 
         try:
@@ -859,10 +834,10 @@ class PsycopgAsyncADKStore(BaseAsyncADKStore["PsycopgAsyncConfig"]):
     async def _sessions_table_ddl(self) -> str:
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
 
         indexes_sql = "\n        ".join(_postgres_session_index_statements(self._session_table))
-        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE_2.format(
+        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(
             _format_ddl_identifier(self._session_table),
             owner_id_line,
             build_postgres_storage_params_sql(_adk_config(self._config), default_fillfactor=80, section="adk"),
@@ -1133,7 +1108,49 @@ class PsycopgSyncADKStore(BaseSyncADKStore["PsycopgSyncConfig"]):
 
     def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session."""
-        self._insert_event(event_record)
+        session_id = event_record["session_id"]
+        app_name = event_record["app_name"]
+        user_id = event_record["user_id"]
+        insert_query = pg_sql.SQL("""
+        INSERT INTO {events_table} (
+            id, app_name, user_id, session_id, invocation_id, timestamp, event_data
+        )
+        SELECT %s, %s, %s, %s, %s, %s, %s
+        WHERE EXISTS (
+            SELECT 1 FROM {session_table}
+            WHERE id = %s AND app_name = %s AND user_id = %s
+        )
+        """).format(
+            events_table=_build_table_identifier(self._events_table),
+            session_table=_build_table_identifier(self._session_table),
+        )
+
+        event_data_value = event_record["event_data"]
+        jsonb_value = Jsonb(event_data_value) if isinstance(event_data_value, dict) else event_data_value
+
+        with self._config.provide_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                insert_query,
+                (
+                    event_record["id"],
+                    app_name,
+                    user_id,
+                    session_id,
+                    event_record["invocation_id"],
+                    event_record["timestamp"],
+                    jsonb_value,
+                    session_id,
+                    app_name,
+                    user_id,
+                ),
+            )
+            if not cur.rowcount or cur.rowcount <= 0:
+                rollback = getattr(conn, "rollback", None)
+                if callable(rollback):
+                    rollback()
+                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
+                raise ValueError(msg)
+            conn.commit()
 
     def append_event_and_update_state(
         self,
@@ -1235,33 +1252,8 @@ class PsycopgSyncADKStore(BaseSyncADKStore["PsycopgSyncConfig"]):
         if limit == 0:
             return []
 
-        where_clauses = [pg_sql.SQL("s.app_name = %s"), pg_sql.SQL("s.user_id = %s"), pg_sql.SQL("s.id = %s")]
-        params: list[Any] = [app_name, user_id, session_id]
-
-        if after_timestamp is not None:
-            where_clauses.append(pg_sql.SQL("e.timestamp > %s"))
-            params.append(after_timestamp)
-
-        where_clause = pg_sql.SQL(" AND ").join(where_clauses)
-        if limit is not None:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp DESC, e.id DESC LIMIT %s")
-            params.append(limit)
-        else:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp ASC, e.id ASC")
-
-        query = pg_sql.SQL(
-            """
-        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
-        FROM {events_table} e
-        JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-        WHERE {where_clause}
-        {order_clause}
-        """
-        ).format(
-            events_table=_build_table_identifier(self._events_table),
-            session_table=_build_table_identifier(self._session_table),
-            where_clause=where_clause,
-            order_clause=order_clause,
+        query, params = _events_query(
+            self._events_table, self._session_table, app_name, user_id, session_id, after_timestamp, limit
         )
 
         try:
@@ -1548,10 +1540,10 @@ class PsycopgSyncADKStore(BaseSyncADKStore["PsycopgSyncConfig"]):
     def _sessions_table_ddl(self) -> str:
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
 
         indexes_sql = "\n        ".join(_postgres_session_index_statements(self._session_table))
-        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE_2.format(
+        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(
             _format_ddl_identifier(self._session_table),
             owner_id_line,
             build_postgres_storage_params_sql(_adk_config(self._config), default_fillfactor=80, section="adk"),
@@ -1605,51 +1597,6 @@ class PsycopgSyncADKStore(BaseSyncADKStore["PsycopgSyncConfig"]):
             f"DROP TABLE IF EXISTS {_format_ddl_identifier(self._events_table)}",
             f"DROP TABLE IF EXISTS {_format_ddl_identifier(self._session_table)}",
         ]
-
-    def _insert_event(self, event_record: StoredEvent) -> None:
-        session_id = event_record["session_id"]
-        app_name = event_record["app_name"]
-        user_id = event_record["user_id"]
-        insert_query = pg_sql.SQL("""
-        INSERT INTO {events_table} (
-            id, app_name, user_id, session_id, invocation_id, timestamp, event_data
-        )
-        SELECT %s, %s, %s, %s, %s, %s, %s
-        WHERE EXISTS (
-            SELECT 1 FROM {session_table}
-            WHERE id = %s AND app_name = %s AND user_id = %s
-        )
-        """).format(
-            events_table=_build_table_identifier(self._events_table),
-            session_table=_build_table_identifier(self._session_table),
-        )
-
-        event_data_value = event_record["event_data"]
-        jsonb_value = Jsonb(event_data_value) if isinstance(event_data_value, dict) else event_data_value
-
-        with self._config.provide_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                insert_query,
-                (
-                    event_record["id"],
-                    app_name,
-                    user_id,
-                    session_id,
-                    event_record["invocation_id"],
-                    event_record["timestamp"],
-                    jsonb_value,
-                    session_id,
-                    app_name,
-                    user_id,
-                ),
-            )
-            if not cur.rowcount or cur.rowcount <= 0:
-                rollback = getattr(conn, "rollback", None)
-                if callable(rollback):
-                    rollback()
-                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
-                raise ValueError(msg)
-            conn.commit()
 
 
 class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
@@ -1731,30 +1678,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
             return 0
 
         inserted_count = 0
-        if self._owner_id_column_name:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                {owner_id_col}, timestamp, embedding, content_json, content_text,
-                metadata_json, inserted_at
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::float8[]::vector, %s, %s, %s, %s
-            )
-            ON CONFLICT DO NOTHING
-            """).format(
-                table=_build_table_identifier(self._memory_table),
-                owner_id_col=pg_sql.Identifier(self._owner_id_column_name),
-            )
-        else:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, embedding, content_json, content_text, metadata_json, inserted_at
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s::float8[]::vector, %s, %s, %s, %s
-            )
-            ON CONFLICT DO NOTHING
-            """).format(table=_build_table_identifier(self._memory_table))
+        query = _memory_insert_query(self._memory_table, self._owner_id_column_name)
 
         async with self._config.provide_connection() as conn, conn.cursor() as cur:
             for entry in entries:
@@ -1867,7 +1791,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
         """Get PostgreSQL CREATE TABLE SQL for memory entries."""
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
 
         indexes_sql = "\n        ".join(
             _postgres_memory_index_statements(
@@ -1880,7 +1804,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
             )
         )
 
-        return _ADK_MEMORY_TABLE_DDL_TEMPLATE_2.format(
+        return _ADK_MEMORY_TABLE_DDL_TEMPLATE.format(
             _format_ddl_identifier(self._memory_table), owner_id_line, self._vector_dimensions, indexes_sql
         )
 
@@ -1899,33 +1823,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        candidate_limit = max(limit * 2, 50)
-        sql = pg_sql.SQL(
-            """
-            WITH vector_matches AS (
-                SELECT id, RANK() OVER (ORDER BY embedding <=> %s::float8[]::vector) AS rank_vec
-                FROM {table}
-                WHERE {where_scope} AND embedding IS NOT NULL
-                LIMIT %s
-            ),
-            text_matches AS (
-                SELECT id, RANK() OVER (ORDER BY content_text <@> %s) AS rank_txt
-                FROM {table}
-                WHERE {where_scope}
-                LIMIT %s
-            )
-            SELECT m.*, (COALESCE(1.0 / (60 + v.rank_vec), 0.0) + COALESCE(1.0 / (60 + t.rank_txt), 0.0)) AS rrf_score
-            FROM {table} m
-            LEFT JOIN vector_matches v ON m.id = v.id
-            LEFT JOIN text_matches t ON m.id = t.id
-            WHERE v.id IS NOT NULL OR t.id IS NOT NULL
-            ORDER BY rrf_score DESC, m.timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        embedding_param = [float(v) for v in embedding]
-        params = (embedding_param, *scope_params, candidate_limit, query, *scope_params, candidate_limit, limit)
+        sql, params = _memory_hybrid_query(self._memory_table, query, app_name, user_id, limit, scope_filter, embedding)
         async with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             self._config._ensure_pg_textsearch_available()
             await cur.execute(sql, params)
@@ -1942,17 +1840,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        sql = pg_sql.SQL(
-            """
-            SELECT * FROM {table}
-            WHERE {where_scope} AND embedding IS NOT NULL
-            ORDER BY embedding <=> %s::float8[]::vector ASC, timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        embedding_param = [float(v) for v in embedding]
-        params = (*scope_params, embedding_param, limit)
+        sql, params = _memory_vector_query(self._memory_table, app_name, user_id, limit, scope_filter, embedding)
         async with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, params)
             rows = await cur.fetchall()
@@ -1968,20 +1856,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        sql = pg_sql.SQL(
-            """
-            SELECT id, session_id, app_name, user_id, scope, event_id, author,
-             timestamp, content_json, content_text, metadata_json, inserted_at, embedding,
-             ts_rank(to_tsvector('english', content_text), plainto_tsquery('english', %s)) as rank
-            FROM {table}
-            WHERE {where_scope}
-             AND to_tsvector('english', content_text) @@ plainto_tsquery('english', %s)
-            ORDER BY rank DESC, timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        params = (query, *scope_params, query, limit)
+        sql, params = _memory_fts_query(self._memory_table, query, app_name, user_id, limit, scope_filter)
         async with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, params)
             rows = await cur.fetchall()
@@ -1997,20 +1872,7 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        sql = pg_sql.SQL(
-            """
-            SELECT id, session_id, app_name, user_id, scope, event_id, author,
-             timestamp, content_json, content_text, metadata_json, inserted_at, embedding
-            FROM {table}
-            WHERE {where_scope}
-             AND content_text ILIKE %s
-            ORDER BY timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        pattern = f"%{query}%"
-        params = (*scope_params, pattern, limit)
+        sql, params = _memory_simple_query(self._memory_table, query, app_name, user_id, limit, scope_filter)
         async with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, params)
             rows = await cur.fetchall()
@@ -2097,30 +1959,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
             return 0
 
         inserted_count = 0
-        if self._owner_id_column_name:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                {owner_id_col}, timestamp, embedding, content_json, content_text,
-                metadata_json, inserted_at
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::float8[]::vector, %s, %s, %s, %s
-            )
-            ON CONFLICT DO NOTHING
-            """).format(
-                table=_build_table_identifier(self._memory_table),
-                owner_id_col=pg_sql.Identifier(self._owner_id_column_name),
-            )
-        else:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, embedding, content_json, content_text, metadata_json, inserted_at
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s::float8[]::vector, %s, %s, %s, %s
-            )
-            ON CONFLICT DO NOTHING
-            """).format(table=_build_table_identifier(self._memory_table))
+        query = _memory_insert_query(self._memory_table, self._owner_id_column_name)
 
         with self._config.provide_connection() as conn, conn.cursor() as cur:
             for entry in entries:
@@ -2229,7 +2068,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
         """Get PostgreSQL CREATE TABLE SQL for memory entries."""
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
 
         indexes_sql = "\n        ".join(
             _postgres_memory_index_statements(
@@ -2242,7 +2081,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
             )
         )
 
-        return _ADK_MEMORY_TABLE_DDL_TEMPLATE_2.format(
+        return _ADK_MEMORY_TABLE_DDL_TEMPLATE.format(
             _format_ddl_identifier(self._memory_table), owner_id_line, self._vector_dimensions, indexes_sql
         )
 
@@ -2261,33 +2100,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        candidate_limit = max(limit * 2, 50)
-        sql = pg_sql.SQL(
-            """
-            WITH vector_matches AS (
-                SELECT id, RANK() OVER (ORDER BY embedding <=> %s::float8[]::vector) AS rank_vec
-                FROM {table}
-                WHERE {where_scope} AND embedding IS NOT NULL
-                LIMIT %s
-            ),
-            text_matches AS (
-                SELECT id, RANK() OVER (ORDER BY content_text <@> %s) AS rank_txt
-                FROM {table}
-                WHERE {where_scope}
-                LIMIT %s
-            )
-            SELECT m.*, (COALESCE(1.0 / (60 + v.rank_vec), 0.0) + COALESCE(1.0 / (60 + t.rank_txt), 0.0)) AS rrf_score
-            FROM {table} m
-            LEFT JOIN vector_matches v ON m.id = v.id
-            LEFT JOIN text_matches t ON m.id = t.id
-            WHERE v.id IS NOT NULL OR t.id IS NOT NULL
-            ORDER BY rrf_score DESC, m.timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        embedding_param = [float(v) for v in embedding]
-        params = (embedding_param, *scope_params, candidate_limit, query, *scope_params, candidate_limit, limit)
+        sql, params = _memory_hybrid_query(self._memory_table, query, app_name, user_id, limit, scope_filter, embedding)
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             self._config._ensure_pg_textsearch_available()
             cur.execute(sql, params)
@@ -2304,17 +2117,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        sql = pg_sql.SQL(
-            """
-            SELECT * FROM {table}
-            WHERE {where_scope} AND embedding IS NOT NULL
-            ORDER BY embedding <=> %s::float8[]::vector ASC, timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        embedding_param = [float(v) for v in embedding]
-        params = (*scope_params, embedding_param, limit)
+        sql, params = _memory_vector_query(self._memory_table, app_name, user_id, limit, scope_filter, embedding)
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -2330,20 +2133,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        sql = pg_sql.SQL(
-            """
-            SELECT id, session_id, app_name, user_id, scope, event_id, author,
-             timestamp, content_json, content_text, metadata_json, inserted_at, embedding,
-             ts_rank(to_tsvector('english', content_text), plainto_tsquery('english', %s)) as rank
-            FROM {table}
-            WHERE {where_scope}
-             AND to_tsvector('english', content_text) @@ plainto_tsquery('english', %s)
-            ORDER BY rank DESC, timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        params = (query, *scope_params, query, limit)
+        sql, params = _memory_fts_query(self._memory_table, query, app_name, user_id, limit, scope_filter)
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -2359,20 +2149,7 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
-        sql = pg_sql.SQL(
-            """
-            SELECT id, session_id, app_name, user_id, scope, event_id, author,
-             timestamp, content_json, content_text, metadata_json, inserted_at, embedding
-            FROM {table}
-            WHERE {where_scope}
-             AND content_text ILIKE %s
-            ORDER BY timestamp DESC
-            LIMIT %s
-            """
-        ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        pattern = f"%{query}%"
-        params = (*scope_params, pattern, limit)
+        sql, params = _memory_simple_query(self._memory_table, query, app_name, user_id, limit, scope_filter)
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -2759,3 +2536,176 @@ def _session_list_query(
         page=page_clause,
     )
     return query, tuple(params)
+
+
+def _events_query(
+    events_table: str,
+    session_table: str,
+    app_name: str,
+    user_id: str,
+    session_id: str,
+    after_timestamp: "datetime | None",
+    limit: "int | None",
+) -> "tuple[pg_sql.Composed, list[Any]]":
+    """Build the session-scoped event SELECT; a limit selects the newest rows in descending order."""
+    where_clauses = [pg_sql.SQL("s.app_name = %s"), pg_sql.SQL("s.user_id = %s"), pg_sql.SQL("s.id = %s")]
+    params: list[Any] = [app_name, user_id, session_id]
+
+    if after_timestamp is not None:
+        where_clauses.append(pg_sql.SQL("e.timestamp > %s"))
+        params.append(after_timestamp)
+
+    where_clause = pg_sql.SQL(" AND ").join(where_clauses)
+    if limit is not None:
+        order_clause = pg_sql.SQL("ORDER BY e.timestamp DESC, e.id DESC LIMIT %s")
+        params.append(limit)
+    else:
+        order_clause = pg_sql.SQL("ORDER BY e.timestamp ASC, e.id ASC")
+
+    query = pg_sql.SQL(
+        """
+        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
+        FROM {events_table} e
+        JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
+        WHERE {where_clause}
+        {order_clause}
+        """
+    ).format(
+        events_table=_build_table_identifier(events_table),
+        session_table=_build_table_identifier(session_table),
+        where_clause=where_clause,
+        order_clause=order_clause,
+    )
+    return query, params
+
+
+def _memory_insert_query(table: str, owner_id_column_name: "str | None") -> pg_sql.Composed:
+    """Build the single-row memory INSERT, with the owner column when one is configured."""
+    if owner_id_column_name:
+        query = pg_sql.SQL("""
+            INSERT INTO {table} (
+                id, session_id, app_name, user_id, scope, event_id, author,
+                {owner_id_col}, timestamp, embedding, content_json, content_text,
+                metadata_json, inserted_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::float8[]::vector, %s, %s, %s, %s
+            )
+            ON CONFLICT DO NOTHING
+            """).format(table=_build_table_identifier(table), owner_id_col=pg_sql.Identifier(owner_id_column_name))
+    else:
+        query = pg_sql.SQL("""
+            INSERT INTO {table} (
+                id, session_id, app_name, user_id, scope, event_id, author,
+                timestamp, embedding, content_json, content_text, metadata_json, inserted_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s::float8[]::vector, %s, %s, %s, %s
+            )
+            ON CONFLICT DO NOTHING
+            """).format(table=_build_table_identifier(table))
+    return query
+
+
+def _memory_hybrid_query(
+    table: str,
+    query: str,
+    app_name: str,
+    user_id: str,
+    limit: int,
+    scope_filter: Literal["all", "user", "app"],
+    embedding: "Sequence[float]",
+) -> "tuple[pg_sql.Composed, tuple[Any, ...]]":
+    """Build the reciprocal-rank-fusion search over vector distance and BM25 text rank."""
+    where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
+    candidate_limit = max(limit * 2, 50)
+    sql = pg_sql.SQL(
+        """
+            WITH vector_matches AS (
+                SELECT id, RANK() OVER (ORDER BY embedding <=> %s::float8[]::vector) AS rank_vec
+                FROM {table}
+                WHERE {where_scope} AND embedding IS NOT NULL
+                LIMIT %s
+            ),
+            text_matches AS (
+                SELECT id, RANK() OVER (ORDER BY content_text <@> %s) AS rank_txt
+                FROM {table}
+                WHERE {where_scope}
+                LIMIT %s
+            )
+            SELECT m.*, (COALESCE(1.0 / (60 + v.rank_vec), 0.0) + COALESCE(1.0 / (60 + t.rank_txt), 0.0)) AS rrf_score
+            FROM {table} m
+            LEFT JOIN vector_matches v ON m.id = v.id
+            LEFT JOIN text_matches t ON m.id = t.id
+            WHERE v.id IS NOT NULL OR t.id IS NOT NULL
+            ORDER BY rrf_score DESC, m.timestamp DESC
+            LIMIT %s
+            """
+    ).format(table=_build_table_identifier(table), where_scope=where_scope)
+    embedding_param = [float(v) for v in embedding]
+    params = (embedding_param, *scope_params, candidate_limit, query, *scope_params, candidate_limit, limit)
+    return sql, params
+
+
+def _memory_vector_query(
+    table: str,
+    app_name: str,
+    user_id: str,
+    limit: int,
+    scope_filter: Literal["all", "user", "app"],
+    embedding: "Sequence[float]",
+) -> "tuple[pg_sql.Composed, tuple[Any, ...]]":
+    """Build the cosine-distance vector search."""
+    where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
+    sql = pg_sql.SQL(
+        """
+            SELECT * FROM {table}
+            WHERE {where_scope} AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s::float8[]::vector ASC, timestamp DESC
+            LIMIT %s
+            """
+    ).format(table=_build_table_identifier(table), where_scope=where_scope)
+    embedding_param = [float(v) for v in embedding]
+    params = (*scope_params, embedding_param, limit)
+    return sql, params
+
+
+def _memory_fts_query(
+    table: str, query: str, app_name: str, user_id: str, limit: int, scope_filter: Literal["all", "user", "app"]
+) -> "tuple[pg_sql.Composed, tuple[Any, ...]]":
+    """Build the ``ts_rank`` full-text search."""
+    where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
+    sql = pg_sql.SQL(
+        """
+            SELECT id, session_id, app_name, user_id, scope, event_id, author,
+             timestamp, content_json, content_text, metadata_json, inserted_at, embedding,
+             ts_rank(to_tsvector('english', content_text), plainto_tsquery('english', %s)) as rank
+            FROM {table}
+            WHERE {where_scope}
+             AND to_tsvector('english', content_text) @@ plainto_tsquery('english', %s)
+            ORDER BY rank DESC, timestamp DESC
+            LIMIT %s
+            """
+    ).format(table=_build_table_identifier(table), where_scope=where_scope)
+    params = (query, *scope_params, query, limit)
+    return sql, params
+
+
+def _memory_simple_query(
+    table: str, query: str, app_name: str, user_id: str, limit: int, scope_filter: Literal["all", "user", "app"]
+) -> "tuple[pg_sql.Composed, tuple[Any, ...]]":
+    """Build the ``ILIKE`` substring search."""
+    where_scope, scope_params = _build_psycopg_scope_where(app_name, user_id, scope_filter)
+    sql = pg_sql.SQL(
+        """
+            SELECT id, session_id, app_name, user_id, scope, event_id, author,
+             timestamp, content_json, content_text, metadata_json, inserted_at, embedding
+            FROM {table}
+            WHERE {where_scope}
+             AND content_text ILIKE %s
+            ORDER BY timestamp DESC
+            LIMIT %s
+            """
+    ).format(table=_build_table_identifier(table), where_scope=where_scope)
+    escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped_query}%"
+    params = (*scope_params, pattern, limit)
+    return sql, params

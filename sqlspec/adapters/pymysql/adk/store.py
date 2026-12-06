@@ -87,7 +87,12 @@ class PyMysqlADKStore(BaseSyncADKStore["PyMysqlConfig"]):
             self.reconcile_schema()
             return
 
-        _create_tables(self)
+        with self._config.provide_session() as driver:
+            driver.execute_script(self._sessions_table_ddl())
+            driver.execute_script(self._events_table_ddl())
+            driver.execute_script(self._app_states_table_ddl())
+            driver.execute_script(self._user_states_table_ddl())
+            driver.execute_script(self._metadata_table_ddl())
         self.reconcile_schema(assume_existing=True)
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
@@ -178,13 +183,37 @@ class PyMysqlADKStore(BaseSyncADKStore["PyMysqlConfig"]):
         offset: "int | None" = None,
     ) -> "list[StoredSession]":
         """List sessions for an app."""
-        return _list_sessions(
-            self, app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset, read=True
+        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
+        if page_limit == 0:
+            return []
+
+        sql, params = _session_list_query(
+            self._session_table, app_name, user_id, column, direction, page_limit, page_offset
         )
+
+        try:
+            with self._provide_replica_connection(primary=False) as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, params)
+                    rows = cursor.fetchall()
+                finally:
+                    cursor.close()
+            records = [_session_record_from_row(row, deserializer=self._json_deserializer) for row in rows]
+            return [
+                record
+                for record in records
+                if record["app_name"] == app_name and (user_id is None or record["user_id"] == user_id)
+            ]
+        except PyMysqlMySQLError as exc:
+            if _is_table_missing(exc):
+                return []
+            raise
 
     def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete session and associated events."""
-        _delete_session(self, app_name, user_id, session_id)
+        sql = f"DELETE FROM {_table_ref(self._session_table)} WHERE app_name = %s AND user_id = %s AND id = %s"
+        _execute_commit(self, sql, (app_name, user_id, session_id))
 
     def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session."""
@@ -226,39 +255,83 @@ class PyMysqlADKStore(BaseSyncADKStore["PyMysqlConfig"]):
 
     def delete_expired_events(self, before: "datetime", app_name: "str | None" = None) -> int:
         """Delete events older than the given timestamp."""
-        return _delete_expired_events(self, before, app_name)
+        return _delete_before(self, self._events_table, "timestamp", before, app_name)
 
     def delete_idle_sessions(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time predates the threshold."""
-        return _delete_idle_sessions(self, updated_before, app_name)
+        return _delete_before(self, self._session_table, "update_time", updated_before, app_name)
 
     def delete_idle_user_states(self, updated_before: "datetime", app_name: "str | None" = None) -> int:
         """Delete user state rows whose update_time predates the threshold."""
-        return _delete_idle_user_states(self, updated_before, app_name)
+        return _delete_before(self, self._user_state_table, "update_time", updated_before, app_name)
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state for an application."""
-        return _get_app_state(self, app_name)
+        sql = f"SELECT state FROM {_table_ref(self._app_state_table)} WHERE app_name = %s"
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, (app_name,))
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+            return _json_dict(row[0], deserializer=self._json_deserializer) if row is not None else None
+        except PyMysqlMySQLError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
         """Return user-scoped state for an application user."""
-        return _get_user_state(self, app_name, user_id)
+        sql = (
+            f"SELECT app_name, user_id, state FROM {_table_ref(self._user_state_table)} "
+            "WHERE app_name = %s AND user_id = %s"
+        )
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, (app_name, user_id))
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+            return _user_state_from_row(row, app_name, user_id, deserializer=self._json_deserializer)
+        except PyMysqlMySQLError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state for an application."""
-        _upsert_app_state(self, app_name, state)
+        _execute_commit(self, _upsert_app_state_sql(self._app_state_table), (app_name, self._json_serializer(state)))
 
     def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state for an application user."""
-        _upsert_user_state(self, app_name, user_id, state)
+        _execute_commit(
+            self, _upsert_user_state_sql(self._user_state_table), (app_name, user_id, self._json_serializer(state))
+        )
 
     def get_metadata(self, key: str) -> "str | None":
         """Return a value from the ADK internal metadata table."""
-        return _metadata(self, key)
+        sql = f"SELECT value FROM {_table_ref(self._metadata_table)} WHERE `key` = %s"
+        try:
+            with self._config.provide_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, (key,))
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+            return str(row[0]) if row is not None else None
+        except PyMysqlMySQLError as exc:
+            if _is_table_missing(exc):
+                return None
+            raise
 
     def set_metadata(self, key: str, value: str) -> None:
         """Set a value in the ADK internal metadata table."""
-        _set_metadata(self, key, value)
+        _execute_commit(self, _upsert_metadata_sql(self._metadata_table), (key, value))
 
     def _sessions_table_ddl(self) -> str:
         """Get MySQL CREATE TABLE SQL for sessions."""
@@ -331,9 +404,11 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
             self.reconcile_schema()
             return
 
-        self._create_tables()
-        if self._enabled:
-            self.reconcile_schema(assume_existing=True)
+        if not self._enabled:
+            return
+        with self._config.provide_session() as driver:
+            driver.execute_script(self._memory_table_ddl())
+        self.reconcile_schema(assume_existing=True)
 
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """Reconcile legacy memory identity collations and missing ordinary/FULLTEXT indexes."""
@@ -371,11 +446,30 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
 
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries for a specific session, owned by an app and user."""
-        return self._delete_entries_by_session(session_id, app_name, user_id)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE session_id = %s AND app_name = %s AND user_id = %s"
+        return _execute_delete(self._config, sql, (session_id, app_name, user_id))
 
     def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
         """Delete memory entries older than specified days."""
-        return self._delete_entries_older_than(days, app_name, scope)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        clauses = ["inserted_at < (UTC_TIMESTAMP(6) - INTERVAL %s DAY)"]
+        params: list[Any] = [days]
+        if app_name is not None:
+            clauses.append("app_name = %s")
+            params.append(app_name)
+        if scope is not None:
+            clauses.append("scope = %s")
+            params.append(scope)
+        where_sql = " AND ".join(clauses)
+        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {where_sql}"
+        return _execute_delete(self._config, sql, tuple(params))
 
     def _memory_table_ddl(self) -> str:
         adk_config = _adk_config(self._config)
@@ -405,7 +499,7 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
             author VARCHAR(256){owner_id_line},
             timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             content_json JSON NOT NULL,
-            content_text TEXT NOT NULL,
+            content_text LONGTEXT NOT NULL,
             metadata_json JSON,
             inserted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             UNIQUE KEY {unique_key_name} (app_name, user_id, event_id),
@@ -415,13 +509,6 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
 
     def _drop_memory_table_sql(self) -> "list[str]":
         return [f"DROP TABLE IF EXISTS {_table_ref(self._memory_table)}"]
-
-    def _create_tables(self) -> None:
-        if not self._enabled:
-            return
-
-        with self._config.provide_session() as driver:
-            driver.execute_script(self._memory_table_ddl())
 
     def _insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
         if not self._enabled:
@@ -448,48 +535,30 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
 
+        owner_params: tuple[Any, ...] = (owner_id,) if self._owner_id_column_name else ()
         with self._config.provide_connection() as conn:
             if hasattr(conn, "begin"):
                 conn.begin()
             cursor = conn.cursor()
             try:
                 for entry in entries:
-                    params: tuple[Any, ...]
-                    if self._owner_id_column_name:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            owner_id,
-                            entry["timestamp"],
-                            self._json_serializer(entry["content_json"]),
-                            entry["content_text"],
-                            self._json_serializer(entry["metadata_json"])
-                            if entry.get("metadata_json") is not None
-                            else None,
-                            entry["inserted_at"],
-                        )
-                    else:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            entry["timestamp"],
-                            self._json_serializer(entry["content_json"]),
-                            entry["content_text"],
-                            self._json_serializer(entry["metadata_json"])
-                            if entry.get("metadata_json") is not None
-                            else None,
-                            entry["inserted_at"],
-                        )
+                    params: tuple[Any, ...] = (
+                        entry["id"],
+                        entry["session_id"],
+                        entry["app_name"],
+                        entry["user_id"],
+                        entry.get("scope", "user"),
+                        entry["event_id"],
+                        entry.get("author"),
+                        *owner_params,
+                        entry["timestamp"],
+                        self._json_serializer(entry["content_json"]),
+                        entry["content_text"],
+                        self._json_serializer(entry["metadata_json"])
+                        if entry.get("metadata_json") is not None
+                        else None,
+                        entry["inserted_at"],
+                    )
                     cursor.execute(sql, params)
                     inserted_count += cursor.rowcount
             except Exception:
@@ -530,13 +599,14 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
             """
             params = (*scope_params, query, limit_value)
         else:
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             sql = f"""
             SELECT * FROM {_table_ref(self._memory_table)}
-            WHERE {where_scope} AND content_text LIKE %s
+            WHERE {where_scope} AND content_text LIKE %s ESCAPE '\\\\'
             ORDER BY timestamp DESC
             LIMIT %s
             """
-            params = (*scope_params, f"%{query}%", limit_value)
+            params = (*scope_params, f"%{escaped_query}%", limit_value)
 
         try:
             with self._provide_replica_connection(primary=not read) as conn:
@@ -566,61 +636,6 @@ class PyMysqlADKMemoryStore(BaseSyncADKMemoryStore["PyMysqlConfig"]):
             records.append(record)
         return records
 
-    def _delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        clauses = ["session_id = %s"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = %s")
-        params.append(app_name)
-        clauses.append("user_id = %s")
-        params.append(user_id)
-        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {' AND '.join(clauses)}"
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.cursor()
-                try:
-                    cursor.execute(sql, tuple(params))
-                    conn.commit()
-                    return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    cursor.close()
-        except PyMysqlMySQLError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
-
-    def _delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        clauses = ["inserted_at < (UTC_TIMESTAMP(6) - INTERVAL %s DAY)"]
-        params: list[Any] = [days]
-        if app_name is not None:
-            clauses.append("app_name = %s")
-            params.append(app_name)
-        if scope is not None:
-            clauses.append("scope = %s")
-            params.append(scope)
-        where_sql = " AND ".join(clauses)
-        sql = f"DELETE FROM {_table_ref(self._memory_table)} WHERE {where_sql}"
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.cursor()
-                try:
-                    cursor.execute(sql, tuple(params))
-                    conn.commit()
-                    return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    cursor.close()
-        except PyMysqlMySQLError as exc:
-            if _is_table_missing(exc):
-                return 0
-            raise
-
 
 def _split_table(table: str) -> tuple[str | None, str]:
     """Split a validated 1- or 2-part MySQL table name into (database, bare_table)."""
@@ -641,15 +656,6 @@ def _index_name(table: str, suffix: str) -> str:
     """Derive a per-table MySQL index identifier from the bare table name."""
     _, bare_table = _split_table(table)
     return f"idx_{bare_table}_{suffix}"
-
-
-def _create_tables(store: PyMysqlADKStore) -> None:
-    with store._config.provide_session() as driver:
-        driver.execute_script(store._sessions_table_ddl())
-        driver.execute_script(store._events_table_ddl())
-        driver.execute_script(store._app_states_table_ddl())
-        driver.execute_script(store._user_states_table_ddl())
-        driver.execute_script(store._metadata_table_ddl())
 
 
 def _create_session(
@@ -821,56 +827,6 @@ def _update_session_state(
         cursor = conn.cursor()
         try:
             cursor.execute(sql, (store._json_serializer(state), app_name, user_id, session_id))
-        finally:
-            cursor.close()
-        conn.commit()
-
-
-def _list_sessions(
-    store: PyMysqlADKStore,
-    app_name: str,
-    user_id: "str | None" = None,
-    *,
-    order_by: "SessionOrderBy" = "update_time",
-    descending: bool = True,
-    limit: "int | None" = None,
-    offset: "int | None" = None,
-    read: bool = False,
-) -> "list[StoredSession]":
-    column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
-    if page_limit == 0:
-        return []
-
-    sql, params = _session_list_query(
-        store._session_table, app_name, user_id, column, direction, page_limit, page_offset
-    )
-
-    try:
-        with store._provide_replica_connection(primary=not read) as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, params)
-                rows = cursor.fetchall()
-            finally:
-                cursor.close()
-        records = [_session_record_from_row(row, deserializer=store._json_deserializer) for row in rows]
-        return [
-            record
-            for record in records
-            if record["app_name"] == app_name and (user_id is None or record["user_id"] == user_id)
-        ]
-    except PyMysqlMySQLError as exc:
-        if _is_table_missing(exc):
-            return []
-        raise
-
-
-def _delete_session(store: PyMysqlADKStore, app_name: str, user_id: str, session_id: str) -> None:
-    sql = f"DELETE FROM {_table_ref(store._session_table)} WHERE app_name = %s AND user_id = %s AND id = %s"
-    with store._config.provide_connection() as conn:
-        cursor = conn.cursor()
-        try:
-            cursor.execute(sql, (app_name, user_id, session_id))
         finally:
             cursor.close()
         conn.commit()
@@ -1074,18 +1030,6 @@ def _select_events(
         raise
 
 
-def _delete_expired_events(store: PyMysqlADKStore, before: "datetime", app_name: "str | None" = None) -> int:
-    return _delete_before(store, store._events_table, "timestamp", before, app_name)
-
-
-def _delete_idle_sessions(store: PyMysqlADKStore, updated_before: "datetime", app_name: "str | None" = None) -> int:
-    return _delete_before(store, store._session_table, "update_time", updated_before, app_name)
-
-
-def _delete_idle_user_states(store: PyMysqlADKStore, updated_before: "datetime", app_name: "str | None" = None) -> int:
-    return _delete_before(store, store._user_state_table, "update_time", updated_before, app_name)
-
-
 def _delete_before(
     store: PyMysqlADKStore, table_name: str, column_name: str, threshold: "datetime", app_name: "str | None" = None
 ) -> int:
@@ -1094,93 +1038,7 @@ def _delete_before(
     if app_name is not None:
         sql += " AND app_name = %s"
         params.append(app_name)
-    try:
-        with store._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, tuple(params))
-                conn.commit()
-                return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-            finally:
-                cursor.close()
-    except PyMysqlMySQLError as exc:
-        if _is_table_missing(exc):
-            return 0
-        raise
-
-
-def _get_app_state(store: PyMysqlADKStore, app_name: str) -> "dict[str, Any] | None":
-    return _get_state(store, store._app_state_table, "app_name = %s", (app_name,))
-
-
-def _get_user_state(store: PyMysqlADKStore, app_name: str, user_id: str) -> "dict[str, Any] | None":
-    sql = (
-        f"SELECT app_name, user_id, state FROM {_table_ref(store._user_state_table)} "
-        "WHERE app_name = %s AND user_id = %s"
-    )
-    try:
-        with store._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, (app_name, user_id))
-                row = cursor.fetchone()
-            finally:
-                cursor.close()
-        return _user_state_from_row(row, app_name, user_id, deserializer=store._json_deserializer)
-    except PyMysqlMySQLError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
-
-
-def _get_state(
-    store: PyMysqlADKStore, table_name: str, where_clause: str, params: "tuple[Any, ...]"
-) -> "dict[str, Any] | None":
-    sql = f"SELECT state FROM {_table_ref(table_name)} WHERE {where_clause}"
-    try:
-        with store._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, params)
-                row = cursor.fetchone()
-            finally:
-                cursor.close()
-        return _json_dict(row[0], deserializer=store._json_deserializer) if row is not None else None
-    except PyMysqlMySQLError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
-
-
-def _upsert_app_state(store: PyMysqlADKStore, app_name: str, state: "dict[str, Any]") -> None:
-    _execute_commit(store, _upsert_app_state_sql(store._app_state_table), (app_name, store._json_serializer(state)))
-
-
-def _upsert_user_state(store: PyMysqlADKStore, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-    _execute_commit(
-        store, _upsert_user_state_sql(store._user_state_table), (app_name, user_id, store._json_serializer(state))
-    )
-
-
-def _metadata(store: PyMysqlADKStore, key: str) -> "str | None":
-    sql = f"SELECT value FROM {_table_ref(store._metadata_table)} WHERE `key` = %s"
-    try:
-        with store._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql, (key,))
-                row = cursor.fetchone()
-            finally:
-                cursor.close()
-        return str(row[0]) if row is not None else None
-    except PyMysqlMySQLError as exc:
-        if _is_table_missing(exc):
-            return None
-        raise
-
-
-def _set_metadata(store: PyMysqlADKStore, key: str, value: str) -> None:
-    _execute_commit(store, _upsert_metadata_sql(store._metadata_table), (key, value))
+    return _execute_delete(store._config, sql, tuple(params))
 
 
 def _execute_commit(store: PyMysqlADKStore, sql: str, params: "tuple[Any, ...]") -> None:
@@ -1191,6 +1049,22 @@ def _execute_commit(store: PyMysqlADKStore, sql: str, params: "tuple[Any, ...]")
         finally:
             cursor.close()
         conn.commit()
+
+
+def _execute_delete(config: "PyMysqlConfig", sql: str, params: "tuple[Any, ...]") -> int:
+    try:
+        with config.provide_connection() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, params)
+                conn.commit()
+                return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+            finally:
+                cursor.close()
+    except PyMysqlMySQLError as exc:
+        if _is_table_missing(exc):
+            return 0
+        raise
 
 
 def _owner_id_column_parts(column_ddl: str) -> "tuple[str, str]":

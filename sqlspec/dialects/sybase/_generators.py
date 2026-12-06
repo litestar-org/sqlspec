@@ -134,7 +134,7 @@ def sybase_select_sql(gen: "generator.Generator", expression: exp.Select) -> str
         return generator.Generator.select_sql(gen, cloned)
     detached, limit_node, offset_node = clone_with_detached_pagination(expression)
     base_sql = generator.Generator.select_sql(gen, cast("exp.Select", detached))
-    tail = _render_sybase_pagination_tail(gen, limit_node, offset_node)
+    tail = _render_pagination_tail(gen, limit_node, offset_node, "ROWS ")
     return f"{base_sql} {tail}" if tail else base_sql
 
 
@@ -142,7 +142,7 @@ def sybase_set_operation_sql(gen: "generator.Generator", expression: exp.SetOper
     """Render Sybase ASE set operations with copy-on-write ROWS LIMIT/OFFSET pagination."""
     detached, limit_node, offset_node = clone_with_detached_pagination(expression)
     base_sql = gen.set_operations(cast("exp.SetOperation", detached))
-    tail = _render_sybase_pagination_tail(gen, limit_node, offset_node)
+    tail = _render_pagination_tail(gen, limit_node, offset_node, "ROWS ")
     return f"{base_sql} {tail}" if tail else base_sql
 
 
@@ -204,7 +204,7 @@ def sqlanywhere_select_sql(gen: "generator.Generator", expression: exp.Select) -
     """Render a SAP SQL Anywhere SELECT with copy-on-write trailing LIMIT/OFFSET pagination."""
     detached, limit_node, offset_node = clone_with_detached_pagination(expression)
     base_sql = generator.Generator.select_sql(gen, cast("exp.Select", detached))
-    tail = _render_sqlanywhere_pagination_tail(gen, limit_node, offset_node)
+    tail = _render_pagination_tail(gen, limit_node, offset_node, "")
     return f"{base_sql} {tail}" if tail else base_sql
 
 
@@ -212,7 +212,7 @@ def sqlanywhere_set_operation_sql(gen: "generator.Generator", expression: exp.Se
     """Render SAP SQL Anywhere set operations with copy-on-write trailing LIMIT/OFFSET pagination."""
     detached, limit_node, offset_node = clone_with_detached_pagination(expression)
     base_sql = gen.set_operations(cast("exp.SetOperation", detached))
-    tail = _render_sqlanywhere_pagination_tail(gen, limit_node, offset_node)
+    tail = _render_pagination_tail(gen, limit_node, offset_node, "")
     return f"{base_sql} {tail}" if tail else base_sql
 
 
@@ -351,29 +351,15 @@ def _is_explicitly_nullable_columndef(parent: exp.Expr | None) -> bool:
     return False
 
 
-def _render_sybase_pagination_tail(
-    gen: "generator.Generator", limit_node: exp.Limit | None, offset_node: exp.Offset | None
+def _render_pagination_tail(
+    gen: "generator.Generator", limit_node: exp.Limit | None, offset_node: exp.Offset | None, prefix: str
 ) -> str:
     limit_sql = gen.sql(limit_node, "expression") if limit_node is not None else ""
     offset_sql = gen.sql(offset_node, "expression") if offset_node is not None else ""
     if limit_sql and offset_sql:
-        return f"ROWS LIMIT {limit_sql} OFFSET {offset_sql}"
+        return f"{prefix}LIMIT {limit_sql} OFFSET {offset_sql}"
     if limit_sql:
-        return f"ROWS LIMIT {limit_sql}"
+        return f"{prefix}LIMIT {limit_sql}"
     if offset_sql:
-        return f"ROWS OFFSET {offset_sql}"
-    return ""
-
-
-def _render_sqlanywhere_pagination_tail(
-    gen: "generator.Generator", limit_node: exp.Limit | None, offset_node: exp.Offset | None
-) -> str:
-    limit_sql = gen.sql(limit_node, "expression") if limit_node is not None else ""
-    offset_sql = gen.sql(offset_node, "expression") if offset_node is not None else ""
-    if limit_sql and offset_sql:
-        return f"LIMIT {limit_sql} OFFSET {offset_sql}"
-    if limit_sql:
-        return f"LIMIT {limit_sql}"
-    if offset_sql:
-        return f"OFFSET {offset_sql}"
+        return f"{prefix}OFFSET {offset_sql}"
     return ""

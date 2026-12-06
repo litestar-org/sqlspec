@@ -160,7 +160,6 @@ def _sample_row_tuple(
 def test_store_class_attributes_and_ddl_delegation() -> None:
     assert Pg8000ADKMemoryStore.adapter_name == "pg8000"
     assert Pg8000ADKMemoryStore._max_table_name_parts == 2
-    assert Pg8000ADKMemoryStore.__slots__ == ()
 
     config, _, _ = _make_config(
         adk_config={
@@ -663,3 +662,14 @@ def test_search_entries_hybrid_uses_read_config_probe_when_primary_unprobed() ->
     assert results[0]["id"] == "mem-1"
     assert primary_conn.executed == []
     assert len(read_conn.executed) == 1
+
+
+def test_search_entries_simple_escapes_like_wildcards() -> None:
+    """Simple ILIKE memory search escapes backslash, percent, and underscore."""
+    config, conn, _ = _make_config(adk_config={"enable_bm25": False})
+    conn.queue_result(rows=[], columns=_MEMORY_COLUMNS, rowcount=0)
+
+    Pg8000ADKMemoryStore(config).search_entries("100%_x\\y", "app-1", "user-1")
+
+    _, params, _ = conn.executed[-1]
+    assert "%100\\%\\_x\\\\y%" in params

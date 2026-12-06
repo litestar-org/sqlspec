@@ -486,7 +486,7 @@ def test_enterprise_dialects_page_sessions_with_offset_fetch(driver_name: str) -
 
 @pytest.mark.parametrize("driver_name", ["oracle", "db2", "mssql"])
 def test_enterprise_dialects_create_tables_uses_safe_index_creation(driver_name: str, monkeypatch: Any) -> None:
-    """_create_tables never emits CREATE INDEX IF NOT EXISTS for oracle, db2, or mssql."""
+    """create_tables never emits CREATE INDEX IF NOT EXISTS for oracle, db2, or mssql."""
     executed_sql: list[str] = []
     mock_cursor = MagicMock()
 
@@ -522,7 +522,7 @@ def test_enterprise_dialects_create_tables_uses_safe_index_creation(driver_name:
 
 @pytest.mark.parametrize("driver_name", ["oracle", "db2", "mssql"])
 def test_enterprise_memory_search_entries_uses_dialect_grammar(driver_name: str, monkeypatch: Any) -> None:
-    """AdbcADKMemoryStore._search_entries uses POSSTR for Db2 and OFFSET/FETCH for enterprise dialects."""
+    """AdbcADKMemoryStore.search_entries uses POSSTR for Db2 and OFFSET/FETCH for enterprise dialects."""
     captured: list[tuple[str, Any]] = []
     mock_cursor = MagicMock()
 
@@ -1285,8 +1285,8 @@ def test_teradata_adk_metadata_queries_quote_reserved_key_column(monkeypatch: py
     monkeypatch.setattr(AdbcConfig, "provide_connection", lambda _: nullcontext(conn))
 
     store = AdbcADKStore(AdbcConfig(connection_config={"uri": "teradata://user:pass@host/database"}))
-    assert store._get_metadata("schema_version") == "1"
-    store._set_metadata("schema_version", "2")
+    assert store.get_metadata("schema_version") == "1"
+    store.set_metadata("schema_version", "2")
 
     assert executed_sql == [
         ('SELECT value FROM adk_internal_metadata WHERE "KEY" = ?', ("schema_version",)),
@@ -1537,3 +1537,33 @@ def test_snowflake_adbc_adk_and_memory_variant_dml_merge_and_ilike(monkeypatch: 
     search_sql, search_params = executed[0]
     assert "content_text ILIKE ?" in search_sql
     assert search_params == ("app", "u1", "%budget%", 5)
+
+
+@pytest.mark.parametrize(
+    ("enable_pg_textsearch", "pg_textsearch_available", "should_raise"),
+    [
+        pytest.param(True, False, True, id="probe-enabled-missing"),
+        pytest.param(False, False, False, id="probe-disabled"),
+        pytest.param(True, True, False, id="probe-enabled-available"),
+    ],
+)
+def test_adbc_bm25_pg_textsearch_guard(
+    enable_pg_textsearch: bool, pg_textsearch_available: bool, should_raise: bool
+) -> None:
+    """ADBC BM25 memory raises ImproperConfigurationError only when probing ran and missed pg_textsearch."""
+    config = AdbcConfig(
+        connection_config={"driver_name": "postgresql"},
+        driver_features={"enable_pg_textsearch": enable_pg_textsearch},
+        extension_config={
+            "adk": {"enable_memory": True, "memory_use_fts": True, "enable_bm25": True, "vector_dimensions": 3}
+        },
+    )
+    config._pgvector_available = True
+    config._pg_textsearch_available = pg_textsearch_available
+    store = AdbcADKMemoryStore(config)
+
+    if should_raise:
+        with pytest.raises(ImproperConfigurationError, match="pg_textsearch"):
+            store.prepare_reconcile_sync(None)
+    else:
+        store.prepare_reconcile_sync(None)

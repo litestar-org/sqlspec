@@ -4,6 +4,7 @@ import atexit
 import inspect
 import logging
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, overload
 
 from sqlspec.base import SQLSpec, coerce_sqlspec
@@ -793,12 +794,12 @@ class SQLSpecPlugin:
                 try:
                     if conn_ctx is not None:
                         if config_state.is_async:
-                            if has_captured_payload:
-                                self._call_portal(
-                                    config_state, _exit_tenant_connection, conn_ctx, captured_payload, exc_info
-                                )
-                            else:
-                                self._call_portal(config_state, conn_ctx.__aexit__, *exc_info)
+                            self._call_portal(
+                                config_state,
+                                conn_ctx.__aexit__,
+                                *exc_info,
+                                tenant_override=captured_payload if has_captured_payload else "ambient",
+                            )
                         elif has_captured_payload:
                             with TenantContext.bind(captured_payload):
                                 conn_ctx.__exit__(*exc_info)
@@ -884,19 +885,18 @@ class SQLSpecPlugin:
             conn_ctx: Any = None
             if config_state.config.supports_connection_pooling:
                 pool = app.extensions["sqlspec"]["pools"][config_state.session_key]
-                with TenantContext.bind(payload) if bind_payload else _null_bind():
+                with TenantContext.bind(payload) if bind_payload else nullcontext():
                     conn_ctx = config_state.config.provide_connection(pool)
             elif _has_tenant_strategy(config_state.config):
-                with TenantContext.bind(payload) if bind_payload else _null_bind():
+                with TenantContext.bind(payload) if bind_payload else nullcontext():
                     conn_ctx = config_state.config.provide_connection()
 
             if conn_ctx is not None:
                 if config_state.is_async:
                     assert self._portal is not None
-                    if bind_payload:
-                        connection = self._call_portal(config_state, _enter_tenant_connection, conn_ctx, payload)
-                    else:
-                        connection = self._call_portal(config_state, conn_ctx.__aenter__)
+                    connection = self._call_portal(
+                        config_state, conn_ctx.__aenter__, tenant_override=payload if bind_payload else "ambient"
+                    )
                 elif bind_payload:
                     with TenantContext.bind(payload):
                         connection = conn_ctx.__enter__()
@@ -1185,35 +1185,6 @@ def _reject_missing_tenant(_key: Any) -> NoReturn:
 def _has_tenant_strategy(config: Any) -> bool:
     features = getattr(config, "driver_features", None)
     return isinstance(features, Mapping) and features.get("tenant_strategy") not in (None, False)
-
-
-class _NullContext:
-    __slots__ = ()
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *args: object) -> None:
-        return None
-
-
-_NULL_CONTEXT: Final = _NullContext()
-
-
-def _null_bind() -> _NullContext:
-    return _NULL_CONTEXT
-
-
-async def _enter_tenant_connection(conn_ctx: Any, payload: TenantContextPayload | None) -> Any:
-    with TenantContext.bind(payload):
-        return await conn_ctx.__aenter__()
-
-
-async def _exit_tenant_connection(
-    conn_ctx: Any, payload: TenantContextPayload | None, exc_info: tuple[Any, ...]
-) -> Any:
-    with TenantContext.bind(payload):
-        return await conn_ctx.__aexit__(*exc_info)
 
 
 def _current_tenant_payload() -> TenantContextPayload | None:

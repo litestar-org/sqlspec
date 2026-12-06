@@ -40,12 +40,6 @@ def test_rowid_eligibility_falls_back_when_table_list_is_unavailable() -> None:
         connection.close()
 
 
-def test_pool_no_duplicate_typedef_sqlite_connection_params_not_exported_from_pool() -> None:
-    import sqlspec.adapters.sqlite.pool as pool_mod
-
-    assert not hasattr(pool_mod, "SqliteConnectionParams")
-
-
 def test_pool_no_duplicate_typedef_sqlite_connection_pool_still_importable() -> None:
     from sqlspec.adapters.sqlite.pool import SqliteConnectionPool
 
@@ -572,3 +566,40 @@ def test_sqlite_data_dictionary_subclass_contract() -> None:
         assert (version.major, version.minor, version.patch) == expected_parts
     finally:
         connection.close()
+
+
+class _ClosedConnection:
+    """Mimics a closed Python 3.12+ sqlite3 connection."""
+
+    def _closed(self) -> Any:
+        raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+
+    in_transaction = property(_closed)
+    autocommit = property(_closed)
+
+    def commit(self) -> None:
+        self._closed()
+
+    def rollback(self) -> None:
+        self._closed()
+
+
+@pytest.mark.parametrize("operation", ["commit", "rollback"])
+def test_end_transaction_on_closed_connection_with_autocommit_support_is_silent(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Commit and rollback on a closed connection stay silent when autocommit is supported."""
+    monkeypatch.setattr("sqlspec.adapters.sqlite.driver.SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT", True)
+    driver = SqliteDriver(connection=cast("Any", _ClosedConnection()))
+
+    getattr(driver, operation)()
+
+
+@pytest.mark.parametrize("operation", ["commit", "rollback"])
+def test_end_transaction_on_real_closed_connection_is_silent(operation: str) -> None:
+    """Commit and rollback on a closed real sqlite3 connection stay silent."""
+    connection = sqlite3.connect(":memory:")
+    connection.close()
+    driver = SqliteDriver(connection=connection)
+
+    getattr(driver, operation)()

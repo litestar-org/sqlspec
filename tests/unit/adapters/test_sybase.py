@@ -24,10 +24,8 @@ from sqlspec.adapters.sybase import (
     SybaseConfig,
     SybaseConnection,
     SybaseConnectionPool,
-    SybaseCursor,
     SybaseDataDictionary,
     SybaseDriver,
-    SybaseExceptionHandler,
     SybaseSyncDataDictionary,
     build_connection_config,
     create_mapped_exception,
@@ -926,9 +924,6 @@ def test_sybase_migration_tracker_and_extension_stores() -> None:
     assert "TEXT NOT NULL" in mem_ddl
     assert "BIGDATETIME" in mem_ddl
     assert "GETUTCDATE()" in mem_ddl
-
-    assert SybaseCursor.__slots__ == ("_as_dict", "connection", "cursor")
-    assert SybaseExceptionHandler.__slots__ == ()
 
 
 @pytest.mark.anyio

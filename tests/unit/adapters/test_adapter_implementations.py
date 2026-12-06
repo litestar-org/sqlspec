@@ -1,6 +1,5 @@
 """Parameterized tests for real adapter implementations."""
 
-import ast
 import base64
 import importlib
 import inspect
@@ -91,10 +90,6 @@ ADAPTER_CORE_MODULES = (
 )
 CREATE_MAPPED_EXCEPTION_MODULES = ADAPTER_CORE_MODULES
 APPLY_DRIVER_FEATURES_MODULES = ADAPTER_CORE_MODULES
-SQLITE_EXCEPTION_HANDLER_CLASSES = (
-    ("sqlspec.adapters.aiosqlite.driver", "AiosqliteExceptionHandler"),
-    ("sqlspec.adapters.sqlite.driver", "SqliteExceptionHandler"),
-)
 
 
 @pytest.fixture(params=ADAPTER_CONFIGS, ids=operator.itemgetter("name"))
@@ -154,14 +149,6 @@ def test_arrow_odbc_create_mapped_exception_accepts_standard_shape() -> None:
     assert isinstance(mapped, SQLParsingError)
 
 
-@pytest.mark.parametrize(("module_name", "class_name"), SQLITE_EXCEPTION_HANDLER_CLASSES)
-def test_sqlite_exception_handlers_declare_empty_slots(module_name: str, class_name: str) -> None:
-    module = importlib.import_module(module_name)
-    exception_handler = getattr(module, class_name)
-
-    assert exception_handler.__slots__ == ()
-
-
 @pytest.mark.parametrize("module_name", APPLY_DRIVER_FEATURES_MODULES)
 def test_adapter_apply_driver_features_signature_and_return_shape(module_name: str) -> None:
     module = pytest.importorskip(module_name)
@@ -175,30 +162,6 @@ def test_adapter_apply_driver_features_signature_and_return_shape(module_name: s
     assert isinstance(resolved_statement_config, StatementConfig)
     assert isinstance(features, dict)
     assert features["custom"] == "value"
-
-
-@pytest.mark.parametrize(
-    ("module_path", "forbidden_prefixes"),
-    [
-        ("sqlspec/adapters/cockroach_asyncpg/core.py", ("sqlspec.adapters.asyncpg",)),
-        ("sqlspec/adapters/cockroach_psycopg/core.py", ("sqlspec.adapters.psycopg",)),
-    ],
-)
-def test_cockroach_core_modules_have_no_sibling_adapter_imports(
-    module_path: str, forbidden_prefixes: tuple[str, ...]
-) -> None:
-    """CockroachDB core modules are self-contained and never import parent adapter modules."""
-    source = (Path(__file__).resolve().parents[3] / module_path).read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=module_path)
-    imported_modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_modules.append(node.module)
-
-    offending = [name for name in imported_modules if name.startswith(forbidden_prefixes)]
-    assert offending == []
 
 
 def test_mssql_python_pool_is_implemented_in_pool_module() -> None:

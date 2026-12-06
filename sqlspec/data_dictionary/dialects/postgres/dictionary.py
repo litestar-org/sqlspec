@@ -229,20 +229,15 @@ class PostgresSyncDataDictionary(SyncDataDictionaryBase):
         """Get column information for a table or schema."""
         schema_name = self.resolve_schema(schema)
         if table is None:
+            table_name = None
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            return driver.select(
-                _postgres_domain_sql("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=ColumnMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="columns")
+        else:
+            table_name = self.resolve_identifier(table)
+            schema_name = None if schema is None else schema_name
+            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
         return driver.select(
             _postgres_domain_sql("columns", "by_schema"),
-            schema_name=table_schema_name,
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=ColumnMetadata,
         )
@@ -253,20 +248,15 @@ class PostgresSyncDataDictionary(SyncDataDictionaryBase):
         """Get index metadata for a table or schema."""
         schema_name = self.resolve_schema(schema)
         if table is None:
+            table_name = None
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            return driver.select(
-                _postgres_domain_sql("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=IndexMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="indexes")
+        else:
+            table_name = self.resolve_identifier(table)
+            schema_name = None if schema is None else schema_name
+            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
         return driver.select(
             _postgres_domain_sql("indexes", "by_schema"),
-            schema_name=table_schema_name,
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=IndexMetadata,
         )
@@ -507,20 +497,15 @@ class PostgresAsyncDataDictionary(AsyncDataDictionaryBase):
         """Get column information for a table or schema."""
         schema_name = self.resolve_schema(schema)
         if table is None:
+            table_name = None
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            return await driver.select(
-                _postgres_domain_sql("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=ColumnMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="columns")
+        else:
+            table_name = self.resolve_identifier(table)
+            schema_name = None if schema is None else schema_name
+            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
         return await driver.select(
             _postgres_domain_sql("columns", "by_schema"),
-            schema_name=table_schema_name,
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=ColumnMetadata,
         )
@@ -531,20 +516,15 @@ class PostgresAsyncDataDictionary(AsyncDataDictionaryBase):
         """Get index metadata for a table or schema."""
         schema_name = self.resolve_schema(schema)
         if table is None:
+            table_name = None
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            return await driver.select(
-                _postgres_domain_sql("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=IndexMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="indexes")
+        else:
+            table_name = self.resolve_identifier(table)
+            schema_name = None if schema is None else schema_name
+            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
         return await driver.select(
             _postgres_domain_sql("indexes", "by_schema"),
-            schema_name=table_schema_name,
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=IndexMetadata,
         )

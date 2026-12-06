@@ -852,3 +852,31 @@ def test_pymysql_companions_restore_fk_checks_on_alter_failure_and_noop_when_bin
     )
     store.reconcile_companion_objects_sync(bin_driver)
     bin_driver.execute.assert_not_called()
+
+
+def test_pymysql_search_entries_escapes_like_wildcards() -> None:
+    """search_entries escapes %, _, and \\ wildcards and appends ESCAPE clause."""
+    cursor = MagicMock()
+    cursor.fetchall.return_value = []
+    cursor.description = []
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+    conn.__enter__.return_value = conn
+    conn.__exit__.return_value = None
+    config = _mock_config()
+    config.provide_connection = lambda *_a, **_k: conn
+    store = PyMysqlADKMemoryStore(config)
+
+    store.search_entries("100%_val\\id", "app", "user-1")
+
+    assert cursor.execute.call_count == 1
+    executed_sql, executed_params = cursor.execute.call_args_list[0].args
+    assert "LIKE %s ESCAPE '\\\\'" in executed_sql
+    assert "%100\\%\\_val\\\\id%" in executed_params
+
+
+def test_pymysql_memory_table_ddl_uses_longtext() -> None:
+    """_memory_table_ddl uses LONGTEXT for content_text."""
+    store = PyMysqlADKMemoryStore(_mock_config())
+    ddl = store._memory_table_ddl()
+    assert "content_text LONGTEXT NOT NULL" in ddl

@@ -109,7 +109,6 @@ _ASYNC_POOL_KEYS: Final[tuple[str, ...]] = ("max_size", "acquire_timeout")
 _INTEGER_KEYS: Final[tuple[str, ...]] = ("port", "connect_timeout")
 _TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
-_CLI_KEYWORD_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 _ODBC_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*\Z")
 _ODBC_SPECIAL_CHARS: Final[frozenset[str]] = frozenset({";", "{", "}", "="})
 _BRACED_MIN_LENGTH: Final[int] = 2
@@ -225,7 +224,8 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
         mapped.__cause__ = error
         return mapped
     if sqlstate in _ROLLBACK_SQLSTATES or sqlcode in _ROLLBACK_SQLCODES:
-        if _extract_reason_code(str(error)) == _LOCK_TIMEOUT_REASON_CODE:
+        reason = _REASON_CODE_PATTERN.search(str(error))
+        if reason is not None and int(reason.group(1)) == _LOCK_TIMEOUT_REASON_CODE:
             return _build_mapped_exception(QueryTimeoutError, "lock timeout", sqlstate, sqlcode, error)
         statement_only = sqlstate == _STATEMENT_ROLLBACK_SQLSTATE or sqlcode == _STATEMENT_ROLLBACK_SQLCODE
         rolled_back = "statement" if statement_only else "transaction"
@@ -737,19 +737,6 @@ def _extract_sqlcode(error: BaseException) -> int | None:
     return None
 
 
-def _extract_reason_code(message: str) -> int | None:
-    """Extract a Db2 reason code such as ``Reason code "68"`` from message text.
-
-    Args:
-        message: Error message.
-
-    Returns:
-        int | None: The reason code, or None when the message has none.
-    """
-    match = _REASON_CODE_PATTERN.search(message)
-    return int(match.group(1)) if match is not None else None
-
-
 def _build_mapped_exception(
     error_cls: "type[SQLSpecError]", description: str, sqlstate: str | None, sqlcode: int | None, error: BaseException
 ) -> SQLSpecError:
@@ -945,22 +932,6 @@ def _merge_extra(dsn_extra: Mapping[str, Any], explicit_extra: Mapping[str, Any]
     return dict(merged.values())
 
 
-def _format_connection_value(key: str, value: Any) -> str:
-    """Validate a Db2 CLI keyword and format its value using MS-ODBCSTR brace escaping."""
-    if "\x00" in key or "\r" in key or "\n" in key or _ODBC_KEY_PATTERN.fullmatch(key) is None:
-        msg = f"Invalid Db2 connection keyword: {key!r}"
-        raise ImproperConfigurationError(msg)
-    text = ("yes" if value else "no") if isinstance(value, bool) else str(value)
-    if "\x00" in text or "\r" in text or "\n" in text:
-        msg = f"Db2 connection value for {key!r} contains disallowed control characters"
-        raise ImproperConfigurationError(msg)
-    if not text:
-        return ""
-    if any(ch in _ODBC_SPECIAL_CHARS for ch in text) or text != text.strip():
-        return "{" + text.replace("}", "}}") + "}"
-    return text
-
-
 def _format_cli_value(keyword: str, value: Any) -> str:
     """Render one ``KEYWORD=value`` pair for a Db2 CLI connection string.
 
@@ -972,7 +943,13 @@ def _format_cli_value(keyword: str, value: Any) -> str:
         raise ImproperConfigurationError(msg)
     if isinstance(value, bool):
         return f"{keyword}={'1' if value else '0'}"
-    return f"{keyword}={_format_connection_value(keyword, value)}"
+    text = str(value)
+    if "\x00" in text or "\r" in text or "\n" in text:
+        msg = f"Db2 connection value for {keyword!r} contains disallowed control characters"
+        raise ImproperConfigurationError(msg)
+    if any(ch in _ODBC_SPECIAL_CHARS for ch in text) or text != text.strip():
+        return f"{keyword}=" + "{" + text.replace("}", "}}") + "}"
+    return f"{keyword}={text}"
 
 
 def _split_db2_raw_parts(name: str) -> list[str]:

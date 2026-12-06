@@ -133,19 +133,19 @@ class OracleEventsConfig(EventsConfig):
     """Oracle AQ dequeue wait in seconds. Default: 5."""
 
 
-class OracleSyncEventQueueStore(BaseEventQueueStore["OracleSyncConfig"]):
-    """Oracle sync event queue store with auto-detected JSON storage.
+class _OracleEventQueueStoreMixin:
+    """Oracle DDL and native-queue hooks shared by the sync and async event queue stores."""
 
-    Automatically detects the Oracle version and uses the optimal JSON storage:
-    - Oracle 21c+: Native JSON type
-    - Oracle 12c-19c: BLOB with IS JSON constraint
-    - Oracle 11g: Plain BLOB
+    __slots__ = ()
 
-    Args:
-        config: OracleSyncConfig with extension_config["events"] settings.
-    """
+    if TYPE_CHECKING:
+        _json_storage_override: "JSONStorageType | None"
 
-    __slots__ = ("_in_memory", "_json_storage_override")
+        @property
+        def table_name(self) -> str: ...
+
+        def _table_feature_clause(self) -> str: ...
+
     extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
         "aq_channels",
         "aq_queue",
@@ -157,13 +157,6 @@ class OracleSyncEventQueueStore(BaseEventQueueStore["OracleSyncConfig"]):
         "partitioning",
         "table_options",
     })
-
-    def __init__(self, config: "OracleSyncConfig") -> None:
-        """Initialize Oracle sync event queue store."""
-        super().__init__(config)
-        for part in self.table_name.split("."):
-            validate_oracle_identifier(part, "table name")
-        self._in_memory, self._json_storage_override = _init_oracle_settings(self._extension_settings)
 
     def create_statements(self) -> "list[str]":
         """Return single PL/SQL script for table and index creation.
@@ -177,6 +170,73 @@ class OracleSyncEventQueueStore(BaseEventQueueStore["OracleSyncConfig"]):
     def drop_statements(self) -> "list[str]":
         """Return drop statements in reverse dependency order."""
         return _oracle_drop_sql(self.table_name, self._index_name())
+
+    def reconcile_native_backend_sync(
+        self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
+    ) -> None:
+        """Provision missing or stopped Oracle AQ or TxEventQ queues on a synchronous driver."""
+        _reconcile_oracle_native_backend_sync(driver, backend_name, targets, create_schema=create_schema)
+
+    async def reconcile_native_backend_async(
+        self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
+    ) -> None:
+        """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
+        await _reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
+
+    def _index_existence_target(self) -> "tuple[str | None, str]":
+        """Return optional schema and table name for catalog index lookup."""
+        if "." in self.table_name:
+            schema_name, bare_table = self.table_name.split(".", 1)
+            return schema_name, bare_table
+        return None, self.table_name
+
+    def _wrap_create_statement(self, statement: str, object_type: str) -> str:
+        """Wrap Oracle companion index DDL in PL/SQL duplicate-index error handling."""
+        if object_type == "index":
+            escaped = statement.replace("'", "''")
+            return (
+                f"BEGIN EXECUTE IMMEDIATE '{escaped}'; "
+                "EXCEPTION WHEN OTHERS THEN IF SQLCODE NOT IN (-955, -1408) THEN RAISE; END IF; END;"
+            )
+        return statement
+
+    def _column_types(self) -> "tuple[str, str, str]":
+        """Return Oracle column types based on storage mode."""
+        storage = self._json_storage_override or JSONStorageType.BLOB_JSON
+        if storage == JSONStorageType.JSON_NATIVE:
+            return "JSON", "JSON", "TIMESTAMP"
+        return "BLOB", "BLOB", "TIMESTAMP"
+
+    def _string_type(self, length: int) -> str:
+        """Return Oracle VARCHAR2 type syntax."""
+        return f"VARCHAR2({length})"
+
+    def _index_name(self) -> str:
+        """Return index name truncated to Oracle's 30-character limit."""
+        base_name = f"idx_{self.table_name.replace('.', '_')}_channel_status"
+        return base_name[:30]
+
+
+class OracleSyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore["OracleSyncConfig"]):
+    """Oracle sync event queue store with auto-detected JSON storage.
+
+    Automatically detects the Oracle version and uses the optimal JSON storage:
+    - Oracle 21c+: Native JSON type
+    - Oracle 12c-19c: BLOB with IS JSON constraint
+    - Oracle 11g: Plain BLOB
+
+    Args:
+        config: OracleSyncConfig with extension_config["events"] settings.
+    """
+
+    __slots__ = ("_in_memory", "_json_storage_override")
+
+    def __init__(self, config: "OracleSyncConfig") -> None:
+        """Initialize Oracle sync event queue store."""
+        super().__init__(config)
+        for part in self.table_name.split("."):
+            validate_oracle_identifier(part, "table name")
+        self._in_memory, self._json_storage_override = _init_oracle_settings(self._extension_settings)
 
     def create_table(self) -> None:
         """Create the event queue table with auto-detected storage type."""
@@ -208,18 +268,6 @@ class OracleSyncEventQueueStore(BaseEventQueueStore["OracleSyncConfig"]):
         """Return validated Oracle AQ or TxEventQ queue names for reconcile provisioning."""
         return _oracle_native_backend_targets(self._config, self._extension_settings, backend_name)
 
-    def reconcile_native_backend_sync(
-        self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
-    ) -> None:
-        """Provision missing or stopped Oracle AQ or TxEventQ queues on a synchronous driver."""
-        _reconcile_oracle_native_backend_sync(driver, backend_name, targets, create_schema=create_schema)
-
-    async def reconcile_native_backend_async(
-        self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
-    ) -> None:
-        """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
-        await _reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
-
     def _schema_target(self) -> SchemaTarget:
         """Build the Oracle queue table SchemaTarget using cached version storage when resolved."""
         storage_type = _resolve_cached_oracle_json_storage(self._config, self._json_storage_override)
@@ -228,30 +276,6 @@ class OracleSyncEventQueueStore(BaseEventQueueStore["OracleSyncConfig"]):
             _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name()),
             dialect="oracle",
         )
-
-    def _index_existence_target(self) -> "tuple[str | None, str]":
-        """Return optional schema and table name for catalog index lookup."""
-        return _oracle_index_existence_target(self.table_name)
-
-    def _wrap_create_statement(self, statement: str, object_type: str) -> str:
-        """Wrap Oracle companion index DDL in PL/SQL duplicate-index error handling."""
-        return _oracle_wrap_create_statement(statement, object_type)
-
-    def _column_types(self) -> "tuple[str, str, str]":
-        """Return Oracle column types based on storage mode."""
-        storage = self._json_storage_override or JSONStorageType.BLOB_JSON
-        if storage == JSONStorageType.JSON_NATIVE:
-            return "JSON", "JSON", "TIMESTAMP"
-        return "BLOB", "BLOB", "TIMESTAMP"
-
-    def _string_type(self, length: int) -> str:
-        """Return Oracle VARCHAR2 type syntax."""
-        return f"VARCHAR2({length})"
-
-    def _index_name(self) -> str:
-        """Return index name truncated to Oracle's 30-character limit."""
-        base_name = f"idx_{self.table_name.replace('.', '_')}_channel_status"
-        return base_name[:30]
 
     def _detect_json_storage_type(self) -> JSONStorageType:
         """Resolve the JSON storage type from the configured override or server version."""
@@ -293,7 +317,7 @@ class OracleSyncEventQueueStore(BaseEventQueueStore["OracleSyncConfig"]):
         return report["plsql_clause"]
 
 
-class OracleAsyncEventQueueStore(BaseEventQueueStore["OracleAsyncConfig"]):
+class OracleAsyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore["OracleAsyncConfig"]):
     """Oracle async event queue store with auto-detected JSON storage.
 
     Automatically detects the Oracle version and uses the optimal JSON storage:
@@ -306,17 +330,6 @@ class OracleAsyncEventQueueStore(BaseEventQueueStore["OracleAsyncConfig"]):
     """
 
     __slots__ = ("_in_memory", "_json_storage_override")
-    extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
-        "aq_channels",
-        "aq_queue",
-        "aq_visibility",
-        "aq_wait_seconds",
-        "compression",
-        "in_memory",
-        "json_storage",
-        "partitioning",
-        "table_options",
-    })
 
     def __init__(self, config: "OracleAsyncConfig") -> None:
         """Initialize Oracle async event queue store."""
@@ -324,19 +337,6 @@ class OracleAsyncEventQueueStore(BaseEventQueueStore["OracleAsyncConfig"]):
         for part in self.table_name.split("."):
             validate_oracle_identifier(part, "table name")
         self._in_memory, self._json_storage_override = _init_oracle_settings(self._extension_settings)
-
-    def create_statements(self) -> "list[str]":
-        """Return single PL/SQL script for table and index creation.
-
-        Uses the configured storage override when set, otherwise defaults to
-        BLOB_JSON. For auto-detection, use create_table() instead.
-        """
-        storage_type = self._json_storage_override or JSONStorageType.BLOB_JSON
-        return [_oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name())]
-
-    def drop_statements(self) -> "list[str]":
-        """Return drop statements in reverse dependency order."""
-        return _oracle_drop_sql(self.table_name, self._index_name())
 
     async def create_table(self) -> None:
         """Create the event queue table with auto-detected storage type."""
@@ -368,18 +368,6 @@ class OracleAsyncEventQueueStore(BaseEventQueueStore["OracleAsyncConfig"]):
         """Return validated Oracle AQ or TxEventQ queue names for reconcile provisioning."""
         return _oracle_native_backend_targets(self._config, self._extension_settings, backend_name)
 
-    def reconcile_native_backend_sync(
-        self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
-    ) -> None:
-        """Provision missing or stopped Oracle AQ or TxEventQ queues on a synchronous driver."""
-        _reconcile_oracle_native_backend_sync(driver, backend_name, targets, create_schema=create_schema)
-
-    async def reconcile_native_backend_async(
-        self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
-    ) -> None:
-        """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
-        await _reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
-
     def _schema_target(self) -> SchemaTarget:
         """Build the Oracle queue table SchemaTarget using cached version storage when resolved."""
         storage_type = _resolve_cached_oracle_json_storage(self._config, self._json_storage_override)
@@ -388,30 +376,6 @@ class OracleAsyncEventQueueStore(BaseEventQueueStore["OracleAsyncConfig"]):
             _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name()),
             dialect="oracle",
         )
-
-    def _index_existence_target(self) -> "tuple[str | None, str]":
-        """Return optional schema and table name for catalog index lookup."""
-        return _oracle_index_existence_target(self.table_name)
-
-    def _wrap_create_statement(self, statement: str, object_type: str) -> str:
-        """Wrap Oracle companion index DDL in PL/SQL duplicate-index error handling."""
-        return _oracle_wrap_create_statement(statement, object_type)
-
-    def _column_types(self) -> "tuple[str, str, str]":
-        """Return Oracle column types based on storage mode."""
-        storage = self._json_storage_override or JSONStorageType.BLOB_JSON
-        if storage == JSONStorageType.JSON_NATIVE:
-            return "JSON", "JSON", "TIMESTAMP"
-        return "BLOB", "BLOB", "TIMESTAMP"
-
-    def _string_type(self, length: int) -> str:
-        """Return Oracle VARCHAR2 type syntax."""
-        return f"VARCHAR2({length})"
-
-    def _index_name(self) -> str:
-        """Return index name truncated to Oracle's 30-character limit."""
-        base_name = f"idx_{self.table_name.replace('.', '_')}_channel_status"
-        return base_name[:30]
 
     async def _detect_json_storage_type(self) -> JSONStorageType:
         """Resolve the JSON storage type from the configured override or server version."""
@@ -487,25 +451,6 @@ def _resolve_cached_oracle_json_storage(config: Any, override: "JSONStorageType 
     if cache is not None and cache.resolved:
         return storage_type_from_version(cache.version)
     return JSONStorageType.BLOB_JSON
-
-
-def _oracle_index_existence_target(table_name: str) -> "tuple[str | None, str]":
-    """Split a table name into optional schema and bare table name."""
-    if "." in table_name:
-        schema_name, bare_table = table_name.split(".", 1)
-        return schema_name, bare_table
-    return None, table_name
-
-
-def _oracle_wrap_create_statement(statement: str, object_type: str) -> str:
-    """Wrap Oracle CREATE INDEX statements in PL/SQL duplicate-index handling."""
-    if object_type == "index":
-        escaped = statement.replace("'", "''")
-        return (
-            f"BEGIN EXECUTE IMMEDIATE '{escaped}'; "
-            "EXCEPTION WHEN OTHERS THEN IF SQLCODE NOT IN (-955, -1408) THEN RAISE; END IF; END;"
-        )
-    return statement
 
 
 def _init_oracle_settings(extension_settings: "dict[str, Any]") -> "tuple[bool, JSONStorageType | None]":

@@ -434,31 +434,28 @@ class SybaseDriver(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Load staged artifacts from storage into the target Sybase ASE table."""
-        if kwargs:
-            validate_load_from_storage_kwargs(kwargs)
-            return super().load_from_storage(
-                table,
-                source,
-                file_format=file_format,
-                partitioner=partitioner,
-                overwrite=overwrite,
-                storage_options=kwargs.get("storage_options"),
-                stage_table=kwargs.get("stage_table"),
-                conflict_keys=kwargs.get("conflict_keys"),
-                on_conflict=kwargs.get("on_conflict", "update"),
-                exclude_update_columns=kwargs.get("exclude_update_columns"),
-                drop_stage_table=kwargs.get("drop_stage_table", True),
-                drop_indexes=kwargs.get("drop_indexes", False),
-                concurrent_indexes=kwargs.get("concurrent_indexes", False),
-                checkpoint_table=kwargs.get("checkpoint_table"),
-                checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-                max_workers=kwargs.get("max_workers", 1),
-                executor=kwargs.get("executor", "thread"),
-                arrow_schema=kwargs.get("arrow_schema"),
-                type_casts=kwargs.get("type_casts"),
-            )
-        arrow_table, inbound = self._read_storage_arrow(source, file_format=file_format)
-        return self.load_from_arrow(table, arrow_table, partitioner=partitioner, overwrite=overwrite, telemetry=inbound)
+        validate_load_from_storage_kwargs(kwargs)
+        return super().load_from_storage(
+            table,
+            source,
+            file_format=file_format,
+            partitioner=partitioner,
+            overwrite=overwrite,
+            storage_options=kwargs.get("storage_options"),
+            stage_table=kwargs.get("stage_table"),
+            conflict_keys=kwargs.get("conflict_keys"),
+            on_conflict=kwargs.get("on_conflict", "update"),
+            exclude_update_columns=kwargs.get("exclude_update_columns"),
+            drop_stage_table=kwargs.get("drop_stage_table", True),
+            drop_indexes=kwargs.get("drop_indexes", False),
+            concurrent_indexes=kwargs.get("concurrent_indexes", False),
+            checkpoint_table=kwargs.get("checkpoint_table"),
+            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
+            max_workers=kwargs.get("max_workers", 1),
+            executor=kwargs.get("executor", "thread"),
+            arrow_schema=kwargs.get("arrow_schema"),
+            type_casts=kwargs.get("type_casts"),
+        )
 
     def collect_rows(self, cursor: "SybaseRawCursor", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         rows, column_names, _row_format = collect_rows(fetched, cursor.description or None, self._column_name_cache)

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NotRequired, Protocol, c
 from sqlspec.adapters.spanner._typing import SpannerGoogleAPICallError
 from sqlspec.adapters.spanner._typing import spanner_param_types as param_types
 from sqlspec.adapters.spanner.core import (
+    _SpannerAsyncUpdateJob,
+    _SpannerSyncUpdateJob,
     create_mapped_exception,
     execute_ddl_async,
     execute_ddl_sync,
@@ -80,6 +82,14 @@ class _SpannerLitestarStoreCommonMixin:
 
     __slots__ = ()
 
+    extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
+        "enable_row_deletion_policy",
+        "index_options",
+        "row_deletion_policy",
+        "shard_count",
+        "table_options",
+    })
+
     _dialect: ClassVar[str] = "spanner"
     _table_name: str
     _shard_count: int
@@ -95,28 +105,18 @@ class _SpannerLitestarStoreCommonMixin:
             )
         ]
 
-    def _datetime_to_timestamp(self, dt: "datetime | None") -> "datetime | None":
+    def _ensure_utc(self, dt: "datetime | None") -> "datetime | None":
+        """Return the datetime as UTC-aware, attaching UTC to a naive value."""
         if dt is None:
             return None
         if dt.tzinfo is None:
             return dt.replace(tzinfo=UTC)
         return dt
 
-    def _timestamp_to_datetime(self, ts: "datetime | None") -> "datetime | None":
-        if ts is None:
-            return None
-        if ts.tzinfo is None:
-            return ts.replace(tzinfo=UTC)
-        return ts
-
     def _build_params(
         self, key: str, expires_at: "datetime | None" = None, data: "bytes | None" = None
     ) -> "dict[str, Any]":
-        return {
-            "session_id": key,
-            "data": bytes_to_spanner(data),
-            "expires_at": self._datetime_to_timestamp(expires_at),
-        }
+        return {"session_id": key, "data": bytes_to_spanner(data), "expires_at": self._ensure_utc(expires_at)}
 
     def _get_param_types(
         self, session_id: bool = True, expires_at: bool = False, data: bool = False
@@ -252,13 +252,6 @@ class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Spann
     """
 
     __slots__ = ("_enable_row_deletion_policy", "_index_options", "_shard_count", "_table_options")
-    extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset({
-        "enable_row_deletion_policy",
-        "index_options",
-        "row_deletion_policy",
-        "shard_count",
-        "table_options",
-    })
 
     def __init__(self, config: "SpannerSyncConfig") -> None:
         super().__init__(config)
@@ -312,14 +305,14 @@ class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Spann
             return None
 
         data = result.get("data")
-        expires_at = self._timestamp_to_datetime(result.get("expires_at"))
+        expires_at = self._ensure_utc(result.get("expires_at"))
 
         if self._is_renewal_requested(renew_for) and expires_at is not None:
             new_expires = self._calculate_expires_at(renew_for)
             update_sql = self._build_renew_session_sql()
             params = self._build_params(key, new_expires)
             types = self._get_param_types(expires_at=True)
-            self._run_in_transaction(_SpannerSyncExecuteUpdateJob(update_sql, params, types))
+            self._run_in_transaction(_SpannerSyncUpdateJob(update_sql, params, types))
 
         return spanner_to_bytes(data)
 
@@ -329,13 +322,13 @@ class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Spann
         params = self._build_params(key, expires_at, data)
         types = self._get_param_types(session_id=True, expires_at=True, data=True)
         sql = self._build_upsert_sql()
-        self._run_in_transaction(_SpannerSyncUpsertJob(sql, params, types))
+        self._run_in_transaction(_SpannerSyncUpdateJob(sql, params, types))
 
     def _delete(self, key: str) -> None:
         sql = self._build_delete_sql()
         params = {"session_id": key}
         types = self._get_param_types(session_id=True)
-        self._run_in_transaction(_SpannerSyncExecuteUpdateJob(sql, params, types))
+        self._run_in_transaction(_SpannerSyncUpdateJob(sql, params, types))
 
     def _delete_all(self) -> None:
         database = self._config.get_database()
@@ -353,7 +346,7 @@ class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Spann
             row = driver.select_one_or_none(sql, {"session_id": key})
             if row is None:
                 return None
-            expires_at = self._timestamp_to_datetime(row.get("expires_at"))
+            expires_at = self._ensure_utc(row.get("expires_at"))
             if expires_at is None:
                 return None
             delta = expires_at - datetime.now(UTC)
@@ -376,13 +369,6 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
     """Spanner-backed Litestar session store using native async Spanner client."""
 
     __slots__ = ("_enable_row_deletion_policy", "_index_options", "_shard_count", "_table_options")
-    extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset({
-        "enable_row_deletion_policy",
-        "index_options",
-        "row_deletion_policy",
-        "shard_count",
-        "table_options",
-    })
 
     def __init__(self, config: "SpannerAsyncConfig") -> None:
         super().__init__(config)
@@ -399,14 +385,14 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
             return None
 
         data = result.get("data")
-        expires_at = self._timestamp_to_datetime(result.get("expires_at"))
+        expires_at = self._ensure_utc(result.get("expires_at"))
 
         if self._is_renewal_requested(renew_for) and expires_at is not None:
             new_expires = self._calculate_expires_at(renew_for)
             update_sql = self._build_renew_session_sql()
             params = self._build_params(key, new_expires)
             types = self._get_param_types(expires_at=True)
-            await self._run_in_transaction(_SpannerAsyncExecuteUpdateJob(update_sql, params, types))
+            await self._run_in_transaction(_SpannerAsyncUpdateJob(update_sql, params, types))
 
         return spanner_to_bytes(data)
 
@@ -416,13 +402,13 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
         params = self._build_params(key, expires_at, data)
         types = self._get_param_types(session_id=True, expires_at=True, data=True)
         sql = self._build_upsert_sql()
-        await self._run_in_transaction(_SpannerAsyncUpsertJob(sql, params, types))
+        await self._run_in_transaction(_SpannerAsyncUpdateJob(sql, params, types))
 
     async def delete(self, key: str) -> None:
         sql = self._build_delete_sql()
         params = {"session_id": key}
         types = self._get_param_types(session_id=True)
-        await self._run_in_transaction(_SpannerAsyncExecuteUpdateJob(sql, params, types))
+        await self._run_in_transaction(_SpannerAsyncUpdateJob(sql, params, types))
 
     async def delete_all(self) -> None:
         database = await self._database()
@@ -440,7 +426,7 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
             row = await driver.select_one_or_none(sql, {"session_id": key})
             if row is None:
                 return None
-            expires_at = self._timestamp_to_datetime(row.get("expires_at"))
+            expires_at = self._ensure_utc(row.get("expires_at"))
             if expires_at is None:
                 return None
             delta = expires_at - datetime.now(UTC)
@@ -474,89 +460,6 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
                 await execute_ddl_async(database, [self._table_ddl(), self._index_ddl()], timeout=300)
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
-
-
-class _SpannerSyncTransactionProtocol(Protocol):
-    def execute_update(
-        self, sql: str, params: "dict[str, Any] | None" = None, param_types: "dict[str, Any] | None" = None
-    ) -> int: ...
-
-
-class _SpannerSyncExecuteUpdateJob:
-    __slots__ = ("_params", "_sql", "_types")
-
-    def __init__(self, sql: str, params: "dict[str, Any] | None" = None, types: "dict[str, Any] | None" = None) -> None:
-        self._sql = sql
-        self._params = params
-        self._types = types
-
-    def __call__(self, transaction: "Transaction") -> None:
-        writer = cast("_SpannerSyncTransactionProtocol", transaction)
-        if self._params is None and self._types is None:
-            writer.execute_update(self._sql)
-            return
-        writer.execute_update(self._sql, params=self._params or {}, param_types=self._types)
-
-
-class _SpannerAsyncExecuteUpdateJob:
-    __slots__ = ("_params", "_sql", "_types")
-
-    def __init__(self, sql: str, params: "dict[str, Any] | None" = None, types: "dict[str, Any] | None" = None) -> None:
-        self._sql = sql
-        self._params = params
-        self._types = types
-
-    async def __call__(self, transaction: "AsyncTransaction") -> None:
-        if self._params is None and self._types is None:
-            await transaction.execute_update(self._sql)
-            return
-        await transaction.execute_update(self._sql, params=self._params or {}, param_types=self._types)
-
-
-class _SpannerSyncUpsertJob:
-    __slots__ = ("_params", "_sql", "_types")
-
-    def __init__(self, sql: str, params: "dict[str, Any]", types: "dict[str, Any]") -> None:
-        self._sql = sql
-        self._params = params
-        self._types = types
-
-    def __call__(self, transaction: "Transaction") -> None:
-        writer = cast("_SpannerSyncTransactionProtocol", transaction)
-        writer.execute_update(self._sql, params=self._params, param_types=self._types)
-
-
-class _SpannerAsyncUpsertJob:
-    __slots__ = ("_params", "_sql", "_types")
-
-    def __init__(self, sql: str, params: "dict[str, Any]", types: "dict[str, Any]") -> None:
-        self._sql = sql
-        self._params = params
-        self._types = types
-
-    async def __call__(self, transaction: "AsyncTransaction") -> None:
-        await transaction.execute_update(self._sql, params=self._params, param_types=self._types)
-
-
-class _SpannerSyncExecuteUpdateCountJob:
-    __slots__ = ("_sql",)
-
-    def __init__(self, sql: str) -> None:
-        self._sql = sql
-
-    def __call__(self, transaction: "Transaction") -> int:
-        writer = cast("_SpannerSyncTransactionProtocol", transaction)
-        return int(writer.execute_update(self._sql))
-
-
-class _SpannerAsyncExecuteUpdateCountJob:
-    __slots__ = ("_sql",)
-
-    def __init__(self, sql: str) -> None:
-        self._sql = sql
-
-    async def __call__(self, transaction: "AsyncTransaction") -> int:
-        return int(await transaction.execute_update(self._sql))
 
 
 def _extract_spanner_litestar_options(config: Any) -> "tuple[int, str | None, str | None, bool]":

@@ -1,7 +1,7 @@
 # Database-Family Adapter Tests
 
 Integration tests are organized by the database being exercised: `sqlite/`, `mysql/`, `postgres/`,
-`cockroach/`, `oracle/`, `mssql/`, `db2/`, `duckdb/`, `bigquery/`, `spanner/`, `gizmosql/`, and
+`cockroach/`, `oracle/`, `mssql/`, `db2/`, `pydrda/`, `duckdb/`, `bigquery/`, `spanner/`, `gizmosql/`, and
 `snowflake/`. Each family collects its portable cases from `test_shared.py` and keeps irreducible
 driver behavior below `<family>/<driver>/`.
 
@@ -233,6 +233,18 @@ Current residual inventory:
    names inside tests.
 6. When deleting a per-adapter test, confirm its behavior maps to a wired, gated contract (or an
    `extra_assertions` proof) so no coverage is silently dropped.
+
+## Suites Outside The CI Shards
+
+These suites belong to no `make test-integration-*` target and no CI shard. Run them explicitly.
+
+| Suite | Needs |
+| --- | --- |
+| `sqlanywhere/` | The `sqlanydb` package and a `pytest-databases` SQL Anywhere container (one per worker). |
+| `teradata/` | `TERADATA_HOST`, or a licensed image named by `TERADATA_TEST_IMAGE`. |
+| `adbc/test_teradata_adbc.py` | `SQLSPEC_TERADATA_ADBC_URI` (native Columnar Teradata ADBC) or `SQLSPEC_TERADATA_FLIGHTSQL_URI` (Teradata Flight SQL). |
+| `databricks/` | `DATABRICKS_SERVER_HOSTNAME`, `DATABRICKS_HTTP_PATH`, and `DATABRICKS_ACCESS_TOKEN` or OAuth credentials (`DATABRICKS_CLIENT_ID`/`DATABRICKS_CLIENT_SECRET` or `DATABRICKS_AUTH_TYPE`). |
+| `test_tenant_commit_semantics.py` | Mixes six database families in one file; run with `-k <family>` against the matching container or live service. |
 
 ## Running
 

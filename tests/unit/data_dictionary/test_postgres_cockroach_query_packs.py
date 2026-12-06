@@ -692,3 +692,14 @@ def test_cockroachdb_missing_domain_query_raises_runtime_error() -> None:
     """Missing CockroachDB query pack lookup raises a contextual RuntimeError."""
     with pytest.raises(RuntimeError, match="Missing CockroachDB data-dictionary query: nonexistent/missing"):
         cockroachdb_dictionary_module._cockroach_domain_sql("nonexistent", "missing")
+
+
+def test_postgres_indexes_by_table_separates_key_and_included_columns() -> None:
+    """PostgreSQL indexes by_table separates key and included columns and returns definition."""
+    query_text = DataDictionaryLoader().get_domain_query_text("postgres", "indexes", "by_table") or ""
+
+    assert "keys.ord <= ix.indnkeyatts" in query_text
+    assert "AS included_columns" in query_text
+    assert "pg_catalog.pg_get_indexdef(i.oid)::text AS definition" in query_text
+    assert ":schema_name" in query_text and ":table_name" in query_text
+    assert "ANY(ix.indkey)" not in query_text

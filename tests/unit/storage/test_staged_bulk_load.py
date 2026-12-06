@@ -3,7 +3,7 @@
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -20,11 +20,18 @@ from sqlspec.adapters.sybase._typing import SybaseConnection
 from sqlspec.adapters.sybase.core import default_statement_config as sybase_statement_config
 from sqlspec.exceptions import SQLSpecError
 from sqlspec.storage import StorageBridgeJob
+from sqlspec.storage._ingest import (
+    execute_load_from_storage_async,
+    execute_load_from_storage_sync,
+    execute_staged_load_async,
+    execute_staged_load_sync,
+)
 from sqlspec.storage._staging_sql import (
     build_checkpoint_insert_sql,
     build_checkpoint_select_sql,
     build_checkpoint_table_ddl,
     build_create_table_from_arrow_schema,
+    build_delete_all_sql,
     build_drop_stage_table_sql,
     build_stage_merge_sql,
     build_stage_table_ddl,
@@ -644,3 +651,98 @@ async def test_staged_storage_ingest_rejects_columns_absent_from_target_table(
                 assert sync_drv.select("SELECT id, label FROM items") == []
         finally:
             sync_cfg.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("dialect", "expected"),
+    [
+        ("spanner", "DELETE FROM t WHERE TRUE"),
+        ("spangres", "DELETE FROM t WHERE TRUE"),
+        ("bigquery", "DELETE FROM t WHERE TRUE"),
+        ("postgres", "DELETE FROM t"),
+        ("sqlite", "DELETE FROM t"),
+    ],
+)
+def test_build_delete_all_sql_adds_where_only_where_required(dialect: str, expected: str) -> None:
+    """build_delete_all_sql appends WHERE TRUE only for dialects that require a WHERE clause."""
+    assert build_delete_all_sql(dialect, "t") == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("dialect", "expected"),
+    [
+        ("spanner", "DELETE FROM t WHERE TRUE"),
+        ("spangres", "DELETE FROM t WHERE TRUE"),
+        ("bigquery", "DELETE FROM t WHERE TRUE"),
+        ("postgres", "DELETE FROM t"),
+    ],
+)
+async def test_staged_overwrite_delete_has_where_clause_on_spanner_and_bigquery(
+    dialect: str, expected: str, asynchronous: bool
+) -> None:
+    """Staged overwrite load appends WHERE TRUE on Spanner, Spangres, and BigQuery only."""
+    driver = MagicMock()
+    driver.dialect = dialect
+    loaded = MagicMock(telemetry={"rows_processed": 1})
+    if asynchronous:
+        driver.execute = AsyncMock()
+        driver.execute_script = AsyncMock()
+        await execute_staged_load_async(
+            driver,
+            "t",
+            pa.table({"id": [1]}),
+            raw_loader=AsyncMock(return_value=loaded),
+            overwrite=True,
+            stage_table=True,
+        )
+        executed = [call.args[0] for call in driver.execute.await_args_list]
+    else:
+        execute_staged_load_sync(
+            driver,
+            "t",
+            pa.table({"id": [1]}),
+            raw_loader=MagicMock(return_value=loaded),
+            overwrite=True,
+            stage_table=True,
+        )
+        executed = [call.args[0] for call in driver.execute.call_args_list]
+
+    deletes = [statement for statement in executed if str(statement).startswith("DELETE")]
+    assert deletes == [expected]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("dialect", "expected"),
+    [
+        ("spanner", "DELETE FROM t WHERE TRUE"),
+        ("spangres", "DELETE FROM t WHERE TRUE"),
+        ("bigquery", "DELETE FROM t WHERE TRUE"),
+        ("postgres", "DELETE FROM t"),
+    ],
+)
+async def test_multi_shard_overwrite_delete_has_where_clause_on_spanner_and_bigquery(
+    tmp_path: Path, dialect: str, expected: str, asynchronous: bool
+) -> None:
+    """Multi-shard overwrite load appends WHERE TRUE on Spanner, Spangres, and BigQuery only."""
+    shard = tmp_path / "part.parquet"
+    pq.write_table(pa.table({"id": [1]}), shard)
+    driver = MagicMock()
+    driver.dialect = dialect
+    loaded = MagicMock(telemetry={"rows_processed": 1})
+    if asynchronous:
+        driver.execute = AsyncMock()
+        driver.execute_script = AsyncMock()
+        driver.load_from_arrow = AsyncMock(return_value=loaded)
+        await execute_load_from_storage_async(driver, "t", [shard], file_format="parquet", overwrite=True)
+        executed = [call.args[0] for call in driver.execute.await_args_list]
+    else:
+        driver.load_from_arrow = MagicMock(return_value=loaded)
+        execute_load_from_storage_sync(driver, "t", [shard], file_format="parquet", overwrite=True)
+        executed = [call.args[0] for call in driver.execute.call_args_list]
+
+    deletes = [statement for statement in executed if str(statement).startswith("DELETE")]
+    assert deletes == [expected]

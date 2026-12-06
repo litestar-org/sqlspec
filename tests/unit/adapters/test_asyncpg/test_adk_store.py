@@ -867,3 +867,13 @@ async def test_asyncpg_get_events_limit_queries_desc_and_reverses_to_asc() -> No
     assert "ORDER BY e.timestamp DESC, e.id DESC LIMIT $5" in _normalized(sql)
     assert params == ("app", "u1", "s1", datetime(2026, 1, 1, tzinfo=UTC), 2)
     assert [e["id"] for e in events] == ["evt-2", "evt-3"]
+
+
+async def test_asyncpg_memory_simple_search_escapes_like_wildcards() -> None:
+    """Simple ILIKE memory search escapes backslash, percent, and underscore."""
+    store, conn = _memory_store_with_connection({})
+
+    await store.search_entries(query="100%_x\\y", app_name="app", user_id="user")
+
+    _, params = conn.calls[0]
+    assert "%100\\%\\_x\\\\y%" in params

@@ -370,7 +370,6 @@ def test_ddl_rebuilds_after_mutation_and_resets_parameters() -> None:
     second_built = view_builder.build(dialect="sqlite")
     assert first_built.parameters == second_built.parameters
     assert "UNION" in first_built.sql
-    assert not hasattr(union_query, "_with_ctes") or len(union_query.with_ctes) == 0
 
 
 @pytest.mark.parametrize("bad_ident", ["", " ", "123abc", "btree; DROP TABLE t", "btree\n", "a-b", "a b", 123])

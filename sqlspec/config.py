@@ -22,6 +22,7 @@ from contextlib import (
     ExitStack,
     asynccontextmanager,
     contextmanager,
+    nullcontext,
 )
 from difflib import get_close_matches
 from inspect import Signature, isawaitable, iscoroutinefunction, signature
@@ -1080,13 +1081,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
     @property
     def supports_read_routing(self) -> bool:
         """Whether replica pools or an adapter-specific read provider are available."""
-        return self.has_replicas or type(self).provide_replica_session not in {
-            DatabaseConfigProtocol.provide_replica_session,
-            NoPoolSyncConfig.provide_replica_session,
-            NoPoolAsyncConfig.provide_replica_session,
-            SyncDatabaseConfig.provide_replica_session,
-            AsyncDatabaseConfig.provide_replica_session,
-        }
+        return self.has_replicas or type(self).provide_replica_session not in _BASE_REPLICA_SESSION_PROVIDERS
 
     @property
     def replica_groups(self) -> "Mapping[str, ReplicaGroup[Any]]":
@@ -1687,12 +1682,12 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             raise ReplicaUnavailableError(msg)
         receipt = _ReadSelectionReceipt()
         reused = _get_reusable_primary_session(self, session=session, kwargs=kwargs)
+        context: Any
         if reused is not None:
-            if self.is_async:
-                return _ReadAsyncContext(_provide_reused_primary_async(reused, self, receipt), receipt)
-            return _ReadSyncContext(_provide_reused_primary_sync(reused, self, receipt), receipt)
-        provider = self.provide_session if session else self.provide_connection
-        context = provider(*args, **kwargs)
+            context = nullcontext(reused)
+        else:
+            provider = self.provide_session if session else self.provide_connection
+            context = provider(*args, **kwargs)
         if self.is_async:
             return _ReadAsyncContext(
                 self._primary_read_async(cast("AbstractAsyncContextManager[Any]", context), receipt), receipt
@@ -2915,6 +2910,15 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
         raise NotImplementedError
 
 
+_BASE_REPLICA_SESSION_PROVIDERS: "frozenset[Any]" = frozenset({
+    DatabaseConfigProtocol.provide_replica_session,
+    NoPoolSyncConfig.provide_replica_session,
+    NoPoolAsyncConfig.provide_replica_session,
+    SyncDatabaseConfig.provide_replica_session,
+    AsyncDatabaseConfig.provide_replica_session,
+})
+
+
 class _ReadSelectionReceipt:
     __slots__ = ("config",)
 
@@ -3185,16 +3189,6 @@ class ReplicaGroup(Generic[ConfigT]):
             provider: Callable[..., Any] = config.provide_session if session else config.provide_connection
             try:
                 value = stack.enter_context(cast("AbstractContextManager[Any]", provider(*args, **kwargs)))
-            except (DatabaseConnectionError, OperationalError, OSError, TimeoutError) as exc:
-                stack.__exit__(*sys.exc_info())
-                self._breaker.record_failure(index)
-                last_error = exc
-                continue
-            except BaseException:
-                self._breaker.release_probe(index)
-                stack.__exit__(*sys.exc_info())
-                raise
-            try:
                 caught_up = self._is_caught_up_sync(value, causal_token)
             except (DatabaseConnectionError, OperationalError, OSError, TimeoutError) as exc:
                 try:
@@ -3254,16 +3248,6 @@ class ReplicaGroup(Generic[ConfigT]):
                 value = await stack.enter_async_context(
                     cast("AbstractAsyncContextManager[Any]", provider(*args, **kwargs))
                 )
-            except (DatabaseConnectionError, OperationalError, OSError, TimeoutError) as exc:
-                await stack.__aexit__(*sys.exc_info())
-                self._breaker.record_failure(index)
-                last_error = exc
-                continue
-            except BaseException:
-                self._breaker.release_probe(index)
-                await stack.__aexit__(*sys.exc_info())
-                raise
-            try:
                 caught_up = await self._is_caught_up_async(value, causal_token)
             except (DatabaseConnectionError, OperationalError, OSError, TimeoutError) as exc:
                 try:
@@ -3384,19 +3368,3 @@ def _get_reusable_primary_session(
     ):
         return None
     return RoutingContext._current_reusable_primary_session(primary)
-
-
-@contextmanager
-def _provide_reused_primary_sync(
-    value: Any, config: "DatabaseConfigProtocol[Any, Any, Any]", receipt: _ReadSelectionReceipt
-) -> "Generator[Any]":
-    receipt.config = config
-    yield value
-
-
-@asynccontextmanager
-async def _provide_reused_primary_async(
-    value: Any, config: "DatabaseConfigProtocol[Any, Any, Any]", receipt: _ReadSelectionReceipt
-) -> "AsyncGenerator[Any]":
-    receipt.config = config
-    yield value

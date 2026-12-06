@@ -155,28 +155,18 @@ def _normalize_decimal_value(normalizer: "_DecimalNormalizer", value: Any) -> An
     return normalizer.convert_decimal(value)
 
 
-def _normalize_decimal_list(normalizer: "_DecimalNormalizer", value: Any) -> Any:
-    normalized_list: list[Any] | None = None
+def _normalize_decimal_sequence(normalizer: "_DecimalNormalizer", value: Any) -> Any:
+    normalized: list[Any] | None = None
     for index, item in enumerate(value):
         normalized_item = normalizer(item)
-        if normalized_list is None:
+        if normalized is None:
             if normalized_item is item:
                 continue
-            normalized_list = list(value[:index])
-        normalized_list.append(normalized_item)
-    return value if normalized_list is None else normalized_list
-
-
-def _normalize_decimal_tuple(normalizer: "_DecimalNormalizer", value: Any) -> Any:
-    normalized_tuple: list[Any] | None = None
-    for index, item in enumerate(value):
-        normalized_item = normalizer(item)
-        if normalized_tuple is None:
-            if normalized_item is item:
-                continue
-            normalized_tuple = list(value[:index])
-        normalized_tuple.append(normalized_item)
-    return value if normalized_tuple is None else tuple(normalized_tuple)
+            normalized = list(value[:index])
+        normalized.append(normalized_item)
+    if normalized is None:
+        return value
+    return tuple(normalized) if isinstance(value, tuple) else normalized
 
 
 def _normalize_decimal_dict(normalizer: "_DecimalNormalizer", value: Any) -> Any:
@@ -193,9 +183,9 @@ def _normalize_decimal_dict(normalizer: "_DecimalNormalizer", value: Any) -> Any
 
 _DECIMAL_NORMALIZER_DISPATCHER.register(decimal.Decimal, _normalize_decimal_value)
 
-_DECIMAL_NORMALIZER_DISPATCHER.register(list, _normalize_decimal_list)
+_DECIMAL_NORMALIZER_DISPATCHER.register(list, _normalize_decimal_sequence)
 
-_DECIMAL_NORMALIZER_DISPATCHER.register(tuple, _normalize_decimal_tuple)
+_DECIMAL_NORMALIZER_DISPATCHER.register(tuple, _normalize_decimal_sequence)
 
 _DECIMAL_NORMALIZER_DISPATCHER.register(dict, _normalize_decimal_dict)
 

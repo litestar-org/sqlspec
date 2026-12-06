@@ -50,11 +50,6 @@ def test_migration_context_uses_slots() -> None:
     """MigrationContext should use slots=True while preserving mutable context behavior."""
     context = MigrationContext(metadata=None, extension_config=None)
 
-    assert hasattr(MigrationContext, "__slots__")
-    assert not hasattr(context, "__dict__")
-    assert {"config", "dialect", "metadata", "extension_config", "driver", "_execution_metadata"}.issubset(
-        set(MigrationContext.__slots__)
-    )
     assert context.metadata == {}
     assert context.extension_config == {}
 

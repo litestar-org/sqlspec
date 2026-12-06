@@ -19,7 +19,6 @@ from sqlspec.adapters.sqlite.core import (
     default_statement_config,
     is_read_only_sqlite_config,
     render_pragmas,
-    require_python_version,
 )
 from sqlspec.adapters.sqlite.driver import SqliteDriver, SqliteExceptionHandler
 from sqlspec.adapters.sqlite.pool import SqliteConnectionPool
@@ -509,8 +508,6 @@ def _build_runtime_setup(features: "dict[str, Any]") -> "dict[str, Any] | None":
     )
     window_functions = runtime_setup.get("custom_window_functions", ())
     _validate_entries(window_functions, ("name", "narg", "window_class"), "custom_window_functions")
-    if window_functions:
-        require_python_version("Custom SQLite window functions", (3, 11))
 
     interval = runtime_setup.get("progress_handler_interval")
     if interval is not None and (not isinstance(interval, int) or isinstance(interval, bool) or interval < 1):

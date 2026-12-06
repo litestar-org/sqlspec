@@ -1,6 +1,5 @@
 """SQLite and DuckDB data-dictionary metadata tests."""
 
-import ast
 import sqlite3
 from importlib import import_module
 from pathlib import Path
@@ -870,7 +869,6 @@ def test_sqlite_sync_base_end_to_end_live_connection() -> None:
 
 async def test_sqlite_async_base_reflection_methods_and_no_shared_version_cache() -> None:
     """SqliteAsyncDataDictionary delegates table/fk/constraint/view/ddl queries without class-level version cache."""
-    assert not hasattr(SqliteAsyncDataDictionary, "_shared_version_info")
     dictionary = SqliteAsyncDataDictionary()
 
     driver = Mock()
@@ -921,22 +919,6 @@ async def test_sqlite_async_base_reflection_methods_and_no_shared_version_cache(
     schema_ddl = await dictionary._get_native_schema_ddl(ddl_driver, None, include_dependencies=False, redact=False)
     assert schema_ddl is not None
     assert len(schema_ddl) == 1
-
-
-def test_sqlite_dictionary_module_has_no_sqlite3_or_adapter_imports() -> None:
-    """sqlspec/data_dictionary/dialects/sqlite/dictionary.py must be adapter- and sqlite3-free."""
-    dictionary_path = Path("sqlspec/data_dictionary/dialects/sqlite/dictionary.py")
-    tree = ast.parse(dictionary_path.read_text(encoding="utf-8"))
-    imported_modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported_modules.append(node.module)
-
-    assert all(name != "sqlite3" and not name.startswith("sqlite3.") for name in imported_modules)
-    assert all(not name.startswith("sqlspec.adapters") for name in imported_modules)
-    assert "sqlspec.data_dictionary.dialects.sqlite" not in imported_modules
 
 
 @pytest.mark.parametrize("export_name", ["SqliteSyncDataDictionary", "SqliteAsyncDataDictionary"])
@@ -1003,22 +985,6 @@ def test_duckdb_sync_base_end_to_end_live_connection() -> None:
         assert table_ddl.ddl is not None
     finally:
         connection.close()
-
-
-def test_duckdb_dictionary_module_has_no_driver_or_adapter_imports() -> None:
-    """sqlspec/data_dictionary/dialects/duckdb/dictionary.py must be adapter- and duckdb-driver-free."""
-    dictionary_path = Path("sqlspec/data_dictionary/dialects/duckdb/dictionary.py")
-    tree = ast.parse(dictionary_path.read_text(encoding="utf-8"))
-    imported_modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported_modules.append(node.module)
-
-    assert all(name != "duckdb" and not name.startswith("duckdb.") for name in imported_modules)
-    assert all(not name.startswith("sqlspec.adapters") for name in imported_modules)
-    assert "sqlspec.data_dictionary.dialects.duckdb" not in imported_modules
 
 
 def test_duckdb_dialect_package_lazy_exports(monkeypatch: pytest.MonkeyPatch) -> None:

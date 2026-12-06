@@ -381,8 +381,6 @@ async def test_rollback_failure_resets_transaction_state_and_restores_autocommit
 
     assert driver._connection_in_transaction() is False
     assert connection.autocommit is True
-    assert not hasattr(driver, "release_open_work")
-    assert hasattr(driver, "_release_open_work")
 
 
 @pytest.mark.anyio

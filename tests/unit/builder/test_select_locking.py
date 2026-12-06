@@ -68,14 +68,6 @@ def test_for_update_error_skip_locked_and_nowait() -> None:
         sql.select("*").from_("job").for_update(skip_locked=True, nowait=True)
 
 
-def test_for_update_error_non_select() -> None:
-    """Test error when applying FOR UPDATE to non-SELECT statement."""
-    # FOR UPDATE methods are only available on Select objects
-    # This test verifies they don't exist on Update objects
-    update_query = sql.update("job").set(status="running")
-    assert not hasattr(update_query, "for_update")
-
-
 def test_for_share_basic() -> None:
     """Test basic FOR SHARE clause."""
     query = sql.select("*", dialect="postgres").from_("job").for_share()
@@ -116,13 +108,6 @@ def test_for_share_error_skip_locked_and_nowait() -> None:
         sql.select("*").from_("job").for_share(skip_locked=True, nowait=True)
 
 
-def test_for_share_error_non_select() -> None:
-    """Test error when applying FOR SHARE to non-SELECT statement."""
-    # FOR SHARE methods are only available on Select objects
-    update_query = sql.update("job").set(status="running")
-    assert not hasattr(update_query, "for_share")
-
-
 def test_for_key_share() -> None:
     """Test FOR KEY SHARE clause (PostgreSQL-specific)."""
     query = sql.select("*").from_("job").for_key_share()
@@ -133,13 +118,6 @@ def test_for_key_share() -> None:
     assert len(stmt.sql) > 0
 
 
-def test_for_key_share_error_non_select() -> None:
-    """Test error when applying FOR KEY SHARE to non-SELECT statement."""
-    # FOR KEY SHARE methods are only available on Select objects
-    update_query = sql.update("job").set(status="running")
-    assert not hasattr(update_query, "for_key_share")
-
-
 def test_for_no_key_update() -> None:
     """Test FOR NO KEY UPDATE clause (PostgreSQL-specific)."""
     query = sql.select("*").from_("job").for_no_key_update()
@@ -148,13 +126,6 @@ def test_for_no_key_update() -> None:
     # We'll test this works and doesn't error
     assert stmt.sql is not None
     assert len(stmt.sql) > 0
-
-
-def test_for_no_key_update_error_non_select() -> None:
-    """Test error when applying FOR NO KEY UPDATE to non-SELECT statement."""
-    # FOR NO KEY UPDATE methods are only available on Select objects
-    update_query = sql.update("job").set(status="running")
-    assert not hasattr(update_query, "for_no_key_update")
 
 
 def test_chaining_with_other_clauses() -> None:

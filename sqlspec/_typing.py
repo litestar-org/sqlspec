@@ -470,17 +470,8 @@ class ArrowRecordBatchReaderProtocol(Protocol):
         ...
 
 
-_ARROW_TABLE_SHIM = ArrowTableResult
-_ARROW_RECORD_BATCH_SHIM = ArrowRecordBatchResult
-_ARROW_SCHEMA_SHIM = ArrowSchemaProtocol
-_ARROW_RECORD_BATCH_READER_SHIM = ArrowRecordBatchReaderProtocol
-
-
 class ArrowExceptionStubError(Exception):
     """Placeholder for ``pyarrow.ArrowException`` that no runtime error is an instance of."""
-
-
-_ARROW_EXCEPTION_SHIM = ArrowExceptionStubError
 
 
 @runtime_checkable
@@ -509,12 +500,6 @@ class PolarsDataFrameProtocol(Protocol):
         ...
 
 
-_PANDAS_DATAFRAME_SHIM = PandasDataFrameProtocol
-
-
-_POLARS_DATAFRAME_SHIM = PolarsDataFrameProtocol
-
-
 @runtime_checkable
 class NumpyArrayStub(Protocol):
     """Protocol stub for numpy.ndarray when numpy is not installed.
@@ -525,9 +510,6 @@ class NumpyArrayStub(Protocol):
     def tolist(self) -> "list[Any]":
         """Convert array to Python list."""
         ...
-
-
-_NUMPY_ARRAY_SHIM = NumpyArrayStub
 
 
 class _SpanShim:
@@ -558,9 +540,8 @@ class _SpanShim:
         return None
 
 
-_SPAN_SHIM = _SpanShim
-_SPAN_SHIM.__name__ = "Span"
-_SPAN_SHIM.__qualname__ = "Span"
+_SpanShim.__name__ = "Span"
+_SpanShim.__qualname__ = "Span"
 
 
 class _TracerShim:
@@ -577,12 +558,11 @@ class _TracerShim:
         record_exception: bool = True,
         set_status_on_exception: bool = True,
     ) -> "_SpanShim":
-        return _SPAN_SHIM()
+        return _SpanShim()
 
 
-_TRACER_SHIM = _TracerShim
-_TRACER_SHIM.__name__ = "Tracer"
-_TRACER_SHIM.__qualname__ = "Tracer"
+_TracerShim.__name__ = "Tracer"
+_TracerShim.__qualname__ = "Tracer"
 
 
 class _TraceModule:
@@ -595,7 +575,7 @@ class _TraceModule:
         schema_url: "str | None" = None,
         tracer_provider: Any = None,
     ) -> "_TracerShim":
-        return _TRACER_SHIM()  # pragma: no cover
+        return _TracerShim()  # pragma: no cover
 
     def get_tracer_provider(self) -> Any:  # pragma: no cover
         return None
@@ -603,11 +583,6 @@ class _TraceModule:
     TracerProvider = type(None)
     StatusCode = type(None)
     Status = type(None)
-
-
-_TRACE_SHIM = _TraceModule()
-_STATUS_CODE_SHIM = type(None)
-_STATUS_SHIM = type(None)
 
 
 class _Metric:
@@ -651,37 +626,25 @@ class _MetricInstance:
 class _CounterShim(_Metric):
     __slots__ = ()
 
-    def labels(self, *labelvalues: str, **labelkwargs: str) -> "_MetricInstance":
-        return _MetricInstance()  # pragma: no cover
 
-
-_COUNTER_SHIM = _CounterShim
-_COUNTER_SHIM.__name__ = "Counter"
-_COUNTER_SHIM.__qualname__ = "Counter"
+_CounterShim.__name__ = "Counter"
+_CounterShim.__qualname__ = "Counter"
 
 
 class _GaugeShim(_Metric):
     __slots__ = ()
 
-    def labels(self, *labelvalues: str, **labelkwargs: str) -> "_MetricInstance":
-        return _MetricInstance()  # pragma: no cover
 
-
-_GAUGE_SHIM = _GaugeShim
-_GAUGE_SHIM.__name__ = "Gauge"
-_GAUGE_SHIM.__qualname__ = "Gauge"
+_GaugeShim.__name__ = "Gauge"
+_GaugeShim.__qualname__ = "Gauge"
 
 
 class _HistogramShim(_Metric):
     __slots__ = ()
 
-    def labels(self, *labelvalues: str, **labelkwargs: str) -> "_MetricInstance":
-        return _MetricInstance()  # pragma: no cover
 
-
-_HISTOGRAM_SHIM = _HistogramShim
-_HISTOGRAM_SHIM.__name__ = "Histogram"
-_HISTOGRAM_SHIM.__qualname__ = "Histogram"
+_HistogramShim.__name__ = "Histogram"
+_HistogramShim.__qualname__ = "Histogram"
 
 
 ATTRS_INSTALLED = dependency_flag("attrs")
@@ -707,51 +670,39 @@ ALLOYDB_CONNECTOR_INSTALLED = dependency_flag("google.cloud.alloydb.connector")
 NANOID_INSTALLED = dependency_flag("fastnanoid")
 UUID_UTILS_INSTALLED = dependency_flag("uuid_utils")
 
-_BASE_MODEL_SHIM = BaseModelStub
-_TYPE_ADAPTER_SHIM = TypeAdapterStub
-_FAIL_FAST_SHIM = FailFastStub
-_DTO_DATA_SHIM = DTODataStub
-_ATTRS_INSTANCE_SHIM = AttrsInstanceStub
-_ATTRS_ASDICT_SHIM = attrs_asdict_stub
-_ATTRS_DEFINE_SHIM = attrs_define_stub
-_ATTRS_FIELD_SHIM = attrs_field_stub
-_ATTRS_FIELDS_SHIM = attrs_fields_stub
-_ATTRS_HAS_SHIM = attrs_has_stub
-_CATTRS_STRUCTURE_SHIM = cattrs_structure_stub
-_CATTRS_STRUCTURE_SHIM.__name__ = "cattrs_structure"
-_CATTRS_STRUCTURE_SHIM.__qualname__ = "cattrs_structure"
-_CATTRS_UNSTRUCTURE_SHIM = cattrs_unstructure_stub
-_CATTRS_UNSTRUCTURE_SHIM.__name__ = "cattrs_unstructure"
-_CATTRS_UNSTRUCTURE_SHIM.__qualname__ = "cattrs_unstructure"
+cattrs_structure_stub.__name__ = "cattrs_structure"
+cattrs_structure_stub.__qualname__ = "cattrs_structure"
+cattrs_unstructure_stub.__name__ = "cattrs_unstructure"
+cattrs_unstructure_stub.__qualname__ = "cattrs_unstructure"
 _LAZY_EXPORTS: "dict[str, tuple[str, str | None, Any]]" = {
-    "ArrowException": ("pyarrow", "ArrowException", _ARROW_EXCEPTION_SHIM),
-    "ArrowRecordBatch": ("pyarrow", "RecordBatch", _ARROW_RECORD_BATCH_SHIM),
-    "ArrowRecordBatchReader": ("pyarrow", "RecordBatchReader", _ARROW_RECORD_BATCH_READER_SHIM),
-    "ArrowSchema": ("pyarrow", "Schema", _ARROW_SCHEMA_SHIM),
-    "ArrowTable": ("pyarrow", "Table", _ARROW_TABLE_SHIM),
-    "AttrsInstance": ("attrs", "AttrsInstance", _ATTRS_INSTANCE_SHIM),
-    "BaseModel": ("pydantic", "BaseModel", _BASE_MODEL_SHIM),
-    "Counter": ("prometheus_client", "Counter", _COUNTER_SHIM),
-    "DTOData": ("litestar.dto.data_structures", "DTOData", _DTO_DATA_SHIM),
-    "FailFast": ("pydantic", "FailFast", _FAIL_FAST_SHIM),
-    "Gauge": ("prometheus_client", "Gauge", _GAUGE_SHIM),
-    "Histogram": ("prometheus_client", "Histogram", _HISTOGRAM_SHIM),
-    "NumpyArray": ("numpy", "ndarray", _NUMPY_ARRAY_SHIM),
-    "PandasDataFrame": ("pandas", "DataFrame", _PANDAS_DATAFRAME_SHIM),
-    "PolarsDataFrame": ("polars", "DataFrame", _POLARS_DATAFRAME_SHIM),
-    "Span": ("opentelemetry.trace", "Span", _SPAN_SHIM),
-    "Status": ("opentelemetry.trace", "Status", _STATUS_SHIM),
-    "StatusCode": ("opentelemetry.trace", "StatusCode", _STATUS_CODE_SHIM),
-    "Tracer": ("opentelemetry.trace", "Tracer", _TRACER_SHIM),
-    "TypeAdapter": ("pydantic", "TypeAdapter", _TYPE_ADAPTER_SHIM),
-    "attrs_asdict": ("attrs", "asdict", _ATTRS_ASDICT_SHIM),
-    "attrs_define": ("attrs", "define", _ATTRS_DEFINE_SHIM),
-    "attrs_field": ("attrs", "field", _ATTRS_FIELD_SHIM),
-    "attrs_fields": ("attrs", "fields", _ATTRS_FIELDS_SHIM),
-    "attrs_has": ("attrs", "has", _ATTRS_HAS_SHIM),
-    "cattrs_structure": ("cattrs", "structure", _CATTRS_STRUCTURE_SHIM),
-    "cattrs_unstructure": ("cattrs", "unstructure", _CATTRS_UNSTRUCTURE_SHIM),
-    "trace": ("opentelemetry.trace", None, _TRACE_SHIM),
+    "ArrowException": ("pyarrow", "ArrowException", ArrowExceptionStubError),
+    "ArrowRecordBatch": ("pyarrow", "RecordBatch", ArrowRecordBatchResult),
+    "ArrowRecordBatchReader": ("pyarrow", "RecordBatchReader", ArrowRecordBatchReaderProtocol),
+    "ArrowSchema": ("pyarrow", "Schema", ArrowSchemaProtocol),
+    "ArrowTable": ("pyarrow", "Table", ArrowTableResult),
+    "AttrsInstance": ("attrs", "AttrsInstance", AttrsInstanceStub),
+    "BaseModel": ("pydantic", "BaseModel", BaseModelStub),
+    "Counter": ("prometheus_client", "Counter", _CounterShim),
+    "DTOData": ("litestar.dto.data_structures", "DTOData", DTODataStub),
+    "FailFast": ("pydantic", "FailFast", FailFastStub),
+    "Gauge": ("prometheus_client", "Gauge", _GaugeShim),
+    "Histogram": ("prometheus_client", "Histogram", _HistogramShim),
+    "NumpyArray": ("numpy", "ndarray", NumpyArrayStub),
+    "PandasDataFrame": ("pandas", "DataFrame", PandasDataFrameProtocol),
+    "PolarsDataFrame": ("polars", "DataFrame", PolarsDataFrameProtocol),
+    "Span": ("opentelemetry.trace", "Span", _SpanShim),
+    "Status": ("opentelemetry.trace", "Status", type(None)),
+    "StatusCode": ("opentelemetry.trace", "StatusCode", type(None)),
+    "Tracer": ("opentelemetry.trace", "Tracer", _TracerShim),
+    "TypeAdapter": ("pydantic", "TypeAdapter", TypeAdapterStub),
+    "attrs_asdict": ("attrs", "asdict", attrs_asdict_stub),
+    "attrs_define": ("attrs", "define", attrs_define_stub),
+    "attrs_field": ("attrs", "field", attrs_field_stub),
+    "attrs_fields": ("attrs", "fields", attrs_fields_stub),
+    "attrs_has": ("attrs", "has", attrs_has_stub),
+    "cattrs_structure": ("cattrs", "structure", cattrs_structure_stub),
+    "cattrs_unstructure": ("cattrs", "unstructure", cattrs_unstructure_stub),
+    "trace": ("opentelemetry.trace", None, _TraceModule()),
 }
 
 

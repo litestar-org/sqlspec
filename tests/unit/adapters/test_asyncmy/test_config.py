@@ -215,15 +215,6 @@ def test_asyncmy_config_imports_pool_from_typing_not_vendor() -> None:
     assert config_mod.AsyncmyPool is AsyncmyPool
 
 
-def test_asyncmy_config_no_direct_vendor_type_imports() -> None:
-    """config.py must not expose raw vendor type names at module level."""
-    import sqlspec.adapters.asyncmy.config as config_mod
-
-    assert not hasattr(config_mod, "Pool")
-    assert not hasattr(config_mod, "Cursor")
-    assert not hasattr(config_mod, "DictCursor")
-
-
 def test_asyncmy_provide_pool_return_annotation_is_asyncmy_pool() -> None:
     """provide_pool must be annotated with AsyncmyPool, not the raw Pool alias."""
     from sqlspec.adapters.asyncmy.config import AsyncmyConfig

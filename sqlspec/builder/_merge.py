@@ -296,9 +296,9 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         if dialect == "vantage":
             return self._create_teradata_select_source(data, alias)
         if dialect == "db2":
-            return self._create_db2_select_source(data, columns, is_list, alias)
+            return self._create_db2_select_source(data, columns, alias)
 
-        return self._create_select_union_source(data, columns, is_list, alias)
+        return self._create_select_union_source(data, columns)
 
     def _create_postgres_json_source(
         self, data: "list[dict[str, Any]]", columns: "list[str]", is_list: bool, alias: "str | None"
@@ -553,7 +553,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         )
 
     def _create_db2_select_source(
-        self, data: "list[dict[str, Any]]", columns: "list[str]", is_list: bool, alias: "str | None"
+        self, data: "list[dict[str, Any]]", columns: "list[str]", alias: "str | None"
     ) -> "exp.Expr":
         """Create a Db2 USING source whose parameter markers are CAST to value-derived types.
 
@@ -564,7 +564,6 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         Args:
             data: Source rows.
             columns: Column names taken from the first row.
-            is_list: Whether the source was supplied as a list of rows.
             alias: Optional alias for the source.
 
         Returns:
@@ -572,9 +571,8 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
             parenthesized query.
         """
         builder = cast("QueryBuilder", self)
-        rows = data if is_list else data[:1]
         sample_values: dict[str, Any] = {}
-        for record in rows:
+        for record in data:
             for column, value in record.items():
                 if value is None:
                     continue
@@ -589,7 +587,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         }
 
         source_expr: exp.Expr | None = None
-        for row in rows:
+        for row in data:
             select_items: list[exp.Expr] = []
             for column in columns:
                 value = row.get(column)
@@ -620,9 +618,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
             )
         return exp.paren(query, copy=False)
 
-    def _create_select_union_source(
-        self, data: "list[dict[str, Any]]", columns: "list[str]", is_list: bool, alias: "str | None"
-    ) -> "exp.Expr":
+    def _create_select_union_source(self, data: "list[dict[str, Any]]", columns: "list[str]") -> "exp.Expr":
         """Create fallback SELECT UNION source for other databases."""
         parameterized_values: list[list[exp.Expr]] = []
         for row in data:
@@ -640,34 +636,19 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                 row_params.append(placeholder)
             parameterized_values.append(row_params)
 
-        if is_list:
-            union_selects: list[exp.Select] = []
-            for row_params in parameterized_values:
-                select_expr = exp.Select()
-                select_expr.set(
-                    "expressions",
-                    [exp.alias_(row_params[index], column, copy=False) for index, column in enumerate(columns)],
-                )
-                union_selects.append(select_expr)
-
-            source_expr: exp.Expr
-            if len(union_selects) == 1:
-                source_expr = union_selects[0]
-            else:
-                union_expr: exp.Expr = union_selects[0]
-                for select in union_selects[1:]:
-                    union_expr = exp.Union(this=union_expr, expression=select, distinct=False)
-                source_expr = union_expr
-
-            return exp.paren(source_expr, copy=False)
-
-        select_expr = exp.Select()
-        select_expr.set(
-            "expressions",
-            [exp.alias_(parameterized_values[0][index], column, copy=False) for index, column in enumerate(columns)],
-        )
-
-        return exp.paren(select_expr, copy=False)
+        source_expr: exp.Expr | None = None
+        for row_params in parameterized_values:
+            select_expr = exp.Select()
+            select_expr.set(
+                "expressions",
+                [exp.alias_(row_params[index], column, copy=False) for index, column in enumerate(columns)],
+            )
+            source_expr = (
+                select_expr
+                if source_expr is None
+                else exp.Union(this=source_expr, expression=select_expr, distinct=False)
+            )
+        return exp.paren(cast("exp.Expr", source_expr), copy=False)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -952,14 +933,6 @@ class Merge(
             f"See the SQLSpec documentation for examples."
         )
         raise DialectNotSupportedError(msg)
-
-    def _move_oracle_when_conditions(self, dialect_name: str | None) -> None:
-        """Normalize WHEN clause conditions for dialect quirks on the builder's expression."""
-        if dialect_name != "oracle":
-            return
-        merge_expr = self.get_expression()
-        if merge_expr is not None:
-            self._move_oracle_when_conditions_on_expr(merge_expr)
 
     def _move_oracle_when_conditions_on_expr(self, merge_expr: exp.Expr) -> None:
         """Normalize WHEN clause conditions for Oracle on a target MERGE expression."""

@@ -61,8 +61,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
         AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
         """
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(sql.encode(), (key,))
@@ -99,8 +98,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
             updated_at = CURRENT_TIMESTAMP
         """
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             await conn.execute(sql.encode(), (key, data, expires_at))
             if store_connection.owned:
@@ -109,8 +107,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
     async def delete(self, key: str) -> None:
         sql = f"DELETE FROM {self._table_name} WHERE session_id = %s"
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             await conn.execute(sql.encode(), (key,))
             if store_connection.owned:
@@ -119,8 +116,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
     async def delete_all(self) -> None:
         sql = f"DELETE FROM {self._table_name}"
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             await conn.execute(sql.encode())
             if store_connection.owned:
@@ -134,8 +130,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
         AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
         """
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             async with conn.cursor() as cur:
                 await cur.execute(sql.encode(), (key,))
@@ -148,8 +143,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
         WHERE session_id = %s
         """
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(sql.encode(), (key,))
@@ -170,8 +164,7 @@ class CockroachPsycopgAsyncStore(BaseSQLSpecStore["CockroachPsycopgAsyncConfig"]
     async def delete_expired(self) -> int:
         sql = f"DELETE FROM {self._table_name} WHERE expires_at <= CURRENT_TIMESTAMP"
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             async with conn.cursor() as cur:
                 await cur.execute(sql.encode())

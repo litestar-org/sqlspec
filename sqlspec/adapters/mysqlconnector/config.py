@@ -513,27 +513,7 @@ class MysqlConnectorSyncConfig(
         return merge_derive_overrides(config, overrides, clear_pool_name=True)
 
     def _build_replica_spec_overrides(self, spec_input: "str | bool | Mapping[str, Any]") -> dict[str, Any]:
-        values = parse_mysql_replica_shorthand(spec_input)
-        read_only = values.pop("read_only", True)
-        connection = dict(values.pop("connection_config_overrides", {}))
-        config_keys = {
-            "driver_features_overrides",
-            "statement_config",
-            "migration_config",
-            "extension_config",
-            "observability_config",
-            "bind_key",
-        }
-        forwarded = {key: values.pop(key) for key in tuple(values) if key in config_keys}
-        connection.update(values)
-        read_only = connection.pop("read_only", read_only)
-        if read_only is not False:
-            connection.setdefault("pool_reset_session", False)
-        driver_features_overrides = dict(forwarded.get("driver_features_overrides") or {})
-        driver_features_overrides["_replica_read_only"] = read_only is not False
-        forwarded["driver_features_overrides"] = driver_features_overrides
-        forwarded["connection_config_overrides"] = connection
-        return forwarded
+        return _replica_spec_overrides(spec_input)
 
     def _ensure_connection(self, connection: "MysqlConnectorSyncConnection") -> None:
         """Initialize connection state after creation or a native session reset."""
@@ -710,27 +690,7 @@ class MysqlConnectorAsyncConfig(
         return merge_derive_overrides(config, overrides, clear_pool_name=True)
 
     def _build_replica_spec_overrides(self, spec_input: "str | bool | Mapping[str, Any]") -> dict[str, Any]:
-        values = parse_mysql_replica_shorthand(spec_input)
-        read_only = values.pop("read_only", True)
-        connection = dict(values.pop("connection_config_overrides", {}))
-        config_keys = {
-            "driver_features_overrides",
-            "statement_config",
-            "migration_config",
-            "extension_config",
-            "observability_config",
-            "bind_key",
-        }
-        forwarded = {key: values.pop(key) for key in tuple(values) if key in config_keys}
-        connection.update(values)
-        read_only = connection.pop("read_only", read_only)
-        if read_only is not False:
-            connection.setdefault("pool_reset_session", False)
-        driver_features_overrides = dict(forwarded.get("driver_features_overrides") or {})
-        driver_features_overrides["_replica_read_only"] = read_only is not False
-        forwarded["driver_features_overrides"] = driver_features_overrides
-        forwarded["connection_config_overrides"] = connection
-        return forwarded
+        return _replica_spec_overrides(spec_input)
 
     async def _create_pool(self) -> "MysqlConnectorAsyncPool":
         if MysqlConnectorAsyncPool is None:
@@ -804,6 +764,30 @@ class MysqlConnectorAsyncConfig(
                 await connection.close()
             raise
         return connection
+
+
+def _replica_spec_overrides(spec_input: "str | bool | Mapping[str, Any]") -> dict[str, Any]:
+    values = parse_mysql_replica_shorthand(spec_input)
+    read_only = values.pop("read_only", True)
+    connection = dict(values.pop("connection_config_overrides", {}))
+    config_keys = {
+        "driver_features_overrides",
+        "statement_config",
+        "migration_config",
+        "extension_config",
+        "observability_config",
+        "bind_key",
+    }
+    forwarded = {key: values.pop(key) for key in tuple(values) if key in config_keys}
+    connection.update(values)
+    read_only = connection.pop("read_only", read_only)
+    if read_only is not False:
+        connection.setdefault("pool_reset_session", False)
+    driver_features_overrides = dict(forwarded.get("driver_features_overrides") or {})
+    driver_features_overrides["_replica_read_only"] = read_only is not False
+    forwarded["driver_features_overrides"] = driver_features_overrides
+    forwarded["connection_config_overrides"] = connection
+    return forwarded
 
 
 def _disconnect_raw_sync(raw_cnx: Any) -> None:

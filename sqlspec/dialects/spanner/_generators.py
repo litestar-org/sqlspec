@@ -320,56 +320,45 @@ def _render_tokenize_fulltext(generator: Any, expression: exp.Expr) -> str:
     return f"TOKENIZE_FULLTEXT({this})"
 
 
+def _render_options_sql(generator: Any, properties: Any) -> str:
+    """Render the ``key = value`` pairs of an OPTIONS property list."""
+    return ", ".join([
+        f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in properties.expressions
+    ])
+
+
 def _spanner_index_sql(generator: Any, expression: exp.Index) -> str:
     """Render Spanner INDEX, VECTOR INDEX, or SEARCH INDEX DDL."""
     kind = expression.args.get("kind")
-    if kind == "VECTOR":
+    if kind in {"VECTOR", "SEARCH"}:
         exists_sql = " IF NOT EXISTS" if expression.args.get("exists") else ""
         name = generator.sql(expression, "this")
         table = generator.sql(expression, "table")
         params = generator.sql(expression, "params")
         cols_sql = f"({params})" if not params.startswith("(") else params
-        parts = [f"CREATE VECTOR INDEX{exists_sql} {name} ON {table} {cols_sql}"]
+        parts = [f"CREATE {kind} INDEX{exists_sql} {name} ON {table} {cols_sql}"]
         storing = expression.args.get("storing")
         if storing:
             storing_cols = ", ".join(generator.sql(c) for c in storing)
             parts.append(f"STORING ({storing_cols})")
-        where = expression.args.get("where")
+        where = expression.args.get("where") if kind == "VECTOR" else None
         if where:
             if isinstance(where, exp.Where) and isinstance(where.this, exp.Not) and isinstance(where.this.this, exp.Is):
                 is_expr = where.this.this
                 parts.append(f"WHERE {generator.sql(is_expr, 'this')} IS NOT {generator.sql(is_expr, 'expression')}")
             else:
                 parts.append(generator.sql(where).strip())
+        if kind == "SEARCH":
+            partition_by = expression.args.get("partition_by")
+            if partition_by:
+                part_cols = ", ".join(generator.sql(c) for c in partition_by)
+                parts.append(f"PARTITION BY {part_cols}")
+            order = expression.args.get("order")
+            if order:
+                parts.append(generator.sql(order).strip())
         options = expression.args.get("options")
         if options:
-            opts_list = [f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in options.expressions]
-            opts_str = ", ".join(opts_list)
-            parts.append(f"OPTIONS ({opts_str})")
-        return " ".join(parts)
-    if kind == "SEARCH":
-        exists_sql = " IF NOT EXISTS" if expression.args.get("exists") else ""
-        name = generator.sql(expression, "this")
-        table = generator.sql(expression, "table")
-        params = generator.sql(expression, "params")
-        cols_sql = f"({params})" if not params.startswith("(") else params
-        parts = [f"CREATE SEARCH INDEX{exists_sql} {name} ON {table} {cols_sql}"]
-        storing = expression.args.get("storing")
-        if storing:
-            storing_cols = ", ".join(generator.sql(c) for c in storing)
-            parts.append(f"STORING ({storing_cols})")
-        partition_by = expression.args.get("partition_by")
-        if partition_by:
-            part_cols = ", ".join(generator.sql(c) for c in partition_by)
-            parts.append(f"PARTITION BY {part_cols}")
-        order = expression.args.get("order")
-        if order:
-            parts.append(generator.sql(order).strip())
-        options = expression.args.get("options")
-        if options:
-            opts_list = [f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in options.expressions]
-            opts_str = ", ".join(opts_list)
-            parts.append(f"OPTIONS ({opts_str})")
+            parts.append(f"OPTIONS ({_render_options_sql(generator, options)})")
         return " ".join(parts)
     orig = _original_pg_index_transform if _get_dialect_name(generator) == "Spangres" else _original_bq_index_transform
     if orig is not None:
@@ -417,9 +406,7 @@ def _spanner_ddl_create_sql(generator: Any, expression: exp.Create) -> "str | No
         exists = " IF NOT EXISTS" if expression.args.get("exists") else ""
         props = expression.args.get("properties")
         if props:
-            opts_list = [f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in props.expressions]
-            opts_str = ", ".join(opts_list)
-            return f"CREATE SEQUENCE{exists} {name} OPTIONS ({opts_str})"
+            return f"CREATE SEQUENCE{exists} {name} OPTIONS ({_render_options_sql(generator, props)})"
         return f"CREATE SEQUENCE{exists} {name}"
     if expression.kind == "CHANGE STREAM":
         name = generator.sql(expression, "this")
@@ -441,9 +428,7 @@ def _spanner_ddl_create_sql(generator: Any, expression: exp.Create) -> "str | No
                 parts.append(f"FOR {target_str}")
         props = expression.args.get("properties")
         if props:
-            opts_list = [f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in props.expressions]
-            opts_str = ", ".join(opts_list)
-            parts.append(f"OPTIONS ({opts_str})")
+            parts.append(f"OPTIONS ({_render_options_sql(generator, props)})")
         return " ".join(parts)
     return None
 
@@ -492,22 +477,12 @@ def _pg_create_transform(self: Any, expression: exp.Create) -> str:
 def _spanner_alter_sql(generator: Any, expression: exp.Alter) -> str:
     """Render ALTER statements for Spanner including SEQUENCE and CHANGE STREAM."""
     kind = expression.args.get("kind")
-    if kind == "SEQUENCE":
+    if kind in {"SEQUENCE", "CHANGE STREAM"}:
         name = generator.sql(expression, "this")
         options = expression.args.get("options")
         if options:
-            opts_list = [f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in options.expressions]
-            opts_str = ", ".join(opts_list)
-            return f"ALTER SEQUENCE {name} SET OPTIONS ({opts_str})"
-        return f"ALTER SEQUENCE {name}"
-    if kind == "CHANGE STREAM":
-        name = generator.sql(expression, "this")
-        options = expression.args.get("options")
-        if options:
-            opts_list = [f"{generator.sql(p.this)} = {generator.sql(p.args.get('value'))}" for p in options.expressions]
-            opts_str = ", ".join(opts_list)
-            return f"ALTER CHANGE STREAM {name} SET OPTIONS ({opts_str})"
-        return f"ALTER CHANGE STREAM {name}"
+            return f"ALTER {kind} {name} SET OPTIONS ({_render_options_sql(generator, options)})"
+        return f"ALTER {kind} {name}"
     orig = _original_pg_alter_transform if _get_dialect_name(generator) == "Spangres" else _original_bq_alter_transform
     if orig is not None:
         return str(orig(generator, expression))
@@ -527,28 +502,15 @@ def _spanner_drop_sql(generator: Any, expression: exp.Drop) -> str:
     return str(generator.drop_sql(expression))
 
 
-def _render_spanner_hint(generator: Any, expression: exp.Hint) -> str:
-    """Render @{key=val, ...} hint syntax for Spanner GoogleSQL."""
+def _render_hint_body(generator: Any, expression: exp.Hint) -> str:
+    """Render the comma-separated ``key=val`` entries shared by both Spanner hint syntaxes."""
     parts: list[str] = []
     for e in expression.expressions:
         if isinstance(e, exp.EQ):
             parts.append(f"{generator.sql(e.this)}={generator.sql(e.expression)}")
         else:
             parts.append(generator.sql(e))
-    inner = ", ".join(parts)
-    return f"@{{{inner}}}"
-
-
-def _render_spangres_hint(generator: Any, expression: exp.Hint) -> str:
-    """Render /*@ key=val, ... */ hint syntax for Spangres PostgreSQL."""
-    parts: list[str] = []
-    for e in expression.expressions:
-        if isinstance(e, exp.EQ):
-            parts.append(f"{generator.sql(e.this)}={generator.sql(e.expression)}")
-        else:
-            parts.append(generator.sql(e))
-    inner = ", ".join(parts)
-    return f"/*@ {inner} */"
+    return ", ".join(parts)
 
 
 def _spanner_select_sql(generator: Any, expression: exp.Select) -> str:
@@ -557,13 +519,7 @@ def _spanner_select_sql(generator: Any, expression: exp.Select) -> str:
     if hint:
         expr_copy = expression.copy()
         expr_copy.set("hint", None)
-        hint_sql = generator.sql(hint)
-        body_sql = (
-            _original_bq_select_transform(generator, expr_copy)
-            if _original_bq_select_transform is not None
-            else BigQueryGenerator.select_sql(generator, expr_copy)
-        )
-        return f"{hint_sql} {body_sql}"
+        return f"{generator.sql(hint)} {_spanner_select_sql(generator, expr_copy)}"
     if _original_bq_select_transform is not None:
         return str(_original_bq_select_transform(generator, expression))
     return BigQueryGenerator.select_sql(generator, expression)
@@ -575,13 +531,7 @@ def _spangres_select_sql(generator: Any, expression: exp.Select) -> str:
     if hint:
         expr_copy = expression.copy()
         expr_copy.set("hint", None)
-        hint_sql = generator.sql(hint)
-        body_sql = (
-            _original_pg_select_transform(generator, expr_copy)
-            if _original_pg_select_transform is not None
-            else PostgresGenerator.select_sql(generator, expr_copy)
-        )
-        return f"{hint_sql} {body_sql}"
+        return f"{generator.sql(hint)} {_spangres_select_sql(generator, expr_copy)}"
     if _original_pg_select_transform is not None:
         return str(_original_pg_select_transform(generator, expression))
     return PostgresGenerator.select_sql(generator, expression)
@@ -612,16 +562,6 @@ def _render_table_with_hints(generator: Any, expression: exp.Table, original_tra
     if original_transform is not None:
         return str(original_transform(generator, expression))
     return str(default_fn(generator, expression))
-
-
-def _spanner_table_sql(generator: Any, expression: exp.Table) -> str:
-    """Render table reference followed by @{...} table hint before any table alias."""
-    return _render_table_with_hints(generator, expression, _original_bq_table_transform, BigQueryGenerator.table_sql)
-
-
-def _spangres_table_sql(generator: Any, expression: exp.Table) -> str:
-    """Render table reference followed by /*@ ... */ table hint before any table alias."""
-    return _render_table_with_hints(generator, expression, _original_pg_table_transform, PostgresGenerator.table_sql)
 
 
 def _bq_index_transform(generator: Any, expression: exp.Index) -> str:
@@ -744,7 +684,7 @@ def _bq_returning_transform(generator: Any, expression: exp.Returning) -> str:
 def _bq_hint_transform(generator: Any, expression: exp.Hint) -> str:
     """Transform hints for Spanner or delegate to original BigQuery transform."""
     if _get_dialect_name(generator) == "Spanner":
-        return _render_spanner_hint(generator, expression)
+        return f"@{{{_render_hint_body(generator, expression)}}}"
     if _original_bq_hint_transform is not None:
         return str(_original_bq_hint_transform(generator, expression))
     return str(generator.hint_sql(expression))
@@ -762,7 +702,9 @@ def _bq_select_transform(generator: Any, expression: exp.Select) -> str:
 def _bq_table_transform(generator: Any, expression: exp.Table) -> str:
     """Transform table references for Spanner or delegate to original BigQuery transform."""
     if _get_dialect_name(generator) == "Spanner":
-        return _spanner_table_sql(generator, expression)
+        return _render_table_with_hints(
+            generator, expression, _original_bq_table_transform, BigQueryGenerator.table_sql
+        )
     if _original_bq_table_transform is not None:
         return str(_original_bq_table_transform(generator, expression))
     return str(BigQueryGenerator.table_sql(generator, expression))
@@ -791,7 +733,7 @@ def _pg_properties_transform(self: Any, expression: exp.Properties) -> str:
 def _pg_hint_transform(generator: Any, expression: exp.Hint) -> str:
     """Transform hints for Spangres or delegate to original Postgres transform."""
     if _get_dialect_name(generator) == "Spangres":
-        return _render_spangres_hint(generator, expression)
+        return f"/*@ {_render_hint_body(generator, expression)} */"
     if _original_pg_hint_transform is not None:
         return str(_original_pg_hint_transform(generator, expression))
     return str(generator.hint_sql(expression))
@@ -809,7 +751,9 @@ def _pg_select_transform(generator: Any, expression: exp.Select) -> str:
 def _pg_table_transform(generator: Any, expression: exp.Table) -> str:
     """Transform table references for Spangres or delegate to original Postgres transform."""
     if _get_dialect_name(generator) == "Spangres":
-        return _spangres_table_sql(generator, expression)
+        return _render_table_with_hints(
+            generator, expression, _original_pg_table_transform, PostgresGenerator.table_sql
+        )
     if _original_pg_table_transform is not None:
         return str(_original_pg_table_transform(generator, expression))
     return str(PostgresGenerator.table_sql(generator, expression))

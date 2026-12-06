@@ -536,9 +536,8 @@ class Db2SyncADKStore(_Db2ADKStoreMixin, BaseSyncADKStore[Db2SyncConfig]):
         driver.execute(update_sql, (to_json(merged), utc_now(), *key_params))
         return merged
 
-    def _delete_counted(self, count_sql: str, delete_sql: str, params: tuple[Any, ...]) -> int:
+    def _delete_counted(self, delete_sql: str, params: tuple[Any, ...]) -> int:
         """Delete the matching rows in a single session; a missing table deletes nothing."""
-        _ = count_sql
         try:
             count = self._execute(delete_sql, params, commit=True)
         except SQLSpecError as exc:
@@ -965,9 +964,8 @@ class Db2AsyncADKStore(_Db2ADKStoreMixin, BaseAsyncADKStore[Db2AsyncConfig]):
         await driver.execute(update_sql, (to_json(merged), utc_now(), *key_params))
         return merged
 
-    async def _delete_counted(self, count_sql: str, delete_sql: str, params: tuple[Any, ...]) -> int:
+    async def _delete_counted(self, delete_sql: str, params: tuple[Any, ...]) -> int:
         """Delete the matching rows in a single session; a missing table deletes nothing."""
-        _ = count_sql
         try:
             count = await self._execute(delete_sql, params, commit=True)
         except SQLSpecError as exc:
@@ -1096,7 +1094,7 @@ class Db2SyncADKMemoryStore(_Db2ADKMemoryStoreMixin, BaseSyncADKMemoryStore[Db2S
 
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries for a specific session, optionally scoped by owner."""
-        _, delete_sql, params = _memory_session_delete_statements(self._memory_table, session_id, app_name, user_id)
+        delete_sql, params = _memory_session_delete_statements(self._memory_table, session_id, app_name, user_id)
         try:
             count = self._execute(delete_sql, params, commit=True)
         except SQLSpecError as exc:
@@ -1107,7 +1105,7 @@ class Db2SyncADKMemoryStore(_Db2ADKMemoryStoreMixin, BaseSyncADKMemoryStore[Db2S
 
     def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Delete memory entries older than specified days."""
-        _, delete_sql, params = _memory_retention_statements(self._memory_table, days, app_name, scope)
+        delete_sql, params = _memory_retention_statements(self._memory_table, days, app_name, scope)
         try:
             count = self._execute(delete_sql, params, commit=True)
         except SQLSpecError as exc:
@@ -1233,7 +1231,7 @@ class Db2AsyncADKMemoryStore(_Db2ADKMemoryStoreMixin, BaseAsyncADKMemoryStore[Db
 
     async def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries for a specific session, optionally scoped by owner."""
-        _, delete_sql, params = _memory_session_delete_statements(self._memory_table, session_id, app_name, user_id)
+        delete_sql, params = _memory_session_delete_statements(self._memory_table, session_id, app_name, user_id)
         try:
             count = await self._execute(delete_sql, params, commit=True)
         except SQLSpecError as exc:
@@ -1244,7 +1242,7 @@ class Db2AsyncADKMemoryStore(_Db2ADKMemoryStoreMixin, BaseAsyncADKMemoryStore[Db
 
     async def delete_entries_older_than(self, days: int, app_name: str | None = None, scope: str | None = None) -> int:
         """Delete memory entries older than specified days."""
-        _, delete_sql, params = _memory_retention_statements(self._memory_table, days, app_name, scope)
+        delete_sql, params = _memory_retention_statements(self._memory_table, days, app_name, scope)
         try:
             count = await self._execute(delete_sql, params, commit=True)
         except SQLSpecError as exc:
@@ -1539,7 +1537,7 @@ def _memory_record_from_row(row: Any) -> StoredMemory:
         timestamp=_datetime_value(row["timestamp"]),
         content_json=_json_dict(row["content_json"]),
         content_text=str(row["content_text"] or ""),
-        metadata_json=_optional_json_dict(row["metadata_json"]),
+        metadata_json=_json_dict(row["metadata_json"]) if row["metadata_json"] is not None else None,
         inserted_at=_datetime_value(row["inserted_at"]),
         embedding=None,
     )
@@ -1557,12 +1555,6 @@ def _json_dict(value: Any) -> dict[str, Any]:
     if isinstance(value, str):
         return cast("dict[str, Any]", from_json(value))
     return cast("dict[str, Any]", from_json(str(value)))
-
-
-def _optional_json_dict(value: Any) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    return _json_dict(value)
 
 
 def _datetime_value(value: Any) -> datetime:
@@ -1659,11 +1651,6 @@ def _drop_table_sql(table: str) -> str:
     return f"DROP TABLE {table}"
 
 
-def _catalog_names(name: str) -> "tuple[str | None, str]":
-    """Return the catalog schema and name of an ADK table or index."""
-    return split_db2_table_name(name)
-
-
 def _create_missing(driver: "Db2SyncDriver", probe_sql: str, name: str, ddl: str, table: "str | None" = None) -> None:
     """Run ``ddl`` unless the catalog probe finds the object.
 
@@ -1677,7 +1664,7 @@ def _create_missing(driver: "Db2SyncDriver", probe_sql: str, name: str, ddl: str
         ddl: Statement creating the object.
         table: Optional owning table name to derive index schema qualification.
     """
-    schema, object_name = _catalog_names(name)
+    schema, object_name = split_db2_table_name(name)
     if table is not None:
         table_schema, _ = split_db2_table_name(table)
         if table_schema is not None:
@@ -1698,7 +1685,7 @@ async def _create_missing_async(
         ddl: Statement creating the object.
         table: Optional owning table name to derive index schema qualification.
     """
-    schema, object_name = _catalog_names(name)
+    schema, object_name = split_db2_table_name(name)
     if table is not None:
         table_schema, _ = split_db2_table_name(table)
         if table_schema is not None:
@@ -1798,18 +1785,14 @@ def _delete_session_sql(table: str) -> str:
 
 def _retention_statements(
     table: str, column: str, cutoff: datetime, app_name: "str | None"
-) -> "tuple[str, str, tuple[Any, ...]]":
-    """Return the count and delete statements for rows older than ``cutoff`` and their parameters."""
+) -> "tuple[str, tuple[Any, ...]]":
+    """Return the delete statement for rows older than ``cutoff`` and its parameters."""
     where_sql = f"{column} < ?"
     params: list[Any] = [to_db_timestamp(cutoff)]
     if app_name is not None:
         where_sql += " AND app_name = ?"
         params.append(app_name)
-    return (
-        f"SELECT COUNT(*) AS row_count FROM {table} WHERE {where_sql}",
-        f"DELETE FROM {table} WHERE {where_sql}",
-        tuple(params),
-    )
+    return f"DELETE FROM {table} WHERE {where_sql}", tuple(params)
 
 
 def _select_app_state_sql(table: str) -> str:
@@ -1868,10 +1851,6 @@ def _memory_index_specs(table: str) -> "list[tuple[str, str, str]]":
     ]
 
 
-def _memory_exists_sql(table: str) -> str:
-    return f"SELECT id FROM {table} WHERE app_name = ? AND user_id = ? AND event_id = ? FETCH FIRST 1 ROWS ONLY"
-
-
 def _memory_row_key(row: dict[str, Any]) -> tuple[str, str, str]:
     app_val = row["app_name"] if "app_name" in row else row["APP_NAME"]
     user_val = row["user_id"] if "user_id" in row else row["USER_ID"]
@@ -1914,20 +1893,16 @@ def _memory_search_statement(
 
 def _memory_session_delete_statements(
     table: str, session_id: str, app_name: str, user_id: str
-) -> "tuple[str, str, tuple[Any, ...]]":
-    clauses = ["session_id = ?", "app_name = ?", "user_id = ?"]
-    params: list[Any] = [session_id, app_name, user_id]
-    where_sql = " AND ".join(clauses)
+) -> "tuple[str, tuple[Any, ...]]":
     return (
-        f"SELECT COUNT(*) AS row_count FROM {table} WHERE {where_sql}",
-        f"DELETE FROM {table} WHERE {where_sql}",
-        tuple(params),
+        f"DELETE FROM {table} WHERE session_id = ? AND app_name = ? AND user_id = ?",
+        (session_id, app_name, user_id),
     )
 
 
 def _memory_retention_statements(
     table: str, days: int, app_name: "str | None", scope: "str | None"
-) -> "tuple[str, str, tuple[Any, ...]]":
+) -> "tuple[str, tuple[Any, ...]]":
     clauses = ["inserted_at < ?"]
     params: list[Any] = [utc_now() - timedelta(days=days)]
     if app_name is not None:
@@ -1937,11 +1912,7 @@ def _memory_retention_statements(
         clauses.append("scope = ?")
         params.append(scope)
     where_sql = " AND ".join(clauses)
-    return (
-        f"SELECT COUNT(*) AS row_count FROM {table} WHERE {where_sql}",
-        f"DELETE FROM {table} WHERE {where_sql}",
-        tuple(params),
-    )
+    return f"DELETE FROM {table} WHERE {where_sql}", tuple(params)
 
 
 def _require_memory_enabled(enabled: bool) -> None:

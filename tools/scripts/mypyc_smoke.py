@@ -664,6 +664,9 @@ def _check_statement_cache_rebind(*, require_compiled: bool = False) -> dict[str
         copy.compile()
         expression = copy._current_expression()
         assert isinstance(expression, sqlglot_exp.Expr)
+        sqlglot_dialects = importlib.import_module("sqlglot.dialects")
+        assert sql_cls("SELECT 1", dialect=sqlglot_dialects.Postgres).dialect == "postgres"
+        assert sql_cls("SELECT 1", dialect=sqlglot_dialects.Postgres()).dialect == "postgres"
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     return result

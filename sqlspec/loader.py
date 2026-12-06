@@ -733,23 +733,11 @@ class SQLFileLoader:
             query_names = [name for name, source in self._query_to_file.items() if source == path]
             fragment_names = [name for name, source in self._fragment_to_file.items() if source == path]
             recorded_namespaces = self._file_namespaces.pop(path, None)
-            reload_namespaces: list[str | None]
-            if recorded_namespaces:
-                reload_namespaces = sorted(recorded_namespaces, key=lambda ns: (ns is not None, ns or ""))
-            else:
-                namespaces: set[str | None] = {
-                    name[: -(len(statement.name) + 1)]
-                    for name in query_names
-                    if (statement := self._queries.get(name)) is not None and name.endswith(f".{statement.name}")
-                }
-                namespaces.update(
-                    name[: -(len(fragment.name) + 1)]
-                    for name in fragment_names
-                    if (fragment := self._fragments.get(name)) is not None and name.endswith(f".{fragment.name}")
-                )
-                reload_namespaces = (
-                    sorted(namespaces, key=lambda ns: (ns is not None, ns or "")) if namespaces else [None]
-                )
+            reload_namespaces: list[str | None] = (
+                sorted(recorded_namespaces, key=lambda ns: (ns is not None, ns or ""))
+                if recorded_namespaces
+                else [None]
+            )
             for name in query_names:
                 self._queries.pop(name, None)
                 self._query_to_file.pop(name, None)
@@ -1158,22 +1146,13 @@ class SQLFileLoader:
                 file_content = None
 
             if file_content is not None and self._content_matches_cache(file_content, cached_file):
-                self._files[path_str] = cached_file.sql_file
-                self._file_namespaces.setdefault(path_str, set()).add(namespace)
-                for name, statement in cached_file.parsed_statements.items():
-                    namespaced_name = f"{namespace}.{name}" if namespace else name
-                    if namespaced_name in self._queries:
-                        existing_file = self._query_to_file.get(namespaced_name, "unknown")
-                        if existing_file != path_str:
-                            raise SQLFileParseError(
-                                path_str,
-                                path_str,
-                                ValueError(f"Query name '{namespaced_name}' already exists in file: {existing_file}"),
-                                line=statement.start_line + 1,
-                            )
-                    self._queries[namespaced_name] = statement
-                    self._query_to_file[namespaced_name] = path_str
-                self._register_fragments(cached_file.parsed_fragments, path_str, namespace)
+                self._register_file_entries(
+                    cached_file.sql_file,
+                    cached_file.parsed_statements,
+                    cached_file.parsed_fragments,
+                    path_str,
+                    namespace,
+                )
                 if runtime is not None:
                     runtime.increment_metric("loader.cache.hit")
                 return True
@@ -1221,24 +1200,7 @@ class SQLFileLoader:
             )
             return {}, {}
 
-        sql_file = SQLFile(content=content, path=path_str)
-        self._files[path_str] = sql_file
-        self._file_namespaces.setdefault(path_str, set()).add(namespace)
-
-        for name, statement in statements.items():
-            namespaced_name = f"{namespace}.{name}" if namespace else name
-            if namespaced_name in self._queries:
-                existing_file = self._query_to_file.get(namespaced_name, "unknown")
-                if existing_file != path_str:
-                    raise SQLFileParseError(
-                        path_str,
-                        path_str,
-                        ValueError(f"Query name '{namespaced_name}' already exists in file: {existing_file}"),
-                        line=statement.start_line + 1,
-                    )
-            self._queries[namespaced_name] = statement
-            self._query_to_file[namespaced_name] = path_str
-        self._register_fragments(fragments, path_str, namespace)
+        self._register_file_entries(SQLFile(content=content, path=path_str), statements, fragments, path_str, namespace)
         log_with_context(
             logger, logging.DEBUG, "sql.load", file_path=path_str, statement_count=len(statements), status="loaded"
         )
@@ -1247,19 +1209,43 @@ class SQLFileLoader:
             runtime.increment_metric("loader.statements.loaded", len(statements))
         return statements, fragments
 
-    def _register_fragments(self, fragments: "dict[str, SQLFragment]", path_str: str, namespace: "str | None") -> None:
-        """Register a file's fragments under their namespaced names.
+    def _register_file_entries(
+        self,
+        sql_file: SQLFile,
+        statements: "dict[str, NamedStatement]",
+        fragments: "dict[str, SQLFragment]",
+        path_str: str,
+        namespace: "str | None",
+    ) -> None:
+        """Register a file's statements and fragments under their namespaced names.
 
         Registering any fragment invalidates include-resolved statement text.
 
         Args:
+            sql_file: Loaded SQL file metadata.
+            statements: Statements keyed by un-namespaced name.
             fragments: Fragments keyed by un-namespaced name.
             path_str: Source file path.
-            namespace: Optional namespace prefix for the fragment names.
+            namespace: Optional namespace prefix for the names.
 
         Raises:
-            SQLFileParseError: If a fragment name is already registered from another file.
+            SQLFileParseError: If a query or fragment name is already registered from another file.
         """
+        self._files[path_str] = sql_file
+        self._file_namespaces.setdefault(path_str, set()).add(namespace)
+        for name, statement in statements.items():
+            namespaced_name = f"{namespace}.{name}" if namespace else name
+            if namespaced_name in self._queries:
+                existing_query_file = self._query_to_file.get(namespaced_name, "unknown")
+                if existing_query_file != path_str:
+                    raise SQLFileParseError(
+                        path_str,
+                        path_str,
+                        ValueError(f"Query name '{namespaced_name}' already exists in file: {existing_query_file}"),
+                        line=statement.start_line + 1,
+                    )
+            self._queries[namespaced_name] = statement
+            self._query_to_file[namespaced_name] = path_str
         if not fragments:
             return
         for name, fragment in fragments.items():

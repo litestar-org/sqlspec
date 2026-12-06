@@ -228,18 +228,6 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
 
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
-    async def dispatch_execute_script(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
-        """Execute SQL script with statement splitting and parameter handling.
-
-        Args:
-            cursor: aiomysql cursor object
-            statement: SQL script to execute
-
-        Returns:
-            ExecutionResult: Script execution results with statement count
-        """
-        return await super().dispatch_execute_script(cursor, statement)
-
     async def begin(self) -> None:
         """Begin a database transaction.
 

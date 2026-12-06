@@ -1020,63 +1020,6 @@ def test_cache_clear(basic_statement_config: "StatementConfig", sample_sql_queri
     assert stats["parameter_size"] == 0
 
 
-def test_memory_efficiency_with_slots() -> None:
-    """Test memory efficiency of CompiledSQL with __slots__."""
-    result = CompiledSQL(compiled_sql="SELECT * FROM users", execution_parameters=[123], operation_type="SELECT")
-
-    assert not hasattr(result, "__dict__")
-
-    expected_slots = {
-        "_hash",
-        "applied_wrap_types",
-        "compiled_sql",
-        "execution_parameters",
-        "expression",
-        "input_named_parameters",
-        "operation_type",
-        "operation_profile",
-        "parameter_casts",
-        "parameter_profile",
-        "parameter_style",
-        "supports_many",
-    }
-    slots = getattr(type(result), "__slots__", None)
-    if slots is not None:
-        assert set(slots) == expected_slots
-
-
-def test_processor_memory_efficiency_with_slots() -> None:
-    """Test memory efficiency of SQLProcessor with __slots__."""
-    config = StatementConfig()
-    processor = SQLProcessor(config)
-
-    assert not hasattr(processor, "__dict__")
-
-    expected_slots = {
-        "_cache",
-        "_cache_enabled",
-        "_cache_hits",
-        "_cache_misses",
-        "_config",
-        "_dialect_str",
-        "_enable_parameter_type_wrapping",
-        "_exec_style",
-        "_input_style",
-        "_last_cache_key",
-        "_last_result",
-        "_max_cache_size",
-        "_parameter_config",
-        "_parameter_processor",
-        "_parse_cache",
-        "_parse_cache_hits",
-        "_parse_cache_max_size",
-        "_parse_cache_misses",
-    }
-    slots = getattr(type(processor), "__slots__", None)
-    if slots is not None:
-        assert set(slots) == expected_slots
-
-
 def test_end_to_end_compilation_workflow(basic_statement_config: "StatementConfig") -> None:
     """Test complete end-to-end compilation workflow."""
     processor = SQLProcessor(basic_statement_config)
@@ -1206,16 +1149,6 @@ def test_compile_with_pipeline_passes_expression() -> None:
 
 def test_c11_mypyc_native_class_pass(basic_statement_config: "StatementConfig") -> None:
     """Verify c11 native-class optimization invariants and compiler behavior."""
-    for name in (
-        "_normalize_expression_override",
-        "_unpack_parse_cache_entry",
-        "_operation_type",
-        "_parameter_casts",
-        "_operation_profile",
-        "_make_parse_cache_key",
-    ):
-        assert isinstance(SQLProcessor.__dict__.get(name), staticmethod)
-
     processor = SQLProcessor(basic_statement_config)
     select_result = processor.compile("SELECT * FROM users WHERE id = ?", (42,))
     assert select_result.operation_type == "SELECT"

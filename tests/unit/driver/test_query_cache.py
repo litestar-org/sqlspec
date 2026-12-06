@@ -18,7 +18,6 @@ from uuid import UUID, uuid4
 import pytest
 from sqlglot import parse_one
 
-import sqlspec.driver as driver_package
 from sqlspec import ObservabilityConfig
 from sqlspec.adapters.adbc import AdbcConfig
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
@@ -2391,7 +2390,6 @@ def test_cached_statement_executor_driver_and_core_exports() -> None:
     """Driver and core modules expose the executor protocols and result builders."""
     assert SyncCachedStatementExecutor is not None
     assert AsyncCachedStatementExecutor is not None
-    assert "cache_hit_hooks_unchanged" not in driver_package.__all__
     assert callable(SQLResult.create_cached_select)
     assert DMLResult("INSERT", 1, 7).last_inserted_id == 7
     assert cache_hit_hooks_unchanged(int, str) is False

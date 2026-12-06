@@ -209,24 +209,18 @@ def register_spanner_property_parsers() -> None:
         ):
             property_parsers[key] = _build_property_entry(handler, property_parsers.get(key))
         setattr(parser_class, "PROPERTY_PARSERS", property_parsers)
+        parser_class.FUNCTIONS["COSINE_DISTANCE"] = _build_cosine_distance
+        parser_class.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
+        parser_class.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
+        parser_class.FUNCTIONS["SEARCH"] = _build_search
+        parser_class.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = _parse_get_next_sequence_value
+        parser_class.FUNCTION_PARSERS["GRAPH_TABLE"] = _parse_graph_table
         if parser_class is BigQueryParser:
-            BigQueryParser.FUNCTIONS["COSINE_DISTANCE"] = _build_cosine_distance
-            BigQueryParser.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
-            BigQueryParser.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
-            BigQueryParser.FUNCTIONS["SEARCH"] = _build_search
-            BigQueryParser.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = _parse_get_next_sequence_value
-            BigQueryParser.FUNCTION_PARSERS["GRAPH_TABLE"] = _parse_graph_table
             BigQueryParser.CONSTRAINT_PARSERS["HIDDEN"] = _parse_hidden_column_constraint
             BigQueryParser.STATEMENT_PARSERS[TokenType.CREATE] = _bq_parse_create
             BigQueryParser.STATEMENT_PARSERS[TokenType.ALTER] = _bq_parse_alter
             BigQueryParser.STATEMENT_PARSERS[TokenType.DROP] = _bq_parse_drop
         elif parser_class is PostgresParser:
-            PostgresParser.FUNCTIONS["COSINE_DISTANCE"] = _build_cosine_distance
-            PostgresParser.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
-            PostgresParser.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
-            PostgresParser.FUNCTIONS["SEARCH"] = _build_search
-            PostgresParser.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = _parse_get_next_sequence_value
-            PostgresParser.FUNCTION_PARSERS["GRAPH_TABLE"] = _parse_graph_table
             PostgresParser.STATEMENT_PARSERS[TokenType.CREATE] = _pg_parse_create
             PostgresParser.STATEMENT_PARSERS[TokenType.ALTER] = _pg_parse_alter
             PostgresParser.STATEMENT_PARSERS[TokenType.DROP] = _pg_parse_drop
@@ -473,16 +467,6 @@ def _parse_create_sequence(parser: Any) -> exp.Create:
     return exp.Create(this=name, kind="SEQUENCE", exists=exists, properties=options)
 
 
-def _parse_alter_sequence(parser: Any) -> exp.Alter:
-    """Parse ALTER SEQUENCE name SET OPTIONS (...)."""
-    name = parser._parse_table_parts(schema=True)
-    options: exp.Properties | None = None
-    if parser._match_text_seq("SET", "OPTIONS") or parser._match_text_seq("OPTIONS"):
-        parser._retreat(parser._index - 1)
-        options = _parse_options_properties(parser)
-    return exp.Alter(this=name, kind="SEQUENCE", options=options)
-
-
 def _parse_create_change_stream(parser: Any) -> exp.Create:
     """Parse CREATE CHANGE STREAM name [FOR ...] [OPTIONS (...)]."""
     name = parser._parse_table_parts(schema=True)
@@ -506,14 +490,14 @@ def _parse_create_change_stream(parser: Any) -> exp.Create:
     return exp.Create(this=name, kind="CHANGE STREAM", expressions=for_expressions, properties=options)
 
 
-def _parse_alter_change_stream(parser: Any) -> exp.Alter:
-    """Parse ALTER CHANGE STREAM name [SET ...] [OPTIONS (...)]."""
+def _parse_alter_spanner_object(parser: Any, kind: str) -> exp.Alter:
+    """Parse ALTER <kind> name [SET] [OPTIONS (...)]."""
     name = parser._parse_table_parts(schema=True)
     options: exp.Properties | None = None
     if parser._match_text_seq("SET", "OPTIONS") or parser._match_text_seq("OPTIONS"):
         parser._retreat(parser._index - 1)
         options = _parse_options_properties(parser)
-    return exp.Alter(this=name, kind="CHANGE STREAM", options=options)
+    return exp.Alter(this=name, kind=kind, options=options)
 
 
 def _parse_drop_spanner_object(parser: Any, kind: str) -> exp.Drop:
@@ -793,9 +777,9 @@ def _bq_parse_alter(self: Any) -> exp.Alter | exp.Command:
     dialect = getattr(self, "dialect", None)
     if dialect is not None and type(dialect).__name__ == "Spanner":
         if self._match_text_seq("SEQUENCE"):
-            return _parse_alter_sequence(self)
+            return _parse_alter_spanner_object(self, "SEQUENCE")
         if self._match_text_seq("CHANGE", "STREAM"):
-            return _parse_alter_change_stream(self)
+            return _parse_alter_spanner_object(self, "CHANGE STREAM")
     if _original_bq_statement_alter is not None:
         return cast("exp.Alter | exp.Command", _original_bq_statement_alter(self))
     return cast("exp.Alter | exp.Command", self._parse_alter())
@@ -841,7 +825,7 @@ def _pg_parse_alter(self: Any) -> exp.Alter | exp.Command:
     """Parse Spangres ALTER statements including CHANGE STREAM."""
     dialect = getattr(self, "dialect", None)
     if dialect is not None and type(dialect).__name__ == "Spangres" and self._match_text_seq("CHANGE", "STREAM"):
-        return _parse_alter_change_stream(self)
+        return _parse_alter_spanner_object(self, "CHANGE STREAM")
     if _original_pg_statement_alter is not None:
         return cast("exp.Alter | exp.Command", _original_pg_statement_alter(self))
     return cast("exp.Alter | exp.Command", self._parse_alter())

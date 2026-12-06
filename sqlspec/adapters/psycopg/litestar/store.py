@@ -94,8 +94,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
         """
 
         try:
-            conn_context = self._store_connection()
-            async with conn_context as store_connection:
+            async with self._store_connection() as store_connection:
                 conn = store_connection.connection
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(cast("Any", sql), (key,))
@@ -141,8 +140,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
             updated_at = CURRENT_TIMESTAMP
         """
 
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             await conn.execute(cast("Any", sql), (key, data, expires_at))
             if store_connection.owned:
@@ -157,8 +155,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
         sql = f"DELETE FROM {self._table_name} WHERE session_id = %s"
 
         try:
-            conn_context = self._store_connection()
-            async with conn_context as store_connection:
+            async with self._store_connection() as store_connection:
                 conn = store_connection.connection
                 await conn.execute(cast("Any", sql), (key,))
                 if store_connection.owned:
@@ -171,8 +168,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
         sql = f"DELETE FROM {self._table_name}"
 
         try:
-            conn_context = self._store_connection()
-            async with conn_context as store_connection:
+            async with self._store_connection() as store_connection:
                 conn = store_connection.connection
                 await conn.execute(cast("Any", sql))
                 if store_connection.owned:
@@ -197,8 +193,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
         """
 
         try:
-            conn_context = self._store_connection()
-            async with conn_context as store_connection:
+            async with self._store_connection() as store_connection:
                 conn = store_connection.connection
                 async with conn.cursor() as cur:
                     await cur.execute(cast("Any", sql), (key,))
@@ -222,8 +217,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
         """
 
         try:
-            conn_context = self._store_connection()
-            async with conn_context as store_connection:
+            async with self._store_connection() as store_connection:
                 conn = store_connection.connection
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(cast("Any", sql), (key,))
@@ -251,8 +245,7 @@ class PsycopgAsyncStore(BaseSQLSpecStore["PsycopgAsyncConfig"]):
         sql = f"DELETE FROM {self._table_name} WHERE expires_at <= CURRENT_TIMESTAMP"
 
         try:
-            conn_context = self._store_connection()
-            async with conn_context as store_connection:
+            async with self._store_connection() as store_connection:
                 conn = store_connection.connection
                 async with conn.cursor() as cur:
                     await cur.execute(cast("Any", sql))

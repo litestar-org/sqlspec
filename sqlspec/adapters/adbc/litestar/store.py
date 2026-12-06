@@ -659,6 +659,7 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
         p1 = self._get_param_placeholder(1)
         p2 = self._get_param_placeholder(2)
         p3 = self._get_param_placeholder(3)
+        params: tuple[Any, ...] = (key, data, expires_at)
 
         if is_postgres_dialect(dialect) or dialect in {"sqlite", "duckdb"}:
             if dialect == "sqlite":
@@ -667,6 +668,12 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
                 VALUES ({p1}, {p2}, {p3})
                 """
             else:
+                sql = f"""
+                INSERT INTO {self._table_name} (session_id, data, expires_at)
+                VALUES ({p1}, {p2}, {p3})
+                ON CONFLICT (session_id) DO UPDATE
+                SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at
+                """
                 if expires_at is None:
                     sql = f"""
                     INSERT INTO {self._table_name} (session_id, data, expires_at)
@@ -674,24 +681,7 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
                     ON CONFLICT (session_id) DO UPDATE
                     SET data = EXCLUDED.data, expires_at = NULL
                     """
-                    with self._store_session_sync() as store_session:
-                        driver = store_session.session
-                        try:
-                            driver.execute(sql, key, data)
-                            if store_session.owned:
-                                driver.commit()
-                        except Exception:
-                            with contextlib.suppress(Exception):
-                                if store_session.owned:
-                                    driver.rollback()
-                            raise
-                    return
-                sql = f"""
-                INSERT INTO {self._table_name} (session_id, data, expires_at)
-                VALUES ({p1}, {p2}, {p3})
-                ON CONFLICT (session_id) DO UPDATE
-                SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at
-                """
+                    params = (key, data)
         elif dialect in {"mysql", "mariadb"}:
             sql = f"""
             INSERT INTO {self._table_name} (session_id, data, expires_at)
@@ -700,42 +690,17 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
             """
         elif dialect == "snowflake":
             bind_hex = data.hex()
-            if expires_at is None:
-                sql = (
-                    f"MERGE INTO {self._table_name} t "
-                    f"USING (SELECT {p1} AS session_id, TO_BINARY({p2}, 'HEX') AS data, NULL AS expires_at) s "
-                    "ON t.session_id = s.session_id "
-                    "WHEN MATCHED THEN UPDATE SET data = s.data, expires_at = s.expires_at "
-                    "WHEN NOT MATCHED THEN INSERT (session_id, data, expires_at) "
-                    "VALUES (s.session_id, s.data, s.expires_at)"
-                )
-                merge_params: tuple[Any, ...] = (key, bind_hex)
-            else:
-                sql = (
-                    f"MERGE INTO {self._table_name} t "
-                    f"USING (SELECT {p1} AS session_id, TO_BINARY({p2}, 'HEX') AS data, {p3} AS expires_at) s "
-                    "ON t.session_id = s.session_id "
-                    "WHEN MATCHED THEN UPDATE SET data = s.data, expires_at = s.expires_at "
-                    "WHEN NOT MATCHED THEN INSERT (session_id, data, expires_at) "
-                    "VALUES (s.session_id, s.data, s.expires_at)"
-                )
-                merge_params = (key, bind_hex, expires_at)
-            with self._store_session_sync() as store_session:
-                driver = store_session.session
-                try:
-                    driver.execute(sql, *merge_params)
-                    if store_session.owned:
-                        driver.commit()
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        if store_session.owned:
-                            driver.rollback()
-                    raise
-            return
+            expires_expr = "NULL" if expires_at is None else p3
+            sql = (
+                f"MERGE INTO {self._table_name} t "
+                f"USING (SELECT {p1} AS session_id, TO_BINARY({p2}, 'HEX') AS data, {expires_expr} AS expires_at) s "
+                "ON t.session_id = s.session_id "
+                "WHEN MATCHED THEN UPDATE SET data = s.data, expires_at = s.expires_at "
+                "WHEN NOT MATCHED THEN INSERT (session_id, data, expires_at) "
+                "VALUES (s.session_id, s.data, s.expires_at)"
+            )
+            params = (key, bind_hex) if expires_at is None else (key, bind_hex, expires_at)
         elif dialect in {"bigquery", "oracle", "db2", "mssql", "teradata"}:
-            bind_data: bytes | str = data
-            insert_data_expr = p2
-            update_data_expr = p1
             with self._store_session_sync() as store_session:
                 driver = store_session.session
                 try:
@@ -749,45 +714,45 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
                         if expires_at is None:
                             sql = f"""
                             UPDATE {self._table_name}
-                            SET data = {update_data_expr}, expires_at = NULL
+                            SET data = {p1}, expires_at = NULL
                             WHERE session_id = {p2}
                             """
-                            driver.execute(sql, bind_data, key)
+                            driver.execute(sql, data, key)
                         else:
                             sql = f"""
                             UPDATE {self._table_name}
-                            SET data = {update_data_expr}, expires_at = {p2}
+                            SET data = {p1}, expires_at = {p2}
                             WHERE session_id = {p3}
                             """
-                            driver.execute(sql, bind_data, expires_at, key)
+                            driver.execute(sql, data, expires_at, key)
                     elif expires_at is None:
                         sql = f"""
                         INSERT INTO {self._table_name} (session_id, data, expires_at)
-                        VALUES ({p1}, {insert_data_expr}, NULL)
+                        VALUES ({p1}, {p2}, NULL)
                         """
                         try:
-                            driver.execute(sql, key, bind_data)
+                            driver.execute(sql, key, data)
                         except IntegrityError:
                             sql = f"""
                             UPDATE {self._table_name}
-                            SET data = {update_data_expr}, expires_at = NULL
+                            SET data = {p1}, expires_at = NULL
                             WHERE session_id = {p2}
                             """
-                            driver.execute(sql, bind_data, key)
+                            driver.execute(sql, data, key)
                     else:
                         sql = f"""
                         INSERT INTO {self._table_name} (session_id, data, expires_at)
-                        VALUES ({p1}, {insert_data_expr}, {p3})
+                        VALUES ({p1}, {p2}, {p3})
                         """
                         try:
-                            driver.execute(sql, key, bind_data, expires_at)
+                            driver.execute(sql, key, data, expires_at)
                         except IntegrityError:
                             sql = f"""
                             UPDATE {self._table_name}
-                            SET data = {update_data_expr}, expires_at = {p2}
+                            SET data = {p1}, expires_at = {p2}
                             WHERE session_id = {p3}
                             """
-                            driver.execute(sql, bind_data, expires_at, key)
+                            driver.execute(sql, data, expires_at, key)
                     if store_session.owned:
                         driver.commit()
                 except Exception:
@@ -807,7 +772,7 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
         with self._store_session_sync() as store_session:
             driver = store_session.session
             try:
-                driver.execute(sql, key, data, expires_at)
+                driver.execute(sql, *params)
                 if store_session.owned:
                     driver.commit()
             except Exception:
@@ -904,17 +869,28 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
         """Synchronous implementation of delete_expired using ADBC driver."""
         current_ts = self._get_current_timestamp_expr()
         dialect = self._get_dialect()
+        is_pg = is_postgres_dialect(dialect)
 
-        if is_postgres_dialect(dialect):
+        if is_pg:
             sql = f"DELETE FROM {self._table_name} WHERE expires_at <= {current_ts} RETURNING session_id"
+            count_alias = ""
+            count_sql = ""
+            delete_sql = ""
         else:
+            sql = ""
             count_alias = _count_alias(dialect)
             count_sql = f"SELECT COUNT(*) AS {count_alias} FROM {self._table_name} WHERE expires_at <= {current_ts}"
             delete_sql = f"DELETE FROM {self._table_name} WHERE expires_at <= {current_ts}"
 
-            with self._store_session_sync() as store_session:
-                driver = store_session.session
-                try:
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            try:
+                if is_pg:
+                    exec_result = driver.execute(sql)
+                    if store_session.owned:
+                        driver.commit()
+                    count = int(exec_result.rows_affected)
+                else:
                     result = driver.select_one(count_sql)
                     raw_count = _count_value(result, count_alias)
                     count = int(raw_count) if raw_count else 0
@@ -923,22 +899,7 @@ class AdbcStore(BaseSQLSpecStore["AdbcConfig"]):
                         driver.execute(delete_sql)
                         if store_session.owned:
                             driver.commit()
-                        self._log_delete_expired(count)
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        if store_session.owned:
-                            driver.rollback()
-                    raise
-                else:
-                    return count
 
-        with self._store_session_sync() as store_session:
-            driver = store_session.session
-            try:
-                exec_result = driver.execute(sql)
-                if store_session.owned:
-                    driver.commit()
-                count = int(exec_result.rows_affected)
                 if count > 0:
                     self._log_delete_expired(count)
             except Exception:

@@ -30,8 +30,6 @@ def normalize_parameter_key(key: Any) -> "tuple[str, int | str]":
         stripped_numeric = key.lstrip("$")
         if stripped_numeric.isdigit():
             return ("index", int(stripped_numeric) - 1)
-        if key.isdigit():
-            return ("index", int(key) - 1)
         return ("named", key)
     if isinstance(key, int):
         if key > 0:
@@ -119,8 +117,6 @@ def validate_parameter_alignment(
 
     if is_many:
         if parameters is None:
-            if profile.total_count == 0:
-                return
             msg = "Parameter count mismatch: expected parameter sets for execute_many."
             raise sqlspec.exceptions.SQLSpecError(msg)
         if not _is_sequence_like(parameters):
@@ -143,7 +139,12 @@ def validate_parameter_alignment(
             )
         return
 
-    _check_parameter_set(profile, parameters)
+    expected_identifiers = _expected_identifiers(profile)
+    actual_identifiers, actual_count = _collect_actual_identifiers(parameters)
+    expected_count = len(expected_identifiers)
+    _check_parameter_identifiers(
+        expected_identifiers, expected_count, actual_identifiers, actual_count, _named_identifier_aliases(profile)
+    )
 
 
 def _expected_identifiers(parameter_profile: "ParameterProfile") -> "set[tuple[str, int | str]]":
@@ -251,30 +252,11 @@ def _normalize_indexes(expected: "set[tuple[str, int | str]]", actual: "set[tupl
             return False
         normalized_expected.add(int(suffix))
 
-    if not normalized_expected:
-        return False
-
     if not all(isinstance(index, int) for index in actual_indexes):
         return False
 
     normalized_actual = {int(index) for index in actual_indexes}
     return normalized_actual == normalized_expected
-
-
-def _check_parameter_set(
-    parameter_profile: "ParameterProfile", parameters: Any, batch_index: "int | None" = None
-) -> None:
-    expected_identifiers = _expected_identifiers(parameter_profile)
-    actual_identifiers, actual_count = _collect_actual_identifiers(parameters)
-    expected_count = len(expected_identifiers)
-    _check_parameter_identifiers(
-        expected_identifiers,
-        expected_count,
-        actual_identifiers,
-        actual_count,
-        _named_identifier_aliases(parameter_profile),
-        batch_index=batch_index,
-    )
 
 
 def _check_parameter_identifiers(
@@ -285,18 +267,11 @@ def _check_parameter_identifiers(
     named_identifier_aliases: "dict[str, str]",
     batch_index: "int | None" = None,
 ) -> None:
-    if expected_count == 0 and actual_count == 0:
-        return
-
     prefix = "Parameter count mismatch"
     if batch_index is not None:
         prefix = f"{prefix} in batch {batch_index}"
 
-    if expected_count == 0 and actual_count > 0:
-        msg = f"{prefix}: statement does not accept parameters."
-        raise sqlspec.exceptions.SQLSpecError(msg)
-
-    if expected_count > 0 and actual_count == 0:
+    if actual_count == 0:
         msg = f"{prefix}: expected {expected_count} parameters, received 0."
         raise sqlspec.exceptions.SQLSpecError(msg)
 

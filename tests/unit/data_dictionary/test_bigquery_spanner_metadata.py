@@ -1,5 +1,6 @@
 """Unit tests for BigQuery and Spanner metadata packs."""
 
+from inspect import isawaitable
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -8,7 +9,7 @@ import pytest
 
 import sqlspec.data_dictionary.dialects.bigquery as bigquery_dialect_pkg
 from sqlspec.adapters.bigquery import data_dictionary as bigquery_data_dictionary
-from sqlspec.adapters.spanner.data_dictionary import SpannerSyncDataDictionary
+from sqlspec.adapters.spanner.data_dictionary import SpannerAsyncDataDictionary, SpannerSyncDataDictionary
 from sqlspec.data_dictionary import (
     MetadataFidelity,
     MetadataRisk,
@@ -297,3 +298,111 @@ async def test_bigquery_async_data_dictionary_parity() -> None:
     assert schema_ddl is not None
     assert len(schema_ddl) == 2
     assert len(schema_ddl[1].dependencies) == 1
+
+
+@pytest.mark.parametrize("object_type", ["table(", ".*", "t.ble"])
+def test_spanner_get_ddl_treats_object_type_as_literal_text(object_type: str) -> None:
+    """Spanner DDL matching escapes regex metacharacters in object_type."""
+    dictionary = SpannerSyncDataDictionary()
+
+    result = dictionary.get_ddl(cast(Any, _FakeSpannerDriver()), "Singers", object_type=object_type)
+
+    assert result.status != MetadataSupport.SUPPORTED
+    assert result.ddl is None
+
+
+@pytest.mark.parametrize("object_type", ["table", "TABLE", " table "])
+def test_spanner_get_ddl_matches_object_type_case_insensitively(object_type: str) -> None:
+    """Spanner DDL matching preserves case-insensitive and whitespace-trimmed object_type matching."""
+    dictionary = SpannerSyncDataDictionary()
+
+    result = dictionary.get_ddl(cast(Any, _FakeSpannerDriver()), "Singers", object_type=object_type)
+
+    assert result.ddl == "CREATE TABLE Singers (SingerId INT64) PRIMARY KEY (SingerId)"
+
+
+@pytest.mark.parametrize(
+    ("object_type", "object_name", "expected_ddl"),
+    [
+        ("index", "SingersByName", "CREATE INDEX SingersByName ON Singers(Name)"),
+        ("search_index", "SingersSearch", "CREATE SEARCH INDEX SingersSearch ON Singers(NameTokens)"),
+    ],
+)
+def test_spanner_get_ddl_matches_index_and_multiword_object_types(
+    object_type: str, object_name: str, expected_ddl: str
+) -> None:
+    """Spanner DDL matching preserves index and underscore-separated multi-word object types."""
+    statements = [
+        "CREATE TABLE Singers (SingerId INT64) PRIMARY KEY (SingerId)",
+        "CREATE INDEX SingersByName ON Singers(Name)",
+        "CREATE SEARCH INDEX SingersSearch ON Singers(NameTokens)",
+    ]
+    admin_api = SimpleNamespace(get_database_ddl=lambda *, database: SimpleNamespace(statements=statements))
+    driver = SimpleNamespace(
+        database=SimpleNamespace(name="projects/p/instances/i/databases/d", database_admin_api=admin_api)
+    )
+    dictionary = SpannerSyncDataDictionary()
+
+    result = dictionary.get_ddl(cast(Any, driver), object_name, object_type=object_type)
+
+    assert result.status == MetadataSupport.SUPPORTED
+    assert result.ddl == expected_ddl
+
+
+class _StaticDdlAdminApi:
+    """Database Admin API double returning fixed DDL statements."""
+
+    def __init__(self, statements: list[str]) -> None:
+        self.statements = statements
+
+    def get_database_ddl(self, *, database: str) -> SimpleNamespace:
+        return SimpleNamespace(statements=self.statements)
+
+
+class _AsyncStaticDdlAdminApi:
+    """Awaitable Database Admin API double returning fixed DDL statements."""
+
+    def __init__(self, statements: list[str]) -> None:
+        self.statements = statements
+
+    async def get_database_ddl(self, *, database: str) -> SimpleNamespace:
+        return SimpleNamespace(statements=self.statements)
+
+
+_SINGER_NAMES_VIEW_DDL = "CREATE VIEW SingerNames SQL SECURITY INVOKER AS SELECT s.SingerId FROM Singers s"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("dictionary_type", "admin_api_type"),
+    [(SpannerSyncDataDictionary, _StaticDdlAdminApi), (SpannerAsyncDataDictionary, _AsyncStaticDdlAdminApi)],
+    ids=["sync", "async"],
+)
+@pytest.mark.parametrize(
+    ("statements", "object_name", "expected_ddl"),
+    [
+        ([_SINGER_NAMES_VIEW_DDL], "SingerNames", _SINGER_NAMES_VIEW_DDL),
+        ([_SINGER_NAMES_VIEW_DDL], "Missing", None),
+        ([], "SingerNames", None),
+    ],
+    ids=["match", "no-match", "no-statements"],
+)
+async def test_spanner_get_ddl_selects_view_statement(
+    dictionary_type: Any, admin_api_type: Any, statements: list[str], object_name: str, expected_ddl: "str | None"
+) -> None:
+    """Spanner view DDL comes from the matching Admin API statement, or is reported unsupported."""
+    database = SimpleNamespace(name="projects/p/instances/i/databases/d", database_admin_api=admin_api_type(statements))
+    pending = dictionary_type().get_ddl(cast(Any, SimpleNamespace(database=database)), object_name, object_type="view")
+    result = await pending if isawaitable(pending) else pending
+
+    assert result.ddl == expected_ddl
+    assert result.source == MetadataSource.NATIVE_API
+    assert result.identity.name == object_name
+    assert result.identity.object_type == "view"
+    assert result.identity.dialect == "spanner"
+    assert any("Database Admin API" in warning for warning in result.warnings)
+    if expected_ddl is None:
+        assert result.status == MetadataSupport.UNSUPPORTED
+    else:
+        assert result.status == MetadataSupport.SUPPORTED
+        assert result.fidelity == MetadataFidelity.NATIVE

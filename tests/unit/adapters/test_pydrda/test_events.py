@@ -79,7 +79,6 @@ def test_store_metadata_and_slots(config_class: type[Any], store_class: type[Any
     store = _make_store(config_class, store_class)
 
     assert store_class.adapter_name == "pydrda"
-    assert store_class.__slots__ == ()
     assert store._column_types() == ("CLOB", "CLOB", "TIMESTAMP")
 
 

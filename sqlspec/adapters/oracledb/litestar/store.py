@@ -11,6 +11,8 @@ from sqlspec.extensions.litestar.store import MAX_TABLE_NAME_LENGTH, BaseSQLSpec
 from sqlspec.migrations.schema import SchemaTarget
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlspec.adapters.oracledb.config import OracleAsyncConfig, OracleSyncConfig
 
 __all__ = (
@@ -79,6 +81,43 @@ class OracleLitestarConfig(LitestarConfig):
 
     table_options: NotRequired[str]
     """Additional session table DDL options."""
+
+
+_SESSION_RENEWAL_SQL_TEMPLATE: Final = """
+                        UPDATE {table}
+                        SET expires_at = CASE
+                                WHEN :1 IS NULL THEN NULL
+                                ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:1, 'SECOND')
+                            END,
+                            updated_at = SYSTIMESTAMP
+                        WHERE session_id = :2
+                        """
+
+_SESSION_MERGE_SQL_TEMPLATE: Final = """
+        MERGE INTO {table} t
+        USING (SELECT :session_id AS session_id FROM DUAL) s
+        ON (t.session_id = s.session_id)
+        WHEN MATCHED THEN
+            UPDATE SET
+                data = :data,
+                expires_at = CASE
+                    WHEN :expires_in_seconds IS NULL THEN NULL
+                    ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:expires_in_seconds, 'SECOND')
+                END,
+                updated_at = SYSTIMESTAMP
+        WHEN NOT MATCHED THEN
+            INSERT (session_id, data, expires_at, created_at, updated_at)
+            VALUES (
+                :session_id,
+                :data,
+                CASE
+                    WHEN :expires_in_seconds IS NULL THEN NULL
+                    ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:expires_in_seconds, 'SECOND')
+                END,
+                SYSTIMESTAMP,
+                SYSTIMESTAMP
+            )
+        """
 
 
 class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
@@ -158,15 +197,7 @@ class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
                 if self._is_renewal_requested(renew_for) and expires_at is not None:
                     expires_in_seconds = _oracle_expiry_seconds(renew_for)
                     if expires_in_seconds is not None:
-                        update_sql = f"""
-                        UPDATE {self._table_name}
-                        SET expires_at = CASE
-                                WHEN :1 IS NULL THEN NULL
-                                ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:1, 'SECOND')
-                            END,
-                            updated_at = SYSTIMESTAMP
-                        WHERE session_id = :2
-                        """
+                        update_sql = _SESSION_RENEWAL_SQL_TEMPLATE.format(table=self._table_name)
                         try:
                             await cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key))
                             if store_connection.owned:
@@ -177,7 +208,7 @@ class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
                                     await conn.rollback()
                             raise
 
-                return await _read_blob_async(data_blob)
+                return _coerce_bytes_payload(await read_oracle_lob_async(data_blob))
 
     async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
         """Store a session value.
@@ -190,31 +221,7 @@ class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
         data = self._value_to_bytes(value)
         expires_in_seconds = _oracle_expiry_seconds(expires_in)
 
-        sql = f"""
-        MERGE INTO {self._table_name} t
-        USING (SELECT :session_id AS session_id FROM DUAL) s
-        ON (t.session_id = s.session_id)
-        WHEN MATCHED THEN
-            UPDATE SET
-                data = :data,
-                expires_at = CASE
-                    WHEN :expires_in_seconds IS NULL THEN NULL
-                    ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:expires_in_seconds, 'SECOND')
-                END,
-                updated_at = SYSTIMESTAMP
-        WHEN NOT MATCHED THEN
-            INSERT (session_id, data, expires_at, created_at, updated_at)
-            VALUES (
-                :session_id,
-                :data,
-                CASE
-                    WHEN :expires_in_seconds IS NULL THEN NULL
-                    ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:expires_in_seconds, 'SECOND')
-                END,
-                SYSTIMESTAMP,
-                SYSTIMESTAMP
-            )
-        """
+        sql = _SESSION_MERGE_SQL_TEMPLATE.format(table=self._table_name)
 
         conn_context = self._store_connection()
         async with conn_context as store_connection:
@@ -324,17 +331,7 @@ class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
                     return None
 
                 expires_at, db_now = row
-
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=UTC)
-                if db_now.tzinfo is None:
-                    db_now = db_now.replace(tzinfo=UTC)
-
-                if expires_at <= db_now:
-                    return 0
-
-                delta = expires_at - db_now
-                return int(delta.total_seconds())
+                return _seconds_until(expires_at, db_now)
 
     async def delete_expired(self) -> int:
         """Delete all expired sessions.
@@ -546,15 +543,7 @@ class OracleSyncStore(BaseSQLSpecStore["OracleSyncConfig"]):
                 if self._is_renewal_requested(renew_for) and expires_at is not None:
                     expires_in_seconds = _oracle_expiry_seconds(renew_for)
                     if expires_in_seconds is not None:
-                        update_sql = f"""
-                        UPDATE {self._table_name}
-                        SET expires_at = CASE
-                                WHEN :1 IS NULL THEN NULL
-                                ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:1, 'SECOND')
-                            END,
-                            updated_at = SYSTIMESTAMP
-                        WHERE session_id = :2
-                        """
+                        update_sql = _SESSION_RENEWAL_SQL_TEMPLATE.format(table=self._table_name)
                         try:
                             cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key))
                             if store_connection.owned:
@@ -565,38 +554,14 @@ class OracleSyncStore(BaseSQLSpecStore["OracleSyncConfig"]):
                                     conn.rollback()
                             raise
 
-                return _read_blob_sync(data_blob)
+                return _coerce_bytes_payload(read_oracle_lob_sync(data_blob))
 
     def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
         """Synchronous implementation of set."""
         data = self._value_to_bytes(value)
         expires_in_seconds = _oracle_expiry_seconds(expires_in)
 
-        sql = f"""
-        MERGE INTO {self._table_name} t
-        USING (SELECT :session_id AS session_id FROM DUAL) s
-        ON (t.session_id = s.session_id)
-        WHEN MATCHED THEN
-            UPDATE SET
-                data = :data,
-                expires_at = CASE
-                    WHEN :expires_in_seconds IS NULL THEN NULL
-                    ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:expires_in_seconds, 'SECOND')
-                END,
-                updated_at = SYSTIMESTAMP
-        WHEN NOT MATCHED THEN
-            INSERT (session_id, data, expires_at, created_at, updated_at)
-            VALUES (
-                :session_id,
-                :data,
-                CASE
-                    WHEN :expires_in_seconds IS NULL THEN NULL
-                    ELSE SYSTIMESTAMP + NUMTODSINTERVAL(:expires_in_seconds, 'SECOND')
-                END,
-                SYSTIMESTAMP,
-                SYSTIMESTAMP
-            )
-        """
+        sql = _SESSION_MERGE_SQL_TEMPLATE.format(table=self._table_name)
 
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection
@@ -681,17 +646,7 @@ class OracleSyncStore(BaseSQLSpecStore["OracleSyncConfig"]):
                     return None
 
                 expires_at, db_now = row
-
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=UTC)
-                if db_now.tzinfo is None:
-                    db_now = db_now.replace(tzinfo=UTC)
-
-                if expires_at <= db_now:
-                    return 0
-
-                delta = expires_at - db_now
-                return int(delta.total_seconds())
+                return _seconds_until(expires_at, db_now)
 
     def _delete_expired(self) -> int:
         """Synchronous implementation of delete_expired."""
@@ -746,6 +701,20 @@ def _oracle_expiry_seconds(expires_in: "int | timedelta | None") -> "float | Non
     return expires_in_seconds
 
 
+def _seconds_until(expires_at: "datetime", db_now: "datetime") -> int:
+    """Return whole seconds from the database clock to the expiry, treating naive values as UTC."""
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    if db_now.tzinfo is None:
+        db_now = db_now.replace(tzinfo=UTC)
+
+    if expires_at <= db_now:
+        return 0
+
+    delta = expires_at - db_now
+    return int(delta.total_seconds())
+
+
 def _coerce_bytes_payload(value: object) -> bytes:
     """Coerce a payload into bytes for session storage."""
     if value is None:
@@ -757,21 +726,21 @@ def _coerce_bytes_payload(value: object) -> bytes:
     return str(value).encode("utf-8")
 
 
-async def _read_blob_async(value: object) -> bytes:
-    """Read LOB values from async connections into bytes."""
-    data = await read_oracle_lob_async(value)
-    return _coerce_bytes_payload(data)
-
-
-def _read_blob_sync(value: object) -> bytes:
-    """Read LOB values from sync connections into bytes."""
-    data = read_oracle_lob_sync(value)
-    return _coerce_bytes_payload(data)
-
-
 def _build_session_table_ddl(table_name: str, config: Any, in_memory: bool) -> str:
     """Build Oracle CREATE TABLE and INDEX SQL for the session store."""
-    table_clause = _litestar_table_feature_clause(config, in_memory)
+    extension_config = cast("dict[str, Any]", config.extension_config)
+    settings = cast("dict[str, Any]", extension_config.get("litestar", {}))
+    report = oracle_table_feature_report(
+        config,
+        "litestar",
+        settings,
+        "session",
+        in_memory=in_memory,
+        hash_partition_key="session_id",
+        range_partition_key="expires_at",
+        table_options_key="table_options",
+    )
+    table_clause = report["plsql_clause"]
     index_name = f"idx_{table_name.replace('.', '_')}_expires_at"[:30]
     return f"""
     BEGIN
@@ -844,19 +813,3 @@ def _build_drop_session_table_sql(table_name: str) -> "list[str]":
         END;
         """,
     ]
-
-
-def _litestar_table_feature_clause(config: Any, in_memory: bool) -> str:
-    extension_config = cast("dict[str, Any]", config.extension_config)
-    settings = cast("dict[str, Any]", extension_config.get("litestar", {}))
-    report = oracle_table_feature_report(
-        config,
-        "litestar",
-        settings,
-        "session",
-        in_memory=in_memory,
-        hash_partition_key="session_id",
-        range_partition_key="expires_at",
-        table_options_key="table_options",
-    )
-    return report["plsql_clause"]

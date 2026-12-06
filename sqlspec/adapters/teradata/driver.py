@@ -123,31 +123,35 @@ class TeradataStreamSource:
             handler = self._driver.handle_database_exceptions()
             if sys.exc_info()[1] is None:
                 with handler:
-                    normalized_params = prepare_teradata_parameters(self._parameters)
-                    if normalized_params:
-                        cursor.execute(self._sql, normalized_params)
-                    else:
-                        cursor.execute(self._sql)
+                    self._execute(cursor)
             else:
-                normalized_params = prepare_teradata_parameters(self._parameters)
-                if normalized_params:
-                    self._driver._run_with_exception_handler(handler, cursor.execute, self._sql, normalized_params)
-                else:
-                    self._driver._run_with_exception_handler(handler, cursor.execute, self._sql)
+                self._driver._run_with_exception_handler(handler, self._execute, cursor)
             self._driver._check_pending_exception(handler)
+            self.column_names = resolve_column_names(
+                cursor.description,
+                self._driver._column_name_cache,
+                enable_lowercase_column_names=self._enable_lowercase_column_names,
+            )
+            self._column_names = self.column_names
+            self.column_types = extract_arrow_column_types(cursor.description, column_names=self.column_names)
         except BaseException:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
             raise
         self._cursor_manager = cursor_manager
         self._driver._stream_sources.append(self)
-        self.column_names = resolve_column_names(
-            cursor.description,
-            self._driver._column_name_cache,
-            enable_lowercase_column_names=self._enable_lowercase_column_names,
-        )
-        self._column_names = self.column_names
-        self.column_types = extract_arrow_column_types(cursor.description, column_names=self.column_names)
+
+    def _execute(self, cursor: Any) -> None:
+        """Prepare the stream parameters and execute the query on the cursor.
+
+        Args:
+            cursor: The open Teradata cursor.
+        """
+        normalized_params = prepare_teradata_parameters(self._parameters)
+        if normalized_params:
+            cursor.execute(self._sql, normalized_params)
+        else:
+            cursor.execute(self._sql)
 
     def fetch_chunk(self) -> "list[dict[str, Any]]":
         cursor_manager = self._cursor_manager
@@ -604,31 +608,28 @@ class TeradataDriver(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Load staged artifacts from storage into the target Teradata table."""
-        if kwargs:
-            validate_load_from_storage_kwargs(kwargs)
-            return super().load_from_storage(
-                table,
-                source,
-                file_format=file_format,
-                partitioner=partitioner,
-                overwrite=overwrite,
-                storage_options=kwargs.get("storage_options"),
-                stage_table=kwargs.get("stage_table"),
-                conflict_keys=kwargs.get("conflict_keys"),
-                on_conflict=kwargs.get("on_conflict", "update"),
-                exclude_update_columns=kwargs.get("exclude_update_columns"),
-                drop_stage_table=kwargs.get("drop_stage_table", True),
-                drop_indexes=kwargs.get("drop_indexes", False),
-                concurrent_indexes=kwargs.get("concurrent_indexes", False),
-                checkpoint_table=kwargs.get("checkpoint_table"),
-                checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-                max_workers=kwargs.get("max_workers", 1),
-                executor=kwargs.get("executor", "thread"),
-                arrow_schema=kwargs.get("arrow_schema"),
-                type_casts=kwargs.get("type_casts"),
-            )
-        arrow_table, inbound = self._read_storage_arrow(source, file_format=file_format)
-        return self.load_from_arrow(table, arrow_table, partitioner=partitioner, overwrite=overwrite, telemetry=inbound)
+        validate_load_from_storage_kwargs(kwargs)
+        return super().load_from_storage(
+            table,
+            source,
+            file_format=file_format,
+            partitioner=partitioner,
+            overwrite=overwrite,
+            storage_options=kwargs.get("storage_options"),
+            stage_table=kwargs.get("stage_table"),
+            conflict_keys=kwargs.get("conflict_keys"),
+            on_conflict=kwargs.get("on_conflict", "update"),
+            exclude_update_columns=kwargs.get("exclude_update_columns"),
+            drop_stage_table=kwargs.get("drop_stage_table", True),
+            drop_indexes=kwargs.get("drop_indexes", False),
+            concurrent_indexes=kwargs.get("concurrent_indexes", False),
+            checkpoint_table=kwargs.get("checkpoint_table"),
+            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
+            max_workers=kwargs.get("max_workers", 1),
+            executor=kwargs.get("executor", "thread"),
+            arrow_schema=kwargs.get("arrow_schema"),
+            type_casts=kwargs.get("type_casts"),
+        )
 
     def collect_rows(self, cursor: "TeradataRawCursor", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         description = cursor.description or None

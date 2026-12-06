@@ -554,3 +554,26 @@ def test_build_rejects_hand_built_placeholder_with_sql_text() -> None:
 
     with pytest.raises(SQLBuilderError, match="Invalid placeholder name"):
         query.build()
+
+
+@pytest.mark.parametrize(
+    "name", ["statement", "statement_config", "is_many", "declared_parameters", "is_script", "dialect"]
+)
+def test_to_statement_binds_parameter_named_like_sql_keyword(name: str) -> None:
+    statement = sql.select("id").from_("t").where_eq(name, 1).to_statement()
+
+    assert statement.named_parameters == {name: 1}
+    assert statement.original_parameters == ()
+    assert statement.is_script is False
+    assert list(statement.compile()[1]) == [1]
+
+
+def test_update_set_is_script_column_is_bound() -> None:
+    statement = sql.update("jobs").set(is_script=True).where_eq("id", 5).to_statement()
+
+    compiled_sql, parameters = statement.compile()
+
+    assert statement.is_script is False
+    assert statement.named_parameters == {"is_script": True, "id": 5}
+    assert compiled_sql == 'UPDATE "jobs" SET "is_script" = ? WHERE "id" = ?'
+    assert len(parameters) == 2

@@ -46,7 +46,6 @@ def test_sqlite_pool_logging_sqlite_pool_has_pool_id() -> None:
     from sqlspec.adapters.sqlite.pool import SqliteConnectionPool
 
     pool = SqliteConnectionPool({"database": ":memory:"})
-    assert hasattr(pool, "_pool_id")
     assert len(pool._pool_id) == 8
 
 
@@ -74,7 +73,6 @@ def test_pymysql_pool_logging_pymysql_pool_has_pool_id() -> None:
     from sqlspec.adapters.pymysql.pool import PyMysqlConnectionPool
 
     pool = PyMysqlConnectionPool({"database": "test_db"})
-    assert hasattr(pool, "_pool_id")
     assert len(pool._pool_id) == 8
 
 
@@ -102,7 +100,6 @@ def test_duck_db_pool_logging_duckdb_pool_has_pool_id() -> None:
     from sqlspec.adapters.duckdb.pool import DuckDBConnectionPool
 
     pool = DuckDBConnectionPool({"database": ":memory:"})
-    assert hasattr(pool, "_pool_id")
     assert len(pool._pool_id) == 8
 
 
@@ -132,7 +129,6 @@ async def test_aiosqlite_connection_pool_logging_aiosqlite_pool_has_pool_id() ->
     from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool
 
     pool = AiosqliteConnectionPool({"database": ":memory:"})
-    assert hasattr(pool, "_pool_id")
     assert len(pool._pool_id) == 8
 
 

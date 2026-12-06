@@ -4,7 +4,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from sqlspec.adapters.teradata import TeradataDriver
-from sqlspec.exceptions import TransactionError, UniqueViolationError
+from sqlspec.adapters.teradata.driver import TeradataStreamSource
+from sqlspec.exceptions import SQLSpecError, TransactionError, UniqueViolationError
 
 
 @pytest.mark.parametrize("finish", ["commit", "rollback"])
@@ -290,3 +291,19 @@ def test_teradata_driver_tracks_session_query_band_dirty_across_execution_paths(
     script_driver = TeradataDriver(connection)
     script_driver.execute_script("SELECT 1; SET QUERY_BAND = 'app=script;' FOR SESSION;")
     assert script_driver._session_query_band_dirty is True
+
+
+@pytest.mark.parametrize("inside_except", [False, True], ids=["normal", "inside_except"])
+def test_stream_start_maps_parameter_errors_on_both_paths(inside_except: bool) -> None:
+    driver = TeradataDriver(connection=MagicMock())
+    source = TeradataStreamSource(driver, "SELECT 1", 5, 10)
+
+    if not inside_except:
+        with pytest.raises(SQLSpecError):
+            source.start()
+        return
+    try:
+        raise RuntimeError("outer")
+    except RuntimeError:
+        with pytest.raises(SQLSpecError):
+            source.start()

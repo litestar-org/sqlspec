@@ -44,31 +44,11 @@ def reconcile(context: "MigrationContext") -> "Awaitable[None] | None":
     Returns:
         Awaitable resolving to ``None`` for async drivers, or ``None`` for sync drivers.
     """
-    if context.config is None:
-        msg = "ADK schema reconciliation requires context.config on MigrationContext."
-        raise MigrationError(msg)
-    if context.driver is None:
-        msg = "ADK schema reconciliation requires context.driver on MigrationContext."
-        raise MigrationError(msg)
-
-    validate_builtin_reconcile_adapter(context.config)
-    try:
-        adk_config = resolve_adk_config(context.config)
-    except MigrationError:
-        raise
-    except SQLSpecError as exc:
-        raise MigrationError(str(exc)) from exc
-
-    stores = _selected_stores(context.config, adk_config)
+    prepared = _prepare_stores(context)
     is_async = context.is_async_driver
-    _validate_store_driver_mode(stores, is_async_driver=is_async)
-    if not stores:
+    if prepared is None:
         return _noop_async() if is_async else None
-
-    manage_schema, create_schema = stores[0]._schema_management_flags()
-    if not manage_schema:
-        return _noop_async() if is_async else None
-
+    stores, create_schema = prepared
     if is_async:
         return _reconcile_async(context.driver, stores, create_schema=create_schema)
     _reconcile_sync(context.driver, stores, create_schema=create_schema)
@@ -87,6 +67,22 @@ def downgrade(context: "MigrationContext") -> "Awaitable[None] | None":
     Returns:
         Awaitable resolving to ``None`` for async drivers, or ``None`` for sync drivers.
     """
+    prepared = _prepare_stores(context)
+    is_async = context.is_async_driver
+    if prepared is None:
+        return _noop_async() if is_async else None
+    stores, _ = prepared
+    if is_async:
+        return _downgrade_async(context.driver, stores)
+    _downgrade_sync(context.driver, stores)
+    return None
+
+
+down = downgrade
+
+
+def _prepare_stores(context: "MigrationContext") -> "tuple[list[Any], bool] | None":
+    """Return the enabled ADK stores and ``create_schema`` flag, or ``None`` when reconciliation is a no-op."""
     if context.config is None:
         msg = "ADK schema reconciliation requires context.config on MigrationContext."
         raise MigrationError(msg)
@@ -103,22 +99,13 @@ def downgrade(context: "MigrationContext") -> "Awaitable[None] | None":
         raise MigrationError(str(exc)) from exc
 
     stores = _selected_stores(context.config, adk_config)
-    is_async = context.is_async_driver
-    _validate_store_driver_mode(stores, is_async_driver=is_async)
+    _validate_store_driver_mode(stores, is_async_driver=context.is_async_driver)
     if not stores:
-        return _noop_async() if is_async else None
-
-    manage_schema, _ = stores[0]._schema_management_flags()
+        return None
+    manage_schema, create_schema = stores[0]._schema_management_flags()
     if not manage_schema:
-        return _noop_async() if is_async else None
-
-    if is_async:
-        return _downgrade_async(context.driver, stores)
-    _downgrade_sync(context.driver, stores)
-    return None
-
-
-down = downgrade
+        return None
+    return stores, create_schema
 
 
 async def _noop_async() -> None:

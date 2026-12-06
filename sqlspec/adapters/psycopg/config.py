@@ -777,10 +777,7 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
             pool_parameters.pop("min_size", None)
 
         try:
-            if conninfo:
-                pool = pool_cls(conninfo, kwargs=all_config, **pool_parameters)
-            else:
-                pool = pool_cls("", kwargs=all_config, **pool_parameters)
+            pool = pool_cls(conninfo or "", kwargs=all_config, **pool_parameters)
         except _psycopg_typing.psycopg_module.Error as exc:
             raise create_mapped_exception(exc) from exc
 
@@ -1280,10 +1277,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
             pool_parameters.pop("min_size", None)
 
         try:
-            if conninfo:
-                pool = pool_cls(conninfo, kwargs=all_config, **pool_parameters)
-            else:
-                pool = pool_cls("", kwargs=all_config, **pool_parameters)
+            pool = pool_cls(conninfo or "", kwargs=all_config, **pool_parameters)
 
             if open_pool is True:
                 await pool.open()

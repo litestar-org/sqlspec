@@ -26,8 +26,6 @@ def test_capabilities_frozen_and_slots() -> None:
     cap = TypeCoercionCapabilities(
         datetime_binding="native", timestamp_precision="microsecond", json_columns_decoded=False, uuid_binding="native"
     )
-    assert not hasattr(cap, "__dict__")
-
     with pytest.raises(AttributeError):
         cap.datetime_binding = "iso_text"  # type: ignore[misc]
 

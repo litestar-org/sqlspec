@@ -492,8 +492,9 @@ def ensure_schema_sync(
                     if target.schema
                     else driver.data_dictionary.get_tables(driver)
                 )
-                catalog_tables_by_schema[target.schema] = _catalog_names(table_data, "table_name")
-                cached_tables = _metadata_names(table_data, "table_name")
+                catalog_tables = _catalog_names(table_data, "table_name")
+                catalog_tables_by_schema[target.schema] = catalog_tables
+                cached_tables = {name.casefold() for name in catalog_tables}
                 tables_by_schema[target.schema] = cached_tables
             _require_unambiguous_names(target, "table", (target.table_name,), catalog_tables_by_schema[target.schema])
             existing_tables = cached_tables
@@ -517,13 +518,11 @@ def ensure_schema_sync(
             if target.schema
             else driver.data_dictionary.get_columns(driver, target.table_name)
         )
+        catalog_columns = _catalog_names(columns_data, "column_name")
         _require_unambiguous_names(
-            target,
-            "column",
-            [column.name for column in target.create_table.columns],
-            _catalog_names(columns_data, "column_name"),
+            target, "column", [column.name for column in target.create_table.columns], catalog_columns
         )
-        existing_names = _metadata_names(columns_data, "column_name")
+        existing_names = {name.casefold() for name in catalog_columns}
         if strict:
             _preflight_strict_target(target, existing_names, columns_data)
         statements, deferred = _add_column_statements(target, existing_names, strict=strict)
@@ -611,8 +610,9 @@ async def ensure_schema_async(
                     if target.schema
                     else await driver.data_dictionary.get_tables(driver)
                 )
-                catalog_tables_by_schema[target.schema] = _catalog_names(table_data, "table_name")
-                cached_tables = _metadata_names(table_data, "table_name")
+                catalog_tables = _catalog_names(table_data, "table_name")
+                catalog_tables_by_schema[target.schema] = catalog_tables
+                cached_tables = {name.casefold() for name in catalog_tables}
                 tables_by_schema[target.schema] = cached_tables
             _require_unambiguous_names(target, "table", (target.table_name,), catalog_tables_by_schema[target.schema])
             existing_tables = cached_tables
@@ -636,13 +636,11 @@ async def ensure_schema_async(
             if target.schema
             else await driver.data_dictionary.get_columns(driver, target.table_name)
         )
+        catalog_columns = _catalog_names(columns_data, "column_name")
         _require_unambiguous_names(
-            target,
-            "column",
-            [column.name for column in target.create_table.columns],
-            _catalog_names(columns_data, "column_name"),
+            target, "column", [column.name for column in target.create_table.columns], catalog_columns
         )
-        existing_names = _metadata_names(columns_data, "column_name")
+        existing_names = {name.casefold() for name in catalog_columns}
         if strict:
             _preflight_strict_target(target, existing_names, columns_data)
         statements, deferred = _add_column_statements(target, existing_names, strict=strict)
@@ -1050,16 +1048,6 @@ def _require_unambiguous_names(
         except AmbiguousIdentifierError as exc:
             msg = f"Cannot reconcile {kind} {name!r} for {target.identity!r}: {exc}"
             raise with_cause(MigrationError(msg), exc) from exc
-
-
-def _metadata_names(metadata_rows: Sequence[Any], key: str) -> set[str]:
-    """Extract case-folded names from mapping or attribute metadata rows."""
-    names: set[str] = set()
-    for row in metadata_rows:
-        value = _metadata_value(row, (key,))
-        if value is not None:
-            names.add(str(value).casefold())
-    return names
 
 
 def _find_create_table_expression(create_statement: str, table_name: str, dialect: Any) -> exp.Create:

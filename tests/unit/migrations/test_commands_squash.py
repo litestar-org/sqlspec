@@ -384,3 +384,25 @@ async def test_squash_and_fix_restore_backups_on_cancellation(tmp_path: Path, mo
         fix_cfg.close_pool()
 
     assert sorted(p.name for p in fix_dir.glob("*.sql")) == ["20250101120000_first.sql"]
+
+
+@pytest.mark.anyio
+async def test_async_squash_runner_uses_configured_project_root(tmp_path: Path) -> None:
+    """Async squash assigns migration_config['project_root'] onto its sync squash runner."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_initial.py").write_text("def up(context): pass\n\ndef down(context): pass\n")
+    config = Mock(driver_features={}, is_replica=False)
+    config.is_async = True
+    config.migration_tracker_type = Mock(return_value=Mock())
+    config.migration_config = {"script_location": str(migrations_dir), "project_root": str(tmp_path)}
+    config.get_observability_runtime = Mock(return_value=None)
+    commands = AsyncMigrationCommands(config)
+
+    with patch("sqlspec.migrations.commands.SyncMigrationRunner") as runner_type:
+        runner = runner_type.return_value
+        runner.get_migration_files.return_value = [("0001", migrations_dir / "0001_initial.py")]
+        await commands.squash(start_version="0001", end_version="0001", description="release", dry_run=True)
+
+    assert runner_type.call_count == 1
+    assert runner_type.return_value.project_root == tmp_path

@@ -102,7 +102,7 @@ def generate_comment(attrs: Mapping[str, str | None]) -> str:
         value = attrs[key]
         if value is None:
             continue
-        pairs.append(f"{_encode_key(key)}={_encode_value(value)}")
+        pairs.append(f"{quote(key, safe='')}='{quote(value, safe='')}'")
     return ",".join(pairs)
 
 
@@ -157,7 +157,7 @@ def parse_comment(expression: exp.Expr) -> tuple[exp.Expr, dict[str, str]]:
                 raw_key = pair[:eq_idx]
                 raw_value = pair[eq_idx + 2 :]
                 raw_value = raw_value.removesuffix("'")
-                attrs[_decode(raw_key)] = _decode(raw_value)
+                attrs[unquote(raw_key)] = unquote(raw_value)
         else:
             remaining_comments.append(comment)
 
@@ -354,21 +354,6 @@ def create_sqlcommenter_statement_transformer(
     )
 
 
-def _encode_key(key: str) -> str:
-    """URL-encode a key (single quotes become ``%27``)."""
-    return quote(key, safe="")
-
-
-def _encode_value(value: str) -> str:
-    """URL-encode a value and wrap in single quotes."""
-    return f"'{quote(value, safe='')}'"
-
-
-def _decode(raw: str) -> str:
-    """Reverse URL-encoding."""
-    return unquote(raw)
-
-
 def _is_sqlcommenter_comment(comment: str) -> bool:
     """Check whether a comment string looks like a sqlcommenter payload."""
     stripped = comment.strip()
@@ -418,13 +403,8 @@ def _comment_attributes(
     if enable_traceparent:
         trace_id, span_id = get_trace_context()
         if trace_id and span_id:
-            merged["traceparent"] = _traceparent(trace_id, span_id)
+            merged["traceparent"] = f"00-{trace_id}-{span_id}-01"
     return merged
-
-
-def _traceparent(trace_id: str, span_id: str) -> str:
-    """Build a W3C traceparent header value from trace and span IDs."""
-    return f"00-{trace_id}-{span_id}-01"
 
 
 @final

@@ -3,7 +3,7 @@
 import logging
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypeVar, cast
 
 from sqlspec.extensions.adk._config_utils import _adk_memory_store_config, _ADKMemoryStoreConfig
 from sqlspec.extensions.adk._table_utils import (
@@ -12,11 +12,7 @@ from sqlspec.extensions.adk._table_utils import (
     unique_statements,
     validate_owner_id_column_ddl,
 )
-from sqlspec.extensions.adk.store import (
-    _provide_adk_read_context,
-    _reconcile_adk_schema_sync,
-    _resolve_adk_read_settings,
-)
+from sqlspec.extensions.adk.store import _ADKBaseStoreCommon, _reconcile_adk_schema_sync
 from sqlspec.migrations.schema import DropStatement, SchemaTarget, ensure_schema_async
 from sqlspec.observability import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
@@ -38,7 +34,7 @@ logger = get_logger("sqlspec.extensions.adk.memory.store")
 ADK_RESET_MEMORY_TABLES: Final = ("adk_memory", "adk_memory_entries")
 
 
-class _ADKMemoryStoreCommon(Generic[ConfigT]):
+class _ADKMemoryStoreCommon(_ADKBaseStoreCommon[ConfigT]):
     """Shared non-async ADK store state and helpers.
 
     ``extension_config_options`` names extra ``extension_config["adk"]`` keys that a store accepts when set as
@@ -46,16 +42,12 @@ class _ADKMemoryStoreCommon(Generic[ConfigT]):
     """
 
     __slots__ = (
-        "_config",
-        "_default_replica_group",
         "_enable_bm25",
-        "_enable_replica_reads",
         "_enabled",
         "_max_results",
         "_memory_table",
         "_owner_id_column_ddl",
         "_owner_id_column_name",
-        "_read_config",
         "_scann_num_leaves",
         "_scann_quantizer",
         "_use_fts",
@@ -74,9 +66,7 @@ class _ADKMemoryStoreCommon(Generic[ConfigT]):
             config: SQLSpec database configuration.
             read_config: Optional compatible configuration for pure reads.
         """
-        self._config = config
-        self._read_config = read_config
-        self._enable_replica_reads, self._default_replica_group = _resolve_adk_read_settings(config, read_config)
+        super().__init__(config, read_config=read_config)
         store_config = self._store_config_from_extension()
         self._enabled: bool = store_config.get("enable_memory", True)
         self._memory_table: str = str(store_config["memory_table"])
@@ -95,26 +85,6 @@ class _ADKMemoryStoreCommon(Generic[ConfigT]):
         self._owner_id_column_name: str | None = (
             owner_id_column_name(self._owner_id_column_ddl) if self._owner_id_column_ddl is not None else None
         )
-
-    @property
-    def read_config(self) -> ConfigT | None:
-        """Return the explicitly configured reader, when supplied."""
-        return self._read_config
-
-    @property
-    def enable_replica_reads(self) -> bool:
-        """Return whether this store opts into pure-read offload."""
-        return self._enable_replica_reads
-
-    @property
-    def default_replica_group(self) -> str | None:
-        """Return the configured named replica group for ADK reads."""
-        return self._default_replica_group
-
-    @property
-    def config(self) -> ConfigT:
-        """Return the database configuration."""
-        return self._config
 
     @property
     def is_enabled(self) -> bool:
@@ -180,32 +150,6 @@ class _ADKMemoryStoreCommon(Generic[ConfigT]):
     def downgrade_drops(self) -> "list[DropStatement]":
         """Return the extension-downgrade drops for the memory table."""
         return [DropStatement(statement) for statement in self._drop_memory_table_sql()]
-
-    def _provide_replica_connection(
-        self, *, primary: bool = False, **kwargs: Any
-    ) -> AbstractContextManager[Any] | AbstractAsyncContextManager[Any]:
-        return _provide_adk_read_context(
-            self._config,
-            self._read_config,
-            self._enable_replica_reads,
-            self._default_replica_group,
-            primary,
-            False,
-            kwargs,
-        )
-
-    def _provide_replica_session(
-        self, *, primary: bool = False, **kwargs: Any
-    ) -> AbstractContextManager[Any] | AbstractAsyncContextManager[Any]:
-        return _provide_adk_read_context(
-            self._config,
-            self._read_config,
-            self._enable_replica_reads,
-            self._default_replica_group,
-            primary,
-            True,
-            kwargs,
-        )
 
     def _store_config_from_extension(self) -> _ADKMemoryStoreConfig:
         return _adk_memory_store_config(self._config)

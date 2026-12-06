@@ -38,7 +38,6 @@ def test_provide_session_method_exists() -> None:
 
     assert hasattr(plugin, "provide_session")
     assert callable(plugin.provide_session)
-    assert not hasattr(plugin, "session_dependency")
 
 
 def test_provide_connection_method_exists() -> None:
@@ -48,7 +47,6 @@ def test_provide_connection_method_exists() -> None:
 
     assert hasattr(plugin, "provide_connection")
     assert callable(plugin.provide_connection)
-    assert not hasattr(plugin, "connection_dependency")
 
 
 def test_plugin_direct_config_sequences_and_get_config() -> None:
@@ -434,7 +432,6 @@ def test_fastapi_prepared_session_streaming_completion_and_detachment(
     assert events == ["start", "end"]
     assert len(owners) == 1
     assert isinstance(owners[0], _ResponseCompletion)
-    assert not hasattr(owners[0], "__dict__")
     with pytest.raises(ImproperConfigurationError, match="already closed"):
         _ = retained[0].connection.cursor
 

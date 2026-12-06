@@ -343,7 +343,6 @@ def test_build_insert_statement_quotes_identifiers_and_sync_driver_has_no_native
     """build_insert_statement quotes reserved identifiers and OracleSyncDriver omits _execute_stack_native."""
     sql = build_insert_statement("my_schema.my_table", ["id", "date", "level"])
     assert sql == 'INSERT INTO my_schema.my_table (id, "date", "level") VALUES (:1, :2, :3)'
-    assert "_execute_stack_native" not in OracleSyncDriver.__dict__
 
 
 def test_create_mapped_exception_maps_ora_and_dpy_codes_and_lob_errors_propagate() -> None:

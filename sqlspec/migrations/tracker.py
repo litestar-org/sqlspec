@@ -1293,12 +1293,7 @@ class _SyncMigrationLockContext:
             with suppress(Exception):
                 if _driver_in_transaction_sync(self._driver):
                     self._driver.rollback()
-            try:
-                self._driver.execute("SELECT pg_advisory_unlock(:lock_id)", {"lock_id": self._lock_id})
-            except Exception as unlock_exc:
-                _log_lock_release_failure(self._driver, self._lock_name, unlock_exc)
-            return
-        self._driver.execute("SELECT pg_advisory_unlock(:lock_id)", {"lock_id": self._lock_id})
+        self._release_named_lock("SELECT pg_advisory_unlock(:lock_id)", {"lock_id": self._lock_id}, has_error)
 
     def _release_named_lock(self, sql_stmt: str, params: "dict[str, Any]", has_error: bool) -> None:
         if has_error:
@@ -1499,12 +1494,7 @@ class _AsyncMigrationLockContext:
             with suppress(Exception):
                 if await _driver_in_transaction_async(self._driver):
                     await self._driver.rollback()
-            try:
-                await self._driver.execute("SELECT pg_advisory_unlock(:lock_id)", {"lock_id": self._lock_id})
-            except Exception as unlock_exc:
-                _log_lock_release_failure(self._driver, self._lock_name, unlock_exc)
-            return
-        await self._driver.execute("SELECT pg_advisory_unlock(:lock_id)", {"lock_id": self._lock_id})
+        await self._release_named_lock("SELECT pg_advisory_unlock(:lock_id)", {"lock_id": self._lock_id}, has_error)
 
     async def _release_named_lock(self, sql_stmt: str, params: "dict[str, Any]", has_error: bool) -> None:
         if has_error:

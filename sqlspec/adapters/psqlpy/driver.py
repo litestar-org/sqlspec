@@ -141,7 +141,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
         if statement.returns_rows():
             query_result = (
                 await cursor.fetch(sql, params, prepared=False)
-                if self._is_transaction_pooler_mode()
+                if self._pooler_unprepared
                 else await cursor.fetch(sql, params)
             )
             dict_rows, column_names = collect_rows(query_result)
@@ -156,13 +156,13 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
             )
 
         if statement.operation_type in {"INSERT", "UPDATE", "DELETE"}:
-            rows_affected = await self._fetch_dml_rowcount(cursor, sql, params)
+            rows_affected = await fetch_dml_rowcount(cursor, sql, params, self._pooler_unprepared)
             if rows_affected is not None:
                 return self.create_execution_result(cursor, rowcount_override=rows_affected)
 
         result = (
             await cursor.execute(sql, params, prepared=False)
-            if self._is_transaction_pooler_mode()
+            if self._pooler_unprepared
             else await cursor.execute(sql, params)
         )
         rows_affected = extract_rows_affected(result)
@@ -186,7 +186,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
 
         formatted_parameters = format_execute_many_parameters(prepared_parameters, coerce_numeric=False)
 
-        if self._is_transaction_pooler_mode():
+        if self._pooler_unprepared:
             await cursor.execute_many(sql, formatted_parameters, prepared=False)
         else:
             await cursor.execute_many(sql, formatted_parameters)
@@ -220,7 +220,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
         is_single = len(statements) == 1
         runtime = self._observability
         has_observers = runtime is not None and runtime.has_statement_observers
-        use_prepared = not self._is_transaction_pooler_mode()
+        use_prepared = not self._pooler_unprepared
 
         for idx, stmt in enumerate(statements):
             stmt_params = params if (is_single or "$" in stmt) else []
@@ -260,7 +260,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
             raise with_cause(create_mapped_exception(e), e) from e
         columnar_error: Exception | None = None
         try:
-            if self._should_set_local_columnar():
+            if bool(self.driver_features.get("enable_alloydb_columnar", False)) and self._pooler_unprepared:
                 await self.connection.execute("SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'")
         except Exception as e:
             columnar_error = e
@@ -587,7 +587,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
                 compiled_sql=wire_sql,
             )
         if cached.operation_type in {"INSERT", "UPDATE", "DELETE"}:
-            rows_affected = await self._fetch_dml_rowcount(self.connection, wire_sql, args)
+            rows_affected = await fetch_dml_rowcount(self.connection, wire_sql, args, self._pooler_unprepared)
             if rows_affected is not None:
                 return DMLResult(cached.operation_type, rows_affected)
         result = (
@@ -615,17 +615,6 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
             res = in_transaction()
             return bool(await res) if isawaitable(res) else bool(res)
         return False
-
-    async def _fetch_dml_rowcount(
-        self, cursor: "PsqlpyConnection", sql: str, params: "Sequence[Any] | Mapping[str, Any]"
-    ) -> int | None:
-        return await fetch_dml_rowcount(cursor, sql, params, self._pooler_unprepared)
-
-    def _is_transaction_pooler_mode(self) -> bool:
-        return self._pooler_unprepared
-
-    def _should_set_local_columnar(self) -> bool:
-        return bool(self.driver_features.get("enable_alloydb_columnar", False)) and self._is_transaction_pooler_mode()
 
 
 register_driver_profile("psqlpy", driver_profile)
