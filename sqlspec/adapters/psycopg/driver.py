@@ -324,7 +324,6 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
 
         statement_count = len(statements)
         successful_count = 0
-        last_cursor = cursor
         runtime = self._observability
         has_observers = runtime is not None and runtime.has_statement_observers
 
@@ -359,7 +358,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
 
         self._pending_statement_profile = None
         return self.create_execution_result(
-            last_cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
+            cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
         )
 
     def dispatch_special_handling(self, cursor: Any, statement: "SQL") -> "SQLResult | None":
@@ -443,13 +442,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             if restore_autocommit:
                 with suppress(Exception):
                     self.connection.autocommit = True
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to begin transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("begin transaction", e)
             raise error from e
         self._restore_autocommit = restore_autocommit
         self._transaction_active = True
@@ -459,13 +452,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.commit()
         except psycopg.Error as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to commit transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("commit transaction", e)
             raise error from e
         self._transaction_active = False
         self._restore_original_autocommit()
@@ -475,13 +462,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.rollback()
         except psycopg.Error as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to rollback transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("rollback transaction", e)
             raise error from e
         self._transaction_active = False
         self._restore_original_autocommit()
@@ -819,13 +800,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.autocommit = True
         except psycopg.Error as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to restore autocommit: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("restore autocommit", e)
             raise error from e
 
     def _should_set_local_columnar(self) -> bool:
@@ -987,7 +962,6 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
 
         statement_count = len(statements)
         successful_count = 0
-        last_cursor = cursor
         runtime = self._observability
         has_observers = runtime is not None and runtime.has_statement_observers
 
@@ -1022,7 +996,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
 
         self._pending_statement_profile = None
         return self.create_execution_result(
-            last_cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
+            cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
         )
 
     async def dispatch_special_handling(self, cursor: Any, statement: "SQL") -> "SQLResult | None":
@@ -1121,13 +1095,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             if restore_autocommit:
                 with suppress(Exception):
                     await self.connection.set_autocommit(True)
-            mapped = create_mapped_exception(begin_error)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = begin_error
-                raise mapped from begin_error
-            msg = f"Failed to begin transaction: {begin_error}"
-            error = SQLSpecError(msg)
-            error.__cause__ = begin_error
+            error = _transaction_error("begin transaction", begin_error)
             raise error from begin_error
         self._restore_autocommit = restore_autocommit
         self._transaction_active = True
@@ -1137,13 +1105,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         try:
             await self.connection.commit()
         except psycopg.Error as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to commit transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("commit transaction", e)
             raise error from e
         self._transaction_active = False
         await self._restore_original_autocommit()
@@ -1153,13 +1115,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         try:
             await self.connection.rollback()
         except psycopg.Error as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to rollback transaction: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("rollback transaction", e)
             raise error from e
         self._transaction_active = False
         await self._restore_original_autocommit()
@@ -1529,13 +1485,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         try:
             await self.connection.set_autocommit(True)
         except psycopg.Error as e:
-            mapped = create_mapped_exception(e)
-            if type(mapped) is not SQLSpecError:
-                mapped.__cause__ = e
-                raise mapped from e
-            msg = f"Failed to restore autocommit: {e}"
-            error = SQLSpecError(msg)
-            error.__cause__ = e
+            error = _transaction_error("restore autocommit", e)
             raise error from e
 
     def _should_set_local_columnar(self) -> bool:
@@ -1543,6 +1493,16 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         if not self.driver_features.get("enable_alloydb_columnar"):
             return False
         return self.driver_features.get("pooler_mode") in {"transaction", "statement"}
+
+
+def _transaction_error(action: str, cause: "psycopg.Error") -> SQLSpecError:
+    """Map a psycopg transaction-control failure, falling back to a generic error naming the action."""
+    mapped = create_mapped_exception(cause)
+    if type(mapped) is not SQLSpecError:
+        mapped.__cause__ = cause
+        return mapped
+    msg = f"Failed to {action}: {cause}"
+    return with_cause(SQLSpecError(msg), cause)
 
 
 def _attribute_pipeline_failure(
