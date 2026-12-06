@@ -25,10 +25,14 @@ when deliberately measuring a different pool topology.
   `tools/scripts/bench.py`, propagating `--rows`, `--iterations`, `--pool-size`,
   and `--warmup` directly from the baseline's `metadata` block so fresh runs
   always match the recorded baseline topology.
-- **Metadata parity checks**: `bench_compare.py` validates `rows`, `pool_size`,
-  `iterations`, `warmup`, and `mypyc_compiled` between baseline and current JSON
-  files and exits with code `2` on any mismatch unless
-  `--allow-metadata-mismatch` is passed.
+- **Metadata parity checks**: `bench_compare.py` compares `rows`, `pool_size`,
+  and `mypyc_compiled` between baseline and current JSON files and exits with
+  code `2` on any mismatch unless `--allow-metadata-mismatch` is passed. A
+  difference in `iterations`, `warmup`, or `environment` prints a warning and
+  does not change the exit code. `--strict-parity` turns `iterations`,
+  `warmup`, and the environment keys `platform`, `python_version`, `cpu_count`,
+  `driver_versions`, and `service_id` into exit-code-`2` mismatches; it cannot
+  be combined with `--allow-metadata-mismatch`.
 - **Ratio comparison mode (`--mode ratio`)**: `make bench-gate-adapters`
   defaults to `BENCHMARK_MODE=ratio` (`--mode ratio`), which compares the
   within-run `sqlspec / raw` median ratio (`current_ratio <= baseline_ratio *
