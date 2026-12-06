@@ -449,7 +449,7 @@ class QueryBuilder:
             or not cache_config.sql_cache_enabled
             or (config is not None and not config.enable_caching)
         ):
-            return self._to_statement(config)
+            return self._statement_from_cache_entry(self._create_builder_cache_entry(config), config)
 
         cache_key_str = self._cache_key(config)
 
@@ -572,10 +572,8 @@ class QueryBuilder:
             dialect=_resolve_dialect(dialect, self.dialect),
         )
 
-    @classmethod
-    def _parse_init_options(
-        cls, kwargs: "dict[str, Any]"
-    ) -> "tuple[DialectType | None, dict[str, dict[str, str]] | None, bool, bool, bool, bool]":
+    def _init_query_builder(self, kwargs: "dict[str, Any]") -> None:
+        """Consume shared builder options from kwargs and initialize QueryBuilder state."""
         dialect = kwargs.pop("dialect", None)
         schema = kwargs.pop("schema", None)
         enable_optimization = kwargs.pop("enable_optimization", True)
@@ -585,15 +583,8 @@ class QueryBuilder:
 
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
-            cls._raise_builder_error(f"Unexpected QueryBuilder arguments: {unknown}")
+            self._raise_builder_error(f"Unexpected QueryBuilder arguments: {unknown}")
 
-        return (dialect, schema, enable_optimization, optimize_joins, optimize_predicates, simplify_expressions)
-
-    def _init_query_builder(self, kwargs: "dict[str, Any]") -> None:
-        """Consume shared builder options from kwargs and initialize QueryBuilder state."""
-        (dialect, schema, enable_optimization, optimize_joins, optimize_predicates, simplify_expressions) = (
-            self._parse_init_options(kwargs)
-        )
         QueryBuilder.__init__(
             self,
             dialect=dialect,
@@ -657,19 +648,6 @@ class QueryBuilder:
         """
         msg = f"CTE '{alias}': {message}"
         raise SQLBuilderError(msg)
-
-    @staticmethod
-    def _raise_cte_parse_error(cause: BaseException) -> NoReturn:
-        """Raise error for CTE parsing failures.
-
-        Args:
-            cause: The original parsing exception
-
-        Raises:
-            SQLBuilderError: Always raised with chained cause
-        """
-        msg = f"Failed to parse CTE query: {cause!s}"
-        raise with_cause(SQLBuilderError(msg), cause) from cause
 
     def _prepare_expression_for_build(self, dialect: DialectType = None, *, copy: bool = True) -> exp.Expr:
         """Validate builder state and return the expression ready for optimization and rendering."""
@@ -789,7 +767,7 @@ class QueryBuilder:
             try:
                 parsed_expression = sqlglot.parse_one(query, read=self.dialect_name)
             except SQLGlotParseError as e:  # pragma: no cover
-                self._raise_cte_parse_error(e)
+                self._raise_builder_error(f"Failed to parse CTE query: {e!s}", e)
             if not isinstance(parsed_expression, (exp.Select, exp.SetOperation, exp.Values)):
                 self._raise_cte_query_error(
                     alias, f"query string must parse to SELECT or VALUES, got {type(parsed_expression).__name__}"
@@ -1250,18 +1228,6 @@ class QueryBuilder:
         )
         optimized.set("conflict", quoted_conflict)
         return optimized
-
-    def _to_statement(self, config: "StatementConfig | None" = None) -> "SQL":
-        """Internal method to create SQL statement.
-
-        Args:
-            config: Optional SQL configuration.
-
-        Returns:
-            SQL: A SQL statement object.
-        """
-        cache_entry = self._create_builder_cache_entry(config)
-        return self._statement_from_cache_entry(cache_entry, config)
 
     def _validate_update_from(self, expression: exp.Expr, dialect: DialectType) -> None:
         if not dialect or not any(node.args.get("from_") is not None for node in expression.find_all(exp.Update)):
