@@ -24,6 +24,7 @@ important operational fixes.
 * Report the real error when reading an Arrow IPC file payload fails, such as a failed schema cast, instead of a misleading stream-format error from the fallback reader.
 * Use the configured `migration_config["project_root"]` when async `squash` loads Python migrations, as sync `squash` and the other async commands already do.
 * Add `WHERE TRUE` to the delete that clears the target table in staged and multi-file `overwrite=True` loads on Spanner and BigQuery, which reject a `DELETE` without `WHERE`.
+* Treat the `object_type` argument of the Spanner data dictionary `get_ddl()` as literal text, so values with regular expression characters no longer raise `re.error` or match the wrong statement.
 
 **Changed:**
 

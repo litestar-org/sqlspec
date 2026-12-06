@@ -297,3 +297,52 @@ async def test_bigquery_async_data_dictionary_parity() -> None:
     assert schema_ddl is not None
     assert len(schema_ddl) == 2
     assert len(schema_ddl[1].dependencies) == 1
+
+
+@pytest.mark.parametrize("object_type", ["table(", ".*", "t.ble"])
+def test_spanner_get_ddl_treats_object_type_as_literal_text(object_type: str) -> None:
+    """Spanner DDL matching escapes regex metacharacters in object_type."""
+    dictionary = SpannerSyncDataDictionary()
+
+    result = dictionary.get_ddl(cast(Any, _FakeSpannerDriver()), "Singers", object_type=object_type)
+
+    assert result.status != MetadataSupport.SUPPORTED
+    assert result.ddl is None
+
+
+@pytest.mark.parametrize("object_type", ["table", "TABLE", " table "])
+def test_spanner_get_ddl_matches_object_type_case_insensitively(object_type: str) -> None:
+    """Spanner DDL matching preserves case-insensitive and whitespace-trimmed object_type matching."""
+    dictionary = SpannerSyncDataDictionary()
+
+    result = dictionary.get_ddl(cast(Any, _FakeSpannerDriver()), "Singers", object_type=object_type)
+
+    assert result.ddl == "CREATE TABLE Singers (SingerId INT64) PRIMARY KEY (SingerId)"
+
+
+@pytest.mark.parametrize(
+    ("object_type", "object_name", "expected_ddl"),
+    [
+        ("index", "SingersByName", "CREATE INDEX SingersByName ON Singers(Name)"),
+        ("search_index", "SingersSearch", "CREATE SEARCH INDEX SingersSearch ON Singers(NameTokens)"),
+    ],
+)
+def test_spanner_get_ddl_matches_index_and_multiword_object_types(
+    object_type: str, object_name: str, expected_ddl: str
+) -> None:
+    """Spanner DDL matching preserves index and underscore-separated multi-word object types."""
+    statements = [
+        "CREATE TABLE Singers (SingerId INT64) PRIMARY KEY (SingerId)",
+        "CREATE INDEX SingersByName ON Singers(Name)",
+        "CREATE SEARCH INDEX SingersSearch ON Singers(NameTokens)",
+    ]
+    admin_api = SimpleNamespace(get_database_ddl=lambda *, database: SimpleNamespace(statements=statements))
+    driver = SimpleNamespace(
+        database=SimpleNamespace(name="projects/p/instances/i/databases/d", database_admin_api=admin_api)
+    )
+    dictionary = SpannerSyncDataDictionary()
+
+    result = dictionary.get_ddl(cast(Any, driver), object_name, object_type=object_type)
+
+    assert result.status == MetadataSupport.SUPPORTED
+    assert result.ddl == expected_ddl

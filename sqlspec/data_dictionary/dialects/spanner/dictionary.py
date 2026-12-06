@@ -693,7 +693,7 @@ def _select_spanner_ddl_for_object(
     statements: "tuple[str, ...]", object_name: str, *, object_type: str = "table"
 ) -> str | None:
     escaped_name = re.escape(object_name.strip('`"'))
-    normalized_type = object_type.strip().replace("_", r"\s+")
+    normalized_type = r"\s+".join(re.escape(part) for part in object_type.strip().split("_"))
     typed_pattern = re.compile(
         rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:UNIQUE|NULL_FILTERED|SEARCH|VECTOR|PROPERTY)\s+)*"
         rf"{normalized_type}\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[`\"]?\w+[`\"]?\.)?[`\"]?{escaped_name}[`\"]?(?=\s|\(|;|$)",
