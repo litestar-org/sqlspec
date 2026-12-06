@@ -1,5 +1,6 @@
 """Tests for centralized scalar conversion helpers."""
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -162,3 +163,10 @@ def test_invalid_json() -> None:
     invalid_json = "not valid json"
     with pytest.raises((ValueError, Exception)):
         convert_json(invalid_json)
+
+
+@pytest.mark.parametrize("parser", [convert_iso_datetime, parse_datetime_rfc3339])
+@pytest.mark.parametrize("value", ["2024-01-15Z", "20240115Z", "2024-W03-1Z"])
+def test_date_only_string_with_z_is_midnight_utc(parser: Callable[[str], datetime], value: str) -> None:
+    """Date-only ISO strings with a Z designator parse to midnight UTC."""
+    assert parser(value) == datetime(2024, 1, 15, tzinfo=UTC)

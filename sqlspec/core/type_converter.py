@@ -44,13 +44,17 @@ def convert_iso_datetime(value: str) -> "datetime":
     Returns:
         datetime object.
     """
-    if value.endswith("Z"):
+    is_utc = value.endswith("Z")
+    if is_utc:
         value = value[:-1] + "+00:00"
 
     if " " in value and "T" not in value:
         value = value.replace(" ", "T")
 
-    return datetime.fromisoformat(value)
+    result = datetime.fromisoformat(value)
+    if is_utc and result.tzinfo is None:
+        return result.replace(tzinfo=UTC)
+    return result
 
 
 def convert_iso_date(value: str) -> "date":
@@ -124,8 +128,6 @@ def parse_datetime_rfc3339(dt_str: str) -> "datetime":
     Returns:
         datetime object.
     """
-    if dt_str.endswith("Z"):
-        dt_str = dt_str[:-1] + "+00:00"
     return convert_iso_datetime(dt_str)
 
 
