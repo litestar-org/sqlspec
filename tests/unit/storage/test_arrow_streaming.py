@@ -8,7 +8,7 @@ from typing import Any, cast
 import pytest
 
 from sqlspec.exceptions import StorageCapabilityError
-from sqlspec.storage._arrow_stream import iter_parquet_row_groups
+from sqlspec.storage._arrow_stream import iter_parquet_row_groups, iter_streamed_arrow_batches
 from sqlspec.storage.backends.local import LocalStore
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED, PYARROW_INSTALLED
 
@@ -443,3 +443,23 @@ def test_async_arrow_iterator_close_closes_active_sync_generator() -> None:
 
     asyncio.run(exercise())
     assert closed
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+@pytest.mark.parametrize("ipc_format", ["file", "stream"])
+def test_iter_streamed_arrow_batches_reports_cast_error_for_ipc_payload(ipc_format: str) -> None:
+    import pyarrow as pa
+
+    table = pa.table({"a": ["x", "y"]})
+    sink = pa.BufferOutputStream()
+    writer_factory = pa.ipc.new_file if ipc_format == "file" else pa.ipc.new_stream
+    with writer_factory(sink, table.schema) as writer:
+        writer.write_table(table)
+    payload = sink.getvalue().to_pybytes()
+
+    with pytest.raises(pa.ArrowInvalid, match="Failed to parse string"):
+        list(
+            iter_streamed_arrow_batches(
+                [payload], file_format="arrow-ipc", batch_size=10, arrow_schema=pa.schema([("a", pa.int32())])
+            )
+        )

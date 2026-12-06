@@ -21,6 +21,7 @@ important operational fixes.
 * Return midnight UTC from `convert_iso_datetime()` and `parse_datetime_rfc3339()` for a date-only string with a `Z` designator such as `2024-01-15Z`, which returned a naive datetime with the zone dropped.
 * Keep Rich styling on migration console messages that take no format arguments, such as "No migrations to downgrade" and "Already at latest version", which printed as plain text.
 * Accept a SQLGlot dialect class or instance as the `dialect` keyword of `SQL(...)` in compiled builds, which raised `TypeError` while interpreted installs accepted it.
+* Report the real error when reading an Arrow IPC file payload fails, such as a failed schema cast, instead of a misleading stream-format error from the fallback reader.
 
 **Changed:**
 

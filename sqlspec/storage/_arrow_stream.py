@@ -115,19 +115,24 @@ def iter_streamed_arrow_batches(
         return
 
     if normalized in {"arrow-ipc", "arrow", "ipc"}:
+        ipc_reader: Any = None
         try:
-            with pa.ipc.open_file(pa.BufferReader(payload)) as ipc_reader:
-                for idx in range(ipc_reader.num_record_batches):
-                    batch = ipc_reader.get_batch(idx)
-                    if arrow_schema is not None:
-                        batch = batch.cast(arrow_schema)
-                    yield from pa.Table.from_batches([batch]).to_batches(max_chunksize=batch_size)
+            ipc_reader = pa.ipc.open_file(pa.BufferReader(payload))
         except Exception:
+            ipc_reader = None
+        if ipc_reader is None:
             with pa.ipc.open_stream(pa.BufferReader(payload)) as stream_reader:
                 for batch in stream_reader:
                     if arrow_schema is not None:
                         batch = batch.cast(arrow_schema)
                     yield from pa.Table.from_batches([batch]).to_batches(max_chunksize=batch_size)
+            return
+        with ipc_reader:
+            for idx in range(ipc_reader.num_record_batches):
+                batch = ipc_reader.get_batch(idx)
+                if arrow_schema is not None:
+                    batch = batch.cast(arrow_schema)
+                yield from pa.Table.from_batches([batch]).to_batches(max_chunksize=batch_size)
         return
 
     msg = f"Unsupported streaming Arrow format: {file_format!r}"
