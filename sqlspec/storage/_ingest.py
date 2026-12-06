@@ -26,11 +26,11 @@ from sqlspec.storage._staging_sql import (
     build_checkpoint_insert_sql,
     build_checkpoint_select_sql,
     build_checkpoint_table_ddl,
+    build_delete_all_sql,
     build_drop_stage_table_sql,
     build_stage_merge_sql,
     build_stage_table_ddl,
     build_teradata_checkpoint_probe,
-    format_storage_identifier,
     normalize_storage_dialect,
     resolve_stage_table_name,
 )
@@ -109,7 +109,7 @@ def execute_staged_load_sync(
         execute_ddl(ddl)
     try:
         if overwrite and not conflict_keys:
-            driver.execute(f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}")
+            driver.execute(build_delete_all_sql(dialect, table))
         job = raw_loader(resolved_stage, arrow_table, partitioner=partitioner, overwrite=False, telemetry=telemetry)
         if columns and arrow_table.num_rows > 0:
             _validate_stage_conflict_keys(columns, conflict_keys)
@@ -204,9 +204,7 @@ async def execute_staged_load_async(
     job: StorageBridgeJob | None = None
     try:
         if overwrite and not conflict_keys:
-            await driver.execute(
-                f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}"
-            )
+            await driver.execute(build_delete_all_sql(dialect, table))
         job = cast(
             "StorageBridgeJob",
             await raw_loader(
@@ -360,7 +358,7 @@ def execute_load_from_storage_sync(
 
     try:
         if overwrite and pending_shards and not conflict_keys:
-            driver.execute(f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}")
+            driver.execute(build_delete_all_sql(dialect, table))
 
         decoded_shards = _decode_pending_shards_sync(
             pending_shards,
@@ -583,9 +581,7 @@ async def execute_load_from_storage_async(
     load_error: BaseException | None = None
     try:
         if overwrite and pending_shards and not conflict_keys:
-            await driver.execute(
-                f"DELETE FROM {format_storage_identifier(table, dialect=dialect, allow_qualified=True)}"
-            )
+            await driver.execute(build_delete_all_sql(dialect, table))
 
         decoded_shards: list[tuple[str, Any, int, float]] = []
         if pending_shards:

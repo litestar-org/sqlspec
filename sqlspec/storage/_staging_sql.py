@@ -21,6 +21,7 @@ __all__ = (
     "build_checkpoint_select_sql",
     "build_checkpoint_table_ddl",
     "build_create_table_from_arrow_schema",
+    "build_delete_all_sql",
     "build_drop_stage_table_sql",
     "build_stage_merge_sql",
     "build_stage_table_ddl",
@@ -38,6 +39,7 @@ _ON_CONFLICT_DIALECTS: Final[frozenset[str]] = _PG_FAMILY_DIALECTS | frozenset({
 _MYSQL_FAMILY_DIALECTS: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
 _BACKTICK_DIALECTS: Final[frozenset[str]] = _MYSQL_FAMILY_DIALECTS | frozenset({"bigquery", "databricks", "spanner"})
 _BRACKET_DIALECTS: Final[frozenset[str]] = frozenset({"mssql", "tsql", "sybase"})
+_DELETE_REQUIRES_WHERE_DIALECTS: Final[frozenset[str]] = frozenset({"bigquery", "spangres", "spanner"})
 SAP_DIALECTS: Final[frozenset[str]] = frozenset({"sybase", "sqlanywhere"})
 _QUALIFIED_TABLE_PARTS: Final[int] = 2
 _MAX_QUALIFIED_IDENTIFIER_PARTS: Final[int] = 3
@@ -640,6 +642,23 @@ def build_drop_stage_table_sql(dialect: str, stage_table: str) -> str:
     if norm in {"oracle", "db2", "sybase", "teradata"}:
         return f"DROP TABLE {formatted_stage}"
     return f"DROP TABLE IF EXISTS {formatted_stage}"
+
+
+def build_delete_all_sql(dialect: str, table: str) -> str:
+    """Build a statement that deletes every row of a table.
+
+    Args:
+        dialect: Target dialect name.
+        table: Table name, optionally qualified.
+
+    Returns:
+        A ``DELETE`` statement, with ``WHERE TRUE`` on dialects that require a ``WHERE`` clause.
+    """
+    norm = normalize_storage_dialect(dialect)
+    formatted_table = format_storage_identifier(table, dialect=norm, allow_qualified=True)
+    if norm in _DELETE_REQUIRES_WHERE_DIALECTS:
+        return f"DELETE FROM {formatted_table} WHERE TRUE"
+    return f"DELETE FROM {formatted_table}"
 
 
 def _unwrap_identifier_delimiters(token: str) -> tuple[str, bool]:
