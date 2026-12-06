@@ -469,7 +469,7 @@ class SQLSpecPlugin:
         session_key = framework_config.get("session_key", DEFAULT_SESSION_KEY)
         correlation_headers = framework_config.get("correlation_headers")
         return {
-            "connection_key": framework_config.get("connection_key", DEFAULT_CONNECTION_KEY),
+            "connection_key": connection_key,
             "pool_key": pool_key,
             "session_key": session_key,
             "replica_connection_key": framework_config.get(
@@ -543,22 +543,9 @@ class SQLSpecPlugin:
             enable_sqlcommenter_middleware=bool(settings["enable_sqlcommenter_middleware"]),
             sqlcommenter_framework=settings["sqlcommenter_framework"],
             tenant_extractor=settings.get("tenant_extractor"),
-            replica_connection_key=settings.get(
-                "replica_connection_key",
-                "db_replica_connection"
-                if settings["connection_key"] == DEFAULT_CONNECTION_KEY
-                else f"{settings['connection_key']}_replica",
-            ),
-            replica_pool_key=settings.get(
-                "replica_pool_key",
-                "db_replica_pool" if settings["pool_key"] == DEFAULT_POOL_KEY else f"{settings['pool_key']}_replica",
-            ),
-            replica_session_key=settings.get(
-                "replica_session_key",
-                "db_replica_session"
-                if settings["session_key"] == DEFAULT_SESSION_KEY
-                else f"{settings['session_key']}_replica",
-            ),
+            replica_connection_key=settings["replica_connection_key"],
+            replica_pool_key=settings["replica_pool_key"],
+            replica_session_key=settings["replica_session_key"],
             routing_session_key=settings.get("routing_session_key"),
             default_routing_mode=settings.get("default_routing_mode", "auto"),
             enable_routing_middleware=enable_routing,

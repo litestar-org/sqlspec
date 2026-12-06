@@ -637,9 +637,7 @@ def _completes_response(message: "Message") -> bool:
 
 
 async def _clear_published_connection(request: "Request", config_state: "SQLSpecConfigState") -> None:
-    session = get_state_value(request.state, f"sqlspec_session_cache_{config_state.session_key}", None)
-    if session is None:
-        session = get_state_value(request.state, f"{config_state.session_key}_instance", None)
+    session = get_state_value(request.state, f"{config_state.session_key}_instance", None)
     stream_owner = (
         session if session is not None else get_state_value(request.state, deferred_session_key(config_state), None)
     )
@@ -657,7 +655,6 @@ async def _clear_published_connection(request: "Request", config_state: "SQLSpec
                 if session is not None:
                     session._mark_closed()
     finally:
-        pop_state_value(request.state, f"sqlspec_session_cache_{config_state.session_key}")
         pop_state_value(request.state, f"{config_state.session_key}_instance")
         deferred: DeferredAsyncSession | None = pop_state_value(request.state, deferred_session_key(config_state))
         pop_state_value(request.state, config_state.connection_key)
@@ -720,9 +717,7 @@ async def _finalize_request_transaction(
     request: "Request", config_state: "SQLSpecConfigState", connection: Any, *, commit: bool
 ) -> None:
     """Finalize the injected driver transaction, falling back to the connection."""
-    session = get_state_value(request.state, f"sqlspec_session_cache_{config_state.session_key}", None)
-    if session is None:
-        session = get_state_value(request.state, f"{config_state.session_key}_instance", None)
+    session = get_state_value(request.state, f"{config_state.session_key}_instance", None)
     if (
         session is not None
         and getattr(session, "_auto_begin_on_write", False) is True
