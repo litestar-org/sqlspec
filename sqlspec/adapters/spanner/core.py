@@ -41,7 +41,6 @@ from sqlspec.exceptions import (
 from sqlspec.utils.arrow_helpers import convert_dict_to_arrow
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.serializers._json import from_json, to_json
-from sqlspec.utils.sync_tools import exit_async_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Generator, Sequence
@@ -1165,7 +1164,7 @@ def _is_spanner_table_missing(exc: Exception, *table_names: str) -> bool:
     return "not found" in message and any(table_name.lower() in message for table_name in table_names)
 
 
-class _SpannerReadProtocol(Protocol):
+class _SpannerReadProtocol(Protocol):  # noqa: PYI046
     def execute_sql(
         self, sql: str, params: "dict[str, Any] | None" = None, param_types: "dict[str, Any] | None" = None
     ) -> "Iterable[Any]": ...
@@ -1177,42 +1176,12 @@ class _SpannerWriteTransactionProtocol(Protocol):
     ) -> int: ...
 
 
-async def _run_read_async(
-    database: Any, sql: str, params: "dict[str, Any] | None" = None, types: "dict[str, Any] | None" = None
-) -> "list[Any]":
-    rows: list[Any] = []
-    try:
-        snapshot_context = cast("Any", database).snapshot()
-        snapshot = await snapshot_context.__aenter__()
-        read_error: BaseException | None = None
-        try:
-            result_set = await snapshot.execute_sql(sql, params=params, param_types=types)
-            rows = [row async for row in result_set]
-        except BaseException as caught:
-            read_error = caught
-        await exit_async_context(snapshot_context, read_error)
-    except api_exceptions.GoogleAPICallError as exc:
-        raise with_cause(create_mapped_exception(exc), exc) from exc
-    return rows
-
-
 def _adk_config(config: Any) -> "dict[str, Any]":
     extension_config = getattr(config, "extension_config", None)
     adk_config = extension_config.get("adk") if isinstance(extension_config, dict) else {}
     if not isinstance(adk_config, dict):
         return {}
     return adk_config
-
-
-def _run_read(
-    config: Any, sql: str, params: "dict[str, Any] | None" = None, types: "dict[str, Any] | None" = None
-) -> "list[Any]":
-    try:
-        with config.provide_connection(transaction=False) as snapshot:
-            reader = cast("_SpannerReadProtocol", snapshot)
-            return list(reader.execute_sql(sql, params=params, param_types=types))
-    except api_exceptions.GoogleAPICallError as exc:
-        raise with_cause(create_mapped_exception(exc), exc) from exc
 
 
 class _SpannerSyncUpdateJob:

@@ -2,7 +2,6 @@
 
 import contextlib
 import warnings
-from collections.abc import Mapping
 from datetime import datetime, timedelta
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Protocol, TypedDict, cast
@@ -60,7 +59,7 @@ from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from logging import Logger
     from types import TracebackType
@@ -504,14 +503,22 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
         return cast("SpannerSyncConnection", cast("Any", self.get_database()).snapshot(multi_use=True))
 
     def _resolve_snapshot_options(
-        self, options: Mapping[str, Any], *, transaction: bool, apply_defaults: bool
+        self,
+        *,
+        exact_staleness: "timedelta | None",
+        max_staleness: "timedelta | None",
+        read_timestamp: "datetime | None",
+        min_read_timestamp: "datetime | None",
+        multi_use: bool | None,
+        transaction: bool,
+        apply_defaults: bool,
     ) -> dict[str, Any]:
         return resolve_snapshot_kwargs(
-            exact_staleness=options.get("exact_staleness"),
-            max_staleness=options.get("max_staleness"),
-            read_timestamp=options.get("read_timestamp"),
-            min_read_timestamp=options.get("min_read_timestamp"),
-            multi_use=options.get("multi_use"),
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
             default_staleness=self.driver_features.get("default_staleness"),
             transaction=transaction,
             apply_default_staleness=apply_defaults,
@@ -535,14 +542,11 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             msg = "Read-only Spanner snapshots cannot use transaction=True"
             raise ImproperConfigurationError(msg)
         options = self._resolve_snapshot_options(
-            {
-                **kwargs,
-                "exact_staleness": exact_staleness,
-                "max_staleness": max_staleness,
-                "read_timestamp": read_timestamp,
-                "min_read_timestamp": min_read_timestamp,
-                "multi_use": multi_use,
-            },
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
             transaction=False,
             apply_defaults=True,
         )
@@ -582,14 +586,11 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             self,
             transaction=transaction,
             snapshot_kwargs=self._resolve_snapshot_options(
-                {
-                    **kwargs,
-                    "exact_staleness": exact_staleness,
-                    "max_staleness": max_staleness,
-                    "read_timestamp": read_timestamp,
-                    "min_read_timestamp": min_read_timestamp,
-                    "multi_use": multi_use,
-                },
+                exact_staleness=exact_staleness,
+                max_staleness=max_staleness,
+                read_timestamp=read_timestamp,
+                min_read_timestamp=min_read_timestamp,
+                multi_use=multi_use,
                 transaction=transaction,
                 apply_defaults=False,
             ),
@@ -649,14 +650,11 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             self,
             transaction=transaction,
             snapshot_kwargs=self._resolve_snapshot_options(
-                {
-                    **kwargs,
-                    "exact_staleness": exact_staleness,
-                    "max_staleness": max_staleness,
-                    "read_timestamp": read_timestamp,
-                    "min_read_timestamp": min_read_timestamp,
-                    "multi_use": multi_use,
-                },
+                exact_staleness=exact_staleness,
+                max_staleness=max_staleness,
+                read_timestamp=read_timestamp,
+                min_read_timestamp=min_read_timestamp,
+                multi_use=multi_use,
                 transaction=transaction,
                 apply_defaults=False,
             ),
@@ -729,14 +727,11 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             msg = "Read-only Spanner snapshots cannot use transaction=True"
             raise ImproperConfigurationError(msg)
         options = self._resolve_snapshot_options(
-            {
-                **kwargs,
-                "exact_staleness": exact_staleness,
-                "max_staleness": max_staleness,
-                "read_timestamp": read_timestamp,
-                "min_read_timestamp": min_read_timestamp,
-                "multi_use": multi_use,
-            },
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
             transaction=False,
             apply_defaults=True,
         )
@@ -1086,14 +1081,22 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
         return cast("SpannerAsyncConnection", cast("Any", database).snapshot(multi_use=True))
 
     def _resolve_snapshot_options(
-        self, options: Mapping[str, Any], *, transaction: bool, apply_defaults: bool
+        self,
+        *,
+        exact_staleness: "timedelta | None",
+        max_staleness: "timedelta | None",
+        read_timestamp: "datetime | None",
+        min_read_timestamp: "datetime | None",
+        multi_use: bool | None,
+        transaction: bool,
+        apply_defaults: bool,
     ) -> dict[str, Any]:
         return resolve_snapshot_kwargs(
-            exact_staleness=options.get("exact_staleness"),
-            max_staleness=options.get("max_staleness"),
-            read_timestamp=options.get("read_timestamp"),
-            min_read_timestamp=options.get("min_read_timestamp"),
-            multi_use=options.get("multi_use"),
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
             default_staleness=self.driver_features.get("default_staleness"),
             transaction=transaction,
             apply_default_staleness=apply_defaults,
@@ -1117,14 +1120,11 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             msg = "Read-only Spanner snapshots cannot use transaction=True"
             raise ImproperConfigurationError(msg)
         options = self._resolve_snapshot_options(
-            {
-                **kwargs,
-                "exact_staleness": exact_staleness,
-                "max_staleness": max_staleness,
-                "read_timestamp": read_timestamp,
-                "min_read_timestamp": min_read_timestamp,
-                "multi_use": multi_use,
-            },
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
             transaction=False,
             apply_defaults=True,
         )
@@ -1164,14 +1164,11 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             self,
             transaction=transaction,
             snapshot_kwargs=self._resolve_snapshot_options(
-                {
-                    **kwargs,
-                    "exact_staleness": exact_staleness,
-                    "max_staleness": max_staleness,
-                    "read_timestamp": read_timestamp,
-                    "min_read_timestamp": min_read_timestamp,
-                    "multi_use": multi_use,
-                },
+                exact_staleness=exact_staleness,
+                max_staleness=max_staleness,
+                read_timestamp=read_timestamp,
+                min_read_timestamp=min_read_timestamp,
+                multi_use=multi_use,
                 transaction=transaction,
                 apply_defaults=False,
             ),
@@ -1231,14 +1228,11 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             self,
             transaction=transaction,
             snapshot_kwargs=self._resolve_snapshot_options(
-                {
-                    **kwargs,
-                    "exact_staleness": exact_staleness,
-                    "max_staleness": max_staleness,
-                    "read_timestamp": read_timestamp,
-                    "min_read_timestamp": min_read_timestamp,
-                    "multi_use": multi_use,
-                },
+                exact_staleness=exact_staleness,
+                max_staleness=max_staleness,
+                read_timestamp=read_timestamp,
+                min_read_timestamp=min_read_timestamp,
+                multi_use=multi_use,
                 transaction=transaction,
                 apply_defaults=False,
             ),
@@ -1311,14 +1305,11 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             msg = "Read-only Spanner snapshots cannot use transaction=True"
             raise ImproperConfigurationError(msg)
         options = self._resolve_snapshot_options(
-            {
-                **kwargs,
-                "exact_staleness": exact_staleness,
-                "max_staleness": max_staleness,
-                "read_timestamp": read_timestamp,
-                "min_read_timestamp": min_read_timestamp,
-                "multi_use": multi_use,
-            },
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
             transaction=False,
             apply_defaults=True,
         )
