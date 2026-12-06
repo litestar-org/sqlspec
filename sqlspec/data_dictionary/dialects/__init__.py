@@ -2,6 +2,7 @@
 
 from sqlspec.data_dictionary.dialects.bigquery import BIGQUERY_CONFIG
 from sqlspec.data_dictionary.dialects.cockroachdb import COCKROACHDB_CONFIG
+from sqlspec.data_dictionary.dialects.databricks import DATABRICKS_CONFIG
 from sqlspec.data_dictionary.dialects.db2 import DB2_CONFIG
 from sqlspec.data_dictionary.dialects.duckdb import DUCKDB_CONFIG
 from sqlspec.data_dictionary.dialects.mssql import MSSQL_CONFIG
@@ -18,6 +19,7 @@ from sqlspec.data_dictionary.dialects.teradata import TERADATA_CONFIG
 __all__ = (
     "BIGQUERY_CONFIG",
     "COCKROACHDB_CONFIG",
+    "DATABRICKS_CONFIG",
     "DB2_CONFIG",
     "DUCKDB_CONFIG",
     "MARIADB_CONFIG",

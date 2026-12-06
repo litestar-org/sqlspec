@@ -10,7 +10,7 @@ Components:
     Caching: Pattern and result caching for performance
 
 Supported dialects include Oracle PL/SQL, T-SQL, PostgreSQL,
-MySQL, SQLite, DuckDB, BigQuery, and Snowflake.
+MySQL, SQLite, DuckDB, BigQuery, Snowflake, and Databricks.
 """
 
 import logging
@@ -31,6 +31,7 @@ from sqlspec.utils.logging import get_logger
 
 __all__ = (
     "MAX_CACHEABLE_SCRIPT_BYTES",
+    "DatabricksDialectConfig",
     "DialectConfig",
     "OracleDialectConfig",
     "PostgreSQLDialectConfig",
@@ -590,6 +591,27 @@ class BigQueryDialectConfig(_EagerDialectConfig):
 
 
 @final
+class DatabricksDialectConfig(_EagerDialectConfig):
+    """Configuration for Databricks SQL and SQL Scripting blocks."""
+
+    __slots__ = ()
+
+    _DIALECT_NAME = "databricks"
+    _BLOCK_STARTERS = ("BEGIN", "CASE")
+
+    def _get_dialect_specific_patterns(self) -> "list[tuple[TokenType, TokenPattern]]":
+        """Get Databricks-specific token patterns.
+
+        Returns:
+            Backslash-escaped single- and double-quoted string literal patterns
+        """
+        return [
+            (TokenType.STRING_LITERAL, _BACKSLASH_STRING_PATTERN),
+            (TokenType.STRING_LITERAL, _BACKSLASH_DOUBLE_QUOTED_PATTERN),
+        ]
+
+
+@final
 class Db2DialectConfig(_EagerDialectConfig):
     """Configuration for IBM Db2 LUW scripts."""
 
@@ -653,6 +675,7 @@ _DIALECT_CLASS_MAP: Final[dict[str, type[DialectConfig]]] = {
     "spanner": BigQueryDialectConfig,
     "spangres": PostgreSQLDialectConfig,
     "db2": Db2DialectConfig,
+    "databricks": DatabricksDialectConfig,
     "snowflake": SnowflakeDialectConfig,
 }
 
