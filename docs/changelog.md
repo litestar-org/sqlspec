@@ -22,6 +22,7 @@ important operational fixes.
 * Keep Rich styling on migration console messages that take no format arguments, such as "No migrations to downgrade" and "Already at latest version", which printed as plain text.
 * Accept a SQLGlot dialect class or instance as the `dialect` keyword of `SQL(...)` in compiled builds, which raised `TypeError` while interpreted installs accepted it.
 * Report the real error when reading an Arrow IPC file payload fails, such as a failed schema cast, instead of a misleading stream-format error from the fallback reader.
+* Use the configured `migration_config["project_root"]` when async `squash` loads Python migrations, as sync `squash` and the other async commands already do.
 
 **Changed:**
 

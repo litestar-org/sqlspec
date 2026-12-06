@@ -3752,7 +3752,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         """
         context = MigrationContext.from_config(self.config)
         context.extension_config = self.extension_configs
-        return SyncMigrationRunner(
+        runner = SyncMigrationRunner(
             self.migrations_path,
             self._discover_extension_migrations(),
             context,
@@ -3760,6 +3760,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             runtime=self._runtime,
             description_hints=self._template_settings.description_hints,
         )
+        runner.project_root = self.project_root
+        return runner
 
     async def _apply_single_migration(
         self,
