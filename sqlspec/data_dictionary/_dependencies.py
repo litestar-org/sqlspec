@@ -333,11 +333,9 @@ def sort_dependencies(
         Ordered objects plus cycle diagnostics if cycles prevented a complete order.
     """
     edge_tuple = tuple(edges)
-    nodes = _dedupe_objects((
-        *tuple(objects),
-        *(edge.from_object for edge in edge_tuple),
-        *(edge.to_object for edge in edge_tuple),
-    ))
+    nodes = tuple(
+        dict.fromkeys((*objects, *(edge.from_object for edge in edge_tuple), *(edge.to_object for edge in edge_tuple)))
+    )
     node_index = {node: idx for idx, node in enumerate(nodes)}
     dependencies: dict[ObjectIdentity, set[ObjectIdentity]] = {node: set() for node in nodes}
     dependents: dict[ObjectIdentity, list[ObjectIdentity]] = defaultdict(list)
@@ -443,17 +441,6 @@ def _edge_order(edge: DependencyEdge, order: "Literal['create', 'drop']") -> "tu
     if direction == DependencyDirection.TO_BEFORE_FROM:
         return edge.from_object, edge.to_object
     return edge.to_object, edge.from_object
-
-
-def _dedupe_objects(objects: "Iterable[ObjectIdentity]") -> "tuple[ObjectIdentity, ...]":
-    seen: set[ObjectIdentity] = set()
-    ordered: list[ObjectIdentity] = []
-    for identity in objects:
-        if identity in seen:
-            continue
-        ordered.append(identity)
-        seen.add(identity)
-    return tuple(ordered)
 
 
 def _ordered_nodes(
