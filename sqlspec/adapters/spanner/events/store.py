@@ -115,10 +115,12 @@ class _SpannerEventStoreMixin:
         return max(1, math.ceil(retention_seconds / 86_400))
 
     def _table_ddl(self) -> str:
-        """Build Spanner CREATE TABLE with optional sharding and row deletion policy.
+        """Build Spanner CREATE TABLE with optional sharding, row deletion policy, and table options.
 
         Spanner does not support DEFAULT clauses on non-computed columns, so
-        the DDL has none; values are provided at insert time.
+        the DDL has none; values are provided at insert time. ``table_options``
+        is rendered as a trailing ``OPTIONS (...)`` clause on GoogleSQL
+        databases and is not applied on PostgreSQL-dialect databases.
         """
         shard_count = self._resolve_shard_count()
         ttl_days = self._resolve_ttl_days()
@@ -165,6 +167,9 @@ class _SpannerEventStoreMixin:
             else ""
         )
 
+        table_options = self._extension_settings.get("table_options")
+        options_clause = f", OPTIONS ({table_options})" if table_options else ""
+
         return (
             f"CREATE TABLE {self.table_name} ("
             f"event_id {string_64} NOT NULL, "
@@ -178,18 +183,24 @@ class _SpannerEventStoreMixin:
             f"attempts {integer_type} NOT NULL, "
             f"created_at {timestamp_type} NOT NULL, "
             f"acknowledged_at {timestamp_type}"
-            f"){pk_inline}{ttl_clause}"
+            f"){pk_inline}{ttl_clause}{options_clause}"
         )
 
     def _index_ddl(self) -> "str | None":
-        """Build Spanner covering secondary index for queue operations."""
+        """Build Spanner covering secondary index for queue operations.
+
+        ``index_options`` is rendered as a trailing ``OPTIONS (...)`` clause on
+        GoogleSQL databases and is not applied on PostgreSQL-dialect databases.
+        """
         shard_count = self._resolve_shard_count()
         shard_prefix = "shard_id, " if shard_count > 1 else ""
         covering_keyword = "INCLUDE" if self._is_spangres() else "STORING"
+        index_options = None if self._is_spangres() else self._extension_settings.get("index_options")
+        options_clause = f" OPTIONS ({index_options})" if index_options else ""
         return (
             f"CREATE INDEX {self._index_name()} ON {self.table_name}"
             f"({shard_prefix}channel, status, created_at, available_at) "
-            f"{covering_keyword} (payload_json, metadata_json, attempts, lease_expires_at)"
+            f"{covering_keyword} (payload_json, metadata_json, attempts, lease_expires_at){options_clause}"
         )
 
     def _index_existence_target(self) -> "tuple[str | None, str]":
