@@ -1539,50 +1539,31 @@ def test_snowflake_adbc_adk_and_memory_variant_dml_merge_and_ilike(monkeypatch: 
     assert search_params == ("app", "u1", "%budget%", 5)
 
 
-def test_adbc_bm25_without_pg_textsearch_raises_configuration_error() -> None:
-    """ADBC BM25 memory fails fast when pg_textsearch probing ran and found no extension."""
+@pytest.mark.parametrize(
+    ("enable_pg_textsearch", "pg_textsearch_available", "should_raise"),
+    [
+        pytest.param(True, False, True, id="probe-enabled-missing"),
+        pytest.param(False, False, False, id="probe-disabled"),
+        pytest.param(True, True, False, id="probe-enabled-available"),
+    ],
+)
+def test_adbc_bm25_pg_textsearch_guard(
+    enable_pg_textsearch: bool, pg_textsearch_available: bool, should_raise: bool
+) -> None:
+    """ADBC BM25 memory raises ImproperConfigurationError only when probing ran and missed pg_textsearch."""
     config = AdbcConfig(
         connection_config={"driver_name": "postgresql"},
-        driver_features={"enable_pg_textsearch": True},
+        driver_features={"enable_pg_textsearch": enable_pg_textsearch},
         extension_config={
             "adk": {"enable_memory": True, "memory_use_fts": True, "enable_bm25": True, "vector_dimensions": 3}
         },
     )
     config._pgvector_available = True
-    config._pg_textsearch_available = False
+    config._pg_textsearch_available = pg_textsearch_available
     store = AdbcADKMemoryStore(config)
 
-    with pytest.raises(ImproperConfigurationError, match="pg_textsearch"):
+    if should_raise:
+        with pytest.raises(ImproperConfigurationError, match="pg_textsearch"):
+            store.prepare_reconcile_sync(None)
+    else:
         store.prepare_reconcile_sync(None)
-
-
-def test_adbc_bm25_without_pg_textsearch_probe_keeps_current_behavior() -> None:
-    """ADBC BM25 guard does not raise when pg_textsearch probing is explicitly disabled."""
-    config = AdbcConfig(
-        connection_config={"driver_name": "postgresql"},
-        driver_features={"enable_pg_textsearch": False},
-        extension_config={
-            "adk": {"enable_memory": True, "memory_use_fts": True, "enable_bm25": True, "vector_dimensions": 3}
-        },
-    )
-    config._pgvector_available = True
-    config._pg_textsearch_available = False
-
-    config._ensure_pg_textsearch_available()
-    store = AdbcADKMemoryStore(config)
-    store.prepare_reconcile_sync(None)
-
-
-def test_adbc_bm25_with_pg_textsearch_available_does_not_raise() -> None:
-    """ADBC BM25 guard returns cleanly when pg_textsearch was detected."""
-    config = AdbcConfig(
-        connection_config={"driver_name": "postgresql"},
-        driver_features={"enable_pg_textsearch": True},
-        extension_config={
-            "adk": {"enable_memory": True, "memory_use_fts": True, "enable_bm25": True, "vector_dimensions": 3}
-        },
-    )
-    config._pgvector_available = True
-    config._pg_textsearch_available = True
-
-    config._ensure_pg_textsearch_available()

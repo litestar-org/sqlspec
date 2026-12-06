@@ -609,8 +609,22 @@ class AiosqliteConnectionPool:
                 if not isinstance(reset_error, Exception):
                     raise reset_error
                 return
+        if (
+            self._closed_event.is_set()
+            or connection.id not in self._connection_registry
+            or connection.is_closed
+            or not connection.is_healthy
+        ):
+            await self._retire_connection(connection)
+            return
         connection.idle_since = time.time()
-        self._queue.put_nowait(connection)
+        queue_full = False
+        try:
+            self._queue.put_nowait(connection)
+        except asyncio.QueueFull:
+            queue_full = True
+        if queue_full:
+            await self._retire_connection(connection)
 
     async def _reset_connection(self, raw_connection: "AiosqliteConnection") -> None:
         if not self._reset_session_on_release:

@@ -127,19 +127,19 @@ class TeradataStreamSource:
             else:
                 self._driver._run_with_exception_handler(handler, self._execute, cursor)
             self._driver._check_pending_exception(handler)
+            self.column_names = resolve_column_names(
+                cursor.description,
+                self._driver._column_name_cache,
+                enable_lowercase_column_names=self._enable_lowercase_column_names,
+            )
+            self._column_names = self.column_names
+            self.column_types = extract_arrow_column_types(cursor.description, column_names=self.column_names)
         except BaseException:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
             raise
         self._cursor_manager = cursor_manager
         self._driver._stream_sources.append(self)
-        self.column_names = resolve_column_names(
-            cursor.description,
-            self._driver._column_name_cache,
-            enable_lowercase_column_names=self._enable_lowercase_column_names,
-        )
-        self._column_names = self.column_names
-        self.column_types = extract_arrow_column_types(cursor.description, column_names=self.column_names)
 
     def _execute(self, cursor: Any) -> None:
         """Prepare the stream parameters and execute the query on the cursor.
