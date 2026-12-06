@@ -1228,7 +1228,8 @@ class PsqlpyADKMemoryStore(BaseAsyncADKMemoryStore["PsqlpyConfig"]):
         *,
         read: bool = False,
     ) -> "list[StoredMemory]":
-        pattern = f"%{query}%"
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         if scope_filter == "all":
             where_scope = "app_name = $1 AND ((scope = 'user' AND user_id = $2) OR scope = 'app')"
             scope_params = [app_name, user_id, pattern]

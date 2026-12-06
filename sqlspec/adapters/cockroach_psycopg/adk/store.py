@@ -1606,7 +1606,8 @@ class CockroachPsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["CockroachPsyc
             ORDER BY timestamp DESC
             LIMIT %s
             """).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-            search_param = f"%{query}%"
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            search_param = f"%{escaped_query}%"
             params = (*scope_params, search_param, effective_limit)
 
         try:
@@ -1848,7 +1849,8 @@ class CockroachPsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["CockroachPsycop
             ORDER BY timestamp DESC
             LIMIT %s
             """).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-            search_param = f"%{query}%"
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            search_param = f"%{escaped_query}%"
             params = (*scope_params, search_param, effective_limit)
 
         try:

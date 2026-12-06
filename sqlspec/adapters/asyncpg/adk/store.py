@@ -917,7 +917,8 @@ class AsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["AsyncpgConfig"]):
             ORDER BY timestamp DESC
             LIMIT {p_lim}
             """
-            params = (*scope_params, f"%{query}%", limit_value)
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params = (*scope_params, f"%{escaped_query}%", limit_value)
 
         async with self._provide_replica_connection(primary=False) as conn:
             if embedding is not None and self._enable_bm25 and query:

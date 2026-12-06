@@ -854,7 +854,8 @@ class CockroachAsyncpgADKMemoryStore(BaseAsyncADKMemoryStore["CockroachAsyncpgCo
             ORDER BY timestamp DESC
             LIMIT {p_lim}
             """
-            params = (*scope_params, f"%{query}%", effective_limit)
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params = (*scope_params, f"%{escaped_query}%", effective_limit)
 
         try:
             async with self._provide_replica_connection(primary=False) as conn:

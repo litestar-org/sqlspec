@@ -2009,7 +2009,8 @@ class PsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["PsycopgAsyncConfig"]):
             LIMIT %s
             """
         ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        pattern = f"%{query}%"
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         params = (*scope_params, pattern, limit)
         async with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, params)
@@ -2371,7 +2372,8 @@ class PsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["PsycopgSyncConfig"]):
             LIMIT %s
             """
         ).format(table=_build_table_identifier(self._memory_table), where_scope=where_scope)
-        pattern = f"%{query}%"
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         params = (*scope_params, pattern, limit)
         with self._provide_replica_connection(primary=not read) as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, params)

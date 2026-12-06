@@ -489,7 +489,8 @@ class Pg8000ADKMemoryStore(BaseSyncADKMemoryStore["Pg8000Config"]):
             ORDER BY timestamp DESC
             LIMIT %s
         """
-        pattern = f"%{query}%"
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_query}%"
         params = (*scope_params, pattern, limit)
         return self._execute_search(sql, params, read=read)
 
