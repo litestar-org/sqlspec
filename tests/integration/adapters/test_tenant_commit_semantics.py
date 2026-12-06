@@ -142,10 +142,10 @@ CASES = [
         CommitCase("cockroachdb_service", _cockroach("psycopg_async")), id="cockroach_psycopg_async", marks=_COCKROACH
     ),
     pytest.param(
-        CommitCase("oracle_23ai_service", _oracle(False), text_type="VARCHAR2(32)"), id="oracledb_sync", marks=_ORACLE
+        CommitCase("oracle_26ai_service", _oracle(False), text_type="VARCHAR2(32)"), id="oracledb_sync", marks=_ORACLE
     ),
     pytest.param(
-        CommitCase("oracle_23ai_service", _oracle(True), text_type="VARCHAR2(32)"), id="oracledb_async", marks=_ORACLE
+        CommitCase("oracle_26ai_service", _oracle(True), text_type="VARCHAR2(32)"), id="oracledb_async", marks=_ORACLE
     ),
     pytest.param(
         CommitCase("mssql_service", _mssql("mssql_python"), read_hint=" WITH (READPAST)"),

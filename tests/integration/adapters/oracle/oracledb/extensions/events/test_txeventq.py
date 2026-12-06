@@ -71,11 +71,11 @@ def _async_config(oracle_service: OracleService, **events: Any) -> OracleAsyncCo
 
 @pytest.fixture
 def oracle_txeventq_config(
-    provision_txeventq: "Callable[..., AbstractContextManager[None]]", oracle_23ai_service: OracleService
+    provision_txeventq: "Callable[..., AbstractContextManager[None]]", oracle_26ai_service: OracleService
 ) -> Generator[OracleSyncConfig, None, None]:
     """Sync Oracle config backed by a live Transactional Event Queue."""
 
-    config = _sync_config(oracle_23ai_service)
+    config = _sync_config(oracle_26ai_service)
     with provision_txeventq():
         try:
             yield config
@@ -85,11 +85,11 @@ def oracle_txeventq_config(
 
 @pytest.fixture
 async def oracle_txeventq_async_config(
-    provision_txeventq: "Callable[..., AbstractContextManager[None]]", oracle_23ai_service: OracleService
+    provision_txeventq: "Callable[..., AbstractContextManager[None]]", oracle_26ai_service: OracleService
 ) -> "AsyncGenerator[OracleAsyncConfig, None]":
     """Async Oracle config backed by a live Transactional Event Queue."""
 
-    config = _async_config(oracle_23ai_service)
+    config = _async_config(oracle_26ai_service)
     with provision_txeventq():
         try:
             yield config
@@ -259,11 +259,11 @@ async def test_txeventq_async_metadata(oracle_txeventq_async_config: OracleAsync
 
 
 async def test_txeventq_async_concurrent_multi_channel(
-    provision_txeventq: "Callable[..., AbstractContextManager[None]]", oracle_23ai_service: OracleService
+    provision_txeventq: "Callable[..., AbstractContextManager[None]]", oracle_26ai_service: OracleService
 ) -> None:
     """Concurrent listeners on distinct per-channel TxEventQ queues stay isolated and race-free."""
 
-    config = _async_config(oracle_23ai_service, aq_queue="SQLSPEC_TXQ_{channel}")
+    config = _async_config(oracle_26ai_service, aq_queue="SQLSPEC_TXQ_{channel}")
 
     with provision_txeventq(queue_name="SQLSPEC_TXQ_CHANA"), provision_txeventq(queue_name="SQLSPEC_TXQ_CHANB"):
         spec = SQLSpec()

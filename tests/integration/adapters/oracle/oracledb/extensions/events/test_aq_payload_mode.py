@@ -19,17 +19,17 @@ pytestmark = pytest.mark.xdist_group("oracle")
 
 @pytest.fixture
 def oracle_aq_json_config(
-    provision_classic_aq: "Callable[..., AbstractContextManager[None]]", oracle_23ai_service: OracleService
+    provision_classic_aq: "Callable[..., AbstractContextManager[None]]", oracle_26ai_service: OracleService
 ) -> Generator[OracleSyncConfig, None, None]:
     """Provision a JSON-payload AQ queue for the aq backend."""
 
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         },
         extension_config={"events": {"backend": "aq"}},
     )

@@ -8,19 +8,15 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import pytest
-from pytest_databases.docker.snowflake import SNOWFLAKE_HTTP_PORT, SnowflakeService, check_snowflake_health
-from pytest_databases.helpers import get_xdist_worker_num
+from pytest_databases.docker.snowflake import SnowflakeService
 
 from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver
 from sqlspec.core import StatementConfig
-from tests.fixtures.snowflake import _provide_embucket_snowflake_proxy
 
 if TYPE_CHECKING:
-    from pytest_databases import ContainerService
     from pytest_databases.docker.db2 import Db2Service
     from pytest_databases.docker.gizmosql import GizmoSQLService
     from pytest_databases.docker.oracle import OracleService
-    from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 __all__ = (
     "adbc_db2_config",
@@ -46,7 +42,6 @@ __all__ = (
     "adbc_teradata_flightsql_config",
     "adbc_teradata_flightsql_session",
     "adbc_teradata_session",
-    "snowflake_service",
     "xfail_if_driver_missing",
 )
 
@@ -232,15 +227,15 @@ def adbc_duckdb_driver(adbc_duckdb_session: AdbcDriver) -> Generator[AdbcDriver,
 
 
 @pytest.fixture(scope="session")
-def adbc_oracle_config(oracle_23ai_service: "OracleService") -> Generator[AdbcConfig, None, None]:
-    """Provide an ADBC configuration connected to Oracle 23ai via pure-Go adbc-driver-oracle."""
+def adbc_oracle_config(oracle_26ai_service: "OracleService") -> Generator[AdbcConfig, None, None]:
+    """Provide an ADBC configuration connected to Oracle 26ai via pure-Go adbc-driver-oracle."""
     pytest.importorskip("adbc_driver_oracle")
     config = AdbcConfig(
         connection_config={
             "driver_name": "oracle",
-            "uri": f"{oracle_23ai_service.host}:{oracle_23ai_service.port}/{oracle_23ai_service.service_name}",
-            "username": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "uri": oracle_26ai_service.easy_connect,
+            "username": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         }
     )
     try:
@@ -303,54 +298,6 @@ def adbc_db2_session(adbc_db2_config: AdbcConfig) -> Generator[AdbcDriver, None,
 
 
 @pytest.fixture(scope="session")
-def snowflake_service(
-    container_service: "ContainerService",
-    snowflake_image: str,
-    snowflake_user: str,
-    snowflake_password: str,
-    snowflake_account: str,
-    snowflake_database: str,
-    snowflake_schema: str,
-    snowflake_warehouse: str,
-    snowflake_role: str,
-    xdist_snowflake_isolation_level: "XdistIsolationLevel",
-) -> Generator[SnowflakeService, None, None]:
-    """Start Embucket with a Snowflake REST wire-compatibility proxy for gosnowflake ADBC."""
-    worker_num = get_xdist_worker_num()
-    container_name = (
-        f"snowflake_{worker_num}"
-        if worker_num is not None and xdist_snowflake_isolation_level == "server"
-        else "snowflake"
-    )
-    transient = worker_num is not None and xdist_snowflake_isolation_level == "server"
-    with (
-        container_service.run(
-            image=snowflake_image,
-            name=container_name,
-            container_port=SNOWFLAKE_HTTP_PORT,
-            env={"EMBUCKET_PORT": str(SNOWFLAKE_HTTP_PORT), "NO_COLOR": "true"},
-            check=_is_embucket_ready,
-            timeout=90,
-            pause=0.5,
-            transient=transient,
-        ) as service,
-        _provide_embucket_snowflake_proxy(service.host, service.port) as proxy_port,
-    ):
-        yield SnowflakeService(
-            container=service.container,
-            host="127.0.0.1",
-            port=proxy_port,
-            user=snowflake_user,
-            password=snowflake_password,
-            account=snowflake_account,
-            database=snowflake_database,
-            schema=snowflake_schema,
-            warehouse=snowflake_warehouse,
-            role=snowflake_role,
-        )
-
-
-@pytest.fixture(scope="session")
 def adbc_snowflake_config(snowflake_service: SnowflakeService) -> Generator[AdbcConfig, None, None]:
     """Provide an ADBC configuration connected to Embucket Snowflake emulator via adbc-driver-snowflake."""
     pytest.importorskip("adbc_driver_snowflake")
@@ -405,11 +352,6 @@ def adbc_snowflake_session(adbc_snowflake_config: AdbcConfig) -> Generator[AdbcD
             yield session
         finally:
             _drop_table_quietly(session, "DROP TABLE IF EXISTS test_table_adbc_snowflake")
-
-
-def _is_embucket_ready(service: "ServiceContainer") -> bool:
-    """Return True when the Embucket HTTP health endpoint responds with HTTP 200."""
-    return check_snowflake_health(service.host, service.port)
 
 
 def _drop_table_quietly(session: AdbcDriver, drop_sql: str) -> None:

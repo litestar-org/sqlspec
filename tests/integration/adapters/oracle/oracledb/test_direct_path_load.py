@@ -12,14 +12,14 @@ pytestmark = pytest.mark.xdist_group("oracle")
 
 
 @pytest.fixture
-def oracle_sync_dpl_config(oracle_23ai_service: "OracleService") -> "Generator[OracleSyncConfig, None, None]":
+def oracle_sync_dpl_config(oracle_26ai_service: "OracleService") -> "Generator[OracleSyncConfig, None, None]":
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         }
     )
     yield config
@@ -27,14 +27,14 @@ def oracle_sync_dpl_config(oracle_23ai_service: "OracleService") -> "Generator[O
 
 
 @pytest.fixture
-async def oracle_async_dpl_config(oracle_23ai_service: "OracleService") -> "AsyncGenerator[OracleAsyncConfig, None]":
+async def oracle_async_dpl_config(oracle_26ai_service: "OracleService") -> "AsyncGenerator[OracleAsyncConfig, None]":
     config = OracleAsyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         }
     )
     yield config

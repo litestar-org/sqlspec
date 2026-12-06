@@ -1,6 +1,5 @@
 """Shared Oracle integration fixtures."""
 
-import zipfile
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -82,14 +81,7 @@ def oracle_connection_config(oracle_26ai_service: OracleService) -> "OraclePoolP
 @pytest.fixture(scope="session")
 def oracle_aq_privileges(oracle_26ai_service: OracleService) -> None:
     """Grant the application user privileges required by Oracle AQ tests."""
-    app_user = oracle_26ai_service.user
-    exit_code, output = oracle_26ai_service.exec_sql(
-        f"GRANT aq_administrator_role, aq_user_role TO {app_user};\nGRANT EXECUTE ON dbms_aq TO {app_user};",
-        user="system",
-    )
-    if exit_code != 0:
-        msg = f"Failed to grant Oracle AQ privileges to {app_user!r}: {output.decode('utf-8', errors='replace')}"
-        raise RuntimeError(msg)
+    oracle_26ai_service.grant_aq_privileges()
 
 
 @pytest.fixture(scope="session")
@@ -141,15 +133,7 @@ def oracle_adb_p12_only_wallet_zip(
 ) -> "Path":
     """Build a PKCS#12-only wallet archive using the upstream wallet builder."""
     archive_dir = tmp_path_factory.mktemp("oracle_adb_wallet_zip")
-    source_path = oracle_adb_service.build_wallet_zip(archive_dir / "source.zip", include_sso=False)
-    archive_path = archive_dir / "wallet.zip"
-    with (
-        zipfile.ZipFile(source_path) as source,
-        zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive,
-    ):
-        for name in ("ewallet.p12", "tnsnames.ora", "sqlnet.ora"):
-            archive.writestr(name, source.read(name))
-    return archive_path
+    return oracle_adb_service.build_wallet_zip(archive_dir / "wallet.zip", p12_only=True)
 
 
 @pytest.fixture(scope="session")

@@ -911,13 +911,13 @@ def events_config_arrow_odbc_mssql(mssql_service: MSSQLService, tmp_path: Path) 
 
 
 @pytest.fixture
-def events_config_oracle_sync(oracle_23ai_service: OracleService, tmp_path: Path) -> "Callable[..., Any]":
+def events_config_oracle_sync(oracle_26ai_service: OracleService, tmp_path: Path) -> "Callable[..., Any]":
     """Build Oracle sync event-channel configs for contract tests."""
     pytest.importorskip("oracledb")
 
     def make(*, extension_config: dict[str, Any], suffix: str) -> "OracleSyncConfig":
         return OracleSyncConfig(
-            connection_config=_oracle_pool_params(oracle_23ai_service),
+            connection_config=_oracle_pool_params(oracle_26ai_service),
             migration_config=_events_migration_config(tmp_path, suffix),
             extension_config=extension_config,
         )
@@ -926,13 +926,13 @@ def events_config_oracle_sync(oracle_23ai_service: OracleService, tmp_path: Path
 
 
 @pytest.fixture
-def events_config_oracle_async(oracle_23ai_service: OracleService, tmp_path: Path) -> "Callable[..., Any]":
+def events_config_oracle_async(oracle_26ai_service: OracleService, tmp_path: Path) -> "Callable[..., Any]":
     """Build Oracle async event-channel configs for contract tests."""
     pytest.importorskip("oracledb")
 
     def make(*, extension_config: dict[str, Any], suffix: str) -> "OracleAsyncConfig":
         return OracleAsyncConfig(
-            connection_config=_oracle_pool_params(oracle_23ai_service),
+            connection_config=_oracle_pool_params(oracle_26ai_service),
             migration_config=_events_migration_config(tmp_path, suffix),
             extension_config=extension_config,
         )
@@ -1424,7 +1424,7 @@ def lifecycle_config_bigquery(bigquery_service: BigQueryService) -> "Callable[..
 
 
 @pytest.fixture
-def lifecycle_config_oracle_sync(oracle_23ai_service: OracleService) -> "Callable[..., OracleSyncConfig]":
+def lifecycle_config_oracle_sync(oracle_26ai_service: OracleService) -> "Callable[..., OracleSyncConfig]":
     """Build fresh Oracle sync configs for the pooling/connection-hook lifecycle contracts."""
     pytest.importorskip("oracledb")
 
@@ -1434,7 +1434,7 @@ def lifecycle_config_oracle_sync(oracle_23ai_service: OracleService) -> "Callabl
         driver_features: "OracleDriverFeatures | None" = None,
         connection_instance: object | None = None,
     ) -> "OracleSyncConfig":
-        connection_config = _oracle_pool_params(oracle_23ai_service)
+        connection_config = _oracle_pool_params(oracle_26ai_service)
         extra: dict[str, Any] = {}
         if driver_features is not None:
             extra["driver_features"] = driver_features
@@ -1446,7 +1446,7 @@ def lifecycle_config_oracle_sync(oracle_23ai_service: OracleService) -> "Callabl
 
 
 @pytest.fixture
-def lifecycle_config_oracle_async(oracle_23ai_service: OracleService) -> "Callable[..., OracleAsyncConfig]":
+def lifecycle_config_oracle_async(oracle_26ai_service: OracleService) -> "Callable[..., OracleAsyncConfig]":
     """Build fresh Oracle async configs for the pooling/connection-hook lifecycle contracts."""
     pytest.importorskip("oracledb")
 
@@ -1456,7 +1456,7 @@ def lifecycle_config_oracle_async(oracle_23ai_service: OracleService) -> "Callab
         driver_features: "OracleDriverFeatures | None" = None,
         connection_instance: object | None = None,
     ) -> "OracleAsyncConfig":
-        connection_config = _oracle_pool_params(oracle_23ai_service)
+        connection_config = _oracle_pool_params(oracle_26ai_service)
         extra: dict[str, Any] = {}
         if driver_features is not None:
             extra["driver_features"] = driver_features
@@ -1742,13 +1742,13 @@ def migration_config_adbc_sqlite(tmp_path: Path) -> "Callable[..., Any]":
 
 
 @pytest.fixture
-def migration_config_oracle_sync(oracle_23ai_service: OracleService) -> "Callable[..., Any]":
+def migration_config_oracle_sync(oracle_26ai_service: OracleService) -> "Callable[..., Any]":
     """Build Oracle sync configs for migration contract tests."""
     pytest.importorskip("oracledb")
 
     def make(*, script_location: str, version_table_name: str, suffix: str) -> "OracleSyncConfig":
         return OracleSyncConfig(
-            connection_config=_oracle_pool_params(oracle_23ai_service),
+            connection_config=_oracle_pool_params(oracle_26ai_service),
             migration_config={"script_location": script_location, "version_table_name": version_table_name},
         )
 
@@ -1756,13 +1756,13 @@ def migration_config_oracle_sync(oracle_23ai_service: OracleService) -> "Callabl
 
 
 @pytest.fixture
-def migration_config_oracle_async(oracle_23ai_service: OracleService) -> "Callable[..., Any]":
+def migration_config_oracle_async(oracle_26ai_service: OracleService) -> "Callable[..., Any]":
     """Build Oracle async configs for migration contract tests."""
     pytest.importorskip("oracledb")
 
     def make(*, script_location: str, version_table_name: str, suffix: str) -> "OracleAsyncConfig":
         return OracleAsyncConfig(
-            connection_config=_oracle_pool_params(oracle_23ai_service),
+            connection_config=_oracle_pool_params(oracle_26ai_service),
             migration_config={"script_location": script_location, "version_table_name": version_table_name},
         )
 
@@ -2095,12 +2095,12 @@ async def contract_adbc_store(postgres_service: PostgresService) -> "AsyncGenera
 
 
 @pytest.fixture
-async def contract_oracle_async_store(oracle_23ai_service: OracleService) -> "AsyncGenerator[OracleAsyncStore, None]":
+async def contract_oracle_async_store(oracle_26ai_service: OracleService) -> "AsyncGenerator[OracleAsyncStore, None]":
     """Provide a ready Oracle async Litestar store for contract tests."""
     pytest.importorskip("oracledb")
     pytest.importorskip("litestar")
     config = OracleAsyncConfig(
-        connection_config=_oracle_pool_params(oracle_23ai_service), extension_config=_STORE_EXTENSION_CONFIG
+        connection_config=_oracle_pool_params(oracle_26ai_service), extension_config=_STORE_EXTENSION_CONFIG
     )
     store = OracleAsyncStore(config)
     await store.create_table()
@@ -2112,12 +2112,12 @@ async def contract_oracle_async_store(oracle_23ai_service: OracleService) -> "As
 
 
 @pytest.fixture
-async def contract_oracle_sync_store(oracle_23ai_service: OracleService) -> "AsyncGenerator[OracleSyncStore, None]":
+async def contract_oracle_sync_store(oracle_26ai_service: OracleService) -> "AsyncGenerator[OracleSyncStore, None]":
     """Provide a ready Oracle sync Litestar store for contract tests."""
     pytest.importorskip("oracledb")
     pytest.importorskip("litestar")
     config = OracleSyncConfig(
-        connection_config=_oracle_pool_params(oracle_23ai_service), extension_config=_STORE_EXTENSION_CONFIG
+        connection_config=_oracle_pool_params(oracle_26ai_service), extension_config=_STORE_EXTENSION_CONFIG
     )
     store = OracleSyncStore(config)
     await store.create_table()
@@ -2341,7 +2341,7 @@ def adk_store_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., 
 
 
 @pytest.fixture
-def adk_store_oracle_async(oracle_23ai_service: OracleService) -> "Callable[..., Any]":
+def adk_store_oracle_async(oracle_26ai_service: OracleService) -> "Callable[..., Any]":
     """Build a fresh Oracle async ADK store with isolated tables per call."""
     pytest.importorskip("oracledb")
     pytest.importorskip("google.adk")
@@ -2349,7 +2349,7 @@ def adk_store_oracle_async(oracle_23ai_service: OracleService) -> "Callable[...,
     def make() -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = OracleAsyncConfig(
-            connection_config=_oracle_pool_params(oracle_23ai_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_oracle_pool_params(oracle_26ai_service), extension_config=_adk_extension_config(suffix)
         )
         return config, OracleAsyncADKStore(config)
 
@@ -2357,7 +2357,7 @@ def adk_store_oracle_async(oracle_23ai_service: OracleService) -> "Callable[...,
 
 
 @pytest.fixture
-def adk_store_oracle_sync(oracle_23ai_service: OracleService) -> "Callable[..., Any]":
+def adk_store_oracle_sync(oracle_26ai_service: OracleService) -> "Callable[..., Any]":
     """Build a fresh Oracle sync ADK store with isolated tables per call."""
     pytest.importorskip("oracledb")
     pytest.importorskip("google.adk")
@@ -2365,7 +2365,7 @@ def adk_store_oracle_sync(oracle_23ai_service: OracleService) -> "Callable[..., 
     def make() -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = OracleSyncConfig(
-            connection_config=_oracle_pool_params(oracle_23ai_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_oracle_pool_params(oracle_26ai_service), extension_config=_adk_extension_config(suffix)
         )
         return config, OracleSyncADKStore(config)
 

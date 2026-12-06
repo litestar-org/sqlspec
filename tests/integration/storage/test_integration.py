@@ -13,7 +13,6 @@ from sqlspec.storage.registry import storage_registry
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED, PYARROW_INSTALLED
 from sqlspec.utils.module_loader import import_optional, import_optional_attr
 from sqlspec.utils.uuids import uuid4
-from tests.fixtures.rustfs import rustfs_fsspec_kwargs, rustfs_obstore_kwargs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,14 +54,14 @@ def local_test_setup(tmp_path: "Path") -> "Path":
 def fsspec_s3_backend(rustfs_service: "RustfsService", rustfs_bucket_name: str) -> "ObjectStoreProtocol":
     """Set up FSSpec S3 backend for testing."""
     pytest.importorskip("s3fs")
-    return FSSpecBackend(uri=f"s3://{rustfs_bucket_name}/", **rustfs_fsspec_kwargs(rustfs_service))
+    return FSSpecBackend(uri=f"s3://{rustfs_bucket_name}/", **rustfs_service.fsspec_kwargs)
 
 
 @pytest.fixture
 def obstore_s3_backend(rustfs_service: "RustfsService", rustfs_bucket_name: str) -> "ObjectStoreProtocol":
     """Set up ObStore S3 backend for testing."""
     s3_uri = f"s3://{rustfs_bucket_name}"
-    return ObStoreBackend(s3_uri, **rustfs_obstore_kwargs(rustfs_service))
+    return ObStoreBackend(s3_uri, **rustfs_service.obstore_kwargs)
 
 
 @pytest.fixture
@@ -79,7 +78,7 @@ def fsspec_s3_backend_optional(rustfs_service: "RustfsService", rustfs_bucket_na
     pytest.importorskip("s3fs")
     return FSSpecBackend.from_config({
         "protocol": "s3",
-        "fs_config": rustfs_fsspec_kwargs(rustfs_service),
+        "fs_config": rustfs_service.fsspec_kwargs,
         "base_path": rustfs_bucket_name,
     })
 
@@ -90,7 +89,7 @@ def obstore_s3_backend_optional(rustfs_service: "RustfsService", rustfs_bucket_n
     if not OBSTORE_INSTALLED:
         pytest.skip("obstore missing")
     s3_uri = f"s3://{rustfs_bucket_name}"
-    return ObStoreBackend(s3_uri, **rustfs_obstore_kwargs(rustfs_service))
+    return ObStoreBackend(s3_uri, **rustfs_service.obstore_kwargs)
 
 
 def test_local_store_file_operations(local_test_setup: "Path") -> None:
@@ -376,7 +375,7 @@ def test_registry_s3_fsspec_resolution(rustfs_service: "RustfsService", rustfs_b
     pytest.importorskip("s3fs")
     s3_uri = f"s3://{rustfs_bucket_name}/registry_test/"
 
-    backend = storage_registry.get(s3_uri, backend="fsspec", **rustfs_fsspec_kwargs(rustfs_service))
+    backend = storage_registry.get(s3_uri, backend="fsspec", **rustfs_service.fsspec_kwargs)
     assert isinstance(backend, FSSpecBackend)
 
     test_path = "registry_fsspec_test.txt"
@@ -406,7 +405,7 @@ def test_registry_alias_registration(
         if FSSPEC_INSTALLED:
             pytest.importorskip("s3fs")
             storage_registry.register_alias(
-                "test-s3", uri=f"s3://{rustfs_bucket_name}/", backend="fsspec", **rustfs_fsspec_kwargs(rustfs_service)
+                "test-s3", uri=f"s3://{rustfs_bucket_name}/", backend="fsspec", **rustfs_service.fsspec_kwargs
             )
 
             s3_backend = storage_registry.get("test-s3")
@@ -499,7 +498,7 @@ def test_fsspec_s3_error_handling(rustfs_service: "RustfsService", rustfs_bucket
     pytest.importorskip("s3fs")
     backend = FSSpecBackend.from_config({
         "protocol": "s3",
-        "fs_config": rustfs_fsspec_kwargs(rustfs_service),
+        "fs_config": rustfs_service.fsspec_kwargs,
         "base_path": rustfs_bucket_name,
     })
 
@@ -574,9 +573,7 @@ def test_registry_backend_fallback_order(
         assert isinstance(local_backend, expected_types)
 
         s3_uri = f"s3://{rustfs_bucket_name}"
-        storage_kwargs = (
-            rustfs_obstore_kwargs(rustfs_service) if OBSTORE_INSTALLED else rustfs_fsspec_kwargs(rustfs_service)
-        )
+        storage_kwargs = rustfs_service.obstore_kwargs if OBSTORE_INSTALLED else rustfs_service.fsspec_kwargs
         s3_backend = storage_registry.get(s3_uri, **storage_kwargs)
 
         if OBSTORE_INSTALLED:
@@ -613,7 +610,7 @@ def test_fsspec_s3_arrow_operations(rustfs_service: "RustfsService", rustfs_buck
     pytest.importorskip("s3fs")
     backend = FSSpecBackend.from_config({
         "protocol": "s3",
-        "fs_config": rustfs_fsspec_kwargs(rustfs_service),
+        "fs_config": rustfs_service.fsspec_kwargs,
         "base_path": rustfs_bucket_name,
     })
 
@@ -699,7 +696,7 @@ def test_fsspec_s3_metadata_operations(rustfs_service: "RustfsService", rustfs_b
     pytest.importorskip("s3fs")
     backend = FSSpecBackend.from_config({
         "protocol": "s3",
-        "fs_config": rustfs_fsspec_kwargs(rustfs_service),
+        "fs_config": rustfs_service.fsspec_kwargs,
         "base_path": rustfs_bucket_name,
     })
 

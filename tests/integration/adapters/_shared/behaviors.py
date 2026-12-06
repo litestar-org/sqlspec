@@ -7084,11 +7084,8 @@ def _storage_bridge_rustfs_names(case: DriverCase) -> "tuple[str, str, str, str]
 def _register_rustfs_alias(alias: str, rustfs_service: Any, bucket: str, *, prefix: str = "storage-bridge") -> str:
     """Register a storage registry alias backed by the pytest-databases RustFS service."""
     from sqlspec.storage.registry import storage_registry
-    from tests.fixtures.rustfs import rustfs_fsspec_kwargs
 
-    storage_registry.register_alias(
-        alias, f"s3://{bucket}/{prefix}", backend="fsspec", **rustfs_fsspec_kwargs(rustfs_service)
-    )
+    storage_registry.register_alias(alias, f"s3://{bucket}/{prefix}", backend="fsspec", **rustfs_service.fsspec_kwargs)
     return prefix
 
 

@@ -288,7 +288,7 @@ jobs:
             extra_pytest_flags: ""
           - shard: oracle
             install_odbc: false
-            images: "gvenzl/oracle-xe:18-slim-faststart gvenzl/oracle-free:23-slim-faststart container-registry.oracle.com/database/adb-free:latest-23ai"
+            images: "gvenzl/oracle-xe:18-slim-faststart gvenzl/oracle-free:23-slim-faststart container-registry.oracle.com/database/adb-free:latest-26ai"
             pytest_targets: "tests/integration/adapters/oracle"
             extra_pytest_flags: ""
           - shard: mssql-db2
@@ -298,7 +298,7 @@ jobs:
             extra_pytest_flags: ""
           - shard: cloud-adbc-storage
             install_odbc: false
-            images: "ghcr.io/goccy/bigquery-emulator:latest gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:latest floci/floci:latest mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:latest"
+            images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.12.0 floci/floci:2.4.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2"
             pytest_targets: "tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake"
             extra_pytest_flags: "--run-bigquery-tests --run-spanner-tests"
     timeout-minutes: 45

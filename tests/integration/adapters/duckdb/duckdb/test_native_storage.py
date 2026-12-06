@@ -19,7 +19,7 @@ from sqlspec.adapters.duckdb.driver import DuckDBDriver
 from sqlspec.storage import StorageFormat, StorageRegistry, SyncStoragePipeline
 from sqlspec.storage.registry import storage_registry
 from sqlspec.utils.module_loader import import_optional_attr
-from tests.fixtures.rustfs import rustfs_filesystem, rustfs_obstore_kwargs
+from tests.fixtures.rustfs import rustfs_filesystem
 
 if TYPE_CHECKING:
     from fsspec.implementations.memory import MemoryFileSystem
@@ -158,7 +158,7 @@ def test_local_object_success_missing_and_auth_errors(
     try:
         with good.provide_session() as session:
             registry = StorageRegistry()
-            options = rustfs_obstore_kwargs(rustfs_service)
+            options = rustfs_service.obstore_kwargs
             registry.register_alias("native_probe", f"s3://{bucket}", backend="obstore", **options)
             target = SyncStoragePipeline(registry=registry).resolve_destination(f"alias://native_probe/{key}")
             assert target.uri == uri
@@ -185,7 +185,7 @@ def test_arrow_and_native_copy_replace_single_local_object(
     bucket = rustfs_bucket_name
     alias = f"duckdb_copy_{uuid4().hex}"
     key = f"duckdb-copy-probe/{uuid4().hex}.{file_format}"
-    options = rustfs_obstore_kwargs(rustfs_service)
+    options = rustfs_service.obstore_kwargs
     storage_registry.register_alias(alias, f"s3://{bucket}", backend="obstore", **options)
     store = storage_registry.get(alias)
     config = _local_config(rustfs_service)
@@ -227,7 +227,7 @@ def test_native_parquet_append_and_overwrite_fallback(
     alias = f"duckdb_import_{uuid4().hex}"
     key = f"duckdb-native-import/{uuid4().hex}.parquet"
     destination = f"alias://{alias}/{key}"
-    storage_registry.register_alias(alias, f"s3://{bucket}", backend="obstore", **rustfs_obstore_kwargs(rustfs_service))
+    storage_registry.register_alias(alias, f"s3://{bucket}", backend="obstore", **rustfs_service.obstore_kwargs)
     store = storage_registry.get(alias)
     config = _local_config(rustfs_service)
 
@@ -264,7 +264,7 @@ def test_native_export_does_not_materialize_arrow(
     bucket = rustfs_bucket_name
     alias = f"duckdb_export_{uuid4().hex}"
     key = f"duckdb-native-export/{uuid4().hex}-quote'.{file_format}"
-    storage_registry.register_alias(alias, f"s3://{bucket}", backend="obstore", **rustfs_obstore_kwargs(rustfs_service))
+    storage_registry.register_alias(alias, f"s3://{bucket}", backend="obstore", **rustfs_service.obstore_kwargs)
     store = storage_registry.get(alias)
     config = _local_config(rustfs_service)
 

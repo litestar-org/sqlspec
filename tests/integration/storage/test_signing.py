@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sqlspec.typing import OBSTORE_INSTALLED
-from tests.fixtures.rustfs import rustfs_obstore_kwargs
 
 if TYPE_CHECKING:
     from pytest_databases.docker.rustfs import RustfsService
@@ -27,7 +26,7 @@ def obstore_s3_backend(rustfs_service: "RustfsService", rustfs_bucket_name: str)
     from sqlspec.storage.backends.obstore import ObStoreBackend
 
     s3_uri = f"s3://{rustfs_bucket_name}"
-    return ObStoreBackend(s3_uri, **rustfs_obstore_kwargs(rustfs_service))
+    return ObStoreBackend(s3_uri, **rustfs_service.obstore_kwargs)
 
 
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
