@@ -486,7 +486,7 @@ def test_enterprise_dialects_page_sessions_with_offset_fetch(driver_name: str) -
 
 @pytest.mark.parametrize("driver_name", ["oracle", "db2", "mssql"])
 def test_enterprise_dialects_create_tables_uses_safe_index_creation(driver_name: str, monkeypatch: Any) -> None:
-    """_create_tables never emits CREATE INDEX IF NOT EXISTS for oracle, db2, or mssql."""
+    """create_tables never emits CREATE INDEX IF NOT EXISTS for oracle, db2, or mssql."""
     executed_sql: list[str] = []
     mock_cursor = MagicMock()
 
@@ -522,7 +522,7 @@ def test_enterprise_dialects_create_tables_uses_safe_index_creation(driver_name:
 
 @pytest.mark.parametrize("driver_name", ["oracle", "db2", "mssql"])
 def test_enterprise_memory_search_entries_uses_dialect_grammar(driver_name: str, monkeypatch: Any) -> None:
-    """AdbcADKMemoryStore._search_entries uses POSSTR for Db2 and OFFSET/FETCH for enterprise dialects."""
+    """AdbcADKMemoryStore.search_entries uses POSSTR for Db2 and OFFSET/FETCH for enterprise dialects."""
     captured: list[tuple[str, Any]] = []
     mock_cursor = MagicMock()
 
@@ -1285,8 +1285,8 @@ def test_teradata_adk_metadata_queries_quote_reserved_key_column(monkeypatch: py
     monkeypatch.setattr(AdbcConfig, "provide_connection", lambda _: nullcontext(conn))
 
     store = AdbcADKStore(AdbcConfig(connection_config={"uri": "teradata://user:pass@host/database"}))
-    assert store._get_metadata("schema_version") == "1"
-    store._set_metadata("schema_version", "2")
+    assert store.get_metadata("schema_version") == "1"
+    store.set_metadata("schema_version", "2")
 
     assert executed_sql == [
         ('SELECT value FROM adk_internal_metadata WHERE "KEY" = ?', ("schema_version",)),

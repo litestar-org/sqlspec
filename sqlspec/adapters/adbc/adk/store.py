@@ -153,7 +153,13 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             read_config: Optional compatible reader for pure reads.
         """
         super().__init__(config, read_config=read_config)
-        self._dialect = self._detect_dialect()
+        self._dialect = _detect_adbc_adk_dialect(
+            self._config,
+            unknown_warning=(
+                "Unknown ADBC driver: %s. Using generic SQL dialect. "
+                "Consider using a direct adapter for better performance."
+            ),
+        )
 
     @property
     def dialect(self) -> str:
@@ -207,131 +213,63 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        skip_indexes = self._dialect in {DIALECT_BIGQUERY, DIALECT_SNOWFLAKE}
+        with self._config.provide_connection() as conn:
+            cursor = conn.cursor()
+            try:
+                self._enable_foreign_keys(cursor, conn)
 
-    def create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: "dict[str, Any]",
-        owner_id: "Any | None" = None,
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Create a new session."""
-        return self._create_session(
-            session_id,
-            app_name,
-            user_id,
-            state,
-            owner_id,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
+                _execute_table_ddl(cursor, self._dialect, self._session_table, self._sessions_table_ddl())
+                conn.commit()
+
+                if not skip_indexes:
+                    _execute_index_ddl(
+                        cursor,
+                        self._dialect,
+                        f"idx_{self._session_table}_app_user",
+                        self._session_table,
+                        "app_name, user_id",
+                    )
+                    conn.commit()
+
+                    _execute_index_ddl(
+                        cursor,
+                        self._dialect,
+                        f"idx_{self._session_table}_update_time",
+                        self._session_table,
+                        "update_time DESC",
+                    )
+                    conn.commit()
+
+                _execute_table_ddl(cursor, self._dialect, self._events_table, self._events_table_ddl())
+                conn.commit()
+
+                if not skip_indexes:
+                    _execute_index_ddl(
+                        cursor,
+                        self._dialect,
+                        f"idx_{self._events_table}_session",
+                        self._events_table,
+                        "session_id, timestamp ASC",
+                    )
+                    conn.commit()
+
+                _execute_table_ddl(cursor, self._dialect, self._app_state_table, self._app_states_table_ddl())
+                conn.commit()
+
+                _execute_table_ddl(cursor, self._dialect, self._user_state_table, self._user_states_table_ddl())
+                conn.commit()
+
+                _execute_table_ddl(cursor, self._dialect, self._metadata_table, self._metadata_table_ddl())
+                conn.commit()
+            finally:
+                cursor.close()
 
     def get_session(
         self, app_name: str, user_id: str, session_id: str, *, renew_for: "int | timedelta | None" = None
     ) -> "StoredSession | None":
         """Get session by ID."""
         return self._get_session(app_name, user_id, session_id, renew_for=renew_for, read=renew_for is None)
-
-    def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
-        """Update session state."""
-        self._update_session_state(app_name, user_id, session_id, state)
-
-    def list_sessions(
-        self,
-        app_name: str,
-        user_id: "str | None" = None,
-        *,
-        order_by: "SessionOrderBy" = "update_time",
-        descending: bool = True,
-        limit: "int | None" = None,
-        offset: "int | None" = None,
-    ) -> "list[StoredSession]":
-        """List sessions for an app."""
-        return self._list_sessions(
-            app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset, read=True
-        )
-
-    def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
-        """Delete session and associated events."""
-        self._delete_session(app_name, user_id, session_id)
-
-    def append_event(self, event_record: StoredEvent) -> None:
-        """Append an event to a session."""
-        self._append_event(event_record)
-
-    def append_event_and_update_state(
-        self,
-        event_record: StoredEvent,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: "dict[str, Any]",
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Atomically append an event and update the session's durable state."""
-        return self._append_event_and_update_state(
-            event_record,
-            app_name,
-            user_id,
-            session_id,
-            state,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
-
-    def get_events(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-    ) -> "list[StoredEvent]":
-        """Get events for a session."""
-        return self._get_events(app_name, user_id, session_id, after_timestamp, limit, read=True)
-
-    def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
-        """Delete events older than a timestamp."""
-        return self._delete_expired_events(before, app_name)
-
-    def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete sessions older than a timestamp."""
-        return self._delete_idle_sessions(updated_before, app_name)
-
-    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        """Delete user state rows older than a timestamp."""
-        return self._delete_idle_user_states(updated_before, app_name)
-
-    def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        """Return app-scoped state."""
-        return self._get_app_state(app_name)
-
-    def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        """Return user-scoped state."""
-        return self._get_user_state(app_name, user_id)
-
-    def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
-        """Insert or replace app-scoped state."""
-        self._upsert_app_state(app_name, state)
-
-    def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-        """Insert or replace user-scoped state."""
-        self._upsert_user_state(app_name, user_id, state)
-
-    def get_metadata(self, key: str) -> "str | None":
-        """Return a metadata value."""
-        return self._get_metadata(key)
-
-    def set_metadata(self, key: str, value: str) -> None:
-        """Set a metadata value."""
-        self._set_metadata(key, value)
 
     def _session_index_specs(self) -> list[tuple[str, str, str]]:
         """Return ordinary session and event companion index definitions."""
@@ -343,10 +281,6 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             (f"idx_{events_slug}_session", self._events_table, "session_id, timestamp ASC"),
         ]
 
-    def _adbc_target(self, table: str, ddl: str) -> SchemaTarget:
-        """Build a dialect-aware SchemaTarget for one ADK table."""
-        return _build_adbc_schema_target(self._dialect, table, ddl)
-
     def _schema_targets(self) -> "list[SchemaTarget]":
         """Construct dialect-aware SchemaTarget definitions for all ADK session tables."""
         ddl_targets = (
@@ -356,21 +290,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             (self._user_state_table, self._user_states_table_ddl()),
             (self._metadata_table, self._metadata_table_ddl()),
         )
-        return [self._adbc_target(table, ddl) for table, ddl in ddl_targets]
-
-    def _detect_dialect(self) -> str:
-        """Detect ADBC driver dialect from connection config.
-
-        Returns:
-            Dialect identifier for DDL generation.
-        """
-        return _detect_adbc_adk_dialect(
-            self._config,
-            unknown_warning=(
-                "Unknown ADBC driver: %s. Using generic SQL dialect. "
-                "Consider using a direct adapter for better performance."
-            ),
-        )
+        return [_build_adbc_schema_target(self._dialect, table, ddl) for table, ddl in ddl_targets]
 
     def _encode_timestamp(self, value: datetime) -> Any:
         if self._dialect == DIALECT_SQLITE:
@@ -382,9 +302,6 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
         if isinstance(value, (int, float)):
             return datetime.fromtimestamp(float(value), tz=UTC)
-        if isinstance(value, str):
-            parsed = datetime.fromisoformat(value)
-            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
         parsed = datetime.fromisoformat(str(value))
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
@@ -410,11 +327,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         """
         if data is None:
             return {}
-        if isinstance(data, Mapping):
-            return dict(data)
-        if isinstance(data, (bytes, bytearray)):
-            return cast("dict[str, Any]", from_json(bytes(data)))
-        return cast("dict[str, Any]", from_json(str(data)))
+        return cast("dict[str, Any]", _decode_json_value(data))
 
     def _serialize_json_field(self, value: Any) -> "str | None":
         """Serialize optional JSON field for event storage.
@@ -432,18 +345,10 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
     def _json_storage_type(self) -> str:
         if self._dialect == DIALECT_POSTGRESQL:
             return "JSONB"
-        if self._dialect in {DIALECT_DUCKDB, DIALECT_BIGQUERY}:
+        if self._dialect == DIALECT_DUCKDB:
             return "JSON"
         if self._dialect == DIALECT_SNOWFLAKE:
             return "VARIANT"
-        if self._dialect == DIALECT_ORACLE:
-            return "CLOB"
-        if self._dialect == DIALECT_TERADATA:
-            return "JSON"
-        if self._dialect == DIALECT_DB2:
-            return "CLOB(1M)"
-        if self._dialect == DIALECT_MSSQL:
-            return "NVARCHAR(MAX)"
         return "TEXT"
 
     def _timestamp_storage_type(self) -> str:
@@ -453,14 +358,6 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             return "TIMESTAMP_TZ"
         if self._dialect == DIALECT_SQLITE:
             return "REAL"
-        if self._dialect == DIALECT_ORACLE:
-            return "TIMESTAMP WITH TIME ZONE"
-        if self._dialect == DIALECT_TERADATA:
-            return "TIMESTAMP(6) WITH TIME ZONE"
-        if self._dialect == DIALECT_DB2:
-            return "TIMESTAMP"
-        if self._dialect == DIALECT_MSSQL:
-            return "DATETIME2"
         return "TIMESTAMP"
 
     def _deserialize_json_field(self, data: Any) -> "dict[str, Any] | None":
@@ -474,11 +371,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         """
         if data is None:
             return None
-        if isinstance(data, Mapping):
-            return dict(data)
-        if isinstance(data, (bytes, bytearray)):
-            return cast("dict[str, Any]", from_json(bytes(data)))
-        return cast("dict[str, Any]", from_json(str(data)))
+        return cast("dict[str, Any]", _decode_json_value(data))
 
     def _sessions_table_ddl(self) -> str:
         """Get CREATE TABLE SQL for sessions with dialect dispatch.
@@ -880,22 +773,15 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                     END IF;
             END;
             """
-        if self._dialect == DIALECT_TERADATA:
-            return _teradata_ddl(f"""
-            CREATE TABLE {self._app_state_table} (
-                app_name VARCHAR(128) NOT NULL PRIMARY KEY,
-                state CLOB(1M) NOT NULL,
-                update_time TIMESTAMP NOT NULL WITH DEFAULT CURRENT TIMESTAMP
-            )
-            """)
-        if self._dialect == DIALECT_DB2:
-            return f"""
+        if self._dialect in {DIALECT_TERADATA, DIALECT_DB2}:
+            ddl = f"""
             CREATE TABLE {self._app_state_table} (
                 app_name VARCHAR(128) NOT NULL PRIMARY KEY,
                 state CLOB(1M) NOT NULL,
                 update_time TIMESTAMP NOT NULL WITH DEFAULT CURRENT TIMESTAMP
             )
             """
+            return _teradata_ddl(ddl) if self._dialect == DIALECT_TERADATA else ddl
         if self._dialect == DIALECT_MSSQL:
             return f"""
             IF OBJECT_ID(N'{self._app_state_table}', N'U') IS NULL
@@ -948,18 +834,8 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                     END IF;
             END;
             """
-        if self._dialect == DIALECT_TERADATA:
-            return _teradata_ddl(f"""
-            CREATE TABLE {self._user_state_table} (
-                app_name VARCHAR(128) NOT NULL,
-                user_id VARCHAR(128) NOT NULL,
-                state CLOB(1M) NOT NULL,
-                update_time TIMESTAMP NOT NULL WITH DEFAULT CURRENT TIMESTAMP,
-                PRIMARY KEY (app_name, user_id)
-            )
-            """)
-        if self._dialect == DIALECT_DB2:
-            return f"""
+        if self._dialect in {DIALECT_TERADATA, DIALECT_DB2}:
+            ddl = f"""
             CREATE TABLE {self._user_state_table} (
                 app_name VARCHAR(128) NOT NULL,
                 user_id VARCHAR(128) NOT NULL,
@@ -968,6 +844,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 PRIMARY KEY (app_name, user_id)
             )
             """
+            return _teradata_ddl(ddl) if self._dialect == DIALECT_TERADATA else ddl
         if self._dialect == DIALECT_MSSQL:
             return f"""
             IF OBJECT_ID(N'{self._user_state_table}', N'U') IS NULL
@@ -1019,20 +896,14 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                     END IF;
             END;
             """
-        if self._dialect == DIALECT_TERADATA:
-            return _teradata_ddl(f"""
-            CREATE TABLE {self._metadata_table} (
-                "KEY" VARCHAR(128) NOT NULL PRIMARY KEY,
-                value VARCHAR(512) NOT NULL
-            )
-            """)
-        if self._dialect == DIALECT_DB2:
-            return f"""
+        if self._dialect in {DIALECT_TERADATA, DIALECT_DB2}:
+            ddl = f"""
             CREATE TABLE {self._metadata_table} (
                 "KEY" VARCHAR(128) NOT NULL PRIMARY KEY,
                 value VARCHAR(512) NOT NULL
             )
             """
+            return _teradata_ddl(ddl) if self._dialect == DIALECT_TERADATA else ddl
         if self._dialect == DIALECT_MSSQL:
             return f"""
             IF OBJECT_ID(N'{self._metadata_table}', N'U') IS NULL
@@ -1070,60 +941,6 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             _drop_table_sql_for_dialect(self._dialect, self._events_table),
             _drop_table_sql_for_dialect(self._dialect, self._session_table),
         ]
-
-    def _create_tables(self) -> None:
-        """Create both sessions and events tables if they don't exist."""
-        skip_indexes = self._dialect in {DIALECT_BIGQUERY, DIALECT_SNOWFLAKE}
-        with self._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                self._enable_foreign_keys(cursor, conn)
-
-                _execute_table_ddl(cursor, self._dialect, self._session_table, self._sessions_table_ddl())
-                conn.commit()
-
-                if not skip_indexes:
-                    _execute_index_ddl(
-                        cursor,
-                        self._dialect,
-                        f"idx_{self._session_table}_app_user",
-                        self._session_table,
-                        "app_name, user_id",
-                    )
-                    conn.commit()
-
-                    _execute_index_ddl(
-                        cursor,
-                        self._dialect,
-                        f"idx_{self._session_table}_update_time",
-                        self._session_table,
-                        "update_time DESC",
-                    )
-                    conn.commit()
-
-                _execute_table_ddl(cursor, self._dialect, self._events_table, self._events_table_ddl())
-                conn.commit()
-
-                if not skip_indexes:
-                    _execute_index_ddl(
-                        cursor,
-                        self._dialect,
-                        f"idx_{self._events_table}_session",
-                        self._events_table,
-                        "session_id, timestamp ASC",
-                    )
-                    conn.commit()
-
-                _execute_table_ddl(cursor, self._dialect, self._app_state_table, self._app_states_table_ddl())
-                conn.commit()
-
-                _execute_table_ddl(cursor, self._dialect, self._user_state_table, self._user_states_table_ddl())
-                conn.commit()
-
-                _execute_table_ddl(cursor, self._dialect, self._metadata_table, self._metadata_table_ddl())
-                conn.commit()
-            finally:
-                cursor.close()
 
     def _enable_foreign_keys(self, cursor: Any, conn: Any) -> None:
         """Enable foreign key constraints for SQLite.
@@ -1237,7 +1054,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             sql = f"INSERT INTO {self._session_table} ({columns}) VALUES ({values_expr})"
         return sql, params
 
-    def _create_session(
+    def create_session(
         self,
         session_id: str,
         app_name: str,
@@ -1425,7 +1242,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return None
             raise
 
-    def _update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
+    def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
         """Update session state.
 
         Args:
@@ -1450,7 +1267,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
+    def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete session and all associated events (cascade).
 
         Args:
@@ -1478,7 +1295,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _list_sessions(
+    def list_sessions(
         self,
         app_name: str,
         user_id: "str | None" = None,
@@ -1487,12 +1304,10 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         descending: bool = True,
         limit: "int | None" = None,
         offset: "int | None" = None,
-        read: bool = False,
     ) -> "list[StoredSession]":
         """List sessions for an app, optionally filtered by user.
 
         Args:
-            read: Whether this call permits offloading a pure read.
             app_name: Application name.
             user_id: User identifier. If None, lists all sessions for the app.
             order_by: Timestamp column to sort on.
@@ -1510,7 +1325,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         sql, params = self._session_list_query(app_name, user_id, column, direction, page_limit, page_offset)
 
         try:
-            with self._provide_replica_connection(primary=not read) as conn:
+            with self._provide_replica_connection(primary=False) as conn:
                 cursor = conn.cursor()
                 try:
                     self._execute(cursor, sql, params)
@@ -1535,7 +1350,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return []
             raise
 
-    def _insert_event(self, event_record: "StoredEvent") -> None:
+    def append_event(self, event_record: StoredEvent) -> None:
         """Insert an event record into the events table when the owning session exists.
 
         Args:
@@ -1604,9 +1419,9 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _append_event_and_update_state(
+    def append_event_and_update_state(
         self,
-        event_record: "StoredEvent",
+        event_record: StoredEvent,
         app_name: str,
         user_id: str,
         session_id: str,
@@ -2059,15 +1874,13 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         msg = f"Failed to merge scoped state after {_MAX_STATE_MERGE_ATTEMPTS} attempts"
         raise SerializationConflictError(msg)
 
-    def _get_events(
+    def get_events(
         self,
         app_name: str,
         user_id: str,
         session_id: str,
         after_timestamp: "datetime | None" = None,
         limit: "int | None" = None,
-        *,
-        read: bool = False,
     ) -> "list[StoredEvent]":
         """List events for a session ordered chronologically ascending.
 
@@ -2075,7 +1888,6 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         re-ordering them chronologically ascending.
 
         Args:
-            read: Whether this call permits offloading a pure read.
             app_name: Application name.
             user_id: User identifier.
             session_id: Session identifier.
@@ -2119,7 +1931,7 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
         """
 
         try:
-            with self._provide_replica_connection(primary=not read) as conn:
+            with self._provide_replica_connection(primary=False) as conn:
                 cursor = conn.cursor()
                 try:
                     self._execute(cursor, sql, params)
@@ -2147,15 +1959,15 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return []
             raise
 
-    def _delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
-        encoded_before = self._encode_timestamp(before)
-        where = "WHERE timestamp < ?"
-        params: tuple[Any, ...] = (encoded_before,)
+    def _delete_rows_before(self, table: str, time_column: str, cutoff: datetime, app_name: "str | None") -> int:
+        encoded_cutoff = self._encode_timestamp(cutoff)
+        where = f"WHERE {time_column} < ?"
+        params: tuple[Any, ...] = (encoded_cutoff,)
         if app_name is not None:
             where += " AND app_name = ?"
-            params = (encoded_before, app_name)
-        count_sql = f"SELECT COUNT(*) FROM {self._events_table} {where}"
-        delete_sql = f"DELETE FROM {self._events_table} {where}"
+            params = (encoded_cutoff, app_name)
+        count_sql = f"SELECT COUNT(*) FROM {table} {where}"
+        delete_sql = f"DELETE FROM {table} {where}"
 
         try:
             with self._config.provide_connection() as conn:
@@ -2175,7 +1987,12 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return 0
             raise
 
-    def _delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+    def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
+        """Delete events older than a timestamp."""
+        return self._delete_rows_before(self._events_table, "timestamp", before, app_name)
+
+    def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete sessions older than a timestamp."""
         encoded_updated_before = self._encode_timestamp(updated_before)
         where = "WHERE update_time < ?"
         params: tuple[Any, ...] = (encoded_updated_before,)
@@ -2210,41 +2027,19 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return 0
             raise
 
-    def _delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        encoded_updated_before = self._encode_timestamp(updated_before)
-        where = "WHERE update_time < ?"
-        params: tuple[Any, ...] = (encoded_updated_before,)
-        if app_name is not None:
-            where += " AND app_name = ?"
-            params = (encoded_updated_before, app_name)
-        count_sql = f"SELECT COUNT(*) FROM {self._user_state_table} {where}"
-        delete_sql = f"DELETE FROM {self._user_state_table} {where}"
+    def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
+        """Delete user state rows older than a timestamp."""
+        return self._delete_rows_before(self._user_state_table, "update_time", updated_before, app_name)
 
+    def _fetch_scoped_state(
+        self, table: str, key_columns: "tuple[str, ...]", key_values: "tuple[Any, ...]"
+    ) -> "dict[str, Any] | None":
+        sql = f"SELECT state FROM {table} WHERE {' AND '.join(f'{col} = ?' for col in key_columns)}"
         try:
             with self._config.provide_connection() as conn:
                 cursor = conn.cursor()
                 try:
-                    self._execute(cursor, count_sql, params)
-                    row = cursor.fetchone()
-                    count = int(row[0]) if row is not None else 0
-                    self._execute(cursor, delete_sql, params)
-                    conn.commit()
-                    return count
-                finally:
-                    cursor.close()
-        except Exception as exc:
-            error_msg = str(exc).lower()
-            if any(pattern in error_msg for pattern in ADBC_TABLE_NOT_FOUND_PATTERNS):
-                return 0
-            raise
-
-    def _get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        sql = f"SELECT state FROM {self._app_state_table} WHERE app_name = ?"
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.cursor()
-                try:
-                    self._execute(cursor, sql, (app_name,))
+                    self._execute(cursor, sql, key_values)
                     row = cursor.fetchone()
                     return self._deserialize_state(row[0]) if row is not None else None
                 finally:
@@ -2255,24 +2050,16 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return None
             raise
 
-    def _get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        sql = f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ?"
-        try:
-            with self._config.provide_connection() as conn:
-                cursor = conn.cursor()
-                try:
-                    self._execute(cursor, sql, (app_name, user_id))
-                    row = cursor.fetchone()
-                    return self._deserialize_state(row[0]) if row is not None else None
-                finally:
-                    cursor.close()
-        except Exception as exc:
-            error_msg = str(exc).lower()
-            if any(pattern in error_msg for pattern in ADBC_TABLE_NOT_FOUND_PATTERNS):
-                return None
-            raise
+    def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
+        """Return app-scoped state."""
+        return self._fetch_scoped_state(self._app_state_table, ("app_name",), (app_name,))
 
-    def _upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
+    def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
+        """Return user-scoped state."""
+        return self._fetch_scoped_state(self._user_state_table, ("app_name", "user_id"), (app_name, user_id))
+
+    def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
+        """Insert or replace app-scoped state."""
         now_val = self._encode_timestamp(datetime.now(UTC))
         serialized = self._serialize_state(state)
         if self._dialect == DIALECT_SNOWFLAKE:
@@ -2296,7 +2083,8 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
+    def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
+        """Insert or replace user-scoped state."""
         now_val = self._encode_timestamp(datetime.now(UTC))
         serialized = self._serialize_state(state)
         if self._dialect == DIALECT_SNOWFLAKE:
@@ -2323,7 +2111,8 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _get_metadata(self, key: str) -> "str | None":
+    def get_metadata(self, key: str) -> "str | None":
+        """Return a metadata value."""
         key_col = _metadata_key_column(self._dialect)
         sql = f"SELECT value FROM {self._metadata_table} WHERE {key_col} = ?"
         try:
@@ -2341,7 +2130,8 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
                 return None
             raise
 
-    def _set_metadata(self, key: str, value: str) -> None:
+    def set_metadata(self, key: str, value: str) -> None:
+        """Set a metadata value."""
         key_col = _metadata_key_column(self._dialect)
         delete_sql = f"DELETE FROM {self._metadata_table} WHERE {key_col} = ?"
         insert_sql = f"INSERT INTO {self._metadata_table} ({key_col}, value) VALUES (?, ?)"
@@ -2354,10 +2144,6 @@ class AdbcADKStore(BaseSyncADKStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _append_event(self, event_record: StoredEvent) -> None:
-        """Synchronous implementation of append_event."""
-        self._insert_event(event_record)
-
 
 class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
     """ADBC synchronous ADK memory store for Arrow Database Connectivity."""
@@ -2366,7 +2152,9 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
 
     def __init__(self, config: "AdbcConfig", *, read_config: "AdbcConfig | None" = None) -> None:
         super().__init__(config, read_config=read_config)
-        self._dialect = self._detect_dialect()
+        self._dialect = _detect_adbc_adk_dialect(
+            self._config, unknown_warning="Unknown ADBC driver: %s. Using generic SQL dialect."
+        )
         self._sqlite_fts_enabled = (
             self._use_fts and self._dialect == DIALECT_SQLITE and is_sqlite_reconcile_target(config.connection_config)
         )
@@ -2462,31 +2250,61 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        if self._dialect == DIALECT_POSTGRESQL:
+            if getattr(self._config, "_pgvector_available", None) is None:
+                detect_fn = getattr(self._config, "_detect_extensions_if_needed", None)
+                if callable(detect_fn):
+                    with contextlib.suppress(Exception):
+                        detect_fn()
+            if self._enable_bm25 and getattr(self._config, "_pg_textsearch_available", None) is False:
+                ensure_bm25 = getattr(self._config, "_ensure_pg_textsearch_available", None)
+                if callable(ensure_bm25):
+                    ensure_bm25()
 
-    def insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
-        """Bulk insert memory entries with deduplication."""
-        return self._insert_memory_entries(entries, owner_id)
+        skip_indexes = self._dialect in {DIALECT_BIGQUERY, DIALECT_SNOWFLAKE}
+        with self._config.provide_connection() as conn:
+            cursor = conn.cursor()
+            try:
+                _execute_table_ddl(cursor, self._dialect, self._memory_table, self._memory_base_table_ddl())
+                conn.commit()
 
-    def search_entries(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: "int | None" = None,
-        scope_filter: Literal["all", "user", "app"] = "all",
-        embedding: "Sequence[float] | None" = None,
-    ) -> "list[StoredMemory]":
-        """Search memory entries by text query or vector embedding."""
-        return self._search_entries(query, app_name, user_id, limit, scope_filter, embedding=embedding, read=True)
+                missing_fts = self._missing_fts_objects(cursor) if self._sqlite_fts_enabled else []
 
-    def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
-        """Delete memory entries for a specific session, owned by an app and user."""
-        return self._delete_entries_by_session(session_id, app_name=app_name, user_id=user_id)
+                if not skip_indexes:
+                    _execute_index_ddl(
+                        cursor,
+                        self._dialect,
+                        f"idx_{self._memory_table}_app_scope_user_time",
+                        self._memory_table,
+                        "app_name, scope, user_id, timestamp DESC",
+                    )
+                    conn.commit()
 
-    def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
-        """Delete memory entries older than specified days."""
-        return self._delete_entries_older_than(days, app_name, scope)
+                    _execute_index_ddl(
+                        cursor, self._dialect, f"idx_{self._memory_table}_scope", self._memory_table, "app_name, scope"
+                    )
+                    conn.commit()
+
+                    _execute_index_ddl(
+                        cursor, self._dialect, f"idx_{self._memory_table}_session", self._memory_table, "session_id"
+                    )
+                    conn.commit()
+
+                    if self._dialect == DIALECT_POSTGRESQL:
+                        for _, index_sql in self._postgres_memory_extra_index_specs():
+                            cursor.execute(index_sql)
+                            conn.commit()
+
+                if self._sqlite_fts_enabled and missing_fts:
+                    fts_statements = self._memory_fts_statements()
+                    for name in missing_fts:
+                        cursor.execute(fts_statements[name])
+                    cursor.execute(f"SELECT 1 FROM {self._memory_table} LIMIT 1")
+                    if cursor.fetchone() is not None:
+                        cursor.execute(self._memory_fts_rebuild_statement())
+                    conn.commit()
+            finally:
+                cursor.close()
 
     def _memory_index_specs(self) -> list[tuple[str, str, str]]:
         """Return ordinary memory companion index definitions."""
@@ -2497,15 +2315,11 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             (f"idx_{slug}_session", self._memory_table, "session_id"),
         ]
 
-    def _adbc_target(self, table: str, ddl: str) -> SchemaTarget:
-        """Build a dialect-aware SchemaTarget for the ADK memory table."""
-        return _build_adbc_schema_target(self._dialect, table, ddl)
-
     def _schema_targets(self) -> "list[SchemaTarget]":
         """Construct the dialect-aware SchemaTarget definition for the ADK memory table when enabled."""
         if not self._enabled:
             return []
-        return [self._adbc_target(self._memory_table, self._memory_base_table_ddl())]
+        return [_build_adbc_schema_target(self._dialect, self._memory_table, self._memory_base_table_ddl())]
 
     def _pgvector_enabled(self) -> bool:
         if self._dialect != DIALECT_POSTGRESQL:
@@ -2523,11 +2337,6 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         if self._vector_dimensions <= 0:
             msg = "vector_dimensions must be a positive integer."
             raise ImproperConfigurationError(msg)
-
-    def _detect_dialect(self) -> str:
-        return _detect_adbc_adk_dialect(
-            self._config, unknown_warning="Unknown ADBC driver: %s. Using generic SQL dialect."
-        )
 
     def _format_sql(self, sql: str) -> str:
         """Return SQL with dialect-appropriate positional placeholders."""
@@ -2561,9 +2370,6 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
         if isinstance(value, (int, float)):
             return datetime.fromtimestamp(float(value), tz=UTC)
-        if isinstance(value, str):
-            parsed = datetime.fromisoformat(value)
-            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
         parsed = datetime.fromisoformat(str(value))
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
@@ -2858,66 +2664,6 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             f"DROP TRIGGER IF EXISTS {table}_au",
         ]
 
-    def _create_tables(self) -> None:
-        if not self._enabled:
-            return
-
-        if self._dialect == DIALECT_POSTGRESQL:
-            if getattr(self._config, "_pgvector_available", None) is None:
-                detect_fn = getattr(self._config, "_detect_extensions_if_needed", None)
-                if callable(detect_fn):
-                    with contextlib.suppress(Exception):
-                        detect_fn()
-            if self._enable_bm25 and getattr(self._config, "_pg_textsearch_available", None) is False:
-                ensure_bm25 = getattr(self._config, "_ensure_pg_textsearch_available", None)
-                if callable(ensure_bm25):
-                    ensure_bm25()
-
-        skip_indexes = self._dialect in {DIALECT_BIGQUERY, DIALECT_SNOWFLAKE}
-        with self._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                _execute_table_ddl(cursor, self._dialect, self._memory_table, self._memory_base_table_ddl())
-                conn.commit()
-
-                missing_fts = self._missing_fts_objects(cursor) if self._sqlite_fts_enabled else []
-
-                if not skip_indexes:
-                    _execute_index_ddl(
-                        cursor,
-                        self._dialect,
-                        f"idx_{self._memory_table}_app_scope_user_time",
-                        self._memory_table,
-                        "app_name, scope, user_id, timestamp DESC",
-                    )
-                    conn.commit()
-
-                    _execute_index_ddl(
-                        cursor, self._dialect, f"idx_{self._memory_table}_scope", self._memory_table, "app_name, scope"
-                    )
-                    conn.commit()
-
-                    _execute_index_ddl(
-                        cursor, self._dialect, f"idx_{self._memory_table}_session", self._memory_table, "session_id"
-                    )
-                    conn.commit()
-
-                    if self._dialect == DIALECT_POSTGRESQL:
-                        for index_sql in self._postgres_memory_extra_index_sql():
-                            cursor.execute(index_sql)
-                            conn.commit()
-
-                if self._sqlite_fts_enabled and missing_fts:
-                    fts_statements = self._memory_fts_statements()
-                    for name in missing_fts:
-                        cursor.execute(fts_statements[name])
-                    cursor.execute(f"SELECT 1 FROM {self._memory_table} LIMIT 1")
-                    if cursor.fetchone() is not None:
-                        cursor.execute(self._memory_fts_rebuild_statement())
-                    conn.commit()
-            finally:
-                cursor.close()
-
     def _postgres_memory_extra_index_specs(self) -> "list[tuple[str, str]]":
         slug = _adbc_index_slug(self._memory_table)
         indexes: list[tuple[str, str]] = []
@@ -2966,9 +2712,6 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             ))
         return indexes
 
-    def _postgres_memory_extra_index_sql(self) -> "list[str]":
-        return [sql for _, sql in self._postgres_memory_extra_index_specs()]
-
     def _snowflake_memory_merge_sql(self) -> str:
         merge_columns = ["id", "session_id", "app_name", "user_id", "scope", "event_id", "author"]
         if self._owner_id_column_name:
@@ -2985,7 +2728,8 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             f"VALUES ({', '.join(f's.{col}' for col in merge_columns)})"
         )
 
-    def _insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
+    def insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
+        """Bulk insert memory entries with deduplication."""
         if not self._enabled:
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
@@ -3097,72 +2841,27 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
                     metadata_json = self._serialize_json_field(entry.get("metadata_json"))
                     raw_emb = entry.get("embedding")
                     embedding_literal = format_pgvector_literal(raw_emb) if raw_emb is not None else None
-                    params: tuple[Any, ...]
+                    values: list[Any] = [
+                        entry["id"],
+                        entry["session_id"],
+                        entry["app_name"],
+                        entry["user_id"],
+                        entry.get("scope", "user"),
+                        entry["event_id"],
+                        entry.get("author"),
+                    ]
+                    if self._owner_id_column_name:
+                        values.append(owner_id)
+                    values.append(self._encode_timestamp(entry["timestamp"]))
                     if include_vector:
-                        if self._owner_id_column_name:
-                            params = (
-                                entry["id"],
-                                entry["session_id"],
-                                entry["app_name"],
-                                entry["user_id"],
-                                entry.get("scope", "user"),
-                                entry["event_id"],
-                                entry.get("author"),
-                                owner_id,
-                                self._encode_timestamp(entry["timestamp"]),
-                                embedding_literal,
-                                content_json,
-                                entry["content_text"],
-                                metadata_json,
-                                self._encode_timestamp(entry["inserted_at"]),
-                            )
-                        else:
-                            params = (
-                                entry["id"],
-                                entry["session_id"],
-                                entry["app_name"],
-                                entry["user_id"],
-                                entry.get("scope", "user"),
-                                entry["event_id"],
-                                entry.get("author"),
-                                self._encode_timestamp(entry["timestamp"]),
-                                embedding_literal,
-                                content_json,
-                                entry["content_text"],
-                                metadata_json,
-                                self._encode_timestamp(entry["inserted_at"]),
-                            )
-                    elif self._owner_id_column_name:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            owner_id,
-                            self._encode_timestamp(entry["timestamp"]),
-                            content_json,
-                            entry["content_text"],
-                            metadata_json,
-                            self._encode_timestamp(entry["inserted_at"]),
-                        )
-                    else:
-                        params = (
-                            entry["id"],
-                            entry["session_id"],
-                            entry["app_name"],
-                            entry["user_id"],
-                            entry.get("scope", "user"),
-                            entry["event_id"],
-                            entry.get("author"),
-                            self._encode_timestamp(entry["timestamp"]),
-                            content_json,
-                            entry["content_text"],
-                            metadata_json,
-                            self._encode_timestamp(entry["inserted_at"]),
-                        )
+                        values.append(embedding_literal)
+                    values.extend((
+                        content_json,
+                        entry["content_text"],
+                        metadata_json,
+                        self._encode_timestamp(entry["inserted_at"]),
+                    ))
+                    params = tuple(values)
                     if use_returning:
                         self._execute(cursor, sql, params)
                         if cursor.fetchone():
@@ -3207,17 +2906,16 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
 
         return inserted_count
 
-    def _search_entries(
+    def search_entries(
         self,
         query: str,
         app_name: str,
         user_id: str,
         limit: "int | None" = None,
         scope_filter: Literal["all", "user", "app"] = "all",
-        *,
         embedding: "Sequence[float] | None" = None,
-        read: bool = False,
     ) -> "list[StoredMemory]":
+        """Search memory entries by text query or vector embedding."""
         if not self._enabled:
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
@@ -3241,11 +2939,9 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
                     if callable(ensure_bm25) and getattr(self._config, "_pg_textsearch_available", None) is False:
                         ensure_bm25()
                     return self._search_entries_hybrid(
-                        query, app_name, user_id, effective_limit, scope_filter, embedding, read=read
+                        query, app_name, user_id, effective_limit, scope_filter, embedding
                     )
-                return self._search_entries_vector(
-                    app_name, user_id, effective_limit, scope_filter, embedding, read=read
-                )
+                return self._search_entries_vector(app_name, user_id, effective_limit, scope_filter, embedding)
             except Exception as exc:
                 error_msg = str(exc).lower()
                 if any(pattern in error_msg for pattern in ADBC_TABLE_NOT_FOUND_PATTERNS):
@@ -3254,7 +2950,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
 
         if self._sqlite_fts_enabled:
             try:
-                return self._search_entries_fts(query, app_name, user_id, effective_limit, scope_filter, read=read)
+                return self._search_entries_fts(query, app_name, user_id, effective_limit, scope_filter)
             except Exception as exc:
                 text = str(exc).lower()
                 if (
@@ -3306,7 +3002,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         """
 
         try:
-            with self._provide_replica_connection(primary=not read) as conn:
+            with self._provide_replica_connection(primary=False) as conn:
                 cursor = conn.cursor()
                 try:
                     self._execute(
@@ -3328,14 +3024,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         return self._rows_to_records(rows)
 
     def _search_entries_fts(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: int,
-        scope_filter: Literal["all", "user", "app"],
-        *,
-        read: bool = False,
+        self, query: str, app_name: str, user_id: str, limit: int, scope_filter: Literal["all", "user", "app"]
     ) -> "list[StoredMemory]":
         """Search local SQLite memory entries via the external-content FTS5 virtual table."""
         where_scope, scope_params = _build_adbc_scope_where(app_name, user_id, scope_filter)
@@ -3349,7 +3038,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         ORDER BY m.timestamp DESC
         LIMIT ?
         """
-        with self._provide_replica_connection(primary=not read) as conn:
+        with self._provide_replica_connection(primary=False) as conn:
             cursor = conn.cursor()
             try:
                 self._execute(cursor, sql, (*scope_params, query, limit))
@@ -3365,8 +3054,6 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         limit: int,
         scope_filter: Literal["all", "user", "app"],
         embedding: "Sequence[float]",
-        *,
-        read: bool = False,
     ) -> "list[StoredMemory]":
         where_scope, scope_params = _build_adbc_scope_where(app_name, user_id, scope_filter)
         vector_literal = format_pgvector_literal(embedding)
@@ -3380,7 +3067,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         LIMIT ?
         """
         params = (*scope_params, vector_literal, limit)
-        with self._provide_replica_connection(primary=not read) as conn:
+        with self._provide_replica_connection(primary=False) as conn:
             cursor = conn.cursor()
             try:
                 self._execute(cursor, sql, params)
@@ -3397,8 +3084,6 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         limit: int,
         scope_filter: Literal["all", "user", "app"],
         embedding: "Sequence[float]",
-        *,
-        read: bool = False,
     ) -> "list[StoredMemory]":
         where_scope, scope_params = _build_adbc_scope_where(app_name, user_id, scope_filter)
         vector_literal = format_pgvector_literal(embedding)
@@ -3428,7 +3113,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         LIMIT ?
         """
         params = (vector_literal, *scope_params, candidate_limit, query, *scope_params, candidate_limit, limit)
-        with self._provide_replica_connection(primary=not read) as conn:
+        with self._provide_replica_connection(primary=False) as conn:
             cursor = conn.cursor()
             try:
                 self._execute(cursor, sql, params)
@@ -3437,19 +3122,8 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
                 cursor.close()
         return self._rows_to_records(rows)
 
-    def _delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
+    def _delete_memory_where(self, where_sql: str, params: "tuple[Any, ...]") -> int:
         use_returning = self._dialect in {DIALECT_SQLITE, DIALECT_POSTGRESQL, DIALECT_DUCKDB}
-        clauses = ["session_id = ?"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = ?")
-        params.append(app_name)
-        clauses.append("user_id = ?")
-        params.append(user_id)
-        where_sql = " AND ".join(clauses)
         if use_returning:
             sql = f"DELETE FROM {self._memory_table} WHERE {where_sql} RETURNING 1"
         else:
@@ -3457,7 +3131,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         with self._config.provide_connection() as conn:
             cursor = conn.cursor()
             try:
-                self._execute(cursor, sql, tuple(params))
+                self._execute(cursor, sql, params)
                 if use_returning:
                     deleted_rows = cursor.fetchall()
                     conn.commit()
@@ -3467,13 +3141,23 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
             finally:
                 cursor.close()
 
-    def _delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
+    def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
+        """Delete memory entries for a specific session, owned by an app and user."""
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        return self._delete_memory_where(
+            "session_id = ? AND app_name = ? AND user_id = ?", (session_id, app_name, user_id)
+        )
+
+    def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
+        """Delete memory entries older than specified days."""
         if not self._enabled:
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
 
         cutoff = self._encode_timestamp(datetime.now(UTC) - timedelta(days=days))
-        use_returning = self._dialect in {DIALECT_SQLITE, DIALECT_POSTGRESQL, DIALECT_DUCKDB}
         clauses = ["inserted_at < ?"]
         params: list[Any] = [cutoff]
         if app_name is not None:
@@ -3482,23 +3166,7 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
         if scope is not None:
             clauses.append("scope = ?")
             params.append(scope)
-        where_sql = " AND ".join(clauses)
-        if use_returning:
-            sql = f"DELETE FROM {self._memory_table} WHERE {where_sql} RETURNING 1"
-        else:
-            sql = f"DELETE FROM {self._memory_table} WHERE {where_sql}"
-        with self._config.provide_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                self._execute(cursor, sql, tuple(params))
-                if use_returning:
-                    deleted_rows = cursor.fetchall()
-                    conn.commit()
-                    return len(deleted_rows)
-                conn.commit()
-                return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-            finally:
-                cursor.close()
+        return self._delete_memory_where(" AND ".join(clauses), tuple(params))
 
     def _rows_to_records(self, rows: "list[Any]") -> "list[StoredMemory]":
         records: list[StoredMemory] = []
@@ -3532,21 +3200,8 @@ class AdbcADKMemoryStore(BaseSyncADKMemoryStore["AdbcConfig"]):
                 content_text = row[9]
                 inserted_at_raw = row[11]
 
-            if isinstance(content_json, Mapping):
-                content_value = dict(content_json)
-            elif isinstance(content_json, (bytes, bytearray)):
-                content_value = from_json(bytes(content_json))
-            else:
-                content_value = from_json(content_json if isinstance(content_json, str) else str(content_json))
-
-            if metadata_json is None:
-                metadata_value = None
-            elif isinstance(metadata_json, Mapping):
-                metadata_value = dict(metadata_json)
-            elif isinstance(metadata_json, (bytes, bytearray)):
-                metadata_value = from_json(bytes(metadata_json))
-            else:
-                metadata_value = from_json(metadata_json if isinstance(metadata_json, str) else str(metadata_json))
+            content_value = _decode_json_value(content_json)
+            metadata_value = None if metadata_json is None else _decode_json_value(metadata_json)
 
             records.append({
                 "id": row_id,
@@ -3653,25 +3308,25 @@ def _metadata_key_column(dialect: str) -> str:
     return "key"
 
 
-def _db2_table_exists(cursor: Any, table_name: str) -> bool:
-    schema_name, catalog_table = _split_db2_table_name(table_name)
-    cursor.execute(_DB2_TABLE_EXISTS_SQL, (schema_name, catalog_table))
-    return cursor.fetchone() is not None
-
-
-def _db2_index_exists(cursor: Any, index_name: str) -> bool:
-    schema_name, catalog_index = _split_db2_table_name(index_name)
-    cursor.execute(_DB2_INDEX_EXISTS_SQL, (schema_name, catalog_index))
-    return cursor.fetchone() is not None
+def _decode_json_value(data: Any) -> Any:
+    if isinstance(data, Mapping):
+        return dict(data)
+    if isinstance(data, (bytes, bytearray)):
+        return from_json(bytes(data))
+    return from_json(str(data))
 
 
 def _execute_table_ddl(cursor: Any, dialect: str, table_name: str, ddl: str) -> None:
     if dialect == DIALECT_TERADATA:
-        if not _teradata_table_exists(cursor, table_name):
+        schema, table = split_teradata_table_name(table_name)
+        cursor.execute(_TERADATA_TABLE_EXISTS_SQL, (schema, table))
+        if cursor.fetchone() is None:
             cursor.execute(ddl)
         return
     if dialect == DIALECT_DB2:
-        if not _db2_table_exists(cursor, table_name):
+        schema_name, catalog_table = _split_db2_table_name(table_name)
+        cursor.execute(_DB2_TABLE_EXISTS_SQL, (schema_name, catalog_table))
+        if cursor.fetchone() is None:
             cursor.execute(ddl)
         return
     cursor.execute(ddl)
@@ -3825,7 +3480,9 @@ def _execute_index_ddl(cursor: Any, dialect: str, index_name: str, table_name: s
             cursor.execute(_index_ddl_for_dialect(dialect, index_name, table_name, columns))
         return
     if dialect == DIALECT_DB2:
-        if not _db2_index_exists(cursor, index_name):
+        schema_name, catalog_index = _split_db2_table_name(index_name)
+        cursor.execute(_DB2_INDEX_EXISTS_SQL, (schema_name, catalog_index))
+        if cursor.fetchone() is None:
             cursor.execute(_index_ddl_for_dialect(dialect, index_name, table_name, columns))
         return
     cursor.execute(_index_ddl_for_dialect(dialect, index_name, table_name, columns))
@@ -3893,12 +3550,6 @@ def _run_guarded_drops(config: "AdbcConfig", drops: "list[DropStatement]") -> No
     with config.provide_session() as driver:
         run_drop_statements_sync(driver, drops)
         driver.commit()
-
-
-def _teradata_table_exists(cursor: Any, table_name: str) -> bool:
-    schema, table = split_teradata_table_name(table_name)
-    cursor.execute(_TERADATA_TABLE_EXISTS_SQL, (schema, table))
-    return cursor.fetchone() is not None
 
 
 class _AdbcNativeTransactionConnection:
