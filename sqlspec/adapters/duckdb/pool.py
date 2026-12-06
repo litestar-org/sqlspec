@@ -894,37 +894,18 @@ def _apply_secret(
     Returns:
         A description of how the visible secret differs from its declaration, or ``None`` when it matches.
     """
-    for attempt in range(1, SECRET_CONFLICT_ATTEMPTS):
-        applied, mismatch = _try_apply_secret(
-            connection, secret_config, secret_name, secret_type, sql, profile_path=profile_path
-        )
-        if applied:
-            return mismatch
+    attempt = 1
+    while True:
+        try:
+            with _SECRET_LOCK:
+                return _apply_secret_locked(
+                    connection, secret_config, secret_name, secret_type, sql, profile_path=profile_path
+                )
+        except duckdb.TransactionException as exc:
+            if attempt >= SECRET_CONFLICT_ATTEMPTS or "write-write conflict" not in str(exc):
+                raise
         time.sleep(SECRET_CONFLICT_BACKOFF * attempt)
-    with _SECRET_LOCK:
-        return _apply_secret_locked(connection, secret_config, secret_name, secret_type, sql, profile_path=profile_path)
-
-
-def _try_apply_secret(
-    connection: DuckDBConnection,
-    secret_config: dict[str, Any],
-    secret_name: str,
-    secret_type: str,
-    sql: str,
-    *,
-    profile_path: "Path | None" = None,
-) -> "tuple[bool, str | None]":
-    """Apply a declared secret once, returning ``(False, None)`` on a catalog write-write conflict."""
-    try:
-        with _SECRET_LOCK:
-            mismatch = _apply_secret_locked(
-                connection, secret_config, secret_name, secret_type, sql, profile_path=profile_path
-            )
-    except duckdb.TransactionException as exc:
-        if "write-write conflict" not in str(exc):
-            raise
-        return False, None
-    return True, mismatch
+        attempt += 1
 
 
 def _read_profiling_state(connection: DuckDBConnection) -> "tuple[str | None, str | None]":
