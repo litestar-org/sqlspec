@@ -43,7 +43,6 @@ from sqlspec.builder._ddl import compile_table_ddl_results
 from sqlspec.builder._parsing_utils import _normalize_dialect
 from sqlspec.core._pool import ObjectPool, get_processed_state_pool, get_sql_pool
 from sqlspec.core.cache import (
-    _POSITIONAL_NUMBERED_STYLES,
     CachedQuery,
     CachedStatement,
     QueryCache,
@@ -109,12 +108,7 @@ from sqlspec.exceptions import (
 from sqlspec.observability._common import get_trace_context, redact_sql_literals, resolve_db_system
 from sqlspec.observability._runtime import ObservabilityRuntime
 from sqlspec.protocols import StatementProtocol
-from sqlspec.storage._ingest import (
-    execute_load_from_storage_async,
-    execute_load_from_storage_sync,
-    execute_staged_load_async,
-    execute_staged_load_sync,
-)
+from sqlspec.storage._ingest import execute_staged_load_async, execute_staged_load_sync
 from sqlspec.storage.pipeline import (
     CAPABILITY_HINTS,
     attach_partition_telemetry,
@@ -231,12 +225,6 @@ _DEFAULT_DML_METADATA: Final = {"status_message": "OK"}
 _EMPTY_DML_DATA: Final[tuple[()]] = ()
 _READ_ONLY_OPERATION_TYPES: Final[frozenset[str]] = frozenset({"SELECT", "PRAGMA", "COPY_TO"})
 
-_CACHED_NAMED_STYLES: Final[frozenset[str]] = frozenset((
-    ParameterStyle.NAMED_COLON.value,
-    ParameterStyle.NAMED_AT.value,
-    ParameterStyle.NAMED_DOLLAR.value,
-    ParameterStyle.NAMED_PYFORMAT.value,
-))
 _POSITIONAL_DRIVER_STYLES: Final[frozenset[ParameterStyle]] = frozenset((
     ParameterStyle.NUMERIC,
     ParameterStyle.QMARK,
@@ -537,7 +525,6 @@ class DataDictionaryDialectMixin:
         Returns:
             Exact catalog object name and schema name.
         """
-        _ = driver
         return (self.resolve_identifier(object_name), self.resolve_schema(schema))
 
     def exact_catalog_identifier(self, driver: Any, name: str) -> str:
@@ -555,7 +542,6 @@ class DataDictionaryDialectMixin:
         Returns:
             Identifier text that round-trips through the dictionary's normalization unchanged.
         """
-        _ = driver
         if self.resolve_identifier(name) == name:
             return name
         return quote_identifier(name)
@@ -2779,23 +2765,7 @@ class CommonDriverAttributesMixin:
             else processed.compiled_sql
         )
         cached_state = _clone_processed_state(processed, operation_profile, compiled_sql=clean_sql)
-        needs_style_remap = bool(_CACHED_NAMED_STYLES.intersection(param_profile.styles))
         stmt_config = self.statement_config
-        positional_passthrough = (not processed.applied_wrap_types and not needs_style_remap) and (
-            not processed.input_named_parameters
-            or (
-                bool(param_profile.styles)
-                and _POSITIONAL_NUMBERED_STYLES.issuperset(param_profile.styles)
-                and len(processed.input_named_parameters) == param_profile.total_count
-                and processed.input_named_parameters == tuple(str(i) for i in range(1, param_profile.total_count + 1))
-            )
-        )
-        simple_wire_fast_path = (
-            positional_passthrough
-            and not stmt_config._has_output_transformer
-            and not stmt_config.enable_sqlcommenter
-            and stmt_config.parameter_config.ast_transformer is None
-        )
         cached = CachedQuery(
             compiled_sql=clean_sql,
             parameter_profile=param_profile,
@@ -2806,9 +2776,7 @@ class CommonDriverAttributesMixin:
             operation_profile=operation_profile,
             param_count=param_profile.total_count,
             processed_state=cached_state,
-            needs_style_remap=needs_style_remap,
-            positional_passthrough=positional_passthrough,
-            simple_wire_fast_path=simple_wire_fast_path,
+            simple_wire_fast_path=not stmt_config._has_output_transformer and not stmt_config.enable_sqlcommenter,
         )
         self._stmt_cache.set(statement.raw_sql, cached)
 
@@ -3036,10 +3004,9 @@ class CommonDriverAttributesMixin:
 
         type_coercion_map = statement_config.parameter_config.type_coercion_map
         fallback_items = type_coercion_fallbacks(type_coercion_map)
-        coerce_value = apply_type_coercion
 
         if not isinstance(parameters, (dict, list, tuple)):
-            return [coerce_value(parameters, type_coercion_map, fallback_items)]
+            return [apply_type_coercion(parameters, type_coercion_map, fallback_items)]
 
         if isinstance(parameters, dict):
             processed_state = (
@@ -3054,25 +3021,25 @@ class CommonDriverAttributesMixin:
                 and processed_state.parameter_profile.is_positional_only
             ):
                 aligned_values = _align_positional_mapping(parameters, processed_state.parameter_profile)
-                return [coerce_value(value, type_coercion_map, fallback_items) for value in aligned_values]
+                return [apply_type_coercion(value, type_coercion_map, fallback_items) for value in aligned_values]
 
             param_config = statement_config.parameter_config
             if param_config._supports_named_execution and not (
                 param_config._positional_default_execution and _has_only_positional_keys(parameters)
             ):
-                return _lazy_copy_coerce_dict(parameters, coerce_value, type_coercion_map, fallback_items)
+                return _lazy_copy_coerce_dict(parameters, type_coercion_map, fallback_items)
             if (
                 param_config.default_parameter_style in _POSITIONAL_DRIVER_STYLES
                 or param_config._positional_default_execution
             ):
                 sorted_items = sorted(parameters.items(), key=_parameter_sort_key)
-                return [coerce_value(value, type_coercion_map, fallback_items) for _, value in sorted_items]
+                return [apply_type_coercion(value, type_coercion_map, fallback_items) for _, value in sorted_items]
 
-            return _lazy_copy_coerce_dict(parameters, coerce_value, type_coercion_map, fallback_items)
+            return _lazy_copy_coerce_dict(parameters, type_coercion_map, fallback_items)
 
         updated_params: list[Any] | None = None
         for idx, value in enumerate(parameters):
-            coerced_value = coerce_value(value, type_coercion_map, fallback_items)
+            coerced_value = apply_type_coercion(value, type_coercion_map, fallback_items)
             if updated_params is None:
                 if coerced_value is value:
                     continue
@@ -3122,61 +3089,37 @@ class CommonDriverAttributesMixin:
             if statement._compiled_from_cache:
                 compiled_sql, execution_parameters = statement.compile()
                 processed = statement.get_processed_state()
-                if (
-                    statement.is_many
-                    and isinstance(execution_parameters, list)
-                    and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
-                    and _many_parameters_already_prepared(
-                        execution_parameters, statement_config, processed.applied_wrap_types
+            else:
+                processed = statement.get_processed_state()
+                if statement._is_cache_direct:
+                    prepared_parameters: Any = processed.execution_parameters
+                    cached_statement = CachedStatement(
+                        compiled_sql=processed.compiled_sql,
+                        parameters=prepared_parameters,
+                        expression=processed.parsed_expression,
+                        input_named_parameters=processed.input_named_parameters,
+                        parameter_profile=processed.parameter_profile,
+                        applied_wrap_types=processed.applied_wrap_types,
                     )
-                ):
-                    prepared_parameters: Any = execution_parameters
-                else:
-                    prepared_parameters = self.prepare_driver_parameters(
-                        execution_parameters, statement_config, is_many=statement.is_many, prepared_statement=statement
-                    )
-                cached_statement = CachedStatement(
-                    compiled_sql=compiled_sql,
-                    parameters=cast("tuple[Any, ...] | list[Any] | dict[str, Any] | None", prepared_parameters),
-                    expression=statement._get_shared_expression(),
-                    input_named_parameters=processed.input_named_parameters,
-                    parameter_profile=processed.parameter_profile,
-                    applied_wrap_types=processed.applied_wrap_types,
-                )
-                self._cache_statement(statement)
-                return cached_statement, prepared_parameters
-
-            processed = statement.get_processed_state()
-            if statement._is_cache_direct:
-                prepared_parameters = processed.execution_parameters
-                cached_statement = CachedStatement(
-                    compiled_sql=processed.compiled_sql,
-                    parameters=prepared_parameters,
-                    expression=processed.parsed_expression,
-                    input_named_parameters=processed.input_named_parameters,
-                    parameter_profile=processed.parameter_profile,
-                    applied_wrap_types=processed.applied_wrap_types,
-                )
-                return cached_statement, prepared_parameters
+                    return cached_statement, prepared_parameters
+                compiled_sql = processed.compiled_sql
+                execution_parameters = processed.execution_parameters
 
             if (
                 statement.is_many
-                and isinstance(processed.execution_parameters, list)
+                and isinstance(execution_parameters, list)
                 and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
                 and _many_parameters_already_prepared(
-                    processed.execution_parameters, statement_config, processed.applied_wrap_types
+                    execution_parameters, statement_config, processed.applied_wrap_types
                 )
             ):
-                prepared_parameters = processed.execution_parameters
+                prepared_parameters = execution_parameters
             else:
                 prepared_parameters = self.prepare_driver_parameters(
-                    processed.execution_parameters,
-                    statement_config,
-                    is_many=statement.is_many,
-                    prepared_statement=statement,
+                    execution_parameters, statement_config, is_many=statement.is_many, prepared_statement=statement
                 )
             cached_statement = CachedStatement(
-                compiled_sql=processed.compiled_sql,
+                compiled_sql=compiled_sql,
                 parameters=cast("tuple[Any, ...] | list[Any] | dict[str, Any] | None", prepared_parameters),
                 expression=processed.parsed_expression,
                 input_named_parameters=processed.input_named_parameters,
@@ -3799,9 +3742,6 @@ class CommonDriverAttributesMixin:
             type_casts=type_casts,
         )
 
-    _execute_load_from_storage_sync = staticmethod(execute_load_from_storage_sync)
-    _execute_load_from_storage_async = staticmethod(execute_load_from_storage_async)
-
 
 _PASSTHROUGH_TYPES_MAX_SIZE: Final[int] = 256
 _PASSTHROUGH_TYPES_CACHE: "dict[int, tuple[dict[type, Any], int, set[type]]]" = {}
@@ -3888,9 +3828,10 @@ def run_cached_execution(
             if params:
                 holder = getattr(driver, "_cache_holder", None)
                 passthrough = holder.passthrough_types if holder is not None else None
-                param_values = _cache_param_values(params)
                 needs_rebind = parameter_values_need_processing(
-                    param_values, param_config.type_coercion_map, passthrough_types=passthrough
+                    cast("tuple[Any, ...] | list[Any]", params),
+                    param_config.type_coercion_map,
+                    passthrough_types=passthrough,
                 )
             if not needs_rebind:
                 if _has_active_observability(driver):
@@ -3909,9 +3850,8 @@ def run_cached_execution(
     if not needs_rebind and params:
         holder = getattr(driver, "_cache_holder", None)
         passthrough = holder.passthrough_types if holder is not None else None
-        param_values = _cache_param_values(params)
         needs_rebind = parameter_values_need_processing(
-            param_values, param_config.type_coercion_map, passthrough_types=passthrough
+            cast("tuple[Any, ...] | list[Any]", params), param_config.type_coercion_map, passthrough_types=passthrough
         )
 
     if not needs_rebind and not config._has_output_transformer:
@@ -4219,14 +4159,11 @@ def _has_leading_top_limit(expr: "exp.Select", original_sql: "SQL") -> bool:
 
 
 def _lazy_copy_coerce_dict(
-    parameters: "dict[str, Any]",
-    coerce_value: Any,
-    type_coercion_map: Any,
-    fallback_items: "tuple[tuple[type, Any], ...]",
+    parameters: "dict[str, Any]", type_coercion_map: Any, fallback_items: "tuple[tuple[type, Any], ...]"
 ) -> "dict[str, Any]":
     result: dict[str, Any] | None = None
     for key, value in parameters.items():
-        coerced_value = coerce_value(value, type_coercion_map, fallback_items)
+        coerced_value = apply_type_coercion(value, type_coercion_map, fallback_items)
         if result is None:
             if coerced_value is value:
                 continue
@@ -4235,12 +4172,6 @@ def _lazy_copy_coerce_dict(
     if result is None:
         return parameters
     return result
-
-
-def _cache_param_values(params: "tuple[Any, ...] | list[Any] | dict[str, Any]") -> "tuple[Any, ...] | list[Any]":
-    if isinstance(params, dict):
-        return tuple(params.values())
-    return params
 
 
 def _clone_processed_state(
