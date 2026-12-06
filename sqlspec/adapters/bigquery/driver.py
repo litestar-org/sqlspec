@@ -899,7 +899,11 @@ class BigQueryDriver(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Load staged artifacts from storage into BigQuery."""
-        if kwargs or not isinstance(source, (str, Path)):
+        if (
+            kwargs
+            or not isinstance(source, (str, Path))
+            or (_normalize_bigquery_gcs_uri(source) is None and _is_non_gcs_multi_object_source(source))
+        ):
             validate_load_from_storage_kwargs(kwargs)
             return super().load_from_storage(
                 table,
@@ -1254,6 +1258,26 @@ def _records_to_json_rows(
             raise ImproperConfigurationError(msg)
         rows.append(dict(zip(columns, values, strict=True)))
     return rows
+
+
+def _is_non_gcs_multi_object_source(source: str | Path) -> bool:
+    """Return True when a source names a glob, a prefix, or a local directory.
+
+    Args:
+        source: A storage path or URI that is not a GCS URI.
+
+    Returns:
+        True when the source can match more than one object.
+    """
+    source_str = source.as_posix() if isinstance(source, Path) else str(source)
+    if any(char in source_str for char in ("*", "?", "[")) or source_str.endswith("/"):
+        return True
+    if "://" in source_str:
+        return False
+    try:
+        return Path(source_str).expanduser().is_dir()
+    except OSError:
+        return False
 
 
 def _normalize_bigquery_gcs_uri(source: "StorageDestination") -> str | None:
