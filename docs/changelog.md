@@ -36,6 +36,19 @@ important operational fixes.
 * Load glob patterns, prefixes, directories, and path lists with `load_from_storage()` on Spanner, Sybase ASE, SQL Anywhere, Teradata, pymssql, and Oracle (without a `DBMS_CLOUD` credential) when no extra keyword arguments are passed. These calls now load every matching file instead of failing in the single-file reader.
 * Match `%`, `_`, and `\` literally in the non-FTS ADK memory search on aiomysql, pymysql, and mysql-connector, as asyncmy does. A query such as `100%` no longer matches rows that only contain `100`.
 * Load into a database-qualified table such as `main.events` with `load_from_arrow()` on ADBC SQLite, plain or staged. The qualifier is now sent as the ADBC catalog name, which the SQLite driver accepts, instead of the schema name it rejects.
+* Raise `ImproperConfigurationError` when ADK memory `enable_bm25` is set on ADBC PostgreSQL with `enable_pg_textsearch` and the `pg_textsearch` extension is not found, instead of failing later with a database error.
+* Emit the `event.listen` `backend_ready` DEBUG record when the Oracle async AQ event backend is created, as the sync backend and the other async backends do.
+* Apply the Spanner event queue `table_options` and `index_options` settings as `OPTIONS (...)` clauses on the queue table and index on GoogleSQL databases. Both keys were accepted but ignored.
+* Load local and other non-GCS glob patterns, prefixes, and directories with BigQuery `load_from_storage()`; each matching file is loaded instead of the call failing with `FileNotFoundError` or `IsADirectoryError`. GCS URIs still use a native load job.
+* Emit the `migration.track` log record when a migration is recorded on Sybase ASE, SQL Anywhere, pymssql, and mssql-python, and when a migration is recorded, removed, or renumbered on Oracle, as the other adapters do.
+* Apply the execute options passed to Spanner sync `select_stream()` even when other options are pending in the calling context, and keep them out of other threads that share the driver.
+* Raise the mapped SQLSpec error for invalid Teradata stream parameters when `select_stream()` is started inside an `except` block, as it is everywhere else, instead of the raw `TypeError`.
+* Return silently from SQLite `commit()` and `rollback()` on a closed connection on Python 3.12 and later, as on Python 3.11, instead of raising `DataError`.
+* Retire the aiosqlite pool connection when task cancellation interrupts its session reset at the end of `get_connection()`, instead of leaving it checked out so later acquires time out.
+* Match `%` and `_` literally in the simple ADK memory search on SQLite, aiosqlite, DuckDB, Snowflake, Oracle, Spanner, and ADBC. A query such as `100%` or `a_b` no longer matches rows that do not contain that text.
+* Match `%`, `_`, and `\` literally in the simple ADK memory search on asyncpg, CockroachDB asyncpg, psqlpy, psycopg, CockroachDB psycopg, and pg8000.
+* Use `server` and ignore the `host` alias when both are set in an arrow-odbc connection config, as documented, instead of emitting two `Server` keywords or replacing the server and dropping its port.
+* Create the ADK memory `content_text` column as `LONGTEXT` on aiomysql, pymysql, and mysql-connector, as asyncmy does, so memory text over 64 KiB is stored. Existing tables are not altered; run `ALTER TABLE <memory_table> MODIFY content_text LONGTEXT NOT NULL` to widen one.
 
 **Changed:**
 
