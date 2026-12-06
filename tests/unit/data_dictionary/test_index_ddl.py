@@ -690,9 +690,10 @@ def test_unique_index_metadata_is_not_droppable(flag: str) -> None:
 
 
 @pytest.mark.parametrize("dialect", ["mysql", "oracle"])
-def test_build_create_index_sql_declines_expression_index_without_stored_ddl(dialect: str) -> None:
+@pytest.mark.parametrize("expr_key", ["expressions", "expression"])
+def test_build_create_index_sql_declines_expression_index_without_stored_ddl(dialect: str, expr_key: str) -> None:
     """Synthesized CREATE INDEX returns None for expression indexes unless stored DDL is supplied."""
-    meta = {"index_name": "idx_f", "columns": "lower(`name`)", "expressions": "lower(`name`)", "is_unique": 0}
+    meta = {"index_name": "idx_f", "columns": "lower(`name`)", expr_key: "lower(`name`)", "is_unique": 0}
 
     assert build_create_index_sql(dialect, meta, "t") is None
     assert build_create_index_sql(dialect, meta, "t", ddl_override="CREATE INDEX idx_f ON t ((lower(name)))") == (

@@ -22,6 +22,7 @@ from sqlspec.adapters.aiosqlite.core import (
 from sqlspec.config import ADKConfig
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.adk import BaseAsyncADKStore, StoredEvent, StoredSession, normalize_session_list_options
+from sqlspec.extensions.adk._config_utils import resolve_adk_config
 from sqlspec.extensions.adk.converters import merge_scoped_state
 from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore
 from sqlspec.utils.logging import get_logger
@@ -1410,7 +1411,7 @@ def _row_values(row: Any) -> Any:
 def _adk_config(config: "AiosqliteConfig") -> "dict[str, Any]":
     """Return the adapter-local ADK extension configuration."""
 
-    return dict(cast("dict[str, Any]", config.extension_config.get("adk") or {}))
+    return resolve_adk_config(config)
 
 
 def _pragma_overrides(config: "AiosqliteConfig") -> "list[tuple[str, str]]":

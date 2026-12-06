@@ -17,7 +17,7 @@ from typing import Any, cast
 import pytest
 
 from sqlspec.core import StatementConfig
-from sqlspec.exceptions import SQLSpecError
+from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
 from sqlspec.extensions.adk.store import BaseAsyncADKStore, BaseSyncADKStore
 
@@ -340,3 +340,30 @@ async def test_adk_store_treats_none_extension_settings_as_empty(
             sync_config.close_pool()
 
     assert table_name == expected_table
+
+
+@pytest.mark.parametrize(
+    "store_path",
+    [
+        "sqlspec.adapters.sqlite.adk.SqliteADKStore",
+        "sqlspec.adapters.sqlite.adk.SqliteADKMemoryStore",
+        "sqlspec.adapters.aiosqlite.adk.AiosqliteADKStore",
+        "sqlspec.adapters.aiosqlite.adk.AiosqliteADKMemoryStore",
+    ],
+)
+def test_adk_store_rejects_non_mapping_extension_settings(tmp_path: Path, store_path: str) -> None:
+    """ADK session and memory stores raise ImproperConfigurationError for non-mapping extension_config['adk']."""
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+    from sqlspec.adapters.sqlite import SqliteConfig
+
+    store_class = _load_class(store_path)
+    database = str(tmp_path / "adk-invalid.db")
+    config: Any = (
+        AiosqliteConfig(connection_config={"database": database})
+        if "aiosqlite" in store_path
+        else SqliteConfig(connection_config={"database": database})
+    )
+    config.extension_config = cast("dict[str, Any]", {"adk": "invalid"})
+
+    with pytest.raises(ImproperConfigurationError, match="expected a mapping"):
+        store_class(config)

@@ -156,7 +156,7 @@ def build_create_index_sql(
     if isinstance(raw_ddl, str) and raw_ddl.strip():
         sql_text = raw_ddl.strip()
     else:
-        if index_meta.get("expressions"):
+        if index_meta.get("expressions") or index_meta.get("expression"):
             return None
         idx_name = str(index_meta.get("index_name") or index_meta.get("name") or "").strip()
         cols = index_meta.get("columns") or index_meta.get("column_names") or []

@@ -636,3 +636,34 @@ def test_mysql_index_queries_report_expression_key_parts(query_name: str) -> Non
     query_text = DataDictionaryLoader().get_domain_query_text("mysql", "indexes", query_name) or ""
 
     assert "AS expressions" in query_text
+
+
+@pytest.mark.parametrize(
+    ("dictionary_type", "is_async"), ((MySQLSyncDataDictionary, False), (MySQLAsyncDataDictionary, True))
+)
+@pytest.mark.parametrize(
+    ("raw_version", "expect_expressions"), (("10.11.7-MariaDB", False), ("5.7.44", False), ("8.4.0", True))
+)
+async def test_mysql_get_indexes_by_table_dispatches_mariadb_and_pre_8013_queries(
+    dictionary_type: type[Any], is_async: bool, raw_version: str, expect_expressions: bool
+) -> None:
+    """get_indexes(table=...) avoids the MySQL 8.0.13+ expression column on MariaDB and MySQL 5.7."""
+    captured: list[str] = []
+
+    def select_side_effect(statement: Any, **kwargs: Any) -> list[Any]:
+        _ = kwargs
+        captured.append(str(statement.raw_sql if hasattr(statement, "raw_sql") else statement))
+        return []
+
+    driver = Mock(
+        select_value_or_none=AsyncMock(return_value=raw_version) if is_async else Mock(return_value=raw_version),
+        select=AsyncMock(side_effect=select_side_effect) if is_async else Mock(side_effect=select_side_effect),
+    )
+
+    result = dictionary_type().get_indexes(driver, table="users", schema="app")
+    if isawaitable(result):
+        result = await result
+
+    assert result == []
+    assert len(captured) == 1
+    assert ("AS expressions" in captured[0]) is expect_expressions
