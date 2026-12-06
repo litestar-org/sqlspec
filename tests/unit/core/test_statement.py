@@ -2206,3 +2206,8 @@ def test_sql_order_by_rejects_invalid_modifiers(
     stmt = SQL("SELECT id, name FROM users", statement_config=config)
     with pytest.raises(SQLParsingError):
         stmt.order_by(*bad_args, **bad_kwargs)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", Postgres, Postgres()], ids=["name", "class", "instance"])
+def test_sql_dialect_keyword_accepts_sqlglot_dialects(dialect: Any) -> None:
+    assert SQL("SELECT 1", dialect=dialect).dialect == "postgres"

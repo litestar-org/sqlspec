@@ -1392,7 +1392,7 @@ class SQL:
                 return len(param_list) > 1
         return False
 
-    def _process_parameters(self, *parameters: Any, dialect: str | None = None, **kwargs: Any) -> None:
+    def _process_parameters(self, *parameters: Any, dialect: "DialectType | None" = None, **kwargs: Any) -> None:
         """Process and organize parameters and filters.
 
         Args:

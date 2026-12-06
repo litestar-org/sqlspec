@@ -20,6 +20,7 @@ important operational fixes.
 * Fix `load_from_records()` and `load_from_storage()` with `stage_table` or `conflict_keys` on ADBC SQLite and ADBC DuckDB so rows reach the target table and the `<table>_stage_<suffix>` table is dropped cleanly, omit temporary ingest on schema-qualified or non-staged `load_from_arrow()` calls, and unwrap quoted unqualified ADBC ingest table names.
 * Return midnight UTC from `convert_iso_datetime()` and `parse_datetime_rfc3339()` for a date-only string with a `Z` designator such as `2024-01-15Z`, which returned a naive datetime with the zone dropped.
 * Keep Rich styling on migration console messages that take no format arguments, such as "No migrations to downgrade" and "Already at latest version", which printed as plain text.
+* Accept a SQLGlot dialect class or instance as the `dialect` keyword of `SQL(...)` in compiled builds, which raised `TypeError` while interpreted installs accepted it.
 
 **Changed:**
 
