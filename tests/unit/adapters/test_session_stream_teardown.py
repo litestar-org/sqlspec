@@ -355,6 +355,7 @@ SESSION_CONTEXTS = (
     ("mysqlconnector._typing", "MysqlConnectorAsyncSessionContext", True),
     ("oracledb._typing", "OracleSyncSessionContext", False),
     ("oracledb._typing", "OracleAsyncSessionContext", True),
+    ("pg8000._typing", "Pg8000SessionContext", False),
     ("psqlpy._typing", "PsqlpySessionContext", True),
     ("psycopg._typing", "PsycopgSyncSessionContext", False),
     ("psycopg._typing", "PsycopgAsyncSessionContext", True),

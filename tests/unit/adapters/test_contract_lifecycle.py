@@ -29,6 +29,7 @@ _SESSION_CONTEXTS = (
     ("sqlspec.adapters.db2._typing", "Db2SyncSessionContext"),
     ("sqlspec.adapters.pydrda._typing", "PydrdaSyncSessionContext"),
     ("sqlspec.adapters.teradata._typing", "TeradataSessionContext"),
+    ("sqlspec.adapters.pg8000._typing", "Pg8000SessionContext"),
 )
 
 POOLING_CASES = (
@@ -114,6 +115,7 @@ _DETACH_SESSION_CONTEXTS: tuple[tuple[str, str, bool], ...] = (
     ("sqlspec.adapters.psycopg._typing", "PsycopgSyncSessionContext", False),
     ("sqlspec.adapters.psycopg._typing", "PsycopgAsyncSessionContext", True),
     ("sqlspec.adapters.psqlpy._typing", "PsqlpySessionContext", True),
+    ("sqlspec.adapters.pg8000._typing", "Pg8000SessionContext", False),
     ("sqlspec.adapters.cockroach_asyncpg._typing", "CockroachAsyncpgSessionContext", True),
     ("sqlspec.adapters.cockroach_psycopg._typing", "CockroachPsycopgSyncSessionContext", False),
     ("sqlspec.adapters.cockroach_psycopg._typing", "CockroachPsycopgAsyncSessionContext", True),
@@ -161,6 +163,7 @@ _SYNC_ENTER_FAILURE_CONTEXTS = (
     ("sqlspec.adapters.databricks._typing", "DatabricksSessionContext"),
     ("sqlspec.adapters.teradata._typing", "TeradataSessionContext"),
     ("sqlspec.adapters.adbc._typing", "AdbcSessionContext"),
+    ("sqlspec.adapters.pg8000._typing", "Pg8000SessionContext"),
 )
 _ASYNC_ENTER_FAILURE_CONTEXTS = (
     ("sqlspec.adapters.oracledb._typing", "OracleAsyncSessionContext"),
@@ -217,7 +220,7 @@ def test_detach_contract_covers_every_session_context() -> None:
     }
     registered = {(module_name, context_name) for module_name, context_name, _ in _DETACH_SESSION_CONTEXTS}
 
-    assert len(registered) == 33
+    assert len(registered) == 34
     assert discovered == registered
 
 

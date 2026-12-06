@@ -60,6 +60,7 @@ __all__ = (
     "OPENTELEMETRY_INSTALLED",
     "ORJSON_INSTALLED",
     "PANDAS_INSTALLED",
+    "PG8000_INSTALLED",
     "PGVECTOR_INSTALLED",
     "POLARS_INSTALLED",
     "PROMETHEUS_INSTALLED",
@@ -695,6 +696,7 @@ OBSTORE_INSTALLED = dependency_flag("obstore")
 OPENTELEMETRY_INSTALLED = dependency_flag("opentelemetry")
 ORJSON_INSTALLED = dependency_flag("orjson")
 PANDAS_INSTALLED = dependency_flag("pandas")
+PG8000_INSTALLED = dependency_flag("pg8000")
 PGVECTOR_INSTALLED = dependency_flag("pgvector")
 POLARS_INSTALLED = dependency_flag("polars")
 PROMETHEUS_INSTALLED = dependency_flag("prometheus_client")

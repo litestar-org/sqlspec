@@ -70,6 +70,7 @@ _DB_SYSTEM_MAP: "tuple[tuple[str, str], ...]" = (
     ("sybase", "sybase"),
     ("cockroach", "cockroachdb"),
     ("asyncpg", "postgresql"),
+    ("pg8000", "postgresql"),
     ("psycopg", "postgresql"),
     ("psqlpy", "postgresql"),
     ("postgres", "postgresql"),

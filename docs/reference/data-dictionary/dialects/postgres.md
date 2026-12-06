@@ -6,7 +6,7 @@ from sqlspec.data_dictionary import get_data_dictionary_loader, get_dialect_conf
 config = get_dialect_config("postgres")
 ```
 
-Introspects `pg_catalog` (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_proc`, `pg_type`, `pg_extension`) and `information_schema` across `asyncpg`, `psycopg`, and `psqlpy`. See the [PostgreSQL Guide](../../../databases/postgres/index.md) and [Data Dictionary Guide](../../../learn/data-dictionary.md) for usage examples.
+Introspects `pg_catalog` (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_proc`, `pg_type`, `pg_extension`) and `information_schema` across `asyncpg`, `psycopg`, `psqlpy`, and `pg8000`. See the [PostgreSQL Guide](../../../databases/postgres/index.md) and [Data Dictionary Guide](../../../learn/data-dictionary.md) for usage examples.
 
 ## Dialect Configuration
 
@@ -45,6 +45,7 @@ Introspects `pg_catalog` (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint
 - [`PsycopgSyncDataDictionary`](../../adapters/psycopg.md)
 - [`PsycopgAsyncDataDictionary`](../../adapters/psycopg.md)
 - [`PsqlpyDataDictionary`](../../adapters/psqlpy.md)
+- [`Pg8000DataDictionary`](../../adapters/pg8000.md)
 
 ## Catalog SQL Queries
 

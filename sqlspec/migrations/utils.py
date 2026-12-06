@@ -47,6 +47,7 @@ UNCONDITIONAL_BUILTIN_RECONCILE_ADAPTERS: frozenset[str] = frozenset({
     "asyncpg",
     "psycopg",
     "psqlpy",
+    "pg8000",
     "cockroach_asyncpg",
     "cockroach_psycopg",
     "aiomysql",

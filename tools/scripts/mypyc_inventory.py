@@ -551,6 +551,22 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "PyDRDA sync and async drivers compile cleanly with allow_interpreted_subclasses=True and direct submodule imports.",
     },
+    "sqlspec/adapters/pg8000/core.py": {
+        "classification": "compile_now",
+        "reason": "pg8000 connection normalization, parameter preparation, and error mapping helpers.",
+    },
+    "sqlspec/adapters/pg8000/pool.py": {
+        "classification": "compile_now",
+        "reason": "pg8000 bounded synchronous connection pool runtime.",
+    },
+    "sqlspec/adapters/pg8000/type_converter.py": {
+        "classification": "compile_now",
+        "reason": "pg8000 parameter and result coercion helpers.",
+    },
+    "sqlspec/adapters/pg8000/driver.py": {
+        "classification": "compile_now",
+        "reason": "pg8000 DB-API driver compiles cleanly with allow_interpreted_subclasses=True and direct submodule imports.",
+    },
     **{
         f"sqlspec/adapters/{adapter}/tenant.py": {
             "classification": "compile_now",
@@ -564,6 +580,7 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
             "databricks",
             "mssql_python",
             "oracledb",
+            "pg8000",
             "psqlpy",
             "psycopg",
             "pydrda",

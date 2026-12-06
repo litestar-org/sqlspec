@@ -50,6 +50,7 @@ REQUIREMENT_PROFILES: dict[str, tuple[str, ...]] = {
         "mssql-python",
         "mysql-connector-python",
         "oracledb",
+        "pg8000",
         "psqlpy",
         "psycopg",
         "psycopg-binary",

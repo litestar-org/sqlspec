@@ -9,6 +9,7 @@ Curated API reference for all SQLSpec database adapters (`sqlspec.adapters.*`). 
 | `sqlspec.adapters.asyncpg` | [asyncpg](asyncpg.md) | `AsyncpgConfig` | `AsyncpgDriver` | [PostgreSQL (asyncpg)](../../databases/postgres/asyncpg.md) |
 | `sqlspec.adapters.psycopg` | [psycopg](psycopg.md) | `PsycopgSyncConfig`, `PsycopgAsyncConfig` | `PsycopgSyncDriver`, `PsycopgAsyncDriver` | [PostgreSQL (psycopg)](../../databases/postgres/psycopg.md) |
 | `sqlspec.adapters.psqlpy` | [psqlpy](psqlpy.md) | `PsqlpyConfig` | `PsqlpyDriver` | [PostgreSQL (psqlpy)](../../databases/postgres/psqlpy.md) |
+| `sqlspec.adapters.pg8000` | [pg8000](pg8000.md) | `Pg8000Config` | `Pg8000Driver` | [PostgreSQL (pg8000)](../../databases/postgres/pg8000.md) |
 | `sqlspec.adapters.cockroach_asyncpg` | [cockroach-asyncpg](cockroach-asyncpg.md) | `CockroachAsyncpgConfig` | `CockroachAsyncpgDriver` | [CockroachDB](../../databases/cockroachdb.md) |
 | `sqlspec.adapters.cockroach_psycopg` | [cockroach-psycopg](cockroach-psycopg.md) | `CockroachPsycopgSyncConfig`, `CockroachPsycopgAsyncConfig` | `CockroachPsycopgSyncDriver`, `CockroachPsycopgAsyncDriver` | [CockroachDB](../../databases/cockroachdb.md) |
 

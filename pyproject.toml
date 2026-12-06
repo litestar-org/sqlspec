@@ -69,6 +69,7 @@ oracledb = ["oracledb>=3.4"]
 orjson = ["orjson>=3.10.0"]
 pandas = ["pandas>=2.0.0", "pyarrow>=14.0.1"]
 performance = ["librt>=0.10.0", "msgspec>=0.18.6"]
+pg8000 = ["pg8000>=1.31.5"]
 polars = ["polars>=1.0.0", "pyarrow>=14.0.1"]
 prometheus = ["prometheus-client>=0.20.0"]
 psqlpy = ["psqlpy>=0.12.1"]
@@ -516,6 +517,7 @@ markers = [
   "google_bigquery: marks tests using google-cloud-bigquery",
   "google_spanner: marks tests using google-cloud-spanner",
   "oracledb: marks tests using oracledb",
+  "pg8000: marks tests using pg8000",
   "psycopg: marks tests using psycopg",
   "mssql_python: marks tests using the mssql-python driver",
   "pydrda: marks tests using pydrda",
@@ -588,6 +590,8 @@ module = [
   "drda.*",
   "databricks",
   "databricks.*",
+  "pg8000",
+  "pg8000.*",
 ]
 
 [[tool.mypy.overrides]]

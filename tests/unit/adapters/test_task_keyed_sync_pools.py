@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from sqlspec.adapters.db2.pool import Db2SyncConnectionPool
+from sqlspec.adapters.pg8000.pool import Pg8000ConnectionPool
 from sqlspec.adapters.pydrda.pool import PydrdaSyncConnectionPool
 from sqlspec.adapters.pymssql.pool import PymssqlConnectionPool
 from sqlspec.adapters.pymysql.pool import PyMysqlConnectionPool
@@ -32,6 +33,17 @@ POOLS: "dict[str, tuple[type[Any], dict[str, Any]]]" = {
             "port": 50000,
             "username": "user",
             "password": "secret",
+            "autocommit": False,
+        },
+    ),
+    "pg8000": (
+        Pg8000ConnectionPool,
+        {
+            "host": "localhost",
+            "port": 5432,
+            "user": "user",
+            "password": "secret",
+            "database": "db",
             "autocommit": False,
         },
     ),
@@ -60,9 +72,19 @@ class FakeConnection:
         self.closed = False
         self.in_transaction = False
         self.rollbacks = 0
+        self._usock: object | None = object()
+
+    @property
+    def autocommit(self) -> bool:
+        return self.autocommit_state
+
+    @property
+    def _in_transaction(self) -> bool:
+        return self.in_transaction
 
     def close(self) -> None:
         self.closed = True
+        self._usock = None
 
     def rollback(self) -> None:
         if self.closed:

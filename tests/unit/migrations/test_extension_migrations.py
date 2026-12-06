@@ -343,6 +343,7 @@ def test_validate_builtin_reconcile_adapter_supported_matrix() -> None:
         "asyncpg",
         "psycopg",
         "psqlpy",
+        "pg8000",
         "cockroach_asyncpg",
         "cockroach_psycopg",
         "aiomysql",
