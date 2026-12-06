@@ -74,7 +74,7 @@ class BigQueryEventQueueStore(BaseEventQueueStore[BigQueryConfig]):
             self.settings.get("partition_expiration_days"), "partition_expiration_days"
         )
         self._require_partition_filter = bool(self.settings.get("require_partition_filter", False))
-        dataset_id = _resolve_events_dataset_id(config)
+        dataset_id = resolve_dataset_id(config)
         if dataset_id and "." not in self._table_name:
             self._table_name = f"{dataset_id}.{self._table_name}"
 
@@ -152,7 +152,3 @@ class BigQueryEventQueueStore(BaseEventQueueStore[BigQueryConfig]):
 
     def _schema_target(self) -> SchemaTarget:
         return _bigquery_additive_target(super()._schema_target())
-
-
-def _resolve_events_dataset_id(config: BigQueryConfig) -> "str | None":
-    return resolve_dataset_id(config)
