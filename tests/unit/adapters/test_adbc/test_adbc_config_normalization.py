@@ -192,8 +192,10 @@ def test_adbc_disabled_pool_methods_preserve_borrowed_connection() -> None:
     "invalid",
     [
         "driver",
+        "gizmosql_driver",
         "autocommit",
         "native_autocommit",
+        "unknown_pool_key",
         "injected",
         "hook",
         "size_zero",
@@ -208,11 +210,15 @@ def test_adbc_pool_rejects_unsupported_settings_before_native_io(monkeypatch: py
     monkeypatch.setattr(import_module("adbc_driver_postgresql.dbapi"), "connect", create)
     options: dict[str, Any] = {"connection_config": {"driver_name": "postgres"}, "pool_config": {}}
     if invalid == "driver":
-        options["connection_config"]["driver_name"] = "sqlite"
+        options["connection_config"]["driver_name"] = "bigquery"
+    elif invalid == "gizmosql_driver":
+        options["connection_config"] = {"driver": "gizmosql", "uri": "gizmosql://localhost:31337"}
     elif invalid == "autocommit":
         options["connection_config"]["autocommit"] = True
     elif invalid == "native_autocommit":
         options["connection_config"]["conn_kwargs"] = {"adbc.connection.autocommit": "true"}
+    elif invalid == "unknown_pool_key":
+        options["pool_config"]["reset_mode"] = "rollback"
     elif invalid == "injected":
         options["connection_instance"] = MagicMock()
     elif invalid == "hook":
@@ -482,9 +488,303 @@ def test_adbc_pool_derive_preserves_settings_and_validates_overrides() -> None:
     assert derived.provide_pool() is not config.provide_pool()
     assert derived.derive_pool(pool_config=None).provide_pool() is None
     with pytest.raises(ImproperConfigurationError, match="PostgreSQL"):
-        config.derive_pool(connection_config_overrides={"driver_name": "sqlite"})
+        config.derive_pool(connection_config_overrides={"driver_name": "bigquery"})
     derived.close_pool()
     config.close_pool()
+
+
+@pytest.mark.parametrize(
+    "connection_config",
+    [
+        {"driver_name": "snowflake", "account": "acme"},
+        {"driver": "snowflake", "account": "acme"},
+        {"driver_name": "sf", "account": "acme"},
+        {"uri": "snowflake://user:pass@acme/db/schema"},
+        {"driver_name": "adbc_driver_snowflake.dbapi.connect", "account": "acme"},
+    ],
+)
+def test_adbc_snowflake_pool_reuses_clones_and_skips_postgres_discard(
+    monkeypatch: pytest.MonkeyPatch, connection_config: dict[str, Any]
+) -> None:
+    """Snowflake ADBC pooling reuses clones lazily with rollback-only reset across all driver forms."""
+    seed, lease, standalone = MagicMock(), MagicMock(), MagicMock()
+    seed.adbc_clone.return_value = lease
+    create = MagicMock(side_effect=[seed, standalone])
+    monkeypatch.setattr(import_module("adbc_driver_snowflake.dbapi"), "connect", create)
+    config = AdbcConfig(connection_config=connection_config, pool_config={})
+    pool = config.provide_pool()
+    assert isinstance(pool, AdbcConnectionPool)
+    create.assert_not_called()
+    with config.provide_session() as first:
+        assert first.connection is lease
+    with config.provide_session() as second:
+        assert second.connection is lease
+    with config.provide_connection() as raw_conn:
+        assert raw_conn is lease
+    create.assert_called_once()
+    seed.adbc_clone.assert_called_once_with()
+    assert lease.rollback.call_count == 3
+    lease.cursor.assert_not_called()
+    lease.adbc_connection.set_autocommit.assert_not_called()
+    assert config.create_connection() is standalone
+    standalone.close.assert_not_called()
+    config.close_pool()
+    seed.close.assert_called_once_with()
+    lease.close.assert_called_once_with()
+
+
+def test_adbc_snowflake_pool_allows_explicit_false_native_autocommit() -> None:
+    """Explicit false adbc.connection.autocommit in conn_kwargs remains valid for non-forwarding drivers."""
+    config = AdbcConfig(
+        connection_config={
+            "driver_name": "snowflake",
+            "account": "acme",
+            "conn_kwargs": {"adbc.connection.autocommit": "false"},
+        },
+        pool_config={},
+    )
+    assert isinstance(config.provide_pool(), AdbcConnectionPool)
+    config.close_pool()
+
+
+def test_adbc_snowflake_pool_derive_and_body_error_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Derived Snowflake pools stay independent and failing session bodies evict their clone."""
+    seed, first_lease, second_lease = MagicMock(), MagicMock(), MagicMock()
+    seed.adbc_clone.side_effect = [first_lease, second_lease]
+    monkeypatch.setattr(import_module("adbc_driver_snowflake.dbapi"), "connect", lambda **_kwargs: seed)
+    config = AdbcConfig(
+        connection_config={"driver_name": "snowflake", "account": "acme"}, pool_config={"max_size": 1, "timeout": 0}
+    )
+    derived = config.derive_pool(warehouse="COMPUTE_WH")
+    assert derived.provide_pool() is not config.provide_pool()
+    assert derived.derive_pool(pool_config=None).provide_pool() is None
+    primary = ValueError("snowflake query failed")
+    with pytest.raises(ValueError) as caught, config.provide_session() as session:
+        assert session.connection is first_lease
+        raise primary
+    assert caught.value is primary
+    first_lease.rollback.assert_called_once_with()
+    first_lease.close.assert_called_once_with()
+    with config.provide_session() as next_session:
+        assert next_session.connection is second_lease
+    derived.close_pool()
+    config.close_pool()
+    second_lease.close.assert_called_once_with()
+    seed.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("module_name", "connection_config"),
+    [
+        ("adbc_driver_flightsql.dbapi", {"driver": "flightsql", "uri": "grpc://localhost:31337"}),
+        ("adbc_driver_oracle.dbapi", {"driver": "oracle", "uri": "oracle://scott:tiger@localhost:1521/FREEPDB1"}),
+        ("adbc_driver_db2.dbapi", {"driver": "db2", "uri": "db2://db2inst1:secret@localhost:50000/SAMPLE"}),
+    ],
+)
+def test_adbc_rollback_pool_reuses_clones_across_remote_drivers(
+    monkeypatch: pytest.MonkeyPatch, module_name: str, connection_config: dict[str, Any]
+) -> None:
+    """FlightSQL, Oracle, and Db2 ADBC pooling reuse clones with rollback-only resets."""
+    seed, lease = MagicMock(), MagicMock()
+    seed.adbc_clone.return_value = lease
+    create = MagicMock(return_value=seed)
+    monkeypatch.setattr(import_module(module_name), "connect", create)
+    config = AdbcConfig(connection_config=connection_config, pool_config={})
+    pool = config.provide_pool()
+    assert isinstance(pool, AdbcConnectionPool)
+    create.assert_not_called()
+    with config.provide_session() as first:
+        assert first.connection is lease
+    with config.provide_connection() as raw_conn:
+        assert raw_conn is lease
+    create.assert_called_once()
+    seed.adbc_clone.assert_called_once_with()
+    assert lease.rollback.call_count == 2
+    lease.cursor.assert_not_called()
+    lease.adbc_connection.set_autocommit.assert_not_called()
+    config.close_pool()
+    seed.close.assert_called_once_with()
+    lease.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("connection_config", "distribution", "bad_version", "expected_floor"),
+    [
+        ({"driver": "snowflake", "account": "acme"}, "adbc-driver-snowflake", "1.10.0", r"1\.11\.0"),
+        ({"driver": "snowflake", "account": "acme"}, "adbc-driver-snowflake", "1.11.0rc1", r"1\.11\.0"),
+        ({"driver": "snowflake", "account": "acme"}, "adbc-driver-snowflake", "1.11.0.dev0", r"1\.11\.0"),
+        ({"driver": "snowflake", "account": "acme"}, "adbc-driver-snowflake", None, r"1\.11\.0"),
+        (
+            {"driver": "sqlite", "uri": "file:test_ver?mode=memory&cache=shared"},
+            "adbc-driver-sqlite",
+            "1.11.0",
+            r"1\.12\.0",
+        ),
+        ({"driver": "duckdb", "path": ":memory:"}, "duckdb", "0.10.3", r"1\.0\.0"),
+        ({"driver": "flightsql", "uri": "grpc://localhost:31337"}, "adbc-driver-flightsql", "1.11.0", r"1\.12\.0"),
+        ({"driver": "oracle", "uri": "oracle://u:p@localhost:1521/s"}, "adbc-driver-oracle", "0.9.0", r"1\.0\.0"),
+        ({"driver": "db2", "uri": "db2://u:p@localhost:50000/s"}, "adbc-driver-db2", "0.2.9", r"0\.3\.0"),
+    ],
+)
+def test_adbc_pool_enforces_per_driver_version_floors(
+    monkeypatch: pytest.MonkeyPatch,
+    connection_config: dict[str, Any],
+    distribution: str,
+    bad_version: str | None,
+    expected_floor: str,
+) -> None:
+    """Each pooled ADBC driver enforces its minimum supported package version when pooling is enabled."""
+    original_version = importlib.metadata.version
+
+    def version(name: str) -> str:
+        if name != distribution:
+            return original_version(name)
+        if bad_version is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return bad_version
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    assert AdbcConfig(connection_config=connection_config).create_pool() is None
+    with pytest.raises(ImproperConfigurationError, match=expected_floor):
+        AdbcConfig(connection_config=connection_config, pool_config={})
+
+
+@pytest.mark.parametrize(
+    "connection_config",
+    [
+        {"driver": "sqlite"},
+        {"driver": "sqlite", "uri": ""},
+        {"driver": "sqlite", "uri": ":memory:"},
+        {"driver": "sqlite", "uri": "sqlite://:memory:"},
+        {"driver": "sqlite", "uri": "file:"},
+        {"driver": "sqlite", "uri": "file:?cache=shared"},
+        {"driver": "sqlite", "uri": "file::memory:"},
+        {"driver": "sqlite", "uri": "file:ephemeral?mode=memory"},
+        {"driver": "sqlite", "uri": "file:cache=shared?mode=memory"},
+        {"driver": "sqlite", "uri": "file:mem?mode=memory&notcache=shared"},
+        {"driver": "sqlite", "uri": "file:mem?mode=memory#cache=shared"},
+        {"driver": "sqlite", "uri": "file:mem?mode=memory&cache=shared&cache=private"},
+        {"driver": "sqlite", "uri": "file:mem?mode=memory&CACHE=SHARED"},
+    ],
+)
+def test_adbc_sqlite_pool_rejects_unshared_in_memory_databases(connection_config: dict[str, Any]) -> None:
+    """SQLite ADBC pooling fails closed for private per-connection in-memory databases."""
+    with pytest.raises(ImproperConfigurationError, match="cache=shared"):
+        AdbcConfig(connection_config=connection_config, pool_config={})
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "/tmp/mode=memory/app.db",
+        "file:/tmp/app.db",
+        "file::memory:?cache=shared",
+        "file:shared_mem?mode=memory&cache=shared",
+    ],
+)
+def test_adbc_sqlite_pool_accepts_file_and_shared_cache_uris(uri: str) -> None:
+    """SQLite ADBC pooling accepts file paths (including literal 'mode=memory' directories) and valid shared-cache URIs."""
+    config = AdbcConfig(connection_config={"driver": "sqlite", "uri": uri}, pool_config={})
+    assert isinstance(config.provide_pool(), AdbcConnectionPool)
+    config.close_pool()
+
+
+@pytest.mark.parametrize(
+    "connection_config",
+    [
+        {"driver": "snowflake", "account": "acme", "conn_kwargs": {"adbc.snowflake.sql.db": "ANALYTICS"}},
+        {"driver": "flightsql", "uri": "grpc://localhost:31337", "conn_kwargs": {"x": "1"}},
+        {"driver": "oracle", "uri": "oracle://u:p@localhost:1521/s", "conn_kwargs": {"x": "1"}},
+        {"driver": "db2", "uri": "db2://u:p@localhost:50000/s", "conn_kwargs": {"x": "1"}},
+        {"driver": "duckdb", "path": ":memory:", "conn_kwargs": {"x": "1"}},
+        {"driver": "sqlite", "uri": "file:shared_kw?mode=memory&cache=shared", "conn_kwargs": {"x": "1"}},
+    ],
+)
+def test_adbc_non_forwarding_drivers_reject_custom_conn_kwargs_when_pooled(connection_config: dict[str, Any]) -> None:
+    """Drivers whose dbapi.connect does not retain conn_kwargs reject custom conn_kwargs when pooled."""
+    with pytest.raises(ImproperConfigurationError, match="custom conn_kwargs"):
+        AdbcConfig(connection_config=connection_config, pool_config={})
+
+
+@pytest.mark.parametrize("uri_kind", ["file", "shared_memory"])
+def test_adbc_sqlite_live_clone_pool_shares_state_and_rolls_back(tmp_path: Any, uri_kind: str) -> None:
+    """Real adbc-driver-sqlite clone pooling shares committed state and rolls back uncommitted work."""
+    uri = (
+        str(tmp_path / "pooled.db") if uri_kind == "file" else "file:sqlspec_adbc_sqlite_pool?mode=memory&cache=shared"
+    )
+    config = AdbcConfig(connection_config={"driver": "sqlite", "uri": uri}, pool_config={"max_size": 2, "timeout": 5.0})
+    try:
+        with config.provide_session() as s1:
+            s1.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+            s1.execute("INSERT INTO items (id, label) VALUES (:id, :label)", {"id": 1, "label": "committed"})
+            s1.commit()
+        with config.provide_session() as s2:
+            s2.execute("INSERT INTO items (id, label) VALUES (:id, :label)", {"id": 2, "label": "uncommitted"})
+        with config.provide_session() as s3:
+            rows = s3.select("SELECT id, label FROM items ORDER BY id")
+        assert rows == [{"id": 1, "label": "committed"}]
+    finally:
+        config.close_pool()
+
+
+def test_adbc_duckdb_live_clone_pool_shares_memory_and_resets_profiling() -> None:
+    """Real DuckDB ADBC clone pooling shares :memory: state, rolls back, and disables profiling on release."""
+    config = AdbcConfig(
+        connection_config={"driver": "duckdb", "path": ":memory:"},
+        pool_config={"max_size": 1, "timeout": 5.0},
+        driver_features={"enable_statement_profiling": True},
+    )
+    try:
+        with config.provide_session() as s1:
+            s1.execute("CREATE TABLE metrics (id INTEGER, val INTEGER)")
+            s1.execute("INSERT INTO metrics VALUES (:id, :val)", {"id": 1, "val": 10})
+            s1.commit()
+        with config.provide_connection() as raw_conn:
+            cursor = raw_conn.cursor()
+            try:
+                cursor.execute("SELECT current_setting('enable_profiling')")
+                assert cursor.fetchall() == [(None,)]
+            finally:
+                cursor.close()
+        with config.provide_session() as s2:
+            s2.execute("INSERT INTO metrics VALUES (:id, :val)", {"id": 2, "val": 20})
+        with config.provide_session() as s3:
+            rows = s3.select("SELECT id, val FROM metrics ORDER BY id")
+        assert rows == [{"id": 1, "val": 10}]
+    finally:
+        config.close_pool()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("disable failed"), KeyboardInterrupt("disable interrupted")])
+def test_adbc_duckdb_pool_profiling_disable_failure_discards_clone_without_leak(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    """A failing profiling reset evicts the clone and releases its pool slot on both Exception and BaseException."""
+    seed, first_lease, second_lease = MagicMock(), MagicMock(), MagicMock()
+    seed.adbc_clone.side_effect = [first_lease, second_lease]
+    monkeypatch.setattr(import_module("adbc_driver_duckdb.dbapi"), "connect", lambda **_kwargs: seed)
+    monkeypatch.setattr("sqlspec.adapters.adbc.config.configure_adbc_duckdb_profiling", lambda _c, _p: None)
+    monkeypatch.setattr("sqlspec.adapters.adbc.config.disable_adbc_duckdb_profiling", MagicMock(side_effect=failure))
+    config = AdbcConfig(
+        connection_config={"driver": "duckdb", "path": ":memory:"},
+        pool_config={"max_size": 1, "timeout": 0},
+        driver_features={"enable_statement_profiling": True},
+    )
+    try:
+        if isinstance(failure, Exception):
+            with config.provide_session() as session:
+                assert session.connection is first_lease
+        else:
+            with pytest.raises(KeyboardInterrupt) as caught, config.provide_session() as session:
+                assert session.connection is first_lease
+            assert caught.value is failure
+        first_lease.close.assert_called_once_with()
+        with config.provide_connection() as next_conn:
+            assert next_conn is second_lease
+    finally:
+        config.close_pool()
+    second_lease.close.assert_called_once_with()
+    seed.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("primary", [ValueError("hook failed"), KeyboardInterrupt("hook interrupted")])

@@ -48,11 +48,11 @@ def _async_config(oracle_service: OracleService, **events: Any) -> OracleAsyncCo
 
 @pytest.fixture
 async def oracle_aq_async_config(
-    provision_classic_aq: "Callable[..., AbstractContextManager[None]]", oracle_23ai_service: OracleService
+    provision_classic_aq: "Callable[..., AbstractContextManager[None]]", oracle_26ai_service: OracleService
 ) -> "AsyncGenerator[OracleAsyncConfig, None]":
     """Async Oracle config backed by a live aq queue."""
 
-    config = _async_config(oracle_23ai_service)
+    config = _async_config(oracle_26ai_service)
     with provision_classic_aq():
         try:
             yield config
@@ -143,7 +143,7 @@ async def test_oracle_aq_async_metadata(oracle_aq_async_config: OracleAsyncConfi
 
 
 async def test_oracle_aq_async_concurrent_multi_channel(
-    provision_classic_aq: "Callable[..., AbstractContextManager[None]]", oracle_23ai_service: OracleService
+    provision_classic_aq: "Callable[..., AbstractContextManager[None]]", oracle_26ai_service: OracleService
 ) -> None:
     """Concurrent listeners on distinct per-channel queues stay isolated and race-free.
 
@@ -152,7 +152,7 @@ async def test_oracle_aq_async_concurrent_multi_channel(
     while both drain the shared hub connection under an asyncio lock.
     """
 
-    config = _async_config(oracle_23ai_service, aq_queue="SQLSPEC_EVT_{channel}")
+    config = _async_config(oracle_26ai_service, aq_queue="SQLSPEC_EVT_{channel}")
 
     with (
         provision_classic_aq(queue_table="SQLSPEC_EVT_CHANA_T", queue_name="SQLSPEC_EVT_CHANA"),

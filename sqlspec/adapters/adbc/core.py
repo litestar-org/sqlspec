@@ -82,6 +82,7 @@ __all__ = (
     "create_teradata_mapped_exception",
     "detect_dialect",
     "detect_postgres_extensions",
+    "disable_adbc_duckdb_profiling",
     "driver_from_uri",
     "driver_kind_from_driver_name",
     "driver_kind_from_uri",
@@ -1265,6 +1266,20 @@ def configure_adbc_duckdb_profiling(connection: Any, profile_path: Path) -> None
         with contextlib.suppress(Exception):
             cursor.execute("SET profiling_coverage='ALL'")
         cursor.execute(f"SET profiling_output='{escaped_path}'")
+    finally:
+        with contextlib.suppress(Exception):
+            cursor.close()
+
+
+def disable_adbc_duckdb_profiling(connection: Any) -> None:
+    """Disable DuckDB statement profiling before returning a pooled ADBC connection.
+
+    Args:
+        connection: Active ADBC DuckDB connection.
+    """
+    cursor = connection.cursor()
+    try:
+        cursor.execute("PRAGMA disable_profiling")
     finally:
         with contextlib.suppress(Exception):
             cursor.close()

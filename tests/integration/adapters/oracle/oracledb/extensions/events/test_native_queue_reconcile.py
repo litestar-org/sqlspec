@@ -17,16 +17,16 @@ pytestmark = pytest.mark.xdist_group("oracle")
 
 
 @pytest.fixture(scope="module")
-def oracle_native_reconcile_grants(oracle_23ai_service: OracleService) -> None:
+def oracle_native_reconcile_grants(oracle_26ai_service: OracleService) -> None:
     """Grant AQ_ADMINISTRATOR_ROLE and EXECUTE ON DBMS_AQADM to the fixture user via system."""
-    app_user = validate_oracle_identifier(oracle_23ai_service.user, "user")
+    app_user = validate_oracle_identifier(oracle_26ai_service.user, "user")
     admin_config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
             "user": "system",
-            "password": oracle_23ai_service.system_password,
+            "password": oracle_26ai_service.system_password,
         }
     )
     try:
@@ -78,7 +78,7 @@ def _cleanup_native_objects_sync(
 @pytest.mark.parametrize("backend", ["aq", "txeventq"])
 def test_oracle_reconcile_native_queue_round_trip(
     oracle_native_reconcile_grants: None,
-    oracle_23ai_service: OracleService,
+    oracle_26ai_service: OracleService,
     tmp_path: Path,
     backend: Literal["aq", "txeventq"],
 ) -> None:
@@ -91,11 +91,11 @@ def test_oracle_reconcile_native_queue_round_trip(
 
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         },
         migration_config={
             "script_location": str(tmp_path / f"migrations_{backend}"),
@@ -146,7 +146,7 @@ def test_oracle_reconcile_native_queue_round_trip(
 
 
 async def test_oracle_async_reconcile_aq_channels_template_round_trip(
-    oracle_native_reconcile_grants: None, oracle_23ai_service: OracleService, tmp_path: Path
+    oracle_native_reconcile_grants: None, oracle_26ai_service: OracleService, tmp_path: Path
 ) -> None:
     """Async migrate_up() twice provisions templated aq_channels queues and delivers events."""
     _ = oracle_native_reconcile_grants
@@ -158,11 +158,11 @@ async def test_oracle_async_reconcile_aq_channels_template_round_trip(
 
     async_config = OracleAsyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
             "min": 1,
             "max": 4,
         },
@@ -179,11 +179,11 @@ async def test_oracle_async_reconcile_aq_channels_template_round_trip(
     )
     cleanup_config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         }
     )
 

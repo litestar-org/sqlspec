@@ -182,7 +182,7 @@ async def _async_oracle_table_exists(driver: Any, owner: str, table_name: str) -
 
 
 def test_oracledb_sync_migration_default_schema_applies_to_ddl(
-    tmp_path: Path, oracle_23ai_service: OracleService
+    tmp_path: Path, oracle_26ai_service: OracleService
 ) -> None:
     """Oracle sync migrations run unqualified DDL in the configured default schema."""
     schema = _oracle_identifier("OSD")
@@ -192,11 +192,11 @@ def test_oracledb_sync_migration_default_schema_applies_to_ddl(
 
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         },
         migration_config={
             "script_location": str(migration_dir),
@@ -207,7 +207,7 @@ def test_oracledb_sync_migration_default_schema_applies_to_ddl(
     commands = SyncMigrationCommands(config)
 
     try:
-        _create_oracle_schema(oracle_23ai_service, schema)
+        _create_oracle_schema(oracle_26ai_service, schema)
 
         commands.init(str(migration_dir), package=True)
         _write_unqualified_table_migration(migration_dir, table_name)
@@ -217,13 +217,13 @@ def test_oracledb_sync_migration_default_schema_applies_to_ddl(
             assert _sync_oracle_table_exists(driver, schema, table_name)
             assert _sync_oracle_table_exists(driver, schema, version_table)
     finally:
-        _drop_oracle_schema(oracle_23ai_service, schema)
+        _drop_oracle_schema(oracle_26ai_service, schema)
         if config.connection_instance:
             config.close_pool()
 
 
 async def test_oracledb_async_migration_default_schema_applies_to_ddl(
-    tmp_path: Path, oracle_23ai_service: OracleService
+    tmp_path: Path, oracle_26ai_service: OracleService
 ) -> None:
     """Oracle async migrations run unqualified DDL in the configured default schema."""
     schema = _oracle_identifier("OAD")
@@ -233,11 +233,11 @@ async def test_oracledb_async_migration_default_schema_applies_to_ddl(
 
     config = OracleAsyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
             "min": 1,
             "max": 5,
         },
@@ -250,7 +250,7 @@ async def test_oracledb_async_migration_default_schema_applies_to_ddl(
     commands = AsyncMigrationCommands(config)
 
     try:
-        await _async_create_oracle_schema(oracle_23ai_service, schema)
+        await _async_create_oracle_schema(oracle_26ai_service, schema)
 
         await commands.init(str(migration_dir), package=True)
         _write_unqualified_table_migration(migration_dir, table_name)
@@ -260,13 +260,13 @@ async def test_oracledb_async_migration_default_schema_applies_to_ddl(
             assert await _async_oracle_table_exists(driver, schema, table_name)
             assert await _async_oracle_table_exists(driver, schema, version_table)
     finally:
-        await _async_drop_oracle_schema(oracle_23ai_service, schema)
+        await _async_drop_oracle_schema(oracle_26ai_service, schema)
         if config.connection_instance:
             await config.close_pool()
 
 
 def test_oracledb_migration_separable_tracker_and_default_schema(
-    tmp_path: Path, oracle_23ai_service: OracleService
+    tmp_path: Path, oracle_26ai_service: OracleService
 ) -> None:
     """Oracle supports separate schemas for migrated DDL and the tracker table."""
     default_schema = _oracle_identifier("ODS")
@@ -277,11 +277,11 @@ def test_oracledb_migration_separable_tracker_and_default_schema(
 
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         },
         migration_config={
             "script_location": str(migration_dir),
@@ -293,8 +293,8 @@ def test_oracledb_migration_separable_tracker_and_default_schema(
     commands = SyncMigrationCommands(config)
 
     try:
-        _create_oracle_schema(oracle_23ai_service, default_schema)
-        _create_oracle_schema(oracle_23ai_service, tracker_schema)
+        _create_oracle_schema(oracle_26ai_service, default_schema)
+        _create_oracle_schema(oracle_26ai_service, tracker_schema)
 
         commands.init(str(migration_dir), package=True)
         _write_unqualified_table_migration(migration_dir, table_name)
@@ -305,13 +305,13 @@ def test_oracledb_migration_separable_tracker_and_default_schema(
             assert _sync_oracle_table_exists(driver, tracker_schema, version_table)
             assert not _sync_oracle_table_exists(driver, default_schema, version_table)
     finally:
-        _drop_oracle_schema(oracle_23ai_service, default_schema)
-        _drop_oracle_schema(oracle_23ai_service, tracker_schema)
+        _drop_oracle_schema(oracle_26ai_service, default_schema)
+        _drop_oracle_schema(oracle_26ai_service, tracker_schema)
         if config.connection_instance:
             config.close_pool()
 
 
-def test_oracledb_migration_missing_schema_fails_fast(tmp_path: Path, oracle_23ai_service: OracleService) -> None:
+def test_oracledb_migration_missing_schema_fails_fast(tmp_path: Path, oracle_26ai_service: OracleService) -> None:
     """Oracle validates the default schema before creating tracker tables or applying DDL."""
     schema = _oracle_identifier("OMS")
     table_name = _oracle_identifier("OMT")
@@ -320,11 +320,11 @@ def test_oracledb_migration_missing_schema_fails_fast(tmp_path: Path, oracle_23a
 
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         },
         migration_config={
             "script_location": str(migration_dir),
@@ -342,15 +342,15 @@ def test_oracledb_migration_missing_schema_fails_fast(tmp_path: Path, oracle_23a
             commands.upgrade()
 
         with config.provide_session() as driver:
-            assert not _sync_oracle_table_exists(driver, oracle_23ai_service.user.upper(), version_table)
-            assert not _sync_oracle_table_exists(driver, oracle_23ai_service.user.upper(), table_name)
+            assert not _sync_oracle_table_exists(driver, oracle_26ai_service.user.upper(), version_table)
+            assert not _sync_oracle_table_exists(driver, oracle_26ai_service.user.upper(), table_name)
     finally:
         if config.connection_instance:
             config.close_pool()
 
 
 async def test_oracledb_async_schema_migration_from_old_format(
-    tmp_path: Path, oracle_23ai_service: OracleService
+    tmp_path: Path, oracle_26ai_service: OracleService
 ) -> None:
     """Test automatic schema migration from old format (without execution_sequence) to new format.
 
@@ -362,11 +362,11 @@ async def test_oracledb_async_schema_migration_from_old_format(
 
     config = OracleAsyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
             "min": 1,
             "max": 5,
         },
@@ -426,7 +426,7 @@ async def test_oracledb_async_schema_migration_from_old_format(
             await config.close_pool()
 
 
-def test_oracledb_sync_schema_migration_from_old_format(tmp_path: Path, oracle_23ai_service: OracleService) -> None:
+def test_oracledb_sync_schema_migration_from_old_format(tmp_path: Path, oracle_26ai_service: OracleService) -> None:
     """Test automatic schema migration from old format (without execution_sequence) to new format (sync version).
 
     This simulates the scenario where a user has an existing database with the old schema
@@ -437,11 +437,11 @@ def test_oracledb_sync_schema_migration_from_old_format(tmp_path: Path, oracle_2
 
     config = OracleSyncConfig(
         connection_config={
-            "host": oracle_23ai_service.host,
-            "port": oracle_23ai_service.port,
-            "service_name": oracle_23ai_service.service_name,
-            "user": oracle_23ai_service.user,
-            "password": oracle_23ai_service.password,
+            "host": oracle_26ai_service.host,
+            "port": oracle_26ai_service.port,
+            "service_name": oracle_26ai_service.service_name,
+            "user": oracle_26ai_service.user,
+            "password": oracle_26ai_service.password,
         },
         migration_config={"version_table_name": migration_table},
     )
@@ -513,13 +513,13 @@ def _single_session_connection_config(oracle_service: OracleService) -> dict[str
     }
 
 
-def test_oracledb_sync_migration_restores_current_schema(tmp_path: Path, oracle_23ai_service: OracleService) -> None:
+def test_oracledb_sync_migration_restores_current_schema(tmp_path: Path, oracle_26ai_service: OracleService) -> None:
     """After a sync migration, the next session on a one-connection pool reports the login schema."""
     schema = _oracle_identifier("OSR")
     table_name = _oracle_identifier("TBL")
     migration_dir = tmp_path / "migrations"
     config = OracleSyncConfig(
-        connection_config=_single_session_connection_config(oracle_23ai_service),
+        connection_config=_single_session_connection_config(oracle_26ai_service),
         migration_config={
             "script_location": str(migration_dir),
             "version_table_name": _oracle_identifier("OV"),
@@ -529,7 +529,7 @@ def test_oracledb_sync_migration_restores_current_schema(tmp_path: Path, oracle_
     commands = SyncMigrationCommands(config)
 
     try:
-        _create_oracle_schema(oracle_23ai_service, schema)
+        _create_oracle_schema(oracle_26ai_service, schema)
 
         commands.init(str(migration_dir), package=True)
         _write_unqualified_table_migration(migration_dir, table_name)
@@ -537,22 +537,22 @@ def test_oracledb_sync_migration_restores_current_schema(tmp_path: Path, oracle_
 
         with config.provide_session() as driver:
             assert _sync_oracle_table_exists(driver, schema, table_name)
-            assert driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_23ai_service.user.upper()
+            assert driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_26ai_service.user.upper()
     finally:
-        _drop_oracle_schema(oracle_23ai_service, schema)
+        _drop_oracle_schema(oracle_26ai_service, schema)
         if config.connection_instance:
             config.close_pool()
 
 
 async def test_oracledb_async_migration_restores_current_schema(
-    tmp_path: Path, oracle_23ai_service: OracleService
+    tmp_path: Path, oracle_26ai_service: OracleService
 ) -> None:
     """After an async migration, the next session on a one-connection pool reports the login schema."""
     schema = _oracle_identifier("OAR")
     table_name = _oracle_identifier("TBL")
     migration_dir = tmp_path / "migrations"
     config = OracleAsyncConfig(
-        connection_config=_single_session_connection_config(oracle_23ai_service),
+        connection_config=_single_session_connection_config(oracle_26ai_service),
         migration_config={
             "script_location": str(migration_dir),
             "version_table_name": _oracle_identifier("OV"),
@@ -562,7 +562,7 @@ async def test_oracledb_async_migration_restores_current_schema(
     commands = AsyncMigrationCommands(config)
 
     try:
-        await _async_create_oracle_schema(oracle_23ai_service, schema)
+        await _async_create_oracle_schema(oracle_26ai_service, schema)
 
         await commands.init(str(migration_dir), package=True)
         _write_unqualified_table_migration(migration_dir, table_name)
@@ -570,22 +570,22 @@ async def test_oracledb_async_migration_restores_current_schema(
 
         async with config.provide_session() as driver:
             assert await _async_oracle_table_exists(driver, schema, table_name)
-            assert await driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_23ai_service.user.upper()
+            assert await driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_26ai_service.user.upper()
     finally:
-        await _async_drop_oracle_schema(oracle_23ai_service, schema)
+        await _async_drop_oracle_schema(oracle_26ai_service, schema)
         if config.connection_instance:
             await config.close_pool()
 
 
 def test_oracledb_sync_failed_migration_restores_current_schema(
-    tmp_path: Path, oracle_23ai_service: OracleService, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, oracle_26ai_service: OracleService, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """After a failed sync migration, the next session on a one-connection pool reports the login schema."""
     schema = _oracle_identifier("OSF")
     table_name = _oracle_identifier("TBL")
     migration_dir = tmp_path / "migrations"
     config = OracleSyncConfig(
-        connection_config=_single_session_connection_config(oracle_23ai_service),
+        connection_config=_single_session_connection_config(oracle_26ai_service),
         migration_config={
             "script_location": str(migration_dir),
             "version_table_name": _oracle_identifier("OV"),
@@ -595,7 +595,7 @@ def test_oracledb_sync_failed_migration_restores_current_schema(
     commands = SyncMigrationCommands(config)
 
     try:
-        _create_oracle_schema(oracle_23ai_service, schema)
+        _create_oracle_schema(oracle_26ai_service, schema)
 
         commands.init(str(migration_dir), package=True)
         _write_failing_migration(migration_dir, table_name)
@@ -606,22 +606,22 @@ def test_oracledb_sync_failed_migration_restores_current_schema(
         assert "ORA-00942" in capsys.readouterr().out
         with config.provide_session() as driver:
             assert _sync_oracle_table_exists(driver, schema, table_name)
-            assert driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_23ai_service.user.upper()
+            assert driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_26ai_service.user.upper()
     finally:
-        _drop_oracle_schema(oracle_23ai_service, schema)
+        _drop_oracle_schema(oracle_26ai_service, schema)
         if config.connection_instance:
             config.close_pool()
 
 
 async def test_oracledb_async_failed_migration_restores_current_schema(
-    tmp_path: Path, oracle_23ai_service: OracleService, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, oracle_26ai_service: OracleService, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """After a failed async migration, the next session on a one-connection pool reports the login schema."""
     schema = _oracle_identifier("OAF")
     table_name = _oracle_identifier("TBL")
     migration_dir = tmp_path / "migrations"
     config = OracleAsyncConfig(
-        connection_config=_single_session_connection_config(oracle_23ai_service),
+        connection_config=_single_session_connection_config(oracle_26ai_service),
         migration_config={
             "script_location": str(migration_dir),
             "version_table_name": _oracle_identifier("OV"),
@@ -631,7 +631,7 @@ async def test_oracledb_async_failed_migration_restores_current_schema(
     commands = AsyncMigrationCommands(config)
 
     try:
-        await _async_create_oracle_schema(oracle_23ai_service, schema)
+        await _async_create_oracle_schema(oracle_26ai_service, schema)
 
         await commands.init(str(migration_dir), package=True)
         _write_failing_migration(migration_dir, table_name)
@@ -642,8 +642,8 @@ async def test_oracledb_async_failed_migration_restores_current_schema(
         assert "ORA-00942" in capsys.readouterr().out
         async with config.provide_session() as driver:
             assert await _async_oracle_table_exists(driver, schema, table_name)
-            assert await driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_23ai_service.user.upper()
+            assert await driver.select_value(_CURRENT_SCHEMA_SQL) == oracle_26ai_service.user.upper()
     finally:
-        await _async_drop_oracle_schema(oracle_23ai_service, schema)
+        await _async_drop_oracle_schema(oracle_26ai_service, schema)
         if config.connection_instance:
             await config.close_pool()

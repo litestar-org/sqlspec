@@ -9,7 +9,6 @@ import pytest
 
 from sqlspec.storage.registry import StorageRegistry
 from sqlspec.utils.module_loader import import_optional, import_optional_attr
-from tests.integration.fixtures.cloud_storage import floci_gcs_obstore_kwargs
 
 if TYPE_CHECKING:
     from google.cloud.spanner_v1.database import Database
@@ -73,10 +72,7 @@ async def test_spanner_adk_artifact_service_gcs_round_trip(
 
     registry = StorageRegistry()
     registry.register_alias(
-        "test-gcs-artifacts",
-        f"gs://{floci_gcs_bucket_name}",
-        backend="obstore",
-        **floci_gcs_obstore_kwargs(floci_gcp_service),
+        "test-gcs-artifacts", f"gs://{floci_gcs_bucket_name}", backend="obstore", **floci_gcp_service.obstore_kwargs
     )
     service = SQLSpecArtifactService(store, "test-gcs-artifacts", registry=registry)
 

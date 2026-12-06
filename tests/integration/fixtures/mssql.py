@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from pytest_databases.docker.mssql import MSSQLService, exec_sqlcmd
+from pytest_databases.docker.mssql import MSSQLService
 
 from sqlspec.utils.module_loader import import_optional_attr
 
@@ -50,28 +50,7 @@ _STORE_EXTENSION_CONFIG: dict[str, Any] = {"litestar": {"session_table": _STORE_
 
 def ensure_mssql_migration_login(mssql_service: MSSQLService) -> None:
     """Ensure SQL Server migration login and database user exist with db_owner membership."""
-    sql = f"""
-    IF NOT EXISTS (SELECT * FROM sys.server_principals WHERE name = '{MSSQL_MIGRATION_LOGIN}')
-    BEGIN
-        CREATE LOGIN [{MSSQL_MIGRATION_LOGIN}] WITH PASSWORD = '{MSSQL_MIGRATION_PASSWORD}', CHECK_POLICY = OFF;
-    END
-    IF NOT EXISTS (SELECT * FROM sys.database_principals WHERE name = '{MSSQL_MIGRATION_LOGIN}')
-    BEGIN
-        CREATE USER [{MSSQL_MIGRATION_LOGIN}] FOR LOGIN [{MSSQL_MIGRATION_LOGIN}];
-        ALTER ROLE [db_owner] ADD MEMBER [{MSSQL_MIGRATION_LOGIN}];
-    END
-    """
-    exit_code, output = exec_sqlcmd(
-        mssql_service.container,
-        sql,
-        database=mssql_service.database,
-        user=mssql_service.user,
-        password=mssql_service.password,
-    )
-    if exit_code != 0:
-        decoded_output = output.decode("utf-8", errors="replace")
-        msg = f"Failed to provision SQL Server migration login {MSSQL_MIGRATION_LOGIN!r}: {decoded_output}"
-        raise RuntimeError(msg)
+    mssql_service.ensure_login(MSSQL_MIGRATION_LOGIN, MSSQL_MIGRATION_PASSWORD)
 
 
 @pytest.fixture(scope="session")

@@ -16,8 +16,6 @@ from sqlspec.storage.registry import StorageRegistry
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED, PYARROW_INSTALLED
 from sqlspec.utils.module_loader import import_optional, import_optional_attr
 from sqlspec.utils.type_guards import supports_direct_stream_write
-from tests.fixtures.rustfs import rustfs_fsspec_kwargs, rustfs_obstore_kwargs
-from tests.integration.fixtures.cloud_storage import floci_gcs_obstore_kwargs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -106,7 +104,7 @@ async def test_async_stream_read_fsspec(test_file: "Path") -> None:
 async def test_rustfs_s3_fsspec_streaming(rustfs_service: "RustfsService", rustfs_bucket_name: str) -> None:
     """Verify sync and async chunked streaming against RustFS S3 via FSSpecBackend."""
     pytest.importorskip("s3fs")
-    backend = FSSpecBackend(f"s3://{rustfs_bucket_name}", **rustfs_fsspec_kwargs(rustfs_service))
+    backend = FSSpecBackend(f"s3://{rustfs_bucket_name}", **rustfs_service.fsspec_kwargs)
     await _assert_backend_streaming_and_arrow(backend, "streaming/rustfs_fsspec")
 
 
@@ -125,7 +123,7 @@ async def test_rustfs_s3_fsspec_direct_stream_abort_and_create_only(
         return orig_discard(self_file)
 
     monkeypatch.setattr(s3fs_core.S3File, "discard", _probed_discard)
-    backend = FSSpecBackend(f"s3://{rustfs_bucket_name}", **rustfs_fsspec_kwargs(rustfs_service))
+    backend = FSSpecBackend(f"s3://{rustfs_bucket_name}", **rustfs_service.fsspec_kwargs)
     await _assert_fsspec_direct_streaming(backend, "streaming/rustfs_fsspec_direct", abort_probe)
 
 
@@ -133,12 +131,12 @@ async def test_rustfs_s3_fsspec_direct_stream_abort_and_create_only(
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
 async def test_rustfs_s3_obstore_streaming(rustfs_service: "RustfsService", rustfs_bucket_name: str) -> None:
     """Verify sync and async chunked streaming against RustFS S3 via ObStoreBackend."""
-    backend = ObStoreBackend(f"s3://{rustfs_bucket_name}", **rustfs_obstore_kwargs(rustfs_service))
+    backend = ObStoreBackend(f"s3://{rustfs_bucket_name}", **rustfs_service.obstore_kwargs)
     await _assert_backend_streaming_and_arrow(backend, "streaming/rustfs_obstore")
 
     registry = StorageRegistry()
     registry.register_alias(
-        "rustfs-s3-stream", f"s3://{rustfs_bucket_name}", backend="obstore", **rustfs_obstore_kwargs(rustfs_service)
+        "rustfs-s3-stream", f"s3://{rustfs_bucket_name}", backend="obstore", **rustfs_service.obstore_kwargs
     )
     await _assert_pipeline_direct_arrow_streaming(
         registry,
@@ -156,7 +154,7 @@ async def test_rustfs_s3_obstore_create_only_stream(
 ) -> None:
     """Verify ObStoreBackend staged create-only streaming with copy_if_not_exists and buffered fallback without it."""
     monkeypatch.delenv("AWS_COPY_IF_NOT_EXISTS", raising=False)
-    plain_backend = ObStoreBackend(f"s3://{rustfs_bucket_name}", **rustfs_obstore_kwargs(rustfs_service))
+    plain_backend = ObStoreBackend(f"s3://{rustfs_bucket_name}", **rustfs_service.obstore_kwargs)
     assert plain_backend.supports_direct_arrow_write("parquet", overwrite=False) is False
     if PYARROW_INSTALLED and pyarrow is not None:
         tbl = pyarrow.table({"id": [1, 2]})
@@ -166,7 +164,7 @@ async def test_rustfs_s3_obstore_create_only_stream(
             plain_backend.write_arrow_sync(plain_key, tbl, overwrite=False)
 
     staged_backend = ObStoreBackend(
-        f"s3://{rustfs_bucket_name}", copy_if_not_exists="multipart", **rustfs_obstore_kwargs(rustfs_service)
+        f"s3://{rustfs_bucket_name}", copy_if_not_exists="multipart", **rustfs_service.obstore_kwargs
     )
     await _assert_obstore_create_only_stream(staged_backend, "streaming/rustfs_obstore_staged_once")
 
@@ -185,14 +183,7 @@ async def test_floci_aws_s3_obstore_create_only_stream(
     assert cast("ObStoreBackend", floci_aws_s3_obstore).supports_direct_arrow_write("parquet", overwrite=False) is False
 
     staged_floci_aws = ObStoreBackend(
-        f"s3://{floci_aws_s3_bucket_name}",
-        aws_endpoint=floci_aws_service.endpoint_url,
-        aws_access_key_id=floci_aws_service.access_key,
-        aws_secret_access_key=floci_aws_service.secret_key,
-        aws_region=floci_aws_service.region,
-        aws_virtual_hosted_style_request=False,
-        copy_if_not_exists="multipart",
-        client_options={"allow_http": True},
+        f"s3://{floci_aws_s3_bucket_name}", copy_if_not_exists="multipart", **floci_aws_service.obstore_kwargs
     )
     await _assert_obstore_create_only_stream(staged_floci_aws, "streaming/floci_aws_obstore_staged_once")
 
@@ -206,10 +197,7 @@ async def test_floci_gcs_obstore_streaming_and_pipeline(
 
     registry = StorageRegistry()
     registry.register_alias(
-        "floci-gcs-stream",
-        f"gs://{floci_gcs_bucket_name}",
-        backend="obstore",
-        **floci_gcs_obstore_kwargs(floci_gcp_service),
+        "floci-gcs-stream", f"gs://{floci_gcs_bucket_name}", backend="obstore", **floci_gcp_service.obstore_kwargs
     )
     object_path = "streaming/pipeline_gcs.bin"
     floci_gcs_obstore.write_bytes_sync(object_path, STREAM_PAYLOAD)

@@ -75,7 +75,7 @@ def test_cockroach_concurrent_upgrades_apply_once(tmp_path: Path, cockroachdb_se
     assert [row["version_num"] for row in rows] == ["0001"]
 
 
-def test_oracle_concurrent_upgrades_apply_once(tmp_path: Path, oracle_23ai_service: OracleService) -> None:
+def test_oracle_concurrent_upgrades_apply_once(tmp_path: Path, oracle_26ai_service: OracleService) -> None:
     suffix = uuid4().hex[:8]
     table, version_table = f"LEASE_ITEMS_{suffix}", f"lease_versions_{suffix}"
     migrations_dir = _write_migration(tmp_path, table)
@@ -83,11 +83,11 @@ def test_oracle_concurrent_upgrades_apply_once(tmp_path: Path, oracle_23ai_servi
     def make_config(migration_config: dict[str, Any]) -> OracleSyncConfig:
         return OracleSyncConfig(
             connection_config={
-                "host": oracle_23ai_service.host,
-                "port": oracle_23ai_service.port,
-                "service_name": oracle_23ai_service.service_name,
-                "user": oracle_23ai_service.user,
-                "password": oracle_23ai_service.password,
+                "host": oracle_26ai_service.host,
+                "port": oracle_26ai_service.port,
+                "service_name": oracle_26ai_service.service_name,
+                "user": oracle_26ai_service.user,
+                "password": oracle_26ai_service.password,
             },
             migration_config=migration_config,
         )

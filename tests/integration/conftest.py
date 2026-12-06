@@ -4,6 +4,7 @@ import pkgutil
 from typing import TYPE_CHECKING
 
 import pytest
+from pytest_databases import register_plugins
 
 import tests.integration.fixtures as fixtures_pkg
 from tests.fixtures.modules import module_is_available
@@ -28,6 +29,7 @@ _DATABASE_PLUGINS: tuple[str, ...] = (
     "pytest_databases.docker.spanner",
     "pytest_databases.docker.sqlanywhere",
     "pytest_databases.docker.sybase",
+    "pytest_databases.docker.teradata",
 )
 
 _NON_PLUGIN_FIXTURE_MODULES: frozenset[str] = frozenset({"cleanup"})
@@ -61,9 +63,7 @@ _FIXTURE_DRIVER_REQUIREMENTS: dict[str, tuple[tuple[str, ...], ...]] = {
 
 def pytest_configure(config: pytest.Config) -> None:
     """Import integration fixture plugins whose backing driver packages are installed."""
-    for plugin in _DATABASE_PLUGINS:
-        if not config.pluginmanager.has_plugin(plugin):
-            config.pluginmanager.import_plugin(plugin)
+    register_plugins(config, *_DATABASE_PLUGINS)
     ordered_modules = sorted(
         pkgutil.iter_modules(fixtures_pkg.__path__), key=lambda item: (item.name == "adapter_cases", item.name)
     )

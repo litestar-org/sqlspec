@@ -77,7 +77,7 @@ def classic_aq_queue(
 
 @pytest.fixture
 def provision_classic_aq(
-    oracle_aq_privileges: None, oracle_23ai_service: OracleService
+    oracle_aq_privileges: None, oracle_26ai_service: OracleService
 ) -> "Callable[..., contextlib.AbstractContextManager[None]]":
     """Return a factory that provisions a classic AQ queue (privileges guaranteed)."""
 
@@ -85,7 +85,7 @@ def provision_classic_aq(
         *, queue_table: str = DEFAULT_QUEUE_TABLE, queue_name: str = DEFAULT_QUEUE_NAME, payload_type: str = "JSON"
     ) -> "contextlib.AbstractContextManager[None]":
         return classic_aq_queue(
-            oracle_23ai_service, queue_table=queue_table, queue_name=queue_name, payload_type=payload_type
+            oracle_26ai_service, queue_table=queue_table, queue_name=queue_name, payload_type=payload_type
         )
 
     return _factory
@@ -136,13 +136,13 @@ def transactional_event_queue(
 
 @pytest.fixture
 def provision_txeventq(
-    oracle_aq_privileges: None, oracle_23ai_service: OracleService
+    oracle_aq_privileges: None, oracle_26ai_service: OracleService
 ) -> "Callable[..., contextlib.AbstractContextManager[None]]":
     """Return a factory that provisions a Transactional Event Queue (privileges guaranteed)."""
 
     def _factory(
         *, queue_name: str = DEFAULT_TXEVENTQ_NAME, payload_type: str = "JSON"
     ) -> "contextlib.AbstractContextManager[None]":
-        return transactional_event_queue(oracle_23ai_service, queue_name=queue_name, payload_type=payload_type)
+        return transactional_event_queue(oracle_26ai_service, queue_name=queue_name, payload_type=payload_type)
 
     return _factory
