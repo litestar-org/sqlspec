@@ -602,10 +602,12 @@ def test_ddl_and_sequence_queries_use_upfront_ctes_and_left_joins() -> None:
     mssql_indexes = loader.get_domain_query_text("mssql", "ddl", "index_inputs_by_table") or ""
     mssql_tables = loader.get_domain_query_text("mssql", "ddl", "table_inputs_by_table") or ""
 
-    for query_text in (duck_by_object, duck_by_schema, pg_ddl, pg_sequences, mssql_indexes, mssql_tables):
+    for query_text in (duck_by_object, duck_by_schema, pg_ddl, pg_sequences, mssql_tables):
         assert "WITH " in query_text
         assert "LEFT JOIN " in query_text
         assert "EXISTS (" not in query_text
+    assert "FOR XML PATH('')" in mssql_indexes
+    assert "EXISTS (" not in mssql_indexes
 
 
 def test_sqlite_schema_ddl_synthesis_replays_multi_column_fks_in_memory() -> None:
