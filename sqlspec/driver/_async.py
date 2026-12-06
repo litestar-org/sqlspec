@@ -452,7 +452,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             SQLResult if the special operation was handled and completed,
             None if standard execution should proceed
         """
-        _ = (cursor, statement)
         return None
 
     def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
@@ -628,7 +627,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                     cached = self._stmt_cache.get(statement)
                     if cached is not None:
                         return await self._execute_cache_hit(statement, fast_params, cached)
-        return await self._execute(statement, parameters, statement_config, kwargs)
+        sql_statement = self.prepare_statement(
+            statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
+        )
+        return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 
     async def execute_many(
         self,
@@ -643,7 +645,17 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         Parameters passed will be used as the batch execution sequence.
         """
-        return await self._execute_many(statement, parameters, filters, statement_config, kwargs)
+        config = statement_config or self.statement_config
+        if isinstance(statement, str) and not filters and not kwargs:
+            sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
+        elif isinstance(statement, SQL):
+            statement_seed = statement.raw_expression or statement.raw_sql
+            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
+        else:
+            base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
+            statement_seed = base_statement.raw_expression or base_statement.raw_sql
+            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
+        return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 
     async def execute_script(
         self,
@@ -654,7 +666,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         **kwargs: Any,
     ) -> "SQLResult":
         """Execute a multi-statement SQL script."""
-        return await self._execute_script(statement, parameters, statement_config, kwargs)
+        config = statement_config or self.statement_config
+        sql_statement = self.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
+        return await self.dispatch_statement_execution(statement=sql_statement.as_script(), connection=self.connection)
 
     @overload
     async def select(
@@ -1445,7 +1459,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
 
     def dispatch_select_stream(self, statement: "SQL", chunk_size: int) -> "AsyncRowStream[dict[str, Any]] | None":
         """Adapter hook returning a native row stream, or None when unsupported."""
-        _ = (statement, chunk_size)
         return None
 
     async def execute_stack(
@@ -1490,13 +1503,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                             adapter=type(self).__name__,
                             mode="continue-on-error" if continue_on_error else "fail-fast",
                         )
-
-                        if started_transaction and not continue_on_error:
-                            try:
-                                await self.rollback()
-                            except Exception as rollback_error:  # pragma: no cover
-                                logger.debug("Rollback after stack failure failed: %s", rollback_error)
-                            started_transaction = False
 
                         if continue_on_error:
                             if not caller_in_transaction:
@@ -1601,21 +1607,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         Raises:
             NotImplementedError: If not implemented.
         """
-        _ = (
-            table,
-            source,
-            partitioner,
-            overwrite,
-            telemetry,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         self._raise_storage_not_implemented("load_from_arrow")
 
     async def load_from_storage(
@@ -2006,49 +1997,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             runner=self._execute_cached_statement,
             statement=statement,
         )
-
-    async def _execute(
-        self,
-        statement: "SQL | Statement | QueryBuilder",
-        parameters: "tuple[StatementParameters | StatementFilter, ...]",
-        statement_config: "StatementConfig | None",
-        kwargs: "dict[str, Any]",
-    ) -> "SQLResult":
-        sql_statement = self.prepare_statement(
-            statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
-        )
-        return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
-
-    async def _execute_many(
-        self,
-        statement: "SQL | Statement | QueryBuilder",
-        parameters: "Sequence[StatementParameters]",
-        filters: "tuple[StatementParameters | StatementFilter, ...]",
-        statement_config: "StatementConfig | None",
-        kwargs: "dict[str, Any]",
-    ) -> "SQLResult":
-        config = statement_config or self.statement_config
-        if isinstance(statement, str) and not filters and not kwargs:
-            sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
-        elif isinstance(statement, SQL):
-            statement_seed = statement.raw_expression or statement.raw_sql
-            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
-        else:
-            base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
-            statement_seed = base_statement.raw_expression or base_statement.raw_sql
-            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
-        return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
-
-    async def _execute_script(
-        self,
-        statement: "str | SQL",
-        parameters: "tuple[StatementParameters | StatementFilter, ...]",
-        statement_config: "StatementConfig | None",
-        kwargs: "dict[str, Any]",
-    ) -> "SQLResult":
-        config = statement_config or self.statement_config
-        sql_statement = self.prepare_statement(statement, parameters, statement_config=config, kwargs=kwargs)
-        return await self.dispatch_statement_execution(statement=sql_statement.as_script(), connection=self.connection)
 
     def _connection_in_transaction(self) -> bool:
         """Check if the connection is inside a transaction.

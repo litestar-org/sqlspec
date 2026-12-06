@@ -422,7 +422,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             SQLResult if the special operation was handled and completed,
             None if standard execution should proceed
         """
-        _ = (cursor, statement)
         return None
 
     def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
@@ -1423,7 +1422,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
     def dispatch_select_stream(self, statement: "SQL", chunk_size: int) -> "SyncRowStream[dict[str, Any]] | None":
         """Adapter hook returning a native row stream, or None when unsupported."""
-        _ = (statement, chunk_size)
         return None
 
     def execute_stack(self, stack: "StatementStack", *, continue_on_error: bool = False) -> "tuple[StackResult, ...]":
@@ -1461,13 +1459,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                             adapter=type(self).__name__,
                             mode="continue-on-error" if continue_on_error else "fail-fast",
                         )
-
-                        if started_transaction and not continue_on_error:
-                            try:
-                                self.rollback()
-                            except Exception as rollback_error:  # pragma: no cover
-                                logger.debug("Rollback after stack failure failed: %s", rollback_error)
-                            started_transaction = False
 
                         if continue_on_error:
                             if not caller_in_transaction:
@@ -1566,21 +1557,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             StorageBridgeJob with execution telemetry.
         """
-        _ = (
-            table,
-            source,
-            partitioner,
-            overwrite,
-            telemetry,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         self._raise_storage_not_implemented("load_from_arrow")
 
     def load_from_storage(

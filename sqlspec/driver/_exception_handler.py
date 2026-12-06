@@ -63,7 +63,6 @@ class BaseAsyncExceptionHandler:
     async def __aexit__(
         self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
     ) -> bool:
-        _ = exc_tb
         if exc_val is None:
             return False
 
@@ -85,7 +84,6 @@ class BaseAsyncExceptionHandler:
 
         Subclasses should set ``pending_exception`` before returning ``True``.
         """
-        _ = (exc_type, exc_val)
         return False
 
 
@@ -104,7 +102,6 @@ class BaseSyncExceptionHandler:
     def __exit__(
         self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
     ) -> bool:
-        _ = exc_tb
         if exc_val is None:
             return False
 
@@ -126,7 +123,6 @@ class BaseSyncExceptionHandler:
 
         Subclasses should set ``pending_exception`` before returning ``True``.
         """
-        _ = (exc_type, exc_val)
         return False
 
 
