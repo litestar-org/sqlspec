@@ -54,9 +54,9 @@ _LOCALITY_CLAUSE_PATTERN = re.compile(
 )
 
 
-_ADK_SESSIONS_TABLE_DDL_TEMPLATE = ",\n            {0}"
+_OWNER_ID_COLUMN_LINE_TEMPLATE = ",\n            {0}"
 
-_ADK_SESSIONS_TABLE_DDL_TEMPLATE_2 = (
+_ADK_SESSIONS_TABLE_DDL_TEMPLATE = (
     "\n"
     "        CREATE TABLE IF NOT EXISTS {0} (\n"
     "            id VARCHAR(128) PRIMARY KEY,\n"
@@ -508,31 +508,8 @@ class CockroachPsycopgAsyncADKStore(BaseAsyncADKStore["CockroachPsycopgAsyncConf
         if limit == 0:
             return []
 
-        where_clauses = [pg_sql.SQL("s.app_name = %s"), pg_sql.SQL("s.user_id = %s"), pg_sql.SQL("s.id = %s")]
-        params: list[Any] = [app_name, user_id, session_id]
-
-        if after_timestamp is not None:
-            where_clauses.append(pg_sql.SQL("e.timestamp > %s"))
-            params.append(after_timestamp)
-
-        where_clause = pg_sql.SQL(" AND ").join(where_clauses)
-        if limit is not None:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp DESC, e.id DESC LIMIT %s")
-            params.append(limit)
-        else:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp ASC, e.id ASC")
-
-        query = pg_sql.SQL("""
-        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
-        FROM {events_table} e
-        JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-        WHERE {where_clause}
-        {order_clause}
-        """).format(
-            events_table=_build_table_identifier(self._events_table),
-            session_table=_build_table_identifier(self._session_table),
-            where_clause=where_clause,
-            order_clause=order_clause,
+        query, params = _events_query(
+            self._events_table, self._session_table, app_name, user_id, session_id, after_timestamp, limit
         )
 
         try:
@@ -749,11 +726,11 @@ class CockroachPsycopgAsyncADKStore(BaseAsyncADKStore["CockroachPsycopgAsyncConf
         adk_config = _adk_config(self._config)
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
         session_locality = _cockroach_table_locality_clause(adk_config, "session_table_locality")
         indexes_sql = "\n\n        ".join(_cockroach_session_index_statements(adk_config, self._session_table))
 
-        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE_2.format(
+        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(
             _format_ddl_identifier(self._session_table), owner_id_line, session_locality, indexes_sql
         )
 
@@ -1014,7 +991,48 @@ class CockroachPsycopgSyncADKStore(BaseSyncADKStore["CockroachPsycopgSyncConfig"
 
     def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session."""
-        self._insert_event(event_record)
+        session_id = event_record["session_id"]
+        app_name = event_record["app_name"]
+        user_id = event_record["user_id"]
+        query = pg_sql.SQL("""
+        INSERT INTO {events_table} (
+            id, app_name, user_id, session_id, invocation_id, timestamp, event_data
+        )
+        SELECT %s, %s, %s, %s, %s, %s, %s
+        WHERE EXISTS (
+            SELECT 1 FROM {session_table}
+            WHERE id = %s AND app_name = %s AND user_id = %s
+        )
+        """).format(
+            events_table=_build_table_identifier(self._events_table),
+            session_table=_build_table_identifier(self._session_table),
+        )
+        event_data_value = event_record["event_data"]
+        jsonb_value = Jsonb(event_data_value) if isinstance(event_data_value, dict) else event_data_value
+
+        with self._config.provide_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                query,
+                (
+                    event_record["id"],
+                    app_name,
+                    user_id,
+                    session_id,
+                    event_record["invocation_id"],
+                    event_record["timestamp"],
+                    jsonb_value,
+                    session_id,
+                    app_name,
+                    user_id,
+                ),
+            )
+            if not cur.rowcount or cur.rowcount <= 0:
+                rollback = getattr(conn, "rollback", None)
+                if callable(rollback):
+                    rollback()
+                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
+                raise ValueError(msg)
+            conn.commit()
 
     def append_event_and_update_state(
         self,
@@ -1097,31 +1115,8 @@ class CockroachPsycopgSyncADKStore(BaseSyncADKStore["CockroachPsycopgSyncConfig"
         if limit == 0:
             return []
 
-        where_clauses = [pg_sql.SQL("s.app_name = %s"), pg_sql.SQL("s.user_id = %s"), pg_sql.SQL("s.id = %s")]
-        params: list[Any] = [app_name, user_id, session_id]
-
-        if after_timestamp is not None:
-            where_clauses.append(pg_sql.SQL("e.timestamp > %s"))
-            params.append(after_timestamp)
-
-        where_clause = pg_sql.SQL(" AND ").join(where_clauses)
-        if limit is not None:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp DESC, e.id DESC LIMIT %s")
-            params.append(limit)
-        else:
-            order_clause = pg_sql.SQL("ORDER BY e.timestamp ASC, e.id ASC")
-
-        query = pg_sql.SQL("""
-        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
-        FROM {events_table} e
-        JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
-        WHERE {where_clause}
-        {order_clause}
-        """).format(
-            events_table=_build_table_identifier(self._events_table),
-            session_table=_build_table_identifier(self._session_table),
-            where_clause=where_clause,
-            order_clause=order_clause,
+        query, params = _events_query(
+            self._events_table, self._session_table, app_name, user_id, session_id, after_timestamp, limit
         )
 
         try:
@@ -1342,11 +1337,11 @@ class CockroachPsycopgSyncADKStore(BaseSyncADKStore["CockroachPsycopgSyncConfig"
         adk_config = _adk_config(self._config)
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
         session_locality = _cockroach_table_locality_clause(adk_config, "session_table_locality")
         indexes_sql = "\n\n        ".join(_cockroach_session_index_statements(adk_config, self._session_table))
 
-        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE_2.format(
+        return _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(
             _format_ddl_identifier(self._session_table), owner_id_line, session_locality, indexes_sql
         )
 
@@ -1402,50 +1397,6 @@ class CockroachPsycopgSyncADKStore(BaseSyncADKStore["CockroachPsycopgSyncConfig"
             f"DROP TABLE IF EXISTS {_format_ddl_identifier(self._session_table)}",
         ]
 
-    def _insert_event(self, event_record: StoredEvent) -> None:
-        session_id = event_record["session_id"]
-        app_name = event_record["app_name"]
-        user_id = event_record["user_id"]
-        query = pg_sql.SQL("""
-        INSERT INTO {events_table} (
-            id, app_name, user_id, session_id, invocation_id, timestamp, event_data
-        )
-        SELECT %s, %s, %s, %s, %s, %s, %s
-        WHERE EXISTS (
-            SELECT 1 FROM {session_table}
-            WHERE id = %s AND app_name = %s AND user_id = %s
-        )
-        """).format(
-            events_table=_build_table_identifier(self._events_table),
-            session_table=_build_table_identifier(self._session_table),
-        )
-        event_data_value = event_record["event_data"]
-        jsonb_value = Jsonb(event_data_value) if isinstance(event_data_value, dict) else event_data_value
-
-        with self._config.provide_connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                query,
-                (
-                    event_record["id"],
-                    app_name,
-                    user_id,
-                    session_id,
-                    event_record["invocation_id"],
-                    event_record["timestamp"],
-                    jsonb_value,
-                    session_id,
-                    app_name,
-                    user_id,
-                ),
-            )
-            if not cur.rowcount or cur.rowcount <= 0:
-                rollback = getattr(conn, "rollback", None)
-                if callable(rollback):
-                    rollback()
-                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
-                raise ValueError(msg)
-            conn.commit()
-
 
 class CockroachPsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["CockroachPsycopgAsyncConfig"]):
     """CockroachDB ADK memory store using psycopg async driver."""
@@ -1487,81 +1438,7 @@ class CockroachPsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["CockroachPsyc
         if not entries:
             return 0
 
-        ids = [entry["id"] for entry in entries]
-        session_ids = [entry["session_id"] for entry in entries]
-        app_names = [entry["app_name"] for entry in entries]
-        user_ids = [entry["user_id"] for entry in entries]
-        scopes = [entry.get("scope", "user") for entry in entries]
-        event_ids = [entry["event_id"] for entry in entries]
-        authors = [entry["author"] for entry in entries]
-        timestamps = [entry["timestamp"] for entry in entries]
-        content_jsons = [Jsonb(entry["content_json"]) for entry in entries]
-        content_texts = [entry["content_text"] for entry in entries]
-        metadata_jsons = [
-            Jsonb(entry["metadata_json"]) if entry["metadata_json"] is not None else None for entry in entries
-        ]
-        inserted_ats = [entry["inserted_at"] for entry in entries]
-
-        table_ident = _build_table_identifier(self._memory_table)
-        if self._owner_id_column_name:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                {owner_id_col}, timestamp, content_json, content_text,
-                metadata_json, inserted_at
-            )
-            SELECT id, session_id, app_name, user_id, scope, event_id, author,
-                %s, timestamp, content_json, content_text, metadata_json, inserted_at
-            FROM unnest(
-                %s::varchar[], %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::timestamptz[], %s::jsonb[], %s::text[], %s::jsonb[], %s::timestamptz[]
-            ) AS batch(id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, content_json, content_text, metadata_json, inserted_at)
-            ON CONFLICT DO NOTHING
-            """).format(table=table_ident, owner_id_col=pg_sql.Identifier(self._owner_id_column_name))
-            params: tuple[Any, ...] = (
-                owner_id,
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-            )
-        else:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, content_json, content_text, metadata_json, inserted_at
-            )
-            SELECT * FROM unnest(
-                %s::varchar[], %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::timestamptz[], %s::jsonb[], %s::text[], %s::jsonb[], %s::timestamptz[]
-            )
-            ON CONFLICT DO NOTHING
-            """).format(table=table_ident)
-            params = (
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-            )
+        query, params = _memory_insert_query(self._memory_table, self._owner_id_column_name, entries, owner_id)
 
         async with self._config.provide_connection() as conn, conn.cursor() as cur:
             await cur.execute(query, params)
@@ -1673,7 +1550,7 @@ class CockroachPsycopgAsyncADKMemoryStore(BaseAsyncADKMemoryStore["CockroachPsyc
         adk_config = _adk_config(self._config)
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
         memory_locality = _cockroach_table_locality_clause(adk_config, "memory_table_locality")
         indexes_sql = "\n\n        ".join(
             _cockroach_memory_index_statements(adk_config, self._memory_table, use_fts=self._use_fts)
@@ -1729,81 +1606,7 @@ class CockroachPsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["CockroachPsycop
         if not entries:
             return 0
 
-        ids = [entry["id"] for entry in entries]
-        session_ids = [entry["session_id"] for entry in entries]
-        app_names = [entry["app_name"] for entry in entries]
-        user_ids = [entry["user_id"] for entry in entries]
-        scopes = [entry.get("scope", "user") for entry in entries]
-        event_ids = [entry["event_id"] for entry in entries]
-        authors = [entry["author"] for entry in entries]
-        timestamps = [entry["timestamp"] for entry in entries]
-        content_jsons = [Jsonb(entry["content_json"]) for entry in entries]
-        content_texts = [entry["content_text"] for entry in entries]
-        metadata_jsons = [
-            Jsonb(entry["metadata_json"]) if entry["metadata_json"] is not None else None for entry in entries
-        ]
-        inserted_ats = [entry["inserted_at"] for entry in entries]
-
-        table_ident = _build_table_identifier(self._memory_table)
-        if self._owner_id_column_name:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                {owner_id_col}, timestamp, content_json, content_text,
-                metadata_json, inserted_at
-            )
-            SELECT id, session_id, app_name, user_id, scope, event_id, author,
-                %s, timestamp, content_json, content_text, metadata_json, inserted_at
-            FROM unnest(
-                %s::varchar[], %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::timestamptz[], %s::jsonb[], %s::text[], %s::jsonb[], %s::timestamptz[]
-            ) AS batch(id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, content_json, content_text, metadata_json, inserted_at)
-            ON CONFLICT DO NOTHING
-            """).format(table=table_ident, owner_id_col=pg_sql.Identifier(self._owner_id_column_name))
-            params: tuple[Any, ...] = (
-                owner_id,
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-            )
-        else:
-            query = pg_sql.SQL("""
-            INSERT INTO {table} (
-                id, session_id, app_name, user_id, scope, event_id, author,
-                timestamp, content_json, content_text, metadata_json, inserted_at
-            )
-            SELECT * FROM unnest(
-                %s::varchar[], %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::varchar[], %s::varchar[], %s::varchar[],
-                %s::timestamptz[], %s::jsonb[], %s::text[], %s::jsonb[], %s::timestamptz[]
-            )
-            ON CONFLICT DO NOTHING
-            """).format(table=table_ident)
-            params = (
-                ids,
-                session_ids,
-                app_names,
-                user_ids,
-                scopes,
-                event_ids,
-                authors,
-                timestamps,
-                content_jsons,
-                content_texts,
-                metadata_jsons,
-                inserted_ats,
-            )
+        query, params = _memory_insert_query(self._memory_table, self._owner_id_column_name, entries, owner_id)
 
         with self._config.provide_connection() as conn, conn.cursor() as cur:
             cur.execute(query, params)
@@ -1916,7 +1719,7 @@ class CockroachPsycopgSyncADKMemoryStore(BaseSyncADKMemoryStore["CockroachPsycop
         adk_config = _adk_config(self._config)
         owner_id_line = ""
         if self._owner_id_column_ddl:
-            owner_id_line = _ADK_SESSIONS_TABLE_DDL_TEMPLATE.format(self._owner_id_column_ddl)
+            owner_id_line = _OWNER_ID_COLUMN_LINE_TEMPLATE.format(self._owner_id_column_ddl)
         memory_locality = _cockroach_table_locality_clause(adk_config, "memory_table_locality")
         indexes_sql = "\n\n        ".join(
             _cockroach_memory_index_statements(adk_config, self._memory_table, use_fts=self._use_fts)
@@ -2013,41 +1816,6 @@ def _cockroach_memory_index_statements(adk_config: Mapping[str, Any], memory_tab
             f"CREATE INDEX IF NOT EXISTS {idx_trgm} ON {memory_sql} USING GIN (content_text gin_trgm_ops);"
         )
     return statements
-
-
-def _build_insert_params(entry: "StoredMemory") -> "tuple[object, ...]":
-    return (
-        entry["id"],
-        entry["session_id"],
-        entry["app_name"],
-        entry["user_id"],
-        entry.get("scope", "user"),
-        entry["event_id"],
-        entry["author"],
-        entry["timestamp"],
-        Jsonb(entry["content_json"]),
-        entry["content_text"],
-        Jsonb(entry["metadata_json"]) if entry["metadata_json"] is not None else None,
-        entry["inserted_at"],
-    )
-
-
-def _build_insert_params_with_owner(entry: "StoredMemory", owner_id: "object | None") -> "tuple[object, ...]":
-    return (
-        entry["id"],
-        entry["session_id"],
-        entry["app_name"],
-        entry["user_id"],
-        entry.get("scope", "user"),
-        entry["event_id"],
-        entry["author"],
-        owner_id,
-        entry["timestamp"],
-        Jsonb(entry["content_json"]),
-        entry["content_text"],
-        Jsonb(entry["metadata_json"]) if entry["metadata_json"] is not None else None,
-        entry["inserted_at"],
-    )
 
 
 def _raise_missing_session(session_id: str) -> NoReturn:
@@ -2274,3 +2042,124 @@ def _decode_json_state(raw: Any) -> "dict[str, Any]":
     if isinstance(raw, Mapping):
         return dict(raw)
     return {}
+
+
+def _events_query(
+    events_table: str,
+    session_table: str,
+    app_name: str,
+    user_id: str,
+    session_id: str,
+    after_timestamp: "datetime | None",
+    limit: "int | None",
+) -> "tuple[pg_sql.Composed, list[Any]]":
+    """Build the session-scoped event SELECT; a limit selects the newest rows in descending order."""
+    where_clauses = [pg_sql.SQL("s.app_name = %s"), pg_sql.SQL("s.user_id = %s"), pg_sql.SQL("s.id = %s")]
+    params: list[Any] = [app_name, user_id, session_id]
+
+    if after_timestamp is not None:
+        where_clauses.append(pg_sql.SQL("e.timestamp > %s"))
+        params.append(after_timestamp)
+
+    where_clause = pg_sql.SQL(" AND ").join(where_clauses)
+    if limit is not None:
+        order_clause = pg_sql.SQL("ORDER BY e.timestamp DESC, e.id DESC LIMIT %s")
+        params.append(limit)
+    else:
+        order_clause = pg_sql.SQL("ORDER BY e.timestamp ASC, e.id ASC")
+
+    query = pg_sql.SQL("""
+        SELECT e.id, e.session_id, e.invocation_id, e.timestamp, e.event_data, s.app_name, s.user_id
+        FROM {events_table} e
+        JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
+        WHERE {where_clause}
+        {order_clause}
+        """).format(
+        events_table=_build_table_identifier(events_table),
+        session_table=_build_table_identifier(session_table),
+        where_clause=where_clause,
+        order_clause=order_clause,
+    )
+    return query, params
+
+
+def _memory_insert_query(
+    table: str, owner_id_column_name: "str | None", entries: "list[StoredMemory]", owner_id: "object | None"
+) -> "tuple[pg_sql.Composed, tuple[Any, ...]]":
+    """Build the bulk ``unnest`` memory INSERT and its column arrays, with the owner column when configured."""
+    ids = [entry["id"] for entry in entries]
+    session_ids = [entry["session_id"] for entry in entries]
+    app_names = [entry["app_name"] for entry in entries]
+    user_ids = [entry["user_id"] for entry in entries]
+    scopes = [entry.get("scope", "user") for entry in entries]
+    event_ids = [entry["event_id"] for entry in entries]
+    authors = [entry["author"] for entry in entries]
+    timestamps = [entry["timestamp"] for entry in entries]
+    content_jsons = [Jsonb(entry["content_json"]) for entry in entries]
+    content_texts = [entry["content_text"] for entry in entries]
+    metadata_jsons = [
+        Jsonb(entry["metadata_json"]) if entry["metadata_json"] is not None else None for entry in entries
+    ]
+    inserted_ats = [entry["inserted_at"] for entry in entries]
+
+    table_ident = _build_table_identifier(table)
+    if owner_id_column_name:
+        query = pg_sql.SQL("""
+            INSERT INTO {table} (
+                id, session_id, app_name, user_id, scope, event_id, author,
+                {owner_id_col}, timestamp, content_json, content_text,
+                metadata_json, inserted_at
+            )
+            SELECT id, session_id, app_name, user_id, scope, event_id, author,
+                %s, timestamp, content_json, content_text, metadata_json, inserted_at
+            FROM unnest(
+                %s::varchar[], %s::varchar[], %s::varchar[], %s::varchar[],
+                %s::varchar[], %s::varchar[], %s::varchar[],
+                %s::timestamptz[], %s::jsonb[], %s::text[], %s::jsonb[], %s::timestamptz[]
+            ) AS batch(id, session_id, app_name, user_id, scope, event_id, author,
+                timestamp, content_json, content_text, metadata_json, inserted_at)
+            ON CONFLICT DO NOTHING
+            """).format(table=table_ident, owner_id_col=pg_sql.Identifier(owner_id_column_name))
+        params: tuple[Any, ...] = (
+            owner_id,
+            ids,
+            session_ids,
+            app_names,
+            user_ids,
+            scopes,
+            event_ids,
+            authors,
+            timestamps,
+            content_jsons,
+            content_texts,
+            metadata_jsons,
+            inserted_ats,
+        )
+    else:
+        query = pg_sql.SQL("""
+            INSERT INTO {table} (
+                id, session_id, app_name, user_id, scope, event_id, author,
+                timestamp, content_json, content_text, metadata_json, inserted_at
+            )
+            SELECT * FROM unnest(
+                %s::varchar[], %s::varchar[], %s::varchar[], %s::varchar[],
+                %s::varchar[], %s::varchar[], %s::varchar[],
+                %s::timestamptz[], %s::jsonb[], %s::text[], %s::jsonb[], %s::timestamptz[]
+            )
+            ON CONFLICT DO NOTHING
+            """).format(table=table_ident)
+        params = (
+            ids,
+            session_ids,
+            app_names,
+            user_ids,
+            scopes,
+            event_ids,
+            authors,
+            timestamps,
+            content_jsons,
+            content_texts,
+            metadata_jsons,
+            inserted_ats,
+        )
+    return query, params
