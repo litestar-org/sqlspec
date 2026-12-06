@@ -254,7 +254,7 @@ def test_duckdb_list_sessions_rejects_invalid_options_before_connecting(options:
 
 
 def test_duckdb_adk_delete_helpers_use_returning_row_count() -> None:
-    """_delete_expired_events, _delete_idle_sessions, and _delete_idle_user_states use DELETE ... RETURNING 1."""
+    """delete_expired_events, delete_idle_sessions, and delete_idle_user_states use DELETE ... RETURNING 1."""
 
     class _DeleteConn:
         def __init__(self) -> None:
@@ -282,9 +282,9 @@ def test_duckdb_adk_delete_helpers_use_returning_row_count() -> None:
     store = DuckDBADKStore(config)
     cutoff = datetime.now(UTC)
 
-    assert store._delete_expired_events(cutoff) == 2
-    assert store._delete_idle_sessions(cutoff) == 2
-    assert store._delete_idle_user_states(cutoff) == 2
+    assert store.delete_expired_events(cutoff) == 2
+    assert store.delete_idle_sessions(cutoff) == 2
+    assert store.delete_idle_user_states(cutoff) == 2
     assert all("RETURNING 1" in q for q in conn.queries if q.startswith("DELETE FROM adk_session"))
 
 
