@@ -502,8 +502,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
                 native_only=native_only,
                 **kwargs,
             )
-        previous_options = self._pending_execute_options
-        self._pending_execute_options = execute_options
+        token = _pending_spanner_options.set(execute_options)
         try:
             return super().select_stream(
                 statement,
@@ -515,7 +514,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
                 **kwargs,
             )
         finally:
-            self._pending_execute_options = previous_options
+            _pending_spanner_options.reset(token)
 
     def select_to_storage(
         self,
