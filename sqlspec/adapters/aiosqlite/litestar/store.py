@@ -115,7 +115,7 @@ class AiosqliteStore(BaseSQLSpecStore["AiosqliteConfig"]):
 
             if self._is_renewal_requested(renew_for) and expires_at_julian is not None:
                 new_expires_at = self._calculate_expires_at(renew_for)
-                new_expires_at_julian = self._datetime_to_julian(new_expires_at)
+                new_expires_at_julian = datetime_to_julian(new_expires_at)
                 if new_expires_at_julian is not None:
                     update_sql = f"""
                     UPDATE {self._table_name}
@@ -138,7 +138,7 @@ class AiosqliteStore(BaseSQLSpecStore["AiosqliteConfig"]):
         """
         data = self._value_to_bytes(value)
         expires_at = self._calculate_expires_at(expires_in)
-        expires_at_julian = self._datetime_to_julian(expires_at)
+        expires_at_julian = datetime_to_julian(expires_at)
 
         sql = f"""
         INSERT OR REPLACE INTO {self._table_name} (session_id, data, expires_at)
@@ -228,7 +228,7 @@ class AiosqliteStore(BaseSQLSpecStore["AiosqliteConfig"]):
                 return None
 
             expires_at_julian = row[0]
-            expires_at = self._julian_to_datetime(expires_at_julian)
+            expires_at = julian_to_datetime(expires_at_julian)
 
             if expires_at is None:
                 return None
@@ -291,14 +291,6 @@ class AiosqliteStore(BaseSQLSpecStore["AiosqliteConfig"]):
             List of SQL statements to drop indexes and table.
         """
         return [f"DROP INDEX IF EXISTS idx_{self._table_name}_expires_at", f"DROP TABLE IF EXISTS {self._table_name}"]
-
-    def _datetime_to_julian(self, dt: "datetime | None") -> "float | None":
-        """Convert datetime to Julian Day number for SQLite storage."""
-        return datetime_to_julian(dt)
-
-    def _julian_to_datetime(self, julian: "float | None") -> "datetime | None":
-        """Convert Julian Day number back to datetime."""
-        return julian_to_datetime(julian)
 
 
 async def _close_cursor(cursor: Any) -> None:

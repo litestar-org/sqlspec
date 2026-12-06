@@ -478,40 +478,23 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
         Returns:
             AiosqliteConnectionPool: The connection pool instance.
         """
-        pool_size = self.connection_config.get("pool_size")
-        if pool_size is None:
-            pool_size = 5
-        min_size = self.connection_config.get("min_size")
-        if min_size is None:
-            min_size = 0
-        connect_timeout = self.connection_config.get("connect_timeout")
-        if connect_timeout is None:
-            connect_timeout = 30.0
-        idle_timeout = self.connection_config.get("idle_timeout")
-        if idle_timeout is None:
-            idle_timeout = 24 * 60 * 60
-        operation_timeout = self.connection_config.get("operation_timeout")
-        if operation_timeout is None:
-            operation_timeout = 10.0
-        health_check_interval = self.connection_config.get("health_check_interval")
-        if health_check_interval is None:
-            health_check_interval = 30.0
-        pool_kwargs: dict[str, Any] = {}
-        enable_optimizations = self.connection_config.get("enable_optimizations")
-        if enable_optimizations is not None:
-            pool_kwargs["enable_optimizations"] = enable_optimizations
-        enable_foreign_keys = self.connection_config.get("enable_foreign_keys")
-        if enable_foreign_keys is not None:
-            pool_kwargs["enable_foreign_keys"] = enable_foreign_keys
+        pool_kwargs: dict[str, Any] = {
+            key: value
+            for key in (
+                "pool_size",
+                "min_size",
+                "connect_timeout",
+                "idle_timeout",
+                "operation_timeout",
+                "health_check_interval",
+                "enable_optimizations",
+                "enable_foreign_keys",
+            )
+            if (value := self.connection_config.get(key)) is not None
+        }
 
         pool = AiosqliteConnectionPool(
             connection_parameters=build_connection_config(self.connection_config),
-            pool_size=pool_size,
-            min_size=min_size,
-            connect_timeout=connect_timeout,
-            idle_timeout=idle_timeout,
-            operation_timeout=operation_timeout,
-            health_check_interval=health_check_interval,
             on_connection_create=self._user_connection_hook,
             runtime_setup=self._runtime_setup,
             reset_session_on_release=self._reset_session_on_release,
