@@ -132,10 +132,7 @@ class PortalSession:
         if _in_event_loop():
             return
 
-        async def run() -> None:
-            await close(error=error)
-
-        call_portal_with_context(self._portal, run, tenant_override=None)
+        call_portal_with_context(self._portal, close, tenant_override=None, error=error)
 
     def _mark_closed(self) -> None:
         """Mark the wrapped asynchronous database session closed without dispatching via the portal."""
@@ -161,20 +158,20 @@ class _PortalResource:
             self._iterator = self._resource.__aiter__()
         try:
             return call_portal_with_context(
-                self._portal, _anext, self._iterator, routing_bind_key=self._routing_bind_key
+                self._portal, self._iterator.__anext__, routing_bind_key=self._routing_bind_key
             )
         except StopAsyncIteration:
             raise StopIteration from None
 
     def __enter__(self) -> Any:
         result = call_portal_with_context(
-            self._portal, _aenter, self._resource, routing_bind_key=self._routing_bind_key
+            self._portal, self._resource.__aenter__, routing_bind_key=self._routing_bind_key
         )
         return _to_blocking(self._portal, result, routing_bind_key=self._routing_bind_key)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
         return call_portal_with_context(
-            self._portal, _aexit, self._resource, exc_type, exc, tb, routing_bind_key=self._routing_bind_key
+            self._portal, self._resource.__aexit__, exc_type, exc, tb, routing_bind_key=self._routing_bind_key
         )
 
 
@@ -198,15 +195,3 @@ def _to_blocking(portal: "Portal", result: Any, *, routing_bind_key: str | None 
 
 async def _await(awaitable: "Awaitable[Any]") -> Any:
     return await awaitable
-
-
-async def _anext(iterator: Any) -> Any:
-    return await iterator.__anext__()
-
-
-async def _aenter(resource: Any) -> Any:
-    return await resource.__aenter__()
-
-
-async def _aexit(resource: Any, exc_type: Any, exc: Any, tb: Any) -> Any:
-    return await resource.__aexit__(exc_type, exc, tb)
