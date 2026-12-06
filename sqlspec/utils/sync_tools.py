@@ -395,17 +395,9 @@ class _RunWrapper(Generic[ParamSpecT, ReturnT]):
         except RuntimeError:
             loop = None
 
-        if loop is not None:
-            if loop.is_running():
-                ctx = contextvars.copy_context()
-                executor = get_default_async_executor()
-                if executor is not None:
-                    future = executor.submit(ctx.run, _run_in_new_loop, partial_f)
-                    return future.result()
-                with concurrent.futures.ThreadPoolExecutor() as fallback_executor:
-                    future = fallback_executor.submit(ctx.run, _run_in_new_loop, partial_f)
-                    return future.result()
-            return _run_in_new_loop(partial_f)
+        if loop is not None and loop.is_running():
+            ctx = contextvars.copy_context()
+            return get_default_async_executor().submit(ctx.run, _run_in_new_loop, partial_f).result()
         return _run_in_new_loop(partial_f)
 
 
@@ -430,14 +422,10 @@ class _AwaitWrapper(Generic[ParamSpecT, ReturnT]):
             portal = get_global_portal()
             typed_partial = cast("Callable[[], Coroutine[Any, Any, ReturnT]]", partial_f)
             return portal.call(typed_partial)
-        if loop.is_running():
-            if self._raise_sync_error:
+        if self._raise_sync_error:
+            if loop.is_running():
                 msg = "await_ cannot be called from within an async task running on the same event loop. Use 'await' instead."
                 raise RuntimeError(msg)
-            portal = get_global_portal()
-            typed_partial = cast("Callable[[], Coroutine[Any, Any, ReturnT]]", partial_f)
-            return portal.call(typed_partial)
-        if self._raise_sync_error:
             msg = "Cannot run async function"
             raise RuntimeError(msg)
         portal = get_global_portal()
