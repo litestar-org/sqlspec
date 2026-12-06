@@ -20,7 +20,6 @@ from sqlspec.migrations import commands as migration_commands_module
 from sqlspec.migrations.squash import parse_version_range
 from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.config_tools import discover_config_from_pyproject, resolve_config_sync
-from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import run_
 
 if TYPE_CHECKING:
@@ -39,7 +38,6 @@ AnyDatabaseConfig: TypeAlias = (
     | NoPoolAsyncConfig[Any, Any]
     | NoPoolSyncConfig[Any, Any]
 )
-logger = get_logger("cli")
 
 
 def get_sqlspec_group() -> "Group":
@@ -313,54 +311,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
         return migration_configs
 
-    def filter_configs(
-        configs: "list[tuple[str, Any]]", include: "tuple[str, ...]", exclude: "tuple[str, ...]"
-    ) -> "list[tuple[str, Any]]":
-        """Filter configuration list based on include/exclude criteria.
-
-        Args:
-            configs: List of (config_name, config) tuples.
-            include: Config names to include (empty means include all).
-            exclude: Config names to exclude.
-
-        Returns:
-            Filtered list of configurations.
-        """
-        filtered = configs
-        if include:
-            filtered = [(name, config) for name, config in filtered if name in include]
-        if exclude:
-            filtered = [(name, config) for name, config in filtered if name not in exclude]
-        return filtered
-
-    def _execute_for_config(
-        config: "AnyDatabaseConfig", sync_fn: "Callable[[], Any]", async_fn: "Callable[[], Any]"
-    ) -> Any:
-        """Execute a migration command with appropriate sync/async handling.
-
-        For sync configs, executes the sync function directly without an event loop.
-        For async configs, wraps the async function in run_() to execute with event loop.
-
-        Args:
-            config: The database configuration.
-            sync_fn: Function to call for sync configs (should call sync migration methods).
-            async_fn: Async function to call for async configs (should await async migration methods).
-
-        Returns:
-            The result of the executed function.
-        """
-        if config.is_async:
-            had_pool = getattr(config, "connection_instance", None) is not None
-
-            async def _run_with_cleanup() -> Any:
-                try:
-                    return await async_fn()
-                finally:
-                    await _close_cli_created_pool(config, had_pool=had_pool)
-
-            return run_(_run_with_cleanup)()
-        return sync_fn()
-
     def _create_cli_migration_commands(config: Any) -> "SyncMigrationCommands[Any] | AsyncMigrationCommands[Any]":
         """Create migration commands, reporting a rejected configuration as a CLI error.
 
@@ -397,15 +347,18 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         """
         migration_commands = _create_cli_migration_commands(config)
         method = getattr(migration_commands, method_name)
-
-        def _sync_call() -> Any:
-            return method(**kwargs)
-
-        async def _async_call() -> Any:
-            return await method(**kwargs)
-
         try:
-            return _execute_for_config(config, _sync_call, _async_call)
+            if config.is_async:
+                had_pool = getattr(config, "connection_instance", None) is not None
+
+                async def _run_with_cleanup() -> Any:
+                    try:
+                        return await method(**kwargs)
+                    finally:
+                        await _close_cli_created_pool(config, had_pool=had_pool)
+
+                return run_(_run_with_cleanup)()
+            return method(**kwargs)
         except SQLSpecError as exc:
             raise click.ClickException(str(exc)) from exc
 
@@ -429,31 +382,17 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         except SQLSpecError as exc:
             raise click.ClickException(str(exc)) from exc
 
-    def _partition_configs_by_async(
-        configs: "list[tuple[str, Any]]",
-    ) -> "tuple[list[tuple[str, Any]], list[tuple[str, Any]]]":
-        """Partition configs into sync and async groups.
-
-        Args:
-            configs: List of (config_name, config) tuples.
-
-        Returns:
-            Tuple of (sync_configs, async_configs).
-        """
-        sync_configs = [(name, cfg) for name, cfg in configs if not cfg.is_async]
-        async_configs = [(name, cfg) for name, cfg in configs if cfg.is_async]
-        return sync_configs, async_configs
-
     def _run_multi_config_operation(
         configs_to_process: "list[tuple[str, Any]]",
+        method_name: str,
+        method_kwargs: "dict[str, Any]",
         *,
-        sync_apply: "Callable[[Any], None]",
-        async_apply: "Callable[[Any], Any]",
         should_echo: "Callable[[Any], bool]",
         progress_message: "Callable[[str], str] | None",
         success_message: "Callable[[str], str] | None",
         failure_message: "Callable[[str, Exception], str]",
         output_console: "Console | None" = None,
+        on_result: "Callable[[Any], None] | None" = None,
     ) -> None:
         """Dispatch a migration operation across multiple configs.
 
@@ -462,23 +401,27 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
         Args:
             configs_to_process: List of (config_name, config) tuples.
-            sync_apply: Callable executing the operation for one sync config.
-            async_apply: Coroutine function executing the operation for one async config.
+            method_name: Name of the migration command method to invoke.
+            method_kwargs: Keyword arguments forwarded to the command method.
             should_echo: Per-config predicate gating console output.
             progress_message: Builds the per-config progress line, or None to skip.
             success_message: Builds the per-config success line, or None to skip.
             failure_message: Builds the per-config failure line.
             output_console: Optional Console override for progress and error output.
+            on_result: Optional callback invoked with each command's return value before logging success.
         """
         active_console = output_console if output_console is not None else console
-        sync_configs, async_configs = _partition_configs_by_async(configs_to_process)
+        sync_configs = [(name, cfg) for name, cfg in configs_to_process if not cfg.is_async]
+        async_configs = [(name, cfg) for name, cfg in configs_to_process if cfg.is_async]
         errors: list[tuple[str, Exception]] = []
 
         for config_name, config in sync_configs:
             if progress_message is not None and should_echo(config):
                 active_console.print(progress_message(config_name))
             try:
-                sync_apply(config)
+                result = _dispatch_migration_call(config, method_name, **method_kwargs)
+                if on_result is not None:
+                    on_result(result)
                 if success_message is not None and should_echo(config):
                     active_console.print(success_message(config_name))
             except Exception as e:
@@ -494,7 +437,9 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                     if progress_message is not None and should_echo(config):
                         active_console.print(progress_message(config_name))
                     try:
-                        await async_apply(config)
+                        result = await _dispatch_migration_call_async(config, method_name, **method_kwargs)
+                        if on_result is not None:
+                            on_result(result)
                         if success_message is not None and should_echo(config):
                             active_console.print(success_message(config_name))
                     except Exception as e:
@@ -559,7 +504,11 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         if len(migration_configs) <= 1 and not include and not exclude:
             return None
 
-        configs_to_process = filter_configs(migration_configs, include, exclude)
+        configs_to_process = migration_configs
+        if include:
+            configs_to_process = [(name, config) for name, config in configs_to_process if name in include]
+        if exclude:
+            configs_to_process = [(name, config) for name, config in configs_to_process if name not in exclude]
 
         if not configs_to_process:
             if echo:
@@ -593,17 +542,11 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         Supports multi-config execution by partitioning selected configs into sync and async groups before dispatching them separately.
         """
         ctx = _ensure_click_context()
-
-        def _show_for_config(config: Any) -> None:
-            """Show current revision for a single config with sync/async dispatch."""
-            _dispatch_migration_call(config, "current", verbose=verbose)
+        current_kwargs: dict[str, Any] = {"verbose": verbose}
 
         configs_to_process = process_multiple_configs(
             ctx, bind_key, include, exclude, dry_run=False, operation_name="show current revision"
         )
-
-        async def _async_show(config: Any) -> None:
-            await _dispatch_migration_call_async(config, "current", verbose=verbose)
 
         if configs_to_process is not None:
             if not configs_to_process:
@@ -613,8 +556,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_show_for_config,
-                async_apply=_async_show,
+                "current",
+                current_kwargs,
                 should_echo=lambda _config: True,
                 progress_message=lambda name: f"\n[blue]Configuration: {name}[/]",
                 success_message=None,
@@ -623,7 +566,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         else:
             console.rule("[yellow]Listing current revision[/]", align="left")
             sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-            _show_for_config(sqlspec_config)
+            _dispatch_migration_call(sqlspec_config, "current", **current_kwargs)
 
     def _create_echo_settings(
         no_echo: bool, summary_only: bool, use_logger: bool
@@ -677,18 +620,13 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         echo_setting, summary_setting, echo_enabled, _should_echo = _create_echo_settings(
             no_echo, summary_only, use_logger
         )
-
-        def _downgrade_for_config(config: Any) -> None:
-            """Downgrade a single config with sync/async dispatch."""
-            _dispatch_migration_call(
-                config,
-                "downgrade",
-                revision=revision,
-                dry_run=dry_run,
-                use_logger=use_logger,
-                echo=echo_setting,
-                summary_only=summary_setting,
-            )
+        downgrade_kwargs: dict[str, Any] = {
+            "revision": revision,
+            "dry_run": dry_run,
+            "use_logger": use_logger,
+            "echo": echo_setting,
+            "summary_only": summary_setting,
+        }
 
         configs_to_process = process_multiple_configs(
             ctx,
@@ -700,17 +638,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             echo=echo_enabled,
             before_dry_run=lambda cfg: _validate_cli_reconcilers(cfg, "downgrade", revision),
         )
-
-        async def _async_downgrade(config: Any) -> None:
-            await _dispatch_migration_call_async(
-                config,
-                "downgrade",
-                revision=revision,
-                dry_run=dry_run,
-                use_logger=use_logger,
-                echo=echo_setting,
-                summary_only=summary_setting,
-            )
 
         if configs_to_process is not None:
             if not configs_to_process:
@@ -728,8 +655,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_downgrade_for_config,
-                async_apply=_async_downgrade,
+                "downgrade",
+                downgrade_kwargs,
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Downgrading configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully downgraded: {name}[/]",
@@ -745,7 +672,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             )
             if input_confirmed:
                 sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-                _downgrade_for_config(sqlspec_config)
+                _dispatch_migration_call(sqlspec_config, "downgrade", **downgrade_kwargs)
 
     @database_group.command(name="upgrade", help="Upgrade database to a specific revision.")
     @bind_key_option
@@ -792,10 +719,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             "summary_only": summary_setting,
         }
 
-        def _upgrade_for_config(config: Any) -> None:
-            """Upgrade a single config with sync/async dispatch."""
-            _dispatch_migration_call(config, "upgrade", **upgrade_kwargs)
-
         configs_to_process = process_multiple_configs(
             ctx,
             bind_key,
@@ -806,9 +729,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             echo=echo_enabled,
             before_dry_run=lambda cfg: _validate_cli_reconcilers(cfg, "upgrade", revision),
         )
-
-        async def _async_upgrade(config: Any) -> None:
-            await _dispatch_migration_call_async(config, "upgrade", **upgrade_kwargs)
 
         if configs_to_process is not None:
             if not configs_to_process:
@@ -826,8 +746,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_upgrade_for_config,
-                async_apply=_async_upgrade,
+                "upgrade",
+                upgrade_kwargs,
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Upgrading configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully upgraded: {name}[/]",
@@ -845,7 +765,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             )
             if input_confirmed:
                 sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-                _upgrade_for_config(sqlspec_config)
+                _dispatch_migration_call(sqlspec_config, "upgrade", **upgrade_kwargs)
 
     @database_group.command(help="Stamp the revision table with the given revision")
     @click.argument("revision", type=str)
@@ -1008,15 +928,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         """Convert timestamp migrations to sequential format."""
         ctx = _ensure_click_context()
         _, _, echo_enabled, _should_echo = _create_echo_settings(no_echo, False, use_logger)
-        skip_prompt = yes or no_prompt
-
-        def _fix_for_config(config: Any) -> None:
-            _dispatch_migration_call(config, "fix", dry_run=dry_run, update_database=not no_database, yes=skip_prompt)
-
-        async def _async_fix(config: Any) -> None:
-            await _dispatch_migration_call_async(
-                config, "fix", dry_run=dry_run, update_database=not no_database, yes=skip_prompt
-            )
+        fix_kwargs: dict[str, Any] = {"dry_run": dry_run, "update_database": not no_database, "yes": yes or no_prompt}
 
         configs_to_process = process_multiple_configs(
             ctx, bind_key, include, exclude, dry_run=dry_run, operation_name="fix migrations", echo=echo_enabled
@@ -1028,8 +940,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 console.rule("[yellow]Migration Fix Command[/]", align="left")
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_fix_for_config,
-                async_apply=_async_fix,
+                "fix",
+                fix_kwargs,
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Fixing configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully fixed: {name}[/]",
@@ -1040,7 +952,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         if echo_enabled:
             console.rule("[yellow]Migration Fix Command[/]", align="left")
         sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-        _fix_for_config(sqlspec_config)
+        _dispatch_migration_call(sqlspec_config, "fix", **fix_kwargs)
 
     @database_group.command(name="squash")
     @bind_key_option
@@ -1128,12 +1040,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         if single_file is not None:
             squash_kwargs["single_file"] = single_file
 
-        def _squash_for_config(config: Any) -> None:
-            _dispatch_migration_call(config, "squash", **squash_kwargs)
-
-        async def _async_squash(config: Any) -> None:
-            await _dispatch_migration_call_async(config, "squash", **squash_kwargs)
-
         configs_to_process = process_multiple_configs(
             ctx, bind_key, include, exclude, dry_run=False, operation_name="squash migrations", echo=echo_enabled
         )
@@ -1144,8 +1050,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 console.rule("[yellow]Migration Squash Command[/]", align="left")
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_squash_for_config,
-                async_apply=_async_squash,
+                "squash",
+                squash_kwargs,
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Squashing configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully squashed: {name}[/]",
@@ -1156,7 +1062,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         if echo_enabled:
             console.rule("[yellow]Migration Squash Command[/]", align="left")
         sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-        _squash_for_config(sqlspec_config)
+        _dispatch_migration_call(sqlspec_config, "squash", **squash_kwargs)
 
     @database_group.command(name="dump-schema", help="Export the current database schema DDL.")
     @click.option(
@@ -1203,33 +1109,14 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 sys.stdout.write(rendered)
                 sys.stdout.flush()
 
-        def _dump_for_config(config: Any) -> None:
-            _write_ddl(
-                _dispatch_migration_call(
-                    config,
-                    "dump_schema",
-                    output_path=output,
-                    schema=schema,
-                    include_migrations_table=include_migrations_table,
-                    prefer_native=prefer_native,
-                    target_dialect=target_dialect,
-                    echo=echo_value,
-                )
-            )
-
-        async def _async_dump(config: Any) -> None:
-            _write_ddl(
-                await _dispatch_migration_call_async(
-                    config,
-                    "dump_schema",
-                    output_path=output,
-                    schema=schema,
-                    include_migrations_table=include_migrations_table,
-                    prefer_native=prefer_native,
-                    target_dialect=target_dialect,
-                    echo=echo_value,
-                )
-            )
+        dump_kwargs: dict[str, Any] = {
+            "output_path": output,
+            "schema": schema,
+            "include_migrations_table": include_migrations_table,
+            "prefer_native": prefer_native,
+            "target_dialect": target_dialect,
+            "echo": echo_value,
+        }
 
         stderr_console = Console(stderr=True)
         configs_to_process = process_multiple_configs(
@@ -1253,18 +1140,19 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 raise click.ClickException(msg)
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_dump_for_config,
-                async_apply=_async_dump,
+                "dump_schema",
+                dump_kwargs,
                 should_echo=lambda _cfg: echo_value,
                 progress_message=lambda name: f"[blue]Dumping schema for configuration: {name}[/]",
                 success_message=None,
                 failure_message=lambda name, e: f"[red]✗ Failed to dump schema for {name}: {e}[/]",
                 output_console=stderr_console,
+                on_result=_write_ddl,
             )
             return
 
         sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-        _dump_for_config(sqlspec_config)
+        _write_ddl(_dispatch_migration_call(sqlspec_config, "dump_schema", **dump_kwargs))
 
     @database_group.command(
         name="verify", help="Verify database migration tracking records against migration files on disk."
@@ -1303,12 +1191,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             "echo": echo_setting,
         }
 
-        def _verify_for_config(config: Any) -> None:
-            _dispatch_migration_call(config, "verify", **verify_kwargs)
-
-        async def _async_verify(config: Any) -> None:
-            await _dispatch_migration_call_async(config, "verify", **verify_kwargs)
-
         configs_to_process = process_multiple_configs(
             ctx, bind_key, include, exclude, dry_run=False, operation_name="verify migrations", echo=echo_enabled
         )
@@ -1317,8 +1199,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 return
             _run_multi_config_operation(
                 configs_to_process,
-                sync_apply=_verify_for_config,
-                async_apply=_async_verify,
+                "verify",
+                verify_kwargs,
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Verifying configuration: {name}[/]",
                 success_message=None,
@@ -1327,7 +1209,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             return
 
         sqlspec_config = get_config_by_bind_key(ctx, bind_key)
-        _verify_for_config(sqlspec_config)
+        _dispatch_migration_call(sqlspec_config, "verify", **verify_kwargs)
 
     @database_group.command(name="show-config", help="Show all configurations with migrations enabled.")
     @bind_key_option
@@ -1340,12 +1222,9 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
         if bind_key is not None:
             get_config_by_bind_key(ctx, bind_key)
-            all_configs: list[AnyDatabaseConfig] = ctx.obj["configs"]
-            migration_configs: list[tuple[str, AnyDatabaseConfig]] = []
-            for cfg in all_configs:
-                config_name = cfg.bind_key
-                if config_name == bind_key and cfg.migration_config:
-                    migration_configs.append((config_name, cfg))  # pyright: ignore[reportArgumentType]
+            migration_configs: list[tuple[str, AnyDatabaseConfig]] = [
+                (bind_key, cfg) for cfg in ctx.obj["configs"] if cfg.bind_key == bind_key and cfg.migration_config
+            ]
         else:
             migration_configs = get_configs_with_migrations(ctx)
 
@@ -1500,20 +1379,13 @@ def _resolve_verify_dialect(config: Any, driver: Any = None) -> str | None:
     from sqlspec.migrations.context import MigrationContext
 
     driver_dialect_name = getattr(driver, "_dialect_name", None)
-    if isinstance(driver_dialect_name, str):
-        cleaned_name = driver_dialect_name.strip().lower()
-        if cleaned_name:
-            return cleaned_name
-
-    stmt_dialect = _normalize_verify_dialect(getattr(getattr(driver, "statement_config", None), "dialect", None))
-    if stmt_dialect is not None:
-        return stmt_dialect
-
-    context_dialect = _normalize_verify_dialect(MigrationContext.from_config(config).dialect)
-    if context_dialect is not None:
-        return context_dialect
-
-    return _normalize_verify_dialect(getattr(driver, "dialect", None))
+    if isinstance(driver_dialect_name, str) and (cleaned_name := driver_dialect_name.strip().lower()):
+        return cleaned_name
+    return (
+        _normalize_verify_dialect(getattr(getattr(driver, "statement_config", None), "dialect", None))
+        or _normalize_verify_dialect(MigrationContext.from_config(config).dialect)
+        or _normalize_verify_dialect(getattr(driver, "dialect", None))
+    )
 
 
 def _split_identifier_tokens(identifier: str) -> list[tuple[str, bool]]:
@@ -1653,10 +1525,5 @@ def _safe_group_command(
 
 
 def _ensure_click_context() -> "click.Context":
-    """Return the active Click context, raising if missing (for type-checkers)."""
-
-    context = click.get_current_context()
-    if context is None:  # pragma: no cover
-        msg = "SQLSpec CLI commands require an active Click context"
-        raise RuntimeError(msg)
-    return cast("click.Context", context)
+    """Return the active Click context."""
+    return cast("click.Context", click.get_current_context())
