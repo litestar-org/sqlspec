@@ -269,18 +269,6 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
         affected_rows = parse_status(status)
         return DMLResult(cached.operation_type, affected_rows)
 
-    async def dispatch_execute_script(self, cursor: "AsyncpgConnection", statement: "SQL") -> "ExecutionResult":
-        """Execute SQL script with statement splitting and parameter handling.
-
-        Args:
-            cursor: AsyncPG connection object
-            statement: SQL statement containing multiple statements
-
-        Returns:
-            ExecutionResult with script execution details
-        """
-        return await super().dispatch_execute_script(cursor, statement)
-
     async def dispatch_special_handling(self, cursor: "AsyncpgConnection", statement: "SQL") -> "SQLResult | None":
         """Handle PostgreSQL COPY operations and other special cases.
 
@@ -515,14 +503,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
         if overwrite:
             if self._auto_begin_on_write and not self._connection_in_transaction():
                 await self.begin()
-            try:
-                await self.connection.execute(f"TRUNCATE TABLE {quoted_target}")
-            except Exception as exc:
-                mapped = create_mapped_exception(exc)
-                msg = f"Failed to truncate table '{table}': {exc}"
-                error = type(mapped)(msg)
-                error.__cause__ = exc
-                raise error from exc
+            await self._truncate_table(table, quoted_target)
         columns, batch_iter = self._coerce_arrow_batches(source)
         first_batch = next((b for b in batch_iter if b.num_rows > 0), None)
         metrics: dict[str, int] = {"rows_processed": 0, "bytes_processed": 0}
@@ -592,14 +573,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
                 table_name, schema_name, quoted_target = self._copy_target(table)
                 if self._auto_begin_on_write and not self._connection_in_transaction():
                     await self.begin()
-                try:
-                    await self.connection.execute(f"TRUNCATE TABLE {quoted_target}")
-                except Exception as exc:
-                    mapped = create_mapped_exception(exc)
-                    msg = f"Failed to truncate table '{table}': {exc}"
-                    error = type(mapped)(msg)
-                    error.__cause__ = exc
-                    raise error from exc
+                await self._truncate_table(table, quoted_target)
                 empty_telemetry: StorageTelemetry = {
                     "bytes_processed": 0,
                     "destination": table,
@@ -643,14 +617,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
         if self._auto_begin_on_write and not self._connection_in_transaction():
             await self.begin()
         if overwrite:
-            try:
-                await self.connection.execute(f"TRUNCATE TABLE {quoted_target}")
-            except Exception as exc:
-                mapped = create_mapped_exception(exc)
-                msg = f"Failed to truncate table '{table}': {exc}"
-                error = type(mapped)(msg)
-                error.__cause__ = exc
-                raise error from exc
+            await self._truncate_table(table, quoted_target)
         try:
             await self.connection.copy_records_to_table(
                 table_name, records=copy_rows, columns=resolved_columns, schema_name=schema_name
@@ -664,6 +631,17 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
             "rows_processed": len(copy_rows),
         }
         return self._storage_job(telemetry_payload)
+
+    async def _truncate_table(self, table: str, quoted_target: str) -> None:
+        """Truncate the target table and map driver errors."""
+        try:
+            await self.connection.execute(f"TRUNCATE TABLE {quoted_target}")
+        except Exception as exc:
+            mapped = create_mapped_exception(exc)
+            msg = f"Failed to truncate table '{table}': {exc}"
+            error = type(mapped)(msg)
+            error.__cause__ = exc
+            raise error from exc
 
     def _timeout_value(self, config: "StatementConfig") -> float | None:
         for options in (config.execution_args, self.statement_config.execution_args):
