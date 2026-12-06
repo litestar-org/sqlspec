@@ -388,8 +388,6 @@ class PsqlpyStreamSource:
 def coerce_numeric_for_write(value: Any) -> Any:
     if isinstance(value, float):
         return decimal.Decimal(str(value))
-    if isinstance(value, decimal.Decimal):
-        return value
     if isinstance(value, list):
         coerced_list: list[Any] | None = None
         for index, item in enumerate(value):
@@ -569,21 +567,13 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     if "syntax error" in error_msg or "parse error" in error_msg:
         return _create_postgres_error(error, SQLParsingError, "SQL syntax error")
 
-    if (
-        "unique constraint" in error_msg
-        or "duplicate key value" in error_msg
-        or "violates unique constraint" in error_msg
-    ):
+    if "unique constraint" in error_msg or "duplicate key value" in error_msg:
         return _create_postgres_error(error, UniqueViolationError, "unique constraint violation")
-    if "foreign key constraint" in error_msg or "violates foreign key constraint" in error_msg:
+    if "foreign key constraint" in error_msg:
         return _create_postgres_error(error, ForeignKeyViolationError, "foreign key constraint violation")
-    if (
-        "not-null constraint" in error_msg
-        or "violates not-null constraint" in error_msg
-        or ("null value in column" in error_msg and "violates not-null" in error_msg)
-    ):
+    if "not-null constraint" in error_msg or ("null value in column" in error_msg and "violates not-null" in error_msg):
         return _create_postgres_error(error, NotNullViolationError, "not-null constraint violation")
-    if "check constraint" in error_msg or "violates check constraint" in error_msg:
+    if "check constraint" in error_msg:
         return _create_postgres_error(error, CheckViolationError, "check constraint violation")
     if "constraint" in error_msg:
         return _create_postgres_error(error, IntegrityError, "integrity constraint violation")
@@ -593,16 +583,9 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     if "serialization failure" in error_msg or "could not serialize" in error_msg:
         return _create_postgres_error(error, SerializationConflictError, "serialization failure")
 
-    if "connection" in error_msg:
-        if "timeout" in error_msg or "timed out" in error_msg:
-            return _create_postgres_error(error, ConnectionTimeoutError, "connection timeout")
-        return _create_postgres_error(error, DatabaseConnectionError, "connection error")
-
     if (
-        "connection refused" in error_msg
-        or "connection reset" in error_msg
+        "connection" in error_msg
         or "could not connect to server" in error_msg
-        or "server closed the connection" in error_msg
         or "broken pipe" in error_msg
         or "failed to connect" in error_msg
     ):
@@ -615,11 +598,7 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
 
     if "permission denied" in error_msg or "insufficient privilege" in error_msg:
         return _create_postgres_error(error, PermissionDeniedError, "permission denied")
-    if (
-        "authentication failed" in error_msg
-        or "password authentication failed" in error_msg
-        or "no password supplied" in error_msg
-    ):
+    if "authentication failed" in error_msg or "no password supplied" in error_msg:
         return _create_postgres_error(error, PermissionDeniedError, "authentication error")
 
     if isinstance(error, PsqlpyOperationalError):
@@ -627,11 +606,6 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     if isinstance(error, PsqlpyIntegrityError):
         return _create_postgres_error(error, IntegrityError, "integrity constraint violation")
     if isinstance(error, (PsqlpyBaseConnectionError, PsqlpyBaseConnectionPoolError, PsqlpyConnectionExecuteError)):
-        if "timeout" in error_msg or "timed out" in error_msg:
-            return _create_postgres_error(error, ConnectionTimeoutError, "connection timeout")
-        return _create_postgres_error(error, DatabaseConnectionError, "connection error")
-
-    if "connection" in error_msg:
         if "timeout" in error_msg or "timed out" in error_msg:
             return _create_postgres_error(error, ConnectionTimeoutError, "connection timeout")
         return _create_postgres_error(error, DatabaseConnectionError, "connection error")
@@ -674,6 +648,123 @@ def format_execute_many_parameters(parameters: Any, *, coerce_numeric: bool) -> 
         return formatted
 
     return [_format_execute_many_param_set(parameters, coerce_numeric=coerce_numeric)]
+
+
+async def fetch_dml_rowcount(connection: Any, sql: str, params: Any, unprepared: bool) -> "int | None":
+    """Execute one DML statement through a counting query and return its exact affected-row count.
+
+    Args:
+        connection: psqlpy connection to execute on.
+        sql: Wire SQL of the DML statement, with any trailing sqlcommenter block.
+        params: Positional parameters for the statement.
+        unprepared: Whether the statement runs without a server-side prepared statement.
+
+    Returns:
+        The affected-row count, or None when the statement cannot be wrapped in a counting query.
+
+    Raises:
+        SQLSpecError: If the counting query returns anything other than one non-negative integer.
+    """
+    base_sql, comment_suffix = split_sqlcomment(sql)
+    count_sql = _dml_count_query(base_sql)
+    if count_sql is None:
+        return None
+    wire_count_sql = f"{count_sql} {comment_suffix}" if comment_suffix else count_sql
+    count_result = (
+        await connection.fetch(wire_count_sql, params, prepared=False)
+        if unprepared
+        else await connection.fetch(wire_count_sql, params)
+    )
+    count_rows, _ = collect_rows(count_result)
+    if len(count_rows) != 1 or set(count_rows[0]) != {_DML_COUNT_COLUMN}:
+        msg = "psqlpy DML row count query returned an invalid result"
+        raise SQLSpecError(msg)
+    rows_affected = count_rows[0][_DML_COUNT_COLUMN]
+    if type(rows_affected) is not int or rows_affected < 0:
+        msg = "psqlpy DML row count query returned an invalid count"
+        raise SQLSpecError(msg)
+    return rows_affected
+
+
+async def execute_cache_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[dict[str, Any], bool]",
+) -> "SQLResult | None":
+    """Execute a cached statement on a psqlpy connection and build its result.
+
+    Statements are declined when cast detection is disabled or the statement
+    dialect is not a PostgreSQL dialect.
+
+    Args:
+        connection: psqlpy connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration supplying parameter coercion and rebuilding the result statement.
+        state: Driver feature flags of the owning session and whether it runs statements unprepared.
+
+    Returns:
+        The statement result, or None when the statement is declined.
+
+    Raises:
+        SQLSpecError: Mapped from any psqlpy error the statement raises.
+    """
+    driver_features, unprepared = state
+    if (
+        not driver_features.get("enable_cast_detection", True)
+        or (statement_config.dialect or "postgres") not in _CAST_DIALECTS
+    ):
+        return None
+    operation_type = cached.operation_type
+    compiled_sql = cached.compiled_sql
+    try:
+        prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
+        if operation_type != "SELECT":
+            prepared = coerce_numeric_for_write(prepared)
+        args: Any = (
+            tuple(prepared)
+            if isinstance(prepared, (list, tuple))
+            else tuple(prepared.values())
+            if isinstance(prepared, dict)
+            else ()
+        )
+        if cached.operation_profile.returns_rows:
+            query_result = (
+                await connection.fetch(compiled_sql, args, prepared=False)
+                if unprepared
+                else await connection.fetch(compiled_sql, args)
+            )
+            dict_rows, column_names = collect_rows(query_result)
+            return SQLResult.create_cached_select(
+                sql,
+                statement_config,
+                cached.processed_state,
+                compiled_sql,
+                params,
+                cast("list[Any]", dict_rows),
+                column_names,
+                len(dict_rows),
+                "dict",
+                None,
+            )
+        if operation_type in {"INSERT", "UPDATE", "DELETE"}:
+            rows_affected = await fetch_dml_rowcount(connection, compiled_sql, args, unprepared)
+            if rows_affected is not None:
+                return DMLResult(operation_type, rows_affected)
+        result = (
+            await connection.execute(compiled_sql, args, prepared=False)
+            if unprepared
+            else await connection.execute(compiled_sql, args)
+        )
+        return DMLResult(operation_type, extract_rows_affected(result))
+    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
 
 
 def _coerce_json_parameter(value: Any, cast_type: str, serializer: "Callable[[Any], str]") -> Any:
@@ -921,120 +1012,3 @@ def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
 driver_profile = build_profile()
 
 default_statement_config = build_statement_config()
-
-
-async def fetch_dml_rowcount(connection: Any, sql: str, params: Any, unprepared: bool) -> "int | None":
-    """Execute one DML statement through a counting query and return its exact affected-row count.
-
-    Args:
-        connection: psqlpy connection to execute on.
-        sql: Wire SQL of the DML statement, with any trailing sqlcommenter block.
-        params: Positional parameters for the statement.
-        unprepared: Whether the statement runs without a server-side prepared statement.
-
-    Returns:
-        The affected-row count, or None when the statement cannot be wrapped in a counting query.
-
-    Raises:
-        SQLSpecError: If the counting query returns anything other than one non-negative integer.
-    """
-    base_sql, comment_suffix = split_sqlcomment(sql)
-    count_sql = _dml_count_query(base_sql)
-    if count_sql is None:
-        return None
-    wire_count_sql = f"{count_sql} {comment_suffix}" if comment_suffix else count_sql
-    count_result = (
-        await connection.fetch(wire_count_sql, params, prepared=False)
-        if unprepared
-        else await connection.fetch(wire_count_sql, params)
-    )
-    count_rows, _ = collect_rows(count_result)
-    if len(count_rows) != 1 or set(count_rows[0]) != {_DML_COUNT_COLUMN}:
-        msg = "psqlpy DML row count query returned an invalid result"
-        raise SQLSpecError(msg)
-    rows_affected = count_rows[0][_DML_COUNT_COLUMN]
-    if type(rows_affected) is not int or rows_affected < 0:
-        msg = "psqlpy DML row count query returned an invalid count"
-        raise SQLSpecError(msg)
-    return rows_affected
-
-
-async def execute_cache_hit(
-    connection: Any,
-    sql: str,
-    params: Any,
-    cached: "CachedQuery",
-    statement_config: "StatementConfig",
-    state: "tuple[dict[str, Any], bool]",
-) -> "SQLResult | None":
-    """Execute a cached statement on a psqlpy connection and build its result.
-
-    Statements are declined when cast detection is disabled or the statement
-    dialect is not a PostgreSQL dialect.
-
-    Args:
-        connection: psqlpy connection to execute on.
-        sql: Raw SQL text the caller passed.
-        params: Parameters the caller passed, already valid for the compiled SQL.
-        cached: Cached compilation of ``sql``.
-        statement_config: Statement configuration supplying parameter coercion and rebuilding the result statement.
-        state: Driver feature flags of the owning session and whether it runs statements unprepared.
-
-    Returns:
-        The statement result, or None when the statement is declined.
-
-    Raises:
-        SQLSpecError: Mapped from any psqlpy error the statement raises.
-    """
-    driver_features, unprepared = state
-    if (
-        not driver_features.get("enable_cast_detection", True)
-        or (statement_config.dialect or "postgres") not in _CAST_DIALECTS
-    ):
-        return None
-    operation_type = cached.operation_type
-    compiled_sql = cached.compiled_sql
-    try:
-        prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
-        if operation_type != "SELECT":
-            prepared = coerce_numeric_for_write(prepared)
-        args: Any = (
-            tuple(prepared)
-            if isinstance(prepared, (list, tuple))
-            else tuple(prepared.values())
-            if isinstance(prepared, dict)
-            else ()
-        )
-        if cached.operation_profile.returns_rows:
-            query_result = (
-                await connection.fetch(compiled_sql, args, prepared=False)
-                if unprepared
-                else await connection.fetch(compiled_sql, args)
-            )
-            dict_rows, column_names = collect_rows(query_result)
-            return SQLResult.create_cached_select(
-                sql,
-                statement_config,
-                cached.processed_state,
-                compiled_sql,
-                params,
-                cast("list[Any]", dict_rows),
-                column_names,
-                len(dict_rows),
-                "dict",
-                None,
-            )
-        if operation_type in {"INSERT", "UPDATE", "DELETE"}:
-            rows_affected = await fetch_dml_rowcount(connection, compiled_sql, args, unprepared)
-            if rows_affected is not None:
-                return DMLResult(operation_type, rows_affected)
-        result = (
-            await connection.execute(compiled_sql, args, prepared=False)
-            if unprepared
-            else await connection.execute(compiled_sql, args)
-        )
-        return DMLResult(operation_type, extract_rows_affected(result))
-    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
-        mapped_error = create_mapped_exception(exc)
-        mapped_error.__cause__ = exc
-        raise mapped_error from exc
