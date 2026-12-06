@@ -27,6 +27,7 @@ important operational fixes.
 * Treat the `object_type` argument of the Spanner data dictionary `get_ddl()` as literal text, so values with regular expression characters no longer raise `re.error` or match the wrong statement.
 * Bind query builder parameters named `statement`, `statement_config`, `is_many`, `declared_parameters`, `is_script`, or `dialect` in `to_statement()`. They were consumed as `SQL(...)` keywords, which dropped the value, raised `TypeError` or `ValueError`, or marked an `UPDATE` as a script.
 * Correct the wording of the `upgrade` and `init` CLI confirmation prompts.
+* Keep MySQL functional indexes in place during bulk loads that drop and rebuild indexes. Their expression key parts were rebuilt as quoted column names; MySQL index metadata now reports them in `expressions`.
 
 **Changed:**
 

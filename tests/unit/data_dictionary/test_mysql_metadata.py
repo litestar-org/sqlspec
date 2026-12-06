@@ -628,3 +628,11 @@ async def test_mariadb_get_metadata_capabilities_reports_mariadb(
     if isawaitable(profile):
         profile = await profile
     assert profile.dialect == "mariadb"
+
+
+@pytest.mark.parametrize("query_name", ["by_schema", "by_table"])
+def test_mysql_index_queries_report_expression_key_parts(query_name: str) -> None:
+    """MySQL index queries expose functional key parts via an expressions projection."""
+    query_text = DataDictionaryLoader().get_domain_query_text("mysql", "indexes", query_name) or ""
+
+    assert "AS expressions" in query_text

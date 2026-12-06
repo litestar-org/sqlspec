@@ -141,7 +141,7 @@ def build_create_index_sql(
         ddl_override: Explicit DDL string returned by ``data_dictionary.get_ddl``.
 
     Returns:
-        Dialect-specific ``CREATE INDEX`` SQL string, or ``None`` when unsupported.
+        Dialect-specific ``CREATE INDEX`` SQL string, or ``None`` when the index cannot be rebuilt from its metadata.
     """
     norm = _canonical_index_dialect(dialect)
     if norm in _INDEXLESS_DIALECTS:
@@ -156,6 +156,8 @@ def build_create_index_sql(
     if isinstance(raw_ddl, str) and raw_ddl.strip():
         sql_text = raw_ddl.strip()
     else:
+        if index_meta.get("expressions"):
+            return None
         idx_name = str(index_meta.get("index_name") or index_meta.get("name") or "").strip()
         cols = index_meta.get("columns") or index_meta.get("column_names") or []
         col_list = _format_index_columns(cols, norm, allow_direction=norm != "teradata")
