@@ -91,18 +91,6 @@ class AdbcEventQueueStore(BaseEventQueueStore["AdbcConfig"]):
             self._dialect = self._detect_dialect_from_config()
         return self._dialect
 
-    def create_statements(self) -> "list[str]":
-        """Return DDL statements for table creation.
-
-        Returns separate statements for table and index to support
-        databases that require separate execution.
-        """
-        statements = [self._wrap_create_statement(self._table_ddl(), "table")]
-        index_sql = self._index_ddl()
-        if index_sql:
-            statements.append(self._wrap_create_statement(index_sql, "index"))
-        return statements
-
     def downgrade_drops(self) -> "list[DropStatement]":
         """Return the extension-downgrade drops, catalog-probed on Teradata."""
         if self.dialect != DIALECT_TERADATA:
