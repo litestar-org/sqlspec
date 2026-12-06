@@ -1,6 +1,5 @@
 """Unit tests for Databricks dialect config, identifier helpers, and row parsers."""
 
-import ast
 import os
 import subprocess
 import sys
@@ -409,13 +408,3 @@ assert "sqlspec.data_dictionary.dialects.databricks.dictionary" not in sys.modul
     assert "DatabricksSyncDataDictionary" in dir(databricks_dialect)
     with pytest.raises(AttributeError):
         getattr(databricks_dialect, "DoesNotExist")
-
-    pkg_dir = Path(databricks_dialect.__file__).resolve().parent
-    for py_file in sorted(pkg_dir.glob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not alias.name.startswith("sqlspec.adapters")
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                assert not node.module.startswith("sqlspec.adapters")

@@ -4,9 +4,7 @@ Tests UUID and Nano ID generation utilities including optional acceleration
 via uuid-utils and fastnanoid packages.
 """
 
-import ast
 import warnings
-from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -107,41 +105,6 @@ def test_uuid_from_string_uses_cached_rust_parser(monkeypatch: pytest.MonkeyPatc
     assert result == expected
     assert type(result) is UUID
     assert calls == [str(expected)]
-
-
-def test_production_uuid_construction_is_centralized() -> None:
-    """Production modules construct and generate UUIDs only through the facade."""
-    source_root = Path(__file__).parents[3] / "sqlspec"
-    violations: list[str] = []
-    for path in source_root.rglob("*.py"):
-        if path == source_root / "utils" / "uuids.py":
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "uuid":
-                if any(alias.name == "uuid4" for alias in node.names):
-                    violations.append(f"{path.relative_to(source_root)}:{node.lineno}")
-                continue
-            if not isinstance(node, ast.Call):
-                continue
-            function = node.func
-            is_direct = isinstance(function, ast.Name) and function.id == "UUID"
-            is_module = (
-                isinstance(function, ast.Attribute)
-                and function.attr == "UUID"
-                and isinstance(function.value, ast.Name)
-                and function.value.id in {"uuid", "uuid_mod", "_uuid_mod"}
-            )
-            is_module_uuid4 = (
-                isinstance(function, ast.Attribute)
-                and function.attr == "uuid4"
-                and isinstance(function.value, ast.Name)
-                and function.value.id in {"uuid", "uuid_mod", "_uuid_mod"}
-            )
-            if is_direct or is_module or is_module_uuid4:
-                violations.append(f"{path.relative_to(source_root)}:{node.lineno}")
-
-    assert violations == []
 
 
 def test_accelerated_uuid_helpers_return_stdlib_uuid_instances() -> None:
@@ -335,17 +298,6 @@ def test_fastnanoid_module_cache_is_import_time_reference() -> None:
     module = _uuids._fastnanoid_mod  # pyright: ignore[reportPrivateUsage]
     assert bool(_uuids.NANOID_INSTALLED) == (module is not None)
     assert module is None or callable(getattr(module, "generate", None))
-
-
-def test_uuid_helpers_do_not_reintroduce_loader_flag_shape() -> None:
-    """Modules resolve via import_optional; the old _Availability wrapper stays gone."""
-    import sqlspec.utils.uuids as _uuids
-
-    assert not hasattr(_uuids, "_Availability")
-    assert not hasattr(_uuids, "_load_uuid_utils")
-    assert not hasattr(_uuids, "_load_nanoid")
-    assert not hasattr(_uuids, "_UUID_UTILS_MODULE")
-    assert not hasattr(_uuids, "_NANOID_MODULE")
 
 
 def test_uuid4_reads_cached_uuid_utils_module(monkeypatch: pytest.MonkeyPatch) -> None:

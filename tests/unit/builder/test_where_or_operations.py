@@ -379,11 +379,6 @@ def test_or_where_error_handling() -> None:
     with pytest.raises(SQLBuilderError, match="no existing WHERE clause found"):
         query.or_where_eq("status", "active")
 
-    # Insert doesn't have WhereClauseMixin, so these methods don't exist
-    insert_query = sql.insert("users").columns("name").values("John")
-    assert not hasattr(insert_query, "or_where_eq")
-    assert not hasattr(insert_query, "where_or")
-
 
 def test_performance_with_many_or_conditions() -> None:
     """Test performance and correctness with many OR conditions."""

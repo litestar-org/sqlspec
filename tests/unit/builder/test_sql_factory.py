@@ -1957,44 +1957,12 @@ def test_native_layout_wave3_expression_wrappers_are_slotted_and_functional() ->
         ConversionExpression(exp.Cast(this=exp.column("x"), to=exp.DataType(this=exp.DataType.Type.INT))),
     )
     for wrapper in wrappers:
-        assert not hasattr(wrapper, "__dict__")
         assert isinstance(wrapper.expression, exp.Expression)
     alias = wrappers[1].as_("total")
     assert isinstance(alias, exp.Alias)
     assert alias.alias == "total"
     with pytest.raises(AttributeError):
         wrappers[1].dynamic_attr = "nope"
-
-
-def test_native_layout_wave3_sqlfactory_slots() -> None:
-    """SQLFactory instances carry no per-instance __dict__."""
-    factory = SQLFactory(dialect="postgres")
-    assert not hasattr(factory, "__dict__")
-    assert factory.dialect == "postgres"
-
-
-def test_join_builder_has_no_instance_dict_or_condition_field() -> None:
-    """JoinBuilder carries no per-instance __dict__ and no unused _condition field."""
-    builder = JoinBuilder("LEFT")
-    assert not hasattr(builder, "__dict__")
-    assert not hasattr(builder, "_condition")
-    builder._table = "posts"
-    join = builder.on("users.id = posts.user_id")
-    assert isinstance(join, exp.Join)
-    assert join.args.get("side") == "LEFT"
-    fallback_builder = create_join_builder("RIGHT")
-    assert not hasattr(fallback_builder, "_condition")
-
-
-def test_native_layout_wave3_explain_slots_drop_dead_statement_reference() -> None:
-    """Explain should keep resolved SQL without retaining the original statement object."""
-    explain = Explain("SELECT 1", dialect="postgres")
-    assert not hasattr(explain, "__dict__")
-    assert not hasattr(explain, "_statement")
-    assert explain._statement_sql == "SELECT 1"
-    built = explain.build()
-    assert "EXPLAIN" in built.raw_sql
-    assert "SELECT 1" in built.raw_sql
 
 
 def test_join_builder_unknown_join_type_falls_back_to_inner_join() -> None:

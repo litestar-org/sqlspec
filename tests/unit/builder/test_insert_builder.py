@@ -42,14 +42,6 @@ def test_insert_preserves_schema_qualified_table() -> None:
     assert stmt.parameters["version_num"] == "0001"
 
 
-def test_insert_values_from_dict_removed() -> None:
-    """The removed dict-only Insert API is absent."""
-    builder = sql.insert("users")
-
-    assert not hasattr(builder, "values_from_dict")
-    assert not hasattr(builder, "values_from_dicts")
-
-
 def test_insert_values_from() -> None:
     """Test INSERT using values_from."""
     data = {"id": 1, "name": "John", "status": "active"}

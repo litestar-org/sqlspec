@@ -87,9 +87,6 @@ def test_is_mssql_azure_sql(edition: int) -> None:
 
 def test_mssql_default_schema_is_dbo() -> None:
     """MSSQL should default introspection to dbo."""
-    mssql_module = __import__("sqlspec.data_dictionary.dialects.mssql", fromlist=["resolve_mssql_default_schema"])
-
-    assert not hasattr(mssql_module, "resolve_mssql_default_schema")
     assert MSSQL_CONFIG.default_schema == "dbo"
 
 

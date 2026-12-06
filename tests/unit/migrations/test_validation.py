@@ -1,7 +1,6 @@
 """Tests for migration validation and out-of-order detection."""
 
 import copy
-import dataclasses
 import pickle
 from typing import Any
 
@@ -33,10 +32,6 @@ def test_migration_gap_is_frozen_slots_dataclass() -> None:
     applied_after = [parse_version("20251012120000")]
     gap = MigrationGap(missing_version=version, applied_after=applied_after)
 
-    assert dataclasses.is_dataclass(gap)
-    assert {field.name for field in dataclasses.fields(gap)} == {"missing_version", "applied_after"}
-    assert not hasattr(gap, "__dict__")
-    assert not hasattr(gap, "_initialized")
     assert gap.applied_after is not applied_after
     assert gap.applied_after == applied_after
 

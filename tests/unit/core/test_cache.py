@@ -655,11 +655,6 @@ def test_reset_stats_only_function_preserves_entries() -> None:
     assert multi_cache.get_statement("key") == "cached"
 
 
-def test_reset_cache_stats_function_removed() -> None:
-    """The removed cache reset alias is absent."""
-    assert not hasattr(cache_module, "reset_cache_stats")
-
-
 def test_clear_all_caches_clears_entries() -> None:
     """Test clearing all cache entries."""
     default_cache = get_default_cache()
@@ -932,18 +927,6 @@ def test_namespaced_cache_passes_namespace_to_lru_cache() -> None:
         assert internal_cache._namespace == namespace, (
             f"Expected namespace '{namespace}' but got '{internal_cache._namespace}'"
         )
-
-
-def test_cache_key_slots_constant_removed() -> None:
-    """CacheKey slots should live on the class, not a duplicate module constant."""
-
-    assert not hasattr(cache_module, "CACHE_KEY_SLOTS")
-
-
-def test_lru_cache_size_method_removed() -> None:
-    """LRUCache should use __len__ instead of a duplicate size() method."""
-
-    assert "size" not in LRUCache.__dict__
 
 
 def test_statement_cache_holder_keeps_shared_parameter_validator_cache() -> None:

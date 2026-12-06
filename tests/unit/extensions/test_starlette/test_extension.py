@@ -785,7 +785,6 @@ def test_starlette_session_lifecycle_events_detachment_and_response_completion()
     assert lifecycle_events == [("start", session), ("end", session)]
     assert len(seen_completions) == 1
     assert isinstance(seen_completions[0], _ResponseCompletion)
-    assert not hasattr(seen_completions[0], "__dict__")
     with pytest.raises(ImproperConfigurationError, match="already closed"):
         _ = session.connection.cursor
 

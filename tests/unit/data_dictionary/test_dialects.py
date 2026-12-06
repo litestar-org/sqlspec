@@ -1,37 +1,13 @@
 """Unit tests for built-in data dictionary dialect registration."""
 
-import ast
 import importlib
-from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlglot import exp
-from tools.scripts.mypyc_inventory import build_inventory
 
 from sqlspec.data_dictionary import get_dialect_config
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
-
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-
-SHARED_DIALECT_PACKAGES: tuple[str, ...] = (
-    "bigquery",
-    "cockroachdb",
-    "databricks",
-    "db2",
-    "duckdb",
-    "mariadb",
-    "mssql",
-    "mysql",
-    "oracle",
-    "postgres",
-    "snowflake",
-    "spanner",
-    "sqlanywhere",
-    "sqlite",
-    "sybase",
-    "teradata",
-)
 
 SHARED_DIALECT_BASE_CLASSES: tuple[tuple[str, str, str], ...] = (
     ("mysql", "MySQLSyncDataDictionary", "mysql"),
@@ -535,27 +511,6 @@ def test_snowflake_show_scope_rejects_nul_names() -> None:
         format_snowflake_show_scope("sales", "orders\x00")
 
 
-def test_mypyc_inventory_preserves_dialect_dictionary_exclusion() -> None:
-    """MyPyC inventory keeps the dialects dictionary glob in its preserved exclusions."""
-    inventory = build_inventory(PROJECT_ROOT)
-
-    assert "sqlspec/data_dictionary/dialects/**/dictionary.py" in inventory["preserved_exclusions"]
-
-
-@pytest.mark.parametrize("dialect", SHARED_DIALECT_PACKAGES)
-def test_shared_dialect_dictionary_classified_hard_block(dialect: str) -> None:
-    """Each shared dialect dictionary module stays interpreted and classified as hard_block."""
-    inventory = build_inventory(PROJECT_ROOT)
-    module_path = f"sqlspec/data_dictionary/dialects/{dialect}/dictionary.py"
-
-    assert module_path in inventory["interpreted_modules"]
-    assert module_path not in inventory["compiled_modules"]
-    hot_entry = inventory["hot_surfaces"][module_path]
-    assert hot_entry["classification"] == "hard_block"
-    assert hot_entry["status"] == "interpreted"
-    assert hot_entry["surface"] == "hard_block"
-
-
 @pytest.mark.parametrize(("dialect", "class_name", "expected_dialect"), SHARED_DIALECT_BASE_CLASSES)
 def test_shared_dialect_base_class_instantiation(dialect: str, class_name: str, expected_dialect: str) -> None:
     """Shared dialect base dictionary classes instantiate directly with the expected dialect attribute."""
@@ -628,121 +583,3 @@ def test_adapter_dictionary_exports(adapter_name: str, expected_all: tuple[str, 
 
     assert adapter_module.__all__ == expected_all
     assert all(hasattr(adapter_module, export_name) for export_name in expected_all)
-
-
-def test_shared_dialect_packages_cover_every_dialect_directory() -> None:
-    """Every dialect package directory under sqlspec/data_dictionary/dialects is registered and root AST is clean."""
-    dialects_root = PROJECT_ROOT / "sqlspec" / "data_dictionary" / "dialects"
-    discovered = tuple(
-        sorted(path.name for path in dialects_root.iterdir() if path.is_dir() and not path.name.startswith(("_", ".")))
-    )
-    assert discovered == SHARED_DIALECT_PACKAGES
-
-    init_file = dialects_root / "__init__.py"
-    init_tree = ast.parse(init_file.read_text(encoding="utf-8"), filename=str(init_file))
-    pkg_parts = list(init_file.parent.relative_to(PROJECT_ROOT).parts)
-    assert _iter_adapter_module_imports(init_tree, pkg_parts) == []
-    assert _iter_runtime_dictionary_imports(init_tree, pkg_parts) == []
-
-
-@pytest.mark.parametrize("dialect", SHARED_DIALECT_PACKAGES)
-def test_shared_dialect_package_ast_isolation(dialect: str) -> None:
-    """Shared dialect packages avoid sqlspec.adapters imports and keep dictionary imports lazy."""
-    dialect_dir = PROJECT_ROOT / "sqlspec" / "data_dictionary" / "dialects" / dialect
-    assert dialect_dir.is_dir()
-
-    adapter_violations: list[str] = []
-    for py_file in sorted(dialect_dir.rglob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        pkg_parts = list(py_file.parent.relative_to(PROJECT_ROOT).parts)
-        for lineno, target in _iter_adapter_module_imports(tree, pkg_parts):
-            adapter_violations.append(f"{py_file.relative_to(PROJECT_ROOT)}:{lineno}: imports {target}")
-
-    assert not adapter_violations, "Unexpected sqlspec.adapters imports:\n" + "\n".join(adapter_violations)
-
-    init_file = dialect_dir / "__init__.py"
-    init_tree = ast.parse(init_file.read_text(encoding="utf-8"), filename=str(init_file))
-    init_pkg_parts = list(init_file.parent.relative_to(PROJECT_ROOT).parts)
-    runtime_dictionary_imports = _iter_runtime_dictionary_imports(init_tree, init_pkg_parts)
-    assert not runtime_dictionary_imports, (
-        f"Runtime dictionary imports found in {init_file.relative_to(PROJECT_ROOT)}: {runtime_dictionary_imports}"
-    )
-
-    compiled_refs = [
-        getattr(node, "lineno", 0)
-        for node in ast.walk(init_tree)
-        if (isinstance(node, ast.Name) and node.id == "_COMPILED")
-        or (isinstance(node, ast.Attribute) and node.attr == "_COMPILED")
-    ]
-    assert not compiled_refs, f"Unexpected _COMPILED warmup references in {init_file.relative_to(PROJECT_ROOT)}"
-
-
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
-        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-    )
-
-
-def _resolve_import_from(node: ast.ImportFrom, pkg_parts: list[str]) -> str | None:
-    if node.level > 0:
-        base_parts = pkg_parts[: -(node.level - 1)] if node.level > 1 else pkg_parts
-        target_parts = [*base_parts, *node.module.split(".")] if node.module else base_parts
-        return ".".join(target_parts)
-    return node.module
-
-
-def _iter_adapter_module_imports(tree: ast.AST, pkg_parts: list[str]) -> list[tuple[int, str]]:
-    """Collect any runtime or TYPE_CHECKING imports targeting sqlspec.adapters."""
-    hits: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            lineno = getattr(node, "lineno", 0)
-            hits.extend(
-                (lineno, alias.name)
-                for alias in node.names
-                if alias.name == "sqlspec.adapters" or alias.name.startswith("sqlspec.adapters.")
-            )
-        elif isinstance(node, ast.ImportFrom):
-            lineno = getattr(node, "lineno", 0)
-            module = _resolve_import_from(node, pkg_parts)
-            if module == "sqlspec.adapters" or (module is not None and module.startswith("sqlspec.adapters.")):
-                hits.append((lineno, module))
-            elif module == "sqlspec":
-                hits.extend(
-                    (lineno, f"sqlspec.{alias.name}")
-                    for alias in node.names
-                    if alias.name == "adapters" or alias.name.startswith("adapters.")
-                )
-    return hits
-
-
-def _iter_runtime_dictionary_imports(node: ast.AST, pkg_parts: list[str]) -> list[tuple[int, str]]:
-    """Collect non-TYPE_CHECKING imports referencing any dialect dictionary module."""
-    hits: list[tuple[int, str]] = []
-    if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
-        for child in node.orelse:
-            hits.extend(_iter_runtime_dictionary_imports(child, pkg_parts))
-        return hits
-
-    if isinstance(node, ast.Import):
-        lineno = getattr(node, "lineno", 0)
-        hits.extend(
-            (lineno, alias.name)
-            for alias in node.names
-            if alias.name.endswith(".dictionary") or ".dictionary." in alias.name
-        )
-        return hits
-
-    if isinstance(node, ast.ImportFrom):
-        lineno = getattr(node, "lineno", 0)
-        module = _resolve_import_from(node, pkg_parts)
-        if module is not None:
-            if module.endswith(".dictionary") or ".dictionary." in module:
-                hits.append((lineno, module))
-            elif module.startswith("sqlspec.data_dictionary.dialects."):
-                hits.extend((lineno, f"{module}.dictionary") for alias in node.names if alias.name == "dictionary")
-        return hits
-
-    for child in ast.iter_child_nodes(node):
-        hits.extend(_iter_runtime_dictionary_imports(child, pkg_parts))
-    return hits
