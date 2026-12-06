@@ -15,6 +15,12 @@ from sqlspec.adapters.spanner._typing import spanner_param_types as param_types
 from sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
 from sqlspec.adapters.spanner.core import (
     _convert_json_row_value,
+    _extract_spanner_json_codecs,
+    _is_spanner_table_missing,
+    _json_param_type,
+    _SpannerAsyncUpdateJob,
+    _SpannerReadProtocol,
+    _SpannerSyncUpdateJob,
     create_mapped_exception,
     execute_ddl_async,
     execute_ddl_sync,
@@ -36,7 +42,6 @@ from sqlspec.extensions.adk.converters import merge_scoped_state
 from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
 from sqlspec.migrations.schema import SchemaTarget, metadata_has_index
 from sqlspec.protocols import SpannerParamTypesProtocol
-from sqlspec.utils.serializers import from_json, to_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -434,36 +439,12 @@ class _SpannerADKStoreMixin:
             for row in rows
         ]
 
-    def _build_delete_expired_events_statement(
-        self, before: datetime, app_name: "str | None" = None
+    def _build_delete_before_statement(
+        self, table: str, column: str, param_name: str, cutoff: datetime, app_name: "str | None"
     ) -> "tuple[str, dict[str, Any], dict[str, Any]]":
-        sql = f"DELETE FROM {self._events_table} WHERE timestamp < @before"
-        params: dict[str, Any] = {"before": before}
-        types: dict[str, Any] = {"before": SPANNER_PARAM_TYPES.TIMESTAMP}
-        if app_name is not None:
-            sql += " AND app_name = @app_name"
-            params["app_name"] = app_name
-            types["app_name"] = SPANNER_PARAM_TYPES.STRING
-        return (sql, params, types)
-
-    def _build_delete_idle_sessions_statement(
-        self, updated_before: datetime, app_name: "str | None" = None
-    ) -> "tuple[str, dict[str, Any], dict[str, Any]]":
-        sql = f"DELETE FROM {self._session_table} WHERE update_time < @updated_before"
-        params: dict[str, Any] = {"updated_before": updated_before}
-        types: dict[str, Any] = {"updated_before": SPANNER_PARAM_TYPES.TIMESTAMP}
-        if app_name is not None:
-            sql += " AND app_name = @app_name"
-            params["app_name"] = app_name
-            types["app_name"] = SPANNER_PARAM_TYPES.STRING
-        return (sql, params, types)
-
-    def _build_delete_idle_user_states_statement(
-        self, updated_before: datetime, app_name: "str | None" = None
-    ) -> "tuple[str, dict[str, Any], dict[str, Any]]":
-        sql = f"DELETE FROM {self._user_state_table} WHERE update_time < @updated_before"
-        params: dict[str, Any] = {"updated_before": updated_before}
-        types: dict[str, Any] = {"updated_before": SPANNER_PARAM_TYPES.TIMESTAMP}
+        sql = f"DELETE FROM {table} WHERE {column} < @{param_name}"
+        params: dict[str, Any] = {param_name: cutoff}
+        types: dict[str, Any] = {param_name: SPANNER_PARAM_TYPES.TIMESTAMP}
         if app_name is not None:
             sql += " AND app_name = @app_name"
             params["app_name"] = app_name
@@ -684,7 +665,11 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        ddl_statements = self._missing_table_ddl_statements(self._existing_tables())
+        try:
+            execute_ddl_sync(self._database(), ddl_statements, timeout=_DDL_TIMEOUT_SECONDS)
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     def create_session(
         self,
@@ -698,15 +683,48 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
         user_state_delta: "dict[str, Any] | None" = None,
     ) -> StoredSession:
         """Create a new session."""
-        return self._create_session(
-            session_id,
-            app_name,
-            user_id,
-            state,
-            owner_id,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
+        session_state = dict(state)
+        session_stmt = self._build_create_session_statement(session_id, app_name, user_id, session_state, owner_id)
+        app_sql, app_params, app_types = self._build_get_app_state_query(app_name)
+        user_sql, user_params, user_types = self._build_get_user_state_query(app_name, user_id)
+        app_delta = dict(app_state_delta) if app_state_delta else None
+        user_delta = dict(user_state_delta) if user_state_delta else None
+
+        def _txn(transaction: "SpannerTransaction") -> "dict[str, Any]":
+            reader = cast("_SpannerReadProtocol", transaction)
+            writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [session_stmt]
+            current_app = _decode_spanner_state_rows(
+                list(reader.execute_sql(app_sql, params=app_params, param_types=app_types)), self._decode_json
+            )
+            final_app: dict[str, Any] | None = current_app
+            if app_delta:
+                merged_app = {**(current_app or {}), **app_delta}
+                writes.append(self._build_upsert_app_state_statement(app_name, merged_app))
+                final_app = merged_app
+            current_user = _decode_spanner_state_rows(
+                list(reader.execute_sql(user_sql, params=user_params, param_types=user_types)), self._decode_json
+            )
+            final_user: dict[str, Any] | None = current_user
+            if user_delta:
+                merged_user = {**(current_user or {}), **user_delta}
+                writes.append(self._build_upsert_user_state_statement(app_name, user_id, merged_user))
+                final_user = merged_user
+            _SpannerSyncWriteJob(writes)(transaction)
+            return merge_scoped_state(session_state, final_app, final_user)
+
+        try:
+            merged_state = cast("dict[str, Any]", cast("Any", self._database()).run_in_transaction(_txn))
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
+        now = datetime.now(UTC)
+        return {
+            "id": session_id,
+            "app_name": app_name,
+            "user_id": user_id,
+            "state": merged_state,
+            "create_time": now,
+            "update_time": now,
+        }
 
     def get_session(
         self, app_name: str, user_id: str, session_id: str, *, renew_for: "int | timedelta | None" = None
@@ -723,7 +741,7 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
 
     def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
         """Update session state."""
-        self._update_session_state(app_name, user_id, session_id, state)
+        self._run_write([self._build_update_session_state_statement(app_name, user_id, session_id, state)])
 
     def list_sessions(
         self,
@@ -737,9 +755,14 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
     ) -> "list[StoredSession]":
         """List sessions for an app."""
         try:
-            return self._list_sessions(
-                app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset, read=True
+            query = self._build_list_sessions_query(
+                app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset
             )
+            if query is None:
+                return []
+            sql, params, types = query
+            rows = self._run_read(sql, params, types, read=True)
+            return [self._decode_session_row(row) for row in rows]
         except (NotFound, SQLSpecError) as exc:
             if _is_spanner_table_missing(exc, self._session_table):
                 return []
@@ -749,11 +772,33 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
 
     def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete session and associated events."""
-        self._delete_session(app_name, user_id, session_id)
+        self._run_write(self._build_delete_session_statements(app_name, user_id, session_id))
 
     def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session."""
-        self._append_event(event_record)
+        app_name = event_record["app_name"]
+        user_id = event_record["user_id"]
+        session_id = event_record["session_id"]
+        check_sql, check_params, check_types = self._build_session_ownership_query(app_name, user_id, session_id)
+        insert_sql, insert_params, insert_types = self._build_insert_event_statement(event_record)
+
+        def _txn(transaction: "SpannerTransaction") -> None:
+            rows = list(
+                cast("_SpannerReadProtocol", transaction).execute_sql(
+                    check_sql, params=check_params, param_types=check_types
+                )
+            )
+            if not rows:
+                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
+                raise ValueError(msg)
+            cast("_SpannerWriteTransactionProtocol", transaction).execute_update(
+                insert_sql, params=insert_params, param_types=insert_types
+            )
+
+        try:
+            cast("Any", self._database()).run_in_transaction(_txn)
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     def append_event_and_update_state(
         self,
@@ -767,15 +812,56 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
         user_state_delta: "dict[str, Any] | None" = None,
     ) -> StoredSession:
         """Atomically append an event and update the session's durable state."""
-        return self._append_event_and_update_state(
-            event_record,
-            app_name,
-            user_id,
-            session_id,
-            state,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
+        _validate_event_belongs_to_session(event_record, app_name, user_id, session_id)
+        session_state = dict(state)
+        update_sql, update_params, update_types = self._build_update_session_state_statement(
+            app_name, user_id, session_id, session_state
         )
+        insert_event_statement = self._build_insert_event_statement(event_record)
+        app_sql, app_params, app_types = self._build_get_app_state_query(app_name)
+        user_sql, user_params, user_types = self._build_get_user_state_query(app_name, user_id)
+        app_delta = dict(app_state_delta) if app_state_delta else None
+        user_delta = dict(user_state_delta) if user_state_delta else None
+
+        def _txn(transaction: "SpannerTransaction") -> "tuple[dict[str, Any] | None, dict[str, Any] | None]":
+            writer = cast("_SpannerWriteTransactionProtocol", transaction)
+            reader = cast("_SpannerReadProtocol", transaction)
+            updated = writer.execute_update(update_sql, params=update_params, param_types=update_types)
+            if updated == 0:
+                msg = f"Session {session_id} not found during append_event_and_update_state."
+                raise ValueError(msg)
+            writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [insert_event_statement]
+            merged_app: dict[str, Any] | None = None
+            if app_delta:
+                current_app = _decode_spanner_state_rows(
+                    list(reader.execute_sql(app_sql, params=app_params, param_types=app_types)), self._decode_json
+                )
+                merged_app = {**(current_app or {}), **app_delta}
+                writes.append(self._build_upsert_app_state_statement(app_name, merged_app))
+            merged_user: dict[str, Any] | None = None
+            if user_delta:
+                current_user = _decode_spanner_state_rows(
+                    list(reader.execute_sql(user_sql, params=user_params, param_types=user_types)), self._decode_json
+                )
+                merged_user = {**(current_user or {}), **user_delta}
+                writes.append(self._build_upsert_user_state_statement(app_name, user_id, merged_user))
+            _SpannerSyncWriteJob(writes)(transaction)
+            return merged_app, merged_user
+
+        try:
+            merged_app_state, merged_user_state = cast(
+                "tuple[dict[str, Any] | None, dict[str, Any] | None]",
+                cast("Any", self._database()).run_in_transaction(_txn),
+            )
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
+
+        record = self._get_session(app_name, user_id, session_id)
+        if record is None:
+            msg = f"Session {session_id} not found during append_event_and_update_state."
+            raise ValueError(msg)
+        record["state"] = merge_scoped_state(record["state"], merged_app_state, merged_user_state)
+        return record
 
     def get_events(
         self,
@@ -787,7 +873,14 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
     ) -> "list[StoredEvent]":
         """Get events for a session."""
         try:
-            return self._get_events(app_name, user_id, session_id, after_timestamp, limit, read=True)
+            query = self._build_get_events_query(app_name, user_id, session_id, after_timestamp, limit)
+            if query is None:
+                return []
+            sql, params, types = query
+            rows = self._run_read(sql, params, types, read=True)
+            if limit is not None:
+                rows = list(reversed(rows))
+            return self._decode_event_rows(rows)
         except (NotFound, SQLSpecError) as exc:
             if _is_spanner_table_missing(exc, self._events_table, self._session_table):
                 return []
@@ -797,39 +890,60 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
 
     def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than a timestamp, optionally scoped to one application."""
-        return self._delete_expired_events(before, app_name)
+        sql, params, types = self._build_delete_before_statement(
+            self._events_table, "timestamp", "before", before, app_name
+        )
+        return self._execute_update(sql, params, types)
 
     def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions older than a timestamp, optionally scoped to one application."""
-        return self._delete_idle_sessions(updated_before, app_name)
+        sql, params, types = self._build_delete_before_statement(
+            self._session_table, "update_time", "updated_before", updated_before, app_name
+        )
+        return self._execute_update(sql, params, types)
 
     def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete user-scoped state rows older than a timestamp, optionally scoped to one application."""
-        return self._delete_idle_user_states(updated_before, app_name)
+        sql, params, types = self._build_delete_before_statement(
+            self._user_state_table, "update_time", "updated_before", updated_before, app_name
+        )
+        return self._execute_update(sql, params, types)
 
     def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
-        return self._get_app_state(app_name)
+        sql, params, types = self._build_get_app_state_query(app_name)
+        rows = self._run_read(sql, params, types)
+        if not rows:
+            return None
+        return self._decode_json(rows[0][0]) or {}
 
     def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
         """Return user-scoped state."""
-        return self._get_user_state(app_name, user_id)
+        sql, params, types = self._build_get_user_state_query(app_name, user_id)
+        rows = self._run_read(sql, params, types)
+        if not rows:
+            return None
+        return self._decode_json(rows[0][0]) or {}
 
     def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state."""
-        self._upsert_app_state(app_name, state)
+        self._run_write([self._build_upsert_app_state_statement(app_name, state)])
 
     def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state."""
-        self._upsert_user_state(app_name, user_id, state)
+        self._run_write([self._build_upsert_user_state_statement(app_name, user_id, state)])
 
     def get_metadata(self, key: str) -> "str | None":
         """Return a metadata value."""
-        return self._get_metadata(key)
+        sql, params, types = self._build_get_metadata_query(key)
+        rows = self._run_read(sql, params, types)
+        if not rows:
+            return None
+        return str(rows[0][0])
 
     def set_metadata(self, key: str, value: str) -> None:
         """Set a metadata value."""
-        self._set_metadata(key, value)
+        self._run_write([self._build_set_metadata_statement(key, value)])
 
     def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
         """Return session-store SchemaTarget definitions without opening a session."""
@@ -882,43 +996,6 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
 
-    def _create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: "dict[str, Any]",
-        owner_id: "Any | None" = None,
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        session_state = dict(state)
-        job = _SpannerSyncCreateSessionJob(
-            session_stmt=self._build_create_session_statement(session_id, app_name, user_id, session_state, owner_id),
-            session_state=session_state,
-            app_query=self._build_get_app_state_query(app_name),
-            user_query=self._build_get_user_state_query(app_name, user_id),
-            app_state_delta=dict(app_state_delta) if app_state_delta else None,
-            user_state_delta=dict(user_state_delta) if user_state_delta else None,
-            app_upsert=lambda merged: self._build_upsert_app_state_statement(app_name, merged),
-            user_upsert=lambda merged: self._build_upsert_user_state_statement(app_name, user_id, merged),
-            decode_json=self._decode_json,
-        )
-        try:
-            merged_state = cast("dict[str, Any]", cast("Any", self._database()).run_in_transaction(job))
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-        now = datetime.now(UTC)
-        return {
-            "id": session_id,
-            "app_name": app_name,
-            "user_id": user_id,
-            "state": merged_state,
-            "create_time": now,
-            "update_time": now,
-        }
-
     def _get_session(
         self,
         app_name: str,
@@ -936,159 +1013,6 @@ class SpannerSyncADKStore(_SpannerADKStoreMixin, BaseSyncADKStore[SpannerSyncCon
         if not rows:
             return None
         return self._decode_session_row(rows[0])
-
-    def _update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
-        self._run_write([self._build_update_session_state_statement(app_name, user_id, session_id, state)])
-
-    def _list_sessions(
-        self,
-        app_name: str,
-        user_id: "str | None" = None,
-        *,
-        order_by: "SessionOrderBy" = "update_time",
-        descending: bool = True,
-        limit: "int | None" = None,
-        offset: "int | None" = None,
-        read: bool = False,
-    ) -> "list[StoredSession]":
-        query = self._build_list_sessions_query(
-            app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset
-        )
-        if query is None:
-            return []
-        sql, params, types = query
-        rows = self._run_read(sql, params, types, read=read)
-        return [self._decode_session_row(row) for row in rows]
-
-    def _delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
-        self._run_write(self._build_delete_session_statements(app_name, user_id, session_id))
-
-    def _append_event_and_update_state(
-        self,
-        event_record: "StoredEvent",
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: "dict[str, Any]",
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Atomically update session state and insert an event in one transaction."""
-        _validate_event_belongs_to_session(event_record, app_name, user_id, session_id)
-        session_state = dict(state)
-        job = _SpannerSyncAppendAndUpdateJob(
-            update_statement=self._build_update_session_state_statement(app_name, user_id, session_id, session_state),
-            insert_event_statement=self._build_insert_event_statement(event_record),
-            session_id=session_id,
-            app_query=self._build_get_app_state_query(app_name),
-            user_query=self._build_get_user_state_query(app_name, user_id),
-            app_state_delta=dict(app_state_delta) if app_state_delta else None,
-            user_state_delta=dict(user_state_delta) if user_state_delta else None,
-            app_upsert=lambda merged: self._build_upsert_app_state_statement(app_name, merged),
-            user_upsert=lambda merged: self._build_upsert_user_state_statement(app_name, user_id, merged),
-            decode_json=self._decode_json,
-        )
-        try:
-            merged_app_state, merged_user_state = cast(
-                "tuple[dict[str, Any] | None, dict[str, Any] | None]",
-                cast("Any", self._database()).run_in_transaction(job),
-            )
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
-        record = self._get_session(app_name, user_id, session_id)
-        if record is None:
-            msg = f"Session {session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-        record["state"] = merge_scoped_state(record["state"], merged_app_state, merged_user_state)
-        return record
-
-    def _insert_event(self, event_record: "StoredEvent") -> None:
-        self._run_write([self._build_insert_event_statement(event_record)])
-
-    def _get_events(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-        *,
-        read: bool = False,
-    ) -> "list[StoredEvent]":
-        query = self._build_get_events_query(app_name, user_id, session_id, after_timestamp, limit)
-        if query is None:
-            return []
-        sql, params, types = query
-        rows = self._run_read(sql, params, types, read=read)
-        if limit is not None:
-            rows = list(reversed(rows))
-        return self._decode_event_rows(rows)
-
-    def _append_event(self, event_record: StoredEvent) -> None:
-        """Synchronous implementation of append_event."""
-        app_name = event_record["app_name"]
-        user_id = event_record["user_id"]
-        session_id = event_record["session_id"]
-        check_sql, check_params, check_types = self._build_session_ownership_query(app_name, user_id, session_id)
-        insert_stmt = self._build_insert_event_statement(event_record)
-        job = _SpannerSyncAppendEventJob(
-            check_sql, check_params, check_types, insert_stmt, session_id=session_id, app_name=app_name, user_id=user_id
-        )
-        try:
-            cast("Any", self._database()).run_in_transaction(job)
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
-    def _delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_expired_events_statement(before, app_name)
-        return self._execute_update(sql, params, types)
-
-    def _delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_idle_sessions_statement(updated_before, app_name)
-        return self._execute_update(sql, params, types)
-
-    def _delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_idle_user_states_statement(updated_before, app_name)
-        return self._execute_update(sql, params, types)
-
-    def _get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        sql, params, types = self._build_get_app_state_query(app_name)
-        rows = self._run_read(sql, params, types)
-        if not rows:
-            return None
-        return self._decode_json(rows[0][0]) or {}
-
-    def _get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        sql, params, types = self._build_get_user_state_query(app_name, user_id)
-        rows = self._run_read(sql, params, types)
-        if not rows:
-            return None
-        return self._decode_json(rows[0][0]) or {}
-
-    def _upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
-        self._run_write([self._build_upsert_app_state_statement(app_name, state)])
-
-    def _upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-        self._run_write([self._build_upsert_user_state_statement(app_name, user_id, state)])
-
-    def _get_metadata(self, key: str) -> "str | None":
-        sql, params, types = self._build_get_metadata_query(key)
-        rows = self._run_read(sql, params, types)
-        if not rows:
-            return None
-        return str(rows[0][0])
-
-    def _set_metadata(self, key: str, value: str) -> None:
-        self._run_write([self._build_set_metadata_statement(key, value)])
-
-    def _create_tables(self) -> None:
-        ddl_statements = self._missing_table_ddl_statements(self._existing_tables())
-        try:
-            execute_ddl_sync(self._database(), ddl_statements, timeout=_DDL_TIMEOUT_SECONDS)
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
 
     def _sessions_table_ddl(self) -> str:
         return self._build_sessions_table_ddl()
@@ -1143,7 +1067,11 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
             await self.reconcile_schema()
             return
 
-        await self._create_tables()
+        ddl_statements = self._missing_table_ddl_statements(await self._existing_tables())
+        try:
+            await execute_ddl_async(await self._database(), ddl_statements, timeout=_DDL_TIMEOUT_SECONDS)
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     async def create_session(
         self,
@@ -1157,15 +1085,48 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
         user_state_delta: "dict[str, Any] | None" = None,
     ) -> StoredSession:
         """Create a new session."""
-        return await self._create_session(
-            session_id,
-            app_name,
-            user_id,
-            state,
-            owner_id,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
-        )
+        session_state = dict(state)
+        database = await self._database()
+        session_stmt = self._build_create_session_statement(session_id, app_name, user_id, session_state, owner_id)
+        app_sql, app_params, app_types = self._build_get_app_state_query(app_name)
+        user_sql, user_params, user_types = self._build_get_user_state_query(app_name, user_id)
+        app_delta = dict(app_state_delta) if app_state_delta else None
+        user_delta = dict(user_state_delta) if user_state_delta else None
+
+        async def _txn(transaction: "SpannerAsyncTransaction") -> "dict[str, Any]":
+            writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [session_stmt]
+            app_result = await cast("Any", transaction).execute_sql(app_sql, params=app_params, param_types=app_types)
+            current_app = _decode_spanner_state_rows([row async for row in app_result], self._decode_json)
+            final_app: dict[str, Any] | None = current_app
+            if app_delta:
+                merged_app = {**(current_app or {}), **app_delta}
+                writes.append(self._build_upsert_app_state_statement(app_name, merged_app))
+                final_app = merged_app
+            user_result = await cast("Any", transaction).execute_sql(
+                user_sql, params=user_params, param_types=user_types
+            )
+            current_user = _decode_spanner_state_rows([row async for row in user_result], self._decode_json)
+            final_user: dict[str, Any] | None = current_user
+            if user_delta:
+                merged_user = {**(current_user or {}), **user_delta}
+                writes.append(self._build_upsert_user_state_statement(app_name, user_id, merged_user))
+                final_user = merged_user
+            await _SpannerAsyncWriteJob(writes)(transaction)
+            return merge_scoped_state(session_state, final_app, final_user)
+
+        try:
+            merged_state = cast("dict[str, Any]", await database.run_in_transaction(_txn))
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
+        now = datetime.now(UTC)
+        return {
+            "id": session_id,
+            "app_name": app_name,
+            "user_id": user_id,
+            "state": merged_state,
+            "create_time": now,
+            "update_time": now,
+        }
 
     async def get_session(
         self, app_name: str, user_id: str, session_id: str, *, renew_for: "int | timedelta | None" = None
@@ -1182,7 +1143,7 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
 
     async def update_session_state(self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]") -> None:
         """Update session state."""
-        await self._update_session_state(app_name, user_id, session_id, state)
+        await self._run_write([self._build_update_session_state_statement(app_name, user_id, session_id, state)])
 
     async def list_sessions(
         self,
@@ -1196,9 +1157,14 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
     ) -> "list[StoredSession]":
         """List sessions for an app."""
         try:
-            return await self._list_sessions(
-                app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset, read=True
+            query = self._build_list_sessions_query(
+                app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset
             )
+            if query is None:
+                return []
+            sql, params, types = query
+            rows = await self._run_read(sql, params, types, read=True)
+            return [self._decode_session_row(row) for row in rows]
         except (NotFound, SQLSpecError) as exc:
             if _is_spanner_table_missing(exc, self._session_table):
                 return []
@@ -1208,11 +1174,31 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
 
     async def delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
         """Delete session and associated events."""
-        await self._delete_session(app_name, user_id, session_id)
+        await self._run_write(self._build_delete_session_statements(app_name, user_id, session_id))
 
     async def append_event(self, event_record: StoredEvent) -> None:
         """Append an event to a session."""
-        await self._append_event(event_record)
+        app_name = event_record["app_name"]
+        user_id = event_record["user_id"]
+        session_id = event_record["session_id"]
+        check_sql, check_params, check_types = self._build_session_ownership_query(app_name, user_id, session_id)
+        insert_sql, insert_params, insert_types = self._build_insert_event_statement(event_record)
+        database = await self._database()
+
+        async def _txn(transaction: "SpannerAsyncTransaction") -> None:
+            result_set = await cast("Any", transaction).execute_sql(
+                check_sql, params=check_params, param_types=check_types
+            )
+            rows = [row async for row in result_set]
+            if not rows:
+                msg = f"Session {session_id} not found for app={app_name!r}, user={user_id!r}"
+                raise ValueError(msg)
+            await transaction.execute_update(insert_sql, params=insert_params, param_types=insert_types)
+
+        try:
+            await database.run_in_transaction(_txn)
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     async def append_event_and_update_state(
         self,
@@ -1226,15 +1212,56 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
         user_state_delta: "dict[str, Any] | None" = None,
     ) -> StoredSession:
         """Atomically append an event and update the session's durable state."""
-        return await self._append_event_and_update_state(
-            event_record,
-            app_name,
-            user_id,
-            session_id,
-            state,
-            app_state_delta=app_state_delta,
-            user_state_delta=user_state_delta,
+        _validate_event_belongs_to_session(event_record, app_name, user_id, session_id)
+        session_state = dict(state)
+        database = await self._database()
+        update_sql, update_params, update_types = self._build_update_session_state_statement(
+            app_name, user_id, session_id, session_state
         )
+        insert_event_statement = self._build_insert_event_statement(event_record)
+        app_sql, app_params, app_types = self._build_get_app_state_query(app_name)
+        user_sql, user_params, user_types = self._build_get_user_state_query(app_name, user_id)
+        app_delta = dict(app_state_delta) if app_state_delta else None
+        user_delta = dict(user_state_delta) if user_state_delta else None
+
+        async def _txn(transaction: "SpannerAsyncTransaction") -> "tuple[dict[str, Any] | None, dict[str, Any] | None]":
+            updated = await transaction.execute_update(update_sql, params=update_params, param_types=update_types)
+            if updated == 0:
+                msg = f"Session {session_id} not found during append_event_and_update_state."
+                raise ValueError(msg)
+            writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [insert_event_statement]
+            merged_app: dict[str, Any] | None = None
+            if app_delta:
+                app_result = await cast("Any", transaction).execute_sql(
+                    app_sql, params=app_params, param_types=app_types
+                )
+                current_app = _decode_spanner_state_rows([row async for row in app_result], self._decode_json)
+                merged_app = {**(current_app or {}), **app_delta}
+                writes.append(self._build_upsert_app_state_statement(app_name, merged_app))
+            merged_user: dict[str, Any] | None = None
+            if user_delta:
+                user_result = await cast("Any", transaction).execute_sql(
+                    user_sql, params=user_params, param_types=user_types
+                )
+                current_user = _decode_spanner_state_rows([row async for row in user_result], self._decode_json)
+                merged_user = {**(current_user or {}), **user_delta}
+                writes.append(self._build_upsert_user_state_statement(app_name, user_id, merged_user))
+            await _SpannerAsyncWriteJob(writes)(transaction)
+            return merged_app, merged_user
+
+        try:
+            merged_app_state, merged_user_state = cast(
+                "tuple[dict[str, Any] | None, dict[str, Any] | None]", await database.run_in_transaction(_txn)
+            )
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
+
+        record = await self._get_session(app_name, user_id, session_id)
+        if record is None:
+            msg = f"Session {session_id} not found during append_event_and_update_state."
+            raise ValueError(msg)
+        record["state"] = merge_scoped_state(record["state"], merged_app_state, merged_user_state)
+        return record
 
     async def get_events(
         self,
@@ -1246,7 +1273,14 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
     ) -> "list[StoredEvent]":
         """Get events for a session."""
         try:
-            return await self._get_events(app_name, user_id, session_id, after_timestamp, limit, read=True)
+            query = self._build_get_events_query(app_name, user_id, session_id, after_timestamp, limit)
+            if query is None:
+                return []
+            sql, params, types = query
+            rows = await self._run_read(sql, params, types, read=True)
+            if limit is not None:
+                rows = list(reversed(rows))
+            return self._decode_event_rows(rows)
         except (NotFound, SQLSpecError) as exc:
             if _is_spanner_table_missing(exc, self._events_table, self._session_table):
                 return []
@@ -1256,39 +1290,60 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
 
     async def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than a timestamp, optionally scoped to one application."""
-        return await self._delete_expired_events(before, app_name)
+        sql, params, types = self._build_delete_before_statement(
+            self._events_table, "timestamp", "before", before, app_name
+        )
+        return await self._execute_update(sql, params, types)
 
     async def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions older than a timestamp, optionally scoped to one application."""
-        return await self._delete_idle_sessions(updated_before, app_name)
+        sql, params, types = self._build_delete_before_statement(
+            self._session_table, "update_time", "updated_before", updated_before, app_name
+        )
+        return await self._execute_update(sql, params, types)
 
     async def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete user-scoped state rows older than a timestamp, optionally scoped to one application."""
-        return await self._delete_idle_user_states(updated_before, app_name)
+        sql, params, types = self._build_delete_before_statement(
+            self._user_state_table, "update_time", "updated_before", updated_before, app_name
+        )
+        return await self._execute_update(sql, params, types)
 
     async def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state."""
-        return await self._get_app_state(app_name)
+        sql, params, types = self._build_get_app_state_query(app_name)
+        rows = await self._run_read(sql, params, types)
+        if not rows:
+            return None
+        return self._decode_json(rows[0][0]) or {}
 
     async def get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
         """Return user-scoped state."""
-        return await self._get_user_state(app_name, user_id)
+        sql, params, types = self._build_get_user_state_query(app_name, user_id)
+        rows = await self._run_read(sql, params, types)
+        if not rows:
+            return None
+        return self._decode_json(rows[0][0]) or {}
 
     async def upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
         """Insert or replace app-scoped state."""
-        await self._upsert_app_state(app_name, state)
+        await self._run_write([self._build_upsert_app_state_statement(app_name, state)])
 
     async def upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
         """Insert or replace user-scoped state."""
-        await self._upsert_user_state(app_name, user_id, state)
+        await self._run_write([self._build_upsert_user_state_statement(app_name, user_id, state)])
 
     async def get_metadata(self, key: str) -> "str | None":
         """Return a metadata value."""
-        return await self._get_metadata(key)
+        sql, params, types = self._build_get_metadata_query(key)
+        rows = await self._run_read(sql, params, types)
+        if not rows:
+            return None
+        return str(rows[0][0])
 
     async def set_metadata(self, key: str, value: str) -> None:
         """Set a metadata value."""
-        await self._set_metadata(key, value)
+        await self._run_write([self._build_set_metadata_statement(key, value)])
 
     async def get_schema_targets_async(self, driver: Any) -> "list[SchemaTarget]":
         """Return session-store SchemaTarget definitions without opening a session."""
@@ -1343,44 +1398,6 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
 
-    async def _create_session(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-        state: "dict[str, Any]",
-        owner_id: "Any | None" = None,
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        session_state = dict(state)
-        database = await self._database()
-        job = _SpannerAsyncCreateSessionJob(
-            session_stmt=self._build_create_session_statement(session_id, app_name, user_id, session_state, owner_id),
-            session_state=session_state,
-            app_query=self._build_get_app_state_query(app_name),
-            user_query=self._build_get_user_state_query(app_name, user_id),
-            app_state_delta=dict(app_state_delta) if app_state_delta else None,
-            user_state_delta=dict(user_state_delta) if user_state_delta else None,
-            app_upsert=lambda merged: self._build_upsert_app_state_statement(app_name, merged),
-            user_upsert=lambda merged: self._build_upsert_user_state_statement(app_name, user_id, merged),
-            decode_json=self._decode_json,
-        )
-        try:
-            merged_state = cast("dict[str, Any]", await database.run_in_transaction(job))
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-        now = datetime.now(UTC)
-        return {
-            "id": session_id,
-            "app_name": app_name,
-            "user_id": user_id,
-            "state": merged_state,
-            "create_time": now,
-            "update_time": now,
-        }
-
     async def _get_session(
         self,
         app_name: str,
@@ -1398,162 +1415,6 @@ class SpannerAsyncADKStore(_SpannerADKStoreMixin, BaseAsyncADKStore[SpannerAsync
         if not rows:
             return None
         return self._decode_session_row(rows[0])
-
-    async def _update_session_state(
-        self, app_name: str, user_id: str, session_id: str, state: "dict[str, Any]"
-    ) -> None:
-        await self._run_write([self._build_update_session_state_statement(app_name, user_id, session_id, state)])
-
-    async def _list_sessions(
-        self,
-        app_name: str,
-        user_id: "str | None" = None,
-        *,
-        order_by: "SessionOrderBy" = "update_time",
-        descending: bool = True,
-        limit: "int | None" = None,
-        offset: "int | None" = None,
-        read: bool = False,
-    ) -> "list[StoredSession]":
-        query = self._build_list_sessions_query(
-            app_name, user_id, order_by=order_by, descending=descending, limit=limit, offset=offset
-        )
-        if query is None:
-            return []
-        sql, params, types = query
-        rows = await self._run_read(sql, params, types, read=read)
-        return [self._decode_session_row(row) for row in rows]
-
-    async def _delete_session(self, app_name: str, user_id: str, session_id: str) -> None:
-        await self._run_write(self._build_delete_session_statements(app_name, user_id, session_id))
-
-    async def _append_event_and_update_state(
-        self,
-        event_record: "StoredEvent",
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        state: "dict[str, Any]",
-        *,
-        app_state_delta: "dict[str, Any] | None" = None,
-        user_state_delta: "dict[str, Any] | None" = None,
-    ) -> StoredSession:
-        """Atomically update session state and insert an event in one transaction."""
-        _validate_event_belongs_to_session(event_record, app_name, user_id, session_id)
-        session_state = dict(state)
-        database = await self._database()
-        job = _SpannerAsyncAppendAndUpdateJob(
-            update_statement=self._build_update_session_state_statement(app_name, user_id, session_id, session_state),
-            insert_event_statement=self._build_insert_event_statement(event_record),
-            session_id=session_id,
-            app_query=self._build_get_app_state_query(app_name),
-            user_query=self._build_get_user_state_query(app_name, user_id),
-            app_state_delta=dict(app_state_delta) if app_state_delta else None,
-            user_state_delta=dict(user_state_delta) if user_state_delta else None,
-            app_upsert=lambda merged: self._build_upsert_app_state_statement(app_name, merged),
-            user_upsert=lambda merged: self._build_upsert_user_state_statement(app_name, user_id, merged),
-            decode_json=self._decode_json,
-        )
-        try:
-            merged_app_state, merged_user_state = cast(
-                "tuple[dict[str, Any] | None, dict[str, Any] | None]", await database.run_in_transaction(job)
-            )
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
-        record = await self._get_session(app_name, user_id, session_id)
-        if record is None:
-            msg = f"Session {session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-        record["state"] = merge_scoped_state(record["state"], merged_app_state, merged_user_state)
-        return record
-
-    async def _insert_event(self, event_record: "StoredEvent") -> None:
-        await self._run_write([self._build_insert_event_statement(event_record)])
-
-    async def _get_events(
-        self,
-        app_name: str,
-        user_id: str,
-        session_id: str,
-        after_timestamp: "datetime | None" = None,
-        limit: "int | None" = None,
-        *,
-        read: bool = False,
-    ) -> "list[StoredEvent]":
-        query = self._build_get_events_query(app_name, user_id, session_id, after_timestamp, limit)
-        if query is None:
-            return []
-        sql, params, types = query
-        rows = await self._run_read(sql, params, types, read=read)
-        if limit is not None:
-            rows = list(reversed(rows))
-        return self._decode_event_rows(rows)
-
-    async def _append_event(self, event_record: StoredEvent) -> None:
-        """Asynchronous implementation of append_event."""
-        app_name = event_record["app_name"]
-        user_id = event_record["user_id"]
-        session_id = event_record["session_id"]
-        check_sql, check_params, check_types = self._build_session_ownership_query(app_name, user_id, session_id)
-        insert_stmt = self._build_insert_event_statement(event_record)
-        database = await self._database()
-        job = _SpannerAsyncAppendEventJob(
-            check_sql, check_params, check_types, insert_stmt, session_id=session_id, app_name=app_name, user_id=user_id
-        )
-        try:
-            await database.run_in_transaction(job)
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
-    async def _delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_expired_events_statement(before, app_name)
-        return await self._execute_update(sql, params, types)
-
-    async def _delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_idle_sessions_statement(updated_before, app_name)
-        return await self._execute_update(sql, params, types)
-
-    async def _delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_idle_user_states_statement(updated_before, app_name)
-        return await self._execute_update(sql, params, types)
-
-    async def _get_app_state(self, app_name: str) -> "dict[str, Any] | None":
-        sql, params, types = self._build_get_app_state_query(app_name)
-        rows = await self._run_read(sql, params, types)
-        if not rows:
-            return None
-        return self._decode_json(rows[0][0]) or {}
-
-    async def _get_user_state(self, app_name: str, user_id: str) -> "dict[str, Any] | None":
-        sql, params, types = self._build_get_user_state_query(app_name, user_id)
-        rows = await self._run_read(sql, params, types)
-        if not rows:
-            return None
-        return self._decode_json(rows[0][0]) or {}
-
-    async def _upsert_app_state(self, app_name: str, state: "dict[str, Any]") -> None:
-        await self._run_write([self._build_upsert_app_state_statement(app_name, state)])
-
-    async def _upsert_user_state(self, app_name: str, user_id: str, state: "dict[str, Any]") -> None:
-        await self._run_write([self._build_upsert_user_state_statement(app_name, user_id, state)])
-
-    async def _get_metadata(self, key: str) -> "str | None":
-        sql, params, types = self._build_get_metadata_query(key)
-        rows = await self._run_read(sql, params, types)
-        if not rows:
-            return None
-        return str(rows[0][0])
-
-    async def _set_metadata(self, key: str, value: str) -> None:
-        await self._run_write([self._build_set_metadata_statement(key, value)])
-
-    async def _create_tables(self) -> None:
-        ddl_statements = self._missing_table_ddl_statements(await self._existing_tables())
-        try:
-            await execute_ddl_async(await self._database(), ddl_statements, timeout=_DDL_TIMEOUT_SECONDS)
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
 
     async def _sessions_table_ddl(self) -> str:
         return self._build_sessions_table_ddl()
@@ -2033,11 +1894,48 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseSyncADKMemorySt
             self.reconcile_schema()
             return
 
-        self._create_tables()
+        if not self._enabled or self._memory_table in self._existing_tables():
+            return
+        try:
+            execute_ddl_sync(self._database(), self._memory_table_ddl(), timeout=_DDL_TIMEOUT_SECONDS)
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     def insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
         """Bulk insert memory entries with deduplication."""
-        return self._insert_memory_entries(entries, owner_id)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        unique_entries = self._deduplicate_entries(entries)
+        if not unique_entries:
+            return 0
+
+        event_ids = list(dict.fromkeys(entry["event_id"] for entry in unique_entries))
+        check_sql, check_params, check_types = self._build_existing_event_ids_query(event_ids)
+        candidates = [
+            (
+                (entry["app_name"], entry["user_id"], entry["event_id"]),
+                self._build_insert_memory_entry_statement(entry, owner_id),
+            )
+            for entry in unique_entries
+        ]
+
+        def _txn(transaction: "SpannerTransaction") -> int:
+            rows = cast("_SpannerReadProtocol", transaction).execute_sql(
+                check_sql, params=check_params, param_types=check_types
+            )
+            existing = {(str(row[0]), str(row[1]), str(row[2])) for row in rows}
+            statements = [stmt for key, stmt in candidates if key not in existing]
+            if not statements:
+                return 0
+            _SpannerSyncWriteJob(statements)(transaction)
+            return len(statements)
+
+        try:
+            return int(cast("Any", self._database()).run_in_transaction(_txn))
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     def search_entries(
         self,
@@ -2049,15 +1947,29 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseSyncADKMemorySt
         embedding: "Sequence[float] | None" = None,
     ) -> "list[StoredMemory]":
         """Search memory entries by text query or vector embedding."""
-        return self._search_entries(query, app_name, user_id, limit, scope_filter, embedding=embedding, read=True)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        if not query.strip() and embedding is None:
+            return []
+
+        effective_limit = limit if limit is not None else self._max_results
+        sql, params, types = self._build_search_entries_query(
+            query, app_name, user_id, effective_limit, scope_filter, embedding=embedding
+        )
+        rows = self._run_read(sql, params, types, read=True)
+        return self._rows_to_records(rows)
 
     def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries for a specific session, owned by an app and user."""
-        return self._delete_entries_by_session(session_id, app_name, user_id)
+        sql, params, types = self._build_delete_entries_by_session_statement(session_id, app_name, user_id)
+        return self._execute_update(sql, params, types)
 
     def delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
         """Delete memory entries older than specified days."""
-        return self._delete_entries_older_than(days, app_name, scope)
+        sql, params, types = self._build_delete_entries_older_than_statement(days, app_name, scope)
+        return self._execute_update(sql, params, types)
 
     def get_schema_targets_sync(self, driver: Any) -> "list[SchemaTarget]":
         """Return memory-store SchemaTarget definitions without opening a session."""
@@ -2109,76 +2021,11 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseSyncADKMemorySt
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
 
-    def _create_tables(self) -> None:
-        if not self._enabled or self._memory_table in self._existing_tables():
-            return
-        try:
-            execute_ddl_sync(self._database(), self._memory_table_ddl(), timeout=_DDL_TIMEOUT_SECONDS)
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
     def _memory_table_ddl(self) -> "list[str]":
         return self._build_memory_table_ddl()
 
     def _schema_targets(self) -> "list[SchemaTarget]":
         return self._build_memory_schema_targets()
-
-    def _insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        unique_entries = self._deduplicate_entries(entries)
-        if not unique_entries:
-            return 0
-
-        event_ids = list(dict.fromkeys(entry["event_id"] for entry in unique_entries))
-        check_sql, check_params, check_types = self._build_existing_event_ids_query(event_ids)
-        candidates = [
-            (
-                (entry["app_name"], entry["user_id"], entry["event_id"]),
-                self._build_insert_memory_entry_statement(entry, owner_id),
-            )
-            for entry in unique_entries
-        ]
-        job = _SpannerSyncMemoryInsertJob(check_sql, check_params, check_types, candidates)
-        try:
-            return int(cast("Any", self._database()).run_in_transaction(job))
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
-    def _search_entries(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: "int | None" = None,
-        scope_filter: Literal["all", "user", "app"] = "all",
-        embedding: "Sequence[float] | None" = None,
-        *,
-        read: bool = False,
-    ) -> "list[StoredMemory]":
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        if not query.strip() and embedding is None:
-            return []
-
-        effective_limit = limit if limit is not None else self._max_results
-        sql, params, types = self._build_search_entries_query(
-            query, app_name, user_id, effective_limit, scope_filter, embedding=embedding
-        )
-        rows = self._run_read(sql, params, types, read=read)
-        return self._rows_to_records(rows)
-
-    def _delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
-        sql, params, types = self._build_delete_entries_by_session_statement(session_id, app_name, user_id)
-        return self._execute_update(sql, params, types)
-
-    def _delete_entries_older_than(self, days: int, app_name: "str | None" = None, scope: "str | None" = None) -> int:
-        sql, params, types = self._build_delete_entries_older_than_statement(days, app_name, scope)
-        return self._execute_update(sql, params, types)
 
 
 class SpannerAsyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseAsyncADKMemoryStore[SpannerAsyncConfig]):
@@ -2224,11 +2071,51 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseAsyncADKMemory
             await self.reconcile_schema()
             return
 
-        await self._create_tables()
+        if not self._enabled or self._memory_table in await self._existing_tables():
+            return
+        try:
+            await execute_ddl_async(
+                await self._database(), await self._memory_table_ddl(), timeout=_DDL_TIMEOUT_SECONDS
+            )
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     async def insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
         """Bulk insert memory entries with deduplication."""
-        return await self._insert_memory_entries(entries, owner_id)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        unique_entries = self._deduplicate_entries(entries)
+        if not unique_entries:
+            return 0
+
+        event_ids = list(dict.fromkeys(entry["event_id"] for entry in unique_entries))
+        check_sql, check_params, check_types = self._build_existing_event_ids_query(event_ids)
+        candidates = [
+            (
+                (entry["app_name"], entry["user_id"], entry["event_id"]),
+                self._build_insert_memory_entry_statement(entry, owner_id),
+            )
+            for entry in unique_entries
+        ]
+        database = await self._database()
+
+        async def _txn(transaction: "SpannerAsyncTransaction") -> int:
+            result_set = await cast("Any", transaction).execute_sql(
+                check_sql, params=check_params, param_types=check_types
+            )
+            existing = {(str(row[0]), str(row[1]), str(row[2])) async for row in result_set}
+            statements = [stmt for key, stmt in candidates if key not in existing]
+            if not statements:
+                return 0
+            await _SpannerAsyncWriteJob(statements)(transaction)
+            return len(statements)
+
+        try:
+            return int(await database.run_in_transaction(_txn))
+        except SpannerGoogleAPICallError as exc:
+            raise create_mapped_exception(exc) from exc
 
     async def search_entries(
         self,
@@ -2240,17 +2127,31 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseAsyncADKMemory
         embedding: "Sequence[float] | None" = None,
     ) -> "list[StoredMemory]":
         """Search memory entries by text query or vector embedding."""
-        return await self._search_entries(query, app_name, user_id, limit, scope_filter, embedding=embedding, read=True)
+        if not self._enabled:
+            msg = "Memory store is disabled"
+            raise RuntimeError(msg)
+
+        if not query.strip() and embedding is None:
+            return []
+
+        effective_limit = limit if limit is not None else self._max_results
+        sql, params, types = self._build_search_entries_query(
+            query, app_name, user_id, effective_limit, scope_filter, embedding=embedding
+        )
+        rows = await self._run_read(sql, params, types, read=True)
+        return self._rows_to_records(rows)
 
     async def delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
         """Delete memory entries for a specific session, owned by an app and user."""
-        return await self._delete_entries_by_session(session_id, app_name, user_id)
+        sql, params, types = self._build_delete_entries_by_session_statement(session_id, app_name, user_id)
+        return await self._execute_update(sql, params, types)
 
     async def delete_entries_older_than(
         self, days: int, app_name: "str | None" = None, scope: "str | None" = None
     ) -> int:
         """Delete memory entries older than specified days."""
-        return await self._delete_entries_older_than(days, app_name, scope)
+        sql, params, types = self._build_delete_entries_older_than_statement(days, app_name, scope)
+        return await self._execute_update(sql, params, types)
 
     async def get_schema_targets_async(self, driver: Any) -> "list[SchemaTarget]":
         """Return memory-store SchemaTarget definitions without opening a session."""
@@ -2303,81 +2204,11 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryStoreMixin, BaseAsyncADKMemory
         except SpannerGoogleAPICallError as exc:
             raise create_mapped_exception(exc) from exc
 
-    async def _create_tables(self) -> None:
-        if not self._enabled or self._memory_table in await self._existing_tables():
-            return
-        try:
-            await execute_ddl_async(
-                await self._database(), await self._memory_table_ddl(), timeout=_DDL_TIMEOUT_SECONDS
-            )
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
     async def _memory_table_ddl(self) -> "list[str]":
         return self._build_memory_table_ddl()
 
     async def _schema_targets(self) -> "list[SchemaTarget]":
         return self._build_memory_schema_targets()
-
-    async def _insert_memory_entries(self, entries: "list[StoredMemory]", owner_id: "object | None" = None) -> int:
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        unique_entries = self._deduplicate_entries(entries)
-        if not unique_entries:
-            return 0
-
-        event_ids = list(dict.fromkeys(entry["event_id"] for entry in unique_entries))
-        check_sql, check_params, check_types = self._build_existing_event_ids_query(event_ids)
-        candidates = [
-            (
-                (entry["app_name"], entry["user_id"], entry["event_id"]),
-                self._build_insert_memory_entry_statement(entry, owner_id),
-            )
-            for entry in unique_entries
-        ]
-        database = await self._database()
-        job = _SpannerAsyncMemoryInsertJob(check_sql, check_params, check_types, candidates)
-        try:
-            return int(await database.run_in_transaction(job))
-        except SpannerGoogleAPICallError as exc:
-            raise create_mapped_exception(exc) from exc
-
-    async def _search_entries(
-        self,
-        query: str,
-        app_name: str,
-        user_id: str,
-        limit: "int | None" = None,
-        scope_filter: Literal["all", "user", "app"] = "all",
-        embedding: "Sequence[float] | None" = None,
-        *,
-        read: bool = False,
-    ) -> "list[StoredMemory]":
-        if not self._enabled:
-            msg = "Memory store is disabled"
-            raise RuntimeError(msg)
-
-        if not query.strip() and embedding is None:
-            return []
-
-        effective_limit = limit if limit is not None else self._max_results
-        sql, params, types = self._build_search_entries_query(
-            query, app_name, user_id, effective_limit, scope_filter, embedding=embedding
-        )
-        rows = await self._run_read(sql, params, types, read=read)
-        return self._rows_to_records(rows)
-
-    async def _delete_entries_by_session(self, session_id: str, app_name: str, user_id: str) -> int:
-        sql, params, types = self._build_delete_entries_by_session_statement(session_id, app_name, user_id)
-        return await self._execute_update(sql, params, types)
-
-    async def _delete_entries_older_than(
-        self, days: int, app_name: "str | None" = None, scope: "str | None" = None
-    ) -> int:
-        sql, params, types = self._build_delete_entries_older_than_statement(days, app_name, scope)
-        return await self._execute_update(sql, params, types)
 
 
 def _parse_spanner_target(table: str, ddl: str) -> SchemaTarget:
@@ -2399,38 +2230,6 @@ def _validate_event_belongs_to_session(event_record: StoredEvent, app_name: str,
     if record_scope != expected_scope:
         msg = f"event_record scope {record_scope!r} does not match {expected_scope!r}"
         raise ValueError(msg)
-
-
-async def _run_read_async(
-    database: "SpannerAsyncDatabase",
-    sql: str,
-    params: "dict[str, Any] | None" = None,
-    types: "dict[str, Any] | None" = None,
-) -> "list[Any]":
-    try:
-        async with cast("Any", database).snapshot() as snapshot:
-            result_set = await snapshot.execute_sql(sql, params=params, param_types=types)
-            return [row async for row in result_set]
-    except SpannerGoogleAPICallError as exc:
-        raise create_mapped_exception(exc) from exc
-
-
-def _json_param_type() -> Any:
-    try:
-        return SPANNER_PARAM_TYPES.JSON
-    except AttributeError:
-        return SPANNER_PARAM_TYPES.STRING
-
-
-def _extract_spanner_json_codecs(config: Any) -> "tuple[Callable[[Any], str], Callable[[str], Any]]":
-    driver_features = getattr(config, "driver_features", None)
-    features = driver_features if isinstance(driver_features, Mapping) else {}
-    serializer = features.get("json_serializer")
-    deserializer = features.get("json_deserializer")
-    return (
-        cast("Callable[[Any], str]", serializer if callable(serializer) else to_json),
-        cast("Callable[[str], Any]", deserializer if callable(deserializer) else from_json),
-    )
 
 
 def _extract_spanner_adk_options(config: Any) -> "tuple[int, str | None, str | None, str | None, str, str]":
@@ -2516,11 +2315,6 @@ def _adk_config(config: Any) -> SpannerADKConfig:
     return cast("SpannerADKConfig", adk_config)
 
 
-def _is_spanner_table_missing(exc: Exception, *table_names: str) -> bool:
-    message = str(exc).lower()
-    return "not found" in message and any(table_name.lower() in message for table_name in table_names)
-
-
 def _filter_existing_spanner_drops(statements: "list[str]", existing_tables: "set[str]") -> "list[str]":
     return [statement for statement in statements if _spanner_drop_statement_table(statement, existing_tables)]
 
@@ -2597,435 +2391,6 @@ class _SpannerAsyncWriteJob:
             return
         for sql, params, types in self._statements:
             await transaction.execute_update(sql, params=params, param_types=types)
-
-
-class _SpannerSyncAppendEventJob:
-    """Callable transaction work item verifying session ownership before inserting an ADK event."""
-
-    __slots__ = ("_app_name", "_check_params", "_check_sql", "_check_types", "_insert_stmt", "_session_id", "_user_id")
-
-    def __init__(
-        self,
-        check_sql: str,
-        check_params: "dict[str, Any]",
-        check_types: "dict[str, Any]",
-        insert_stmt: "tuple[str, dict[str, Any], dict[str, Any]]",
-        *,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> None:
-        self._check_sql = check_sql
-        self._check_params = check_params
-        self._check_types = check_types
-        self._insert_stmt = insert_stmt
-        self._session_id = session_id
-        self._app_name = app_name
-        self._user_id = user_id
-
-    def __call__(self, transaction: "SpannerTransaction") -> None:
-        rows = list(
-            cast("_SpannerReadProtocol", transaction).execute_sql(
-                self._check_sql, params=self._check_params, param_types=self._check_types
-            )
-        )
-        if not rows:
-            msg = f"Session {self._session_id} not found for app={self._app_name!r}, user={self._user_id!r}"
-            raise ValueError(msg)
-        sql, params, types = self._insert_stmt
-        cast("_SpannerWriteTransactionProtocol", transaction).execute_update(sql, params=params, param_types=types)
-
-
-class _SpannerAsyncAppendEventJob:
-    """Callable async transaction work item verifying session ownership before inserting an ADK event."""
-
-    __slots__ = ("_app_name", "_check_params", "_check_sql", "_check_types", "_insert_stmt", "_session_id", "_user_id")
-
-    def __init__(
-        self,
-        check_sql: str,
-        check_params: "dict[str, Any]",
-        check_types: "dict[str, Any]",
-        insert_stmt: "tuple[str, dict[str, Any], dict[str, Any]]",
-        *,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> None:
-        self._check_sql = check_sql
-        self._check_params = check_params
-        self._check_types = check_types
-        self._insert_stmt = insert_stmt
-        self._session_id = session_id
-        self._app_name = app_name
-        self._user_id = user_id
-
-    async def __call__(self, transaction: "SpannerAsyncTransaction") -> None:
-        result_set = await cast("Any", transaction).execute_sql(
-            self._check_sql, params=self._check_params, param_types=self._check_types
-        )
-        rows = [row async for row in result_set]
-        if not rows:
-            msg = f"Session {self._session_id} not found for app={self._app_name!r}, user={self._user_id!r}"
-            raise ValueError(msg)
-        sql, params, types = self._insert_stmt
-        await transaction.execute_update(sql, params=params, param_types=types)
-
-
-class _SpannerSyncCreateSessionJob:
-    """Callable transaction work item inserting an ADK session and merging/reading scoped state."""
-
-    __slots__ = (
-        "_app_query",
-        "_app_state_delta",
-        "_app_upsert",
-        "_decode_json",
-        "_session_state",
-        "_session_stmt",
-        "_user_query",
-        "_user_state_delta",
-        "_user_upsert",
-    )
-
-    def __init__(
-        self,
-        *,
-        session_stmt: "tuple[str, dict[str, Any], dict[str, Any]]",
-        session_state: "dict[str, Any]",
-        app_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        user_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        app_state_delta: "dict[str, Any] | None",
-        user_state_delta: "dict[str, Any] | None",
-        app_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        user_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        decode_json: "Callable[[Any], Any]",
-    ) -> None:
-        self._session_stmt = session_stmt
-        self._session_state = session_state
-        self._app_query = app_query
-        self._user_query = user_query
-        self._app_state_delta = app_state_delta
-        self._user_state_delta = user_state_delta
-        self._app_upsert = app_upsert
-        self._user_upsert = user_upsert
-        self._decode_json = decode_json
-
-    def __call__(self, transaction: "SpannerTransaction") -> "dict[str, Any]":
-        reader = cast("_SpannerReadProtocol", transaction)
-        writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [self._session_stmt]
-        app_sql, app_params, app_types = self._app_query
-        current_app = _decode_spanner_state_rows(
-            list(reader.execute_sql(app_sql, params=app_params, param_types=app_types)), self._decode_json
-        )
-        final_app: dict[str, Any] | None = current_app
-        if self._app_state_delta:
-            merged_app = {**(current_app or {}), **self._app_state_delta}
-            writes.append(self._app_upsert(merged_app))
-            final_app = merged_app
-        user_sql, user_params, user_types = self._user_query
-        current_user = _decode_spanner_state_rows(
-            list(reader.execute_sql(user_sql, params=user_params, param_types=user_types)), self._decode_json
-        )
-        final_user: dict[str, Any] | None = current_user
-        if self._user_state_delta:
-            merged_user = {**(current_user or {}), **self._user_state_delta}
-            writes.append(self._user_upsert(merged_user))
-            final_user = merged_user
-        _SpannerSyncWriteJob(writes)(transaction)
-        return merge_scoped_state(self._session_state, final_app, final_user)
-
-
-class _SpannerAsyncCreateSessionJob:
-    """Callable async transaction work item inserting an ADK session and merging/reading scoped state."""
-
-    __slots__ = (
-        "_app_query",
-        "_app_state_delta",
-        "_app_upsert",
-        "_decode_json",
-        "_session_state",
-        "_session_stmt",
-        "_user_query",
-        "_user_state_delta",
-        "_user_upsert",
-    )
-
-    def __init__(
-        self,
-        *,
-        session_stmt: "tuple[str, dict[str, Any], dict[str, Any]]",
-        session_state: "dict[str, Any]",
-        app_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        user_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        app_state_delta: "dict[str, Any] | None",
-        user_state_delta: "dict[str, Any] | None",
-        app_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        user_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        decode_json: "Callable[[Any], Any]",
-    ) -> None:
-        self._session_stmt = session_stmt
-        self._session_state = session_state
-        self._app_query = app_query
-        self._user_query = user_query
-        self._app_state_delta = app_state_delta
-        self._user_state_delta = user_state_delta
-        self._app_upsert = app_upsert
-        self._user_upsert = user_upsert
-        self._decode_json = decode_json
-
-    async def __call__(self, transaction: "SpannerAsyncTransaction") -> "dict[str, Any]":
-        writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [self._session_stmt]
-        app_sql, app_params, app_types = self._app_query
-        app_result = await cast("Any", transaction).execute_sql(app_sql, params=app_params, param_types=app_types)
-        current_app = _decode_spanner_state_rows([row async for row in app_result], self._decode_json)
-        final_app: dict[str, Any] | None = current_app
-        if self._app_state_delta:
-            merged_app = {**(current_app or {}), **self._app_state_delta}
-            writes.append(self._app_upsert(merged_app))
-            final_app = merged_app
-        user_sql, user_params, user_types = self._user_query
-        user_result = await cast("Any", transaction).execute_sql(user_sql, params=user_params, param_types=user_types)
-        current_user = _decode_spanner_state_rows([row async for row in user_result], self._decode_json)
-        final_user: dict[str, Any] | None = current_user
-        if self._user_state_delta:
-            merged_user = {**(current_user or {}), **self._user_state_delta}
-            writes.append(self._user_upsert(merged_user))
-            final_user = merged_user
-        await _SpannerAsyncWriteJob(writes)(transaction)
-        return merge_scoped_state(self._session_state, final_app, final_user)
-
-
-class _SpannerSyncAppendAndUpdateJob:
-    """Callable transaction work item updating session state, merging scoped deltas, and inserting an ADK event."""
-
-    __slots__ = (
-        "_app_query",
-        "_app_state_delta",
-        "_app_upsert",
-        "_decode_json",
-        "_insert_event_statement",
-        "_session_id",
-        "_update_statement",
-        "_user_query",
-        "_user_state_delta",
-        "_user_upsert",
-    )
-
-    def __init__(
-        self,
-        *,
-        update_statement: "tuple[str, dict[str, Any], dict[str, Any]]",
-        insert_event_statement: "tuple[str, dict[str, Any], dict[str, Any]]",
-        session_id: str,
-        app_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        user_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        app_state_delta: "dict[str, Any] | None",
-        user_state_delta: "dict[str, Any] | None",
-        app_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        user_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        decode_json: "Callable[[Any], Any]",
-    ) -> None:
-        self._update_statement = update_statement
-        self._insert_event_statement = insert_event_statement
-        self._session_id = session_id
-        self._app_query = app_query
-        self._user_query = user_query
-        self._app_state_delta = app_state_delta
-        self._user_state_delta = user_state_delta
-        self._app_upsert = app_upsert
-        self._user_upsert = user_upsert
-        self._decode_json = decode_json
-
-    def __call__(self, transaction: "SpannerTransaction") -> "tuple[dict[str, Any] | None, dict[str, Any] | None]":
-        writer = cast("_SpannerWriteTransactionProtocol", transaction)
-        reader = cast("_SpannerReadProtocol", transaction)
-        update_sql, update_params, update_types = self._update_statement
-        updated = writer.execute_update(update_sql, params=update_params, param_types=update_types)
-        if updated == 0:
-            msg = f"Session {self._session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-        writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [self._insert_event_statement]
-        merged_app: dict[str, Any] | None = None
-        if self._app_state_delta:
-            app_sql, app_params, app_types = self._app_query
-            current_app = _decode_spanner_state_rows(
-                list(reader.execute_sql(app_sql, params=app_params, param_types=app_types)), self._decode_json
-            )
-            merged_app = {**(current_app or {}), **self._app_state_delta}
-            writes.append(self._app_upsert(merged_app))
-        merged_user: dict[str, Any] | None = None
-        if self._user_state_delta:
-            user_sql, user_params, user_types = self._user_query
-            current_user = _decode_spanner_state_rows(
-                list(reader.execute_sql(user_sql, params=user_params, param_types=user_types)), self._decode_json
-            )
-            merged_user = {**(current_user or {}), **self._user_state_delta}
-            writes.append(self._user_upsert(merged_user))
-        _SpannerSyncWriteJob(writes)(transaction)
-        return merged_app, merged_user
-
-
-class _SpannerAsyncAppendAndUpdateJob:
-    """Callable async transaction work item updating session state, merging scoped deltas, and inserting an event."""
-
-    __slots__ = (
-        "_app_query",
-        "_app_state_delta",
-        "_app_upsert",
-        "_decode_json",
-        "_insert_event_statement",
-        "_session_id",
-        "_update_statement",
-        "_user_query",
-        "_user_state_delta",
-        "_user_upsert",
-    )
-
-    def __init__(
-        self,
-        *,
-        update_statement: "tuple[str, dict[str, Any], dict[str, Any]]",
-        insert_event_statement: "tuple[str, dict[str, Any], dict[str, Any]]",
-        session_id: str,
-        app_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        user_query: "tuple[str, dict[str, Any], dict[str, Any]]",
-        app_state_delta: "dict[str, Any] | None",
-        user_state_delta: "dict[str, Any] | None",
-        app_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        user_upsert: "Callable[[dict[str, Any]], tuple[str, dict[str, Any], dict[str, Any]]]",
-        decode_json: "Callable[[Any], Any]",
-    ) -> None:
-        self._update_statement = update_statement
-        self._insert_event_statement = insert_event_statement
-        self._session_id = session_id
-        self._app_query = app_query
-        self._user_query = user_query
-        self._app_state_delta = app_state_delta
-        self._user_state_delta = user_state_delta
-        self._app_upsert = app_upsert
-        self._user_upsert = user_upsert
-        self._decode_json = decode_json
-
-    async def __call__(
-        self, transaction: "SpannerAsyncTransaction"
-    ) -> "tuple[dict[str, Any] | None, dict[str, Any] | None]":
-        update_sql, update_params, update_types = self._update_statement
-        updated = await transaction.execute_update(update_sql, params=update_params, param_types=update_types)
-        if updated == 0:
-            msg = f"Session {self._session_id} not found during append_event_and_update_state."
-            raise ValueError(msg)
-        writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = [self._insert_event_statement]
-        merged_app: dict[str, Any] | None = None
-        if self._app_state_delta:
-            app_sql, app_params, app_types = self._app_query
-            app_result = await cast("Any", transaction).execute_sql(app_sql, params=app_params, param_types=app_types)
-            current_app = _decode_spanner_state_rows([row async for row in app_result], self._decode_json)
-            merged_app = {**(current_app or {}), **self._app_state_delta}
-            writes.append(self._app_upsert(merged_app))
-        merged_user: dict[str, Any] | None = None
-        if self._user_state_delta:
-            user_sql, user_params, user_types = self._user_query
-            user_result = await cast("Any", transaction).execute_sql(
-                user_sql, params=user_params, param_types=user_types
-            )
-            current_user = _decode_spanner_state_rows([row async for row in user_result], self._decode_json)
-            merged_user = {**(current_user or {}), **self._user_state_delta}
-            writes.append(self._user_upsert(merged_user))
-        await _SpannerAsyncWriteJob(writes)(transaction)
-        return merged_app, merged_user
-
-
-class _SpannerSyncMemoryInsertJob:
-    """Callable transaction work item for Spanner sync ADK memory batch deduplication and insert."""
-
-    __slots__ = ("_candidates", "_check_params", "_check_sql", "_check_types")
-
-    def __init__(
-        self,
-        check_sql: str,
-        check_params: "dict[str, Any]",
-        check_types: "dict[str, Any]",
-        candidates: "list[tuple[tuple[str, str, str], tuple[str, dict[str, Any], dict[str, Any]]]]",
-    ) -> None:
-        self._check_sql = check_sql
-        self._check_params = check_params
-        self._check_types = check_types
-        self._candidates = candidates
-
-    def __call__(self, transaction: "SpannerTransaction") -> int:
-        rows = cast("_SpannerReadProtocol", transaction).execute_sql(
-            self._check_sql, params=self._check_params, param_types=self._check_types
-        )
-        existing = {(str(row[0]), str(row[1]), str(row[2])) for row in rows}
-        statements = [stmt for key, stmt in self._candidates if key not in existing]
-        if not statements:
-            return 0
-        _SpannerSyncWriteJob(statements)(transaction)
-        return len(statements)
-
-
-class _SpannerAsyncMemoryInsertJob:
-    """Callable async transaction work item for Spanner async ADK memory batch deduplication and insert."""
-
-    __slots__ = ("_candidates", "_check_params", "_check_sql", "_check_types")
-
-    def __init__(
-        self,
-        check_sql: str,
-        check_params: "dict[str, Any]",
-        check_types: "dict[str, Any]",
-        candidates: "list[tuple[tuple[str, str, str], tuple[str, dict[str, Any], dict[str, Any]]]]",
-    ) -> None:
-        self._check_sql = check_sql
-        self._check_params = check_params
-        self._check_types = check_types
-        self._candidates = candidates
-
-    async def __call__(self, transaction: "SpannerAsyncTransaction") -> int:
-        result_set = await cast("Any", transaction).execute_sql(
-            self._check_sql, params=self._check_params, param_types=self._check_types
-        )
-        existing = {(str(row[0]), str(row[1]), str(row[2])) async for row in result_set}
-        statements = [stmt for key, stmt in self._candidates if key not in existing]
-        if not statements:
-            return 0
-        await _SpannerAsyncWriteJob(statements)(transaction)
-        return len(statements)
-
-
-class _SpannerSyncUpdateJob:
-    """Callable transaction work item for Spanner sync ADK single DML updates."""
-
-    __slots__ = ("_params", "_sql", "_types")
-
-    def __init__(self, sql: str, params: "dict[str, Any]", types: "dict[str, Any]") -> None:
-        self._sql = sql
-        self._params = params
-        self._types = types
-
-    def __call__(self, transaction: "SpannerTransaction") -> int:
-        writer = cast("_SpannerWriteTransactionProtocol", transaction)
-        return int(writer.execute_update(self._sql, params=self._params, param_types=self._types))
-
-
-class _SpannerAsyncUpdateJob:
-    """Callable async transaction work item for Spanner async ADK single DML updates."""
-
-    __slots__ = ("_params", "_sql", "_types")
-
-    def __init__(self, sql: str, params: "dict[str, Any]", types: "dict[str, Any]") -> None:
-        self._sql = sql
-        self._params = params
-        self._types = types
-
-    async def __call__(self, transaction: "SpannerAsyncTransaction") -> int:
-        return int(await transaction.execute_update(self._sql, params=self._params, param_types=self._types))
-
-
-class _SpannerReadProtocol(Protocol):
-    def execute_sql(
-        self, sql: str, params: "dict[str, Any] | None" = None, param_types: "dict[str, Any] | None" = None
-    ) -> Iterable[Any]: ...
 
 
 def _build_spanner_scope_where(

@@ -86,11 +86,7 @@ def test_insert_event_preserves_event_record_timestamp() -> None:
         "event_data": {"content": "hello"},
     }
 
-    with patch.object(type(store), "_run_write") as run_write:
-        store._insert_event(event)
-
-    statements = run_write.call_args.args[0]
-    sql, params, _types = statements[0]
+    sql, params, _types = store._build_insert_event_statement(event)
     assert "@timestamp" in sql
     assert "PENDING_COMMIT_TIMESTAMP()" not in sql
     assert params["id"] == "event-1"
