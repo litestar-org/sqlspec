@@ -384,123 +384,67 @@ def _configured_filter_aggregator(config: FilterConfig) -> Callable[..., list[Fi
         Function that returns list of configured filters.
     """
 
-    parameters: dict[str, inspect.Parameter] = {}
     annotations: dict[str, Any] = {}
-    annotation: Any
 
     if cls := config.get("id_filter"):
-        annotation = NamedDependency[SkipValidation[InCollectionFilter[cls]]]  # type: ignore[valid-type]
-        parameters["id_filter"] = inspect.Parameter(
-            name="id_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["id_filter"] = annotation
+        annotations["id_filter"] = NamedDependency[SkipValidation[InCollectionFilter[cls]]]  # type: ignore[valid-type]
 
     if config.get("created_at"):
-        annotation = NamedDependency[SkipValidation[BeforeAfterFilter]]
-        parameters["created_filter"] = inspect.Parameter(
-            name="created_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["created_filter"] = annotation
+        annotations["created_filter"] = NamedDependency[SkipValidation[BeforeAfterFilter]]
 
     if config.get("updated_at"):
-        annotation = NamedDependency[SkipValidation[BeforeAfterFilter]]
-        parameters["updated_filter"] = inspect.Parameter(
-            name="updated_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["updated_filter"] = annotation
+        annotations["updated_filter"] = NamedDependency[SkipValidation[BeforeAfterFilter]]
 
     if config.get("search"):
-        annotation = NamedDependency[SkipValidation[SearchFilter]]
-        parameters["search_filter"] = inspect.Parameter(
-            name="search_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["search_filter"] = annotation
+        annotations["search_filter"] = NamedDependency[SkipValidation[SearchFilter]]
 
     if config.get("pagination_type") == "limit_offset":
-        annotation = NamedDependency[SkipValidation[LimitOffsetFilter]]
-        parameters["limit_offset_filter"] = inspect.Parameter(
-            name="limit_offset_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["limit_offset_filter"] = annotation
+        annotations["limit_offset_filter"] = NamedDependency[SkipValidation[LimitOffsetFilter]]
 
     if config.get("sort_field") and config.get("pagination_type") != "cursor":
-        annotation = NamedDependency[SkipValidation[OrderByFilter]]
-        parameters["order_by_filter"] = inspect.Parameter(
-            name="order_by_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["order_by_filter"] = annotation
+        annotations["order_by_filter"] = NamedDependency[SkipValidation[OrderByFilter]]
 
     if not_in_fields := config.get("not_in_fields"):
         not_in_fields = {not_in_fields} if isinstance(not_in_fields, (str, FieldNameType)) else not_in_fields
         for field_def in not_in_fields:
-            field_def = FieldNameType(name=field_def, type_hint=str) if isinstance(field_def, str) else field_def
-            annotation = NamedDependency[SkipValidation[NotInCollectionFilter[Any]]]
-            parameters[f"{field_def.name}_not_in_filter"] = inspect.Parameter(
-                name=f"{field_def.name}_not_in_filter",
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=annotation,
-            )
-            annotations[f"{field_def.name}_not_in_filter"] = annotation
+            name = field_def if isinstance(field_def, str) else field_def.name
+            annotations[f"{name}_not_in_filter"] = NamedDependency[SkipValidation[NotInCollectionFilter[Any]]]
 
     if in_fields := config.get("in_fields"):
         in_fields = {in_fields} if isinstance(in_fields, (str, FieldNameType)) else in_fields
         for field_def in in_fields:
-            field_def = FieldNameType(name=field_def, type_hint=str) if isinstance(field_def, str) else field_def
-            annotation = NamedDependency[SkipValidation[InCollectionFilter[Any]]]
-            parameters[f"{field_def.name}_in_filter"] = inspect.Parameter(
-                name=f"{field_def.name}_in_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-            )
-            annotations[f"{field_def.name}_in_filter"] = annotation
+            name = field_def if isinstance(field_def, str) else field_def.name
+            annotations[f"{name}_in_filter"] = NamedDependency[SkipValidation[InCollectionFilter[Any]]]
 
     if null_fields := config.get("null_fields"):
         null_fields = {null_fields} if isinstance(null_fields, str) else set(null_fields)
         for field_name in null_fields:
-            annotation = NamedDependency[SkipValidation[NullFilter]]
-            parameters[f"{field_name}_null_filter"] = inspect.Parameter(
-                name=f"{field_name}_null_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-            )
-            annotations[f"{field_name}_null_filter"] = annotation
+            annotations[f"{field_name}_null_filter"] = NamedDependency[SkipValidation[NullFilter]]
 
     if not_null_fields := config.get("not_null_fields"):
         not_null_fields = {not_null_fields} if isinstance(not_null_fields, str) else set(not_null_fields)
         for field_name in not_null_fields:
-            annotation = NamedDependency[SkipValidation[NotNullFilter]]
-            parameters[f"{field_name}_not_null_filter"] = inspect.Parameter(
-                name=f"{field_name}_not_null_filter",
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=annotation,
-            )
-            annotations[f"{field_name}_not_null_filter"] = annotation
+            annotations[f"{field_name}_not_null_filter"] = NamedDependency[SkipValidation[NotNullFilter]]
 
     if boolean_fields := config.get("boolean_fields"):
         boolean_fields = {boolean_fields} if isinstance(boolean_fields, str) else set(boolean_fields)
         for field_name in boolean_fields:
-            annotation = NamedDependency[SkipValidation[BooleanFilter]]
-            parameters[f"{field_name}_boolean_filter"] = inspect.Parameter(
-                name=f"{field_name}_boolean_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-            )
-            annotations[f"{field_name}_boolean_filter"] = annotation
+            annotations[f"{field_name}_boolean_filter"] = NamedDependency[SkipValidation[BooleanFilter]]
 
     if choice_fields := config.get("choice_fields"):
         choice_fields = {choice_fields} if isinstance(choice_fields, ChoiceField) else choice_fields
         for choice_def in choice_fields:
-            resolved_choice = ChoiceField(name=choice_def, choices=[]) if isinstance(choice_def, str) else choice_def
-            annotation = NamedDependency[SkipValidation[ChoicesFilter[Any]]]
-            parameters[f"{resolved_choice.name}_choices_filter"] = inspect.Parameter(
-                name=f"{resolved_choice.name}_choices_filter",
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=annotation,
-            )
-            annotations[f"{resolved_choice.name}_choices_filter"] = annotation
+            name = choice_def if isinstance(choice_def, str) else choice_def.name
+            annotations[f"{name}_choices_filter"] = NamedDependency[SkipValidation[ChoicesFilter[Any]]]
 
     if config.get("pagination_type") == "cursor":
-        annotation = NamedDependency[SkipValidation[CursorFilter]]
-        parameters["cursor_filter"] = inspect.Parameter(
-            name="cursor_filter", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-        )
-        annotations["cursor_filter"] = annotation
+        annotations["cursor_filter"] = NamedDependency[SkipValidation[CursorFilter]]
 
-    return _make_aggregate_filter_provider(list(parameters.values()), annotations)
+    parameters = [
+        inspect.Parameter(name=name, kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation)
+        for name, annotation in annotations.items()
+    ]
+    return _make_aggregate_filter_provider(parameters, annotations)
 
 
 def _make_hashable(value: Any) -> HashableType:
@@ -645,10 +589,6 @@ class _CollectionFilterProvider:
         )
         self.annotations = {self.param_name: annotation, "return": self.return_annotation}
 
-    def __call__(self, **kwargs: Any) -> Any:
-        values = kwargs.get(self.param_name)
-        return self.filter_cls[self.type_hint](field_name=self.field_name, values=values) if values else None
-
     def __deepcopy__(self, memo: dict[int, Any]) -> "_CollectionFilterProvider":
         return _memoize_deepcopy(
             self,
@@ -678,9 +618,6 @@ class _NullFilterProvider:
             return_annotation=self.return_annotation,
         )
         self.annotations = {self.param_name: annotation, "return": self.return_annotation}
-
-    def __call__(self, **kwargs: Any) -> Any:
-        return self.filter_cls(field_name=self.field_name) if kwargs.get(self.param_name) else None
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "_NullFilterProvider":
         return _memoize_deepcopy(
@@ -716,9 +653,6 @@ class _BeforeAfterFilterProvider:
             "return": BeforeAfterFilter,
         }
 
-    def __call__(self, **kwargs: Any) -> BeforeAfterFilter:
-        return BeforeAfterFilter(self.field_name, kwargs.get(self.before_param), kwargs.get(self.after_param))
-
     def __deepcopy__(self, memo: dict[int, Any]) -> "_BeforeAfterFilterProvider":
         return _memoize_deepcopy(
             self, _BeforeAfterFilterProvider(self.field_name, self.before_alias, self.after_alias), memo
@@ -740,9 +674,6 @@ class _IdFilterProvider:
             return_annotation=self.return_annotation,
         )
         self.annotations = {"ids": annotation, "return": self.return_annotation}
-
-    def __call__(self, ids: list[Any] | None = None) -> InCollectionFilter[Any]:
-        return InCollectionFilter(field_name=self.field_name, values=ids)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "_IdFilterProvider":
         return _memoize_deepcopy(self, _IdFilterProvider(self.field_name, self.id_type), memo)
@@ -782,10 +713,6 @@ class _LimitOffsetFilterProvider:
             "page_size": size_annotation,
             "return": self.return_annotation,
         }
-
-    def __call__(self, current_page: int = 1, page_size: int | None = None) -> LimitOffsetFilter:
-        resolved_page_size = page_size if page_size is not None else self.default_page_size
-        return LimitOffsetFilter(resolved_page_size, resolved_page_size * (current_page - 1))
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "_LimitOffsetFilterProvider":
         return _memoize_deepcopy(self, _LimitOffsetFilterProvider(self.default_page_size, self.max_page_size), memo)
@@ -847,19 +774,6 @@ class _CursorFilterProvider:
         self.signature = inspect.Signature(parameters=parameters, return_annotation=CursorFilter)
         self.annotations = {parameter.name: parameter.annotation for parameter in parameters}
         self.annotations["return"] = CursorFilter
-
-    async def __call__(
-        self,
-        cursor: str | None = None,
-        page_size: int | None = None,
-        field_name: str | None = None,
-        sort_order: SortOrder | None = None,
-        state: State = _UNSET_STATE,
-        request: Request[Any, Any, Any] = _UNSET_REQUEST,
-    ) -> CursorFilter:
-        return await _provide_cursor_filter(
-            self, cursor, page_size, field_name, sort_order, state=state, request=request
-        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "_CursorFilterProvider":
         return _memoize_deepcopy(
@@ -981,17 +895,6 @@ class _SearchFilterProvider:
             "return": SearchFilter,
         }
 
-    def __call__(self, search_string: StringOrNone = None, ignore_case: BooleanOrNone = None) -> SearchFilter:
-        field_names: set[Any] = (
-            set(self.search_fields.split(",")) if isinstance(self.search_fields, str) else set(self.search_fields)
-        )
-        return SearchFilter(
-            field_name=field_names,
-            value=search_string,
-            ignore_case=self.ignore_case_default if ignore_case is None else ignore_case,
-            escape_wildcards=self.escape_wildcards_default,
-        )
-
     def __deepcopy__(self, memo: dict[int, Any]) -> "_SearchFilterProvider":
         return _memoize_deepcopy(
             self,
@@ -1038,20 +941,62 @@ class _OrderByProvider:
         )
         self.annotations = {"field_name": field_annotation, "sort_order": order_annotation, "return": OrderByFilter}
 
-    def __call__(self, field_name: StringOrNone = None, sort_order: SortOrderOrNone = None) -> OrderByFilter:
-        resolved_field = (
-            self.sort_resolution.normalize(field_name) if field_name else self.sort_resolution.default_field
-        )
-        if resolved_field is None:
-            msg = f"Invalid orderBy field '{field_name}'. Allowed fields: {self.allowed_field_names}"
-            raise ValidationException(detail=msg)
-        return OrderByFilter(field_name=resolved_field, sort_order=sort_order or self.sort_order_default)
-
     def __deepcopy__(self, memo: dict[int, Any]) -> "_OrderByProvider":
         config: FilterConfig = {"sort_order": self.sort_order_default, "sort_field_camelize": self.sort_field_camelize}
         if self.sort_field_aliases is not None:
             config["sort_field_aliases"] = copy.deepcopy(self.sort_field_aliases, memo)
         return _memoize_deepcopy(self, _OrderByProvider(copy.deepcopy(self.sort_field, memo), config), memo)
+
+
+class _BooleanFilterProvider:
+    __slots__ = ("annotations", "field_name", "param_name", "return_annotation", "signature")
+
+    def __init__(self, field_name: str) -> None:
+        self.field_name = field_name
+        self.param_name = f"{field_name}_boolean"
+        self.return_annotation = BooleanFilter | None
+        annotation = _query_parameter_annotation(
+            bool | None, QueryParameter(name=camelize(self.param_name), required=False)
+        )
+        self.signature = inspect.Signature(
+            parameters=[
+                inspect.Parameter(
+                    self.param_name, kind=inspect.Parameter.KEYWORD_ONLY, default=None, annotation=annotation
+                )
+            ],
+            return_annotation=self.return_annotation,
+        )
+        self.annotations = {self.param_name: annotation, "return": self.return_annotation}
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_BooleanFilterProvider":
+        return _memoize_deepcopy(self, _BooleanFilterProvider(self.field_name), memo)
+
+
+class _ChoicesFilterProvider:
+    __slots__ = ("annotations", "choices", "field_name", "param_name", "return_annotation", "signature")
+
+    def __init__(self, field_name: str, choices: list[Any] | tuple[Any, ...] | type[Enum]) -> None:
+        self.field_name = field_name
+        self.choices = choices
+        self.param_name = f"{field_name}_choices"
+        choices_type = normalize_choice_field_types(choices)
+        self.return_annotation = ChoicesFilter[Any] | None
+        annotation = _query_parameter_annotation(
+            _collection_value_annotation(list, choices_type),
+            QueryParameter(name=camelize(self.param_name), required=False),
+        )
+        self.signature = inspect.Signature(
+            parameters=[
+                inspect.Parameter(
+                    self.param_name, kind=inspect.Parameter.KEYWORD_ONLY, default=None, annotation=annotation
+                )
+            ],
+            return_annotation=self.return_annotation,
+        )
+        self.annotations = {self.param_name: annotation, "return": self.return_annotation}
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ChoicesFilterProvider":
+        return _memoize_deepcopy(self, _ChoicesFilterProvider(self.field_name, copy.deepcopy(self.choices, memo)), memo)
 
 
 def _resolve_sort_field_aliases(
@@ -1160,71 +1105,6 @@ def _provide_order_by_filter(
     return OrderByFilter(field_name=resolved_field, sort_order=sort_order or context.sort_order_default)
 
 
-def _build_in_collection_provider(field: FieldNameType, *, negated: bool) -> Callable[..., Any]:
-    return _bind_provider(_CollectionFilterProvider(field, negated=negated), _provide_collection_filter)
-
-
-def _build_null_provider(field_name: str, *, negated: bool) -> Callable[..., Any]:
-    return _bind_provider(_NullFilterProvider(field_name, negated=negated), _provide_null_filter)
-
-
-def _build_before_after_provider(field_name: str, before_alias: str, after_alias: str) -> Callable[..., Any]:
-    return _bind_provider(
-        _BeforeAfterFilterProvider(field_name, before_alias, after_alias), _provide_before_after_filter
-    )
-
-
-class _BooleanFilterProvider:
-    __slots__ = ("annotations", "field_name", "param_name", "return_annotation", "signature")
-
-    def __init__(self, field_name: str) -> None:
-        self.field_name = field_name
-        self.param_name = f"{field_name}_boolean"
-        self.return_annotation = BooleanFilter | None
-        annotation = _query_parameter_annotation(
-            bool | None, QueryParameter(name=camelize(self.param_name), required=False)
-        )
-        self.signature = inspect.Signature(
-            parameters=[
-                inspect.Parameter(
-                    self.param_name, kind=inspect.Parameter.KEYWORD_ONLY, default=None, annotation=annotation
-                )
-            ],
-            return_annotation=self.return_annotation,
-        )
-        self.annotations = {self.param_name: annotation, "return": self.return_annotation}
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> "_BooleanFilterProvider":
-        return _memoize_deepcopy(self, _BooleanFilterProvider(self.field_name), memo)
-
-
-class _ChoicesFilterProvider:
-    __slots__ = ("annotations", "choices", "field_name", "param_name", "return_annotation", "signature")
-
-    def __init__(self, field_name: str, choices: list[Any] | tuple[Any, ...] | type[Enum]) -> None:
-        self.field_name = field_name
-        self.choices = choices
-        self.param_name = f"{field_name}_choices"
-        choices_type = normalize_choice_field_types(choices)
-        self.return_annotation = ChoicesFilter[Any] | None
-        annotation = _query_parameter_annotation(
-            _collection_value_annotation(list, choices_type),
-            QueryParameter(name=camelize(self.param_name), required=False),
-        )
-        self.signature = inspect.Signature(
-            parameters=[
-                inspect.Parameter(
-                    self.param_name, kind=inspect.Parameter.KEYWORD_ONLY, default=None, annotation=annotation
-                )
-            ],
-            return_annotation=self.return_annotation,
-        )
-        self.annotations = {self.param_name: annotation, "return": self.return_annotation}
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> "_ChoicesFilterProvider":
-        return _memoize_deepcopy(self, _ChoicesFilterProvider(self.field_name, copy.deepcopy(self.choices, memo)), memo)
-
-
 def _provide_boolean_filter(context: _BooleanFilterProvider, **kwargs: Any) -> BooleanFilter | None:
     val = kwargs.get(context.param_name)
     if val is None:
@@ -1237,3 +1117,17 @@ def _provide_choices_filter(context: _ChoicesFilterProvider, **kwargs: Any) -> A
     if not values:
         return None
     return ChoicesFilter[Any](field_name=context.field_name, values=values)
+
+
+def _build_in_collection_provider(field: FieldNameType, *, negated: bool) -> Callable[..., Any]:
+    return _bind_provider(_CollectionFilterProvider(field, negated=negated), _provide_collection_filter)
+
+
+def _build_null_provider(field_name: str, *, negated: bool) -> Callable[..., Any]:
+    return _bind_provider(_NullFilterProvider(field_name, negated=negated), _provide_null_filter)
+
+
+def _build_before_after_provider(field_name: str, before_alias: str, after_alias: str) -> Callable[..., Any]:
+    return _bind_provider(
+        _BeforeAfterFilterProvider(field_name, before_alias, after_alias), _provide_before_after_filter
+    )
