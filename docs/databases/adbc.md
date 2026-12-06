@@ -82,19 +82,20 @@ Choose `AdbcConfig` when your primary workload extracts or ingests Arrow, Polars
 
 ## Connection & Pool Configuration
 
-### PostgreSQL Connection Reuse
+### PostgreSQL and Snowflake Connection Reuse
 
 | Driver | Underlying Engine | Arrow Path | Pool / Reuse Model |
 | --- | --- | --- | --- |
 | `AdbcConfig` (`driver="postgres"`) | `adbc-driver-postgresql` | C Data Interface (`__arrow_c_stream__` + binary `COPY` ingest) | Optional `AdbcConnectionPool` via `pool_config={"max_size": 4, "timeout": 30.0}` (`DISCARD ALL` reset on return; `pool_config=None` opens per-session connections). |
-| `AdbcConfig` (`duckdb`, `sqlite`, `snowflake`, `bigquery`, `oracle`, `db2`, `teradata`, `flightsql`) | Respective ADBC C/Go/C++ driver | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Per-session connection (or caller-managed `connection_instance`); supports dynamic `auth_token_provider` in `connection_config`. |
+| `AdbcConfig` (`driver="snowflake"`) | `adbc-driver-snowflake` | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Optional `AdbcConnectionPool` via `pool_config={"max_size": 4, "timeout": 30.0}` (clone pooling over the shared authenticated `AdbcDatabase`, `rollback()` reset on return; requires `autocommit=False`, `adbc-driver-manager>=1.12.0`, `adbc-driver-snowflake>=1.11.0`; `pool_config=None` opens per-session connections). |
+| `AdbcConfig` (`duckdb`, `sqlite`, `bigquery`, `oracle`, `db2`, `teradata`, `flightsql`) | Respective ADBC C/Go/C++ driver | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Per-session connection (or caller-managed `connection_instance`); supports dynamic `auth_token_provider` in `connection_config`. |
 | [`ArrowOdbcConfig`](arrow-odbc.md) | Rust `arrow-odbc` over unixODBC / Windows ODBC | Pre-allocated Rust ODBC columnar batch buffers | Process-wide ODBC Driver Manager connection pooling (`driver_features={"enable_pooling": True}`). |
 
 ### Snowflake Authentication and Stage SQL
 
 Install `sqlspec[adbc]` and `adbc-driver-snowflake` to use Snowflake through the Arrow driver.
-Snowflake opens a connection for each session; close sessions with `config.provide_session()`.
-For the native connector, pooling, and staged Parquet uploads, see the [Snowflake guide](snowflake.md).
+By default Snowflake opens a connection for each session; pass `pool_config={}` (or `{"max_size": 4, "timeout": 30.0}`) to enable bounded clone pooling over a shared authenticated seed (`autocommit=False`, `adbc-driver-manager>=1.12.0`, `adbc-driver-snowflake>=1.11.0`) and call `config.close_pool()` on shutdown.
+For the native connector, TOML profiles, and staged Parquet uploads, see the [Snowflake guide](snowflake.md).
 
 === "Access token"
 
@@ -117,14 +118,18 @@ For the native connector, pooling, and staged Parquet uploads, see the [Snowflak
             "auth_token_provider": load_token,
             "login_timeout": 30,
             "query_tag": "orders-etl",
-        }
+        },
+        pool_config={"max_size": 4, "timeout": 30.0},
     )
-    with config.provide_session() as session:
-        rows = session.select("SELECT :status AS status", status="ready")
+    try:
+        with config.provide_session() as session:
+            rows = session.select("SELECT :status AS status", status="ready")
+    finally:
+        config.close_pool()
     ```
 
     Use `auth_type="oauth"` with the same token provider for OAuth.
-    The provider runs for each new connection.
+    The provider runs for each new connection (or when creating the pool seed when `pool_config` is set).
     Token modes refresh the authentication token without replacing a configured password.
 
 === "Workload identity"

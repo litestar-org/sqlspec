@@ -487,6 +487,158 @@ def test_adbc_pool_derive_preserves_settings_and_validates_overrides() -> None:
     config.close_pool()
 
 
+@pytest.mark.parametrize(
+    "connection_config",
+    [
+        {"driver_name": "snowflake", "account": "acme"},
+        {"driver": "snowflake", "account": "acme"},
+        {"driver_name": "sf", "account": "acme"},
+        {"uri": "snowflake://user:pass@acme/db/schema"},
+        {"driver_name": "adbc_driver_snowflake.dbapi.connect", "account": "acme"},
+    ],
+)
+def test_adbc_snowflake_pool_reuses_clones_and_skips_postgres_discard(
+    monkeypatch: pytest.MonkeyPatch, connection_config: dict[str, Any]
+) -> None:
+    """Snowflake ADBC pooling reuses clones lazily with rollback-only reset across all driver forms."""
+    seed, lease, standalone = MagicMock(), MagicMock(), MagicMock()
+    seed.adbc_clone.return_value = lease
+    create = MagicMock(side_effect=[seed, standalone])
+    monkeypatch.setattr(import_module("adbc_driver_snowflake.dbapi"), "connect", create)
+    config = AdbcConfig(connection_config=connection_config, pool_config={})
+    pool = config.provide_pool()
+    assert isinstance(pool, AdbcConnectionPool)
+    create.assert_not_called()
+    with config.provide_session() as first:
+        assert first.connection is lease
+    with config.provide_session() as second:
+        assert second.connection is lease
+    with config.provide_connection() as raw_conn:
+        assert raw_conn is lease
+    create.assert_called_once()
+    seed.adbc_clone.assert_called_once_with()
+    assert lease.rollback.call_count == 3
+    lease.cursor.assert_not_called()
+    lease.adbc_connection.set_autocommit.assert_not_called()
+    assert config.create_connection() is standalone
+    standalone.close.assert_not_called()
+    config.close_pool()
+    seed.close.assert_called_once_with()
+    lease.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "autocommit",
+        "native_autocommit",
+        "custom_conn_kwargs",
+        "unknown_pool_key",
+        "injected",
+        "hook",
+        "size_zero",
+        "timeout",
+    ],
+)
+def test_adbc_snowflake_pool_rejects_unsupported_settings_before_native_io(
+    monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    """Unsupported Snowflake pooling settings fail closed before opening a native resource."""
+    create = MagicMock()
+    monkeypatch.setattr(import_module("adbc_driver_snowflake.dbapi"), "connect", create)
+    options: dict[str, Any] = {"connection_config": {"driver_name": "snowflake", "account": "acme"}, "pool_config": {}}
+    if invalid == "autocommit":
+        options["connection_config"]["autocommit"] = True
+    elif invalid == "native_autocommit":
+        options["connection_config"]["conn_kwargs"] = {"adbc.connection.autocommit": "true"}
+    elif invalid == "custom_conn_kwargs":
+        options["connection_config"]["conn_kwargs"] = {"adbc.snowflake.sql.db": "ANALYTICS"}
+    elif invalid == "unknown_pool_key":
+        options["pool_config"]["reset_mode"] = "postgres"
+    elif invalid == "injected":
+        options["connection_instance"] = MagicMock()
+    elif invalid == "hook":
+        options["driver_features"] = {"on_connection_create": lambda _connection: None}
+    elif invalid == "size_zero":
+        options["pool_config"]["max_size"] = 0
+    else:
+        options["pool_config"]["timeout"] = -1.0
+    with pytest.raises(ImproperConfigurationError):
+        AdbcConfig(**options)
+    create.assert_not_called()
+
+
+def test_adbc_snowflake_pool_allows_explicit_false_native_autocommit() -> None:
+    """Explicit false adbc.connection.autocommit in conn_kwargs remains valid for Snowflake pooling."""
+    config = AdbcConfig(
+        connection_config={
+            "driver_name": "snowflake",
+            "account": "acme",
+            "conn_kwargs": {"adbc.connection.autocommit": "false"},
+        },
+        pool_config={},
+    )
+    assert isinstance(config.provide_pool(), AdbcConnectionPool)
+    config.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("distribution", "installed", "expected_floor"),
+    [
+        ("adbc-driver-manager", "1.11.0", r"1\.12\.0"),
+        ("adbc-driver-manager", "1.12.0rc1", r"1\.12\.0"),
+        ("adbc-driver-manager", None, r"1\.12\.0"),
+        ("adbc-driver-snowflake", "1.10.0", r"1\.11\.0"),
+        ("adbc-driver-snowflake", "1.11.0rc1", r"1\.11\.0"),
+        ("adbc-driver-snowflake", "1.11.0.dev0", r"1\.11\.0"),
+        ("adbc-driver-snowflake", None, r"1\.11\.0"),
+    ],
+)
+def test_adbc_snowflake_pool_requires_supported_native_versions_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, distribution: str, installed: str | None, expected_floor: str
+) -> None:
+    """Snowflake pooling enforces adbc-driver-manager>=1.12.0 and adbc-driver-snowflake>=1.11.0."""
+    original_version = importlib.metadata.version
+
+    def version(name: str) -> str:
+        if name != distribution:
+            return original_version(name)
+        if installed is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    assert AdbcConfig(connection_config={"driver_name": "snowflake"}).create_pool() is None
+    with pytest.raises(ImproperConfigurationError, match=expected_floor):
+        AdbcConfig(connection_config={"driver_name": "snowflake"}, pool_config={})
+
+
+def test_adbc_snowflake_pool_derive_and_body_error_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Derived Snowflake pools stay independent and failing session bodies evict their clone."""
+    seed, first_lease, second_lease = MagicMock(), MagicMock(), MagicMock()
+    seed.adbc_clone.side_effect = [first_lease, second_lease]
+    monkeypatch.setattr(import_module("adbc_driver_snowflake.dbapi"), "connect", lambda **_kwargs: seed)
+    config = AdbcConfig(
+        connection_config={"driver_name": "snowflake", "account": "acme"}, pool_config={"max_size": 1, "timeout": 0}
+    )
+    derived = config.derive_pool(warehouse="COMPUTE_WH")
+    assert derived.provide_pool() is not config.provide_pool()
+    assert derived.derive_pool(pool_config=None).provide_pool() is None
+    primary = ValueError("snowflake query failed")
+    with pytest.raises(ValueError) as caught, config.provide_session() as session:
+        assert session.connection is first_lease
+        raise primary
+    assert caught.value is primary
+    first_lease.rollback.assert_called_once_with()
+    first_lease.close.assert_called_once_with()
+    with config.provide_session() as next_session:
+        assert next_session.connection is second_lease
+    derived.close_pool()
+    config.close_pool()
+    second_lease.close.assert_called_once_with()
+    seed.close.assert_called_once_with()
+
+
 @pytest.mark.parametrize("primary", [ValueError("hook failed"), KeyboardInterrupt("hook interrupted")])
 @pytest.mark.parametrize("cleanup_error", [None, RuntimeError("close failed"), SystemExit("close interrupted")])
 def test_adbc_config_hook_failure_closes_owned_connection(

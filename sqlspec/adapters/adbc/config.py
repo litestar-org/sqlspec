@@ -52,9 +52,14 @@ if TYPE_CHECKING:
 
 __all__ = ("AdbcConfig", "AdbcConnectionParams", "AdbcDriverFeatures", "AdbcPoolConfig")
 
+_POOLED_DRIVER_REQUIREMENTS: dict[str, tuple[str, tuple[int, int, int], str]] = {
+    "adbc_driver_postgresql.dbapi.connect": ("adbc-driver-postgresql", (1, 12, 0), "postgres"),
+    "adbc_driver_snowflake.dbapi.connect": ("adbc-driver-snowflake", (1, 11, 0), "snowflake"),
+}
+
 
 class AdbcPoolConfig(TypedDict):
-    """Optional PostgreSQL clone-pool bounds; an empty mapping enables defaults."""
+    """Optional PostgreSQL and Snowflake clone-pool bounds; an empty mapping enables defaults."""
 
     max_size: NotRequired[int]
     """Maximum simultaneous clone leases, excluding the original seed (default 4)."""
@@ -391,7 +396,7 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         Args:
             connection_config: Connection configuration parameters
             connection_instance: Pre-created connection instance to use instead of creating new one
-            pool_config: Optional PostgreSQL clone pooling; None preserves unpooled ownership.
+            pool_config: Optional PostgreSQL or Snowflake clone pooling; None preserves unpooled ownership.
             migration_config: Migration configuration
             statement_config: Default SQL statement configuration
             driver_features: Driver feature configuration (AdbcDriverFeatures)
@@ -758,7 +763,14 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
     def _create_pool(self) -> "AdbcConnectionPool | None":
         if self._pool_config is None:
             return None
-        return AdbcConnectionPool(self.create_connection, **self._pool_config)
+        driver_name = resolve_driver_name_from_config(self.connection_config)
+        reset_mode = _POOLED_DRIVER_REQUIREMENTS[driver_name][2]
+        return AdbcConnectionPool(
+            self.create_connection,
+            max_size=self._pool_config.get("max_size", 4),
+            timeout=self._pool_config.get("timeout", 30.0),
+            reset_mode=reset_mode,
+        )
 
     def _close_pool(self) -> None:
         self._shutdown_pool(retire=False)
@@ -796,6 +808,10 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
     def _validate_pool_settings(self, connection_instance: "AdbcConnection | None") -> None:
         if self._pool_config is None:
             return
+        unknown_keys = set(self._pool_config) - {"max_size", "timeout"}
+        if unknown_keys:
+            msg = f"Unsupported ADBC pool_config keys: {', '.join(sorted(unknown_keys))}."
+            raise ImproperConfigurationError(msg)
         max_size = self._pool_config.get("max_size", 4)
         timeout = self._pool_config.get("timeout", 30.0)
         if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0:
@@ -804,22 +820,32 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         if not math.isfinite(timeout) or timeout < 0:
             msg = "ADBC pool timeout must be finite and nonnegative."
             raise ImproperConfigurationError(msg)
-        if resolve_driver_name_from_config(self.connection_config) != "adbc_driver_postgresql.dbapi.connect":
-            msg = "ADBC pooling supports only the native PostgreSQL driver."
+        driver_name = resolve_driver_name_from_config(self.connection_config)
+        requirement = _POOLED_DRIVER_REQUIREMENTS.get(driver_name)
+        if requirement is None:
+            msg = "ADBC pooling supports only the native PostgreSQL and Snowflake drivers."
             raise ImproperConfigurationError(msg)
+        driver_dist, min_driver_version, reset_mode = requirement
         conn_kwargs = self.connection_config.get("conn_kwargs") or {}
         native_autocommit = conn_kwargs.get("adbc.connection.autocommit", False)
         if self.connection_config.get("autocommit", False) or native_autocommit not in (False, "false", "0", 0):
             msg = "ADBC pooling requires autocommit=False."
             raise ImproperConfigurationError(msg)
+        if reset_mode == "snowflake" and any(key != "adbc.connection.autocommit" for key in conn_kwargs):
+            msg = (
+                "Snowflake ADBC pooling does not support custom conn_kwargs; "
+                "pass Snowflake options in connection_config or db_kwargs."
+            )
+            raise ImproperConfigurationError(msg)
         if connection_instance is not None or self._user_connection_hook is not None:
             msg = "ADBC pooling does not support injected connections or connection initialization hooks."
             raise ImproperConfigurationError(msg)
-        for distribution in ("adbc-driver-manager", "adbc-driver-postgresql"):
+        for distribution, min_version in (("adbc-driver-manager", (1, 12, 0)), (driver_dist, min_driver_version)):
+            min_version_text = ".".join(str(part) for part in min_version)
             try:
                 installed = importlib.metadata.version(distribution)
             except importlib.metadata.PackageNotFoundError as exc:
-                msg = f"ADBC pooling requires {distribution}>=1.12.0."
+                msg = f"ADBC pooling requires {distribution}>={min_version_text}."
                 raise ImproperConfigurationError(msg) from exc
             match = re.fullmatch(
                 r"(\d+)\.(\d+)(?:\.(\d+))?((?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:\+[a-zA-Z0-9.-]+)?)",
@@ -827,8 +853,8 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
             )
             release = tuple(int(part or 0) for part in match.groups()[:3]) if match is not None else (0, 0, 0)
             suffix = match.group(4) if match is not None else ""
-            if release < (1, 12, 0) or (release == (1, 12, 0) and suffix.startswith(("a", "b", "rc", ".dev"))):
-                msg = f"ADBC pooling requires {distribution}>=1.12.0; installed version is {installed}."
+            if release < min_version or (release == min_version and suffix.startswith(("a", "b", "rc", ".dev"))):
+                msg = f"ADBC pooling requires {distribution}>={min_version_text}; installed version is {installed}."
                 raise ImproperConfigurationError(msg)
         if not callable(getattr(AdbcConnection, "adbc_clone", None)):
             msg = "ADBC pooling requires the public Connection.adbc_clone capability."

@@ -1,4 +1,4 @@
-"""Exclusive PostgreSQL ADBC connection leases."""
+"""Exclusive ADBC connection clone pooling."""
 
 import contextlib
 import math
@@ -33,6 +33,7 @@ class AdbcConnectionPool:
         "_max_size",
         "_pid",
         "_reservations",
+        "_reset_mode",
         "_seed",
         "_seed_lock",
         "_state",
@@ -40,7 +41,12 @@ class AdbcConnectionPool:
     )
 
     def __init__(
-        self, create_connection: "Callable[[], AdbcConnection]", *, max_size: object = 4, timeout: float = 30.0
+        self,
+        create_connection: "Callable[[], AdbcConnection]",
+        *,
+        max_size: object = 4,
+        timeout: float = 30.0,
+        reset_mode: str = "postgres",
     ) -> None:
         """Configure a lazy pool without opening any native connections.
 
@@ -52,9 +58,13 @@ class AdbcConnectionPool:
         if not math.isfinite(timeout) or timeout < 0:
             msg = "ADBC pool timeout must be finite and nonnegative."
             raise ImproperConfigurationError(msg)
+        if reset_mode not in {"postgres", "snowflake"}:
+            msg = f"Unsupported ADBC pool reset mode: {reset_mode!r}."
+            raise ImproperConfigurationError(msg)
         self._create_connection = create_connection
         self._max_size = max_size
         self._timeout = timeout
+        self._reset_mode = reset_mode
         self._pid = os.getpid()
         self._condition = threading.Condition(threading.Lock())
         self._seed_lock = threading.Lock()
@@ -190,6 +200,9 @@ class AdbcConnectionPool:
             raise DatabaseConnectionError(msg)
 
     def _reset_connection(self, connection: "AdbcConnection") -> None:
+        if self._reset_mode == "snowflake":
+            connection.rollback()
+            return
         cursor: AdbcRawCursor | None = None
         first_error: BaseException | None = None
         try:
