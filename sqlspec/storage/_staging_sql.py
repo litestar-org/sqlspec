@@ -548,11 +548,7 @@ def build_stage_merge_sql(
         else None
     )
     col_list = ", ".join(quoted_columns)
-    select_exprs = [
-        f"CAST({col} AS {validated_casts[col]})" if (validated_casts and col in validated_casts) else col
-        for col in quoted_columns
-    ]
-    select_list = ", ".join(select_exprs)
+    select_list = ", ".join(_stage_value(col, validated_casts) for col in quoted_columns)
     if not quoted_keys:
         return f"INSERT INTO {formatted_target} ({col_list}) SELECT {select_list} FROM {formatted_stage}"
 
@@ -585,13 +581,8 @@ def build_stage_merge_sql(
         )
 
     on_clause = " AND ".join(f"tgt.{key} = stg.{key}" for key in quoted_keys)
+    stage_values = ", ".join(_stage_value(col, validated_casts, "stg.") for col in quoted_columns)
     if norm in {"sybase", "teradata"}:
-        stage_values = ", ".join(
-            f"CAST(stg.{col} AS {validated_casts[col]})"
-            if (validated_casts and col in validated_casts)
-            else f"stg.{col}"
-            for col in quoted_columns
-        )
         insert_sql = (
             f"INSERT INTO {formatted_target} ({col_list}) SELECT {stage_values} FROM {formatted_stage} stg "
             f"WHERE NOT EXISTS (SELECT 1 FROM {formatted_target} tgt WHERE {on_clause})"
@@ -600,37 +591,20 @@ def build_stage_merge_sql(
             return insert_sql
         if norm == "teradata":
             src_assignments = ", ".join(
-                f"{col} = CAST(src.{col} AS {validated_casts[col]})"
-                if (validated_casts and col in validated_casts)
-                else f"{col} = src.{col}"
-                for col in update_columns
+                f"{col} = {_stage_value(col, validated_casts, 'src.')}" for col in update_columns
             )
             where_clause = " AND ".join(f"tgt.{key} = src.{key}" for key in quoted_keys)
             return f"UPDATE tgt FROM {formatted_target} tgt, {formatted_stage} src SET {src_assignments} WHERE {where_clause}; {insert_sql}"
-        assignments = ", ".join(
-            f"{col} = CAST(stg.{col} AS {validated_casts[col]})"
-            if (validated_casts and col in validated_casts)
-            else f"{col} = stg.{col}"
-            for col in update_columns
-        )
+        assignments = ", ".join(f"{col} = {_stage_value(col, validated_casts, 'stg.')}" for col in update_columns)
         return (
             f"UPDATE {formatted_target} SET {assignments} "
             f"FROM {formatted_target} tgt, {formatted_stage} stg WHERE {on_clause}; {insert_sql}"
         )
     matched_clause = ""
     if on_conflict == "update" and update_columns:
-        set_pairs = ", ".join(
-            f"tgt.{col} = CAST(stg.{col} AS {validated_casts[col]})"
-            if (validated_casts and col in validated_casts)
-            else f"tgt.{col} = stg.{col}"
-            for col in update_columns
-        )
+        set_pairs = ", ".join(f"tgt.{col} = {_stage_value(col, validated_casts, 'stg.')}" for col in update_columns)
         matched_clause = f" WHEN MATCHED THEN UPDATE SET {set_pairs}"
-    stage_vals = ", ".join(
-        f"CAST(stg.{col} AS {validated_casts[col]})" if (validated_casts and col in validated_casts) else f"stg.{col}"
-        for col in quoted_columns
-    )
-    not_matched_clause = f" WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({stage_vals})"
+    not_matched_clause = f" WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({stage_values})"
     terminator = ";" if norm == "mssql" else ""
     return f"MERGE INTO {formatted_target} tgt USING {formatted_stage} stg ON ({on_clause}){matched_clause}{not_matched_clause}{terminator}"
 
@@ -659,6 +633,12 @@ def build_delete_all_sql(dialect: str, table: str) -> str:
     if norm in _DELETE_REQUIRES_WHERE_DIALECTS:
         return f"DELETE FROM {formatted_table} WHERE TRUE"
     return f"DELETE FROM {formatted_table}"
+
+
+def _stage_value(column: str, casts: "dict[str, str] | None", prefix: str = "") -> str:
+    """Return a staged column reference, wrapped in ``CAST`` when ``casts`` names the column."""
+    value = f"{prefix}{column}"
+    return f"CAST({value} AS {casts[column]})" if casts and column in casts else value
 
 
 def _unwrap_identifier_delimiters(token: str) -> tuple[str, bool]:
