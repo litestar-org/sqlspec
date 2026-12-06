@@ -139,19 +139,6 @@ class DuckDBStore(BaseSQLSpecStore["DuckDBConfig"]):
         """
         return [f"DROP INDEX IF EXISTS idx_{self._table_name}_expires_at", f"DROP TABLE IF EXISTS {self._table_name}"]
 
-    def _datetime_to_timestamp(self, dt: "datetime | None") -> "str | None":
-        """Convert datetime to ISO 8601 string for DuckDB TIMESTAMPTZ storage.
-
-        Args:
-            dt: Datetime to convert (must be UTC-aware).
-
-        Returns:
-            ISO 8601 formatted string, or None if dt is None.
-        """
-        if dt is None:
-            return None
-        return dt.isoformat()
-
     def _timestamp_to_datetime(self, ts: "str | datetime | None") -> "datetime | None":
         """Convert TIMESTAMP string back to datetime.
 
@@ -199,7 +186,7 @@ class DuckDBStore(BaseSQLSpecStore["DuckDBConfig"]):
 
             if self._is_renewal_requested(renew_for) and expires_at_str is not None:
                 new_expires_at = self._calculate_expires_at(renew_for)
-                new_expires_at_str = self._datetime_to_timestamp(new_expires_at)
+                new_expires_at_str = new_expires_at.isoformat() if new_expires_at is not None else None
                 if new_expires_at_str is not None:
                     update_sql = f"""
                     UPDATE {self._table_name}
@@ -216,7 +203,7 @@ class DuckDBStore(BaseSQLSpecStore["DuckDBConfig"]):
         """Synchronous implementation of set."""
         data = self._value_to_bytes(value)
         expires_at = self._calculate_expires_at(expires_in)
-        expires_at_str = self._datetime_to_timestamp(expires_at)
+        expires_at_str = expires_at.isoformat() if expires_at is not None else None
 
         sql = f"""
         INSERT INTO {self._table_name} (session_id, data, expires_at)
