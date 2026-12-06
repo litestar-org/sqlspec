@@ -82,13 +82,13 @@ Choose `AdbcConfig` when your primary workload extracts or ingests Arrow, Polars
 
 ## Connection & Pool Configuration
 
-### PostgreSQL and Snowflake Connection Reuse
+### Clone Connection Pooling
 
 | Driver | Underlying Engine | Arrow Path | Pool / Reuse Model |
 | --- | --- | --- | --- |
-| `AdbcConfig` (`driver="postgres"`) | `adbc-driver-postgresql` | C Data Interface (`__arrow_c_stream__` + binary `COPY` ingest) | Optional `AdbcConnectionPool` via `pool_config={"max_size": 4, "timeout": 30.0}` (`DISCARD ALL` reset on return; `pool_config=None` opens per-session connections). |
-| `AdbcConfig` (`driver="snowflake"`) | `adbc-driver-snowflake` | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Optional `AdbcConnectionPool` via `pool_config={"max_size": 4, "timeout": 30.0}` (clone pooling over the shared authenticated `AdbcDatabase`, `rollback()` reset on return; requires `autocommit=False`, `adbc-driver-manager>=1.12.0`, `adbc-driver-snowflake>=1.11.0`; `pool_config=None` opens per-session connections). |
-| `AdbcConfig` (`duckdb`, `sqlite`, `bigquery`, `oracle`, `db2`, `teradata`, `flightsql`) | Respective ADBC C/Go/C++ driver | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Per-session connection (or caller-managed `connection_instance`); supports dynamic `auth_token_provider` in `connection_config`. |
+| `AdbcConfig` (`driver="postgres"`) | `adbc-driver-postgresql` | C Data Interface (`__arrow_c_stream__` + binary `COPY` ingest) | Optional `AdbcConnectionPool` via `pool_config={"max_size": 4, "timeout": 30.0}` (`DISCARD ALL` reset on return; requires `autocommit=False`, `adbc-driver-manager>=1.12.0`, `adbc-driver-postgresql>=1.12.0`; `pool_config=None` opens per-session connections). |
+| `AdbcConfig` (`snowflake`, `flightsql`, `oracle`, `db2`, `duckdb`, `sqlite`) | Respective ADBC C/Go/C++ driver | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Optional `AdbcConnectionPool` via `pool_config={"max_size": 4, "timeout": 30.0}` (clone pooling over the shared `AdbcDatabase` with `rollback()` reset on return; requires `autocommit=False`, `adbc-driver-manager>=1.12.0`, and minimum driver version: `adbc-driver-snowflake>=1.11.0`, `adbc-driver-flightsql>=1.12.0`, `adbc-driver-oracle>=1.0.0`, `adbc-driver-db2>=0.3.0`, `duckdb>=1.0.0`, `adbc-driver-sqlite>=1.12.0`; SQLite requires a file-backed database or `cache=shared` URI and pooled SQLite `provide_connection()` handles are base `adbc_driver_manager.dbapi.Connection` clones without `load_extension()`; `pool_config=None` opens per-session connections). |
+| `AdbcConfig` (`gizmosql`, `bigquery`, `teradata`, `quack`, custom shared libraries) | Respective ADBC driver | C Data Interface (`__arrow_c_stream__` + `adbc_ingest`) | Per-session connection (or caller-managed `connection_instance`); supports dynamic `auth_token_provider` in `connection_config` (use `driver="flightsql"` for pooled FlightSQL connections to GizmoSQL). |
 | [`ArrowOdbcConfig`](arrow-odbc.md) | Rust `arrow-odbc` over unixODBC / Windows ODBC | Pre-allocated Rust ODBC columnar batch buffers | Process-wide ODBC Driver Manager connection pooling (`driver_features={"enable_pooling": True}`). |
 
 ### Snowflake Authentication and Stage SQL

@@ -42,11 +42,11 @@ def test_adbc_pool_reuses_only_after_full_native_session_reset() -> None:
     assert pool.close() is True
 
 
-def test_adbc_pool_snowflake_reset_rolls_back_without_discard_all() -> None:
-    """Snowflake clone pooling resets leases with rollback without PostgreSQL DISCARD ALL."""
+def test_adbc_pool_rollback_reset_rolls_back_without_discard_all() -> None:
+    """Rollback-mode clone pooling resets leases with rollback without PostgreSQL DISCARD ALL."""
     seed, lease, replacement = MagicMock(), MagicMock(), MagicMock()
     seed.adbc_clone.side_effect = [lease, replacement]
-    pool = AdbcConnectionPool(lambda: seed, max_size=1, timeout=0, reset_mode="snowflake")
+    pool = AdbcConnectionPool(lambda: seed, max_size=1, timeout=0, reset_mode="rollback")
     assert pool.acquire() is lease
     pool.release(lease)
     assert lease.mock_calls == [call.rollback()]
@@ -58,15 +58,15 @@ def test_adbc_pool_snowflake_reset_rolls_back_without_discard_all() -> None:
 
 
 @pytest.mark.parametrize("close_fails", [False, True])
-def test_adbc_pool_snowflake_failed_reset_evicts_and_preserves_primary(close_fails: bool) -> None:
-    """A Snowflake rollback failure during release evicts the clone and preserves the error."""
+def test_adbc_pool_rollback_failed_reset_evicts_and_preserves_primary(close_fails: bool) -> None:
+    """A rollback failure during rollback-mode release evicts the clone and preserves the error."""
     seed, lease, replacement = MagicMock(), MagicMock(), MagicMock()
-    primary = RuntimeError("snowflake rollback failed")
+    primary = RuntimeError("rollback failed")
     seed.adbc_clone.side_effect = [lease, replacement]
     lease.rollback.side_effect = primary
     if close_fails:
         lease.close.side_effect = [KeyboardInterrupt("close interrupted"), None]
-    pool = AdbcConnectionPool(lambda: seed, max_size=1, timeout=0, reset_mode="snowflake")
+    pool = AdbcConnectionPool(lambda: seed, max_size=1, timeout=0, reset_mode="rollback")
     assert pool.acquire() is lease
     with pytest.raises(RuntimeError) as caught:
         pool.release(lease)
@@ -88,7 +88,7 @@ def test_adbc_pool_rejects_invalid_reset_mode() -> None:
     """Unsupported reset modes fail before any native connection creation."""
     create = MagicMock()
     with pytest.raises(ImproperConfigurationError, match="reset mode"):
-        AdbcConnectionPool(create, reset_mode="sqlite")
+        AdbcConnectionPool(create, reset_mode="unknown")
     create.assert_not_called()
 
 

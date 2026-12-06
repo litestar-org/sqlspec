@@ -58,7 +58,7 @@ class AdbcConnectionPool:
         if not math.isfinite(timeout) or timeout < 0:
             msg = "ADBC pool timeout must be finite and nonnegative."
             raise ImproperConfigurationError(msg)
-        if reset_mode not in {"postgres", "snowflake"}:
+        if reset_mode not in {"postgres", "rollback"}:
             msg = f"Unsupported ADBC pool reset mode: {reset_mode!r}."
             raise ImproperConfigurationError(msg)
         self._create_connection = create_connection
@@ -200,7 +200,7 @@ class AdbcConnectionPool:
             raise DatabaseConnectionError(msg)
 
     def _reset_connection(self, connection: "AdbcConnection") -> None:
-        if self._reset_mode == "snowflake":
+        if self._reset_mode == "rollback":
             connection.rollback()
             return
         cursor: AdbcRawCursor | None = None

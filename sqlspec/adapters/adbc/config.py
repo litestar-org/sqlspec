@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
+from urllib.parse import parse_qsl, urlsplit
 
 from sqlspec.adapters.adbc._typing import AdbcConnection, AdbcCursor, AdbcNativeError, AdbcSessionContext
 from sqlspec.adapters.adbc.core import (
@@ -17,6 +18,7 @@ from sqlspec.adapters.adbc.core import (
     create_duckdb_profile_path,
     create_mapped_exception,
     detect_postgres_extensions,
+    disable_adbc_duckdb_profiling,
     get_statement_config,
     is_postgres_dialect,
     normalize_connection_aliases,
@@ -52,14 +54,19 @@ if TYPE_CHECKING:
 
 __all__ = ("AdbcConfig", "AdbcConnectionParams", "AdbcDriverFeatures", "AdbcPoolConfig")
 
-_POOLED_DRIVER_REQUIREMENTS: dict[str, tuple[str, tuple[int, int, int], str]] = {
-    "adbc_driver_postgresql.dbapi.connect": ("adbc-driver-postgresql", (1, 12, 0), "postgres"),
-    "adbc_driver_snowflake.dbapi.connect": ("adbc-driver-snowflake", (1, 11, 0), "snowflake"),
+_POOLED_DRIVER_SPECS: dict[str, tuple[str, tuple[int, int, int], str, bool]] = {
+    "adbc_driver_postgresql.dbapi.connect": ("adbc-driver-postgresql", (1, 12, 0), "postgres", True),
+    "adbc_driver_snowflake.dbapi.connect": ("adbc-driver-snowflake", (1, 11, 0), "rollback", False),
+    "adbc_driver_sqlite.dbapi.connect": ("adbc-driver-sqlite", (1, 12, 0), "rollback", False),
+    "adbc_driver_duckdb.dbapi.connect": ("duckdb", (1, 0, 0), "rollback", False),
+    "adbc_driver_flightsql.dbapi.connect": ("adbc-driver-flightsql", (1, 12, 0), "rollback", False),
+    "adbc_driver_oracle.dbapi.connect": ("adbc-driver-oracle", (1, 0, 0), "rollback", False),
+    "adbc_driver_db2.dbapi.connect": ("adbc-driver-db2", (0, 3, 0), "rollback", False),
 }
 
 
 class AdbcPoolConfig(TypedDict):
-    """Optional PostgreSQL and Snowflake clone-pool bounds; an empty mapping enables defaults."""
+    """Optional ADBC clone-pool bounds for supported drivers; an empty mapping enables defaults."""
 
     max_size: NotRequired[int]
     """Maximum simultaneous clone leases, excluding the original seed (default 4)."""
@@ -320,10 +327,24 @@ class _AdbcSessionConnectionHandler(SyncPoolSessionFactory):
         self._connection = None
         self._profile_path = None
         raw_path = self._driver_features.pop("_duckdb_profile_path", None)
+        driver = kwargs.get("driver")
+        driver_features = getattr(driver, "driver_features", None) if driver is not None else None
+        driver_raw_path = (
+            driver_features.pop("_duckdb_profile_path", None) if isinstance(driver_features, dict) else None
+        )
+        has_profiling = profile_path is not None or raw_path is not None or driver_raw_path is not None
         try:
             if pool is not None:
-                driver = kwargs.get("driver")
                 discard = kwargs.get("exc_type") is not None or bool(driver is not None and driver.has_streams)
+                if has_profiling and not discard:
+                    try:
+                        disable_adbc_duckdb_profiling(connection)
+                    except Exception:
+                        discard = True
+                    except BaseException:
+                        with contextlib.suppress(BaseException):
+                            pool.release(connection, discard=True)
+                        raise
                 pool.release(connection, discard=discard)
             elif connection is not self._config.connection_instance:
                 connection.close()
@@ -333,8 +354,12 @@ class _AdbcSessionConnectionHandler(SyncPoolSessionFactory):
             try:
                 cleanup_duckdb_profile_path(profile_path)
             finally:
-                if isinstance(raw_path, str):
-                    cleanup_duckdb_profile_path(Path(raw_path))
+                try:
+                    if isinstance(raw_path, str):
+                        cleanup_duckdb_profile_path(Path(raw_path))
+                finally:
+                    if isinstance(driver_raw_path, str) and driver_raw_path != raw_path:
+                        cleanup_duckdb_profile_path(Path(driver_raw_path))
 
 
 class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcConnection | None, AdbcDriver]):
@@ -396,7 +421,7 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         Args:
             connection_config: Connection configuration parameters
             connection_instance: Pre-created connection instance to use instead of creating new one
-            pool_config: Optional PostgreSQL or Snowflake clone pooling; None preserves unpooled ownership.
+            pool_config: Optional clone pooling for supported ADBC drivers; None preserves unpooled ownership.
             migration_config: Migration configuration
             statement_config: Default SQL statement configuration
             driver_features: Driver feature configuration (AdbcDriverFeatures)
@@ -764,7 +789,7 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         if self._pool_config is None:
             return None
         driver_name = resolve_driver_name_from_config(self.connection_config)
-        reset_mode = _POOLED_DRIVER_REQUIREMENTS[driver_name][2]
+        reset_mode = _POOLED_DRIVER_SPECS[driver_name][2]
         return AdbcConnectionPool(
             self.create_connection,
             max_size=self._pool_config.get("max_size", 4),
@@ -821,21 +846,28 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
             msg = "ADBC pool timeout must be finite and nonnegative."
             raise ImproperConfigurationError(msg)
         driver_name = resolve_driver_name_from_config(self.connection_config)
-        requirement = _POOLED_DRIVER_REQUIREMENTS.get(driver_name)
-        if requirement is None:
-            msg = "ADBC pooling supports only the native PostgreSQL and Snowflake drivers."
+        spec = _POOLED_DRIVER_SPECS.get(driver_name)
+        if spec is None:
+            msg = (
+                "ADBC pooling supports only PostgreSQL, Snowflake, SQLite, DuckDB, FlightSQL, Oracle, and Db2 drivers."
+            )
             raise ImproperConfigurationError(msg)
-        driver_dist, min_driver_version, reset_mode = requirement
+        driver_dist, min_driver_version, _reset_mode, forwards_conn_kwargs = spec
         conn_kwargs = self.connection_config.get("conn_kwargs") or {}
         native_autocommit = conn_kwargs.get("adbc.connection.autocommit", False)
         if self.connection_config.get("autocommit", False) or native_autocommit not in (False, "false", "0", 0):
             msg = "ADBC pooling requires autocommit=False."
             raise ImproperConfigurationError(msg)
-        if reset_mode == "snowflake" and any(key != "adbc.connection.autocommit" for key in conn_kwargs):
+        if not forwards_conn_kwargs and any(key != "adbc.connection.autocommit" for key in conn_kwargs):
             msg = (
-                "Snowflake ADBC pooling does not support custom conn_kwargs; "
-                "pass Snowflake options in connection_config or db_kwargs."
+                f"ADBC pooling for '{driver_dist}' does not support custom conn_kwargs; "
+                "pass driver options in connection_config or db_kwargs."
             )
+            raise ImproperConfigurationError(msg)
+        if driver_name == "adbc_driver_sqlite.dbapi.connect" and self._is_unshared_sqlite_memory_uri(
+            self.connection_config
+        ):
+            msg = "SQLite ADBC pooling requires a file-backed database or shared-cache URI ('cache=shared')."
             raise ImproperConfigurationError(msg)
         if connection_instance is not None or self._user_connection_hook is not None:
             msg = "ADBC pooling does not support injected connections or connection initialization hooks."
@@ -859,6 +891,28 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         if not callable(getattr(AdbcConnection, "adbc_clone", None)):
             msg = "ADBC pooling requires the public Connection.adbc_clone capability."
             raise ImproperConfigurationError(msg)
+
+    @staticmethod
+    def _is_unshared_sqlite_memory_uri(connection_config: "Mapping[str, Any]") -> bool:
+        """Return True when a SQLite ADBC config targets a private per-connection in-memory database."""
+        db_kwargs = connection_config.get("db_kwargs")
+        nested_uri = db_kwargs.get("uri") if isinstance(db_kwargs, Mapping) else None
+        raw_uri = connection_config.get("uri") or nested_uri
+        if not isinstance(raw_uri, str):
+            return True
+        normalized = raw_uri.strip()
+        if normalized.lower().startswith("sqlite://"):
+            normalized = normalized[9:].strip()
+        if normalized in {"", ":memory:"}:
+            return True
+        if not normalized.startswith("file:"):
+            return False
+        parsed = urlsplit(normalized)
+        if not parsed.path and not parsed.netloc:
+            return True
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        is_memory = parsed.path == ":memory:" or params.get("mode") == "memory"
+        return is_memory and params.get("cache") != "shared"
 
 
 def _rollback_connection_instance(
