@@ -61,7 +61,70 @@ def adk_primary_read_scope() -> Generator[None, None, None]:
         _ADK_PRIMARY_READ.reset(token)
 
 
-class _ADKStoreCommon(Generic[ConfigT]):
+class _ADKBaseStoreCommon(Generic[ConfigT]):
+    """Configuration and read-routing state shared by ADK session, memory, and artifact stores."""
+
+    __slots__ = ("_config", "_default_replica_group", "_enable_replica_reads", "_read_config")
+
+    def __init__(self, config: ConfigT, *, read_config: ConfigT | None = None) -> None:
+        """Bind the primary configuration and resolve read-offload settings.
+
+        Args:
+            config: SQLSpec database configuration.
+            read_config: Optional compatible configuration for pure reads.
+        """
+        self._config = config
+        self._read_config = read_config
+        self._enable_replica_reads, self._default_replica_group = _resolve_adk_read_settings(config, read_config)
+
+    @property
+    def read_config(self) -> ConfigT | None:
+        """Return the explicitly configured reader, when supplied."""
+        return self._read_config
+
+    @property
+    def enable_replica_reads(self) -> bool:
+        """Return whether this store opts into pure-read offload."""
+        return self._enable_replica_reads
+
+    @property
+    def default_replica_group(self) -> str | None:
+        """Return the configured named replica group for ADK reads."""
+        return self._default_replica_group
+
+    @property
+    def config(self) -> ConfigT:
+        """Return the database configuration."""
+        return self._config
+
+    def _provide_replica_connection(
+        self, *, primary: bool = False, **kwargs: Any
+    ) -> AbstractContextManager[Any] | AbstractAsyncContextManager[Any]:
+        return _provide_adk_read_context(
+            self._config,
+            self._read_config,
+            self._enable_replica_reads,
+            self._default_replica_group,
+            primary,
+            False,
+            kwargs,
+        )
+
+    def _provide_replica_session(
+        self, *, primary: bool = False, **kwargs: Any
+    ) -> AbstractContextManager[Any] | AbstractAsyncContextManager[Any]:
+        return _provide_adk_read_context(
+            self._config,
+            self._read_config,
+            self._enable_replica_reads,
+            self._default_replica_group,
+            primary,
+            True,
+            kwargs,
+        )
+
+
+class _ADKStoreCommon(_ADKBaseStoreCommon[ConfigT]):
     """Shared non-async ADK store state and helpers.
 
     ``extension_config_options`` names extra ``extension_config["adk"]`` keys that a store accepts when set as
@@ -70,14 +133,10 @@ class _ADKStoreCommon(Generic[ConfigT]):
 
     __slots__ = (
         "_app_state_table",
-        "_config",
-        "_default_replica_group",
-        "_enable_replica_reads",
         "_events_table",
         "_metadata_table",
         "_owner_id_column_ddl",
         "_owner_id_column_name",
-        "_read_config",
         "_session_table",
         "_user_state_table",
     )
@@ -102,9 +161,7 @@ class _ADKStoreCommon(Generic[ConfigT]):
             - metadata_table: Internal metadata table name (default: "adk_internal_metadata")
             - owner_id_column: Optional owner FK column DDL (default: None)
         """
-        self._config = config
-        self._read_config = read_config
-        self._enable_replica_reads, self._default_replica_group = _resolve_adk_read_settings(config, read_config)
+        super().__init__(config, read_config=read_config)
         store_config = self._store_config_from_extension()
         self._session_table: str = str(store_config["session_table"])
         self._events_table: str = str(store_config["events_table"])
@@ -123,26 +180,6 @@ class _ADKStoreCommon(Generic[ConfigT]):
         ensure_table_name(self._app_state_table, max_parts=self._max_table_name_parts)
         ensure_table_name(self._user_state_table, max_parts=self._max_table_name_parts)
         ensure_table_name(self._metadata_table, max_parts=self._max_table_name_parts)
-
-    @property
-    def read_config(self) -> ConfigT | None:
-        """Return the explicitly configured reader, when supplied."""
-        return self._read_config
-
-    @property
-    def enable_replica_reads(self) -> bool:
-        """Return whether this store opts into pure-read offload."""
-        return self._enable_replica_reads
-
-    @property
-    def default_replica_group(self) -> str | None:
-        """Return the configured named replica group for ADK reads."""
-        return self._default_replica_group
-
-    @property
-    def config(self) -> ConfigT:
-        """Return the database configuration."""
-        return self._config
 
     @property
     def session_table(self) -> str:
@@ -188,32 +225,6 @@ class _ADKStoreCommon(Generic[ConfigT]):
     def downgrade_drops(self) -> "list[DropStatement]":
         """Return the extension-downgrade drops for the session store tables in FK-safe order."""
         return [DropStatement(statement) for statement in self._drop_tables_sql()]
-
-    def _provide_replica_connection(
-        self, *, primary: bool = False, **kwargs: Any
-    ) -> AbstractContextManager[Any] | AbstractAsyncContextManager[Any]:
-        return _provide_adk_read_context(
-            self._config,
-            self._read_config,
-            self._enable_replica_reads,
-            self._default_replica_group,
-            primary,
-            False,
-            kwargs,
-        )
-
-    def _provide_replica_session(
-        self, *, primary: bool = False, **kwargs: Any
-    ) -> AbstractContextManager[Any] | AbstractAsyncContextManager[Any]:
-        return _provide_adk_read_context(
-            self._config,
-            self._read_config,
-            self._enable_replica_reads,
-            self._default_replica_group,
-            primary,
-            True,
-            kwargs,
-        )
 
     def _drop_tables_sql(self) -> "list[str]":
         """Get the DROP TABLE SQL statements for this database dialect."""
