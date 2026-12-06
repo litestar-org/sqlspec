@@ -1410,7 +1410,7 @@ def _row_values(row: Any) -> Any:
 def _adk_config(config: "AiosqliteConfig") -> "dict[str, Any]":
     """Return the adapter-local ADK extension configuration."""
 
-    return dict(cast("dict[str, Any]", config.extension_config.get("adk", {})))
+    return dict(cast("dict[str, Any]", config.extension_config.get("adk") or {}))
 
 
 def _pragma_overrides(config: "AiosqliteConfig") -> "list[tuple[str, str]]":

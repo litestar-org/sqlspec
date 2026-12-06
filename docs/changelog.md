@@ -31,6 +31,7 @@ important operational fixes.
 * Keep Oracle 12.1 support in data dictionary constraint and index queries by removing the 12.2-only `ON OVERFLOW TRUNCATE` clause from `LISTAGG`.
 * Restore SQL Server 2016 support in data dictionary constraint, index, and generated index DDL queries by aggregating key and included column names with `FOR XML PATH` instead of `STRING_AGG`.
 * Report only key columns, separate `INCLUDE` columns, expression key parts, and the index definition from the PostgreSQL `indexes` `by_table` query used by ADBC, so `without_indexes()` rebuilds `INCLUDE`, partial, and expression indexes exactly.
+* Treat `extension_config={"adk": None}` as empty ADK settings in store constructors, session table creation, the SQLite and AioSQLite ADK stores, and the `adk memory` CLI commands, which raised `AttributeError` or `TypeError`.
 
 **Changed:**
 

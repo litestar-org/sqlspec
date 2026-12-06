@@ -237,7 +237,7 @@ class _ADKStoreCommon(Generic[ConfigT]):
     def _schema_management_flags(self) -> "tuple[bool, bool]":
         """Return automatic-management and missing-table creation flags."""
         extension_config = cast("dict[str, Any]", self._config.extension_config)
-        settings = cast("dict[str, Any]", extension_config.get("adk", {}))
+        settings = cast("dict[str, Any]", extension_config.get("adk") or {})
         return bool(settings.get("manage_schema", True)), bool(settings.get("create_schema", True))
 
     def _calculate_expires_at(self, expires_in: "int | timedelta | None") -> "datetime | None":
@@ -1184,7 +1184,7 @@ def _reconcile_adk_schema_sync(
 def _resolve_adk_read_settings(
     config: "DatabaseConfigProtocol[Any, Any, Any]", read_config: "DatabaseConfigProtocol[Any, Any, Any] | None"
 ) -> tuple[bool, str | None]:
-    settings = config.extension_config.get("adk", {})
+    settings = config.extension_config.get("adk") or {}
     default_replica_group = settings.get("default_replica_group")
     if default_replica_group is not None and (
         not isinstance(default_replica_group, str) or not is_valid_routing_token(default_replica_group)

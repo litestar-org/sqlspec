@@ -252,7 +252,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             return None
 
     def _is_adk_memory_enabled(config: "AnyDatabaseConfig") -> bool:
-        adk_config = cast("dict[str, Any]", config.extension_config.get("adk", {}))
+        adk_config = cast("dict[str, Any]", config.extension_config.get("adk") or {})
         return bool(adk_config.get("enable_memory", True))
 
     async def _close_cli_created_pool(config: Any, *, had_pool: bool) -> None:
