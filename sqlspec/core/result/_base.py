@@ -591,8 +591,7 @@ class SQLResult(StatementResult):
         Returns:
             List of result rows (optionally transformed to schema_type) or script summary.
         """
-        op_type_upper = self.operation_type
-        if op_type_upper == "SCRIPT":
+        if self.operation_type == "SCRIPT":
             failed_statements = self.total_statements - self.successful_statements
             return [
                 {
@@ -605,11 +604,7 @@ class SQLResult(StatementResult):
                 }
             ]
         if schema_type:
-            if self._schema_rows_cache is not None and schema_type in self._schema_rows_cache:
-                return cast("list[SchemaT]", self._schema_rows_cache[schema_type])
-            had_materialized = self._materialized_dicts is not None
-            data = self._get_rows()
-            return cast("list[SchemaT]", self._get_schema_rows(schema_type, data, preserve_dicts=had_materialized))
+            return self._get_schema_rows(schema_type)
         return self._get_rows()
 
     def add_statement_result(self, result: "SQLResult") -> None:
@@ -730,11 +725,7 @@ class SQLResult(StatementResult):
             List of all rows (optionally transformed to schema_type)
         """
         if schema_type:
-            if self._schema_rows_cache is not None and schema_type in self._schema_rows_cache:
-                return cast("list[SchemaT]", self._schema_rows_cache[schema_type])
-            had_materialized = self._materialized_dicts is not None
-            data = self._get_rows()
-            return cast("list[SchemaT]", self._get_schema_rows(schema_type, data, preserve_dicts=had_materialized))
+            return self._get_schema_rows(schema_type)
         return self._get_rows()
 
     @overload
@@ -1013,15 +1004,14 @@ class SQLResult(StatementResult):
                 raise with_cause(AssertionError(msg), exc) from exc
             assert callable(keys), "row_format='record' requires dict-like rows"
 
-    def _get_schema_rows(
-        self, schema_type: "type[SchemaT]", rows: "list[dict[str, Any]]", *, preserve_dicts: bool = False
-    ) -> "list[SchemaT]":
+    def _get_schema_rows(self, schema_type: "type[SchemaT]") -> "list[SchemaT]":
         cache = self._schema_rows_cache
         if cache is not None:
             cached_rows = cache.get(schema_type)
             if cached_rows is not None:
                 return cast("list[SchemaT]", cached_rows)
-        converted_rows = cast("list[SchemaT]", to_schema(rows, schema_type=schema_type))
+        preserve_dicts = self._materialized_dicts is not None
+        converted_rows = cast("list[SchemaT]", to_schema(self._get_rows(), schema_type=schema_type))
         if not preserve_dicts:
             self._materialized_dicts = None
         if cache is None:
@@ -1221,18 +1211,24 @@ class ArrowResult(StatementResult):
             self._source_consumed = True
         try:
             active_pipeline = pipeline or SyncStoragePipeline()
+            table: Any = None
+            batches: Any = None
             if has_arrow_table_stats(table_data) and hasattr(table_data, "combine_chunks"):
-                return active_pipeline.write_arrow(
-                    cast("ArrowTable", table_data),
-                    destination,
-                    format_hint=format_hint,
-                    storage_options=storage_options,
-                    compression=compression,
-                    write_options=write_options,
-                    overwrite=overwrite,
-                )
-            if isinstance(self.data, Mapping):
+                table = table_data
+            elif isinstance(self.data, Mapping):
                 table = coerce_arrow_table(self.data)
+            elif has_arrow_table_stats(self.data) or hasattr(self.data, "__arrow_c_stream__"):
+                batches = self.data
+            elif (
+                (isinstance(self.data, Iterable) and not isinstance(self.data, (str, bytes, bytearray)))
+                or callable(getattr(self.data, "to_batches", None))
+                or callable(getattr(self.data, "iter_batches", None))
+            ):
+                batch_iter = _resolve_arrow_result_batches_source(self.data)
+                batches = batch_iter
+            else:
+                table = coerce_arrow_table(self.data)
+            if batches is None:
                 return active_pipeline.write_arrow(
                     table,
                     destination,
@@ -1242,39 +1238,13 @@ class ArrowResult(StatementResult):
                     write_options=write_options,
                     overwrite=overwrite,
                 )
-            if has_arrow_table_stats(self.data) or hasattr(self.data, "__arrow_c_stream__"):
-                return active_pipeline.write_arrow_batches(
-                    destination,
-                    self.data,
-                    file_format=format_hint or "parquet",
-                    compression=compression,
-                    write_options=write_options,
-                    storage_options=storage_options,
-                    overwrite=overwrite,
-                )
-            if (
-                (isinstance(self.data, Iterable) and not isinstance(self.data, (str, bytes, bytearray)))
-                or callable(getattr(self.data, "to_batches", None))
-                or callable(getattr(self.data, "iter_batches", None))
-            ):
-                batch_iter = _resolve_arrow_result_batches_source(self.data)
-                return active_pipeline.write_arrow_batches(
-                    destination,
-                    batch_iter,
-                    file_format=format_hint or "parquet",
-                    compression=compression,
-                    write_options=write_options,
-                    storage_options=storage_options,
-                    overwrite=overwrite,
-                )
-            table = coerce_arrow_table(self.data)
-            return active_pipeline.write_arrow(
-                table,
+            return active_pipeline.write_arrow_batches(
                 destination,
-                format_hint=format_hint,
-                storage_options=storage_options,
+                batches,
+                file_format=format_hint or "parquet",
                 compression=compression,
                 write_options=write_options,
+                storage_options=storage_options,
                 overwrite=overwrite,
             )
         finally:
@@ -1310,64 +1280,26 @@ class ArrowResult(StatementResult):
             self._source_consumed = True
         try:
             active_pipeline = pipeline or AsyncStoragePipeline()
+            table: Any = None
+            batches: Any = None
             if hasattr(self.data, "__aiter__"):
-                telemetry = await active_pipeline.write_arrow_batches_async(
-                    destination,
-                    self.data,
-                    file_format=format_hint or "parquet",
-                    compression=compression,
-                    write_options=write_options,
-                    storage_options=storage_options,
-                    overwrite=overwrite,
-                )
+                batches = self.data
             elif has_arrow_table_stats(table_data) and hasattr(table_data, "combine_chunks"):
-                telemetry = await active_pipeline.write_arrow(
-                    cast("ArrowTable", table_data),
-                    destination,
-                    format_hint=format_hint,
-                    storage_options=storage_options,
-                    compression=compression,
-                    write_options=write_options,
-                    overwrite=overwrite,
-                )
+                table = table_data
             elif isinstance(self.data, Mapping):
                 table = coerce_arrow_table(self.data)
-                telemetry = await active_pipeline.write_arrow(
-                    table,
-                    destination,
-                    format_hint=format_hint,
-                    storage_options=storage_options,
-                    compression=compression,
-                    write_options=write_options,
-                    overwrite=overwrite,
-                )
             elif has_arrow_table_stats(self.data) or hasattr(self.data, "__arrow_c_stream__"):
-                telemetry = await active_pipeline.write_arrow_batches_async(
-                    destination,
-                    self.data,
-                    file_format=format_hint or "parquet",
-                    compression=compression,
-                    write_options=write_options,
-                    storage_options=storage_options,
-                    overwrite=overwrite,
-                )
+                batches = self.data
             elif (
                 (isinstance(self.data, Iterable) and not isinstance(self.data, (str, bytes, bytearray)))
                 or callable(getattr(self.data, "to_batches", None))
                 or callable(getattr(self.data, "iter_batches", None))
             ):
                 batch_iter = _resolve_arrow_result_batches_source(self.data)
-                telemetry = await active_pipeline.write_arrow_batches_async(
-                    destination,
-                    batch_iter,
-                    file_format=format_hint or "parquet",
-                    compression=compression,
-                    write_options=write_options,
-                    storage_options=storage_options,
-                    overwrite=overwrite,
-                )
+                batches = batch_iter
             else:
                 table = coerce_arrow_table(self.data)
+            if batches is None:
                 telemetry = await active_pipeline.write_arrow(
                     table,
                     destination,
@@ -1375,6 +1307,16 @@ class ArrowResult(StatementResult):
                     storage_options=storage_options,
                     compression=compression,
                     write_options=write_options,
+                    overwrite=overwrite,
+                )
+            else:
+                telemetry = await active_pipeline.write_arrow_batches_async(
+                    destination,
+                    batches,
+                    file_format=format_hint or "parquet",
+                    compression=compression,
+                    write_options=write_options,
+                    storage_options=storage_options,
                     overwrite=overwrite,
                 )
         except BaseException as exc:
@@ -1569,12 +1511,6 @@ class DMLResult(SQLResult):
 
     def get_data(self, *, schema_type: "type[SchemaT] | None" = None) -> "list[Any]":
         return []
-
-    def set_metadata(self, key: str, value: Any) -> None:
-        if self.metadata is _DEFAULT_DML_METADATA:
-            self.metadata = {key: value}
-            return
-        self.metadata[key] = value
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
