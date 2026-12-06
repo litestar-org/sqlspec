@@ -579,87 +579,22 @@ class AiosqliteADKStore(BaseAsyncADKStore["AiosqliteConfig"]):
 
     async def delete_expired_events(self, before: datetime, app_name: "str | None" = None) -> int:
         """Delete events older than the given timestamp."""
-        sql = f"DELETE FROM {self._events_table} WHERE timestamp < ?"
-        params: list[Any] = [_datetime_to_julian(before)]
-        if app_name is not None:
-            sql += " AND app_name = ?"
-            params.append(app_name)
-
-        try:
-            async with self._config.provide_connection() as conn:
-                await self._ensure_pragmas(conn)
-                cursor = await conn.execute(sql, tuple(params))
-                try:
-                    deleted_count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    await _close_cursor(cursor)
-                await end_transaction(conn, commit=True)
-                return deleted_count
-        except sqlite3.OperationalError as exc:
-            if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
-                return 0
-            raise
+        return await self._delete_before(self._events_table, "timestamp", before, app_name)
 
     async def delete_idle_sessions(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete sessions whose update_time predates the given threshold."""
-        sql = f"DELETE FROM {self._session_table} WHERE update_time < ?"
-        params: list[Any] = [_datetime_to_julian(updated_before)]
-        if app_name is not None:
-            sql += " AND app_name = ?"
-            params.append(app_name)
-
-        try:
-            async with self._config.provide_connection() as conn:
-                await self._ensure_pragmas(conn)
-                cursor = await conn.execute(sql, tuple(params))
-                try:
-                    deleted_count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    await _close_cursor(cursor)
-                await end_transaction(conn, commit=True)
-                return deleted_count
-        except sqlite3.OperationalError as exc:
-            if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
-                return 0
-            raise
+        return await self._delete_before(self._session_table, "update_time", updated_before, app_name)
 
     async def delete_idle_user_states(self, updated_before: datetime, app_name: "str | None" = None) -> int:
         """Delete user state rows whose update_time predates the given threshold."""
-        sql = f"DELETE FROM {self._user_state_table} WHERE update_time < ?"
-        params: list[Any] = [_datetime_to_julian(updated_before)]
-        if app_name is not None:
-            sql += " AND app_name = ?"
-            params.append(app_name)
-
-        try:
-            async with self._config.provide_connection() as conn:
-                await self._ensure_pragmas(conn)
-                cursor = await conn.execute(sql, tuple(params))
-                try:
-                    deleted_count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    await _close_cursor(cursor)
-                await end_transaction(conn, commit=True)
-                return deleted_count
-        except sqlite3.OperationalError as exc:
-            if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
-                return 0
-            raise
+        return await self._delete_before(self._user_state_table, "update_time", updated_before, app_name)
 
     async def get_app_state(self, app_name: str) -> "dict[str, Any] | None":
         """Return app-scoped state for an application."""
-        sql = f"SELECT state FROM {self._app_state_table} WHERE app_name = ?"
-
         try:
             async with self._config.provide_connection() as conn:
                 await self._ensure_pragmas(conn)
-                cursor = await conn.execute(sql, (app_name,))
-                try:
-                    raw_row = await cursor.fetchone()
-                finally:
-                    await _close_cursor(cursor)
-                row = _row_values(raw_row) if raw_row is not None else None
-                return from_json(row[0]) if row is not None and row[0] else None
+                return await self._select_app_state(conn, app_name)
         except sqlite3.OperationalError as exc:
             if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
                 return None
@@ -676,13 +611,7 @@ class AiosqliteADKStore(BaseAsyncADKStore["AiosqliteConfig"]):
         try:
             async with self._config.provide_connection() as conn:
                 await self._ensure_pragmas(conn)
-                cursor = await conn.execute(sql, (app_name, user_id))
-                try:
-                    raw_row = await cursor.fetchone()
-                finally:
-                    await _close_cursor(cursor)
-                row = _row_values(raw_row) if raw_row is not None else None
-                return from_json(row[0]) if row is not None and row[0] else None
+                return await self._select_state(conn, sql, (app_name, user_id))
         except sqlite3.OperationalError as exc:
             if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
                 return None
@@ -758,6 +687,29 @@ class AiosqliteADKStore(BaseAsyncADKStore["AiosqliteConfig"]):
         """Create missing aiosqlite session and event companion indexes without committing."""
         for statement in self._companion_index_statements():
             await driver.execute(statement)
+
+    async def _delete_before(self, table: str, column: str, threshold: datetime, app_name: "str | None") -> int:
+        """Delete rows whose timestamp column predates the threshold and return the deleted count."""
+        sql = f"DELETE FROM {table} WHERE {column} < ?"
+        params: list[Any] = [_datetime_to_julian(threshold)]
+        if app_name is not None:
+            sql += " AND app_name = ?"
+            params.append(app_name)
+
+        try:
+            async with self._config.provide_connection() as conn:
+                await self._ensure_pragmas(conn)
+                cursor = await conn.execute(sql, tuple(params))
+                try:
+                    deleted_count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+                finally:
+                    await _close_cursor(cursor)
+                await end_transaction(conn, commit=True)
+                return deleted_count
+        except sqlite3.OperationalError as exc:
+            if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
+                return 0
+            raise
 
     async def _select_app_state(self, conn: Any, app_name: str) -> "dict[str, Any] | None":
         """Read app-scoped state within an active connection transaction."""
@@ -1053,25 +1005,7 @@ class AiosqliteADKMemoryStore(BaseAsyncADKMemoryStore["AiosqliteConfig"]):
                  content_text, metadata_json, inserted_at, embedding)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """
-                for entry in entries:
-                    scope = entry.get("scope", "user")
-                    metadata_json = entry.get("metadata_json")
-                    params_list.append((
-                        entry["id"],
-                        entry["session_id"],
-                        entry["app_name"],
-                        entry["user_id"],
-                        scope,
-                        entry["event_id"],
-                        entry.get("author"),
-                        owner_id,
-                        _datetime_to_julian(entry["timestamp"]),
-                        to_json(entry["content_json"]),
-                        entry["content_text"],
-                        to_json(metadata_json) if metadata_json is not None else None,
-                        _datetime_to_julian(entry["inserted_at"]),
-                        _pack_embedding(entry.get("embedding")),
-                    ))
+                owner_values: tuple[Any, ...] = (owner_id,)
             else:
                 sql = f"""
                 INSERT OR IGNORE INTO {self._memory_table}
@@ -1079,24 +1013,26 @@ class AiosqliteADKMemoryStore(BaseAsyncADKMemoryStore["AiosqliteConfig"]):
                  timestamp, content_json, content_text, metadata_json, inserted_at, embedding)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """
-                for entry in entries:
-                    scope = entry.get("scope", "user")
-                    metadata_json = entry.get("metadata_json")
-                    params_list.append((
-                        entry["id"],
-                        entry["session_id"],
-                        entry["app_name"],
-                        entry["user_id"],
-                        scope,
-                        entry["event_id"],
-                        entry.get("author"),
-                        _datetime_to_julian(entry["timestamp"]),
-                        to_json(entry["content_json"]),
-                        entry["content_text"],
-                        to_json(metadata_json) if metadata_json is not None else None,
-                        _datetime_to_julian(entry["inserted_at"]),
-                        _pack_embedding(entry.get("embedding")),
-                    ))
+                owner_values = ()
+            for entry in entries:
+                scope = entry.get("scope", "user")
+                metadata_json = entry.get("metadata_json")
+                params_list.append((
+                    entry["id"],
+                    entry["session_id"],
+                    entry["app_name"],
+                    entry["user_id"],
+                    scope,
+                    entry["event_id"],
+                    entry.get("author"),
+                    *owner_values,
+                    _datetime_to_julian(entry["timestamp"]),
+                    to_json(entry["content_json"]),
+                    entry["content_text"],
+                    to_json(metadata_json) if metadata_json is not None else None,
+                    _datetime_to_julian(entry["inserted_at"]),
+                    _pack_embedding(entry.get("embedding")),
+                ))
             cursor = await conn.executemany(sql, params_list)
             try:
                 inserted_count = cursor.rowcount if cursor.rowcount >= 0 else len(params_list)
@@ -1215,27 +1151,8 @@ class AiosqliteADKMemoryStore(BaseAsyncADKMemoryStore["AiosqliteConfig"]):
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
 
-        clauses = ["session_id = ?"]
-        params: list[Any] = [session_id]
-        clauses.append("app_name = ?")
-        params.append(app_name)
-        clauses.append("user_id = ?")
-        params.append(user_id)
-        sql = f"DELETE FROM {self._memory_table} WHERE {' AND '.join(clauses)}"
-        try:
-            async with self._config.provide_connection() as conn:
-                await self._ensure_foreign_keys(conn)
-                cursor = await conn.execute(sql, tuple(params))
-                try:
-                    deleted_count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-                finally:
-                    await _close_cursor(cursor)
-                await end_transaction(conn, commit=True)
-                return deleted_count
-        except sqlite3.OperationalError as exc:
-            if SQLITE_TABLE_NOT_FOUND_ERROR in str(exc):
-                return 0
-            raise
+        sql = f"DELETE FROM {self._memory_table} WHERE session_id = ? AND app_name = ? AND user_id = ?"
+        return await self._execute_delete(sql, (session_id, app_name, user_id))
 
     async def delete_entries_older_than(
         self, days: int, app_name: "str | None" = None, scope: "str | None" = None
@@ -1255,10 +1172,14 @@ class AiosqliteADKMemoryStore(BaseAsyncADKMemoryStore["AiosqliteConfig"]):
             sql += " AND scope = ?"
             params.append(scope)
 
+        return await self._execute_delete(sql, tuple(params))
+
+    async def _execute_delete(self, sql: str, params: "tuple[Any, ...]") -> int:
+        """Run a DELETE on the memory table and return the deleted row count."""
         try:
             async with self._config.provide_connection() as conn:
                 await self._ensure_foreign_keys(conn)
-                cursor = await conn.execute(sql, tuple(params))
+                cursor = await conn.execute(sql, params)
                 try:
                     deleted_count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
                 finally:
