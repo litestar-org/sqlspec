@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 
 __all__ = ("ArrowOdbcCursor", "ArrowOdbcDriver", "ArrowOdbcExceptionHandler", "resolve_dialect_from_dbms_name")
 
+_TSQL_PARAMETER_VALIDATOR: Final[ParameterValidator] = ParameterValidator(cache_max_size=0)
+
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class ArrowOdbcExceptionHandler(BaseSyncExceptionHandler):
@@ -759,7 +761,7 @@ def _inline_mssql_pagination_parameters(
             or statement_config.parameter_config.output_transformer is not None
         )
     ):
-        parameter_info = tuple(ParameterValidator(cache_max_size=0).extract_parameters(sql, dialect="tsql"))
+        parameter_info = tuple(_TSQL_PARAMETER_VALIDATOR.extract_parameters(sql, dialect="tsql"))
     positions = {parameter.position: parameter.ordinal for parameter in parameter_info}
     replacements: list[tuple[int, str]] = []
     consumed: set[int] = set()

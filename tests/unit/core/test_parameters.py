@@ -13,6 +13,7 @@ import json
 import math
 import re
 import warnings
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -49,7 +50,7 @@ from sqlspec.core.parameters import _alignment as _alignment_module
 from sqlspec.core.parameters import _converter as _converter_module
 from sqlspec.core.parameters import _processor as _processor_module
 from sqlspec.core.parameters import _validator as _validator_module
-from sqlspec.core.parameters import unescape_qmark_operator
+from sqlspec.core.parameters import unescape_qmark_operator, validate_parameter_alignment
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 from sqlspec.utils.serializers import from_json, to_json
 from tests.conftest import requires_patchable_internals
@@ -1172,6 +1173,11 @@ def test_validate_parameter_alignment_reuses_execute_many_expected_identifiers(m
     monkeypatch.setattr(_alignment_module, "_expected_identifiers", counting_collect)
 
     _alignment_module.validate_parameter_alignment(profile, rows, is_many=True)
+
+    assert calls == 0
+
+    alias_rows = [{":a": index, "b": index + 1} for index in range(8)]
+    _alignment_module.validate_parameter_alignment(profile, alias_rows, is_many=True)
 
     assert calls == 1
 
@@ -2465,7 +2471,7 @@ def test_build_conversion_plan_called_once_in_requires_mapping_branch() -> None:
     result = processor.process_for_execution(
         "SELECT * FROM t WHERE id = $1 AND name = $2", {"id": 42, "name": "bob"}, config
     )
-    assert converter.build_conversion_plan_calls == 1
+    assert converter.build_conversion_plan_calls == 0
     assert result.parameters == {"param_0": 42, "param_1": "bob"}
 
 
@@ -3913,3 +3919,101 @@ def test_driver_common_is_mapping_parameters_and_has_only_positional_keys() -> N
     assert _has_only_positional_keys({"1": "a", "$2": "b", ":3": "c", "?4": "d", "param_0": "e"}) is True
     assert _has_only_positional_keys({"id": 1, "1": "a"}) is False
     assert _has_only_positional_keys({"param_x": 1}) is False
+
+
+def test_transform_cached_parameters_preserves_defaultdict_without_mutation() -> None:
+    processor = ParameterProcessor()
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NUMERIC,
+        supported_parameter_styles={ParameterStyle.NUMERIC, ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.NUMERIC,
+        supported_execution_parameter_styles={ParameterStyle.NUMERIC},
+        strict_named_parameters=True,
+    )
+    sql = "SELECT * FROM users WHERE id = :id AND name = :name"
+    first = processor.process(sql, {"id": 1, "name": "alice"}, config, dialect="postgres")
+    missing_mapping: defaultdict[str, Any] = defaultdict(lambda: "injected", id=2)
+    with pytest.raises(SQLSpecError, match="Missing required parameters"):
+        processor.transform_cached_parameters(
+            missing_mapping,
+            first.parameter_profile,
+            config,
+            input_named_parameters=first.input_named_parameters,
+            is_many=False,
+            apply_wrap_types=False,
+        )
+    assert "name" not in missing_mapping
+
+
+@pytest.mark.parametrize(
+    ("value", "expects_wrapped"), [(True, True), (False, True), (42, False), (3.14, False), ("hello", False)]
+)
+def test_wrap_with_type_distinguishes_bool_from_int(value: Any, expects_wrapped: bool) -> None:
+    wrapped = wrap_with_type(value)
+    assert isinstance(wrapped, TypedParameter) is expects_wrapped
+    if expects_wrapped:
+        assert wrapped.original_type is bool
+        assert wrapped.value is value
+    else:
+        assert wrapped is value
+
+
+def test_converter_is_many_pure_named_fast_path_and_alias_fallback() -> None:
+    converter = ParameterConverter()
+    sql = "SELECT * FROM items WHERE id = :id AND code = :code"
+    rows = [{"id": 1, "code": "a"}, {":id": 2, "code": "b"}]
+    converted_sql, converted_params = converter.convert_placeholder_style(
+        sql, rows, ParameterStyle.NUMERIC, is_many=True
+    )
+    assert converted_sql == "SELECT * FROM items WHERE id = $1 AND code = $2"
+    assert converted_params == [(1, "a"), (2, "b")]
+
+    with pytest.raises(SQLSpecError, match="Missing named parameter"):
+        converter.convert_placeholder_style(
+            sql, [{"id": 1, "code": "a"}, {"id": 2}], ParameterStyle.NUMERIC, is_many=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("sql", "payload", "is_many", "error_pattern"),
+    [
+        ("SELECT ?, ?", (1, 2), False, None),
+        ("SELECT ?, ?", [1, 2], False, None),
+        ("SELECT ?, ?", [(1, 2), [3, 4]], True, None),
+        ("SELECT ?, ?", (1,), False, "1 parameters provided but 2 placeholders detected"),
+        ("SELECT ?, ?", [(1, 2), (3,)], True, "batch 1: 1 parameters provided but 2 placeholders detected"),
+        ("SELECT :a, :b", {"a": 1, "b": 2}, False, None),
+        ("SELECT :a, :b", {":a": 1, "b": 2}, False, None),
+        ("SELECT :a, :b", [{"a": 1, "b": 2}, {"a": 3, "b": 4}], True, None),
+        ("SELECT :a, :b", {"a": 1, "c": 2}, False, "expected identifiers"),
+        ("SELECT :a, :b", [{"a": 1, "b": 2}, {"a": 3, "c": 4}], True, "batch 1: expected identifiers"),
+    ],
+)
+def test_validate_parameter_alignment_fast_path_parity(
+    sql: str, payload: Any, is_many: bool, error_pattern: "str | None"
+) -> None:
+    validator = ParameterValidator()
+    profile = ParameterProfile(validator.extract_parameters(sql))
+    if error_pattern is None:
+        validate_parameter_alignment(profile, payload, is_many=is_many)
+    else:
+        with pytest.raises(SQLSpecError, match=error_pattern):
+            validate_parameter_alignment(profile, payload, is_many=is_many)
+
+
+def test_processor_mru_last_entry_and_clear_cache() -> None:
+    processor = ParameterProcessor()
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    sql = "SELECT * FROM t WHERE id = ?"
+    processor.process(sql, (1,), config)
+    processor.process(sql, (2,), config)
+    assert processor.cache_stats()["hits"] == 1
+    assert processor._last_entry is not None
+    processor.clear_cache()
+    assert processor._last_entry is None
+    assert processor.cache_stats()["hits"] == 0

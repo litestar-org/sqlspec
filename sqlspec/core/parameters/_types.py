@@ -5,7 +5,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypeAlias
+from typing import Any, Final, Literal, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
 
@@ -78,6 +78,8 @@ This is narrower than :data:`ConvertedParameters` and excludes ``list``, ``tuple
 TYPED_PARAMETER_SLOTS: Final[tuple[str, ...]] = ("_hash", "original_type", "semantic_name", "value")
 PARAMETER_INFO_SLOTS: Final[tuple[str, ...]] = ("name", "ordinal", "placeholder_text", "position", "style")
 PARAMETER_STYLE_CONFIG_SLOTS: Final[tuple[str, ...]] = (
+    "_default_execution_style_value",
+    "_default_style_value",
     "_hash_cache",
     "_positional_default_execution",
     "_supports_named_execution",
@@ -118,8 +120,13 @@ DRIVER_PARAMETER_PROFILE_SLOTS: Final[tuple[str, ...]] = (
     "supported_styles",
 )
 PARAMETER_PROFILE_SLOTS: Final[tuple[str, ...]] = (
+    "_all_occurrence_keyed",
+    "_expected_named_keys",
+    "_has_named_style",
+    "_has_positional_style",
     "_parameters",
     "_placeholder_counts",
+    "_simple_positional_count",
     "is_positional_only",
     "named_parameters",
     "reused_ordinals",
@@ -175,6 +182,7 @@ _EXPANDING_POSITIONAL_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
 })
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class TypedParameter:
     """Wrapper that preserves original parameter type information."""
@@ -211,7 +219,8 @@ class TypedParameter:
         return (TypedParameter, (self.value, self.original_type, self.semantic_name))
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class ParameterInfo:
     """Metadata describing a single detected SQL parameter."""
 
@@ -239,6 +248,7 @@ class ParameterInfo:
         return (ParameterInfo, (self.name, self.style, self.position, self.ordinal, self.placeholder_text))
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class ParameterStyleConfig:
     """Configuration describing parameter behaviour for a statement."""
@@ -281,6 +291,8 @@ class ParameterStyleConfig:
         self.json_serializer = json_serializer
         self.json_deserializer = json_deserializer
         self._hash_cache: int | None = None
+        self._default_style_value: str = default_parameter_style.value
+        self._default_execution_style_value: str = self.default_execution_parameter_style.value
         self._positional_default_execution: bool = self.default_execution_parameter_style in _POSITIONAL_STYLES
         self._supports_named_execution: bool = bool(
             self.supported_execution_parameter_styles
@@ -408,6 +420,7 @@ class ParameterStyleConfig:
         )
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class DriverParameterProfile:
     """Immutable adapter profile describing parameter defaults."""
@@ -485,49 +498,128 @@ class DriverParameterProfile:
         )
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class ParameterProfile:
     """Aggregate metadata describing detected parameters."""
 
     __slots__ = PARAMETER_PROFILE_SLOTS
+    _all_occurrence_keyed: bool
+    _expected_named_keys: "frozenset[str] | None"
+    _has_named_style: bool
+    _has_positional_style: bool
+    _simple_positional_count: int
     is_positional_only: bool
     named_parameters: tuple[str, ...]
     reused_ordinals: tuple[int, ...]
     styles: tuple[str, ...]
 
     def __init__(self, parameters: "Sequence[ParameterInfo] | None" = None) -> None:
-        param_tuple: tuple[ParameterInfo, ...] = tuple(parameters) if parameters else ()
+        param_tuple: tuple[ParameterInfo, ...] = (
+            parameters if type(parameters) is tuple else tuple(parameters) if parameters else ()
+        )
         self._parameters = param_tuple
 
-        if param_tuple:
-            unique_styles = {param.style.value for param in param_tuple}
-            if len(unique_styles) == 1:
-                self.styles = (next(iter(unique_styles)),)
-            else:
-                self.styles = tuple(sorted(unique_styles))
-        else:
+        if not param_tuple:
             self.styles = ()
+            self.is_positional_only = False
+            self._placeholder_counts = {}
+            self.reused_ordinals = ()
+            self.named_parameters = ()
+            self._has_positional_style = False
+            self._has_named_style = False
+            self._all_occurrence_keyed = True
+            self._simple_positional_count = 0
+            self._expected_named_keys = None
+            return
 
-        self.is_positional_only = bool(param_tuple) and all(
-            style in _CACHED_POSITIONAL_STYLE_VALUES for style in self.styles
-        )
-
+        first_style = param_tuple[0].style
+        first_style_value = first_style.value
+        unique_styles: set[str] | None = None
         placeholder_counts: dict[str, int] = {}
         reused_ordinals: list[int] = []
         named_parameters: list[str] = []
+        has_positional = False
+        has_named = False
+        all_occurrence_keyed = True
+        all_simple_occurrence = first_style is ParameterStyle.QMARK or first_style is ParameterStyle.POSITIONAL_PYFORMAT
+        all_indexed = first_style is ParameterStyle.NUMERIC or first_style is ParameterStyle.POSITIONAL_COLON
+        index_values: set[int] | None = set() if all_indexed else None
+        all_plain_named = first_style in _NAMED_STYLES
 
-        for param in param_tuple:
+        for idx, param in enumerate(param_tuple):
+            style = param.style
+            if style is not first_style:
+                all_simple_occurrence = False
+                all_indexed = False
+                if unique_styles is None:
+                    unique_styles = {first_style_value, style.value}
+                else:
+                    unique_styles.add(style.value)
+            if style in _POSITIONAL_STYLES:
+                has_positional = True
+                if style is not ParameterStyle.QMARK and style is not ParameterStyle.POSITIONAL_PYFORMAT:
+                    all_occurrence_keyed = False
+            else:
+                all_occurrence_keyed = False
+                if style in _NAMED_STYLES:
+                    has_named = True
+
             placeholder = param.placeholder_text
             current_count = placeholder_counts.get(placeholder, 0)
             placeholder_counts[placeholder] = current_count + 1
             if current_count:
                 reused_ordinals.append(param.ordinal)
-            if param.name is not None:
-                named_parameters.append(param.name)
+
+            name = param.name
+            if name is not None:
+                named_parameters.append(name)
+
+            if all_simple_occurrence and param.ordinal != idx:
+                all_simple_occurrence = False
+            if all_indexed and index_values is not None:
+                if name and name.isascii() and name.isdigit():
+                    parsed_index = int(name) - 1
+                    if parsed_index >= 0:
+                        index_values.add(parsed_index)
+                    else:
+                        all_indexed = False
+                else:
+                    all_indexed = False
+            if all_plain_named and (
+                style not in _NAMED_STYLES or not name or name.startswith("$") or name.isdigit() or placeholder == name
+            ):
+                all_plain_named = False
+
+        if unique_styles is None:
+            self.styles = (first_style_value,)
+            self.is_positional_only = has_positional
+        else:
+            self.styles = tuple(sorted(unique_styles))
+            self.is_positional_only = all(style in _CACHED_POSITIONAL_STYLE_VALUES for style in self.styles)
 
         self._placeholder_counts = placeholder_counts
         self.reused_ordinals = tuple(reused_ordinals)
         self.named_parameters = tuple(named_parameters)
+        self._has_positional_style = has_positional
+        self._has_named_style = has_named
+        self._all_occurrence_keyed = all_occurrence_keyed
+
+        if all_simple_occurrence:
+            self._simple_positional_count = len(param_tuple)
+        elif all_indexed and index_values and min(index_values) == 0 and max(index_values) == len(index_values) - 1:
+            self._simple_positional_count = len(index_values)
+        else:
+            self._simple_positional_count = -1
+
+        if all_plain_named:
+            expected_named = frozenset(named_parameters)
+            if any(param.placeholder_text in expected_named for param in param_tuple):
+                self._expected_named_keys = None
+            else:
+                self._expected_named_keys = expected_named
+        else:
+            self._expected_named_keys = None
 
     def __reduce__(self) -> "tuple[Any, ...]":
         """Reconstruct via ``ParameterProfile(parameters)`` — fully rebuilds derived state."""
@@ -543,7 +635,7 @@ class ParameterProfile:
 
     @classmethod
     def empty(cls) -> "ParameterProfile":
-        return cls(())
+        return _EMPTY_PARAMETER_PROFILE
 
     def placeholder_count(self, placeholder: str) -> int:
         return self._placeholder_counts.get(placeholder, 0)
@@ -552,6 +644,10 @@ class ParameterProfile:
         return not self._parameters
 
 
+_EMPTY_PARAMETER_PROFILE: Final[ParameterProfile] = ParameterProfile(())
+
+
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class ParameterProcessingResult:
     """Return container for parameter processing output."""
@@ -643,6 +739,9 @@ def _coercion_item_sort_key(item: "tuple[type, Callable[[Any], Any]]") -> str:
 
 
 def _wrap_parameter_by_type(value: Any, semantic_name: "str | None" = None) -> Any:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is float:
+        return value
     if isinstance(value, bool):
         return TypedParameter(value, bool, semantic_name)
     if isinstance(value, Decimal):

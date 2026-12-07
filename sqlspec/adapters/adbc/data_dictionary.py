@@ -102,6 +102,7 @@ _OPTIONAL_FILTER_PATTERN: Final = re.compile(
     r"(?:CAST\(\s*)?(?<![:\w]):(\w+)(?:\s+AS\s+\w+(?:\s*\(\s*\d+\s*\))?\s*\))?\s+IS\s+NULL\b", re.IGNORECASE
 )
 _SNOWFLAKE_IDENTIFIER_PART: Final = re.compile(r'[ \t]*("(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)[ \t]*(\.|\Z)')
+_PARAMETER_VALIDATOR: Final[ParameterValidator] = ParameterValidator()
 
 
 _ADBC_STATISTIC_NAMES: dict[int, str] = {
@@ -1029,7 +1030,7 @@ def _query_parameter_names(query_text: str, dialect: str) -> "set[str]":
     """Return the named placeholders a catalog query binds."""
     return {
         parameter.name
-        for parameter in ParameterValidator().extract_parameters(query_text, dialect=dialect)
+        for parameter in _PARAMETER_VALIDATOR.extract_parameters(query_text, dialect=dialect)
         if parameter.name is not None
     }
 

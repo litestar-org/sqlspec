@@ -507,6 +507,66 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Teradata single-inheritance migration tracker compiles with allow_interpreted_subclasses=True.",
     },
+    "sqlspec/adapters/db2/migrations.py": {
+        "classification": "compile_now",
+        "reason": "Db2 migration trackers compile with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/mssql_python/migrations.py": {
+        "classification": "compile_now",
+        "reason": "mssql-python migration tracker compiles with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/oracledb/migrations.py": {
+        "classification": "compile_now",
+        "reason": "Oracle migration trackers compile with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/pydrda/migrations.py": {
+        "classification": "compile_now",
+        "reason": "PyDRDA migration trackers compile with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/pymssql/migrations.py": {
+        "classification": "compile_now",
+        "reason": "pymssql migration tracker compiles with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/sqlanywhere/migrations.py": {
+        "classification": "compile_now",
+        "reason": "SQL Anywhere migration tracker compiles with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/sybase/migrations.py": {
+        "classification": "compile_now",
+        "reason": "Sybase ASE migration tracker compiles with @trait mixin and allow_interpreted_subclasses=True.",
+    },
+    "sqlspec/adapters/pg8000/adk/_sql.py": {
+        "classification": "compile_now",
+        "reason": "pg8000 ADK DDL and query builders compile after splitting Pg8000ADKConfig TypedDict into _typing.py.",
+    },
+    "sqlspec/adapters/pydrda/adk/_sql.py": {
+        "classification": "compile_now",
+        "reason": "PyDRDA ADK DDL and query builders compile cleanly without interpreted base classes.",
+    },
+    "sqlspec/extensions/adk/_config_utils.py": {
+        "classification": "compile_now",
+        "reason": "ADK extension configuration normalization helpers compile cleanly.",
+    },
+    "sqlspec/extensions/adk/maintenance.py": {
+        "classification": "compile_now",
+        "reason": "ADK retention and maintenance helpers compile cleanly.",
+    },
+    "sqlspec/extensions/adk/migrations/reconcile.py": {
+        "classification": "compile_now",
+        "reason": "ADK extension migration reconciliation compiles using slice reversal to avoid mypyc reversed(list[Any]) bug.",
+    },
+    "sqlspec/extensions/events/migrations/reconcile.py": {
+        "classification": "compile_now",
+        "reason": "Events extension migration reconciliation compiles cleanly.",
+    },
+    "sqlspec/extensions/litestar/migrations/reconcile.py": {
+        "classification": "compile_now",
+        "reason": "Litestar extension migration reconciliation compiles cleanly.",
+    },
+    "sqlspec/extensions/litestar/tenant.py": {
+        "classification": "compile_now",
+        "reason": "Litestar per-request tenant helpers compile cleanly.",
+    },
     "sqlspec/adapters/sqlanywhere/pool.py": {
         "classification": "compile_now",
         "reason": "SQL Anywhere thread-local pool runtime compiles without adapter driver subclasses.",

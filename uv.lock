@@ -6475,7 +6475,7 @@ requires-dist = [
     { name = "msgspec", marker = "extra == 'msgspec'", specifier = ">=0.18.6" },
     { name = "msgspec", marker = "extra == 'performance'", specifier = ">=0.18.6" },
     { name = "mssql-python", marker = "extra == 'mssql-python'", specifier = ">=1.13" },
-    { name = "mypy-extensions" },
+    { name = "mypy-extensions", specifier = ">=1.0.0" },
     { name = "mysql-connector-python", marker = "python_full_version >= '3.12' and extra == 'mysql-connector'", specifier = ">=9.0.0,<9.7.0" },
     { name = "mysql-connector-python", marker = "python_full_version < '3.12' and extra == 'mysql-connector'", specifier = ">=9.0.0" },
     { name = "obstore", marker = "extra == 'obstore'", specifier = ">=0.8.0" },

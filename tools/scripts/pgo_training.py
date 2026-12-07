@@ -559,6 +559,125 @@ def _train_adbc_sqlite() -> None:
         Path(tmp_name).unlink()
 
 
+def _train_parameter_parsing() -> None:
+    """Exercise uncached lexical scanning, style conversion, cached rebinding, coercion, and alignment."""
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    from sqlspec.core.parameters import (
+        ParameterConverter,
+        ParameterProcessor,
+        ParameterProfile,
+        ParameterStyle,
+        ParameterStyleConfig,
+        ParameterValidator,
+        unescape_qmark_operator,
+        validate_parameter_alignment,
+    )
+    from sqlspec.core.parameters._declared import matches_param_type
+
+    uncached_validator = ParameterValidator(cache_max_size=0)
+    cached_validator = ParameterValidator(cache_max_size=256)
+    converter = ParameterConverter(uncached_validator)
+    processor = ParameterProcessor(cache_max_size=256)
+
+    dialect_samples = (
+        ("SELECT id, name FROM users WHERE active = TRUE", "postgres"),
+        ("SELECT id, name FROM users WHERE id = ? AND tenant = ?", "sqlite"),
+        ("SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND payload ? 'key'", "postgres"),
+        (
+            (
+                "WITH recent AS (SELECT id, org_id FROM orders WHERE status = :status AND created_at >= :since "
+                "AND note != 'don''t :skip' /* outer /* nested :skip */ */) "
+                "SELECT r.id, u.email::text FROM recent r JOIN users u ON u.id = r.id "
+                "WHERE r.org_id = :org AND u.tier = :tier AND u.score >= :min_score LIMIT :limit"
+            ),
+            "postgres",
+        ),
+        ("SELECT id FROM items WHERE label = q'[it's :not_a_param]' AND id = :id AND code = :code", "oracle"),
+        ("SELECT id, payload:meta:tag FROM events WHERE account = :acct AND id = :id AND flag = ?", "snowflake"),
+        ("SELECT id FROM users WHERE tenant_id = @tenant AND status = @status", "mysql"),
+        ("SET @running = 1; SELECT @running := @running + 1, id FROM users WHERE status = @status", "mysql"),
+        ("SELECT id FROM [dbo].[users] WHERE [tenant] = @tenant AND [name] = @name", "tsql"),
+        ("DECLARE @cutoff INT = 10; SELECT id FROM [dbo].[users] WHERE age > @cutoff AND org = @org", "tsql"),
+        ("SELECT * FROM docs WHERE data ?? :key AND id = :id", "postgres"),
+        ("SELECT * FROM users WHERE id = %(id)s AND email = %(email)s", None),
+    )
+    for _ in range(1500):
+        for sql_text, dialect in dialect_samples:
+            uncached_validator.extract_parameters(sql_text, dialect=dialect)
+            cached_validator.extract_parameters(sql_text, dialect=dialect)
+        unescape_qmark_operator("SELECT * FROM docs WHERE data ?? 'k' AND id = :id", dialect="postgres")
+        matches_param_type("str", "value")
+        matches_param_type("int", 42)
+        matches_param_type("decimal", Decimal("1.5"))
+
+    med_sql = (
+        "SELECT id, name FROM orders WHERE org_id = :org AND status = :status "
+        "AND region = :region AND owner = :owner AND min_total >= :total AND tag = :tag"
+    )
+    med_info = uncached_validator.extract_parameters(med_sql, dialect="postgres")
+    med_dict = {"org": 1, "status": "open", "region": "us", "owner": "alice", "total": 100, "tag": "vip"}
+    many_dicts = [
+        {"org": i, "status": "open", "region": "us", "owner": "alice", "total": i * 10, "tag": "vip"}
+        for i in range(100)
+    ]
+    for _ in range(1500):
+        converter.convert_placeholder_style(med_sql, med_dict, ParameterStyle.NUMERIC, param_info=med_info)
+        converter.convert_placeholder_style(med_sql, med_dict, ParameterStyle.QMARK, param_info=med_info)
+        converter.convert_placeholder_style(med_sql, med_dict, ParameterStyle.NAMED_PYFORMAT, param_info=med_info)
+        converter.convert_placeholder_style(
+            med_sql, med_dict, ParameterStyle.STATIC, dialect="postgres", param_info=med_info
+        )
+    for _ in range(100):
+        converter.convert_placeholder_style(
+            med_sql, many_dicts, ParameterStyle.NUMERIC, is_many=True, param_info=med_info
+        )
+        converter.convert_placeholder_style(
+            med_sql, many_dicts, ParameterStyle.QMARK, is_many=True, param_info=med_info
+        )
+
+    pg_cfg = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NUMERIC,
+        supported_parameter_styles={ParameterStyle.NUMERIC, ParameterStyle.NAMED_COLON, ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.NUMERIC,
+        supported_execution_parameter_styles={ParameterStyle.NUMERIC},
+        type_coercion_map={Decimal: float, date: date.isoformat, datetime: datetime.isoformat},
+    )
+    qmark_cfg = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK, ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    cold_processor = ParameterProcessor(cache_max_size=0, validator_cache_max_size=0)
+    coerced_dict = {
+        "org": 1,
+        "status": "open",
+        "region": "us",
+        "owner": "alice",
+        "total": Decimal("12.5"),
+        "tag": "vip",
+    }
+    qmark_sql = "SELECT id FROM users WHERE id = ? AND status = ? AND active = ?"
+    qmark_params = (1, "open", True)
+    for _ in range(800):
+        cold_processor.process(med_sql, coerced_dict, pg_cfg, dialect="postgres")
+        processor.process(med_sql, coerced_dict, pg_cfg, dialect="postgres")
+        processor.process(med_sql, med_dict, pg_cfg, dialect="postgres")
+        processor.process(qmark_sql, qmark_params, qmark_cfg, dialect="sqlite")
+
+    med_profile = ParameterProfile(med_info)
+    qmark_profile = ParameterProfile(uncached_validator.extract_parameters(qmark_sql, dialect="sqlite"))
+    many_tuples = [(i, "open", True) for i in range(100)]
+    for _ in range(2000):
+        validate_parameter_alignment(med_profile, med_dict)
+        validate_parameter_alignment(qmark_profile, qmark_params)
+    for _ in range(100):
+        validate_parameter_alignment(med_profile, many_dicts, is_many=True)
+        validate_parameter_alignment(qmark_profile, many_tuples, is_many=True)
+
+
 def _missing_optional_sdk(exc: ImportError) -> str | None:
     """Return the missing module name when an import failed because an optional SDK is absent.
 
@@ -597,6 +716,7 @@ def main(argv: "Sequence[str] | None" = None) -> None:
         ("hashable_keys", _train_hashable_keys),
         ("serialization", _train_serialization),
         ("param_fingerprinting", _train_parameter_fingerprinting),
+        ("param_parsing", _train_parameter_parsing),
         ("builder_and_where", _train_builder_and_where),
         ("sqlite_sync", _train_sqlite_sync),
         ("duckdb_sync", _train_duckdb_sync),

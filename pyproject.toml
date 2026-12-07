@@ -14,7 +14,7 @@ classifiers = [
 dependencies = [
   "typing-extensions",
   "sqlglot>=30.38.0",
-  "mypy-extensions",
+  "mypy-extensions>=1.0.0",
   "rich-click>=1.9.0",
 ]
 description = "SQL Experiments in Python"
@@ -290,6 +290,8 @@ include = [
   "sqlspec/extensions/fastapi/providers.py",       # FastAPI filter provider helpers
   "sqlspec/extensions/litestar/providers.py",      # Litestar filter provider helpers
   "sqlspec/extensions/litestar/_tenant_resolution.py", # Litestar tenant resolution over verified auth values
+  "sqlspec/extensions/litestar/tenant.py",         # Litestar per-request tenant middleware and resolution helpers
+  "sqlspec/extensions/litestar/migrations/reconcile.py", # Litestar extension migration reconciliation
   "sqlspec/extensions/events/_buffer.py",          # Event message buffer helpers
   "sqlspec/extensions/events/_hints.py",           # Adapter event runtime defaults
   "sqlspec/extensions/events/_models.py",          # Event message value object
@@ -297,9 +299,13 @@ include = [
   "sqlspec/extensions/events/_payload.py",         # Event JSON payload codec helpers
   "sqlspec/extensions/events/_channel.py",         # Event channel runtime and iterator shell
   "sqlspec/extensions/events/_queue.py",           # Table-backed event queue
+  "sqlspec/extensions/events/migrations/reconcile.py", # Events extension migration reconciliation
   "sqlspec/extensions/events/primitives.py",       # Table-queue SQL and claim primitives
+  "sqlspec/extensions/adk/_config_utils.py",       # ADK extension config parsing helpers
   "sqlspec/extensions/adk/_table_utils.py",        # ADK table schema validation helpers
   "sqlspec/extensions/adk/_types.py",              # ADK session/event record types
+  "sqlspec/extensions/adk/maintenance.py",         # ADK retention and maintenance helpers
+  "sqlspec/extensions/adk/migrations/reconcile.py", # ADK extension migration reconciliation
   "sqlspec/extensions/adk/memory/_types.py",       # ADK memory record types
   "sqlspec/extensions/adk/artifact/_types.py",     # ADK artifact record types
   "sqlspec/extensions/starlette/_state.py",        # Starlette extension config state model
@@ -314,9 +320,9 @@ include = [
   "sqlspec/adapters/**/driver.py",                 # Adapter compiled drivers
   "sqlspec/adapters/**/type_converter.py",         # All adapters type converters
   "sqlspec/adapters/**/tenant.py",                 # Adapter tenant strategies and leases
-  "sqlspec/adapters/databricks/migrations.py",     # Databricks compiled migration tracker
-  "sqlspec/adapters/snowflake/migrations.py",      # Snowflake compiled migration tracker
-  "sqlspec/adapters/teradata/migrations.py",       # Teradata compiled migration tracker
+  "sqlspec/adapters/**/migrations.py",             # All adapter migration trackers
+  "sqlspec/adapters/pg8000/adk/_sql.py",           # pg8000 ADK SQL and DDL builders (TypedDict split to _typing.py)
+  "sqlspec/adapters/pydrda/adk/_sql.py",           # PyDRDA ADK SQL and DDL builders
   "sqlspec/adapters/asyncpg/events/_hub.py",       # Native event listener runtimes
   "sqlspec/adapters/oracledb/events/_hub.py",
   "sqlspec/adapters/psqlpy/events/_hub.py",

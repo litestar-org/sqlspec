@@ -4,6 +4,8 @@ import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
+from mypy_extensions import mypyc_attr, trait
+
 from sqlspec.adapters.pymssql.core import (
     escape_sql_literal,
     format_identifier,
@@ -23,6 +25,8 @@ __all__ = ("PymssqlSyncMigrationTracker",)
 logger = get_logger("sqlspec.migrations.pymssql")
 
 
+@trait
+@mypyc_attr(allow_interpreted_subclasses=True)
 class PymssqlMigrationTrackerMixin:
     """T-SQL-specific migration table DDL and schema maintenance."""
 
@@ -86,8 +90,13 @@ class PymssqlMigrationTrackerMixin:
         return f"ALTER TABLE {format_identifier(self.version_table)} ADD {quote_bracket_identifier(column_def.name)} {column_def.dtype}{default_clause}{nullable_clause};"
 
 
-class PymssqlSyncMigrationTracker(PymssqlMigrationTrackerMixin, SyncMigrationTracker):
+@mypyc_attr(allow_interpreted_subclasses=True)
+class PymssqlSyncMigrationTracker(SyncMigrationTracker, PymssqlMigrationTrackerMixin):
     """T-SQL sync migration tracker."""
+
+    def _tracking_table_ddl(self) -> CreateTable:
+        """Delegate tracking-table DDL construction to the T-SQL trait."""
+        return PymssqlMigrationTrackerMixin._tracking_table_ddl(self)
 
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the migration tracking table if it does not exist."""

@@ -2,6 +2,8 @@
 
 from typing import TYPE_CHECKING
 
+from mypy_extensions import mypyc_attr, trait
+
 from sqlspec.adapters.db2.core import TABLE_EXISTS_SQL, split_db2_table_name, utc_now
 from sqlspec.builder import sql
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
@@ -47,6 +49,8 @@ def build_guarded_drop_table(table_name: str, statement: str) -> DropStatement:
     return DropStatement(statement, exists_sql=TABLE_EXISTS_SQL, exists_parameters=split_db2_table_name(table_name))
 
 
+@trait
+@mypyc_attr(allow_interpreted_subclasses=True)
 class Db2MigrationTrackerMixin:
     """Db2 tracking-table DDL, catalog existence probe, and UTC audit timestamps."""
 
@@ -189,8 +193,13 @@ class Db2MigrationTrackerMixin:
         )
 
 
-class Db2SyncMigrationTracker(Db2MigrationTrackerMixin, SyncMigrationTracker):
+@mypyc_attr(allow_interpreted_subclasses=True)
+class Db2SyncMigrationTracker(SyncMigrationTracker, Db2MigrationTrackerMixin):
     """Db2 synchronous migration tracker."""
+
+    def catalog_schema_name(self) -> "str | None":
+        """Delegate catalog schema normalization to the Db2 trait."""
+        return Db2MigrationTrackerMixin.catalog_schema_name(self)
 
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the tracking table when the catalog does not list it, then add missing columns.
@@ -204,9 +213,80 @@ class Db2SyncMigrationTracker(Db2MigrationTrackerMixin, SyncMigrationTracker):
             self._safe_commit(driver)
         self._migrate_schema_if_needed(driver)
 
+    def _tracking_table_ddl(self) -> "CreateTable":
+        return Db2MigrationTrackerMixin._tracking_table_ddl(self)
 
-class Db2AsyncMigrationTracker(Db2MigrationTrackerMixin, AsyncMigrationTracker):
+    def _tracking_schema_target(self) -> SchemaTarget:
+        return Db2MigrationTrackerMixin._tracking_schema_target(self)
+
+    def _record_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str | None" = None,
+    ) -> "Insert":
+        return Db2MigrationTrackerMixin._record_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
+
+    def _record_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+    ) -> "Insert":
+        return Db2MigrationTrackerMixin._record_migration_statement(
+            self, version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+        )
+
+    def _record_squashed_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str",
+    ) -> "Insert":
+        return Db2MigrationTrackerMixin._record_squashed_migration_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
+
+
+@mypyc_attr(allow_interpreted_subclasses=True)
+class Db2AsyncMigrationTracker(AsyncMigrationTracker, Db2MigrationTrackerMixin):
     """Db2 asynchronous migration tracker."""
+
+    def catalog_schema_name(self) -> "str | None":
+        """Delegate catalog schema normalization to the Db2 trait."""
+        return Db2MigrationTrackerMixin.catalog_schema_name(self)
 
     async def ensure_tracking_table(self, driver: "AsyncDriverAdapterBase") -> None:
         """Create the tracking table when the catalog does not list it, then add missing columns.
@@ -219,3 +299,69 @@ class Db2AsyncMigrationTracker(Db2MigrationTrackerMixin, AsyncMigrationTracker):
             await driver.execute(self._tracking_table_ddl())
             await self._safe_commit(driver)
         await self._migrate_schema_if_needed(driver)
+
+    def _tracking_table_ddl(self) -> "CreateTable":
+        return Db2MigrationTrackerMixin._tracking_table_ddl(self)
+
+    def _tracking_schema_target(self) -> SchemaTarget:
+        return Db2MigrationTrackerMixin._tracking_schema_target(self)
+
+    def _record_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str | None" = None,
+    ) -> "Insert":
+        return Db2MigrationTrackerMixin._record_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
+
+    def _record_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+    ) -> "Insert":
+        return Db2MigrationTrackerMixin._record_migration_statement(
+            self, version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+        )
+
+    def _record_squashed_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str",
+    ) -> "Insert":
+        return Db2MigrationTrackerMixin._record_squashed_migration_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )

@@ -115,6 +115,9 @@ def validate_parameter_alignment(
     if profile.total_count == 0:
         return
 
+    simple_pos = profile._simple_positional_count
+    expected_named = profile._expected_named_keys
+
     if is_many:
         if parameters is None:
             msg = "Parameter count mismatch: expected parameter sets for execute_many."
@@ -124,6 +127,23 @@ def validate_parameter_alignment(
             raise sqlspec.exceptions.SQLSpecError(msg)
         if len(parameters) == 0:
             return
+        if simple_pos >= 0:
+            all_pos_match = True
+            for param_set in parameters:
+                row_type = type(param_set)
+                if (row_type is not tuple and row_type is not list) or len(param_set) != simple_pos:
+                    all_pos_match = False
+                    break
+            if all_pos_match:
+                return
+        elif expected_named is not None:
+            all_named_match = True
+            for param_set in parameters:
+                if type(param_set) is not dict or param_set.keys() != expected_named:
+                    all_named_match = False
+                    break
+            if all_named_match:
+                return
         expected_identifiers = _expected_identifiers(profile)
         expected_count = len(expected_identifiers)
         named_identifier_aliases = _named_identifier_aliases(profile)
@@ -137,6 +157,13 @@ def validate_parameter_alignment(
                 named_identifier_aliases,
                 batch_index=index,
             )
+        return
+
+    if simple_pos >= 0:
+        param_type = type(parameters)
+        if (param_type is tuple or param_type is list) and len(parameters) == simple_pos:
+            return
+    elif expected_named is not None and type(parameters) is dict and parameters.keys() == expected_named:
         return
 
     expected_identifiers = _expected_identifiers(profile)

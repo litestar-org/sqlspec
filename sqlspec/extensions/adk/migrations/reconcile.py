@@ -210,11 +210,11 @@ def _store_downgrade_drops(store: Any) -> "list[DropStatement]":
 
 def _downgrade_sync(driver: Any, stores: list[Any]) -> None:
     """Drop enabled ADK store schemas in reverse dependency order on a synchronous driver."""
-    for store in reversed(stores):
+    for store in stores[::-1]:
         run_drop_statements_sync(driver, _store_downgrade_drops(store))
 
 
 async def _downgrade_async(driver: Any, stores: list[Any]) -> None:
     """Drop enabled ADK store schemas in reverse dependency order on an asynchronous driver."""
-    for store in reversed(stores):
+    for store in stores[::-1]:
         await run_drop_statements_async(driver, _store_downgrade_drops(store))
