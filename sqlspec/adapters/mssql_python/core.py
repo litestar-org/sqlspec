@@ -589,7 +589,7 @@ def merge_connection_overrides(raw_config: "Mapping[str, Any]", overrides: "Mapp
             result.pop("extra", None)
     overrides_lower = {str(key).lower() for key in overrides}
     extra_overrides = overrides.get("extra")
-    if isinstance(extra_overrides, Mapping):
+    if type(extra_overrides) is dict or isinstance(extra_overrides, Mapping):
         for key in extra_overrides:
             overrides_lower.add(str(key).lower())
     extra = dict(result.get("extra") or {})

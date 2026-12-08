@@ -1137,13 +1137,13 @@ def _records_to_json_rows(
         raise ImproperConfigurationError(msg)
 
     first = materialized[0]
-    if isinstance(first, Mapping):
+    if type(first) is dict or isinstance(first, Mapping):
         if columns is None:
             resolved = list(first.keys())
             expected = set(resolved)
             can_reuse = True
             for record in materialized:
-                if not isinstance(record, Mapping):
+                if type(record) is not dict and not isinstance(record, Mapping):
                     msg = "load_from_records mapping records must all be mappings."
                     raise ImproperConfigurationError(msg)
                 record_keys = list(record.keys())
@@ -1161,7 +1161,7 @@ def _records_to_json_rows(
         expected = set(resolved)
         rows: list[dict[str, Any]] = []
         for record in materialized:
-            if not isinstance(record, Mapping):
+            if type(record) is not dict and not isinstance(record, Mapping):
                 msg = "load_from_records mapping records must all be mappings."
                 raise ImproperConfigurationError(msg)
             if set(record.keys()) != expected:

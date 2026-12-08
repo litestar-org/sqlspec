@@ -523,7 +523,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             cursor.execute("SELECT pg_current_wal_lsn()::text")
             row = cursor.fetchone()
         self._check_pending_exception(handler)
-        value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
+        value = next(iter(row.values())) if (type(row) is dict or isinstance(row, Mapping)) else row[0] if row else None
         if value is None:
             msg = "PostgreSQL returned no current WAL location"
             raise SQLSpecError(msg)
@@ -540,7 +540,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             cursor.execute("SELECT COALESCE(pg_last_wal_replay_lsn() >= %s::pg_lsn, NOT pg_is_in_recovery())", (lsn,))
             row = cursor.fetchone()
         self._check_pending_exception(handler)
-        value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
+        value = next(iter(row.values())) if (type(row) is dict or isinstance(row, Mapping)) else row[0] if row else None
         return bool(value)
 
     def handle_database_exceptions(self) -> "PsycopgSyncExceptionHandler":
@@ -1179,7 +1179,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             await cursor.execute("SELECT pg_current_wal_lsn()::text")
             row = await cursor.fetchone()
         self._check_pending_exception(handler)
-        value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
+        value = next(iter(row.values())) if (type(row) is dict or isinstance(row, Mapping)) else row[0] if row else None
         if value is None:
             msg = "PostgreSQL returned no current WAL location"
             raise SQLSpecError(msg)
@@ -1198,7 +1198,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             )
             row = await cursor.fetchone()
         self._check_pending_exception(handler)
-        value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
+        value = next(iter(row.values())) if (type(row) is dict or isinstance(row, Mapping)) else row[0] if row else None
         return bool(value)
 
     def handle_database_exceptions(self) -> "PsycopgAsyncExceptionHandler":

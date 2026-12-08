@@ -585,12 +585,12 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
             raise ImproperConfigurationError(msg)
 
         first = materialized[0]
-        if isinstance(first, Mapping):
+        if type(first) is dict or isinstance(first, Mapping):
             resolved_columns = columns if columns is not None else list(first.keys())
             expected_keys = set(resolved_columns)
             copy_rows: list[tuple[Any, ...]] = []
             for record in materialized:
-                if not isinstance(record, Mapping):
+                if type(record) is not dict and not isinstance(record, Mapping):
                     msg = "load_from_records mapping records must all be mappings."
                     raise ImproperConfigurationError(msg)
                 if set(record.keys()) != expected_keys:
@@ -604,7 +604,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
             resolved_columns = columns
             copy_rows = []
             for record in materialized:
-                if isinstance(record, Mapping):
+                if type(record) is dict or isinstance(record, Mapping):
                     msg = "load_from_records positional records must all have the same shape."
                     raise ImproperConfigurationError(msg)
                 row = tuple(record)

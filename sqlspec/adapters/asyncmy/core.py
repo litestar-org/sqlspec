@@ -741,7 +741,7 @@ def parse_mysql_replica_shorthand(spec: str | bool | Mapping[str, Any]) -> dict[
     if isinstance(spec, bool):
         msg = "MySQL replicas require explicit endpoints or overrides"
         raise ImproperConfigurationError(msg)
-    if isinstance(spec, Mapping):
+    if type(spec) is dict or isinstance(spec, Mapping):
         return dict(spec)
     endpoint = spec if "://" in spec else "mysql://" + spec
     if not endpoint.startswith(("mysql://", "mariadb://")):

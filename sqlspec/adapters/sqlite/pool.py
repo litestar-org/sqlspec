@@ -290,7 +290,7 @@ class SqliteConnectionPool:
                 if token is not None:
                     return token
             replica_groups = getattr(config, "replica_groups", None)
-            if isinstance(replica_groups, Mapping):
+            if type(replica_groups) is dict or isinstance(replica_groups, Mapping):
                 for group in replica_groups.values():
                     for replica_config in getattr(group, "configs", ()):
                         replica_pool = getattr(replica_config, "connection_instance", None)

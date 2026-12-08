@@ -2,7 +2,9 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.config import DatabaseConfigProtocol
 from sqlspec.exceptions import ImproperConfigurationError
@@ -24,7 +26,9 @@ def tenant_receipt_key(key: str | None) -> str:
     return TENANT_RECEIPT_KEY if key is None else f"{TENANT_RECEIPT_KEY}_{key}"
 
 
-@dataclass
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+@dataclass(slots=True)
 class SQLSpecConfigState:
     """Internal state for each database configuration.
 

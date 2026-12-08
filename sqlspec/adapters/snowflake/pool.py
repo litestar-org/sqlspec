@@ -9,7 +9,9 @@ import time
 import weakref
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.snowflake.core import create_mapped_exception, is_snowflake_error, normalize_connection_params
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, MissingDependencyError, with_cause
@@ -22,6 +24,8 @@ if TYPE_CHECKING:
 __all__ = ("SnowflakeConnectionPool",)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SnowflakeConnectionPool:
     """Own bounded exclusive sessions and reuse healthy handles between leases."""
 
@@ -368,6 +372,8 @@ class SnowflakeConnectionPool:
                 connection.close()
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _LeaseState:
     """Re-entrant lease owned by one asyncio task or, outside a task, one thread."""
 

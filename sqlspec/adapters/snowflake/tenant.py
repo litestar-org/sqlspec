@@ -62,7 +62,13 @@ def _set_sql(paramstyle: str) -> str:
 
 
 def _row_values(row: Any, count: int) -> tuple[str | None, ...]:
-    values = tuple(row.values()) if isinstance(row, Mapping) else tuple(row) if row is not None else ()
+    values = (
+        tuple(row.values())
+        if (type(row) is dict or isinstance(row, Mapping))
+        else tuple(row)
+        if row is not None
+        else ()
+    )
     if len(values) != count:
         msg = "Snowflake session attribute read returned an unexpected row"
         raise ValueError(msg)

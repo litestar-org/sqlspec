@@ -344,14 +344,14 @@ def _resolve_lease_ignore_transactions(connection: Any, config: Any) -> bool:
     if flag is not None:
         return bool(flag)
     connection_config = getattr(config, "connection_config", None)
-    if isinstance(connection_config, Mapping):
+    if type(connection_config) is dict or isinstance(connection_config, Mapping):
         try:
             normalized = normalize_connection_params(connection_config, require_endpoint=False)
         except (ImproperConfigurationError, MissingDependencyError):
             raw = connection_config.get("ignore_transactions")
             if raw is None:
                 extra = connection_config.get("extra")
-                if isinstance(extra, Mapping):
+                if type(extra) is dict or isinstance(extra, Mapping):
                     raw = extra.get("ignore_transactions")
             return True if raw is None else bool(raw)
         return bool(normalized.get("ignore_transactions", True))
@@ -368,7 +368,13 @@ def _prepare_baseline_identifier(name: object, label: str) -> tuple[str, str]:
 def _read_current_scope(cursor: Any) -> tuple[str, str]:
     cursor.execute(_SCOPE_QUERY)
     row = cursor.fetchone()
-    values = tuple(row.values()) if isinstance(row, Mapping) else tuple(row) if row is not None else ()
+    values = (
+        tuple(row.values())
+        if (type(row) is dict or isinstance(row, Mapping))
+        else tuple(row)
+        if row is not None
+        else ()
+    )
     if len(values) != _SCOPE_PART_COUNT:
         msg = "Databricks current_catalog()/current_schema() returned an unexpected row"
         raise ValueError(msg)

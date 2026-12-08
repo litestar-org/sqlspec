@@ -632,7 +632,7 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
         raise ImproperConfigurationError(msg)
 
     explicit_extra = config.pop("extra", None) or {}
-    if not isinstance(explicit_extra, Mapping):
+    if type(explicit_extra) is not dict and not isinstance(explicit_extra, Mapping):
         msg = "Db2 connection parameter 'extra' must be a mapping of CLI keywords to values"
         raise ImproperConfigurationError(msg)
     dsn_extra: dict[str, Any] = {}

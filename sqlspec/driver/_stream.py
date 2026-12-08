@@ -27,6 +27,11 @@ if TYPE_CHECKING:
 
     from sqlspec.core.statement import SQL
 
+_TWO_COLUMNS: Final[int] = 2
+_THREE_COLUMNS: Final[int] = 3
+_FOUR_COLUMNS: Final[int] = 4
+_FIVE_COLUMNS: Final[int] = 5
+
 __all__ = (
     "AsyncRowSource",
     "AsyncRowStream",
@@ -83,11 +88,31 @@ def rows_to_dicts(rows: "list[Any]", column_names: "list[str]") -> "list[dict[st
     """
     if not rows:
         return []
-    if isinstance(rows[0], dict):
+    first = rows[0]
+    if type(first) is dict or isinstance(first, dict):
         return list(rows)
     if not column_names:
         msg = "Cannot map positional rows to dictionaries without column metadata."
         raise SQLSpecError(msg)
+    col_count = len(column_names)
+    try:
+        if col_count == 1:
+            c0 = column_names[0]
+            return [{c0: row[0]} for row in rows]
+        if col_count == _TWO_COLUMNS:
+            c0, c1 = column_names[0], column_names[1]
+            return [{c0: row[0], c1: row[1]} for row in rows]
+        if col_count == _THREE_COLUMNS:
+            c0, c1, c2 = column_names[0], column_names[1], column_names[2]
+            return [{c0: row[0], c1: row[1], c2: row[2]} for row in rows]
+        if col_count == _FOUR_COLUMNS:
+            c0, c1, c2, c3 = column_names[0], column_names[1], column_names[2], column_names[3]
+            return [{c0: row[0], c1: row[1], c2: row[2], c3: row[3]} for row in rows]
+        if col_count == _FIVE_COLUMNS:
+            c0, c1, c2, c3, c4 = column_names[0], column_names[1], column_names[2], column_names[3], column_names[4]
+            return [{c0: row[0], c1: row[1], c2: row[2], c3: row[3], c4: row[4]} for row in rows]
+    except IndexError:
+        pass
     return [dict(zip(column_names, row, strict=False)) for row in rows]
 
 

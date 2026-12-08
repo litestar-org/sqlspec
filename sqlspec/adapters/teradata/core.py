@@ -3,7 +3,7 @@
 import re
 from collections.abc import Callable, Mapping, Sequence, Sized
 from logging import Logger
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from urllib.parse import unquote, urlsplit
 
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
@@ -62,6 +62,7 @@ __all__ = (
 
 _MAX_PORT = 65535
 _IDENTIFIER_PARTS = 2
+_TERADATA_RAW_PART_PATTERN: Final[re.Pattern[str]] = re.compile(r'"(?:[^"]|"")*"|\[(?:[^\]]|\]\])*\]|[^.\s]+')
 _COLUMN_CACHE_SIZE = 256
 _LEADING_COMMENT_PATTERN = re.compile(r"\A\s*(?:(?:/\*.*?\*/|--[^\n]*(?:\n|$))\s*)*", re.DOTALL)
 _DDL_PREFIX_PATTERN = re.compile(
@@ -172,7 +173,7 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
     """Normalize friendly connection options without changing caller mappings."""
     result = dict(connection_config)
     extra = result.pop("extra", {})
-    if isinstance(extra, Mapping):
+    if type(extra) is dict or isinstance(extra, Mapping):
         for key, value in extra.items():
             result.setdefault(key, value)
     for key in ("pool_min_size", "pool_max_size", "pool_timeout", "pool_recycle_seconds", "health_check_interval"):
@@ -255,7 +256,7 @@ def split_schema_and_table(identifier: str) -> tuple[str | None, str]:
     if not parts or len(parts) > _IDENTIFIER_PARTS:
         msg = "Expected a table or database.table identifier"
         raise SQLSpecError(msg)
-    raw_parts = re.findall(r'"(?:[^"]|"")*"|\[(?:[^\]]|\]\])*\]|[^.\s]+', identifier.strip())
+    raw_parts = _TERADATA_RAW_PART_PATTERN.findall(identifier.strip())
     normalized = [
         part if raw.startswith(('"', "[")) else part.upper() for part, raw in zip(parts, raw_parts, strict=True)
     ]

@@ -13,6 +13,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
 from itertools import count as _itertools_count
 from time import perf_counter
 from types import BuiltinFunctionType, FunctionType
@@ -1397,7 +1398,7 @@ class DataDictionaryMixin:
             for item in filtered
         ]
 
-        sort_input = list(reversed(enriched)) if direction == "drop" else enriched
+        sort_input = enriched[::-1] if direction == "drop" else enriched
         sorted_results: tuple[DDLResult, ...] = sort_ddl_results(sort_input, order=direction, raise_on_cycles=False)
         if direction == "drop":
             drop_results: list[DDLResult] = []
@@ -1749,7 +1750,7 @@ class DataDictionaryMixin:
     @staticmethod
     def _references_identifier(sql_text: str, name: str) -> bool:
         """Return True when ``name`` appears in ``sql_text`` as a whole identifier."""
-        return re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", sql_text, re.IGNORECASE) is not None
+        return _identifier_boundary_pattern(name).search(sql_text) is not None
 
     @staticmethod
     def _normalize_schema_ddl_domains(domains: "abc.Sequence[str]") -> "set[str]":
@@ -2598,7 +2599,7 @@ class CommonDriverAttributesMixin:
                     used_positional.add(sequential_cursor)
                     piece_positional.append(positional[sequential_cursor])
                     sequential_cursor += 1
-            for position, length, replacement in reversed(rewrites):
+            for position, length, replacement in rewrites[::-1]:
                 piece = piece[:position] + replacement + piece[position + length :]
             parsed_keyword = _split_leading_keyword(_skip_leading_line_comments(piece, dialect))
             binds = parsed_keyword is not None and parsed_keyword[0] in bind_keywords
@@ -3821,13 +3822,14 @@ def run_cached_execution(
 
     config = driver.statement_config
     param_config = config.parameter_config
+    params_type = type(params)
+    is_seq_params = params_type is tuple or params_type is list
     if cached.simple_wire_fast_path:
-        is_mapping = _is_mapping_parameters(params)
+        is_mapping = False if is_seq_params else _is_mapping_parameters(params)
         if not is_mapping:
             needs_rebind = False
             if params:
-                holder = getattr(driver, "_cache_holder", None)
-                passthrough = holder.passthrough_types if holder is not None else None
+                passthrough = driver._cache_holder.passthrough_types
                 needs_rebind = parameter_values_need_processing(
                     cast("tuple[Any, ...] | list[Any]", params),
                     param_config.type_coercion_map,
@@ -3846,10 +3848,9 @@ def run_cached_execution(
     elif param_config.ast_transformer is not None:
         return None
 
-    needs_rebind = (not cached.positional_passthrough) or _is_mapping_parameters(params)
+    needs_rebind = (not cached.positional_passthrough) or (False if is_seq_params else _is_mapping_parameters(params))
     if not needs_rebind and params:
-        holder = getattr(driver, "_cache_holder", None)
-        passthrough = holder.passthrough_types if holder is not None else None
+        passthrough = driver._cache_holder.passthrough_types
         needs_rebind = parameter_values_need_processing(
             cast("tuple[Any, ...] | list[Any]", params), param_config.type_coercion_map, passthrough_types=passthrough
         )
@@ -4697,9 +4698,18 @@ def _profile_text_cast_type(sqlglot_dialect: str | None) -> str:
     return "VARCHAR"
 
 
+_WHITESPACE_COLLAPSE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=512)
+def _identifier_boundary_pattern(name: str) -> "re.Pattern[str]":
+    """Compile and cache a whole-identifier boundary regex for ``name``."""
+    return re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])", re.IGNORECASE)
+
+
 def _is_non_comparable_profile_type(data_type: str, sqlglot_dialect: str | None) -> bool:
     """Return True when a column type cannot participate in ``COUNT(DISTINCT)`` or ``CAST(... AS VARCHAR)``."""
-    base_type = re.sub(r"\s+", " ", data_type.split("(", 1)[0].split("<", 1)[0].strip().upper())
+    base_type = _WHITESPACE_COLLAPSE_RE.sub(" ", data_type.split("(", 1)[0].split("<", 1)[0].strip().upper())
     if not base_type:
         return False
     if base_type in _NON_COMPARABLE_PROFILE_TYPES or base_type.endswith("[]"):

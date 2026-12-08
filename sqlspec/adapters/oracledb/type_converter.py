@@ -5,7 +5,9 @@ efficient LOB (Large Object) processing and vector helpers.
 """
 
 import array
-from typing import Any
+from typing import Any, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.oracledb._vector_handlers import numpy_converter_in, numpy_converter_out
 from sqlspec.typing import NUMPY_INSTALLED
@@ -21,6 +23,8 @@ def _numpy_module() -> Any:
     return import_optional("numpy")
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class OracleOutputConverter:
     """Oracle-specific output conversion with LOB optimization.
 

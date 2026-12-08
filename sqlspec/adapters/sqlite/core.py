@@ -181,7 +181,7 @@ def extension_pragma_statements(config: Any, extension_name: str) -> "tuple[str,
     overrides = settings.get("pragma_overrides")
     if overrides is None:
         return tuple(statements)
-    if not isinstance(overrides, Mapping):
+    if type(overrides) is not dict and not isinstance(overrides, Mapping):
         msg = f"extension_config['{extension_name}']['pragma_overrides'] must be a mapping of PRAGMA names to values"
         raise ImproperConfigurationError(msg)
     try:
@@ -563,7 +563,7 @@ def is_read_only_sqlite_config(connection_config: Mapping[str, Any]) -> bool:
     explicit_uri = connection_config.get("uri")
     if explicit_uri is None:
         extra = connection_config.get("extra")
-        if isinstance(extra, Mapping):
+        if type(extra) is dict or isinstance(extra, Mapping):
             explicit_uri = extra.get("uri")
     if explicit_uri is not True:
         return False
@@ -611,7 +611,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             connection_parameters["database"] = database
 
     extra = connection_config.get("extra")
-    if isinstance(extra, Mapping):
+    if type(extra) is dict or isinstance(extra, Mapping):
         connection_parameters.update(_filter_connection_params(extra))
 
     return connection_parameters

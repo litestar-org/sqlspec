@@ -17,7 +17,7 @@ import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -499,6 +499,19 @@ _ATEXIT_WALLET_HOOK_REGISTERED: list[bool] = [False]
 _ORACLE_TIME_ZONE_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Za-z0-9_+\-/:]{1,64}\Z")
 _ORACLE_NLS_KEY_PATTERN: "re.Pattern[str]" = re.compile(r"\ANLS_[A-Z0-9_]{1,60}\Z")
 _ORACLE_TEXT_TOKEN_PATTERN: "re.Pattern[str]" = re.compile(r"[A-Za-z0-9_]+")
+_ORA_CODE_PATTERN: Final["re.Pattern[str]"] = re.compile(r"ORA-(\d+)")
+_ORACLE_SERVICE_NAME_SEARCH_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\(SERVICE_NAME\s*=", re.IGNORECASE)
+_ORACLE_SERVICE_NAME_SUB_PATTERN: Final["re.Pattern[str]"] = re.compile(r"(\(SERVICE_NAME\s*=)[^)]*(\))", re.IGNORECASE)
+_ORACLE_DSN_SCHEME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"(?:tcps?://|//)", re.IGNORECASE)
+_ORACLE_DSN_PROTOCOL_TCP_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\(PROTOCOL\s*=\s*TCP\)", re.IGNORECASE)
+_ORACLE_POOL_NAME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z0-9_$#.-]+")
+_ORACLE_SESSION_CALLBACK_PATTERN: Final["re.Pattern[str]"] = re.compile(
+    r"[A-Za-z][A-Za-z0-9_$#]*(?:\.[A-Za-z][A-Za-z0-9_$#]*){0,2}"
+)
+_ORACLE_DSN_PARAM_PATTERNS: Final[tuple[tuple[str, "re.Pattern[str]"], ...]] = tuple(
+    (key, re.compile(r"(?:[?&]|\()" + key + r"\s*=\s*([^)&]+)", re.IGNORECASE))
+    for key in ("pool_boundary", "pool_name", "cclass", "edition")
+)
 _ORACLE_TEXT_OPERATORS: Final[frozenset[str]] = frozenset({"ACCUM", "AND", "OR", "NEAR"})
 
 
@@ -595,7 +608,7 @@ class OracleTopologyConfig:
         for ep in endpoints or ():
             if isinstance(ep, OracleEndpoint):
                 normalized_endpoints.append(ep)
-            elif isinstance(ep, Mapping):
+            elif type(ep) is dict or isinstance(ep, Mapping):
                 normalized_endpoints.append(
                     OracleEndpoint(
                         host=str(ep.get("host", "")),
@@ -873,7 +886,7 @@ def normalize_oracle_appcontext(
     raw_appcontext: Sequence[tuple[str, str, str]] | Mapping[str, Mapping[str, str]],
 ) -> list[tuple[str, str, str]]:
     """Validate and normalize native connect-time application context triplets."""
-    if isinstance(raw_appcontext, Mapping):
+    if type(raw_appcontext) is dict or isinstance(raw_appcontext, Mapping):
         result = [
             (namespace, key, value) for namespace, attrs in raw_appcontext.items() for key, value in attrs.items()
         ]
@@ -909,7 +922,7 @@ def prepare_session_checkout_with_probe(
     preserve_tagged_alter: bool = False,
 ) -> "tuple[str | None, dict[str, Any], str | None, dict[str, Any]]":
     """Apply zero-round-trip fields and prepare optional initial-settings probe plus checkout SQL."""
-    resolved = OracleSessionContextConfig(**config) if isinstance(config, Mapping) else config
+    resolved = OracleSessionContextConfig(**config) if (type(config) is dict or isinstance(config, Mapping)) else config
     if resolved.current_schema is not None:
         initial_schema = getattr(connection, "current_schema", "")
         if not initial_schema:
@@ -1018,7 +1031,7 @@ def prepare_session_release_pipeline(
     connection: Any, config: "OracleSessionContextConfig | Mapping[str, Any]", *, defer_identifier_reset: bool = False
 ) -> tuple[str | None, dict[str, Any], Callable[[], None] | None]:
     """Clear zero-round-trip state and prepare bound cleanup SQL."""
-    resolved = OracleSessionContextConfig(**config) if isinstance(config, Mapping) else config
+    resolved = OracleSessionContextConfig(**config) if (type(config) is dict or isinstance(config, Mapping)) else config
     if resolved.end_user_security is not None:
         clear_end_user_security_release(connection)
     contexts = resolved.contexts() if callable(resolved.contexts) else resolved.contexts
@@ -1145,7 +1158,7 @@ class OracleSessionContextConfig:
         self.transaction_priority = transaction_priority
         self.end_user_security = (
             OracleEndUserSecurityConfig(**end_user_security)
-            if isinstance(end_user_security, Mapping)
+            if (type(end_user_security) is dict or isinstance(end_user_security, Mapping))
             else end_user_security
         )
         self.module = module
@@ -1335,7 +1348,7 @@ def build_arrow_fetch_kwargs(
     ``statement``, ``parameters``, ``arraysize``, ``fetch_decimals``, and
     ``requested_schema``; passing ``fetch_lobs`` raises ``TypeError``.
     """
-    if isinstance(driver_features_or_batch_size, Mapping):
+    if type(driver_features_or_batch_size) is dict or isinstance(driver_features_or_batch_size, Mapping):
         resolved_features: Mapping[str, Any] | None = driver_features_or_batch_size
         resolved_batch_size = batch_size
     else:
@@ -1788,12 +1801,12 @@ async def coerce_pipeline_rows_async(
         return list(rows)
     result: list[Any] = []
     for row in rows:
-        cells = row.values() if isinstance(row, Mapping) else row
+        cells = row.values() if (type(row) is dict or isinstance(row, Mapping)) else row
         if not any(is_async_readable(cell) or is_readable(cell) for cell in cells):
             result.append(row)
             continue
-        keys = list(row) if isinstance(row, Mapping) else None
-        values = row.values() if isinstance(row, Mapping) else row
+        keys = list(row) if (type(row) is dict or isinstance(row, Mapping)) else None
+        values = row.values() if (type(row) is dict or isinstance(row, Mapping)) else row
         converted: list[Any] = []
         for cell in values:
             if is_async_readable(cell):
@@ -1957,7 +1970,7 @@ def apply_driver_features(
     features.setdefault("oracle_varchar2_byte_limit", 4000)
     features.setdefault("oracle_raw_byte_limit", 2000)
     session_hook = features.get("session_context_hook")
-    if isinstance(session_hook, Mapping):
+    if type(session_hook) is dict or isinstance(session_hook, Mapping):
         features["session_context_hook"] = OracleSessionContextConfig(**session_hook)
     features.setdefault("enable_session_tracing", False)
     return statement_config, features
@@ -2634,11 +2647,12 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
             return _create_oracle_error(error, None, error_class, f"{error_desc} [{error_code}]")
 
     if not isinstance(error_code, int) or isinstance(error_code, bool) or not error_code:
-        error_text = str(error_obj)
-        for dpy_code, (error_class, error_desc) in _DPY_ERROR_CODE_MAPPING.items():
-            if dpy_code in error_text:
-                return _create_oracle_error(error, None, error_class, f"{error_desc} [{dpy_code}]")
-        ora_match = re.search(r"ORA-(\d+)", error_text)
+        error_text = error_obj if type(error_obj) is str else str(error_obj)
+        if "DPY-" in error_text:
+            for dpy_code, (error_class, error_desc) in _DPY_ERROR_CODE_MAPPING.items():
+                if dpy_code in error_text:
+                    return _create_oracle_error(error, None, error_class, f"{error_desc} [{dpy_code}]")
+        ora_match = _ORA_CODE_PATTERN.search(error_text)
         if ora_match:
             error_code = int(ora_match.group(1))
         else:
@@ -2664,16 +2678,11 @@ def rewrite_oracle_dsn_service_name(dsn: str, service_name: str) -> str:
     if not service_name.strip():
         msg = "Oracle service_name must be non-empty"
         raise ImproperConfigurationError(msg)
-    if re.search(r"\(SERVICE_NAME\s*=", dsn, flags=re.IGNORECASE):
-        return re.sub(
-            r"(\(SERVICE_NAME\s*=)[^)]*(\))",
-            lambda match: match.group(1) + service_name + match.group(2),
-            dsn,
-            flags=re.IGNORECASE,
-        )
+    if _ORACLE_SERVICE_NAME_SEARCH_PATTERN.search(dsn):
+        return _ORACLE_SERVICE_NAME_SUB_PATTERN.sub(lambda match: match.group(1) + service_name + match.group(2), dsn)
     prefix = ""
     endpoint = dsn
-    scheme = re.match(r"(?i)(?:tcps?://|//)", dsn)
+    scheme = _ORACLE_DSN_SCHEME_PATTERN.match(dsn)
     if scheme is not None:
         prefix = scheme.group(0)
         endpoint = dsn[len(prefix) :]
@@ -2935,7 +2944,9 @@ def build_tns_description(topology: "OracleTopologyConfig | Mapping[str, Any]") 
     Returns:
         Formatted TNS descriptor string.
     """
-    resolved = OracleTopologyConfig(**topology) if isinstance(topology, Mapping) else topology
+    resolved = (
+        OracleTopologyConfig(**topology) if (type(topology) is dict or isinstance(topology, Mapping)) else topology
+    )
     if not resolved.endpoints and not resolved.address_lists:
         msg = "OracleTopologyConfig requires at least one endpoint"
         raise ImproperConfigurationError(msg)
@@ -3158,10 +3169,10 @@ def extract_duality_view_etag(row_or_doc: "Mapping[str, Any] | str | bytes") -> 
             parsed = from_json(parsed)
         except (ValueError, TypeError):
             return None
-    if not isinstance(parsed, Mapping):
+    if type(parsed) is not dict and not isinstance(parsed, Mapping):
         return None
     metadata = parsed.get("_metadata")
-    if isinstance(metadata, Mapping):
+    if type(metadata) is dict or isinstance(metadata, Mapping):
         etag = metadata.get("etag")
         if isinstance(etag, str) and etag:
             return etag
@@ -3172,9 +3183,9 @@ def extract_duality_view_etag(row_or_doc: "Mapping[str, Any] | str | bytes") -> 
                 nested = from_json(nested)
             except (ValueError, TypeError):
                 continue
-        if isinstance(nested, Mapping):
+        if type(nested) is dict or isinstance(nested, Mapping):
             nested_meta = nested.get("_metadata")
-            if isinstance(nested_meta, Mapping):
+            if type(nested_meta) is dict or isinstance(nested_meta, Mapping):
                 etag = nested_meta.get("etag")
                 if isinstance(etag, str) and etag:
                     return etag
@@ -3190,7 +3201,9 @@ def inject_duality_view_etag(doc: "Mapping[str, Any]", etag: str) -> "dict[str, 
     """Return a copy of a Duality View document with ``_metadata.etag`` injected for optimistic concurrency."""
     result: dict[str, Any] = dict(doc)
     existing_meta = result.get("_metadata")
-    merged_meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, Mapping) else {}
+    merged_meta: dict[str, Any] = (
+        dict(existing_meta) if (type(existing_meta) is dict or isinstance(existing_meta, Mapping)) else {}
+    )
     merged_meta["etag"] = etag
     result["_metadata"] = merged_meta
     return result
@@ -3233,7 +3246,8 @@ def is_stateful_oracle_session_context(config: OracleSessionContextConfig | Mapp
         "transaction_priority",
     )
     return any(
-        bool(config.get(name) if isinstance(config, Mapping) else getattr(config, name, None)) for name in fields
+        bool(config.get(name) if (type(config) is dict or isinstance(config, Mapping)) else getattr(config, name, None))
+        for name in fields
     )
 
 
@@ -3244,13 +3258,14 @@ def validate_oracle_drcp_and_mode_constraints(
     config = dict(connection_config)
     features = driver_features or {}
     extra = config.get("extra")
-    values = dict(extra) if isinstance(extra, Mapping) else {}
+    values = dict(extra) if (type(extra) is dict or isinstance(extra, Mapping)) else {}
     values.update(config)
     dsn = str(config.get("dsn", ""))
-    for key in ("pool_boundary", "pool_name", "cclass", "edition"):
-        match = re.search(r"(?:[?&]|\()" + key + r"\s*=\s*([^)&]+)", dsn, re.IGNORECASE)
-        if key not in values and match:
-            values[key] = match.group(1)
+    for key, pattern in _ORACLE_DSN_PARAM_PATTERNS:
+        if key not in values:
+            match = pattern.search(dsn)
+            if match:
+                values[key] = match.group(1)
     boundary = values.get("pool_boundary")
     if boundary is not None:
         normalized_boundary = boundary.strip().lower() if isinstance(boundary, str) else ""
@@ -3271,7 +3286,11 @@ def validate_oracle_drcp_and_mode_constraints(
         msg = "Oracle edition and cclass conflict; set edition through OracleSessionContextConfig instead"
         raise ImproperConfigurationError(msg)
     hook = features.get("session_context_hook")
-    security = hook.get("end_user_security") if isinstance(hook, Mapping) else getattr(hook, "end_user_security", None)
+    security = (
+        hook.get("end_user_security")
+        if (type(hook) is dict or isinstance(hook, Mapping))
+        else getattr(hook, "end_user_security", None)
+    )
     if security is not None:
         thick = (
             bool(config.get("thick_mode"))
@@ -3282,14 +3301,14 @@ def validate_oracle_drcp_and_mode_constraints(
         plain_tcp = (
             str(values.get("protocol", "")).lower() == "tcp"
             or dsn.lower().startswith("tcp://")
-            or bool(re.search(r"\(PROTOCOL\s*=\s*TCP\)", dsn, re.IGNORECASE))
+            or bool(_ORACLE_DSN_PROTOCOL_TCP_PATTERN.search(dsn))
         )
         if thick or plain_tcp:
             msg = "Oracle Deep Data Security requires Thin mode over TCPS"
             raise ImproperConfigurationError(msg)
     if values.get("pool_name") is not None:
         name = values["pool_name"]
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_$#.-]+", name):
+        if not isinstance(name, str) or not _ORACLE_POOL_NAME_PATTERN.fullmatch(name):
             msg = "Oracle pool_name must be a nonempty TNS-safe token"
             raise ImproperConfigurationError(msg)
     return config
@@ -3492,7 +3511,7 @@ def synthesize_session_state_tag(
             raise ImproperConfigurationError(msg)
         pairs[field.upper()] = str(value).upper() if isinstance(value, bool) else str(value)
     nls = _oracle_context_value(config, "nls_parameters")
-    if isinstance(nls, Mapping):
+    if type(nls) is dict or isinstance(nls, Mapping):
         _validate_oracle_nls_parameters(nls)
         pairs.update({str(key).upper(): str(value) for key, value in nls.items()})
     if explicit_tag is not None:
@@ -3513,9 +3532,7 @@ def validate_oracle_session_callback(callback: Any, *, is_thin_mode: bool) -> Ca
     """Validate a native callback or qualified PL/SQL procedure before pool creation."""
     if callback is None or callable(callback):
         return cast("Callable[..., Any] | None", callback)
-    if not isinstance(callback, str) or not re.fullmatch(
-        r"[A-Za-z][A-Za-z0-9_$#]*(?:\.[A-Za-z][A-Za-z0-9_$#]*){0,2}", callback
-    ):
+    if not isinstance(callback, str) or not _ORACLE_SESSION_CALLBACK_PATTERN.fullmatch(callback):
         msg = "Oracle session_callback must be a callable or qualified PL/SQL procedure"
         raise ImproperConfigurationError(msg)
     if is_thin_mode:
@@ -3579,7 +3596,11 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     tns_alias = config.pop("tns_alias", None)
     if "topology" in config:
         topology_val = config.pop("topology")
-        resolved_topology = OracleTopologyConfig(**topology_val) if isinstance(topology_val, Mapping) else topology_val
+        resolved_topology = (
+            OracleTopologyConfig(**topology_val)
+            if (type(topology_val) is dict or isinstance(topology_val, Mapping))
+            else topology_val
+        )
         if "dsn" not in config:
             config["dsn"] = build_tns_description(resolved_topology)
         if resolved_topology.retry_count is not None and "retry_count" not in config:
@@ -3934,7 +3955,7 @@ def _build_initial_session_settings_query(
 
 
 def _validate_end_user_attributes(value: Any) -> None:
-    if not isinstance(value, Mapping):
+    if type(value) is not dict and not isinstance(value, Mapping):
         msg = "end-user attributes must be a mapping"
         raise ImproperConfigurationError(msg)
     for key, item in value.items():
@@ -4005,7 +4026,7 @@ def _oracle_standby_error_code(error: BaseException | None) -> int | None:
         code = getattr(native, "code", None)
         if isinstance(code, int) and not isinstance(code, bool):
             return code
-        match = re.search(r"ORA-(\d+)", str(native))
+        match = _ORA_CODE_PATTERN.search(native if type(native) is str else str(native))
         if match:
             return int(match.group(1))
         error = error.__cause__
@@ -4015,7 +4036,7 @@ def _oracle_standby_error_code(error: BaseException | None) -> int | None:
 def _session_release_needs_priority_rollback(
     connection: Any, config: OracleSessionContextConfig | Mapping[str, Any]
 ) -> bool:
-    resolved = OracleSessionContextConfig(**config) if isinstance(config, Mapping) else config
+    resolved = OracleSessionContextConfig(**config) if (type(config) is dict or isinstance(config, Mapping)) else config
     initial_priority = _INITIAL_PRIORITY_BY_CONN_ID.get(id(connection))
     return (
         resolved.reset_on_release
@@ -4025,7 +4046,7 @@ def _session_release_needs_priority_rollback(
 
 
 def _oracle_context_value(config: Any, field: str) -> Any:
-    return config.get(field) if isinstance(config, Mapping) else getattr(config, field, None)
+    return config.get(field) if (type(config) is dict or isinstance(config, Mapping)) else getattr(config, field, None)
 
 
 def _has_handler(handler: Any, target_inner: Any, chain_function: Any) -> bool:
@@ -4115,7 +4136,7 @@ def _format_identifier_part(raw_part: str, *, full_identifier: str) -> str:
 def _build_session_checkout_plan(
     config: "OracleSessionContextConfig | Mapping[str, Any]", *, skip_alter_session: bool = False
 ) -> "tuple[str | None, dict[str, Any], dict[str, str | None]]":
-    resolved = OracleSessionContextConfig(**config) if isinstance(config, Mapping) else config
+    resolved = OracleSessionContextConfig(**config) if (type(config) is dict or isinstance(config, Mapping)) else config
     piggyback_attrs: dict[str, str | None] = {}
 
     client_id = _resolve_callable_or_str(resolved.client_identifier)
@@ -4256,7 +4277,7 @@ def _append_alter_session_release_statement(
         _validate_oracle_identifier(base_ed, "edition")
         restore_clauses.append(f"EDITION = {base_ed}")
     base_nls = initial_settings.get("nls_parameters")
-    if restore_nls_keys and isinstance(base_nls, Mapping):
+    if restore_nls_keys and (type(base_nls) is dict or isinstance(base_nls, Mapping)):
         ordered_keys = sorted(
             (key for key in restore_nls_keys if isinstance(base_nls.get(key), str)),
             key=lambda key: (0 if key in {"NLS_LANGUAGE", "NLS_TERRITORY"} else 1, key),
@@ -4275,7 +4296,7 @@ def _build_session_release_plan(
     active_alter: "tuple[bool, bool, tuple[str, ...]] | None" = None,
     initial_settings: "Mapping[str, Any] | None" = None,
 ) -> "tuple[str | None, dict[str, Any], dict[str, str | None]]":
-    resolved = OracleSessionContextConfig(**config) if isinstance(config, Mapping) else config
+    resolved = OracleSessionContextConfig(**config) if (type(config) is dict or isinstance(config, Mapping)) else config
     if not resolved.reset_on_release and not (
         resolved.apex_detach or resolved.clear_identifier or resolved.clear_context_namespaces or resolved.reset_package
     ):
@@ -4825,7 +4846,7 @@ def _validate_oracle_nls_parameters(nls_parameters: "Mapping[str, str]") -> None
 def _validate_oracle_contexts(contexts: "Mapping[str, Mapping[str, Any]]") -> None:
     for namespace, attrs in contexts.items():
         _validate_oracle_identifier(namespace, "context namespace")
-        if not isinstance(attrs, Mapping):
+        if type(attrs) is not dict and not isinstance(attrs, Mapping):
             msg = f"Oracle context attributes for namespace {namespace!r} must be a mapping"
             raise ImproperConfigurationError(msg)
         for attr_key in attrs:
@@ -4876,6 +4897,8 @@ class _OracleAsyncStreamDriver(Protocol):
     def _resolve_row_metadata(self, description: object) -> tuple[list[str], bool]: ...
 
 
+@mypyc_attr(allow_interpreted_subclasses=False)
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _OracleJsonBindingState:
     """Lazily resolve whether JSON-shaped values require BLOB locators."""

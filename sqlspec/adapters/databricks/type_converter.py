@@ -1,7 +1,9 @@
 """Databricks scalar and semi-structured output conversion."""
 
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Any, Final, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.serializers._json import from_json
 
@@ -10,6 +12,8 @@ __all__ = ("DATABRICKS_SEMI_STRUCTURED_TYPE_CODES", "DatabricksOutputConverter")
 DATABRICKS_SEMI_STRUCTURED_TYPE_CODES: Final[frozenset[str]] = frozenset({"VARIANT", "STRUCT", "ARRAY", "MAP", "JSON"})
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DatabricksOutputConverter:
     """Decode Databricks semi-structured values while preserving native scalars."""
 

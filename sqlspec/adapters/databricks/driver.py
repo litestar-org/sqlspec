@@ -1270,7 +1270,7 @@ def _rows_to_arrow_table(cursor: Any, features: Mapping[str, Any]) -> Any:
         return build_empty_arrow_table_from_description(cursor.description, features)
     dictionaries: list[dict[str, Any]] = []
     for row in rows:
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             if raw_names:
                 dictionaries.append({
                     name: (row[raw_name] if raw_name in row else row.get(name))

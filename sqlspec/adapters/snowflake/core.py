@@ -6,8 +6,10 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, final
 from urllib.parse import urlsplit
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.snowflake.type_converter import SnowflakeOutputConverter
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
@@ -209,7 +211,7 @@ def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[st
     if username is not None:
         params.setdefault("user", username)
     extra = params.pop("extra", {})
-    if not isinstance(extra, Mapping):
+    if type(extra) is not dict and not isinstance(extra, Mapping):
         msg = "Snowflake extra must be a mapping"
         raise ImproperConfigurationError(msg)
     for key, value in extra.items():
@@ -248,7 +250,7 @@ def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[st
         if default_name:
             params["connection_name"] = default_name
     session = params.pop("session_parameters", None)
-    if session is not None and not isinstance(session, Mapping):
+    if session is not None and (type(session) is not dict and not isinstance(session, Mapping)):
         msg = "Snowflake session_parameters must be a mapping"
         raise ImproperConfigurationError(msg)
     session_parameters = dict(session or {})
@@ -295,12 +297,12 @@ def merge_snowflake_derive_overrides(base_config: Mapping[str, Any], overrides: 
         result.pop("private_key_file_pwd", None)
         shadowed.add("private_key_file_pwd")
     extra = result.get("extra")
-    if isinstance(extra, Mapping) and "extra" not in overrides:
+    if (type(extra) is dict or isinstance(extra, Mapping)) and "extra" not in overrides:
         extra = {key: value for key, value in extra.items() if key not in shadowed}
         result["extra"] = extra
     if "session_parameters" not in overrides:
         inherited_session = result.get("session_parameters")
-        if inherited_session is None and isinstance(extra, Mapping):
+        if inherited_session is None and (type(extra) is dict or isinstance(extra, Mapping)):
             inherited_session = extra.get("session_parameters")
         session = dict(inherited_session or {})
         for shortcut, key in (("query_tag", "QUERY_TAG"), ("timezone", "TIMEZONE")):
@@ -367,7 +369,7 @@ def collect_rows(
     raw_names = tuple(descriptor_column_name(column) for column in description) if description else ()
     tuple_rows: list[tuple[Any, ...]] = []
     for row in rows:
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             if raw_names:
                 tuple_rows.append(
                     tuple(
@@ -608,7 +610,7 @@ def _normalize_server_binding(value: Any) -> Any:
 
 
 def _normalize_server_parameters(parameters: Any) -> Any:
-    if isinstance(parameters, Mapping):
+    if type(parameters) is dict or isinstance(parameters, Mapping):
         return {key: _normalize_server_binding(value) for key, value in parameters.items()}
     if isinstance(parameters, tuple):
         return tuple(_normalize_server_binding(value) for value in parameters)
@@ -617,6 +619,8 @@ def _normalize_server_parameters(parameters: Any) -> Any:
     return _normalize_server_binding(parameters)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _SnowflakeTupleConverter:
     __slots__ = ("_serializer",)
 

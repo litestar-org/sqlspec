@@ -473,7 +473,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     """
     config = dict(connection_config)
     extra = config.pop("extra", None)
-    if isinstance(extra, Mapping):
+    if type(extra) is dict or isinstance(extra, Mapping):
         for extra_key, extra_value in extra.items():
             if extra_value is not None:
                 config.setdefault(str(extra_key), extra_value)

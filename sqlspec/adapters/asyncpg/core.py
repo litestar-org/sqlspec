@@ -6,7 +6,7 @@ import re
 import secrets
 import sys
 from collections.abc import Sized
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, final
 
 from mypy_extensions import mypyc_attr
 
@@ -403,7 +403,7 @@ def is_transient_connector_error(error: BaseException) -> bool:
             default_verdict = True
 
         next_candidates = _next_connector_error_causes(current)
-        stack.extend(candidate for candidate in reversed(next_candidates) if id(candidate) not in seen)
+        stack.extend(candidate for candidate in next_candidates[::-1] if id(candidate) not in seen)
     return default_verdict
 
 
@@ -779,6 +779,7 @@ def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
     }
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonEncoder:
     __slots__ = ("_encoder",)
@@ -790,6 +791,7 @@ class _JsonEncoder:
         return _encode_json_payload(value, self._encoder)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonDecoder:
     __slots__ = ("_decoder",)
@@ -801,6 +803,7 @@ class _JsonDecoder:
         return _decode_json_payload(value, self._decoder)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonbEncoder:
     __slots__ = ("_encoder",)
@@ -812,6 +815,7 @@ class _JsonbEncoder:
         return _encode_jsonb_payload(value, self._encoder)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonbDecoder:
     __slots__ = ("_decoder",)

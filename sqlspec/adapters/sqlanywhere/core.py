@@ -480,7 +480,7 @@ def _normalize_raw_connection_config(connection_config: "Mapping[str, Any]") -> 
     normalized: dict[str, Any] = dict(connection_config)
 
     extra = normalized.pop("extra", None)
-    if isinstance(extra, Mapping):
+    if type(extra) is dict or isinstance(extra, Mapping):
         for key, value in extra.items():
             if value is not None:
                 normalized.setdefault(key, value)

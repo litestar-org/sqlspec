@@ -87,9 +87,9 @@ def _insert_uses_select(sql: str) -> bool:
 def _session_query_tag(connection: Any) -> str | None:
     """Return the ``QUERY_TAG`` session parameter a connector session was opened with."""
     session_parameters = getattr(getattr(connection, "config", None), "session_parameters", None)
-    if not isinstance(session_parameters, Mapping):
+    if type(session_parameters) is not dict and not isinstance(session_parameters, Mapping):
         session_parameters = getattr(connection, "_session_parameters", None)
-    if not isinstance(session_parameters, Mapping):
+    if type(session_parameters) is not dict and not isinstance(session_parameters, Mapping):
         return None
     tag = session_parameters.get("QUERY_TAG")
     return tag if isinstance(tag, str) and tag else None
@@ -124,7 +124,7 @@ def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any
                     name: (row[raw_name] if raw_name in row else row.get(name))
                     for raw_name, name in zip(raw_names, names, strict=True)
                 }
-                if isinstance(row, Mapping)
+                if (type(row) is dict or isinstance(row, Mapping))
                 else dict(zip(names, row, strict=False))
                 for row in rows
             ]

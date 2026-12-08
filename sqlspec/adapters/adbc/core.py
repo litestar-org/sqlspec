@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Mapping, Sized
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import UUID
 
@@ -714,7 +714,7 @@ def is_sqlite_reconcile_target(connection_config: "Mapping[str, Any]") -> bool:
             return False
 
     db_kwargs = connection_config.get("db_kwargs")
-    nested_uri = db_kwargs.get("uri") if isinstance(db_kwargs, Mapping) else None
+    nested_uri = db_kwargs.get("uri") if (type(db_kwargs) is dict or isinstance(db_kwargs, Mapping)) else None
     raw_uri = (
         connection_config.get("uri")
         or connection_config.get("url")
@@ -763,7 +763,7 @@ def resolve_reconcile_adbc_dialect(connection_config: "Mapping[str, Any]", state
 
     raw_driver = connection_config.get("driver_name") or connection_config.get("driver")
     db_kwargs = connection_config.get("db_kwargs")
-    nested_uri = db_kwargs.get("uri") if isinstance(db_kwargs, Mapping) else None
+    nested_uri = db_kwargs.get("uri") if (type(db_kwargs) is dict or isinstance(db_kwargs, Mapping)) else None
     raw_uri = (
         connection_config.get("uri")
         or connection_config.get("url")
@@ -1846,6 +1846,8 @@ def _is_uuid_array_data_type(target: Any) -> bool:
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _RewriteCacheState:
     __slots__ = ("cache", "hits", "maxsize", "misses")
 
@@ -2366,7 +2368,7 @@ def _lift_flightsql_common_options(
     if "headers" in config:
         headers = config.pop("headers")
         if headers is not None:
-            if not isinstance(headers, Mapping):
+            if type(headers) is not dict and not isinstance(headers, Mapping):
                 msg = "FlightSQL headers must be a mapping."
                 raise ImproperConfigurationError(msg)
             for hdr_key, hdr_val in headers.items():
@@ -2491,6 +2493,7 @@ _SNOWFLAKE_DURATION_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
     ("jwt_expire_timeout", "jwt_expire_timeout"),
 )
 _GO_DURATION_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A(?:\d+(?:\.\d+)?(?:ns|us|\u00b5s|ms|s|m|h))+\Z")
+_NUMERIC_DURATION_PATTERN: Final[re.Pattern[str]] = re.compile(r"\d+(?:\.\d+)?")
 _SNOWFLAKE_ERROR_MARKER: Final = "[snowflake]"
 _SNOWFLAKE_ERROR_PATTERN: Final[re.Pattern[str]] = re.compile(r"\b(\d{6})(?:\s*\([0-9A-Z]{5}\))?\s*:")
 _SNOWFLAKE_ERROR_CODES: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
@@ -2524,7 +2527,7 @@ def _format_go_duration(value: Any, *, field_name: str) -> str:
         text_value = value.strip()
         if _GO_DURATION_PATTERN.fullmatch(text_value):
             return text_value
-        if re.fullmatch(r"\d+(?:\.\d+)?", text_value):
+        if _NUMERIC_DURATION_PATTERN.fullmatch(text_value):
             value = float(text_value)
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
         seconds = float(value)
@@ -2588,7 +2591,7 @@ def _normalize_snowflake_private_key(value: Any, passphrase: Any, options: dict[
 def _apply_snowflake_auth_token_provider(config: dict[str, Any], token: str) -> None:
     """Refresh a password or bearer token according to the effective auth mode."""
     nested = config.get("db_kwargs")
-    options = dict(nested) if isinstance(nested, Mapping) else {}
+    options = dict(nested) if (type(nested) is dict or isinstance(nested, Mapping)) else {}
     raw_auth = options.get("adbc.snowflake.sql.auth_type", config.get("auth_type"))
     auth = _normalize_snowflake_auth_type(raw_auth) if raw_auth is not None else None
     token_mode = auth in {"auth_oauth", "auth_pat", "auth_wif"} or (
@@ -2617,13 +2620,13 @@ def _apply_snowflake_auth_token_provider(config: dict[str, Any], token: str) -> 
 def _lift_snowflake_db_kwargs(config: dict[str, Any]) -> None:
     """Lift Snowflake connection fields into independent, string-valued database options."""
     nested = config.get("db_kwargs")
-    options: dict[str, Any] = dict(nested) if isinstance(nested, Mapping) else {}
+    options: dict[str, Any] = dict(nested) if (type(nested) is dict or isinstance(nested, Mapping)) else {}
     extra = config.pop("extra", None)
-    if isinstance(extra, Mapping):
+    if type(extra) is dict or isinstance(extra, Mapping):
         for key, value in extra.items():
             options.setdefault(str(key), value)
     session_parameters = config.pop("session_parameters", None)
-    if isinstance(session_parameters, Mapping):
+    if type(session_parameters) is dict or isinstance(session_parameters, Mapping):
         for key, value in session_parameters.items():
             options.setdefault(str(key), value)
     query_tag = config.pop("query_tag", None)
