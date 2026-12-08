@@ -253,7 +253,7 @@ class MssqlPythonStore(BaseSQLSpecStore["MssqlPythonConfig"]):
         sql = f"""
         DELETE FROM {table_ref}
         WHERE expires_at IS NOT NULL
-          AND expires_at < SYSUTCDATETIME()
+          AND expires_at <= SYSUTCDATETIME()
         """
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection

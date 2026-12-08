@@ -62,6 +62,34 @@ async def assert_store_expiration_timedelta_contract(store: Any) -> None:
     assert await store.get("expiring_session") is None
 
 
+async def assert_store_expiration_zero_contract(store: Any, expires_in: int | timedelta) -> None:
+    """Stores expire zero-TTL entries immediately rather than persisting without expiration."""
+    await store.set("zero_session", b"data", expires_in=expires_in)
+    assert not await store.exists("zero_session")
+    assert await store.expires_in("zero_session") == 0
+    assert await store.get("zero_session") is None
+
+    await store.set("zero_overwrite", b"live")
+    assert await store.get("zero_overwrite") == b"live"
+    await store.set("zero_overwrite", b"expired", expires_in=expires_in)
+    assert not await store.exists("zero_overwrite")
+    assert await store.get("zero_overwrite") is None
+
+    await store.set("zero_cleanup", b"data", expires_in=expires_in)
+    assert await store.delete_expired() >= 1
+
+
+async def assert_store_renew_for_non_positive_contract(store: Any, renew_for: int | timedelta) -> None:
+    """get with zero or negative renew_for returns data without altering the expiry window."""
+    await store.set("session_non_positive_renew", b"data", expires_in=10)
+    expires_before = await store.expires_in("session_non_positive_renew")
+    assert expires_before is not None
+    assert await store.get("session_non_positive_renew", renew_for=renew_for) == b"data"
+    expires_after = await store.expires_in("session_non_positive_renew")
+    assert expires_after is not None
+    assert 0 < expires_after <= 10
+
+
 async def assert_store_no_expiration_contract(store: Any) -> None:
     """Entries without a TTL persist and report no expiry."""
     await store.set("permanent_session", b"data")

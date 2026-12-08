@@ -1,0 +1,226 @@
+"""Expiry and renewal unit tests for Litestar SQLSpec stores."""
+
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("litestar")
+
+from litestar import Litestar, get
+from litestar.config.response_cache import ResponseCacheConfig
+from litestar.testing import AsyncTestClient
+
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.aiosqlite.litestar import AiosqliteStore
+from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec.adapters.sqlite.litestar import SqliteStore
+from sqlspec.extensions.litestar.store import BaseSQLSpecStore
+
+pytestmark = pytest.mark.anyio
+
+
+class _DummyStore(BaseSQLSpecStore[Any]):
+    """Minimal BaseSQLSpecStore concrete stub for base helper testing."""
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        return None
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        return None
+
+    async def delete(self, key: str) -> None:
+        return None
+
+    async def delete_all(self) -> None:
+        return None
+
+    async def exists(self, key: str) -> bool:
+        return False
+
+    async def expires_in(self, key: str) -> int | None:
+        return None
+
+    async def delete_expired(self) -> int:
+        return 0
+
+    async def create_table(self) -> None:
+        return None
+
+    def _table_ddl(self) -> str:
+        return ""
+
+    def _drop_table_sql(self) -> list[str]:
+        return []
+
+
+@pytest.fixture(params=["sqlite", "aiosqlite"])
+async def live_store(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[SqliteStore | AiosqliteStore]:
+    """Create a real SQLite or Aiosqlite Litestar store backed by a temporary database file."""
+    database = str(tmp_path / f"{request.param}_expiry.db")
+    if request.param == "sqlite":
+        config = SqliteConfig(connection_config={"database": database})
+        store: SqliteStore | AiosqliteStore = SqliteStore(config)
+        await store.create_table()
+        try:
+            yield store
+        finally:
+            config.close_pool()
+    else:
+        async_config = AiosqliteConfig(connection_config={"database": database})
+        store = AiosqliteStore(async_config)
+        await store.create_table()
+        try:
+            yield store
+        finally:
+            await async_config.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("expires_in", "expectation"),
+    [
+        pytest.param(None, "none", id="none"),
+        pytest.param(0, "past", id="zero-int"),
+        pytest.param(timedelta(0), "past", id="zero-timedelta"),
+        pytest.param(-1, "past", id="negative-int"),
+        pytest.param(timedelta(seconds=-5), "past", id="negative-timedelta"),
+        pytest.param(timedelta(milliseconds=250), "subsecond-future", id="subsecond-timedelta"),
+        pytest.param(30, "future", id="positive-int"),
+    ],
+)
+def test_base_store_calculate_expires_at(expires_in: int | timedelta | None, expectation: str) -> None:
+    """BaseSQLSpecStore._calculate_expires_at maps non-positive TTLs to a past UTC timestamp and None to None."""
+    store = _DummyStore(object())
+
+    before = datetime.now(UTC)
+    result = store._calculate_expires_at(expires_in)
+    after = datetime.now(UTC)
+
+    if expectation == "none":
+        assert result is None
+    elif expectation == "past":
+        assert result is not None
+        assert result.tzinfo == UTC
+        assert before - timedelta(seconds=1) <= result <= after - timedelta(seconds=1)
+    elif expectation == "subsecond-future":
+        assert result is not None
+        assert result.tzinfo == UTC
+        assert before + timedelta(milliseconds=200) <= result <= after + timedelta(milliseconds=300)
+    else:
+        assert result is not None
+        assert result.tzinfo == UTC
+        assert before + timedelta(seconds=29) <= result <= after + timedelta(seconds=31)
+
+
+@pytest.mark.parametrize(
+    ("renew_for", "expected"),
+    [
+        pytest.param(None, False, id="none"),
+        pytest.param(0, False, id="zero-int"),
+        pytest.param(timedelta(0), False, id="zero-timedelta"),
+        pytest.param(-1, False, id="negative-int"),
+        pytest.param(timedelta(seconds=-1), False, id="negative-timedelta"),
+        pytest.param(timedelta(milliseconds=250), True, id="subsecond-timedelta"),
+        pytest.param(30, True, id="positive-int"),
+    ],
+)
+def test_base_store_is_renewal_requested(renew_for: int | timedelta | None, expected: bool) -> None:
+    """BaseSQLSpecStore._is_renewal_requested returns True strictly for positive durations."""
+    store = _DummyStore(object())
+
+    assert store._is_renewal_requested(renew_for) is expected
+
+
+@pytest.mark.parametrize(
+    "expires_in",
+    [
+        pytest.param(0, id="zero-int"),
+        pytest.param(timedelta(0), id="zero-timedelta"),
+        pytest.param(-1, id="negative-int"),
+        pytest.param(timedelta(seconds=-5), id="negative-timedelta"),
+    ],
+)
+async def test_live_store_non_positive_expires_in_expires_immediately(
+    live_store: SqliteStore | AiosqliteStore, expires_in: int | timedelta
+) -> None:
+    """Setting a key with zero or negative expires_in makes it immediately expired and cleanable."""
+    await live_store.set("ephemeral", b"payload", expires_in=expires_in)
+
+    assert not await live_store.exists("ephemeral")
+    assert await live_store.expires_in("ephemeral") == 0
+    assert await live_store.get("ephemeral") is None
+    assert await live_store.delete_expired() == 1
+    assert await live_store.expires_in("ephemeral") is None
+
+
+@pytest.mark.parametrize("initial_expires_in", [pytest.param(None, id="permanent"), pytest.param(60, id="active")])
+@pytest.mark.parametrize(
+    "zero_expires_in", [pytest.param(0, id="zero-int"), pytest.param(timedelta(0), id="zero-timedelta")]
+)
+async def test_live_store_overwrite_with_zero_ttl_expires_immediately(
+    live_store: SqliteStore | AiosqliteStore, initial_expires_in: int | None, zero_expires_in: int | timedelta
+) -> None:
+    """Overwriting an active or permanent key with expires_in=0 or timedelta(0) expires it immediately."""
+    await live_store.set("existing", b"initial", expires_in=initial_expires_in)
+    assert await live_store.get("existing") == b"initial"
+
+    await live_store.set("existing", b"replaced", expires_in=zero_expires_in)
+
+    assert not await live_store.exists("existing")
+    assert await live_store.expires_in("existing") == 0
+    assert await live_store.get("existing") is None
+
+
+@pytest.mark.parametrize(
+    "renew_for",
+    [
+        pytest.param(0, id="zero-int"),
+        pytest.param(timedelta(0), id="zero-timedelta"),
+        pytest.param(-5, id="negative-int"),
+    ],
+)
+async def test_live_store_non_positive_renew_for_preserves_expiry(
+    live_store: SqliteStore | AiosqliteStore, renew_for: int | timedelta
+) -> None:
+    """Reading with zero or negative renew_for returns the value without altering its expiry window."""
+    await live_store.set("renewable", b"payload", expires_in=20)
+    before = await live_store.expires_in("renewable")
+    assert before is not None
+
+    assert await live_store.get("renewable", renew_for=renew_for) == b"payload"
+    after = await live_store.expires_in("renewable")
+    assert after is not None
+    assert 0 < after <= before
+
+
+@pytest.mark.parametrize(
+    ("default_expiration", "expected_calls"),
+    [pytest.param(0, 2, id="zero-does-not-cache"), pytest.param(None, 1, id="none-caches-indefinitely")],
+)
+async def test_response_cache_config_expiration_parity(
+    live_store: SqliteStore | AiosqliteStore, default_expiration: int | None, expected_calls: int
+) -> None:
+    """ResponseCacheConfig(default_expiration=0) does not cache indefinitely while None caches across requests."""
+    calls = 0
+
+    @get("/cached", cache=True)
+    async def cached_route() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"calls": calls}
+
+    app = Litestar(
+        route_handlers=[cached_route],
+        response_cache_config=ResponseCacheConfig(default_expiration=default_expiration, store="cache"),
+        stores={"cache": live_store},
+        openapi_config=None,
+    )
+    async with AsyncTestClient(app=app) as client:
+        first = await client.get("/cached")
+        second = await client.get("/cached")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert calls == expected_calls

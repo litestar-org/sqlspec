@@ -205,10 +205,10 @@ async def test_tsql_session_delete_expired() -> None:
     assert normalized_calls(connection) == [
         ("BEGIN TRANSACTION", None),
         (
-            "SELECT COUNT(*) AS expired_count FROM sess WHERE expires_at IS NOT NULL AND expires_at < SYSUTCDATETIME()",
+            "SELECT COUNT(*) AS expired_count FROM sess WHERE expires_at IS NOT NULL AND expires_at <= SYSUTCDATETIME()",
             None,
         ),
-        ("DELETE FROM sess WHERE expires_at IS NOT NULL AND expires_at < SYSUTCDATETIME()", None),
+        ("DELETE FROM sess WHERE expires_at IS NOT NULL AND expires_at <= SYSUTCDATETIME()", None),
         ("COMMIT TRANSACTION", None),
     ]
 

@@ -180,13 +180,14 @@ async def test_mssql_python_store_get_returns_none_for_missing_row() -> None:
 
 
 async def test_mssql_python_store_delete_expired_returns_rows_affected() -> None:
-    """delete_expired should return the cursor rowcount."""
+    """delete_expired should return the cursor rowcount and include boundary timestamps."""
     connection = FakeConnection(rowcount=3)
     store = MssqlPythonStore(cast("Any", FakeConfig(connection=connection)))
 
     count = await store.delete_expired()
 
     assert count == 3
+    assert "expires_at <= SYSUTCDATETIME()" in connection.executed[0][0]
     assert connection.commits == 1
 
 

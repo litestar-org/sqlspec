@@ -7,6 +7,16 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.75.2 - Litestar store expiration cleanup and ASGIMiddleware migration
+
+**Fixed:**
+
+* Aligned `delete_expired()` in `MssqlPythonStore`, `PymssqlStore`, `SybaseStore`, and `ArrowOdbcStore` to use inclusive `<=` expiration boundaries (`expires_at <= SYSUTCDATETIME()`, `expires_at <= GETUTCDATE()`, and `expires_at <= ?`), matching the remaining Litestar session stores so entries expiring at the current timestamp are removed consistently alongside immediate expiration for `expires_in=0` and `timedelta(0)`. ([#985](https://github.com/litestar-org/sqlspec/issues/985), [#986](https://github.com/litestar-org/sqlspec/pull/986))
+
+**Changed:**
+
+* Migrated `HeaderAuthMiddleware` in `docs/examples/extensions/litestar/tenant_resolution.py` (embedded in `docs/learn/recipes/multi-tenancy-litestar.md`) from `AbstractAuthenticationMiddleware` and `DefineMiddleware` to `ASGIMiddleware` for compatibility across Litestar 2.23+ and Litestar 3. ([#985](https://github.com/litestar-org/sqlspec/issues/985), [#986](https://github.com/litestar-org/sqlspec/pull/986))
+
 ### v0.75.1 - Hot-path performance optimizations and client-side literal percent fixes
 
 **Changed:**

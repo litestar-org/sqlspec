@@ -1,9 +1,12 @@
 """Verified tenant resolution and guards for the Litestar integration."""
 
 import asyncio
+import importlib.util
+import sys
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from inspect import isawaitable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
@@ -17,17 +20,17 @@ from collections.abc import AsyncGenerator, Generator
 from litestar import Controller, Litestar, WebSocket, get, websocket
 from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency
+from litestar.enums import ScopeType
 from litestar.exceptions import (
     NotAuthorizedException,
     PermissionDeniedException,
     WebSocketDisconnect,
     WebSocketException,
 )
-from litestar.middleware import DefineMiddleware
-from litestar.middleware.authentication import AbstractAuthenticationMiddleware, AuthenticationResult
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.params import FromPath
 from litestar.testing import TestClient
-from litestar.types import ASGIApp, Empty, Guard
+from litestar.types import ASGIApp, Empty, Guard, Receive, Scope, Send
 
 from sqlspec import SQLSpec
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
@@ -541,14 +544,22 @@ def test_litestar_unguarded_routes_controller_bypass_and_websockets_translate_te
     )
     object.__setattr__(config, "driver_features", {**config.driver_features, "tenant_strategy": object()})
 
-    class Auth(AbstractAuthenticationMiddleware):
-        async def authenticate_request(self, connection: ASGIConnection[Any, Any, Any, Any]) -> AuthenticationResult:
+    class Auth(ASGIMiddleware):
+        scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+            connection: ASGIConnection[Any, Any, Any, Any] = ASGIConnection(scope)
             user_header = connection.headers.get("x-user")
             if not user_header:
-                return AuthenticationResult(user=None, auth=None)
-            if user_header == "multi":
-                return AuthenticationResult(user={"tenant_ids": ("acme", "globex")}, auth={"authenticated": True})
-            return AuthenticationResult(user={"tenant_id": user_header}, auth={"authenticated": True})
+                scope["user"] = None
+                scope["auth"] = None
+            elif user_header == "multi":
+                scope["user"] = {"tenant_ids": ("acme", "globex")}
+                scope["auth"] = {"authenticated": True}
+            else:
+                scope["user"] = {"tenant_id": user_header}
+                scope["auth"] = {"authenticated": True}
+            await next_app(scope, receive, send)
 
     class OrgController(Controller):
         path = "/orgs"
@@ -573,9 +584,7 @@ def test_litestar_unguarded_routes_controller_bypass_and_websockets_translate_te
         await socket.close()
 
     plugin = SQLSpecPlugin(config)
-    app = Litestar(
-        [OrgController, unguarded, ws_route], openapi_config=None, plugins=[plugin], middleware=[DefineMiddleware(Auth)]
-    )
+    app = Litestar([OrgController, unguarded, ws_route], openapi_config=None, plugins=[plugin], middleware=[Auth()])
 
     with TestClient(app=app, raise_server_exceptions=False) as client:
         assert client.get("/orgs/health").json() == {"ok": 1}
@@ -730,3 +739,23 @@ def test_route_tenant_plan_is_computed_once_per_handler() -> None:
     assert route_tenant_plan(public_opt).bypass
     assert route_tenant_plan(public_marker).bypass
     assert not route_tenant_plan(None).bypass
+
+
+def test_tenant_resolution_example_enforces_auth_and_membership(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tenant_resolution docs example authenticates via ASGIMiddleware and enforces tenant membership."""
+    module_name = "sqlspec_test_tenant_resolution_example"
+    example_path = (
+        Path(__file__).resolve().parents[4] / "docs" / "examples" / "extensions" / "litestar" / "tenant_resolution.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_name, example_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    spec.loader.exec_module(module)
+
+    with TestClient(app=module.app, raise_server_exceptions=False) as client:
+        assert client.get("/orgs/health").json() == {"status": "ok"}
+        assert client.get("/orgs/acme/status").status_code == 401
+        assert client.get("/orgs/acme/status", headers={"x-user": "alice"}).json() == {"org": "acme"}
+        assert client.get("/orgs/globex/status", headers={"x-user": "bob"}).json() == {"org": "globex"}
+        assert client.get("/orgs/evil/status", headers={"x-user": "alice"}).status_code == 403
