@@ -28,7 +28,7 @@ from uuid import uuid4 as _stdlib_uuid4
 from uuid import uuid5 as _stdlib_uuid5
 
 from sqlspec.typing import NANOID_INSTALLED, UUID_UTILS_INSTALLED
-from sqlspec.utils.module_loader import import_optional, module_available
+from sqlspec.utils.module_loader import import_optional
 
 __all__ = (
     "NAMESPACE_DNS",
@@ -242,18 +242,24 @@ def nanoid() -> str:
 
 
 def _get_uuid_utils_mod() -> "Any | None":
-    if _uuid_utils_mod is not None and module_available("uuid_utils"):
+    if not UUID_UTILS_INSTALLED:
+        return None
+    if _uuid_utils_mod is not None:
         return _uuid_utils_mod
-    return import_optional("uuid_utils.compat") if module_available("uuid_utils") else None
+    return import_optional("uuid_utils.compat")
 
 
 def _get_uuid_utils_native_mod() -> "Any | None":
-    if _uuid_utils_native_mod is not None and module_available("uuid_utils"):
+    if not UUID_UTILS_INSTALLED:
+        return None
+    if _uuid_utils_native_mod is not None:
         return _uuid_utils_native_mod
-    return import_optional("uuid_utils") if module_available("uuid_utils") else None
+    return import_optional("uuid_utils")
 
 
 def _get_fastnanoid_mod() -> "Any | None":
-    if _fastnanoid_mod is not None and module_available("fastnanoid"):
+    if not NANOID_INSTALLED:
+        return None
+    if _fastnanoid_mod is not None:
         return _fastnanoid_mod
-    return import_optional("fastnanoid") if module_available("fastnanoid") else None
+    return import_optional("fastnanoid")

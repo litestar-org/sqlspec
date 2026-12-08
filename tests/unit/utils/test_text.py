@@ -9,6 +9,7 @@ import re
 import pytest
 
 from sqlspec.exceptions import AmbiguousIdentifierError
+from sqlspec.utils import text as text_utils
 from sqlspec.utils.text import (
     camelize,
     normalize_identifier,
@@ -348,3 +349,42 @@ def test_sanitize_single_line_truncates_before_matching() -> None:
 def test_sanitize_single_line_rejects_values_outside_pattern() -> None:
     assert sanitize_single_line("abc def", max_length=32, pattern=_SAFE_TOKEN) == ""
     assert sanitize_single_line("\nabc", max_length=32, pattern=_SAFE_TOKEN) == ""
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "",
+        "_",
+        "___",
+        "a",
+        "A",
+        "foo",
+        "fooBar",
+        "FooBar",
+        "HTTPResponse",
+        "getHTTPResponseCode",
+        "user2FAEnabled",
+        "foo-bar.baz@qux quux",
+        "foo!@#Bar",
+        "FOO!Bar",
+        "FOO!bar",
+        "  --foo__bar--  ",
+        "XML2JSONParser",
+        "v2Beta1API",
+        "already_snake_case",
+        "123ABCdef",
+        "foo\tbar\nbaz\x1cqux",
+        "O'Brien",
+        "can'tStopWon'tStop",
+        ".-@ ",
+        "!@#$%^&*()",
+    ],
+)
+def test_snake_case_dual_mode_parity(sample: str) -> None:
+    """Native ASCII scanner and ASCII regex path match the full regex pipeline."""
+    native = text_utils._snake_case_ascii_native(sample)  # pyright: ignore[reportPrivateUsage]
+    regex = text_utils._snake_case_ascii_regex(sample)  # pyright: ignore[reportPrivateUsage]
+    assert native == regex
+    snake_case.cache_clear()
+    assert snake_case(sample) == native

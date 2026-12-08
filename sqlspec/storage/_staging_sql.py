@@ -119,19 +119,8 @@ def compute_worker_thread_budget(
     }
 
 
-def quote_storage_identifier_part(column: str, dialect: str | None = None) -> str:
-    """Quote a single column or identifier component using dialect-native delimiters.
-
-    Args:
-        column: Column or identifier segment.
-        dialect: Optional target SQL dialect or adapter name.
-
-    Returns:
-        Quoted and escaped SQL identifier token.
-
-    Raises:
-        ValueError: When ``column`` is empty or contains a NUL character.
-    """
+def _quote_storage_identifier_part_norm(column: str, norm: str) -> str:
+    """Quote one identifier component using an already-normalized dialect key."""
     if not isinstance(column, str) or not column.strip() or "\x00" in column:
         msg = "Storage column identifier must not be empty or contain NUL"
         raise ValueError(msg)
@@ -139,7 +128,6 @@ def quote_storage_identifier_part(column: str, dialect: str | None = None) -> st
     if not raw or "\x00" in raw:
         msg = "Storage column identifier must not be empty or contain NUL"
         raise ValueError(msg)
-    norm = normalize_storage_dialect(dialect) if dialect else ""
     if norm in _BACKTICK_DIALECTS:
         escaped = raw.replace("`", "``")
         return f"`{escaped}`"
@@ -149,20 +137,8 @@ def quote_storage_identifier_part(column: str, dialect: str | None = None) -> st
     return quote_identifier(raw)
 
 
-def format_storage_identifier(identifier: str, dialect: str | None = None, *, allow_qualified: bool = False) -> str:
-    """Render identifiers safely, preserving explicit quotes and bare engine folding.
-
-    Args:
-        identifier: A column or table identifier.
-        dialect: Optional target SQL dialect for native delimiter selection.
-        allow_qualified: Whether dots separate schema and table components.
-
-    Returns:
-        Safely rendered SQL identifier text.
-
-    Raises:
-        ValueError: When an identifier is empty, contains NUL, or has invalid dot segments.
-    """
+def _format_storage_identifier_norm(identifier: str, norm: str, *, allow_qualified: bool = False) -> str:
+    """Format an identifier using an already-normalized dialect key."""
     if not isinstance(identifier, str) or not identifier.strip() or "\x00" in identifier:
         msg = "Storage identifier must not be empty or contain NUL"
         raise ValueError(msg)
@@ -191,8 +167,43 @@ def format_storage_identifier(identifier: str, dialect: str | None = None, *, al
         ):
             rendered.append(raw)
         else:
-            rendered.append(quote_storage_identifier_part(raw, dialect=dialect))
+            rendered.append(_quote_storage_identifier_part_norm(raw, norm))
     return ".".join(rendered)
+
+
+def quote_storage_identifier_part(column: str, dialect: str | None = None) -> str:
+    """Quote a single column or identifier component using dialect-native delimiters.
+
+    Args:
+        column: Column or identifier segment.
+        dialect: Optional target SQL dialect or adapter name.
+
+    Returns:
+        Quoted and escaped SQL identifier token.
+
+    Raises:
+        ValueError: When ``column`` is empty or contains a NUL character.
+    """
+    norm = normalize_storage_dialect(dialect) if dialect else ""
+    return _quote_storage_identifier_part_norm(column, norm)
+
+
+def format_storage_identifier(identifier: str, dialect: str | None = None, *, allow_qualified: bool = False) -> str:
+    """Render identifiers safely, preserving explicit quotes and bare engine folding.
+
+    Args:
+        identifier: A column or table identifier.
+        dialect: Optional target SQL dialect for native delimiter selection.
+        allow_qualified: Whether dots separate schema and table components.
+
+    Returns:
+        Safely rendered SQL identifier text.
+
+    Raises:
+        ValueError: When an identifier is empty, contains NUL, or has invalid dot segments.
+    """
+    norm = normalize_storage_dialect(dialect) if dialect else ""
+    return _format_storage_identifier_norm(identifier, norm, allow_qualified=allow_qualified)
 
 
 def validate_sql_cast_type(type_sql: str, dialect: str | None = None) -> str:
@@ -306,9 +317,10 @@ def build_create_table_from_arrow_schema(
     if not len(schema):
         msg = "Arrow schema must contain at least one field"
         raise ValueError(msg)
-    table = format_storage_identifier(table_name, dialect=dialect, allow_qualified=True)
+    norm = normalize_storage_dialect(dialect)
+    table = _format_storage_identifier_norm(table_name, norm, allow_qualified=True)
     fields = ", ".join(
-        f"{format_storage_identifier(field.name, dialect=dialect)} {sql_type_from_arrow_type(field.type, dialect)}"
+        f"{_format_storage_identifier_norm(field.name, norm)} {sql_type_from_arrow_type(field.type, dialect)}"
         for field in schema
     )
     conditional = " IF NOT EXISTS" if if_not_exists else ""
@@ -528,20 +540,20 @@ def build_stage_merge_sql(
 ) -> str:
     """Build dialect-specific server-side ``INSERT ... SELECT`` or ``MERGE`` SQL from ``stage_table`` into ``target_table``."""
     norm = normalize_storage_dialect(dialect)
-    formatted_target = format_storage_identifier(target_table, dialect=norm, allow_qualified=True)
-    formatted_stage = format_storage_identifier(stage_table, dialect=norm, allow_qualified=True)
-    quoted_columns = [quote_storage_identifier_part(column, dialect=norm) for column in columns]
+    formatted_target = _format_storage_identifier_norm(target_table, norm, allow_qualified=True)
+    formatted_stage = _format_storage_identifier_norm(stage_table, norm, allow_qualified=True)
+    quoted_columns = [_quote_storage_identifier_part_norm(column, norm) for column in columns]
     quoted_keys = (
-        [quote_storage_identifier_part(column, dialect=norm) for column in conflict_keys] if conflict_keys else None
+        [_quote_storage_identifier_part_norm(column, norm) for column in conflict_keys] if conflict_keys else None
     )
     quoted_excluded = (
-        [quote_storage_identifier_part(column, dialect=norm) for column in exclude_update_columns]
+        [_quote_storage_identifier_part_norm(column, norm) for column in exclude_update_columns]
         if exclude_update_columns
         else None
     )
     validated_casts = (
         {
-            quote_storage_identifier_part(column, dialect=norm): validate_sql_cast_type(cast_type, dialect=norm)
+            _quote_storage_identifier_part_norm(column, norm): validate_sql_cast_type(cast_type, dialect=norm)
             for column, cast_type in type_casts.items()
         }
         if type_casts
@@ -612,7 +624,7 @@ def build_stage_merge_sql(
 def build_drop_stage_table_sql(dialect: str, stage_table: str) -> str:
     """Build SQL statement to drop a staging table."""
     norm = normalize_storage_dialect(dialect)
-    formatted_stage = format_storage_identifier(stage_table, dialect=norm, allow_qualified=True)
+    formatted_stage = _format_storage_identifier_norm(stage_table, norm, allow_qualified=True)
     if norm in {"oracle", "db2", "sybase", "teradata"}:
         return f"DROP TABLE {formatted_stage}"
     return f"DROP TABLE IF EXISTS {formatted_stage}"
@@ -629,7 +641,7 @@ def build_delete_all_sql(dialect: str, table: str) -> str:
         A ``DELETE`` statement, with ``WHERE TRUE`` on dialects that require a ``WHERE`` clause.
     """
     norm = normalize_storage_dialect(dialect)
-    formatted_table = format_storage_identifier(table, dialect=norm, allow_qualified=True)
+    formatted_table = _format_storage_identifier_norm(table, norm, allow_qualified=True)
     if norm in _DELETE_REQUIRES_WHERE_DIALECTS:
         return f"DELETE FROM {formatted_table} WHERE TRUE"
     return f"DELETE FROM {formatted_table}"

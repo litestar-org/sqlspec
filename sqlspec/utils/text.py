@@ -7,12 +7,15 @@ slugification, and SQL identifier quoting and normalization.
 import re
 import unicodedata
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from importlib.machinery import EXTENSION_SUFFIXES
+from typing import TYPE_CHECKING, Final
 
 from sqlspec.exceptions import AmbiguousIdentifierError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from mypy_extensions import i64
 
 __all__ = (
     "camelize",
@@ -30,14 +33,127 @@ __all__ = (
 
 
 _SLUGIFY_REMOVE_NON_ALPHANUMERIC = re.compile(r"[^\w]+", re.UNICODE)
+_SLUGIFY_ASCII_REMOVE_NON_ALPHANUMERIC = re.compile(r"[^a-z0-9_]+")
 _SLUGIFY_HYPHEN_COLLAPSE = re.compile(r"-+")
 
 _SNAKE_CASE_LOWER_OR_DIGIT_TO_UPPER = re.compile(r"(?<=[a-z0-9])(?=[A-Z])", re.UNICODE)
 _SNAKE_CASE_UPPER_TO_UPPER_LOWER = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])", re.UNICODE)
+_SNAKE_CASE_ASCII_LOWER_OR_DIGIT_TO_UPPER = re.compile(r"(?<=[a-z0-9])(?=[A-Z])", re.ASCII)
+_SNAKE_CASE_ASCII_UPPER_TO_UPPER_LOWER = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])", re.ASCII)
 _SNAKE_CASE_HYPHEN_SPACE = re.compile(r"[.\s@-]+", re.UNICODE)
 _SNAKE_CASE_REMOVE_NON_WORD = re.compile(r"[^\w]+", re.UNICODE)
 _SNAKE_CASE_MULTIPLE_UNDERSCORES = re.compile(r"__+", re.UNICODE)
-_MIN_QUOTED_IDENTIFIER_LENGTH = 2
+_ORD_UNDERSCORE: Final[int] = 95
+_SNAKE_CASE_ASCII_CLEAN_TRANS: Final[dict[int, str | None]] = str.maketrans({
+    chr(code): (
+        "_"
+        if chr(code) in ".-@ \t\n\v\f\r\x1c\x1d\x1e\x1f"
+        else (chr(code) if chr(code).isalnum() or code == _ORD_UNDERSCORE else None)
+    )
+    for code in range(128)
+})
+_MIN_QUOTED_IDENTIFIER_LENGTH: Final[int] = 2
+_ORD_A_UPPER: Final[int] = 65
+_ORD_Z_UPPER: Final[int] = 90
+_ORD_A_LOWER: Final[int] = 97
+_ORD_Z_LOWER: Final[int] = 122
+_ORD_ZERO: Final[int] = 48
+_ORD_NINE: Final[int] = 57
+_ORD_AT: Final[int] = 64
+_ASCII_CASE_OFFSET: Final[int] = 32
+_ASCII_LOW_MASK_LIMIT: Final[int] = 63
+_ASCII_SEP_LOW_MASK: Final[int] = (
+    (1 << 9)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 13)
+    | (1 << 28)
+    | (1 << 29)
+    | (1 << 30)
+    | (1 << 31)
+    | (1 << 32)
+    | (1 << 45)
+    | (1 << 46)
+)
+_LOWER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "cockroach", "cockroachdb"})
+_UPPER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"snowflake", "sf"})
+_UPPER_IF_LOWER_DIALECTS: Final[frozenset[str]] = frozenset({"oracle", "db2"})
+_USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
+
+
+@lru_cache(maxsize=64)
+def _slugify_separator_patterns(separator: str) -> "tuple[re.Pattern[str], re.Pattern[str]]":
+    """Return cached strip and collapse regexes for a custom slugify separator."""
+    escaped_separator = re.escape(separator)
+    return (re.compile(rf"^{escaped_separator}+|{escaped_separator}+$"), re.compile(rf"{escaped_separator}+"))
+
+
+def _snake_case_ascii_native(string: str) -> str:
+    """Convert an ASCII string to snake_case using an unboxed index loop."""
+    length: i64 = len(string)
+    cleaned: list[int] = []
+    idx: i64 = 0
+    while idx < length:
+        code: i64 = ord(string[idx])
+        if (
+            (_ORD_A_UPPER <= code <= _ORD_Z_UPPER)
+            or (_ORD_A_LOWER <= code <= _ORD_Z_LOWER)
+            or (_ORD_ZERO <= code <= _ORD_NINE)
+            or code == _ORD_UNDERSCORE
+        ):
+            cleaned.append(code)
+        elif code == _ORD_AT or (code < _ASCII_LOW_MASK_LIMIT and ((_ASCII_SEP_LOW_MASK >> code) & 1) != 0):
+            cleaned.append(_ORD_UNDERSCORE)
+        idx += 1
+
+    cleaned_len: i64 = len(cleaned)
+    if cleaned_len == 0:
+        return ""
+
+    out = bytearray()
+    prev_was_underscore = True
+    idx = 0
+    while idx < cleaned_len:
+        code = cleaned[idx]
+        if code == _ORD_UNDERSCORE:
+            if not prev_was_underscore:
+                out.append(_ORD_UNDERSCORE)
+                prev_was_underscore = True
+            idx += 1
+            continue
+        if _ORD_A_UPPER <= code <= _ORD_Z_UPPER:
+            if idx > 0 and not prev_was_underscore:
+                prev_code: i64 = cleaned[idx - 1]
+                if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
+                    out.append(_ORD_UNDERSCORE)
+                elif (_ORD_A_UPPER <= prev_code <= _ORD_Z_UPPER) and idx + 1 < cleaned_len:
+                    next_code: i64 = cleaned[idx + 1]
+                    if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
+                        out.append(_ORD_UNDERSCORE)
+            out.append(code + _ASCII_CASE_OFFSET)
+            prev_was_underscore = False
+        else:
+            out.append(code)
+            prev_was_underscore = False
+        idx += 1
+
+    if out and out[-1] == _ORD_UNDERSCORE:
+        out.pop()
+    return out.decode("ascii")
+
+
+def _snake_case_ascii_regex(string: str) -> str:
+    """Convert an ASCII string to snake_case using translation and ASCII regexes."""
+    cleaned = string.translate(_SNAKE_CASE_ASCII_CLEAN_TRANS)
+    if not cleaned:
+        return ""
+    if not cleaned.islower():
+        cleaned = _SNAKE_CASE_ASCII_LOWER_OR_DIGIT_TO_UPPER.sub("_", cleaned)
+        cleaned = _SNAKE_CASE_ASCII_UPPER_TO_UPPER_LOWER.sub("_", cleaned)
+        cleaned = cleaned.lower()
+    cleaned = cleaned.strip("_")
+    return _SNAKE_CASE_MULTIPLE_UNDERSCORES.sub("_", cleaned) if "__" in cleaned else cleaned
 
 
 def sanitize_single_line(value: str, *, max_length: int, pattern: "re.Pattern[str]") -> str:
@@ -73,24 +189,36 @@ def slugify(value: str, allow_unicode: bool = False, separator: str | None = Non
     Returns:
         A slugified string.
     """
+    is_ascii = False
     if allow_unicode:
         value = unicodedata.normalize("NFKC", value)
+    elif value.isascii():
+        is_ascii = True
     else:
         value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+        is_ascii = True
     value = value.lower().strip()
     sep = separator if separator is not None else "-"
+    non_alnum = _SLUGIFY_ASCII_REMOVE_NON_ALPHANUMERIC if is_ascii else _SLUGIFY_REMOVE_NON_ALPHANUMERIC
     if not sep:
-        return _SLUGIFY_REMOVE_NON_ALPHANUMERIC.sub("", value)
-    value = _SLUGIFY_REMOVE_NON_ALPHANUMERIC.sub(sep, value)
+        return non_alnum.sub("", value)
+    value = non_alnum.sub(sep, value)
     if sep == "-":
         value = value.strip("-")
-        return _SLUGIFY_HYPHEN_COLLAPSE.sub("-", value)
-    escaped_separator = re.escape(sep)
-    value = re.sub(rf"^{escaped_separator}+|{escaped_separator}+$", "", value)
-    return re.sub(rf"{escaped_separator}+", sep, value)
+        return _SLUGIFY_HYPHEN_COLLAPSE.sub("-", value) if "--" in value else value
+    if len(sep) == 1:
+        value = value.strip(sep)
+        double_sep = sep + sep
+        if double_sep not in value:
+            return value
+        _, collapse_pattern = _slugify_separator_patterns(sep)
+        return collapse_pattern.sub(sep, value)
+    strip_pattern, collapse_pattern = _slugify_separator_patterns(sep)
+    value = strip_pattern.sub("", value)
+    return collapse_pattern.sub(sep, value)
 
 
-@lru_cache(maxsize=100)
+@lru_cache(maxsize=1024)
 def camelize(string: str) -> str:
     """Convert a string to camel case.
 
@@ -103,7 +231,7 @@ def camelize(string: str) -> str:
     return "".join(word if index == 0 else word.capitalize() for index, word in enumerate(string.split("_")))
 
 
-@lru_cache(maxsize=100)
+@lru_cache(maxsize=1024)
 def kebabize(string: str) -> str:
     """Convert a string to kebab-case.
 
@@ -116,7 +244,7 @@ def kebabize(string: str) -> str:
     return "-".join(word.lower() for word in string.split("_") if word)
 
 
-@lru_cache(maxsize=100)
+@lru_cache(maxsize=1024)
 def pascalize(string: str) -> str:
     """Convert a string to PascalCase.
 
@@ -129,7 +257,7 @@ def pascalize(string: str) -> str:
     return "".join(word.capitalize() for word in string.split("_") if word)
 
 
-@lru_cache(maxsize=100)
+@lru_cache(maxsize=1024)
 def snake_case(string: str) -> str:
     """Convert a string to snake_case.
 
@@ -141,6 +269,8 @@ def snake_case(string: str) -> str:
     """
     if not string:
         return ""
+    if string.isascii():
+        return _snake_case_ascii_native(string) if _USE_NATIVE_SCAN else _snake_case_ascii_regex(string)
     s = _SNAKE_CASE_HYPHEN_SPACE.sub("_", string)
     s = _SNAKE_CASE_REMOVE_NON_WORD.sub("", s)
     s = _SNAKE_CASE_LOWER_OR_DIGIT_TO_UPPER.sub("_", s)
@@ -189,11 +319,11 @@ def normalize_identifier(identifier: str, dialect: str) -> str:
         return value[1:-1].replace("]]", "]")
 
     normalized_dialect = dialect.lower().replace("-", "_")
-    if normalized_dialect in {"postgres", "postgresql", "cockroach", "cockroachdb"}:
+    if normalized_dialect in _LOWER_FOLDING_DIALECTS:
         return value.lower()
-    if normalized_dialect in {"snowflake", "sf"}:
+    if normalized_dialect in _UPPER_FOLDING_DIALECTS:
         return value.upper()
-    if normalized_dialect in {"oracle", "db2"} and value.islower():
+    if normalized_dialect in _UPPER_IF_LOWER_DIALECTS and value.islower():
         return value.upper()
     return value
 
@@ -216,8 +346,15 @@ def split_qualified_identifier(
     if not cleaned:
         return ()
 
+    has_quote = (allow_bracket_quotes and "[" in cleaned) or any(q in cleaned for q in quote_chars)
+    if not has_quote:
+        if "." not in cleaned:
+            return (cleaned,)
+        return tuple(part for raw in cleaned.split(".") if (part := raw.strip()))
+
     parts: list[str] = []
     chars: list[str] = []
+    has_non_ws = False
     quote_end = ""
     quote_start = ""
     index = 0
@@ -228,6 +365,7 @@ def split_qualified_identifier(
             if char == quote_end:
                 if index + 1 < length and cleaned[index + 1] == quote_end:
                     chars.append(quote_end)
+                    has_non_ws = True
                     index += 2
                     continue
                 quote_end = ""
@@ -235,10 +373,12 @@ def split_qualified_identifier(
                 index += 1
                 continue
             chars.append(char)
+            if not has_non_ws and not char.isspace():
+                has_non_ws = True
             index += 1
             continue
 
-        if not "".join(chars).strip():
+        if not has_non_ws:
             if allow_bracket_quotes and char == "[":
                 chars.clear()
                 quote_start = char
@@ -252,20 +392,26 @@ def split_qualified_identifier(
                 index += 1
                 continue
         if char == ".":
-            part = "".join(chars).strip()
-            if part:
-                parts.append(part)
+            if has_non_ws:
+                part = "".join(chars).strip()
+                if part:
+                    parts.append(part)
             chars.clear()
+            has_non_ws = False
             index += 1
             continue
         chars.append(char)
+        if not has_non_ws and not char.isspace():
+            has_non_ws = True
         index += 1
 
     if quote_end:
         chars.insert(0, quote_start)
-    part = "".join(chars).strip()
-    if part:
-        parts.append(part)
+        has_non_ws = True
+    if has_non_ws:
+        part = "".join(chars).strip()
+        if part:
+            parts.append(part)
     return tuple(parts)
 
 

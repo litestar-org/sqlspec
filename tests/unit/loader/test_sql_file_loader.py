@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from sqlspec import loader as loader_module
 from sqlspec.core import SQL
 from sqlspec.exceptions import SQLFileNotFoundError, SQLFileParseError, SQLStatementNotFoundError
 from sqlspec.loader import (
@@ -1207,3 +1208,29 @@ def test_sql_file_checksum_is_sha256() -> None:
     import hashlib
 
     assert SQLFile("SELECT 1", "x.sql").checksum == hashlib.sha256(b"SELECT 1").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "sql_text",
+    [
+        "",
+        "SELECT 1",
+        "-- line comment\nSELECT 1; -- trailing",
+        "/* block */ SELECT /* two\nlines */ 1",
+        "SELECT '-- not comment', '/* also not */', 'it''s -- still literal' -- real\nFROM t",
+        'SELECT "-- ident", "a""b /* c */" /* real block */ FROM "t"',
+        "SELECT $$ -- inside dollar $$ /* real */ + $tag$ /* fake */ $tag$ -- real2",
+        "SELECT $not_closed -- comment\n, $123$ -- also comment",
+        "SELECT /* unterminated block",
+        "SELECT 'unterminated string -- fake",
+        "-- name: q1\nSELECT a / b - c FROM t /* slot: filter */ WHERE x = $body$\n-- fake\n$body$;",
+    ],
+)
+def test_scan_sql_comments_dual_mode_parity(sql_text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native comment scanner matches the regex comment scanner across literals and dollar quotes."""
+    native = loader_module._scan_sql_comments_native(sql_text)
+    monkeypatch.setattr(loader_module, "_USE_NATIVE_SCAN", False)
+    regex = loader_module._scan_sql_comments(sql_text)
+    assert native == regex
+    monkeypatch.setattr(loader_module, "_USE_NATIVE_SCAN", True)
+    assert loader_module._scan_sql_comments(sql_text) == native

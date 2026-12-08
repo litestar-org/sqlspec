@@ -360,7 +360,12 @@ class StorageRegistry:
             msg = "URI or alias cannot be empty."
             raise ImproperConfigurationError(msg)
 
-        path_str = str(uri_or_alias)
+        if type(uri_or_alias) is str and backend is None and not kwargs and "://" not in uri_or_alias:
+            fast_hit = self._get_fast_alias(uri_or_alias)
+            if fast_hit is not None:
+                return fast_hit
+
+        path_str = uri_or_alias if isinstance(uri_or_alias, str) else str(uri_or_alias)
         scheme = self._scheme(path_str)
         potential_alias = path_str.split("/", 1)[0]
 
@@ -371,9 +376,7 @@ class StorageRegistry:
                     "and does not accept backend overrides or keyword arguments."
                 )
                 raise ImproperConfigurationError(msg)
-            log_with_context(
-                logger, logging.DEBUG, "storage.resolve", uri_or_alias=sanitize_uri_for_log(path_str), cached=True
-            )
+            _log_storage_resolve(path_str, cached=True)
             return self._alias_instances[potential_alias]
 
         base_uri = path_str
@@ -400,25 +403,27 @@ class StorageRegistry:
             msg = f"Unknown storage alias or invalid URI: '{sanitized_input}'"
             raise ImproperConfigurationError(msg)
 
-        cache_params = dict(kwargs)
+        cache_params: dict[str, Any] | None = dict(kwargs) if kwargs else None
         resolved_factory: StorageBackendFactory | None = None
         cacheable = True
         if backend is not None:
             resolved_factory = self._resolve_backend_factory(backend)
             if isinstance(backend, str):
+                cache_params = {} if cache_params is None else cache_params
                 cache_params["__backend__"] = _normalize_backend_name(backend)
             elif isinstance(backend, type):
+                cache_params = {} if cache_params is None else cache_params
                 cache_params["__backend__"] = backend
             else:
                 cacheable = False
 
-        sanitized_log_uri = sanitize_uri_for_log(path_str)
         cache_key: str | tuple[str, tuple[tuple[str, Any], ...]] = base_uri
         if cacheable:
             cache_key = (base_uri, self._make_hashable(cache_params)) if cache_params else base_uri
-            if cache_key in self._instances:
-                log_with_context(logger, logging.DEBUG, "storage.resolve", uri_or_alias=sanitized_log_uri, cached=True)
-                return self._instances[cache_key]
+            existing = self._instances.get(cache_key)
+            if existing is not None:
+                _log_storage_resolve(path_str, cached=True)
+                return existing
 
         if not is_alias:
             instance = self._backend_from_uri(base_uri, backend_override=backend, **kwargs)
@@ -429,8 +434,20 @@ class StorageRegistry:
 
         if cacheable:
             self._instances[cache_key] = instance
-        log_with_context(logger, logging.DEBUG, "storage.resolve", uri_or_alias=sanitized_log_uri, cached=False)
+        _log_storage_resolve(path_str, cached=False)
         return instance
+
+    def _get_fast_alias(self, alias: str) -> "ObjectStoreProtocol | None":
+        alias_inst = self._alias_instances.get(alias)
+        if alias_inst is not None:
+            _log_storage_resolve(alias, cached=True)
+            return alias_inst
+        if alias in self._alias_configs:
+            cached_inst = self._instances.get(alias)
+            if cached_inst is not None:
+                _log_storage_resolve(alias, cached=True)
+                return cached_inst
+        return None
 
     def is_alias_registered(self, alias: str) -> bool:
         """Check if a named alias is registered.
@@ -705,6 +722,14 @@ def _is_backend_instance(obj: Any) -> bool:
     if not isinstance(getattr(obj, "backend_type", None), str):
         return False
     return all(callable(getattr(obj, attr, None)) for attr in _INSTANCE_REQUIRED_CALLABLES)
+
+
+def _log_storage_resolve(uri_or_alias: str, *, cached: bool) -> None:
+    """Emit storage resolution debug logs only when debug logging is active."""
+    if logger.isEnabledFor(logging.DEBUG):
+        log_with_context(
+            logger, logging.DEBUG, "storage.resolve", uri_or_alias=sanitize_uri_for_log(uri_or_alias), cached=cached
+        )
 
 
 def _describe_backend(target: Any) -> str:

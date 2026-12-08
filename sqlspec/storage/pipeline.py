@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, NotRequired, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, NotRequired, TypeAlias, cast, final
 from urllib.parse import urlparse
 
 from mypy_extensions import mypyc_attr
@@ -26,7 +26,7 @@ from sqlspec.storage._utils import import_pyarrow
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator
 from sqlspec.storage.errors import execute_async_storage_operation, execute_sync_storage_operation
 from sqlspec.storage.registry import _CLOUD_OBJECT_STORE_SCHEMES, StorageRegistry, storage_registry
-from sqlspec.utils.serializers._json import to_json
+from sqlspec.utils.serializers._json import to_json, to_jsonl
 from sqlspec.utils.serializers._schema import get_serializer_metrics, serialize_collection
 from sqlspec.utils.sync_tools import async_, exit_async_context
 from sqlspec.utils.type_guards import (
@@ -189,6 +189,8 @@ class StorageBridgeJob(NamedTuple):
     telemetry: StorageTelemetry
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _StorageBridgeMetrics:
     __slots__ = ("bytes_written",)
 
@@ -968,11 +970,7 @@ def _csv_write_options_from_kwargs(storage_options: "dict[str, Any]") -> "dict[s
 def _encode_row_payload(rows: "list[Any]", format_hint: StorageFormat) -> bytes:
     if format_hint == "json":
         return to_json(rows, as_bytes=True)
-    buffer = bytearray()
-    for row in rows:
-        buffer.extend(to_json(row, as_bytes=True))
-        buffer.extend(b"\n")
-    return bytes(buffer)
+    return to_jsonl(rows)
 
 
 def _serialize_and_encode_row_payload(rows: "list[dict[str, Any]]", format_hint: StorageFormat) -> "tuple[bytes, int]":

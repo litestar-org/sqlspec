@@ -7,7 +7,7 @@ import json
 import threading
 import uuid as uuid_mod
 from abc import abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from pathlib import Path, PurePath
@@ -36,6 +36,7 @@ __all__ = (
     "from_json",
     "get_default_serializer",
     "to_json",
+    "to_jsonl",
 )
 
 
@@ -212,6 +213,18 @@ class BaseJSONSerializer:
         """Decode JSON into Python data."""
         ...
 
+    def encode_jsonl(self, rows: "Iterable[Any]") -> bytes:
+        """Encode an iterable of rows into newline-delimited UTF-8 JSON bytes."""
+        buffer = bytearray()
+        for row in rows:
+            encoded = self.encode(row, as_bytes=True)
+            buffer.extend(encoded if isinstance(encoded, bytes) else encoded.encode("utf-8"))
+            buffer.append(_NEWLINE_BYTE)
+        return bytes(buffer)
+
+
+_NEWLINE_BYTE: Final[int] = 10
+
 
 _orjson_fallback_serializer: "OrjsonSerializer | None" = None
 
@@ -243,6 +256,25 @@ class MsgspecSerializer(BaseJSONSerializer):
                 return _orjson_fallback().encode(data, as_bytes=as_bytes)
             return _stdlib_fallback().encode(data, as_bytes=as_bytes)
         return encoded if as_bytes else encoded.decode("utf-8")
+
+    def encode_jsonl(self, rows: "Iterable[Any]") -> bytes:
+        """Encode rows into newline-delimited UTF-8 JSON bytes using ``encode_into``."""
+        buffer = bytearray()
+        encode_into = self._encoder.encode_into
+        for row in rows:
+            start_len = len(buffer)
+            try:
+                encode_into(row, buffer, -1)
+            except (TypeError, ValueError) as exc:
+                del buffer[start_len:]
+                if isinstance(exc, TypeError) and _is_explicit_unsupported_error(exc):
+                    raise
+                _log_encode_fallback(exc)
+                fallback = _orjson_fallback() if ORJSON_INSTALLED else _stdlib_fallback()
+                encoded = fallback.encode(row, as_bytes=True)
+                buffer.extend(encoded if isinstance(encoded, bytes) else encoded.encode("utf-8"))
+            buffer.append(_NEWLINE_BYTE)
+        return bytes(buffer)
 
     def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
         if isinstance(data, bytes):
@@ -350,6 +382,19 @@ def to_json(data: Any, *, as_bytes: Literal[True]) -> bytes: ...
 def to_json(data: Any, *, as_bytes: bool = False) -> "str | bytes":
     """Encode Python data into JSON."""
     return get_default_serializer().encode(data, as_bytes=as_bytes)
+
+
+def to_jsonl(rows: "Iterable[Any]") -> bytes:
+    """Encode an iterable of rows into newline-delimited UTF-8 JSON bytes."""
+    serializer = get_default_serializer()
+    if isinstance(serializer, BaseJSONSerializer):
+        return serializer.encode_jsonl(rows)
+    buffer = bytearray()
+    for row in rows:
+        encoded = serializer.encode(row, as_bytes=True)
+        buffer.extend(encoded if isinstance(encoded, bytes) else encoded.encode("utf-8"))
+        buffer.append(_NEWLINE_BYTE)
+    return bytes(buffer)
 
 
 def from_json(data: "str | bytes", *, decode_bytes: bool = True) -> Any:

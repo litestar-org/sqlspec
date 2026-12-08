@@ -13,6 +13,8 @@ from math import isfinite
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, Literal, TypeAlias, final
 
+from mypy_extensions import mypyc_attr
+
 from sqlspec.exceptions import ImproperConfigurationError, RoutingContextError
 from sqlspec.utils.logging import get_logger
 
@@ -47,6 +49,7 @@ _REUSABLE_PRIMARY_SESSION_VAR: ContextVar[tuple[Any, Any] | None] = ContextVar(
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 @dataclass(frozen=True, slots=True)
 class RoutingEntry:
     """Immutable routing directive for a logical database bind.
@@ -87,6 +90,7 @@ class RoutingEntry:
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class RoutingContextPayload:
     """Immutable snapshot of routing directives indexed by logical bind key."""
 
@@ -135,6 +139,7 @@ class RoutingContextPayload:
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class RoutingScope:
     """Bind a routing snapshot for a synchronous or asynchronous block."""
 
