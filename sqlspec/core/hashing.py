@@ -213,7 +213,7 @@ def hash_sql_statement(statement: "SQL") -> str:
     Returns:
         Cache key string
     """
-    stmt_expr = statement._peek_expression()
+    stmt_expr = statement._get_shared_expression()
     expr_hash = hash_expression(stmt_expr) if is_expression(stmt_expr) else hash(statement.raw_sql)
 
     param_hash = hash_parameters(
@@ -309,10 +309,9 @@ def _expression_cache_fingerprint(
 class _ArgKey:
     """Marks an argument name on the digest work stack."""
 
-    __slots__ = ("header", "name")
+    __slots__ = ("header",)
 
     def __init__(self, name: str) -> None:
-        self.name = name
         self.header = b"K" + name.encode() + b";"
 
 
@@ -321,9 +320,6 @@ _COMMENTS_ARG_KEY: Final[_ArgKey] = _ArgKey("comments")
 
 
 def _get_arg_key(name: str) -> _ArgKey:
-    cached = _ARG_KEY_CACHE.get(name)
-    if cached is not None:
-        return cached
     key = _ArgKey(name)
     if len(_ARG_KEY_CACHE) < _DIGEST_HEADER_CACHE_LIMIT:
         _ARG_KEY_CACHE[name] = key
@@ -331,9 +327,6 @@ def _get_arg_key(name: str) -> _ArgKey:
 
 
 def _get_expr_type_header(node_type: type) -> bytes:
-    cached = _EXPR_TYPE_HEADERS.get(node_type)
-    if cached is not None:
-        return cached
     header = b"E" + node_type.__name__.encode() + b";"
     if len(_EXPR_TYPE_HEADERS) < _DIGEST_HEADER_CACHE_LIMIT:
         _EXPR_TYPE_HEADERS[node_type] = header
@@ -341,9 +334,6 @@ def _get_expr_type_header(node_type: type) -> bytes:
 
 
 def _get_value_type_header(node_type: type) -> bytes:
-    cached = _VALUE_TYPE_HEADERS.get(node_type)
-    if cached is not None:
-        return cached
     header = b"V" + node_type.__name__.encode() + b":"
     if len(_VALUE_TYPE_HEADERS) < _DIGEST_HEADER_CACHE_LIMIT:
         _VALUE_TYPE_HEADERS[node_type] = header

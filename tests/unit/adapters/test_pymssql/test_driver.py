@@ -310,22 +310,24 @@ def test_pymssql_driver_escapes_literal_percent_across_execution_paths() -> None
     driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)), statement_config=default_statement_config)
 
     stmt = SQL(
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?", 1, statement_config=default_statement_config
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?",
+        1,
+        statement_config=default_statement_config,
     )
     driver.dispatch_execute(cast("PymssqlRawCursor", cursor), stmt)
     assert cursor.calls[-1] == (
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
         {"_sqlspec_p0": 1},
     )
 
-    script_stmt = SQL("UPDATE dbo.users SET note = '100%' WHERE id = ?", 1, statement_config=default_statement_config)
+    script_stmt = SQL("UPDATE dbo.users SET note = '%data%' WHERE id = ?", 1, statement_config=default_statement_config)
     driver.dispatch_execute_script(cast("PymssqlRawCursor", cursor), script_stmt)
-    assert cursor.calls[-1] == ("UPDATE dbo.users SET note = '100%' WHERE id = %(_sqlspec_p0)s", {"_sqlspec_p0": 1})
+    assert cursor.calls[-1] == ("UPDATE dbo.users SET note = '%data%' WHERE id = %(_sqlspec_p0)s", {"_sqlspec_p0": 1})
 
     from sqlspec.core.statement import ProcessedState
 
     cached = SimpleNamespace(
-        compiled_sql="SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %s",
+        compiled_sql="SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %s",
         expression=None,
         operation_type="SELECT",
         operation_profile=SimpleNamespace(returns_rows=True, modifies_rows=False),
@@ -333,19 +335,19 @@ def test_pymssql_driver_escapes_literal_percent_across_execution_paths() -> None
         processed_state=ProcessedState("", ()),
     )
     driver._execute_cache_hit(
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %s", [7], cast("Any", cached)
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %s", [7], cast("Any", cached)
     )
     assert cursor.calls[-1] == (
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
         {"_sqlspec_p0": 7},
     )
 
     with driver.select_stream(
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?", 9, native_only=True
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?", 9, native_only=True
     ) as stream:
         list(stream)
     assert cursor.calls[-1] == (
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
         {"_sqlspec_p0": 9},
     )
 
@@ -500,20 +502,26 @@ def test_parameterless_execution_omits_params_argument(mode: str, sql: str) -> N
 
 
 @pytest.mark.parametrize(
-    ("sql", "param", "expected_sql"),
+    ("sql", "param", "expected_call"),
     [
         (
             "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = ?",
             1,
-            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %(_sqlspec_p0)s",
+            ("SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %(_sqlspec_p0)s", {"_sqlspec_p0": 1}),
         ),
-        ("SELECT '100% done' AS v, ? AS p", 1, "SELECT '100% done' AS v, %(_sqlspec_p0)s AS p"),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = ?",
+            1,
+            ("SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = %(_sqlspec_p0)s", {"_sqlspec_p0": 1}),
+        ),
+        ("SELECT '100% done' AS v, ? AS p", 1, ("SELECT '100% done' AS v, %s AS p", (1,))),
+        ("SELECT '%(other)s' AS v, ? AS p", 1, ("SELECT '%(other)s' AS v, %s AS p", (1,))),
     ],
-    ids=["like-s3-param", "percent-done-param"],
+    ids=["like-s3-param", "like-data-param", "percent-done-param", "literal-named-param"],
 )
-def test_parameterized_literal_percent_binds_by_name(sql: str, param: int, expected_sql: str) -> None:
-    """Parameterized statements with literal % bind by name without doubling percent signs."""
+def test_parameterized_literal_percent_binds_by_name(sql: str, param: int, expected_call: "tuple[str, Any]") -> None:
+    """Literal %s/%d bind by name; bare % and literal %(name)s stay positional without doubling."""
     cursor = _StrictPymssqlCursor(rows=[(1,)], description=[("c",)])
     driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
     driver.select(sql, param)
-    assert cursor.raw_calls == [(expected_sql, {"_sqlspec_p0": param})]
+    assert cursor.raw_calls == [expected_call]

@@ -2106,7 +2106,7 @@ def test_sybase_cache_hit_maps_driver_errors_and_keeps_sqlspec_errors() -> None:
 
 def test_sybase_cache_hit_declines_empty_parameters_and_literal_percent() -> None:
     plain = "SELECT id, name FROM dbo.users"
-    percent = "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?"
+    percent = "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?"
     cursor = FakeCursor(rows=[(1, "Ada")], description=[("id",), ("name",)])
     driver, _ = _cache_hit_driver(cursor)
     driver.execute(plain)
@@ -2121,7 +2121,7 @@ def test_sybase_cache_hit_declines_empty_parameters_and_literal_percent() -> Non
 
     assert result.get_data() == [{"id": 1, "name": "Ada"}]
     assert cursor.calls[-1] == (
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
         {"_sqlspec_p0": 3},
     )
 

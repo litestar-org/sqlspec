@@ -7,13 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from sqlspec.adapters.mysqlconnector._typing import MysqlConnectorError
-from sqlspec.adapters.mysqlconnector.core import (
-    default_statement_config,
-    execute_cache_hit,
-    execute_cache_hit_async,
-    prepare_execute_many_statement,
-    prepare_execution_statement,
-)
+from sqlspec.adapters.mysqlconnector.core import default_statement_config, execute_cache_hit, execute_cache_hit_async
 from sqlspec.adapters.mysqlconnector.driver import MysqlConnectorAsyncDriver, MysqlConnectorSyncDriver
 from sqlspec.core import OperationProfile, ParameterProfile, ProcessedState
 from sqlspec.core.cache import CachedQuery
@@ -249,18 +243,3 @@ async def test_execute_cache_hit_rewrites_literal_percent_to_named_params(mode: 
     cursor.execute.assert_called_once_with(
         "SELECT COUNT(*) AS c FROM items WHERE url LIKE '%s3://%' AND id = %(_sqlspec_p0)s", {"_sqlspec_p0": 7}
     )
-
-
-async def test_prepare_statement_helpers_handle_mysql_literal_percent(mode: str) -> None:
-    """prepare_execution_statement and prepare_execute_many_statement protect literal %s tokens."""
-    _ = mode
-    validator = default_statement_config.parameter_validator
-    sql = "SELECT '100% done' AS label, %s AS id"
-    rewritten, params = prepare_execution_statement(sql, (5,), validator)
-    assert rewritten == "SELECT '100% done' AS label, %(_sqlspec_p0)s AS id"
-    assert params == {"_sqlspec_p0": 5}
-    many_sql, many_params = prepare_execute_many_statement(
-        "INSERT INTO `t_%s` (`id`) VALUES (%s)", [(1,), (2,)], validator
-    )
-    assert many_sql == "INSERT INTO `t_%s` (`id`) VALUES (%(_sqlspec_p0)s)"
-    assert many_params == [{"_sqlspec_p0": 1}, {"_sqlspec_p0": 2}]

@@ -14,7 +14,9 @@ _DROP_TABLE_SQL = "DROP TABLE IF EXISTS sqlspec_pymssql_cache_hit"
 _CREATE_TABLE_SQL = "CREATE TABLE sqlspec_pymssql_cache_hit (id INT PRIMARY KEY, label VARCHAR(50))"
 _INSERT_SQL = "INSERT INTO sqlspec_pymssql_cache_hit (id, label) VALUES (?, ?)"
 _SELECT_SQL = "SELECT id, label FROM sqlspec_pymssql_cache_hit WHERE id = ?"
-_SELECT_LIKE_SQL = "SELECT id, label FROM sqlspec_pymssql_cache_hit WHERE label LIKE 't%' AND id = ?"
+_SELECT_LIKE_SQL = (
+    "SELECT id, label FROM sqlspec_pymssql_cache_hit WHERE (label LIKE '%s3://%' OR label LIKE 't%') AND id = ?"
+)
 _SELECT_ALL_SQL = "SELECT id, label FROM sqlspec_pymssql_cache_hit ORDER BY id"
 
 

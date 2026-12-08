@@ -1300,13 +1300,6 @@ class SQL:
 
         return builder
 
-    def _peek_expression(self) -> "exp.Expr | None":
-        """Return the parsed or raw expression without copying cache-shared ASTs."""
-        state = self._processed_state
-        if state is not Empty:
-            return state.parsed_expression
-        return self._raw_expression
-
     @classmethod
     def _create_cached_direct(
         cls, sql: str, config: "StatementConfig", processed_state: "ProcessedState", *, pooled: bool = True

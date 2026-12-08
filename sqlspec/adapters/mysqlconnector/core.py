@@ -489,30 +489,27 @@ def normalize_execute_many_parameters(parameters: Any) -> Any:
 def prepare_execution_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
     """Prepare SQL and parameters for ``mysql-connector-python`` ``cursor.execute``.
 
-    ``mysql-connector-python`` substitutes positional ``%s`` tokens via
-    ``RE_PY_PARAM`` without a ``%%`` escape when ``params`` is truthy, so a
-    literal ``%s`` inside quotes collides with positional binding. Rewriting
-    real placeholders to ``%(name)s`` with a ``dict`` payload routes execution
-    through ``_bytestr_format_dict``, leaving ``%s``, ``%d``, and bare ``%``
-    literals untouched.
+    ``mysql-connector-python`` substitutes only exact ``%s`` tokens via
+    ``RE_PY_PARAM`` without a ``%%`` escape when ``params`` is truthy, leaving
+    bare ``%``, ``%d``, and ``%(name)s`` literals untouched. Positional ``%s``
+    placeholders are rewritten to ``%(name)s`` with a ``dict`` payload only
+    when literal ``%s`` tokens appear outside real placeholders.
     """
     normalized = normalize_execute_parameters(parameters)
     if not normalized:
         return sql, None
-    if "%" not in sql or type(normalized) is dict or isinstance(normalized, Mapping):
-        return sql, normalized
-    if not isinstance(normalized, (tuple, list)):
+    if "%" not in sql or not isinstance(normalized, (tuple, list)):
         return sql, normalized
     param_count = len(normalized)
-    percent_count = sql.count("%")
-    if percent_count == param_count and sql.count("%s") == param_count:
+    token_count = sql.count("%s")
+    if token_count <= param_count:
         return sql, normalized
     placeholders = [
         info
         for info in validator.extract_parameters(sql, dialect="mysql")
         if info.style is ParameterStyle.POSITIONAL_PYFORMAT
     ]
-    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
         return sql, normalized
     rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
     return rewritten_sql, {key: normalized[index] for index, key in enumerate(keys)}
@@ -527,20 +524,18 @@ def prepare_execute_many_statement(sql: str, parameters: Any, validator: "Parame
     if not rows:
         return sql, rows
     first = rows[0]
-    if type(first) is dict or isinstance(first, Mapping):
-        return sql, rows
     if not isinstance(first, (tuple, list)):
         return sql, rows
     param_count = len(first)
-    percent_count = sql.count("%")
-    if percent_count == param_count and sql.count("%s") == param_count:
+    token_count = sql.count("%s")
+    if token_count <= param_count:
         return sql, rows
     placeholders = [
         info
         for info in validator.extract_parameters(sql, dialect="mysql")
         if info.style is ParameterStyle.POSITIONAL_PYFORMAT
     ]
-    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
         return sql, rows
     if any(not isinstance(row, (tuple, list)) or len(row) != param_count for row in rows):
         return sql, rows
@@ -1153,15 +1148,10 @@ def _resolve_column_types(description: Any) -> "dict[str, str] | None":
     return column_types or None
 
 
-def _next_named_prefix(sql: str) -> str:
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
     prefix = "_sqlspec_p"
     while f"%({prefix}" in sql:
         prefix = f"_{prefix}"
-    return prefix
-
-
-def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
-    prefix = _next_named_prefix(sql)
     segments: list[str] = []
     keys: list[str] = []
     copied = 0

@@ -366,8 +366,22 @@ def test_format_snowflake_identifier_rejects_invalid(bad_identifier: str, match:
         ),
         ("pyformat", "SELECT * FROM t WHERE v LIKE '%s3://%'", (), "SELECT * FROM t WHERE v LIKE '%s3://%'"),
         ("pyformat", "SELECT id FROM t WHERE id = %s", (1,), "SELECT id FROM t WHERE id = %s"),
+        (
+            "pyformat",
+            "SELECT '50%' FROM t WHERE col LIKE :pat AND id = %s",
+            ("x",),
+            "SELECT '50%%' FROM t WHERE col LIKE :pat AND id = %s",
+        ),
     ],
-    ids=["qmark-noop", "numeric-noop", "pyformat-done", "format-like-s3", "pyformat-no-params", "pyformat-fast-path"],
+    ids=[
+        "qmark-noop",
+        "numeric-noop",
+        "pyformat-done",
+        "format-like-s3",
+        "pyformat-no-params",
+        "pyformat-fast-path",
+        "pyformat-with-colon-token",
+    ],
 )
 def test_escape_literal_percent_for_client_paramstyles(
     paramstyle: str, sql: str, params: "tuple[Any, ...]", expected: str
@@ -375,3 +389,16 @@ def test_escape_literal_percent_for_client_paramstyles(
     """escape_literal_percent doubles literal % only for client-side pyformat/format binding."""
     config = build_statement_config(paramstyle=paramstyle)
     assert escape_literal_percent(sql, params, config.parameter_validator, paramstyle=paramstyle) == expected
+
+
+def test_snowflake_driver_escapes_literal_percent_in_pyformat_mode() -> None:
+    """SnowflakeDriver._execute_cursor escapes literal % when the connection uses pyformat."""
+    cursor = Mock()
+    cursor.description = None
+    cursor.rowcount = 1
+    connection = SimpleNamespace(paramstyle="pyformat", cursor=lambda: cursor)
+    driver = snowflake_driver_module.SnowflakeDriver(
+        connection, statement_config=build_statement_config(paramstyle="pyformat")
+    )
+    driver._execute_cursor(cursor, "SELECT '100% done', %s", (1,))
+    cursor.execute.assert_called_once_with("SELECT '100%% done', %s", (1,))

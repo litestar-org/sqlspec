@@ -4897,7 +4897,6 @@ class _OracleAsyncStreamDriver(Protocol):
     def _resolve_row_metadata(self, description: object) -> tuple[list[str], bool]: ...
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _OracleJsonBindingState:

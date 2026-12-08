@@ -169,22 +169,18 @@ def build_insert_statement(table: str, columns: "list[str]") -> str:
 
 
 def has_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> bool:
-    """Return whether ``sql`` contains literal percent signs outside positional placeholders."""
-    if not parameters or "%" not in sql:
+    """Return whether ``sql`` contains literal ``%s`` or ``%d`` tokens outside positional placeholders."""
+    if not parameters or not isinstance(parameters, (tuple, list)) or "%" not in sql:
         return False
-    if type(parameters) is dict or isinstance(parameters, Mapping):
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count == 0 or token_count == len(parameters):
         return False
-    percent_count = sql.count("%")
-    if isinstance(parameters, (tuple, list)):
-        param_count = len(parameters)
-        if percent_count == param_count and sql.count("%s") == param_count:
-            return False
     placeholders = [
         info
         for info in validator.extract_parameters(sql, dialect="sybase")
         if info.style is ParameterStyle.POSITIONAL_PYFORMAT
     ]
-    return percent_count > len(placeholders)
+    return token_count > len(placeholders)
 
 
 def prepare_execution_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
@@ -193,28 +189,26 @@ def prepare_execution_statement(sql: str, parameters: Any, validator: "Parameter
     ``pymssql`` runs client-side ``%s``/``%d`` substitution whenever a second
     argument is passed (even ``None`` or ``()``) and does not unescape ``%%``.
     Callers must omit the parameter argument when the returned parameters value
-    is ``None``. When parameters are bound and ``sql`` contains literal percent
-    characters, positional ``%s`` placeholders are rewritten to ``%(name)s``
-    keys with a ``dict`` payload so ``pymssql`` leaves ``%s``, ``%d``, and bare
-    ``%`` literals untouched.
+    is ``None``. Positional mode leaves bare ``%``, ``%%``, and ``%(name)s``
+    literals untouched, so positional ``%s`` placeholders are rewritten to
+    ``%(name)s`` keys with a ``dict`` payload only when literal ``%s`` or
+    ``%d`` tokens appear outside real placeholders.
     """
     normalized = normalize_execute_parameters(parameters)
     if not normalized:
         return sql, None
-    if "%" not in sql or type(normalized) is dict or isinstance(normalized, Mapping):
-        return sql, normalized
-    if not isinstance(normalized, tuple):
+    if "%" not in sql or not isinstance(normalized, tuple):
         return sql, normalized
     param_count = len(normalized)
-    percent_count = sql.count("%")
-    if percent_count == param_count and sql.count("%s") == param_count:
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count <= param_count:
         return sql, normalized
     placeholders = [
         info
         for info in validator.extract_parameters(sql, dialect="sybase")
         if info.style is ParameterStyle.POSITIONAL_PYFORMAT
     ]
-    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
         return sql, normalized
     rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
     return rewritten_sql, {key: normalized[index] for index, key in enumerate(keys)}
@@ -229,20 +223,18 @@ def prepare_execute_many_statement(sql: str, parameters: Any, validator: "Parame
     if not rows:
         return sql, rows
     first = rows[0]
-    if type(first) is dict or isinstance(first, Mapping):
-        return sql, rows
     if not isinstance(first, (tuple, list)):
         return sql, rows
     param_count = len(first)
-    percent_count = sql.count("%")
-    if percent_count == param_count and sql.count("%s") == param_count:
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count <= param_count:
         return sql, rows
     placeholders = [
         info
         for info in validator.extract_parameters(sql, dialect="sybase")
         if info.style is ParameterStyle.POSITIONAL_PYFORMAT
     ]
-    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
         return sql, rows
     if any(not isinstance(row, (tuple, list)) or len(row) != param_count for row in rows):
         return sql, rows
@@ -463,15 +455,10 @@ def execute_cache_hit(
         raise mapped_error from exc
 
 
-def _next_named_prefix(sql: str) -> str:
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
     prefix = "_sqlspec_p"
     while f"%({prefix}" in sql:
         prefix = f"_{prefix}"
-    return prefix
-
-
-def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
-    prefix = _next_named_prefix(sql)
     segments: list[str] = []
     keys: list[str] = []
     copied = 0

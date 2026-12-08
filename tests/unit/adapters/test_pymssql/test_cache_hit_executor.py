@@ -113,7 +113,7 @@ def test_cache_hit_declines_statements_without_parameters() -> None:
 
 
 def test_cache_hit_declines_literal_percent_and_general_path_escapes_it() -> None:
-    statement = "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?"
+    statement = "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?"
     cursor = FakeCursor(rows=[(1, "Ada")], description=[("id",), ("name",)])
     driver, _ = _driver(cursor)
     driver.execute(statement, 1)
@@ -124,6 +124,6 @@ def test_cache_hit_declines_literal_percent_and_general_path_escapes_it() -> Non
 
     assert result.get_data() == [{"id": 1, "name": "Ada"}]
     assert cursor.calls[-1] == (
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
         {"_sqlspec_p0": 3},
     )

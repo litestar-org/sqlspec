@@ -414,7 +414,11 @@ def escape_literal_percent(
         param_count = len(parameters)
         if sql.count("%") == param_count and sql.count("%s") == param_count:
             return sql
-    keep = {info.position for info in validator.extract_parameters(sql, dialect="snowflake")}
+    keep = {
+        info.position
+        for info in validator.extract_parameters(sql, dialect="snowflake")
+        if info.style in {ParameterStyle.POSITIONAL_PYFORMAT, ParameterStyle.NAMED_PYFORMAT}
+    }
     if len(keep) == sql.count("%"):
         return sql
     segments: list[str] = []

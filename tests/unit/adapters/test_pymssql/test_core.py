@@ -257,25 +257,39 @@ def test_create_mapped_exception_maps_expanded_sql_server_error_codes(
             b"SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = 1",
         ),
         (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = %s",
+            (1,),
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = %(_sqlspec_p0)s",
+            {"_sqlspec_p0": 1},
+            b"SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = 1",
+        ),
+        (
             "SELECT '100% done' AS v, %s AS p",
             (1,),
-            "SELECT '100% done' AS v, %(_sqlspec_p0)s AS p",
-            {"_sqlspec_p0": 1},
+            "SELECT '100% done' AS v, %s AS p",
+            (1,),
             b"SELECT '100% done' AS v, 1 AS p",
         ),
         (
             "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s",
             ("books",),
-            "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %(_sqlspec_p0)s",
-            {"_sqlspec_p0": "books"},
+            "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s",
+            ("books",),
             b"SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = N'books'",
         ),
         (
-            "SELECT 'C:\\50%' AS p, %s AS v, 'x' AS q",
+            "SELECT '%(other)s' AS a, '%(count)d' AS b, %s AS c",
+            ("books",),
+            "SELECT '%(other)s' AS a, '%(count)d' AS b, %s AS c",
+            ("books",),
+            b"SELECT '%(other)s' AS a, '%(count)d' AS b, N'books' AS c",
+        ),
+        (
+            "SELECT 'C:\\%s' AS p, %s AS v, 'x' AS q",
             ("a",),
-            "SELECT 'C:\\50%' AS p, %(_sqlspec_p0)s AS v, 'x' AS q",
+            "SELECT 'C:\\%s' AS p, %(_sqlspec_p0)s AS v, 'x' AS q",
             {"_sqlspec_p0": "a"},
-            b"SELECT 'C:\\50%' AS p, N'a' AS v, 'x' AS q",
+            b"SELECT 'C:\\%s' AS p, N'a' AS v, 'x' AS q",
         ),
         (
             "SELECT id FROM dbo.items WHERE id = %s",
@@ -289,8 +303,10 @@ def test_create_mapped_exception_maps_expanded_sql_server_error_codes(
         "no-params-s3",
         "none-params-data",
         "like-s3-with-param",
+        "like-data-with-param",
         "percent-done",
         "like-50",
+        "literal-named-placeholder",
         "tsql-backslash",
         "fast-path",
     ],
@@ -321,10 +337,12 @@ def test_prepare_execute_many_statement_rewrites_literal_percent_batches() -> No
 
 
 def test_has_literal_percent_detects_literals_without_scanning_plain_queries() -> None:
-    """has_literal_percent flags literal % tokens and skips plain positional queries."""
+    """has_literal_percent flags literal %s/%d tokens and keeps bare % on the positional fast path."""
     validator = default_statement_config.parameter_validator
-    assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '50%' AND [cat] = %s", ("books",), validator)
+    assert not has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '50%' AND [cat] = %s", ("books",), validator)
     assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%s3://%' AND [cat] = %s", ("books",), validator)
+    assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%data%' AND [cat] = %s", ("books",), validator)
+    assert not has_literal_percent("SELECT '%(other)s' AS x, %s AS y", ("books",), validator)
     assert not has_literal_percent("SELECT [id] FROM [t] WHERE [cat] = %s", ("books",), validator)
     assert not has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%s3://%'", (), validator)
 
@@ -359,11 +377,11 @@ def test_freetds_error_code_mapping() -> None:
 
 
 def test_prepare_execution_statement_avoids_existing_prefix_collision() -> None:
-    """prepare_execution_statement chooses a non-colliding parameter prefix."""
+    """prepare_execution_statement chooses a non-colliding parameter prefix when rewriting."""
     validator = default_statement_config.parameter_validator
-    sql = "SELECT '%(_sqlspec_p0)s' AS tag, %s AS val"
+    sql = "SELECT '%(_sqlspec_p0)s' AS tag, '%s3://%' AS url, %s AS val"
     prepared_sql, prepared_params = prepare_execution_statement(sql, ("books",), validator)
-    assert prepared_sql == "SELECT '%(_sqlspec_p0)s' AS tag, %(__sqlspec_p0)s AS val"
+    assert prepared_sql == "SELECT '%(_sqlspec_p0)s' AS tag, '%s3://%' AS url, %(__sqlspec_p0)s AS val"
     assert prepared_params == {"__sqlspec_p0": "books"}
 
 
