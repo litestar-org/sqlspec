@@ -4,14 +4,12 @@ import re
 from bisect import bisect_left
 from collections import OrderedDict
 from contextlib import suppress
-from typing import TYPE_CHECKING, Final
+from importlib.machinery import EXTENSION_SUFFIXES
+from typing import Final, final
 
-from mypy_extensions import mypyc_attr
+from mypy_extensions import i64, mypyc_attr
 
 from sqlspec.core.parameters._types import ParameterInfo, ParameterStyle
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 __all__ = (
     "ANSI_PARAMETER_REGEX",
@@ -23,14 +21,18 @@ __all__ = (
     "unescape_qmark_operator",
 )
 
-_PARAM_CHARS: Final[frozenset[str]] = frozenset("?%:@$")
-
 _REGEX_FLAGS: Final = re.VERBOSE | re.IGNORECASE | re.MULTILINE | re.DOTALL
-_BLOCK_COMMENT_PATTERN: Final = r"(?P<block_comment>/\*(?:[^*]|\*(?!/))*(?:\*/|\Z))"
+_BLOCK_COMMENT_PATTERN: Final = r"(?P<block_comment>/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z))"
 _DOLLAR_QUOTED_PATTERN: Final = (
     r"(?P<dollar_quoted_string>(?<![A-Za-z0-9_$])\$(?P<dollar_quote_tag_inner>(?:[A-Za-z_]\w*)?)\$"
     r"[\s\S]*?(?:\$(?P=dollar_quote_tag_inner)\$|\Z))"
 )
+_ESCAPED_DQUOTE_BODY: Final = r'"[^"\\]*(?:(?:""|\\.)[^"\\]*)*(?:"|\\?\Z)'
+_ESCAPED_SQUOTE_BODY: Final = r"'[^'\\]*(?:(?:''|\\.)[^'\\]*)*(?:'|\\?\Z)"
+_ANSI_DQUOTE_BODY: Final = r'"[^"]*(?:""[^"]*)*(?:"|\Z)'
+_ANSI_SQUOTE_BODY: Final = r"'[^']*(?:''[^']*)*(?:'|\Z)"
+_BRACKET_IDENT_BODY: Final = r"\[[^\]]*(?:\]\][^\]]*)*(?:\]|\Z)"
+_BACKTICK_IDENT_BODY: Final = r"`[^`]*(?:``[^`]*)*(?:`|\Z)"
 _PLACEHOLDER_PATTERNS: Final = r"""
     (?P<pg_q_operator>\?\?|\?\||\?&) |
     (?P<pg_cast>::(?P<cast_type>\w+)) |
@@ -44,21 +46,21 @@ _PLACEHOLDER_PATTERNS: Final = r"""
     (?P<named_dollar_param>(?<![A-Za-z0-9_$])\$(?P<dollar_param_name>\w+)) |
     (?P<qmark>\?)
 """
-_ANSI_QUOTES_PATTERN: Final = r"""(?P<dquote>"(?:""|[^"])*(?:"|\Z)) |
-    (?P<escape_squote>(?<![A-Za-z0-9_])E'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
+_ANSI_QUOTES_PATTERN: Final = rf"""(?P<dquote>{_ANSI_DQUOTE_BODY}) |
+    (?P<escape_squote>(?<![A-Za-z0-9_])E{_ESCAPED_SQUOTE_BODY}) |
     (?P<q_squote>(?<![A-Za-z0-9_])N?Q'(?:
         \[[\s\S]*?(?:\]'|\Z) |
-        \{[\s\S]*?(?:\}'|\Z) |
+        \{{[\s\S]*?(?:\}}'|\Z) |
         \([\s\S]*?(?:\)'|\Z) |
         <[\s\S]*?(?:>'|\Z) |
-        (?P<q_delimiter>[^\s\[{(<'])[\s\S]*?(?:(?P=q_delimiter)'|\Z)
+        (?P<q_delimiter>[^\s\[{{(<'])[\s\S]*?(?:(?P=q_delimiter)'|\Z)
     )) |
-    (?P<squote>'(?:''|[^'])*(?:'|\Z))"""
+    (?P<squote>{_ANSI_SQUOTE_BODY})"""
 
 PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
-    (?P<dquote>"(?:""|\\.|[^"\\])*(?:"|\\?\Z)) |
-    (?P<squote>'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
+    (?P<dquote>{_ESCAPED_DQUOTE_BODY}) |
+    (?P<squote>{_ESCAPED_SQUOTE_BODY}) |
     {_DOLLAR_QUOTED_PATTERN} |
     (?P<line_comment>--[^\r\n]*) |
     {_BLOCK_COMMENT_PATTERN} |
@@ -81,7 +83,7 @@ ANSI_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
 BRACKET_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
     {_ANSI_QUOTES_PATTERN} |
-    (?P<bracket_identifier>\[(?:\]\]|[^\]])*(?:\]|\Z)) |
+    (?P<bracket_identifier>{_BRACKET_IDENT_BODY}) |
     {_DOLLAR_QUOTED_PATTERN} |
     (?P<line_comment>--[^\r\n]*) |
     {_BLOCK_COMMENT_PATTERN} |
@@ -92,9 +94,9 @@ BRACKET_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
 
 MYSQL_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
-    (?P<dquote>"(?:""|\\.|[^"\\])*(?:"|\\?\Z)) |
-    (?P<squote>'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
-    (?P<bquote>`(?:``|[^`])*(?:`|\Z)) |
+    (?P<dquote>{_ESCAPED_DQUOTE_BODY}) |
+    (?P<squote>{_ESCAPED_SQUOTE_BODY}) |
+    (?P<bquote>{_BACKTICK_IDENT_BODY}) |
     (?P<line_comment>(?:--|\#)[^\r\n]*) |
     {_BLOCK_COMMENT_PATTERN} |
     {_PLACEHOLDER_PATTERNS}
@@ -104,8 +106,8 @@ MYSQL_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
 
 SNOWFLAKE_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
-    (?P<dquote>"(?:""|\\.|[^"\\])*(?:"|\\?\Z)) |
-    (?P<squote>'(?:''|\\.|[^'\\])*(?:'|\\?\Z)) |
+    (?P<dquote>{_ESCAPED_DQUOTE_BODY}) |
+    (?P<squote>{_ESCAPED_SQUOTE_BODY}) |
     (?P<dollar_quoted_string>\$\$[\s\S]*?(?:\$\$|\Z)) |
     (?P<line_comment>--[^\r\n]*) |
     {_BLOCK_COMMENT_PATTERN} |
@@ -129,88 +131,129 @@ SNOWFLAKE_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile(
     _REGEX_FLAGS,
 )
 
-_SKIP_GROUPS: Final[frozenset[str]] = frozenset({
-    "dquote",
-    "squote",
-    "dollar_quoted_string",
-    "line_comment",
-    "block_comment",
-    "bracket_identifier",
-    "pg_q_operator",
-    "pg_cast",
-    "sql_server_global",
-})
-_PARAMETER_GROUP_DISPATCH: Final[dict[str, tuple[ParameterStyle, str | None]]] = {
-    "qmark": (ParameterStyle.QMARK, None),
-    "named_colon": (ParameterStyle.NAMED_COLON, "colon_name"),
-    "numeric": (ParameterStyle.NUMERIC, "numeric_num"),
-    "named_at": (ParameterStyle.NAMED_AT, "at_name"),
-    "pyformat_named": (ParameterStyle.NAMED_PYFORMAT, "pyformat_name"),
-    "pyformat_pos": (ParameterStyle.POSITIONAL_PYFORMAT, None),
-    "positional_colon": (ParameterStyle.POSITIONAL_COLON, "colon_num"),
-    "named_dollar_param": (ParameterStyle.NAMED_DOLLAR, "dollar_param_name"),
-}
-_SNOWFLAKE_GROUP_DISPATCH: Final[dict[str, tuple[ParameterStyle, str | None]]] = {
-    "qmark": (ParameterStyle.QMARK, None),
-    "named_colon": (ParameterStyle.NAMED_COLON, "colon_name"),
-    "pyformat_named": (ParameterStyle.NAMED_PYFORMAT, "pyformat_name"),
-    "pyformat_pos": (ParameterStyle.POSITIONAL_PYFORMAT, None),
-    "positional_colon": (ParameterStyle.POSITIONAL_COLON, "colon_num"),
-}
+_USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
+
+_TRIGGER_DEFAULT: Final[re.Pattern[str]] = re.compile(r"['\"?%:@$\-/]")
+_TRIGGER_BRACKET: Final[re.Pattern[str]] = re.compile(r"['\"\[?%:@$\-/]")
+_TRIGGER_MYSQL: Final[re.Pattern[str]] = re.compile(r"['\"`#?%:@$\-/]")
+_WORD_RE: Final[re.Pattern[str]] = re.compile(r"\w+")
+_DIGITS_RE: Final[re.Pattern[str]] = re.compile(r"\d+")
+_DOLLAR_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\$(?:[A-Za-z_]\w*)?\$")
+_PYFORMAT_NAMED_RE: Final[re.Pattern[str]] = re.compile(r"\((\w+)\)[sS]")
+_ESCAPED_SQUOTE_RE: Final[re.Pattern[str]] = re.compile(_ESCAPED_SQUOTE_BODY, re.DOTALL)
+_ESCAPED_DQUOTE_RE: Final[re.Pattern[str]] = re.compile(_ESCAPED_DQUOTE_BODY, re.DOTALL)
+_SF_TABLE_STAGE_RE: Final[re.Pattern[str]] = re.compile(r"@(?:[A-Za-z_][A-Za-z0-9_$]*\.)*%[A-Za-z0-9_$]+")
+_SF_NAMED_STAGE_RE: Final[re.Pattern[str]] = re.compile(r"@[A-Za-z_][A-Za-z0-9_$.]*")
+_MYSQL_SET_WORD_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_$])set(?![A-Za-z0-9_$])", re.IGNORECASE)
+_TSQL_DECLARE_WORD_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_$])declare(?![A-Za-z0-9_$])", re.IGNORECASE)
+_Q_CLOSE_DELIMITERS: Final[dict[str, str]] = {"[": "]'", "{": "}'", "(": ")'", "<": ">'"}
+
+_MASK_MIN_ORD: Final[int] = 34
+_MASK_DEFAULT: Final[int] = (
+    (1 << (34 - 34))
+    | (1 << (36 - 34))
+    | (1 << (37 - 34))
+    | (1 << (39 - 34))
+    | (1 << (45 - 34))
+    | (1 << (47 - 34))
+    | (1 << (58 - 34))
+    | (1 << (63 - 34))
+    | (1 << (64 - 34))
+)
+_MASK_BRACKET: Final[int] = _MASK_DEFAULT | (1 << (91 - 34))
+_MASK_MYSQL: Final[int] = _MASK_DEFAULT | (1 << (35 - 34)) | (1 << (96 - 34))
+_MASK_DEFAULT_MAX_ORD: Final[int] = 64
+_MASK_BRACKET_MAX_ORD: Final[int] = 91
+_MASK_MYSQL_MAX_ORD: Final[int] = 96
+
+_ORD_DQUOTE: Final[int] = 34
+_ORD_HASH: Final[int] = 35
+_ORD_DOLLAR: Final[int] = 36
+_ORD_PERCENT: Final[int] = 37
+_ORD_AMP: Final[int] = 38
+_ORD_SQUOTE: Final[int] = 39
+_ORD_LPAREN: Final[int] = 40
+_ORD_RPAREN: Final[int] = 41
+_ORD_STAR: Final[int] = 42
+_ORD_DASH: Final[int] = 45
+_ORD_SLASH: Final[int] = 47
+_ORD_ZERO: Final[int] = 48
+_ORD_NINE: Final[int] = 57
+_ORD_COLON: Final[int] = 58
+_ORD_QMARK: Final[int] = 63
+_ORD_AT: Final[int] = 64
+_ORD_UPPER_A: Final[int] = 65
+_ORD_UPPER_E: Final[int] = 69
+_ORD_UPPER_N: Final[int] = 78
+_ORD_UPPER_Q: Final[int] = 81
+_ORD_UPPER_S: Final[int] = 83
+_ORD_UPPER_Z: Final[int] = 90
+_ORD_LBRACKET: Final[int] = 91
+_ORD_RBRACKET: Final[int] = 93
+_ORD_UNDERSCORE: Final[int] = 95
+_ORD_BACKTICK: Final[int] = 96
+_ORD_LOWER_A: Final[int] = 97
+_ORD_LOWER_E: Final[int] = 101
+_ORD_LOWER_N: Final[int] = 110
+_ORD_LOWER_Q: Final[int] = 113
+_ORD_LOWER_S: Final[int] = 115
+_ORD_LOWER_Z: Final[int] = 122
+_ORD_PIPE: Final[int] = 124
+_ORD_TILDE: Final[int] = 126
+_ORD_ASCII_LIMIT: Final[int] = 128
+
 _SCANNER_ANSI: Final = "ansi"
 _SCANNER_BRACKET: Final = "bracket"
 _SCANNER_NESTED: Final = "ansi_nested"
 _SCANNER_MYSQL: Final = "mysql"
 _SCANNER_SNOWFLAKE: Final = "snowflake"
 _SCANNER_TSQL: Final = "tsql"
-_ANSI_STRING_DIALECTS: Final[frozenset[str]] = frozenset({
-    "postgres",
-    "postgresql",
-    "pgvector",
-    "paradedb",
-    "pg_textsearch",
-    "cockroach",
-    "cockroachdb",
-    "spangres",
-    "duckdb",
-    "oracle",
-    "db2",
-    "teradata",
-    "vantage",
-})
-_BRACKET_STRING_DIALECTS: Final[frozenset[str]] = frozenset({"sqlite"})
-_TSQL_STRING_DIALECTS: Final[frozenset[str]] = frozenset({"tsql", "mssql", "sqlserver", "sybase", "ase", "sqlanywhere"})
-_NESTED_COMMENT_DIALECTS: Final[frozenset[str]] = frozenset({
-    "postgres",
-    "postgresql",
-    "pgvector",
-    "paradedb",
-    "pg_textsearch",
-    "cockroach",
-    "cockroachdb",
-    "spangres",
-    "duckdb",
-})
-_BACKSLASH_STRING_DIALECTS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "spanner"})
+_DIALECT_SCANNER_MAP: Final[dict[str, str]] = {
+    "snowflake": _SCANNER_SNOWFLAKE,
+    "postgres": _SCANNER_NESTED,
+    "postgresql": _SCANNER_NESTED,
+    "pgvector": _SCANNER_NESTED,
+    "paradedb": _SCANNER_NESTED,
+    "pg_textsearch": _SCANNER_NESTED,
+    "cockroach": _SCANNER_NESTED,
+    "cockroachdb": _SCANNER_NESTED,
+    "spangres": _SCANNER_NESTED,
+    "duckdb": _SCANNER_NESTED,
+    "tsql": _SCANNER_TSQL,
+    "mssql": _SCANNER_TSQL,
+    "sqlserver": _SCANNER_TSQL,
+    "sybase": _SCANNER_TSQL,
+    "ase": _SCANNER_TSQL,
+    "sqlanywhere": _SCANNER_TSQL,
+    "sqlite": _SCANNER_BRACKET,
+    "oracle": _SCANNER_ANSI,
+    "db2": _SCANNER_ANSI,
+    "teradata": _SCANNER_ANSI,
+    "vantage": _SCANNER_ANSI,
+    "mysql": _SCANNER_MYSQL,
+    "mariadb": _SCANNER_MYSQL,
+    "bigquery": _SCANNER_MYSQL,
+    "spanner": _SCANNER_MYSQL,
+}
 _OPERAND_LOOKBEHIND_CHARS: Final = 128
 _ARRAY_SLICE_STOP_CHARS: Final[frozenset[str]] = frozenset(",;]=<>!|'\"`")
 _EMPTY_INT_FROZENSET: Final[frozenset[int]] = frozenset()
 _MYSQL_SET_BLOCK_OPENERS: Final[frozenset[str]] = frozenset({"BEGIN", "THEN", "ELSE", "DO"})
 _MYSQL_ASSIGN_SCAN_REGEX: Final[re.Pattern[str]] = re.compile(
-    r"""
-    "(?:""|\\.|[^"\\])*(?:"|\\?\Z) |
-    '(?:''|\\.|[^'\\])*(?:'|\\?\Z) |
-    `(?:``|[^`])*(?:`|\Z) |
+    rf"""
+    {_ESCAPED_DQUOTE_BODY} |
+    {_ESCAPED_SQUOTE_BODY} |
+    {_BACKTICK_IDENT_BODY} |
     --[^\r\n]* |
     \#[^\r\n]* |
-    /\*(?:[^*]|\*(?!/))*(?:\*/|\Z) |
+    /\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z) |
     @@[A-Za-z_]\w* |
     := |
     (?P<at_var>(?<![A-Za-z0-9_@])@(?!sqlspec_)\w+) |
     (?P<word>[A-Za-z_][A-Za-z0-9_$]*) |
     (?P<punct>[(),;=])
     """,
-    re.VERBOSE,
+    re.VERBOSE | re.DOTALL,
 )
 _TSQL_STATEMENT_BOUNDARY_KEYWORDS: Final[frozenset[str]] = frozenset({
     "ALTER",
@@ -250,9 +293,9 @@ _TSQL_STATEMENT_BOUNDARY_KEYWORDS: Final[frozenset[str]] = frozenset({
 })
 _TSQL_DECLARE_SCAN_REGEX: Final[re.Pattern[str]] = re.compile(
     rf"""
-    (?P<comment>--[^\r\n]* | /\*(?:[^*]|\*(?!/))*(?:\*/|\Z)) |
-    "(?:""|[^"])*(?:"|\Z) |
-    (?<![A-Za-z0-9_])E'(?:''|\\.|[^'\\])*(?:'|\\?\Z) |
+    (?P<comment>--[^\r\n]* | /\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)) |
+    {_ANSI_DQUOTE_BODY} |
+    (?<![A-Za-z0-9_])E{_ESCAPED_SQUOTE_BODY} |
     (?<![A-Za-z0-9_])N?Q'(?:
         \[[\s\S]*?(?:\]'|\Z) |
         \{{[\s\S]*?(?:\}}'|\Z) |
@@ -260,8 +303,8 @@ _TSQL_DECLARE_SCAN_REGEX: Final[re.Pattern[str]] = re.compile(
         <[\s\S]*?(?:>'|\Z) |
         (?P<q_delimiter>[^\s\[{{(<'])[\s\S]*?(?:(?P=q_delimiter)'|\Z)
     ) |
-    '(?:''|[^'])*(?:'|\Z) |
-    \[(?:\]\]|[^\]])*(?:\]|\Z) |
+    {_ANSI_SQUOTE_BODY} |
+    {_BRACKET_IDENT_BODY} |
     {_DOLLAR_QUOTED_PATTERN} |
     @@\w+ |
     \.[A-Za-z_][A-Za-z0-9_$]* |
@@ -274,23 +317,7 @@ _TSQL_DECLARE_SCAN_REGEX: Final[re.Pattern[str]] = re.compile(
 )
 
 
-_SNOWFLAKE_PARAM_CHARS: Final[frozenset[str]] = frozenset("?%:")
-_SNOWFLAKE_COLON_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
-    ParameterStyle.NAMED_COLON,
-    ParameterStyle.POSITIONAL_COLON,
-})
-_SNOWFLAKE_SKIP_GROUPS: Final[frozenset[str]] = _SKIP_GROUPS | frozenset({
-    "sf_slash_comment",
-    "sf_user_stage",
-    "sf_table_stage",
-    "sf_named_stage",
-    "sf_numeric_dollar",
-    "sf_session_var",
-})
-_SNOWFLAKE_COMMENT_GROUPS: Final[frozenset[str]] = frozenset({"line_comment", "block_comment", "sf_slash_comment"})
-
-
-_OPERAND_START: Final = re.compile(r"\s*(?:'|\$\d|:[A-Za-z_]|%s(?!\w)|%\(\w+\)s|@\w|\?)")
+_OPERAND_START: Final = re.compile(r"(?:'|\$\d|:[A-Za-z_]|%s(?!\w)|%\(\w+\)s|@\w|\?)")
 _PRECEDING_WORD: Final = re.compile(r"([A-Za-z_][A-Za-z0-9_$]*)\s*$")
 _NON_OPERAND_KEYWORDS: Final[frozenset[str]] = frozenset([
     "select",
@@ -354,29 +381,36 @@ _SNOWFLAKE_NON_OPERAND_KEYWORDS: Final[frozenset[str]] = _NON_OPERAND_KEYWORDS |
 })
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class ParameterValidator:
     """Extracts placeholder metadata and dialect compatibility information."""
 
-    __slots__ = ("_cache_hits", "_cache_max_size", "_cache_misses", "_parameter_cache")
+    __slots__ = ("_cache_hits", "_cache_max_size", "_cache_misses", "_last_entry", "_parameter_cache")
 
     def __init__(self, cache_max_size: int = 5000) -> None:
         self._parameter_cache: OrderedDict[tuple[str, str | None], list[ParameterInfo]] = OrderedDict()
         self._cache_max_size = max(cache_max_size, 0)
         self._cache_hits = 0
         self._cache_misses = 0
+        self._last_entry: tuple[tuple[str, str | None], list[ParameterInfo]] | None = None
 
     def set_cache_max_size(self, cache_max_size: int) -> None:
         """Update the maximum cache size for parameter metadata."""
         self._cache_max_size = max(cache_max_size, 0)
+        if self._cache_max_size <= 0:
+            self._last_entry = None
         while len(self._parameter_cache) > self._cache_max_size:
-            self._parameter_cache.popitem(last=False)
+            with suppress(KeyError):
+                self._parameter_cache.popitem(last=False)
+            self._last_entry = None
 
     def clear_cache(self) -> None:
         """Clear cached parameter metadata and reset stats."""
         self._parameter_cache.clear()
         self._cache_hits = 0
         self._cache_misses = 0
+        self._last_entry = None
 
     def cache_stats(self) -> "dict[str, int]":
         """Return cache statistics."""
@@ -394,6 +428,11 @@ class ParameterValidator:
             return self._extract_parameters_uncached(sql, normalized_dialect)
 
         cache_key = (sql, normalized_dialect)
+        last_entry = self._last_entry
+        if last_entry is not None and last_entry[0] == cache_key:
+            self._cache_hits += 1
+            return last_entry[1]
+
         cached_result = self._parameter_cache.get(cache_key)
         if cached_result is not None:
             self._cache_hits += 1
@@ -401,6 +440,7 @@ class ParameterValidator:
                 self._parameter_cache.move_to_end(cache_key)
             except KeyError:
                 return cached_result
+            self._last_entry = (cache_key, cached_result)
             return cached_result
         self._cache_misses += 1
 
@@ -409,6 +449,7 @@ class ParameterValidator:
             with suppress(KeyError):
                 self._parameter_cache.popitem(last=False)
         self._parameter_cache[cache_key] = parameters
+        self._last_entry = (cache_key, parameters)
         return parameters
 
     def _extract_snowflake_parameters(self, sql: str) -> "list[ParameterInfo]":
@@ -417,129 +458,24 @@ class ParameterValidator:
         Comments and whitespace preserve the preceding expression. Operators and SQL
         expression-introducing keywords make the next colon a binding candidate.
         """
-        if not _SNOWFLAKE_PARAM_CHARS.intersection(sql):
+        if "?" not in sql and ":" not in sql and "%" not in sql:
             return []
-        parameters: list[ParameterInfo] = []
-        preceding_operand = False
-        for match in SNOWFLAKE_PARAMETER_REGEX.finditer(sql):
-            lastgroup = match.lastgroup
-            if lastgroup is None or lastgroup in _SNOWFLAKE_COMMENT_GROUPS:
-                continue
-            if lastgroup == "sf_word":
-                preceding_operand = match.group(0).lower() not in _SNOWFLAKE_NON_OPERAND_KEYWORDS
-                continue
-            if lastgroup == "sf_other":
-                other = match.group(0)
-                preceding_operand = other in ")]" or other.isdigit()
-                continue
-            if lastgroup in _SNOWFLAKE_SKIP_GROUPS:
-                preceding_operand = lastgroup != "pg_q_operator"
-                continue
-            entry = _SNOWFLAKE_GROUP_DISPATCH.get(lastgroup)
-            if entry is None:
-                continue
-            style, name_group = entry
-            if preceding_operand and style in _SNOWFLAKE_COLON_STYLES:
-                continue
-            preceding_operand = True
-            name = match.group(name_group) if name_group is not None else None
-            parameters.append(ParameterInfo(name, style, match.start(), len(parameters), match.group(0)))
-        return parameters
+        return _scan_snowflake_parameters(sql, track_colons=":" in sql)
 
     def _extract_parameters_uncached(self, sql: str, normalized_dialect: str | None = None) -> "list[ParameterInfo]":
         if normalized_dialect == _SCANNER_SNOWFLAKE:
             return self._extract_snowflake_parameters(sql)
-        if not _PARAM_CHARS.intersection(sql):
+        if "?" not in sql and ":" not in sql and "$" not in sql and "%" not in sql and "@" not in sql:
             return []
-        regex = _scanner_regex(normalized_dialect)
         skipped_at_positions: frozenset[int] | set[int] = _EMPTY_INT_FROZENSET
         if normalized_dialect == _SCANNER_MYSQL:
             skipped_at_positions = _mysql_variable_assignment_positions(sql)
         elif normalized_dialect == _SCANNER_TSQL:
             skipped_at_positions = _tsql_declared_variable_positions(sql)
-        parameters: list[ParameterInfo] = []
-        for match in _iter_matches(regex, sql, nested_comments=normalized_dialect == _SCANNER_NESTED):
-            lastgroup = match.lastgroup
-            if lastgroup is None:
-                continue
-            entry = _PARAMETER_GROUP_DISPATCH.get(lastgroup)
-            if entry is None:
-                continue
-            style, name_group = entry
-            if (
-                style is ParameterStyle.QMARK
-                and _OPERAND_START.match(sql, match.end())
-                and _follows_operand(sql, match.start())
-            ):
-                continue
-            if style is ParameterStyle.POSITIONAL_COLON and _is_positional_array_slice(sql, match.start()):
-                continue
-            if style is ParameterStyle.NAMED_AT and match.start() in skipped_at_positions:
-                continue
-            name = match.group(name_group) if name_group is not None else None
-            parameters.append(ParameterInfo(name, style, match.start(), len(parameters), match.group(0)))
-        return parameters
+        return _scan_parameters(sql, normalized_dialect, skipped_at_positions)
 
 
 _QMARK_ESCAPE: Final[str] = "??"
-
-
-def _scanner_regex(scanner: str | None) -> "re.Pattern[str]":
-    """Return the compiled grammar for a resolved scanner key."""
-    if scanner == _SCANNER_SNOWFLAKE:
-        return SNOWFLAKE_PARAMETER_REGEX
-    if scanner in {_SCANNER_ANSI, _SCANNER_NESTED}:
-        return ANSI_PARAMETER_REGEX
-    if scanner in {_SCANNER_BRACKET, _SCANNER_TSQL}:
-        return BRACKET_PARAMETER_REGEX
-    if scanner == _SCANNER_MYSQL:
-        return MYSQL_PARAMETER_REGEX
-    return PARAMETER_REGEX
-
-
-def _nested_comment_end(sql: str, start: int) -> int:
-    """Return the index after the block comment that opens at ``start``, honoring nesting.
-
-    Args:
-        sql: SQL text.
-        start: Index of the opening ``/*``.
-
-    Returns:
-        Index just past the matching ``*/`` at depth zero, or ``len(sql)`` when unterminated.
-    """
-    depth = 0
-    index = start
-    length = len(sql)
-    while index < length - 1:
-        pair = sql[index : index + 2]
-        if pair == "/*":
-            depth += 1
-            index += 2
-        elif pair == "*/":
-            depth -= 1
-            index += 2
-            if depth == 0:
-                return index
-        else:
-            index += 1
-    return length
-
-
-def _iter_matches(regex: "re.Pattern[str]", sql: str, *, nested_comments: bool) -> "Iterator[re.Match[str]]":
-    """Yield grammar matches, resuming after the full extent of nested block comments."""
-    if not nested_comments:
-        yield from regex.finditer(sql)
-        return
-    position = 0
-    while True:
-        match = regex.search(sql, position)
-        if match is None:
-            return
-        yield match
-        if match.lastgroup == "block_comment":
-            position = max(match.end(), _nested_comment_end(sql, match.start()))
-        else:
-            position = match.end()
 
 
 def unescape_qmark_operator(
@@ -552,19 +488,16 @@ def unescape_qmark_operator(
     infos = param_info if param_info is not None else []
     if _QMARK_ESCAPE not in sql:
         return sql, infos
-    segments: list[str] = []
-    escape_positions: list[int] = []
-    last_end = 0
     scanner = _resolve_scanner(dialect)
-    regex = _scanner_regex(scanner)
-    for match in _iter_matches(regex, sql, nested_comments=scanner == _SCANNER_NESTED):
-        if match.lastgroup != "pg_q_operator" or match.group(0) != _QMARK_ESCAPE:
-            continue
-        segments.extend((sql[last_end : match.start()], "?"))
-        escape_positions.append(match.start())
-        last_end = match.end()
+    escape_positions = _find_qmark_escape_positions(sql, scanner)
     if not escape_positions:
         return sql, infos
+    segments: list[str] = []
+    last_end = 0
+    for start in escape_positions:
+        segments.append(sql[last_end:start])
+        segments.append("?")
+        last_end = start + 2
     segments.append(sql[last_end:])
     shifted: list[ParameterInfo] = [
         ParameterInfo(
@@ -577,6 +510,681 @@ def unescape_qmark_operator(
         for info in infos
     ]
     return "".join(segments), shifted
+
+
+def _is_ascii_ident_ord(code: i64) -> bool:
+    return (
+        (_ORD_LOWER_A <= code <= _ORD_LOWER_Z)
+        or (_ORD_UPPER_A <= code <= _ORD_UPPER_Z)
+        or (_ORD_ZERO <= code <= _ORD_NINE)
+        or code == _ORD_UNDERSCORE
+    )
+
+
+def _is_sf_word_ord(code: i64) -> bool:
+    return _is_ascii_ident_ord(code) or code == _ORD_DOLLAR
+
+
+def _is_sf_colon_block_prev(code: i64) -> bool:
+    return _is_ascii_ident_ord(code) or code in (_ORD_DOLLAR, _ORD_DQUOTE, _ORD_RBRACKET, _ORD_RPAREN)
+
+
+def _is_word_char_at(sql: str, idx: i64) -> bool:
+    code: i64 = ord(sql[idx])
+    if code < _ORD_ASCII_LIMIT:
+        return _is_ascii_ident_ord(code)
+    return _WORD_RE.match(sql, idx) is not None
+
+
+def _scan_digits_end(sql: str, start: i64, length: i64) -> i64:
+    code: i64 = ord(sql[start])
+    if _ORD_ZERO <= code <= _ORD_NINE:
+        end: i64 = start + 1
+        while end < length:
+            nxt: i64 = ord(sql[end])
+            if _ORD_ZERO <= nxt <= _ORD_NINE:
+                end += 1
+                continue
+            if nxt >= _ORD_ASCII_LIMIT:
+                dm = _DIGITS_RE.match(sql, end)
+                if dm is not None:
+                    return dm.end()
+            break
+        return end
+    if code >= _ORD_ASCII_LIMIT:
+        dm = _DIGITS_RE.match(sql, start)
+        if dm is not None:
+            return dm.end()
+    return start
+
+
+def _scan_word_end(sql: str, start: i64, length: i64) -> i64:
+    code: i64 = ord(sql[start])
+    if code < _ORD_ASCII_LIMIT:
+        if not _is_ascii_ident_ord(code):
+            return start
+        end: i64 = start + 1
+        while end < length:
+            nxt: i64 = ord(sql[end])
+            if nxt < _ORD_ASCII_LIMIT:
+                if _is_ascii_ident_ord(nxt):
+                    end += 1
+                    continue
+                return end
+            wm = _WORD_RE.match(sql, end)
+            return wm.end() if wm is not None else end
+        return end
+    wm = _WORD_RE.match(sql, start)
+    return wm.end() if wm is not None else start
+
+
+def _skip_doubled_quote(sql: str, start: i64, length: i64, quote: str, quote_ord: i64) -> i64:
+    cur: i64 = start + 1
+    while True:
+        q: i64 = sql.find(quote, cur)
+        if q == -1:
+            return length
+        if q + 1 < length and ord(sql[q + 1]) == quote_ord:
+            cur = q + 2
+            continue
+        return q + 1
+
+
+def _skip_escaped_squote(sql: str, start: i64, length: i64) -> i64:
+    q: i64 = sql.find("'", start + 1)
+    if q == -1:
+        return length
+    if sql.find("\\", start + 1, q) == -1 and (q + 1 >= length or ord(sql[q + 1]) != _ORD_SQUOTE):
+        return q + 1
+    match = _ESCAPED_SQUOTE_RE.match(sql, start)
+    return match.end() if match is not None else length
+
+
+def _skip_escaped_dquote(sql: str, start: i64, length: i64) -> i64:
+    q: i64 = sql.find('"', start + 1)
+    if q == -1:
+        return length
+    if sql.find("\\", start + 1, q) == -1 and (q + 1 >= length or ord(sql[q + 1]) != _ORD_DQUOTE):
+        return q + 1
+    match = _ESCAPED_DQUOTE_RE.match(sql, start)
+    return match.end() if match is not None else length
+
+
+_NQ_PREFIX_LEN: Final[i64] = 2
+
+
+def _skip_ansi_squote(sql: str, idx: i64, token_floor: i64, length: i64) -> i64:
+    if idx > token_floor:
+        prev: i64 = ord(sql[idx - 1])
+        if prev in (_ORD_UPPER_E, _ORD_LOWER_E) and (idx == 1 or not _is_ascii_ident_ord(ord(sql[idx - 2]))):
+            return _skip_escaped_squote(sql, idx, length)
+        if prev in (_ORD_UPPER_Q, _ORD_LOWER_Q):
+            is_q = idx == 1 or not _is_ascii_ident_ord(ord(sql[idx - 2]))
+            if not is_q and idx - 1 > token_floor and ord(sql[idx - 2]) in (_ORD_UPPER_N, _ORD_LOWER_N):
+                is_q = idx == _NQ_PREFIX_LEN or not _is_ascii_ident_ord(ord(sql[idx - 3]))
+            if is_q and idx + 1 < length:
+                delim = sql[idx + 1]
+                if delim != "'" and not delim.isspace():
+                    close_marker = _Q_CLOSE_DELIMITERS.get(delim)
+                    if close_marker is None:
+                        close_marker = f"{delim}'"
+                    q_end: i64 = sql.find(close_marker, idx + 2)
+                    return q_end + 2 if q_end != -1 else length
+    return _skip_doubled_quote(sql, idx, length, "'", _ORD_SQUOTE)
+
+
+def _line_comment_end(sql: str, start: i64, length: i64) -> i64:
+    nl: i64 = sql.find("\n", start)
+    cr: i64 = sql.find("\r", start)
+    if nl == -1:
+        return cr if cr != -1 else length
+    if cr == -1 or nl < cr:
+        return nl
+    return cr
+
+
+def _nested_comment_end(sql: str, start: int) -> int:
+    """Return the index after the block comment that opens at ``start``, honoring nesting.
+
+    Args:
+        sql: SQL text.
+        start: Index of the opening ``/*``.
+
+    Returns:
+        Index just past the matching ``*/`` at depth zero, or ``len(sql)`` when unterminated.
+    """
+    depth: i64 = 1
+    index: i64 = start + 2
+    length: i64 = len(sql)
+    while depth > 0:
+        next_close: i64 = sql.find("*/", index)
+        if next_close == -1:
+            return length
+        next_open: i64 = sql.find("/*", index, next_close + 1)
+        if next_open != -1:
+            depth += 1
+            index = next_open + 2
+        else:
+            depth -= 1
+            index = next_close + 2
+    return index
+
+
+def _next_trigger_native(sql: str, pos: i64, length: i64, mask: i64, max_ord: i64) -> i64:
+    idx: i64 = pos
+    while idx < length:
+        code: i64 = ord(sql[idx])
+        if _MASK_MIN_ORD <= code <= max_ord and ((mask >> (code - _MASK_MIN_ORD)) & 1) != 0:
+            return idx
+        idx += 1
+    return -1
+
+
+def _is_qmark_jsonb_operator(sql: str, idx: i64, length: i64) -> bool:
+    cur: i64 = idx + 1
+    while cur < length and sql[cur].isspace():
+        cur += 1
+    if cur >= length:
+        return False
+    first: i64 = ord(sql[cur])
+    if first not in (_ORD_SQUOTE, _ORD_DOLLAR, _ORD_COLON, _ORD_PERCENT, _ORD_AT, _ORD_QMARK):
+        return False
+    return _OPERAND_START.match(sql, cur) is not None and _follows_operand(sql, idx)
+
+
+def _scan_colon_token(sql: str, idx: i64, length: i64, parameters: "list[ParameterInfo]") -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length:
+        if ord(sql[nxt]) == _ORD_COLON:
+            cast_end: i64 = _scan_word_end(sql, nxt + 1, length) if nxt + 1 < length else nxt + 1
+            return cast_end if cast_end > nxt + 1 else nxt
+        if idx == 0 or not _is_ascii_ident_ord(ord(sql[idx - 1])):
+            d_end: i64 = _scan_digits_end(sql, nxt, length)
+            if d_end > nxt:
+                if not _is_positional_array_slice(sql, idx):
+                    parameters.append(
+                        ParameterInfo(
+                            sql[nxt:d_end], ParameterStyle.POSITIONAL_COLON, idx, len(parameters), sql[idx:d_end]
+                        )
+                    )
+                return d_end
+            w_end: i64 = _scan_word_end(sql, nxt, length)
+            if w_end > nxt:
+                parameters.append(
+                    ParameterInfo(sql[nxt:w_end], ParameterStyle.NAMED_COLON, idx, len(parameters), sql[idx:w_end])
+                )
+                return w_end
+    return nxt
+
+
+def _scan_dollar_token(
+    sql: str, idx: i64, length: i64, allow_dollar_quote: bool, parameters: "list[ParameterInfo]"
+) -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length and (idx == 0 or not _is_sf_word_ord(ord(sql[idx - 1]))):
+        c1: i64 = ord(sql[nxt])
+        if allow_dollar_quote and (
+            c1 in (_ORD_DOLLAR, _ORD_UNDERSCORE)
+            or (_ORD_LOWER_A <= c1 <= _ORD_LOWER_Z)
+            or (_ORD_UPPER_A <= c1 <= _ORD_UPPER_Z)
+        ):
+            if c1 == _ORD_DOLLAR:
+                dq_end: i64 = sql.find("$$", nxt + 1)
+                return dq_end + 2 if dq_end != -1 else length
+            tag_match = _DOLLAR_TAG_RE.match(sql, idx)
+            if tag_match is not None:
+                tag = tag_match.group(0)
+                dq_end = sql.find(tag, tag_match.end())
+                return dq_end + len(tag) if dq_end != -1 else length
+        d_end: i64 = _scan_digits_end(sql, nxt, length)
+        if d_end > nxt:
+            parameters.append(
+                ParameterInfo(sql[nxt:d_end], ParameterStyle.NUMERIC, idx, len(parameters), sql[idx:d_end])
+            )
+            return d_end
+        w_end: i64 = _scan_word_end(sql, nxt, length)
+        if w_end > nxt:
+            parameters.append(
+                ParameterInfo(sql[nxt:w_end], ParameterStyle.NAMED_DOLLAR, idx, len(parameters), sql[idx:w_end])
+            )
+            return w_end
+    return nxt
+
+
+def _scan_at_token(
+    sql: str,
+    idx: i64,
+    length: i64,
+    skipped_at_positions: "frozenset[int] | set[int]",
+    parameters: "list[ParameterInfo]",
+) -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length:
+        c1: i64 = ord(sql[nxt])
+        if c1 == _ORD_AT:
+            g_end: i64 = _scan_word_end(sql, nxt + 1, length) if nxt + 1 < length else nxt + 1
+            return g_end if g_end > nxt + 1 else nxt
+        if idx == 0 or not _is_ascii_ident_ord(ord(sql[idx - 1])):
+            w_end: i64 = _scan_word_end(sql, nxt, length)
+            if w_end > nxt and (c1 not in (_ORD_LOWER_S, _ORD_UPPER_S) or sql[nxt : nxt + 8].lower() != "sqlspec_"):
+                if not skipped_at_positions or idx not in skipped_at_positions:
+                    parameters.append(
+                        ParameterInfo(sql[nxt:w_end], ParameterStyle.NAMED_AT, idx, len(parameters), sql[idx:w_end])
+                    )
+                return w_end
+    return nxt
+
+
+def _scan_percent_token(sql: str, idx: i64, length: i64, parameters: "list[ParameterInfo]") -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length:
+        c1: i64 = ord(sql[nxt])
+        if c1 in (_ORD_LOWER_S, _ORD_UPPER_S) and (nxt + 1 >= length or not _is_word_char_at(sql, nxt + 1)):
+            parameters.append(
+                ParameterInfo(None, ParameterStyle.POSITIONAL_PYFORMAT, idx, len(parameters), sql[idx : idx + 2])
+            )
+            return idx + 2
+        if c1 == _ORD_LPAREN:
+            py_match = _PYFORMAT_NAMED_RE.match(sql, nxt)
+            if py_match is not None:
+                p_end: i64 = py_match.end()
+                parameters.append(
+                    ParameterInfo(
+                        py_match.group(1), ParameterStyle.NAMED_PYFORMAT, idx, len(parameters), sql[idx:p_end]
+                    )
+                )
+                return p_end
+    return nxt
+
+
+def _scan_parameters(
+    sql: str, scanner: str | None, skipped_at_positions: "frozenset[int] | set[int]"
+) -> "list[ParameterInfo]":
+    """Scan SQL for parameter placeholders using the dialect's lexical grammar.
+
+    Uses an unboxed ``i64`` bitmask loop when compiled with mypyc and a single-class
+    regex bitmap scan when interpreted so both execution modes avoid unanchored
+    multi-branch regex backtracking.
+    """
+    is_mysql = scanner == _SCANNER_MYSQL
+    is_bracket = scanner in {_SCANNER_BRACKET, _SCANNER_TSQL}
+    ansi_quotes = scanner in {_SCANNER_ANSI, _SCANNER_NESTED, _SCANNER_BRACKET, _SCANNER_TSQL}
+    nested_comments = scanner == _SCANNER_NESTED
+    allow_dollar_quote = not is_mysql
+
+    if is_mysql:
+        trigger = _TRIGGER_MYSQL
+        mask: i64 = _MASK_MYSQL
+        max_ord: i64 = _MASK_MYSQL_MAX_ORD
+    elif is_bracket:
+        trigger = _TRIGGER_BRACKET
+        mask = _MASK_BRACKET
+        max_ord = _MASK_BRACKET_MAX_ORD
+    else:
+        trigger = _TRIGGER_DEFAULT
+        mask = _MASK_DEFAULT
+        max_ord = _MASK_DEFAULT_MAX_ORD
+
+    use_native = _USE_NATIVE_SCAN
+    search = trigger.search
+    parameters: list[ParameterInfo] = []
+    length: i64 = len(sql)
+    pos: i64 = 0
+
+    while pos < length:
+        if use_native:
+            idx: i64 = _next_trigger_native(sql, pos, length, mask, max_ord)
+            if idx == -1:
+                return parameters
+        else:
+            match = search(sql, pos)
+            if match is None:
+                return parameters
+            idx = match.start()
+
+        code: i64 = ord(sql[idx])
+        if code == _ORD_SQUOTE:
+            pos = _skip_ansi_squote(sql, idx, pos, length) if ansi_quotes else _skip_escaped_squote(sql, idx, length)
+        elif code == _ORD_DQUOTE:
+            pos = (
+                _skip_doubled_quote(sql, idx, length, '"', _ORD_DQUOTE)
+                if ansi_quotes
+                else _skip_escaped_dquote(sql, idx, length)
+            )
+        elif code == _ORD_LBRACKET:
+            pos = _skip_doubled_quote(sql, idx, length, "]", _ORD_RBRACKET)
+        elif code == _ORD_BACKTICK:
+            pos = _skip_doubled_quote(sql, idx, length, "`", _ORD_BACKTICK)
+        elif code == _ORD_DASH:
+            pos = (
+                _line_comment_end(sql, idx + 2, length)
+                if idx + 1 < length and ord(sql[idx + 1]) == _ORD_DASH
+                else idx + 1
+            )
+        elif code == _ORD_HASH:
+            pos = _line_comment_end(sql, idx + 1, length)
+        elif code == _ORD_SLASH:
+            if idx + 1 < length and ord(sql[idx + 1]) == _ORD_STAR:
+                if nested_comments:
+                    pos = _nested_comment_end(sql, idx)
+                else:
+                    end_comment: i64 = sql.find("*/", idx + 2)
+                    pos = end_comment + 2 if end_comment != -1 else length
+            else:
+                pos = idx + 1
+        elif code == _ORD_QMARK:
+            if idx + 1 < length and ord(sql[idx + 1]) in (_ORD_QMARK, _ORD_PIPE, _ORD_AMP):
+                pos = idx + 2
+            else:
+                if not _is_qmark_jsonb_operator(sql, idx, length):
+                    parameters.append(ParameterInfo(None, ParameterStyle.QMARK, idx, len(parameters), "?"))
+                pos = idx + 1
+        elif code == _ORD_COLON:
+            pos = _scan_colon_token(sql, idx, length, parameters)
+        elif code == _ORD_DOLLAR:
+            pos = _scan_dollar_token(sql, idx, length, allow_dollar_quote, parameters)
+        elif code == _ORD_AT:
+            pos = _scan_at_token(sql, idx, length, skipped_at_positions, parameters)
+        elif code == _ORD_PERCENT:
+            pos = _scan_percent_token(sql, idx, length, parameters)
+        else:
+            pos = idx + 1
+    return parameters
+
+
+def _sf_preceding_is_operand(
+    sql: str, colon_pos: i64, comment_ends: "dict[int, int]", operand_ends: "set[int]"
+) -> bool:
+    cur: i64 = colon_pos
+    while cur > 0:
+        while cur > 0 and sql[cur - 1].isspace():
+            cur -= 1
+        comment_start = comment_ends.get(cur)
+        if comment_start is not None:
+            cur = comment_start
+            continue
+        break
+    if cur == 0:
+        return False
+    if cur in operand_ends:
+        return True
+    prev_ch = sql[cur - 1]
+    prev_ord: i64 = ord(prev_ch)
+    if prev_ord in (_ORD_RPAREN, _ORD_RBRACKET):
+        return True
+    if _is_sf_word_ord(prev_ord):
+        w_start: i64 = cur - 1
+        while w_start > 0 and _is_sf_word_ord(ord(sql[w_start - 1])):
+            w_start -= 1
+        while w_start < cur:
+            lead: i64 = ord(sql[w_start])
+            if _ORD_ZERO <= lead <= _ORD_NINE or lead == _ORD_DOLLAR:
+                w_start += 1
+                continue
+            break
+        if w_start == cur:
+            return _ORD_ZERO <= prev_ord <= _ORD_NINE
+        return sql[w_start:cur].lower() not in _SNOWFLAKE_NON_OPERAND_KEYWORDS
+    return prev_ch.isdigit()
+
+
+def _scan_sf_dollar_token(sql: str, idx: i64, length: i64, track_colons: bool, operand_ends: "set[int]") -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length:
+        c1: i64 = ord(sql[nxt])
+        if c1 == _ORD_DOLLAR:
+            dq_end: i64 = sql.find("$$", nxt + 1)
+            pos: i64 = dq_end + 2 if dq_end != -1 else length
+            if track_colons:
+                operand_ends.add(pos)
+            return pos
+        d_end: i64 = _scan_digits_end(sql, nxt, length)
+        if d_end > nxt:
+            if track_colons:
+                operand_ends.add(d_end)
+            return d_end
+        if (_ORD_LOWER_A <= c1 <= _ORD_LOWER_Z) or (_ORD_UPPER_A <= c1 <= _ORD_UPPER_Z) or c1 == _ORD_UNDERSCORE:
+            pos = _scan_word_end(sql, nxt, length)
+            if track_colons:
+                operand_ends.add(pos)
+            return pos
+    return nxt
+
+
+def _scan_sf_at_token(sql: str, idx: i64, length: i64, track_colons: bool, operand_ends: "set[int]") -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length:
+        c1: i64 = ord(sql[nxt])
+        if c1 == _ORD_AT:
+            g_end: i64 = _scan_word_end(sql, nxt + 1, length) if nxt + 1 < length else nxt + 1
+            if g_end > nxt + 1:
+                if track_colons:
+                    operand_ends.add(g_end)
+                return g_end
+        elif c1 == _ORD_TILDE:
+            pos: i64 = idx + 2
+            if track_colons:
+                operand_ends.add(pos)
+            return pos
+        else:
+            stage_match = _SF_TABLE_STAGE_RE.match(sql, idx)
+            if stage_match is None:
+                stage_match = _SF_NAMED_STAGE_RE.match(sql, idx)
+            if stage_match is not None:
+                pos = stage_match.end()
+                if track_colons:
+                    operand_ends.add(pos)
+                return pos
+    return nxt
+
+
+def _scan_sf_colon_token(
+    sql: str,
+    idx: i64,
+    length: i64,
+    track_colons: bool,
+    comment_ends: "dict[int, int]",
+    operand_ends: "set[int]",
+    parameters: "list[ParameterInfo]",
+) -> i64:
+    nxt: i64 = idx + 1
+    if nxt < length:
+        if ord(sql[nxt]) == _ORD_COLON:
+            cast_end: i64 = _scan_word_end(sql, nxt + 1, length) if nxt + 1 < length else nxt + 1
+            if cast_end > nxt + 1:
+                if track_colons:
+                    operand_ends.add(cast_end)
+                return cast_end
+            return nxt
+        if idx == 0 or not _is_sf_colon_block_prev(ord(sql[idx - 1])):
+            d_end: i64 = _scan_digits_end(sql, nxt, length)
+            if d_end > nxt:
+                if not _sf_preceding_is_operand(sql, idx, comment_ends, operand_ends):
+                    parameters.append(
+                        ParameterInfo(
+                            sql[nxt:d_end], ParameterStyle.POSITIONAL_COLON, idx, len(parameters), sql[idx:d_end]
+                        )
+                    )
+                operand_ends.add(d_end)
+                return d_end
+            w_end: i64 = _scan_word_end(sql, nxt, length)
+            if w_end > nxt:
+                if not _sf_preceding_is_operand(sql, idx, comment_ends, operand_ends):
+                    parameters.append(
+                        ParameterInfo(sql[nxt:w_end], ParameterStyle.NAMED_COLON, idx, len(parameters), sql[idx:w_end])
+                    )
+                operand_ends.add(w_end)
+                return w_end
+    return nxt
+
+
+def _scan_snowflake_parameters(sql: str, *, track_colons: bool) -> "list[ParameterInfo]":
+    """Scan Snowflake SQL, resolving colon binds without tokenizing unrelated words."""
+    use_native = _USE_NATIVE_SCAN
+    search = _TRIGGER_DEFAULT.search
+    parameters: list[ParameterInfo] = []
+    comment_ends: dict[int, int] = {}
+    operand_ends: set[int] = set()
+    length: i64 = len(sql)
+    pos: i64 = 0
+
+    while pos < length:
+        if use_native:
+            idx: i64 = _next_trigger_native(sql, pos, length, _MASK_DEFAULT, _MASK_DEFAULT_MAX_ORD)
+            if idx == -1:
+                return parameters
+        else:
+            match = search(sql, pos)
+            if match is None:
+                return parameters
+            idx = match.start()
+
+        code: i64 = ord(sql[idx])
+        if code == _ORD_SQUOTE:
+            pos = _skip_escaped_squote(sql, idx, length)
+            if track_colons:
+                operand_ends.add(pos)
+        elif code == _ORD_DQUOTE:
+            pos = _skip_escaped_dquote(sql, idx, length)
+            if track_colons:
+                operand_ends.add(pos)
+        elif code == _ORD_DASH:
+            if idx + 1 < length and ord(sql[idx + 1]) == _ORD_DASH:
+                pos = _line_comment_end(sql, idx + 2, length)
+                if track_colons:
+                    comment_ends[pos] = idx
+            else:
+                pos = idx + 1
+        elif code == _ORD_SLASH:
+            if idx + 1 < length and ord(sql[idx + 1]) == _ORD_STAR:
+                end_comment: i64 = sql.find("*/", idx + 2)
+                pos = end_comment + 2 if end_comment != -1 else length
+                if track_colons:
+                    comment_ends[pos] = idx
+            elif idx + 1 < length and ord(sql[idx + 1]) == _ORD_SLASH and (idx == 0 or ord(sql[idx - 1]) != _ORD_COLON):
+                pos = _line_comment_end(sql, idx + 2, length)
+                if track_colons:
+                    comment_ends[pos] = idx
+            else:
+                pos = idx + 1
+        elif code == _ORD_DOLLAR:
+            pos = _scan_sf_dollar_token(sql, idx, length, track_colons, operand_ends)
+        elif code == _ORD_AT:
+            pos = _scan_sf_at_token(sql, idx, length, track_colons, operand_ends)
+        elif code == _ORD_QMARK:
+            if idx + 1 < length and ord(sql[idx + 1]) == _ORD_QMARK:
+                pos = idx + 2
+            else:
+                parameters.append(ParameterInfo(None, ParameterStyle.QMARK, idx, len(parameters), "?"))
+                pos = idx + 1
+                if track_colons:
+                    operand_ends.add(pos)
+        elif code == _ORD_PERCENT:
+            pos = _scan_percent_token(sql, idx, length, parameters)
+            if track_colons and pos > idx + 1:
+                operand_ends.add(pos)
+        elif code == _ORD_COLON:
+            pos = _scan_sf_colon_token(sql, idx, length, track_colons, comment_ends, operand_ends, parameters)
+        else:
+            pos = idx + 1
+    return parameters
+
+
+def _find_qmark_escape_positions(sql: str, scanner: str | None) -> "list[int]":
+    """Return start indices of ``??`` tokens outside string literals and comments."""
+    is_snowflake = scanner == _SCANNER_SNOWFLAKE
+    is_mysql = scanner == _SCANNER_MYSQL
+    is_bracket = scanner in {_SCANNER_BRACKET, _SCANNER_TSQL}
+    ansi_quotes = scanner in {_SCANNER_ANSI, _SCANNER_NESTED, _SCANNER_BRACKET, _SCANNER_TSQL}
+    nested_comments = scanner == _SCANNER_NESTED
+    allow_dollar_quote = not is_mysql
+
+    if is_mysql:
+        trigger = _TRIGGER_MYSQL
+        mask: i64 = _MASK_MYSQL
+        max_ord: i64 = _MASK_MYSQL_MAX_ORD
+    elif is_bracket:
+        trigger = _TRIGGER_BRACKET
+        mask = _MASK_BRACKET
+        max_ord = _MASK_BRACKET_MAX_ORD
+    else:
+        trigger = _TRIGGER_DEFAULT
+        mask = _MASK_DEFAULT
+        max_ord = _MASK_DEFAULT_MAX_ORD
+
+    use_native = _USE_NATIVE_SCAN
+    search = trigger.search
+    positions: list[int] = []
+    length: i64 = len(sql)
+    pos: i64 = 0
+
+    while pos < length:
+        if use_native:
+            idx: i64 = _next_trigger_native(sql, pos, length, mask, max_ord)
+            if idx == -1:
+                return positions
+        else:
+            match = search(sql, pos)
+            if match is None:
+                return positions
+            idx = match.start()
+
+        code: i64 = ord(sql[idx])
+        if code == _ORD_SQUOTE:
+            pos = _skip_ansi_squote(sql, idx, pos, length) if ansi_quotes else _skip_escaped_squote(sql, idx, length)
+        elif code == _ORD_DQUOTE:
+            pos = (
+                _skip_doubled_quote(sql, idx, length, '"', _ORD_DQUOTE)
+                if ansi_quotes
+                else _skip_escaped_dquote(sql, idx, length)
+            )
+        elif code == _ORD_LBRACKET:
+            pos = _skip_doubled_quote(sql, idx, length, "]", _ORD_RBRACKET)
+        elif code == _ORD_BACKTICK:
+            pos = _skip_doubled_quote(sql, idx, length, "`", _ORD_BACKTICK)
+        elif code == _ORD_DASH and idx + 1 < length and ord(sql[idx + 1]) == _ORD_DASH:
+            pos = _line_comment_end(sql, idx + 2, length)
+        elif code == _ORD_HASH:
+            pos = _line_comment_end(sql, idx + 1, length)
+        elif code == _ORD_SLASH and idx + 1 < length:
+            c1: i64 = ord(sql[idx + 1])
+            if c1 == _ORD_STAR:
+                if nested_comments:
+                    pos = _nested_comment_end(sql, idx)
+                else:
+                    end_comment: i64 = sql.find("*/", idx + 2)
+                    pos = end_comment + 2 if end_comment != -1 else length
+            elif is_snowflake and c1 == _ORD_SLASH and (idx == 0 or ord(sql[idx - 1]) != _ORD_COLON):
+                pos = _line_comment_end(sql, idx + 2, length)
+            else:
+                pos = idx + 1
+        elif code == _ORD_DOLLAR and allow_dollar_quote and idx + 1 < length:
+            if is_snowflake:
+                if ord(sql[idx + 1]) == _ORD_DOLLAR:
+                    dq_end: i64 = sql.find("$$", idx + 2)
+                    pos = dq_end + 2 if dq_end != -1 else length
+                else:
+                    pos = idx + 1
+            elif idx == 0 or not _is_sf_word_ord(ord(sql[idx - 1])):
+                tag_match = _DOLLAR_TAG_RE.match(sql, idx)
+                if tag_match is not None:
+                    tag = tag_match.group(0)
+                    dq_end = sql.find(tag, tag_match.end())
+                    pos = dq_end + len(tag) if dq_end != -1 else length
+                else:
+                    pos = idx + 1
+            else:
+                pos = idx + 1
+        elif code == _ORD_QMARK and idx + 1 < length and ord(sql[idx + 1]) == _ORD_QMARK:
+            positions.append(idx)
+            pos = idx + 2
+        elif (
+            code == _ORD_QMARK and not is_snowflake and idx + 1 < length and ord(sql[idx + 1]) in (_ORD_PIPE, _ORD_AMP)
+        ):
+            pos = idx + 2
+        else:
+            pos = idx + 1
+    return positions
 
 
 def _follows_operand(sql: str, start: int) -> bool:
@@ -634,7 +1242,7 @@ def _is_positional_array_slice(sql: str, colon_pos: int) -> bool:
 
 
 def _mysql_variable_assignment_positions(sql: str) -> "frozenset[int] | set[int]":
-    if "@" not in sql or "=" not in sql:
+    if "@" not in sql or (":=" not in sql and ("=" not in sql or _MYSQL_SET_WORD_RE.search(sql) is None)):
         return _EMPTY_INT_FROZENSET
     lhs_positions: set[int] = set()
     stmt_keyword: str | None = None
@@ -707,7 +1315,7 @@ def _tsql_declared_variable_positions(sql: str) -> "frozenset[int] | set[int]":
     Returns:
         Offsets of ``@var`` occurrences belonging to declared local variables.
     """
-    if "@" not in sql or "declare" not in sql.lower():
+    if "@" not in sql or ("DECLARE" not in sql and "declare" not in sql and _TSQL_DECLARE_WORD_RE.search(sql) is None):
         return _EMPTY_INT_FROZENSET
     declared_vars: set[str] = set()
     skip_positions: set[int] = set()
@@ -767,13 +1375,6 @@ def _tsql_declared_variable_positions(sql: str) -> "frozenset[int] | set[int]":
     return skip_positions
 
 
-def _normalize_dialect(dialect: str | None) -> str | None:
-    """Normalize an optional dialect identifier for lexical selection and caching."""
-    if dialect is None:
-        return None
-    return dialect.strip().lower() or None
-
-
 def _resolve_scanner(dialect: str | None) -> str | None:
     """Select the lexical grammar for a dialect.
 
@@ -783,19 +1384,12 @@ def _resolve_scanner(dialect: str | None) -> str | None:
     ``#`` comments and backtick identifiers. Unknown dialects keep the
     permissive default grammar.
     """
-    normalized = _normalize_dialect(dialect)
-    if normalized is None:
+    if dialect is None:
         return None
-    if normalized == _SCANNER_SNOWFLAKE:
-        return _SCANNER_SNOWFLAKE
-    if normalized in _NESTED_COMMENT_DIALECTS:
-        return _SCANNER_NESTED
-    if normalized in _TSQL_STRING_DIALECTS:
-        return _SCANNER_TSQL
-    if normalized in _BRACKET_STRING_DIALECTS:
-        return _SCANNER_BRACKET
-    if normalized in _ANSI_STRING_DIALECTS:
-        return _SCANNER_ANSI
-    if normalized in _BACKSLASH_STRING_DIALECTS:
-        return _SCANNER_MYSQL
-    return None
+    scanner = _DIALECT_SCANNER_MAP.get(dialect)
+    if scanner is not None:
+        return scanner
+    normalized = dialect.strip().lower()
+    if not normalized:
+        return None
+    return _DIALECT_SCANNER_MAP.get(normalized)

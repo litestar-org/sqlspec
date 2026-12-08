@@ -4,6 +4,8 @@ import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
+from mypy_extensions import mypyc_attr, trait
+
 from sqlspec.adapters.sqlanywhere.core import (
     escape_sql_literal,
     format_identifier,
@@ -23,6 +25,8 @@ __all__ = ("SqlanywhereMigrationTrackerMixin", "SqlanywhereSyncMigrationTracker"
 logger = get_logger("sqlspec.migrations.sqlanywhere")
 
 
+@trait
+@mypyc_attr(allow_interpreted_subclasses=True)
 class SqlanywhereMigrationTrackerMixin:
     """SAP SQL Anywhere-specific migration table DDL and schema maintenance."""
 
@@ -89,8 +93,13 @@ class SqlanywhereMigrationTrackerMixin:
         )
 
 
-class SqlanywhereSyncMigrationTracker(SqlanywhereMigrationTrackerMixin, SyncMigrationTracker):
+@mypyc_attr(allow_interpreted_subclasses=True)
+class SqlanywhereSyncMigrationTracker(SyncMigrationTracker, SqlanywhereMigrationTrackerMixin):
     """Sync migration tracker using SAP SQL Anywhere DDL."""
+
+    def _tracking_table_ddl(self) -> CreateTable:
+        """Delegate tracking-table DDL construction to the SQL Anywhere trait."""
+        return SqlanywhereMigrationTrackerMixin._tracking_table_ddl(self)
 
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the migration tracking table if it does not exist."""

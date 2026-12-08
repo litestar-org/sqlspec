@@ -4,6 +4,8 @@ import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
+from mypy_extensions import mypyc_attr, trait
+
 from sqlspec.adapters.sybase.core import (
     escape_sql_literal,
     format_identifier,
@@ -23,6 +25,8 @@ __all__ = ("SybaseMigrationTrackerMixin", "SybaseSyncMigrationTracker")
 logger = get_logger("sqlspec.migrations.sybase")
 
 
+@trait
+@mypyc_attr(allow_interpreted_subclasses=True)
 class SybaseMigrationTrackerMixin:
     """Sybase ASE-specific migration table DDL and schema maintenance."""
 
@@ -89,8 +93,13 @@ class SybaseMigrationTrackerMixin:
         return f"ALTER TABLE {format_identifier(self.version_table)} ADD {quote_bracket_identifier(column_def.name)} {column_def.dtype}{default_clause}{nullable_clause};"
 
 
-class SybaseSyncMigrationTracker(SybaseMigrationTrackerMixin, SyncMigrationTracker):
+@mypyc_attr(allow_interpreted_subclasses=True)
+class SybaseSyncMigrationTracker(SyncMigrationTracker, SybaseMigrationTrackerMixin):
     """Sybase ASE sync migration tracker."""
+
+    def _tracking_table_ddl(self) -> CreateTable:
+        """Delegate tracking-table DDL construction to the Sybase ASE trait."""
+        return SybaseMigrationTrackerMixin._tracking_table_ddl(self)
 
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the migration tracking table if it does not exist."""

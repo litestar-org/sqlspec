@@ -320,19 +320,21 @@ jobs:
             pip install --no-build-isolation --no-deps "{package}" &&
             pip install --require-hashes -r "{project}/.build-requirements/pgo.txt" &&
             PYTHONSAFEPATH=1 python "{project}/tools/scripts/pgo_training.py" --strict &&
+            test -n "$(find "$PGO_DIR" -name '*.gcda' -print -quit)" &&
             pip uninstall -y sqlspec &&
             rm -rf "$BUILD_DIR/build" "$BUILD_DIR/tmp"
 
           CIBW_ENVIRONMENT_LINUX: >-
             HATCH_BUILD_HOOKS_ENABLE=1
             HATCH_MYPYC_BUILD_DIR=/tmp/sqlspec-mypyc-build
-            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -flto=auto -fprofile-use=/tmp/sqlspec-pgo -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch"
+            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -flto=auto -fprofile-use=/tmp/sqlspec-pgo -fprofile-partial-training -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch"
             LDFLAGS="-Wl,-Bsymbolic-functions -flto=auto"
 
-          # macOS + Windows: plain mypyc, no PGO. macOS PGO needs filter
-          # deps absent from BEFORE_BUILD; MSVC PGO isn't validated.
+          # macOS (Clang): mypyc with ThinLTO, no PGO; Windows (MSVC): plain mypyc.
           CIBW_ENVIRONMENT_MACOS: >-
             HATCH_BUILD_HOOKS_ENABLE=1
+            CFLAGS="-DNDEBUG -flto=thin"
+            LDFLAGS="-flto=thin"
 
           CIBW_ENVIRONMENT_WINDOWS: >-
             HATCH_BUILD_HOOKS_ENABLE=1

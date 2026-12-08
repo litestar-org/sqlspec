@@ -1,10 +1,10 @@
 """Parameter style conversion utilities."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from enum import Enum
 from math import isfinite
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -12,7 +12,6 @@ from sqlglot import exp
 from sqlspec.core.parameters._types import (
     _EXPANDING_POSITIONAL_STYLES,
     _NAMED_STYLES,
-    _POSITIONAL_STYLES,
     ConvertedParameters,
     NamedParameterOutput,
     ParameterInfo,
@@ -83,6 +82,10 @@ _GOOGLESQL_LITERAL_DIALECTS: Final[frozenset[str]] = frozenset({"spanner", "bigq
 _GOOGLESQL_ESCAPES: Final[dict[str, str]] = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 _ORDERED_PARAM_INFO_MIN_SIZE = 2
+_PLACEHOLDER_CACHE_SIZE: Final[int] = 256
+_NUMERIC_PLACEHOLDERS: Final[tuple[str, ...]] = tuple(f"${i}" for i in range(1, _PLACEHOLDER_CACHE_SIZE + 1))
+_POS_COLON_PLACEHOLDERS: Final[tuple[str, ...]] = tuple(f":{i}" for i in range(1, _PLACEHOLDER_CACHE_SIZE + 1))
+_INDEX_NAMES: Final[tuple[str, ...]] = tuple(str(i) for i in range(1, _PLACEHOLDER_CACHE_SIZE + 1))
 _OCCURRENCE_KEYED_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
     ParameterStyle.QMARK,
     ParameterStyle.POSITIONAL_PYFORMAT,
@@ -108,21 +111,10 @@ def _googlesql_string_literal(text: str) -> str:
 class ParameterConverter:
     """Parameter style conversion helper."""
 
-    __slots__ = ("_overrides_public_conversion", "_placeholder_generators", "validator")
+    __slots__ = ("_overrides_public_conversion", "validator")
 
     def __init__(self, validator: "ParameterValidator | None" = None) -> None:
         self.validator = validator or ParameterValidator()
-
-        self._placeholder_generators: dict[ParameterStyle, Callable[[Any], str]] = {
-            ParameterStyle.QMARK: _placeholder_qmark,
-            ParameterStyle.NUMERIC: _placeholder_numeric,
-            ParameterStyle.NAMED_COLON: _placeholder_named_colon,
-            ParameterStyle.POSITIONAL_COLON: _placeholder_positional_colon,
-            ParameterStyle.NAMED_AT: _placeholder_named_at,
-            ParameterStyle.NAMED_DOLLAR: _placeholder_named_dollar,
-            ParameterStyle.NAMED_PYFORMAT: _placeholder_named_pyformat,
-            ParameterStyle.POSITIONAL_PYFORMAT: _placeholder_positional_pyformat,
-        }
         converter_type = type(self)
         self._overrides_public_conversion = (
             converter_type.convert_placeholder_style is not ParameterConverter.convert_placeholder_style
@@ -197,49 +189,107 @@ class ParameterConverter:
         Returns the rendered SQL and the converted parameter metadata (empty unless
         ``collect_metadata`` is true).
         """
-        generator = self._placeholder_generators.get(target_style)
-        if generator is None:
-            msg = f"Unsupported target parameter style: {target_style}"
-            raise ValueError(msg)
-
-        if precomputed_plan is not None:
-            ordered_params, unique_params = precomputed_plan
-        else:
-            ordered_params, unique_params = self._build_conversion_plan(param_info, target_style)
-
-        is_positional_style = _is_positional_style(target_style)
-        explicit_indexes = _uses_explicit_indexes(param_info)
-        target_is_indexed = target_style in _INDEX_STYLES
         segments: list[str] = []
         last_end = 0
         converted_param_info: list[ParameterInfo] = []
         delta = 0
-        names_by_key = {} if is_positional_style else _named_parameter_names(param_info)
 
-        for param in ordered_params:
-            if is_positional_style:
-                explicit_index = _explicit_index(param) if explicit_indexes and target_is_indexed else -1
-                converted_index = explicit_index if explicit_index >= 0 else unique_params[_parameter_lookup_key(param)]
-                new_placeholder = generator(converted_index)
-                name = str(converted_index + 1) if target_is_indexed else None
+        if target_style is ParameterStyle.QMARK or target_style is ParameterStyle.POSITIONAL_PYFORMAT:
+            ordered_params = (
+                precomputed_plan[0] if precomputed_plan is not None else _ordered_parameter_info(param_info)
+            )
+            const_placeholder = "?" if target_style is ParameterStyle.QMARK else "%s"
+            const_len = len(const_placeholder)
+            for param in ordered_params:
+                segments.append(sql[last_end : param.position])
+                segments.append(const_placeholder)
+                old_len = len(param.placeholder_text)
+                last_end = param.position + old_len
+                if collect_metadata:
+                    converted_param_info.append(
+                        ParameterInfo(
+                            name=None,
+                            style=target_style,
+                            position=param.position + delta,
+                            ordinal=param.ordinal,
+                            placeholder_text=const_placeholder,
+                        )
+                    )
+                    delta += const_len - old_len
+            segments.append(sql[last_end:])
+            return "".join(segments), converted_param_info
+
+        if target_style is ParameterStyle.NUMERIC or target_style is ParameterStyle.POSITIONAL_COLON:
+            if precomputed_plan is not None:
+                ordered_params, unique_params = precomputed_plan
             else:
-                name = names_by_key[_parameter_lookup_key(param)]
-                new_placeholder = generator(name)
+                ordered_params, unique_params = self._build_conversion_plan(param_info, target_style)
+            explicit_indexes = _uses_explicit_indexes(param_info)
+            is_numeric = target_style is ParameterStyle.NUMERIC
+            placeholder_table = _NUMERIC_PLACEHOLDERS if is_numeric else _POS_COLON_PLACEHOLDERS
+            prefix = "$" if is_numeric else ":"
+            for param in ordered_params:
+                explicit_index = _explicit_index(param) if explicit_indexes else -1
+                converted_index = explicit_index if explicit_index >= 0 else unique_params[_parameter_lookup_key(param)]
+                if 0 <= converted_index < _PLACEHOLDER_CACHE_SIZE:
+                    new_placeholder = placeholder_table[converted_index]
+                    name: str | None = _INDEX_NAMES[converted_index]
+                else:
+                    index_str = str(converted_index + 1)
+                    new_placeholder = f"{prefix}{index_str}"
+                    name = index_str
+                segments.append(sql[last_end : param.position])
+                segments.append(new_placeholder)
+                old_len = len(param.placeholder_text)
+                last_end = param.position + old_len
+                if collect_metadata:
+                    converted_param_info.append(
+                        ParameterInfo(
+                            name=name,
+                            style=target_style,
+                            position=param.position + delta,
+                            ordinal=param.ordinal,
+                            placeholder_text=new_placeholder,
+                        )
+                    )
+                    delta += len(new_placeholder) - old_len
+            segments.append(sql[last_end:])
+            return "".join(segments), converted_param_info
 
-            segments.extend((sql[last_end : param.position], new_placeholder))
-            last_end = param.position + len(param.placeholder_text)
+        if target_style not in _NAMED_STYLES:
+            msg = f"Unsupported target parameter style: {target_style}"
+            raise ValueError(msg)
 
+        ordered_params = precomputed_plan[0] if precomputed_plan is not None else _ordered_parameter_info(param_info)
+        names_by_key = _named_parameter_names(param_info)
+        for param in ordered_params:
+            named_key = names_by_key[_parameter_lookup_key(param)]
+            if target_style is ParameterStyle.NAMED_COLON:
+                new_placeholder = f":{named_key}"
+            elif target_style is ParameterStyle.NAMED_AT:
+                new_placeholder = f"@{named_key}"
+            elif target_style is ParameterStyle.NAMED_DOLLAR:
+                new_placeholder = f"${named_key}"
+            elif target_style is ParameterStyle.NAMED_PYFORMAT:
+                new_placeholder = f"%({named_key})s"
+            else:
+                msg = f"Unsupported target parameter style: {target_style}"
+                raise ValueError(msg)
+            segments.append(sql[last_end : param.position])
+            segments.append(new_placeholder)
+            old_len = len(param.placeholder_text)
+            last_end = param.position + old_len
             if collect_metadata:
                 converted_param_info.append(
                     ParameterInfo(
-                        name=name,
+                        name=named_key,
                         style=target_style,
                         position=param.position + delta,
                         ordinal=param.ordinal,
                         placeholder_text=new_placeholder,
                     )
                 )
-                delta += len(new_placeholder) - len(param.placeholder_text)
+                delta += len(new_placeholder) - old_len
 
         segments.append(sql[last_end:])
         return "".join(segments), converted_param_info
@@ -328,44 +378,54 @@ class ParameterConverter:
         )
 
     def _convert_sequence_to_dict(
-        self, parameters: "ParameterSequence", param_info: "list[ParameterInfo]"
+        self,
+        parameters: "ParameterSequence",
+        param_info: "list[ParameterInfo]",
+        names_by_key: "dict[str, str] | None" = None,
     ) -> "NamedParameterOutput":
-        param_dict: dict[str, Any] = {}
         explicit_indexes = _uses_explicit_indexes(param_info)
+        param_len = len(parameters)
         if explicit_indexes:
-            _validate_explicit_index_count(param_info, len(parameters))
-        expected = len({_parameter_lookup_key(param) for param in param_info})
-        if len(parameters) != expected:
-            msg = f"Parameter count mismatch: {len(parameters)} parameters provided but {expected} placeholders referenced."
-            raise SQLSpecError(msg)
+            _validate_explicit_index_count(param_info, param_len)
         slots: dict[str, int] = {}
-        names_by_key = _named_parameter_names(param_info)
+        lookup_keys: list[str] = []
         for param in param_info:
+            lookup_key = _parameter_lookup_key(param)
+            lookup_keys.append(lookup_key)
+            if lookup_key not in slots:
+                slots[lookup_key] = len(slots)
+        expected = len(slots)
+        if param_len != expected:
+            msg = f"Parameter count mismatch: {param_len} parameters provided but {expected} placeholders referenced."
+            raise SQLSpecError(msg)
+        resolved_names = names_by_key if names_by_key is not None else _named_parameter_names(param_info)
+        param_dict: dict[str, Any] = {}
+        for param, lookup_key in zip(param_info, lookup_keys, strict=True):
             explicit_index = _explicit_index(param) if explicit_indexes else -1
-            if explicit_index >= 0:
-                source_index = explicit_index
-            else:
-                lookup_key = _parameter_lookup_key(param)
-                if lookup_key not in slots:
-                    slots[lookup_key] = len(slots)
-                source_index = slots[lookup_key]
-            if source_index < len(parameters):
-                name = names_by_key[_parameter_lookup_key(param)]
+            source_index = explicit_index if explicit_index >= 0 else slots[lookup_key]
+            if source_index < param_len:
+                name = resolved_names[lookup_key]
                 if name not in param_dict:
                     param_dict[name] = parameters[source_index]
         return param_dict
 
     def _align_mapping_for_named_style(
-        self, parameters: "Mapping[str, Any]", param_info: "list[ParameterInfo]", strict_named_parameters: bool = True
+        self,
+        parameters: "Mapping[str, Any]",
+        param_info: "list[ParameterInfo]",
+        strict_named_parameters: bool = True,
+        *,
+        names_by_key: "dict[str, str] | None" = None,
+        expected_names: "set[str] | None" = None,
     ) -> "NamedParameterOutput":
         """Align a mapping with the placeholder names of a named-style target."""
-        names_by_key = _named_parameter_names(param_info)
-        expected_names = set(names_by_key.values())
-        if expected_names.issubset(parameters.keys()):
+        resolved_names = names_by_key if names_by_key is not None else _named_parameter_names(param_info)
+        resolved_expected = expected_names if expected_names is not None else set(resolved_names.values())
+        if resolved_expected.issubset(parameters.keys()):
             return dict(parameters)
         reserved_keys = _named_placeholder_keys(param_info)
         if not reserved_keys or all(param.style in _NAMED_STYLES for param in param_info):
-            return self._convert_sequence_to_dict(list(parameters.values()), param_info)
+            return self._convert_sequence_to_dict(list(parameters.values()), param_info, names_by_key=resolved_names)
 
         if strict_named_parameters:
             missing_names = self._missing_named_parameters(param_info, parameters)
@@ -376,7 +436,7 @@ class ParameterConverter:
         positional_ranks: dict[str, int] = {}
         aligned: dict[str, Any] = {}
         for param in param_info:
-            target_name = names_by_key[_parameter_lookup_key(param)]
+            target_name = resolved_names[_parameter_lookup_key(param)]
             if target_name in aligned:
                 continue
             if param.style in _NAMED_STYLES:
@@ -481,6 +541,155 @@ class ParameterConverter:
             return param_values
         return tuple(param_values)
 
+    def _convert_batch_parameter_format(
+        self,
+        parameters: "Sequence[Any]",
+        param_info: "list[ParameterInfo]",
+        target_style: "ParameterStyle",
+        preserve_parameter_format: bool,
+        strict_named_parameters: bool,
+    ) -> "ConvertedParameters":
+        """Convert each row of an ``execute_many`` sequence reusing statement-level lookup metadata."""
+        normalized_sets: list[Any] = []
+        if target_style in _NAMED_STYLES:
+            names_by_key = _named_parameter_names(param_info)
+            expected_names = set(names_by_key.values())
+            for param_set in parameters:
+                if param_set and type(param_set) is dict and expected_names.issubset(param_set.keys()):
+                    normalized_sets.append(dict(param_set))
+                elif param_set and isinstance(param_set, Mapping):
+                    normalized_sets.append(
+                        self._align_mapping_for_named_style(
+                            param_set,
+                            param_info,
+                            strict_named_parameters,
+                            names_by_key=names_by_key,
+                            expected_names=expected_names,
+                        )
+                    )
+                else:
+                    normalized_sets.append(
+                        self._convert_parameter_format(
+                            param_set,
+                            param_info,
+                            target_style,
+                            param_set,
+                            preserve_parameter_format,
+                            is_many=False,
+                            strict_named_parameters=strict_named_parameters,
+                        )
+                    )
+        else:
+            pure_named_order = _pure_named_extraction_order(param_info, target_style)
+            if pure_named_order is not None:
+                for param_set in parameters:
+                    if param_set and type(param_set) is dict:
+                        dict_row = cast("dict[str, Any]", param_set)
+                        try:
+                            normalized_sets.append(
+                                tuple(dict_row[name] for name in pure_named_order)
+                                if preserve_parameter_format
+                                else [dict_row[name] for name in pure_named_order]
+                            )
+                            continue
+                        except KeyError:
+                            pass
+                    normalized_sets.append(
+                        self._convert_parameter_format(
+                            param_set,
+                            param_info,
+                            target_style,
+                            param_set,
+                            preserve_parameter_format,
+                            is_many=False,
+                            strict_named_parameters=strict_named_parameters,
+                        )
+                    )
+            else:
+                normalized_sets = [
+                    self._convert_parameter_format(
+                        param_set,
+                        param_info,
+                        target_style,
+                        param_set,
+                        preserve_parameter_format,
+                        is_many=False,
+                        strict_named_parameters=strict_named_parameters,
+                    )
+                    for param_set in parameters
+                ]
+        if preserve_parameter_format and isinstance(parameters, tuple):
+            return tuple(normalized_sets)
+        return normalized_sets
+
+    def _convert_mapping_to_positional(
+        self,
+        parameters: "Mapping[str, Any]",
+        param_info: "list[ParameterInfo]",
+        target_style: "ParameterStyle",
+        original_parameters: object | None,
+        preserve_parameter_format: bool,
+        strict_named_parameters: bool,
+    ) -> "ConvertedParameters":
+        """Convert a single mapping payload into a positional parameter sequence."""
+        if type(parameters) is dict:
+            pure_named_order = _pure_named_extraction_order(param_info, target_style)
+            if pure_named_order is not None:
+                dict_params = cast("dict[str, Any]", parameters)
+                try:
+                    if (
+                        preserve_parameter_format
+                        and original_parameters is not None
+                        and not isinstance(original_parameters, list)
+                    ):
+                        return tuple(dict_params[name] for name in pure_named_order)
+                    return [dict_params[name] for name in pure_named_order]
+                except KeyError:
+                    pass
+
+        if strict_named_parameters:
+            missing_names = self._missing_named_parameters(param_info, parameters)
+            if missing_names:
+                msg = f"Missing named parameter(s): {', '.join(missing_names)}"
+                raise SQLSpecError(msg)
+        unique_params: dict[str, Any] = {}
+        param_order: list[str] = []
+
+        fallback_keys: list[str] | None = None
+        empty_keys: list[str] = []
+        positional_keys: list[str] | None = None
+        explicit_indexes = _uses_explicit_indexes(param_info)
+        positional_ranks: dict[str, int] = {}
+        for param in param_info:
+            param_key = param.placeholder_text if param.name else f"{param.placeholder_text}_{param.ordinal}"
+            if param_key not in unique_params:
+                if param.style in _NAMED_STYLES:
+                    value, found, fallback_keys = self._lookup_parameter_value(
+                        param, parameters, empty_keys, fallback_keys
+                    )
+                else:
+                    if positional_keys is None:
+                        reserved_keys = _named_placeholder_keys(param_info)
+                        positional_keys = [key for key in parameters if key not in reserved_keys]
+                    positional_ranks.setdefault(
+                        param_key, _explicit_index(param) if explicit_indexes else len(positional_ranks)
+                    )
+                    value, found = self._lookup_positional_value(
+                        param, parameters, positional_ranks[param_key], positional_keys
+                    )
+                    if not found and strict_named_parameters:
+                        raise SQLSpecError(_missing_positional_message(param))
+                if found:
+                    unique_params[param_key] = value
+                    param_order.append(param_key)
+
+        param_values = _mapping_values_for_style(unique_params, param_order, param_info, target_style, explicit_indexes)
+
+        if preserve_parameter_format and original_parameters is not None:
+            return self._preserve_original_format(param_values, original_parameters)
+
+        return param_values
+
     def _convert_parameter_format(
         self,
         parameters: "ParameterPayload",
@@ -512,22 +721,9 @@ class ParameterConverter:
                 if strict_named_parameters and target_style not in _NAMED_STYLES:
                     self._validate_batch_named_parameters(param_info, parameters)
                 return parameters
-
-            normalized_sets: list[Any] = [
-                self._convert_parameter_format(
-                    param_set,
-                    param_info,
-                    target_style,
-                    param_set,
-                    preserve_parameter_format,
-                    is_many=False,
-                    strict_named_parameters=strict_named_parameters,
-                )
-                for param_set in parameters
-            ]
-            if preserve_parameter_format and isinstance(parameters, tuple):
-                return tuple(normalized_sets)
-            return normalized_sets
+            return self._convert_batch_parameter_format(
+                parameters, param_info, target_style, preserve_parameter_format, strict_named_parameters
+            )
 
         is_named_style = target_style in _NAMED_STYLES
         if is_named_style:
@@ -540,52 +736,14 @@ class ParameterConverter:
             return _sequence_to_positional(parameters, param_info, target_style)
 
         elif isinstance(parameters, Mapping):
-            if strict_named_parameters:
-                missing_names = self._missing_named_parameters(param_info, parameters)
-                if missing_names:
-                    msg = f"Missing named parameter(s): {', '.join(missing_names)}"
-                    raise SQLSpecError(msg)
-            param_values: list[Any] = []
-            parameter_styles = {p.style for p in param_info}
-            has_mixed_styles = len(parameter_styles) > 1
-
-            unique_params: dict[str, Any] = {}
-            param_order: list[str] = []
-
-            fallback_keys: list[str] | None = None
-            param_keys = list(parameters.keys()) if has_mixed_styles else []
-            reserved_keys = _named_placeholder_keys(param_info)
-            positional_keys = [key for key in parameters if key not in reserved_keys]
-            explicit_indexes = _uses_explicit_indexes(param_info)
-            positional_ranks: dict[str, int] = {}
-            for param in param_info:
-                param_key = param.placeholder_text if param.name else f"{param.placeholder_text}_{param.ordinal}"
-                if param_key not in unique_params:
-                    if param.style in _NAMED_STYLES:
-                        value, found, fallback_keys = self._lookup_parameter_value(
-                            param, parameters, param_keys, fallback_keys
-                        )
-                    else:
-                        positional_ranks.setdefault(
-                            param_key, _explicit_index(param) if explicit_indexes else len(positional_ranks)
-                        )
-                        value, found = self._lookup_positional_value(
-                            param, parameters, positional_ranks[param_key], positional_keys
-                        )
-                        if not found and strict_named_parameters:
-                            raise SQLSpecError(_missing_positional_message(param))
-                    if found:
-                        unique_params[param_key] = value
-                        param_order.append(param_key)
-
-            param_values = _mapping_values_for_style(
-                unique_params, param_order, param_info, target_style, explicit_indexes
+            return self._convert_mapping_to_positional(
+                parameters,
+                param_info,
+                target_style,
+                original_parameters,
+                preserve_parameter_format,
+                strict_named_parameters,
             )
-
-            if preserve_parameter_format and original_parameters is not None:
-                return self._preserve_original_format(param_values, original_parameters)
-
-            return param_values
 
         return None
 
@@ -775,36 +933,29 @@ def ambiguous_index_message(param: "ParameterInfo") -> str:
     )
 
 
-def _placeholder_qmark(_: Any) -> str:
-    return "?"
-
-
-def _placeholder_numeric(index: Any) -> str:
-    return f"${int(index) + 1}"
-
-
-def _placeholder_named_colon(name: Any) -> str:
-    return f":{name}"
-
-
-def _placeholder_positional_colon(index: Any) -> str:
-    return f":{int(index) + 1}"
-
-
-def _placeholder_named_at(name: Any) -> str:
-    return f"@{name}"
-
-
-def _placeholder_named_dollar(name: Any) -> str:
-    return f"${name}"
-
-
-def _placeholder_named_pyformat(name: Any) -> str:
-    return f"%({name})s"
-
-
-def _placeholder_positional_pyformat(_: Any) -> str:
-    return "%s"
+def _pure_named_extraction_order(
+    param_info: "list[ParameterInfo]", target_style: "ParameterStyle"
+) -> "tuple[str, ...] | None":
+    """Return ordered parameter names when every placeholder is a named style."""
+    if not param_info:
+        return None
+    if target_style in _EXPANDING_POSITIONAL_STYLES:
+        names: list[str] = []
+        for param in param_info:
+            if param.style not in _NAMED_STYLES or not param.name:
+                return None
+            names.append(param.name)
+        return tuple(names)
+    seen_placeholders: set[str] = set()
+    unique_names: list[str] = []
+    for param in param_info:
+        if param.style not in _NAMED_STYLES or not param.name:
+            return None
+        placeholder = param.placeholder_text
+        if placeholder not in seen_placeholders:
+            seen_placeholders.add(placeholder)
+            unique_names.append(param.name)
+    return tuple(unique_names)
 
 
 def _ordered_parameter_info(param_info: "list[ParameterInfo]") -> "list[ParameterInfo]":
@@ -828,10 +979,6 @@ def _single_parameter_style(param_info: "list[ParameterInfo]") -> "ParameterStyl
         if param.style != style:
             return None
     return style
-
-
-def _is_positional_style(style: "ParameterStyle") -> bool:
-    return style in _POSITIONAL_STYLES
 
 
 def _parameter_lookup_key(param: "ParameterInfo") -> str:
@@ -898,6 +1045,16 @@ def _sequence_to_positional(
     parameters: "Sequence[Any]", param_info: "list[ParameterInfo]", target_style: ParameterStyle
 ) -> "list[Any] | tuple[Any, ...]":
     if target_style not in _OCCURRENCE_KEYED_STYLES:
+        return list(parameters) if isinstance(parameters, list) else tuple(parameters)
+    all_simple_occurrence = True
+    for idx, param in enumerate(param_info):
+        if param.style not in _OCCURRENCE_KEYED_STYLES or param.ordinal != idx:
+            all_simple_occurrence = False
+            break
+    if all_simple_occurrence:
+        if len(parameters) != len(param_info):
+            msg = f"Parameter count mismatch: {len(parameters)} parameters provided but {len(param_info)} placeholders referenced."
+            raise SQLSpecError(msg)
         return list(parameters) if isinstance(parameters, list) else tuple(parameters)
     if _uses_explicit_indexes(param_info):
         _validate_explicit_index_count(param_info, len(parameters))

@@ -2,6 +2,8 @@
 
 from typing import TYPE_CHECKING
 
+from mypy_extensions import mypyc_attr, trait
+
 from sqlspec.adapters.pydrda.core import TABLE_EXISTS_SQL, split_db2_table_name
 from sqlspec.adapters.pydrda.type_converter import utc_now
 from sqlspec.builder import sql
@@ -36,6 +38,8 @@ def build_guarded_drop_table(table_name: str, statement: str) -> DropStatement:
     return DropStatement(statement, exists_sql=TABLE_EXISTS_SQL, exists_parameters=split_db2_table_name(table_name))
 
 
+@trait
+@mypyc_attr(allow_interpreted_subclasses=True)
 class PydrdaMigrationTrackerMixin:
     """Db2 DRDA tracking-table DDL, catalog existence probe, and UTC audit timestamps."""
 
@@ -178,8 +182,13 @@ class PydrdaMigrationTrackerMixin:
         )
 
 
-class PydrdaSyncMigrationTracker(PydrdaMigrationTrackerMixin, SyncMigrationTracker):
+@mypyc_attr(allow_interpreted_subclasses=True)
+class PydrdaSyncMigrationTracker(SyncMigrationTracker, PydrdaMigrationTrackerMixin):
     """Db2 DRDA synchronous migration tracker."""
+
+    def catalog_schema_name(self) -> "str | None":
+        """Delegate catalog schema normalization to the PyDRDA trait."""
+        return PydrdaMigrationTrackerMixin.catalog_schema_name(self)
 
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the tracking table when the catalog does not list it, then add missing columns.
@@ -193,9 +202,80 @@ class PydrdaSyncMigrationTracker(PydrdaMigrationTrackerMixin, SyncMigrationTrack
             self._safe_commit(driver)
         self._migrate_schema_if_needed(driver)
 
+    def _tracking_table_ddl(self) -> "CreateTable":
+        return PydrdaMigrationTrackerMixin._tracking_table_ddl(self)
 
-class PydrdaAsyncMigrationTracker(PydrdaMigrationTrackerMixin, AsyncMigrationTracker):
+    def _tracking_schema_target(self) -> SchemaTarget:
+        return PydrdaMigrationTrackerMixin._tracking_schema_target(self)
+
+    def _record_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str | None" = None,
+    ) -> "Insert":
+        return PydrdaMigrationTrackerMixin._record_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
+
+    def _record_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+    ) -> "Insert":
+        return PydrdaMigrationTrackerMixin._record_migration_statement(
+            self, version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+        )
+
+    def _record_squashed_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str",
+    ) -> "Insert":
+        return PydrdaMigrationTrackerMixin._record_squashed_migration_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
+
+
+@mypyc_attr(allow_interpreted_subclasses=True)
+class PydrdaAsyncMigrationTracker(AsyncMigrationTracker, PydrdaMigrationTrackerMixin):
     """Db2 DRDA asynchronous migration tracker."""
+
+    def catalog_schema_name(self) -> "str | None":
+        """Delegate catalog schema normalization to the PyDRDA trait."""
+        return PydrdaMigrationTrackerMixin.catalog_schema_name(self)
 
     async def ensure_tracking_table(self, driver: "AsyncDriverAdapterBase") -> None:
         """Create the tracking table when the catalog does not list it, then add missing columns.
@@ -208,6 +288,72 @@ class PydrdaAsyncMigrationTracker(PydrdaMigrationTrackerMixin, AsyncMigrationTra
             await driver.execute(self._tracking_table_ddl())
             await self._safe_commit(driver)
         await self._migrate_schema_if_needed(driver)
+
+    def _tracking_table_ddl(self) -> "CreateTable":
+        return PydrdaMigrationTrackerMixin._tracking_table_ddl(self)
+
+    def _tracking_schema_target(self) -> SchemaTarget:
+        return PydrdaMigrationTrackerMixin._tracking_schema_target(self)
+
+    def _record_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str | None" = None,
+    ) -> "Insert":
+        return PydrdaMigrationTrackerMixin._record_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
+
+    def _record_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+    ) -> "Insert":
+        return PydrdaMigrationTrackerMixin._record_migration_statement(
+            self, version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+        )
+
+    def _record_squashed_migration_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: "Sequence[str] | str",
+    ) -> "Insert":
+        return PydrdaMigrationTrackerMixin._record_squashed_migration_statement(
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        )
 
 
 def _dictionary_identifier(catalog_name: str) -> str:

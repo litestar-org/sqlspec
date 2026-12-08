@@ -9,8 +9,10 @@ pure lookup; declared type strings are never evaluated.
 from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, final
 from uuid import UUID
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.serializers._json import to_json
 
@@ -28,6 +30,8 @@ ParamTypeMatcher: TypeAlias = type | tuple[type, ...] | Callable[[object], bool]
 _JSON_VALUE_TYPES: Final[tuple[type, ...]] = (dict, list, str, int, float, bool)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class ParameterDeclaration:
     """A single parameter declared in a SQL file header."""
 
@@ -86,6 +90,9 @@ def resolve_param_type(type_str: str) -> "ParamTypeMatcher | None":
     Returns:
         The resolved matcher, or ``None`` when not in the registry.
     """
+    resolved = _TYPE_REGISTRY.get(type_str)
+    if resolved is not None:
+        return resolved
     return _TYPE_REGISTRY.get(_normalize_type_key(type_str))
 
 

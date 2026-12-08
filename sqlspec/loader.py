@@ -57,6 +57,7 @@ __all__ = (
 logger = get_logger("sqlspec.loader")
 
 MAX_EXPANDED_SQL_BYTES: Final[int] = 1_048_576
+_LOADER_PARAMETER_VALIDATOR: Final[ParameterValidator] = ParameterValidator()
 
 SECTION_MARKER_PATTERN = re.compile(
     r"^[ \t]*--\s*(?:name\s*:\s*(?P<name>[\w-]+[^\w\s]*)|fragment\s*:\s*(?P<fragment>[\w-]+))[ \t\r]*$",
@@ -946,7 +947,7 @@ class SQLFileLoader:
         if not declared:
             return
         error_line = start_line + 1 if start_line is not None else None
-        infos = ParameterValidator().extract_parameters(clean_sql, dialect=dialect)
+        infos = _LOADER_PARAMETER_VALIDATOR.extract_parameters(clean_sql, dialect=dialect)
         named = {info.name for info in infos if info.name and not info.name.isdigit()}
         if named:
             for decl in declared:
@@ -1333,7 +1334,9 @@ class SQLFileLoader:
         if merged_parameters:
             body_text = _substitute_slot_markers(resolved_text, body_fills)
             body_names = {
-                info.name for info in ParameterValidator().extract_parameters(body_text, dialect=dialect) if info.name
+                info.name
+                for info in _LOADER_PARAMETER_VALIDATOR.extract_parameters(body_text, dialect=dialect)
+                if info.name
             }
             for parameter_name, source_slot in parameter_sources.items():
                 if parameter_name in body_names:
