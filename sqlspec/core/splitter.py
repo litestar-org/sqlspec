@@ -84,6 +84,8 @@ DIALECT_CONFIG_SLOTS: Final = (
 TOKEN_SLOTS: Final = ("type", "value", "line", "column", "position")
 
 _USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
+_BACKSLASH_STRING_RE: Final[Pattern[str]] = re.compile(r"'(?:''|\\.|[^'\\]+)*(?:'|\\?\Z)", re.DOTALL)
+_BACKSLASH_DOUBLE_QUOTED_RE: Final[Pattern[str]] = re.compile(r'"(?:""|\\.|[^"\\]+)*(?:"|\\?\Z)', re.DOTALL)
 _TRANSACTION_BEGIN_RE: Final[Pattern[str]] = re.compile(_TRANSACTION_BEGIN_PATTERN, re.IGNORECASE | re.DOTALL)
 _PG_BEGIN_ATOMIC_RE: Final[Pattern[str]] = re.compile(r"\bBEGIN\s+ATOMIC\b", re.IGNORECASE | re.DOTALL)
 _SNOWFLAKE_TX_BEGIN_RE: Final[Pattern[str]] = re.compile(
@@ -903,6 +905,17 @@ def _skip_quoted_backslash(sql: str, start: int, length: int, quote_code: int) -
     """Advance past a single- or double-quoted literal supporting doubled quotes and backslash escapes."""
     quote_char = "'" if quote_code == _ORD_SQUOTE else '"'
     pos = start + 1
+    next_q = sql.find(quote_char, pos)
+    if next_q < 0:
+        return length
+    bs = sql.find("\\", pos, next_q)
+    if bs < 0 and (next_q + 1 >= length or ord(sql[next_q + 1]) != quote_code):
+        return next_q + 1
+    if not _USE_NATIVE_SCAN:
+        pattern = _BACKSLASH_STRING_RE if quote_code == _ORD_SQUOTE else _BACKSLASH_DOUBLE_QUOTED_RE
+        matched = pattern.match(sql, start)
+        return length if matched is None else matched.end()
+    pos = bs + 2 if bs >= 0 else next_q + 2
     while pos < length:
         next_q = sql.find(quote_char, pos)
         if next_q < 0:
