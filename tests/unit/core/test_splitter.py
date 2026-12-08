@@ -567,3 +567,55 @@ def test_snowflake_splitter_unterminated_openers_scale_linearly(unterminated: st
     large = _fastest_split_seconds("SELECT " + unterminated * 16000, "snowflake")
 
     assert large < max(small * 12, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("dialect", "script", "strip_trailing"),
+    [
+        ("generic", "SELECT 'a;b''c', E'x\\';y', $$z;w$$; SELECT 2;", False),
+        ("generic", "SELECT 'a;b''c', E'x\\';y', $$z;w$$; SELECT 2;", True),
+        (
+            "postgresql",
+            "/* outer /* inner ; */ */ CREATE FUNCTION f() RETURNS int AS $t$ BEGIN RETURN 1; END; $t$; SELECT 1;",
+            True,
+        ),
+        ("postgresql", "CREATE FUNCTION g() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; END; SELECT 2;", False),
+        ("oracle", "SELECT q'[a;b]' FROM dual; BEGIN IF 1=1 THEN NULL; END IF; END;\n/\nSELECT 2 FROM dual;", True),
+        ("oracle", "DECLARE x INT; BEGIN x := 1; END; SELECT 2 FROM dual;", True),
+        ("tsql", "SELECT [a;]]b] FROM t\nGO\nBEGIN TRANSACTION; INSERT INTO t VALUES (1); COMMIT;\nGO\n", True),
+        ("mysql", "SELECT 'a\\';b' # comment;\n\\g SELECT 2; SELECT 3\\G", True),
+        (
+            "snowflake",
+            "SELECT 'a\\';b', 'https://x' // comment;\n; DECLARE x INT; BEGIN IF (1=1) THEN RETURN 1; END IF; END; SELECT 2;",
+            True,
+        ),
+        ("sqlite", "BEGIN; INSERT INTO t VALUES (CASE WHEN 1 THEN 'a;b' ELSE 'c' END); COMMIT;", True),
+        ("duckdb", "/* a /* b ; */ c */ SELECT $tag$x;y$tag$; SELECT 1;", False),
+        ("databricks", "SELECT \"a\\\";b\", 'c\\';d'; SELECT 2;", True),
+    ],
+)
+def test_splitter_dual_mode_matches_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, script: str, strip_trailing: bool
+) -> None:
+    """Native bitmask scan and regex trigger scan match the legacy tokenizer output."""
+    splitter_module.clear_splitter_caches()
+    inst = splitter_module._get_cached_splitter(dialect, strip_trailing_terminator=strip_trailing)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", True)
+    native_out = inst._do_split(script)
+    native_term = splitter_module.contains_statement_terminator(script, dialect)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", False)
+    regex_out = inst._do_split(script)
+    regex_term = splitter_module.contains_statement_terminator(script, dialect)
+
+    saved_flags = inst._scan_flags
+    inst._scan_flags = None
+    try:
+        legacy_out = inst._do_split(script)
+        legacy_term = splitter_module.contains_statement_terminator(script, dialect)
+    finally:
+        inst._scan_flags = saved_flags
+
+    assert native_out == regex_out == legacy_out
+    assert native_term == regex_term == legacy_term

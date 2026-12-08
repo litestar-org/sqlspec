@@ -89,6 +89,7 @@ LRU_CACHE_SLOTS: Final = ("_cache", "_lock", "_max_size", "_ttl", "_head", "_tai
 CACHE_STATS_SLOTS: Final = ("hits", "misses", "evictions", "total_operations", "memory_usage")
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class CacheKey:
     """Immutable cache key.
@@ -131,7 +132,8 @@ class CacheKey:
         return self._key_data
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class CacheStats:
     """Cache statistics tracking.
 
@@ -190,6 +192,7 @@ class CacheStats:
         self.memory_usage = 0
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class CacheNode:
     """Internal cache node for LRU linked list implementation."""
@@ -211,6 +214,7 @@ class CacheNode:
         self.timestamp = timestamp
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class LRUCache:
     """Cache with LRU eviction and TTL support.
@@ -270,16 +274,18 @@ class LRUCache:
         Returns:
             Cached value or None if not found or expired
         """
-        debug_enabled = logger.isEnabledFor(logging.DEBUG)
         log_event: str | None = None
         log_reason: str | None = None
         log_cache_size = 0
         result: Any | None = None
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
+        stats = self._stats
 
         with self._lock:
             node = self._cache.get(key)
             if node is None:
-                self._stats.record_miss()
+                stats.misses += 1
+                stats.total_operations += 1
                 if debug_enabled:
                     log_event = "cache.miss"
                     log_cache_size = len(self._cache)
@@ -288,15 +294,18 @@ class LRUCache:
                 if ttl is not None and (time.time() - node.timestamp) > ttl:
                     self._remove_node(node)
                     del self._cache[key]
-                    self._stats.record_miss()
-                    self._stats.record_eviction()
+                    stats.misses += 1
+                    stats.total_operations += 1
+                    stats.evictions += 1
                     if debug_enabled:
                         log_event = "cache.evict"
                         log_reason = "expired"
                         log_cache_size = len(self._cache)
                 else:
-                    self._move_to_head(node)
-                    self._stats.record_hit()
+                    if node.prev is not self._head:
+                        self._move_to_head(node)
+                    stats.hits += 1
+                    stats.total_operations += 1
                     if debug_enabled:
                         log_event = "cache.hit"
                         log_cache_size = len(self._cache)
@@ -331,7 +340,8 @@ class LRUCache:
             if existing_node is not None:
                 existing_node.value = value
                 existing_node.timestamp = now
-                self._move_to_head(existing_node)
+                if existing_node.prev is not self._head:
+                    self._move_to_head(existing_node)
                 return
 
             new_node = CacheNode(key, value, now)

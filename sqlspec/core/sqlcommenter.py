@@ -5,6 +5,7 @@ using sqlglot AST-level comment manipulation. Comments are added to the parsed
 expression tree and coexist with existing comments and optimizer hints.
 """
 
+import re
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -54,6 +55,22 @@ class SQLCommenterAttributes(TypedDict, total=False):
 
 
 _sqlcommenter_ctx: Final[ContextVar[dict[str, str] | None]] = ContextVar("_sqlcommenter_ctx", default=None)
+_UNRESERVED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_.\-~]*\Z")
+_QUOTE_CACHE_LIMIT: Final[int] = 1024
+_QUOTE_CACHE: dict[str, str] = {}
+
+
+def _quote_component(value: str) -> str:
+    """Percent-encode a sqlcommenter key or value with an unreserved ASCII fast path."""
+    if _UNRESERVED_COMMENT_RE.match(value) is not None:
+        return value
+    cached = _QUOTE_CACHE.get(value)
+    if cached is not None:
+        return cached
+    encoded = quote(value, safe="")
+    if len(_QUOTE_CACHE) < _QUOTE_CACHE_LIMIT:
+        _QUOTE_CACHE[value] = encoded
+    return encoded
 
 
 class SQLCommenterContext:
@@ -97,12 +114,17 @@ def generate_comment(attrs: Mapping[str, str | None]) -> str:
         Comma-separated ``key='value'`` pairs sorted lexicographically, or
         empty string if no attributes.
     """
+    if not attrs:
+        return ""
     pairs: list[str] = []
+    safe_match = _UNRESERVED_COMMENT_RE.match
     for key in sorted(attrs):
         value = attrs[key]
         if value is None:
             continue
-        pairs.append(f"{quote(key, safe='')}='{quote(value, safe='')}'")
+        q_key = key if safe_match(key) is not None else _quote_component(key)
+        q_val = value if safe_match(value) is not None else _quote_component(value)
+        pairs.append(f"{q_key}='{q_val}'")
     return ",".join(pairs)
 
 
@@ -258,7 +280,7 @@ def format_wire_sqlcomment(
         SQL string with wire-level sqlcommenter comment applied.
     """
     if config is not None:
-        if not getattr(config, "enable_sqlcommenter", False):
+        if type(config) is dict or not getattr(config, "enable_sqlcommenter", False):
             return sql
         static_attrs: Mapping[str, str | None] = getattr(config, "sqlcommenter_attributes", None) or {}
         use_traceparent = bool(getattr(config, "sqlcommenter_enable_traceparent", False))

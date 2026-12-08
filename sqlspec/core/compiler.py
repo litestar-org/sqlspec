@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, final
 
 import sqlglot
 from mypy_extensions import mypyc_attr
+from sqlglot import Dialect
 from sqlglot import expressions as exp
 from sqlglot.errors import ParseError
 
@@ -174,7 +175,77 @@ _RETURNS_ROWS_ROOT_TYPES: Final[tuple[type[exp.Expr], ...]] = (
 _PLACEHOLDER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[^\W\d]\w*|\d+")
 _READ_ONLY_TABLE_HINTS: Final[frozenset[str]] = frozenset({"NOLOCK", "READUNCOMMITTED"})
 _READ_ONLY_EXTRA_AST_TYPES: Final[tuple[type[exp.Expr], ...]] = (exp.Column, exp.WithTableHint, exp.Func)
+_SAFE_INTERIOR_AST_TYPES: Final[frozenset[type]] = frozenset({
+    exp.Identifier,
+    exp.Literal,
+    exp.Var,
+    exp.Star,
+    exp.Boolean,
+    exp.Null,
+    exp.DataType,
+    exp.Table,
+    exp.Alias,
+    exp.TableAlias,
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+    exp.And,
+    exp.Or,
+    exp.Not,
+    exp.Paren,
+    exp.In,
+    exp.Is,
+    exp.Where,
+    exp.From,
+    exp.Join,
+    exp.Group,
+    exp.Order,
+    exp.Ordered,
+    exp.Limit,
+    exp.Offset,
+    exp.Having,
+    exp.With,
+    exp.CTE,
+    exp.Select,
+    exp.Subquery,
+    exp.Tuple,
+    exp.Add,
+    exp.Sub,
+    exp.Mul,
+    exp.Div,
+    exp.Neg,
+    exp.Distinct,
+    exp.Values,
+    exp.Between,
+    exp.Like,
+    exp.ILike,
+    exp.Case,
+    exp.If,
+    exp.Union,
+    exp.Intersect,
+    exp.Except,
+})
+_LEAF_AST_TYPES: Final[frozenset[type]] = frozenset({exp.Identifier, exp.Literal, exp.Var, exp.Boolean, exp.Null})
+_DIALECT_INSTANCE_CACHE: dict[str, Dialect] = {}
+_DIALECT_CACHE_LIMIT: Final[int] = 128
 _POSITIONAL_NON_INDEXED_STYLES: Final[frozenset[str]] = frozenset({"qmark", "pyformat_positional"})
+
+
+def _get_cached_dialect(dialect_str: "str | None") -> "Dialect | None":
+    """Return a cached SQLGlot Dialect instance for ``dialect_str``."""
+    if not dialect_str:
+        return None
+    cached = _DIALECT_INSTANCE_CACHE.get(dialect_str)
+    if cached is not None:
+        return cached
+    resolved = Dialect.get_or_raise(dialect_str)
+    if len(_DIALECT_INSTANCE_CACHE) < _DIALECT_CACHE_LIMIT:
+        _DIALECT_INSTANCE_CACHE[dialect_str] = resolved
+    return resolved
+
 
 logger: "logging.Logger" = get_logger("sqlspec.core.compiler")
 OperationType = Literal[
@@ -281,7 +352,7 @@ def is_copy_to_operation(operation_type: "OperationType") -> bool:
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False)
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class OperationProfile:
     """Semantic characteristics derived from the parsed SQL expression."""
 
@@ -300,7 +371,19 @@ class OperationProfile:
 
     @classmethod
     def empty(cls) -> "OperationProfile":
-        return cls(returns_rows=False, modifies_rows=False)
+        return _EMPTY_OPERATION_PROFILE
+
+
+_OPERATION_PROFILES: Final[tuple[OperationProfile, ...]] = tuple(
+    OperationProfile(returns_rows=bool(idx & 4), modifies_rows=bool(idx & 2), is_read_only=bool(idx & 1))
+    for idx in range(8)
+)
+_EMPTY_OPERATION_PROFILE: Final[OperationProfile] = _OPERATION_PROFILES[0]
+
+
+def _get_operation_profile(returns_rows: bool, modifies_rows: bool, is_read_only: bool) -> OperationProfile:
+    """Return the interned ``OperationProfile`` instance for the flag triple."""
+    return _OPERATION_PROFILES[(4 if returns_rows else 0) | (2 if modifies_rows else 0) | (1 if is_read_only else 0)]
 
 
 @final
@@ -729,10 +812,11 @@ class SQLProcessor:
             if expression_override is not None:
                 expression: exp.Expr = expression_override
             else:
-                expression = sqlglot.parse_one(sqlglot_sql, dialect=dialect_str)
+                dialect_obj = _get_cached_dialect(dialect_str)
+                expression = sqlglot.parse_one(sqlglot_sql, dialect=dialect_obj)
         except ParseError:
             returns_rows = SQLProcessor._statement_text_returns_rows(sqlglot_sql)
-            return None, "COMMAND", OperationProfile(returns_rows=returns_rows), {}
+            return None, "COMMAND", _get_operation_profile(returns_rows, False, False), {}
         else:
             operation_type = SQLProcessor._operation_type(expression)
             operation_profile, parameter_casts = _inspect_operation_profile(
@@ -743,7 +827,9 @@ class SQLProcessor:
                 and not operation_profile.returns_rows
                 and SQLProcessor._statement_text_returns_rows(sqlglot_sql)
             ):
-                operation_profile.returns_rows = True
+                operation_profile = _get_operation_profile(
+                    True, operation_profile.modifies_rows, operation_profile.is_read_only
+                )
             return expression, operation_type, operation_profile, parameter_casts
 
     def _store_parse_cache(
@@ -787,9 +873,7 @@ class SQLProcessor:
             Parsed expression metadata.
         """
         cached_expression, cached_operation, cached_profile = parse_cache_entry
-        operation_profile = OperationProfile(
-            returns_rows=cached_profile[0], modifies_rows=cached_profile[1], is_read_only=cached_profile[2]
-        )
+        operation_profile = _get_operation_profile(cached_profile[0], cached_profile[1], cached_profile[2])
         return (cached_expression, cached_operation, operation_profile)
 
     def _resolve_expression(
@@ -1522,7 +1606,7 @@ def _inspect_operation_profile(
     expression: "exp.Expr | None", operation_type: "OperationType", dialect: "str | None", *, collect_casts: bool
 ) -> "tuple[OperationProfile, dict[int, str]]":
     if expression is None:
-        return OperationProfile.empty(), {}
+        return _EMPTY_OPERATION_PROFILE, {}
 
     returns_rows, modifies_rows, is_read_only, need_ro_walk = _classify_root_operation(
         expression, operation_type, dialect
@@ -1532,29 +1616,50 @@ def _inspect_operation_profile(
     if not modifies_rows or need_ro_walk or collect_casts:
         placeholder_positions: dict[str, int] = {}
         placeholder_counter = [0]
-        for node in expression.walk():
-            if collect_casts:
-                if isinstance(node, exp.Placeholder):
-                    _placeholder_position(node, placeholder_positions, placeholder_counter)
-                if isinstance(node, exp.Cast):
-                    _record_cast_position(node, cast_positions, placeholder_positions, placeholder_counter)
-            if need_ro_walk:
-                if isinstance(node, _NON_READ_ONLY_AST_TYPES):
-                    is_read_only = False
-                    need_ro_walk = False
-                    if isinstance(node, _MODIFIES_ROWS_AST_TYPES):
-                        modifies_rows = True
-                elif isinstance(node, _READ_ONLY_EXTRA_AST_TYPES) and _is_side_effecting_node(node):
-                    is_read_only = False
-                    need_ro_walk = False
-            elif not modifies_rows and isinstance(node, _MODIFIES_ROWS_AST_TYPES):
-                modifies_rows = True
-            if modifies_rows and not need_ro_walk and not collect_casts:
-                break
+        safe_types = _SAFE_INTERIOR_AST_TYPES
+        leaf_types = _LEAF_AST_TYPES
+        stack: list[exp.Expr] = [expression]
+        while stack:
+            node = stack.pop()
+            node_type = type(node)
+            if node_type in leaf_types:
+                continue
+            if node_type not in safe_types:
+                if collect_casts:
+                    if isinstance(node, exp.Placeholder):
+                        _placeholder_position(node, placeholder_positions, placeholder_counter)
+                    if isinstance(node, exp.Cast):
+                        _record_cast_position(node, cast_positions, placeholder_positions, placeholder_counter)
+                if need_ro_walk:
+                    if isinstance(node, _NON_READ_ONLY_AST_TYPES):
+                        is_read_only = False
+                        need_ro_walk = False
+                        if isinstance(node, _MODIFIES_ROWS_AST_TYPES):
+                            modifies_rows = True
+                    elif isinstance(node, _READ_ONLY_EXTRA_AST_TYPES) and _is_side_effecting_node(node):
+                        is_read_only = False
+                        need_ro_walk = False
+                elif not modifies_rows and isinstance(node, _MODIFIES_ROWS_AST_TYPES):
+                    modifies_rows = True
+                if modifies_rows and not need_ro_walk and not collect_casts:
+                    break
+            args = node.args
+            if args:
+                children: list[exp.Expr] = []
+                for val in args.values():
+                    if val is None:
+                        continue
+                    val_type = type(val)
+                    if val_type is str or val_type is bool or val_type is int:
+                        continue
+                    if val_type is list:
+                        children.extend(item for item in val if isinstance(item, exp.Expr))
+                    elif isinstance(val, exp.Expr):
+                        children.append(val)
+                if children:
+                    stack.extend(children[::-1])
 
-    return OperationProfile(
-        returns_rows=returns_rows, modifies_rows=modifies_rows, is_read_only=is_read_only
-    ), cast_positions
+    return _get_operation_profile(returns_rows, modifies_rows, is_read_only), cast_positions
 
 
 def _placeholder_position(

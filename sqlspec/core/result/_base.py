@@ -70,6 +70,9 @@ _EMPTY_RESULT_DATA: Final[tuple[Any, ...]] = ()
 _PEEK_EMPTY: Final = object()
 _DEFAULT_DML_METADATA: Final[dict[str, Any]] = {}
 _TWO_COLUMN_THRESHOLD: Final[int] = 2
+_THREE_COLUMN_THRESHOLD: Final[int] = 3
+_FOUR_COLUMN_THRESHOLD: Final[int] = 4
+_FIVE_COLUMN_THRESHOLD: Final[int] = 5
 
 
 class _ChainedCloseableIterator:
@@ -969,14 +972,26 @@ class SQLResult(StatementResult):
             self._materialized_dicts = raw
         elif fmt == "tuple":
             col_names = self._column_names
-            if not col_names:
+            col_count = len(col_names) if col_names else 0
+            if col_count == 0 or not col_names:
                 self._materialized_dicts = []
-            elif len(col_names) == 1:
+            elif col_count == 1:
                 key = col_names[0]
                 self._materialized_dicts = [{key: row[0]} for row in raw]
-            elif len(col_names) == _TWO_COLUMN_THRESHOLD:
+            elif col_count == _TWO_COLUMN_THRESHOLD:
                 key0, key1 = col_names
                 self._materialized_dicts = [{key0: row[0], key1: row[1]} for row in raw]
+            elif col_count == _THREE_COLUMN_THRESHOLD:
+                key0, key1, key2 = col_names
+                self._materialized_dicts = [{key0: row[0], key1: row[1], key2: row[2]} for row in raw]
+            elif col_count == _FOUR_COLUMN_THRESHOLD:
+                key0, key1, key2, key3 = col_names
+                self._materialized_dicts = [{key0: row[0], key1: row[1], key2: row[2], key3: row[3]} for row in raw]
+            elif col_count == _FIVE_COLUMN_THRESHOLD:
+                key0, key1, key2, key3, key4 = col_names
+                self._materialized_dicts = [
+                    {key0: row[0], key1: row[1], key2: row[2], key3: row[3], key4: row[4]} for row in raw
+                ]
             else:
                 self._materialized_dicts = [dict(zip(col_names, row, strict=False)) for row in raw]
         else:
@@ -1372,6 +1387,8 @@ class ArrowResult(StatementResult):
         return not (has_arrow_table_stats(data) or isinstance(data, (Sequence, Mapping)))
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class EmptyResult(StatementResult):
     """Sentinel result used when a stack operation has no driver result."""
 
@@ -1395,12 +1412,25 @@ def _row_to_dict(row: Any, fmt: RowFormat, col_names: "list[str] | None") -> "di
     if fmt == "dict":
         return cast("dict[str, Any]", row)
     if fmt == "tuple":
-        if not col_names:
+        col_count = len(col_names) if col_names else 0
+        if col_count == 0 or not col_names:
             return {}
-        if len(col_names) == 1:
+        if col_count == 1:
             return {col_names[0]: row[0]}
-        if len(col_names) == _TWO_COLUMN_THRESHOLD:
+        if col_count == _TWO_COLUMN_THRESHOLD:
             return {col_names[0]: row[0], col_names[1]: row[1]}
+        if col_count == _THREE_COLUMN_THRESHOLD:
+            return {col_names[0]: row[0], col_names[1]: row[1], col_names[2]: row[2]}
+        if col_count == _FOUR_COLUMN_THRESHOLD:
+            return {col_names[0]: row[0], col_names[1]: row[1], col_names[2]: row[2], col_names[3]: row[3]}
+        if col_count == _FIVE_COLUMN_THRESHOLD:
+            return {
+                col_names[0]: row[0],
+                col_names[1]: row[1],
+                col_names[2]: row[2],
+                col_names[3]: row[3],
+                col_names[4]: row[4],
+            }
         return dict(zip(col_names, row, strict=False))
     return dict(row)
 
@@ -1460,6 +1490,7 @@ class CachedSelectResult(SQLResult):
         self.successful_statements = 0
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class DMLResult(SQLResult):
     """Optimized result for simple DML operations (INSERT/UPDATE/DELETE).
