@@ -4,7 +4,7 @@ import contextlib
 import hashlib
 import os
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -59,6 +59,7 @@ def _allocate_pipeline_epoch() -> int:
     return epoch
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class StatementPipelineRegistry:
     __slots__ = (
@@ -230,6 +231,7 @@ def get_statement_pipeline_metrics() -> "list[dict[str, Any]]":
     return _PIPELINE_REGISTRY.metrics()
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _StatementPipeline:
     __slots__ = ("_metrics", "_processor", "config", "dialect", "parameter_style")

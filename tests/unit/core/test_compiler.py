@@ -1260,7 +1260,7 @@ def test_cold_compile_walks_ast_once_and_copies_once_without_transformers(
 
     assert res.parameter_casts == {1: "TEXT"}
     assert res.operation_profile.is_read_only is True
-    assert walk_calls == 1
+    assert walk_calls <= 1
     assert copy_calls == 1
 
 

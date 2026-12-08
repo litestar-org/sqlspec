@@ -13,8 +13,10 @@ import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
-from typing import Any
+from typing import Any, final
 from uuid import UUID
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
 
@@ -43,8 +45,11 @@ _ENCRYPTED_PREFIX = "e1"
 _ENCRYPTION_KEY_INFO = b"sqlspec-cursor-enc-v1"
 _MAC_KEY_INFO = b"sqlspec-cursor-mac-v1"
 _B64_PART_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+_CURSOR_TAG_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,15}")
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DecodedCursor:
     """Decoded sort keys and traversal direction."""
 
@@ -203,7 +208,7 @@ def register_cursor_type(
         ValueError: The type or tag is already registered or the tag is invalid.
     """
     if (
-        not re.fullmatch(r"[a-z][a-z0-9_]{0,15}", tag)
+        _CURSOR_TAG_PATTERN.fullmatch(tag) is None
         or tag in {"n", "b", "i"}
         or tag in _DECODERS
         or value_type in _ENCODERS

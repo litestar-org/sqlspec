@@ -20,10 +20,11 @@ from abc import abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable
 from enum import Enum
+from importlib.machinery import EXTENSION_SUFFIXES
 from re import Pattern
-from typing import Any, ClassVar, Final, TypeAlias, cast, final
+from typing import ClassVar, Final, TypeAlias, cast, final
 
-from mypy_extensions import mypyc_attr
+from mypy_extensions import i64, mypyc_attr
 
 from sqlspec.core.cache import CacheKey, LRUCache
 from sqlspec.exceptions import SQLParsingError
@@ -82,6 +83,62 @@ DIALECT_CONFIG_SLOTS: Final = (
 
 TOKEN_SLOTS: Final = ("type", "value", "line", "column", "position")
 
+_USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
+_BACKSLASH_STRING_RE: Final[Pattern[str]] = re.compile(r"'(?:''|\\.|[^'\\]+)*(?:'|\\?\Z)", re.DOTALL)
+_BACKSLASH_DOUBLE_QUOTED_RE: Final[Pattern[str]] = re.compile(r'"(?:""|\\.|[^"\\]+)*(?:"|\\?\Z)', re.DOTALL)
+_TRANSACTION_BEGIN_RE: Final[Pattern[str]] = re.compile(_TRANSACTION_BEGIN_PATTERN, re.IGNORECASE | re.DOTALL)
+_PG_BEGIN_ATOMIC_RE: Final[Pattern[str]] = re.compile(r"\bBEGIN\s+ATOMIC\b", re.IGNORECASE | re.DOTALL)
+_SNOWFLAKE_TX_BEGIN_RE: Final[Pattern[str]] = re.compile(
+    r"\bBEGIN\b(?=" + _SNOWFLAKE_KEYWORD_GAP + r"(?:;|TRANSACTION\b|WORK\b|NAME\b))", re.IGNORECASE | re.DOTALL
+)
+_SNOWFLAKE_END_NON_BLOCK_RE: Final[Pattern[str]] = re.compile(
+    r"\bEND\b" + _SNOWFLAKE_KEYWORD_GAP + r"(?:IF|FOR|WHILE|LOOP|REPEAT)\b", re.IGNORECASE | re.DOTALL
+)
+_SNOWFLAKE_END_CASE_RE: Final[Pattern[str]] = re.compile(
+    r"\bEND\b" + _SNOWFLAKE_KEYWORD_GAP + r"CASE\b", re.IGNORECASE | re.DOTALL
+)
+_ORACLE_END_FOLLOWERS: Final[frozenset[str]] = frozenset({"IF", "LOOP", "CASE", "WHILE"})
+_ORACLE_Q_CLOSERS: Final[dict[str, str]] = {"[": "]", "{": "}", "(": ")", "<": ">"}
+_PLSQL_BLOCK_STARTERS: Final[frozenset[str]] = frozenset({"BEGIN", "DECLARE"})
+_MASK_LOW_LIMIT: Final[int] = 63
+_MASK_HIGH_LIMIT: Final[int] = 126
+_ASCII_LIMIT: Final[int] = 128
+_ORD_DQUOTE: Final[int] = 34
+_ORD_HASH: Final[int] = 35
+_ORD_DOLLAR: Final[int] = 36
+_ORD_SQUOTE: Final[int] = 39
+_ORD_LPAREN: Final[int] = 40
+_ORD_RPAREN: Final[int] = 41
+_ORD_STAR: Final[int] = 42
+_ORD_DASH: Final[int] = 45
+_ORD_SLASH: Final[int] = 47
+_ORD_ZERO: Final[int] = 48
+_ORD_NINE: Final[int] = 57
+_ORD_COLON: Final[int] = 58
+_ORD_SEMI: Final[int] = 59
+_ORD_UPPER_A: Final[int] = 65
+_ORD_UPPER_E: Final[int] = 69
+_ORD_UPPER_G: Final[int] = 71
+_ORD_UPPER_N: Final[int] = 78
+_ORD_UPPER_Q: Final[int] = 81
+_ORD_UPPER_Z: Final[int] = 90
+_ORD_LBRACKET: Final[int] = 91
+_ORD_BACKSLASH: Final[int] = 92
+_ORD_RBRACKET: Final[int] = 93
+_ORD_UNDERSCORE: Final[int] = 95
+_ORD_BACKTICK: Final[int] = 96
+_ORD_LOWER_A: Final[int] = 97
+_ORD_LOWER_E: Final[int] = 101
+_ORD_LOWER_G: Final[int] = 103
+_ORD_LOWER_N: Final[int] = 110
+_ORD_LOWER_Q: Final[int] = 113
+_ORD_LOWER_Z: Final[int] = 122
+_ORD_E_PAIR: Final[frozenset[int]] = frozenset({_ORD_UPPER_E, _ORD_LOWER_E})
+_ORD_G_PAIR: Final[frozenset[int]] = frozenset({_ORD_UPPER_G, _ORD_LOWER_G})
+_ORD_N_PAIR: Final[frozenset[int]] = frozenset({_ORD_UPPER_N, _ORD_LOWER_N})
+_ORD_Q_PAIR: Final[frozenset[int]] = frozenset({_ORD_UPPER_Q, _ORD_LOWER_Q})
+_ORD_ORACLE_Q_STARTS: Final[frozenset[int]] = frozenset({_ORD_UPPER_Q, _ORD_LOWER_Q, _ORD_UPPER_N, _ORD_LOWER_N})
+
 SPLITTER_SLOTS: Final = (
     "_dialect",
     "_strip_trailing_semicolon",
@@ -90,6 +147,7 @@ SPLITTER_SLOTS: Final = (
     "_pattern_cache_key",
     "_result_cache",
     "_pattern_cache",
+    "_scan_flags",
 )
 
 
@@ -97,8 +155,110 @@ def _special_terminator_true(_tokens: "list[Token]", _pos: int) -> bool:
     return True
 
 
-_STRING_WRITER_TYPE: "type[Any] | None" = None
-_STRING_WRITER_RESOLVED = False
+def _build_ascii_masks(chars: str) -> "tuple[int, int]":
+    """Build two 63-bit ASCII lookup masks safe for signed ``i64`` shifts in mypyc."""
+    lo = 0
+    hi = 0
+    for ch in chars:
+        code = ord(ch)
+        if code < _MASK_LOW_LIMIT:
+            lo |= 1 << code
+        elif code < _MASK_HIGH_LIMIT:
+            hi |= 1 << (code - _MASK_LOW_LIMIT)
+    return lo, hi
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _DialectScanFlags:
+    """Precomputed lexical scan flags and trigger masks for built-in dialects."""
+
+    __slots__ = (
+        "backslash_strings",
+        "bracket_doubled_escape",
+        "check_tx_begin",
+        "dollar_quote",
+        "escape_strings",
+        "has_mysql_g",
+        "has_oracle_slash",
+        "has_tsql_go",
+        "hash_comments",
+        "is_oracle",
+        "is_postgres",
+        "is_snowflake",
+        "nested_block_comments",
+        "oracle_q_strings",
+        "semi_mask_hi",
+        "semi_mask_lo",
+        "semi_trigger_re",
+        "simple_dollar_only",
+        "slash_slash_comments",
+        "split_mask_hi",
+        "split_mask_lo",
+        "split_trigger_re",
+    )
+
+    def __init__(
+        self,
+        *,
+        backslash_strings: bool = False,
+        dollar_quote: bool = False,
+        simple_dollar_only: bool = False,
+        escape_strings: bool = False,
+        nested_block_comments: bool = False,
+        oracle_q_strings: bool = False,
+        hash_comments: bool = False,
+        slash_slash_comments: bool = False,
+        bracket_doubled_escape: bool = False,
+        has_mysql_g: bool = False,
+        has_oracle_slash: bool = False,
+        has_tsql_go: bool = False,
+        is_oracle: bool = False,
+        is_postgres: bool = False,
+        is_snowflake: bool = False,
+        check_tx_begin: bool = False,
+        keyword_initials: str = "",
+    ) -> None:
+        self.backslash_strings = backslash_strings
+        self.dollar_quote = dollar_quote
+        self.simple_dollar_only = simple_dollar_only
+        self.escape_strings = escape_strings
+        self.nested_block_comments = nested_block_comments
+        self.oracle_q_strings = oracle_q_strings
+        self.hash_comments = hash_comments
+        self.slash_slash_comments = slash_slash_comments
+        self.bracket_doubled_escape = bracket_doubled_escape
+        self.has_mysql_g = has_mysql_g
+        self.has_oracle_slash = has_oracle_slash
+        self.has_tsql_go = has_tsql_go
+        self.is_oracle = is_oracle
+        self.is_postgres = is_postgres
+        self.is_snowflake = is_snowflake
+        self.check_tx_begin = check_tx_begin
+
+        semi_chars = "'\"-/;"
+        if not is_snowflake:
+            semi_chars += "`["
+        if hash_comments:
+            semi_chars += "#"
+        if dollar_quote or simple_dollar_only:
+            semi_chars += "$"
+        if escape_strings:
+            semi_chars += "Ee"
+        if oracle_q_strings:
+            semi_chars += "QqNn"
+
+        split_chars = semi_chars + "()"
+        if has_mysql_g:
+            split_chars += "\\"
+        for ch in keyword_initials:
+            if ch not in split_chars:
+                split_chars += ch
+
+        self.semi_mask_lo, self.semi_mask_hi = _build_ascii_masks(semi_chars)
+        self.split_mask_lo, self.split_mask_hi = _build_ascii_masks(split_chars)
+        self.semi_trigger_re: Pattern[str] = re.compile("[" + re.escape(semi_chars) + "]")
+        self.split_trigger_re: Pattern[str] = re.compile("[" + re.escape(split_chars) + "]")
 
 
 class TokenType(Enum):
@@ -124,7 +284,8 @@ _IGNORABLE_TOKEN_TYPES: Final[frozenset[TokenType]] = frozenset({
 _SLASH_PREFIX_TOKEN_TYPES: Final[frozenset[TokenType]] = frozenset({TokenType.WHITESPACE, TokenType.COMMENT_LINE})
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class Token:
     """SQL token with metadata."""
 
@@ -672,6 +833,625 @@ _warned_unknown_dialects: OrderedDict[str, None] = OrderedDict()
 _splitter_cache: dict[tuple[str, bool], "StatementSplitter"] = {}
 
 
+_BUILTIN_SCAN_FLAGS: Final[dict[str, _DialectScanFlags]] = {
+    "generic": _DialectScanFlags(
+        backslash_strings=True, dollar_quote=True, escape_strings=True, check_tx_begin=True, keyword_initials="BbCcDdEe"
+    ),
+    "oracle": _DialectScanFlags(
+        oracle_q_strings=True, has_oracle_slash=True, is_oracle=True, keyword_initials="BbCcDdEe"
+    ),
+    "tsql": _DialectScanFlags(
+        bracket_doubled_escape=True, has_tsql_go=True, check_tx_begin=True, keyword_initials="BbCcEeGgTt"
+    ),
+    "postgresql": _DialectScanFlags(
+        dollar_quote=True, escape_strings=True, nested_block_comments=True, is_postgres=True, keyword_initials="BbCcEe"
+    ),
+    "mysql": _DialectScanFlags(
+        backslash_strings=True, hash_comments=True, has_mysql_g=True, check_tx_begin=True, keyword_initials="BbCcDdEe"
+    ),
+    "sqlite": _DialectScanFlags(check_tx_begin=True, keyword_initials="BbCcEe"),
+    "duckdb": _DialectScanFlags(
+        dollar_quote=True, nested_block_comments=True, check_tx_begin=True, keyword_initials="BbCcEe"
+    ),
+    "bigquery": _DialectScanFlags(check_tx_begin=True, keyword_initials="BbCcEe"),
+    "databricks": _DialectScanFlags(backslash_strings=True, check_tx_begin=True, keyword_initials="BbCcEe"),
+    "db2": _DialectScanFlags(check_tx_begin=True, keyword_initials="BbCcEe"),
+    "snowflake": _DialectScanFlags(
+        backslash_strings=True,
+        simple_dollar_only=True,
+        slash_slash_comments=True,
+        is_snowflake=True,
+        keyword_initials="BbCcDdEe",
+    ),
+}
+_BUILTIN_DIALECT_TYPES: Final[frozenset[type[DialectConfig]]] = frozenset({
+    GenericDialectConfig,
+    OracleDialectConfig,
+    TSQLDialectConfig,
+    PostgreSQLDialectConfig,
+    MySQLDialectConfig,
+    SQLiteDialectConfig,
+    DuckDBDialectConfig,
+    BigQueryDialectConfig,
+    DatabricksDialectConfig,
+    Db2DialectConfig,
+    SnowflakeDialectConfig,
+})
+
+
+def _is_ascii_ident_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        (_ORD_UPPER_A <= code <= _ORD_UPPER_Z)
+        or (_ORD_LOWER_A <= code <= _ORD_LOWER_Z)
+        or (_ORD_ZERO <= code <= _ORD_NINE)
+        or code == _ORD_UNDERSCORE
+    )
+
+
+def _is_word_boundary_char(ch: str) -> bool:
+    code = ord(ch)
+    if code < _ASCII_LIMIT:
+        return (
+            (_ORD_UPPER_A <= code <= _ORD_UPPER_Z)
+            or (_ORD_LOWER_A <= code <= _ORD_LOWER_Z)
+            or (_ORD_ZERO <= code <= _ORD_NINE)
+            or code == _ORD_UNDERSCORE
+        )
+    return ch.isalnum() or ch == "_"
+
+
+def _skip_quoted_backslash(sql: str, start: int, length: int, quote_code: int) -> int:
+    """Advance past a single- or double-quoted literal supporting doubled quotes and backslash escapes."""
+    quote_char = "'" if quote_code == _ORD_SQUOTE else '"'
+    pos = start + 1
+    next_q = sql.find(quote_char, pos)
+    if next_q < 0:
+        return length
+    bs = sql.find("\\", pos, next_q)
+    if bs < 0 and (next_q + 1 >= length or ord(sql[next_q + 1]) != quote_code):
+        return next_q + 1
+    if not _USE_NATIVE_SCAN:
+        pattern = _BACKSLASH_STRING_RE if quote_code == _ORD_SQUOTE else _BACKSLASH_DOUBLE_QUOTED_RE
+        matched = pattern.match(sql, start)
+        return length if matched is None else matched.end()
+    pos = bs + 2 if bs >= 0 else next_q + 2
+    while pos < length:
+        next_q = sql.find(quote_char, pos)
+        if next_q < 0:
+            return length
+        bs = sql.find("\\", pos, next_q)
+        if bs >= 0:
+            pos = bs + 2
+            continue
+        if next_q + 1 < length and ord(sql[next_q + 1]) == quote_code:
+            pos = next_q + 2
+            continue
+        return next_q + 1
+    return length
+
+
+def _skip_single_quoted_doubled(sql: str, start: int, length: int) -> int:
+    """Advance past an ANSI single-quoted literal with doubled quotes.
+
+    Returns ``-1`` when the literal is unterminated so callers match the
+    ``'(?:[^']|'')*'`` token pattern semantics.
+    """
+    pos = start + 1
+    while pos < length:
+        next_q = sql.find("'", pos)
+        if next_q < 0:
+            return -1
+        if next_q + 1 < length and ord(sql[next_q + 1]) == _ORD_SQUOTE:
+            pos = next_q + 2
+            continue
+        return next_q + 1
+    return -1
+
+
+def _skip_backtick_doubled(sql: str, start: int, length: int) -> int:
+    pos = start + 1
+    while pos < length:
+        next_q = sql.find("`", pos)
+        if next_q < 0:
+            return length
+        if next_q + 1 < length and ord(sql[next_q + 1]) == _ORD_BACKTICK:
+            pos = next_q + 2
+            continue
+        return next_q + 1
+    return length
+
+
+def _skip_bracket_doubled(sql: str, start: int, length: int) -> int:
+    pos = start + 1
+    while pos < length:
+        next_b = sql.find("]", pos)
+        if next_b < 0:
+            return length
+        if next_b + 1 < length and ord(sql[next_b + 1]) == _ORD_RBRACKET:
+            pos = next_b + 2
+            continue
+        return next_b + 1
+    return length
+
+
+def _skip_nested_block_comment(sql: str, start: int, length: int) -> int:
+    idx = start + 2
+    depth = 1
+    next_open = sql.find("/*", idx)
+    next_close = sql.find("*/", idx)
+    while depth > 0:
+        if next_close < 0:
+            return length
+        if 0 <= next_open < next_close:
+            depth += 1
+            idx = next_open + 2
+            next_open = sql.find("/*", idx)
+            if next_close < idx:
+                next_close = sql.find("*/", idx)
+        else:
+            depth -= 1
+            idx = next_close + 2
+            if depth == 0:
+                return idx
+            if 0 <= next_open < idx:
+                next_open = sql.find("/*", idx)
+            next_close = sql.find("*/", idx)
+    return idx
+
+
+def _skip_dollar_quoted(sql: str, start: int, length: int) -> int:
+    if start > 0:
+        prev = sql[start - 1]
+        if prev in {"_", "$"} or prev.isalnum():
+            return -1
+    if start + 1 < length and ord(sql[start + 1]) == _ORD_DOLLAR:
+        close = sql.find("$$", start + 2)
+        return length if close < 0 else close + 2
+    tag_match = _DOLLAR_QUOTE_START_PATTERN.match(sql, start)
+    if tag_match is None:
+        return -1
+    tag = tag_match.group(0)
+    close = sql.find(tag, start + len(tag))
+    return length if close < 0 else close + len(tag)
+
+
+def _skip_oracle_q_string(sql: str, start: int, length: int) -> int:
+    if start > 0 and _is_ascii_ident_char(sql[start - 1]):
+        return -1
+    q_pos = start
+    c0 = ord(sql[q_pos])
+    if c0 in _ORD_N_PAIR:
+        q_pos += 1
+        if q_pos >= length or ord(sql[q_pos]) not in _ORD_Q_PAIR:
+            return -1
+    elif c0 not in _ORD_Q_PAIR:
+        return -1
+    if q_pos + 2 >= length or ord(sql[q_pos + 1]) != _ORD_SQUOTE:
+        return -1
+    delim = sql[q_pos + 2]
+    if delim.isspace() or delim == "'":
+        return -1
+    closer = _ORACLE_Q_CLOSERS.get(delim, delim) + "'"
+    close = sql.find(closer, q_pos + 3)
+    return length if close < 0 else close + 2
+
+
+def _find_next_trigger_native(sql: str, start: int, length: int, mask_lo: i64, mask_hi: i64) -> int:
+    pos: i64 = start
+    end: i64 = length
+    low_limit: i64 = _MASK_LOW_LIMIT
+    high_limit: i64 = _MASK_HIGH_LIMIT
+    while pos < end:
+        code: i64 = ord(sql[pos])
+        if code < low_limit:
+            if (mask_lo >> code) & 1:
+                return pos
+        elif code < high_limit and (mask_hi >> (code - low_limit)) & 1:
+            return pos
+        pos += 1
+    return length
+
+
+def _skip_slash_comment(sql: str, pos: int, length: int, flags: _DialectScanFlags) -> int:
+    """Try to consume a ``/* ... */`` or Snowflake ``// ...`` comment at ``pos``."""
+    if pos + 1 >= length:
+        return 0
+    nxt = ord(sql[pos + 1])
+    if nxt == _ORD_STAR:
+        if flags.nested_block_comments:
+            return -(_skip_nested_block_comment(sql, pos, length) + 1)
+        close = sql.find("*/", pos + 2)
+        return -((length if close < 0 else close + 2) + 1)
+    if flags.slash_slash_comments and nxt == _ORD_SLASH and (pos == 0 or ord(sql[pos - 1]) != _ORD_COLON):
+        nl = sql.find("\n", pos + 2)
+        end = length if nl < 0 else nl
+        cr = sql.find("\r", pos + 2, end)
+        return -((cr if cr >= 0 else end) + 1)
+    return 0
+
+
+def _try_skip_literal_or_comment(sql: str, pos: int, length: int, code: int, flags: _DialectScanFlags) -> int:
+    """Try to consume a literal, quoted identifier, or comment at ``pos``.
+
+    Returns the end offset when a non-comment literal/identifier matched,
+    ``-(end + 1)`` when a comment matched, or ``0`` when nothing matched.
+    """
+    if code == _ORD_SQUOTE:
+        if flags.backslash_strings:
+            return _skip_quoted_backslash(sql, pos, length, _ORD_SQUOTE)
+        return max(0, _skip_single_quoted_doubled(sql, pos, length))
+    if code == _ORD_DQUOTE:
+        if flags.backslash_strings:
+            return _skip_quoted_backslash(sql, pos, length, _ORD_DQUOTE)
+        close = sql.find('"', pos + 1)
+        return length if close < 0 else close + 1
+    if code == _ORD_DASH:
+        if pos + 1 < length and ord(sql[pos + 1]) == _ORD_DASH:
+            nl = sql.find("\n", pos + 2)
+            end = length if nl < 0 else nl
+            if flags.is_snowflake:
+                cr = sql.find("\r", pos + 2, end)
+                if cr >= 0:
+                    end = cr
+            return -(end + 1)
+        return 0
+    if code == _ORD_SLASH:
+        return _skip_slash_comment(sql, pos, length, flags)
+    if code == _ORD_BACKTICK and not flags.is_snowflake:
+        return _skip_backtick_doubled(sql, pos, length)
+    if code == _ORD_LBRACKET and not flags.is_snowflake:
+        if flags.bracket_doubled_escape:
+            return _skip_bracket_doubled(sql, pos, length)
+        close = sql.find("]", pos + 1)
+        return length if close < 0 else close + 1
+    if code == _ORD_HASH and flags.hash_comments:
+        nl = sql.find("\n", pos + 1)
+        return -((length if nl < 0 else nl) + 1)
+    if code == _ORD_DOLLAR:
+        if flags.simple_dollar_only:
+            if pos + 1 < length and ord(sql[pos + 1]) == _ORD_DOLLAR:
+                close = sql.find("$$", pos + 2)
+                return length if close < 0 else close + 2
+            return 0
+        if flags.dollar_quote:
+            return max(0, _skip_dollar_quoted(sql, pos, length))
+        return 0
+    if code in _ORD_E_PAIR and flags.escape_strings:
+        if (
+            pos + 1 < length
+            and ord(sql[pos + 1]) == _ORD_SQUOTE
+            and (pos == 0 or not _is_ascii_ident_char(sql[pos - 1]))
+        ):
+            return _skip_quoted_backslash(sql, pos + 1, length, _ORD_SQUOTE)
+        return 0
+    if flags.oracle_q_strings and code in _ORD_ORACLE_Q_STARTS:
+        return max(0, _skip_oracle_q_string(sql, pos, length))
+    return 0
+
+
+def _oracle_slash_on_own_line(sql: str, slash_pos: int) -> bool:
+    """Return True when an Oracle ``/`` has only whitespace on its line before it."""
+    line_start = sql.rfind("\n", 0, slash_pos) + 1
+    prefix = sql[line_start:slash_pos]
+    return not prefix or prefix.isspace()
+
+
+def _oracle_has_upcoming_slash(sql: str, semi_pos: int, length: int) -> bool:
+    """Return True when an Oracle semicolon is followed by a standalone ``/`` after a newline."""
+    pos = semi_pos + 1
+    found_newline = False
+    while pos < length:
+        ch = sql[pos]
+        if ch.isspace():
+            if ch == "\n":
+                found_newline = True
+            pos += 1
+            continue
+        if ch == "-" and pos + 1 < length and sql[pos + 1] == "-":
+            nl = sql.find("\n", pos + 2)
+            if nl < 0:
+                return False
+            pos = nl
+            continue
+        if ch == "/" and pos + 1 < length and sql[pos + 1] == "*":
+            close = sql.find("*/", pos + 2)
+            if close < 0:
+                return False
+            pos = close + 2
+            continue
+        if ch == "/":
+            return found_newline and _oracle_slash_on_own_line(sql, pos)
+        return False
+    return False
+
+
+def _oracle_is_real_end(sql: str, end_pos: int, length: int) -> bool:
+    """Return False when Oracle ``END`` is followed by ``IF``, ``LOOP``, ``CASE``, or ``WHILE``."""
+    pos = end_pos
+    while pos < length and sql[pos].isspace():
+        pos += 1
+    if pos >= length:
+        return True
+    ch = sql[pos]
+    if not (ch.isalpha() or ch == "_"):
+        return True
+    w_end = pos + 1
+    while w_end < length:
+        c = sql[w_end]
+        if c.isalnum() or c in {"_", "$"}:
+            w_end += 1
+        else:
+            break
+    if w_end < length:
+        nxt = sql[w_end]
+        if not nxt.isspace() and nxt not in ";/()'\"`[":
+            return True
+    return sql[pos:w_end].upper() not in _ORACLE_END_FOLLOWERS
+
+
+def _contains_semicolon_fast(sql: str, flags: _DialectScanFlags) -> bool:
+    """Scan ``sql`` for a ``;`` outside literals, quoted identifiers, and comments."""
+    length = len(sql)
+    pos = 0
+    use_native = _USE_NATIVE_SCAN
+    mask_lo: i64 = flags.semi_mask_lo
+    mask_hi: i64 = flags.semi_mask_hi
+    trigger_search = flags.semi_trigger_re.search
+    while pos < length:
+        if use_native:
+            pos = _find_next_trigger_native(sql, pos, length, mask_lo, mask_hi)
+            if pos >= length:
+                return False
+        else:
+            match = trigger_search(sql, pos)
+            if match is None:
+                return False
+            pos = match.start()
+        code = ord(sql[pos])
+        if code == _ORD_SEMI:
+            return True
+        skipped = _try_skip_literal_or_comment(sql, pos, length, code, flags)
+        if skipped > 0:
+            pos = skipped
+        elif skipped < 0:
+            pos = -skipped - 1
+        else:
+            pos += 1
+    return False
+
+
+def _advance_word_in_split(
+    sql: str,
+    pos: int,
+    length: int,
+    flags: _DialectScanFlags,
+    block_starters: "set[str]",
+    block_enders: "set[str]",
+    batch_separators: "set[str]",
+    max_nesting_depth: int,
+    block_stack: "list[str]",
+    paren_depth: int,
+    first_kw: str,
+) -> "tuple[int, str, bool, bool]":
+    """Classify a candidate keyword at ``pos``.
+
+    Returns ``(next_pos, updated_first_kw, last_was_oracle_end, is_batch_sep)``.
+    """
+    if pos > 0 and _is_word_boundary_char(sql[pos - 1]):
+        return pos + 1, first_kw, False, False
+    word_end = pos + 1
+    while word_end < length and _is_word_boundary_char(sql[word_end]):
+        word_end += 1
+    word_upper = sql[pos:word_end].upper()
+
+    if word_upper == "BEGIN":
+        if flags.is_postgres:
+            ba_match = _PG_BEGIN_ATOMIC_RE.match(sql, pos)
+            if ba_match is not None:
+                block_stack.append("BEGIN ATOMIC")
+                if len(block_stack) > max_nesting_depth:
+                    msg = f"Maximum nesting depth ({max_nesting_depth}) exceeded"
+                    raise SQLParsingError(msg)
+                return ba_match.end(), first_kw or "BEGIN ATOMIC", False, False
+        if (flags.check_tx_begin and _TRANSACTION_BEGIN_RE.match(sql, pos) is not None) or (
+            flags.is_snowflake and _SNOWFLAKE_TX_BEGIN_RE.match(sql, pos) is not None
+        ):
+            return word_end, first_kw, False, False
+
+    if flags.is_snowflake and word_upper == "END":
+        nb_match = _SNOWFLAKE_END_NON_BLOCK_RE.match(sql, pos)
+        if nb_match is not None:
+            return nb_match.end(), first_kw, False, False
+        ec_match = _SNOWFLAKE_END_CASE_RE.match(sql, pos)
+        if ec_match is not None:
+            if block_stack and block_stack[-1] == "CASE":
+                block_stack.pop()
+            return ec_match.end(), first_kw or "END CASE", False, False
+
+    if word_upper in block_starters:
+        if flags.is_snowflake and word_upper == "BEGIN" and block_stack and block_stack[-1] == "DECLARE":
+            block_stack[-1] = "BEGIN"
+        else:
+            block_stack.append(word_upper)
+            if len(block_stack) > max_nesting_depth:
+                msg = f"Maximum nesting depth ({max_nesting_depth}) exceeded"
+                raise SQLParsingError(msg)
+        return word_end, first_kw or word_upper, False, False
+
+    if word_upper in block_enders:
+        if block_stack and (not flags.is_oracle or _oracle_is_real_end(sql, word_end, length)):
+            block_stack.pop()
+        return word_end, first_kw or word_upper, flags.is_oracle and word_upper == "END", False
+
+    if flags.has_tsql_go and word_upper in batch_separators:
+        if not block_stack and paren_depth == 0:
+            return word_end, "", False, True
+        return word_end, first_kw or word_upper, False, False
+
+    if not flags.is_snowflake:
+        while word_end < length and sql[word_end] == "$":
+            word_end += 1
+            while word_end < length and _is_word_boundary_char(sql[word_end]):
+                word_end += 1
+    return word_end, first_kw, False, False
+
+
+def _append_trimmed_statement(statements: "list[str]", sql: str, start: int, end: int, has_executable: bool) -> None:
+    """Append ``sql[start:end].strip()`` when non-empty and executable."""
+    if not has_executable:
+        return
+    statement = sql[start:end].strip()
+    if statement:
+        statements.append(statement)
+
+
+def _scan_split_fast(
+    sql: str,
+    flags: _DialectScanFlags,
+    block_starters: "set[str]",
+    block_enders: "set[str]",
+    batch_separators: "set[str]",
+    max_nesting_depth: int,
+    strip_trailing_semicolon: bool,
+) -> "list[str]":
+    """Split ``sql`` into statements using direct slices without per-token allocations."""
+    statements: list[str] = []
+    length = len(sql)
+    pos = 0
+    stmt_start = 0
+    has_executable = False
+    first_kw = ""
+    last_non_ws_was_end = False
+    paren_depth = 0
+    block_stack: list[str] = []
+
+    use_native = _USE_NATIVE_SCAN
+    mask_lo: i64 = flags.split_mask_lo
+    mask_hi: i64 = flags.split_mask_hi
+    trigger_search = flags.split_trigger_re.search
+    is_oracle = flags.is_oracle
+    has_oracle_slash = flags.has_oracle_slash
+    has_mysql_g = flags.has_mysql_g
+
+    while pos < length:
+        if use_native:
+            next_pos = _find_next_trigger_native(sql, pos, length, mask_lo, mask_hi)
+        else:
+            match = trigger_search(sql, pos)
+            next_pos = length if match is None else match.start()
+
+        if next_pos > pos:
+            if not sql[pos:next_pos].isspace():
+                has_executable = True
+                last_non_ws_was_end = False
+            pos = next_pos
+            if pos >= length:
+                break
+
+        code = ord(sql[pos])
+        skipped = _try_skip_literal_or_comment(sql, pos, length, code, flags)
+        if skipped != 0:
+            if skipped > 0:
+                has_executable = True
+                last_non_ws_was_end = False
+                pos = skipped
+            else:
+                last_non_ws_was_end = False
+                pos = -skipped - 1
+            continue
+
+        if code == _ORD_SEMI:
+            is_top_term = (
+                not block_stack
+                and paren_depth == 0
+                and not (is_oracle and last_non_ws_was_end and _oracle_has_upcoming_slash(sql, pos, length))
+            )
+            if is_top_term:
+                end_slice = pos if (strip_trailing_semicolon and first_kw not in _PLSQL_BLOCK_STARTERS) else pos + 1
+                _append_trimmed_statement(statements, sql, stmt_start, end_slice, has_executable)
+                stmt_start = pos + 1
+                has_executable = False
+                first_kw = ""
+                paren_depth = 0
+            else:
+                has_executable = True
+            last_non_ws_was_end = False
+            pos += 1
+            continue
+
+        if code in {_ORD_LPAREN, _ORD_RPAREN}:
+            paren_depth = paren_depth + 1 if code == _ORD_LPAREN else max(0, paren_depth - 1)
+            has_executable = True
+            last_non_ws_was_end = False
+            pos += 1
+            continue
+
+        if code == _ORD_SLASH and has_oracle_slash:
+            if not block_stack and paren_depth == 0 and _oracle_slash_on_own_line(sql, pos):
+                _append_trimmed_statement(
+                    statements, sql, stmt_start, pos if strip_trailing_semicolon else pos + 1, has_executable
+                )
+                stmt_start = pos + 1
+                has_executable = False
+                first_kw = ""
+                paren_depth = 0
+            else:
+                has_executable = True
+            last_non_ws_was_end = False
+            pos += 1
+            continue
+
+        if code == _ORD_BACKSLASH and has_mysql_g and pos + 1 < length and ord(sql[pos + 1]) in _ORD_G_PAIR:
+            if not block_stack and paren_depth == 0:
+                _append_trimmed_statement(
+                    statements, sql, stmt_start, pos if strip_trailing_semicolon else pos + 2, has_executable
+                )
+                stmt_start = pos + 2
+                has_executable = False
+                first_kw = ""
+                paren_depth = 0
+            else:
+                has_executable = True
+            last_non_ws_was_end = False
+            pos += 2
+            continue
+
+        if (_ORD_UPPER_A <= code <= _ORD_UPPER_Z) or (_ORD_LOWER_A <= code <= _ORD_LOWER_Z):
+            word_end, first_kw, last_non_ws_was_end, is_batch_sep = _advance_word_in_split(
+                sql,
+                pos,
+                length,
+                flags,
+                block_starters,
+                block_enders,
+                batch_separators,
+                max_nesting_depth,
+                block_stack,
+                paren_depth,
+                first_kw,
+            )
+            if is_batch_sep:
+                _append_trimmed_statement(statements, sql, stmt_start, pos, has_executable)
+                stmt_start = word_end
+                has_executable = False
+                paren_depth = 0
+            else:
+                has_executable = True
+            pos = word_end
+            continue
+
+        has_executable = True
+        last_non_ws_was_end = False
+        pos += 1
+
+    if stmt_start < length:
+        _append_trimmed_statement(statements, sql, stmt_start, length, has_executable)
+
+    return statements
+
+
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class StatementSplitter:
     """SQL script splitter with caching and dialect support."""
@@ -687,6 +1467,9 @@ class StatementSplitter:
         """
         self._dialect = dialect
         self._strip_trailing_semicolon = strip_trailing_semicolon
+        self._scan_flags: _DialectScanFlags | None = (
+            _BUILTIN_SCAN_FLAGS.get(dialect.name) if type(dialect) in _BUILTIN_DIALECT_TYPES else None
+        )
         self._token_patterns = dialect.get_all_token_patterns()
 
         self._pattern_cache_key = f"{dialect.name}:{hash(tuple(str(p) for _, p in self._token_patterns))}"
@@ -821,15 +1604,25 @@ class StatementSplitter:
         Returns:
             List of individual SQL statements
         """
+        scan_flags = self._scan_flags
+        dialect = self._dialect
+        if scan_flags is not None:
+            return _scan_split_fast(
+                sql,
+                scan_flags,
+                dialect.block_starters,
+                dialect.block_enders,
+                dialect.batch_separators,
+                dialect.max_nesting_depth,
+                self._strip_trailing_semicolon,
+            )
+
         statements = []
         current_statement_tokens = []
-        string_writer_type = _librt_string_writer_type()
-        current_statement_writer = string_writer_type() if string_writer_type is not None else None
         current_statement_chars: list[str] = []
         current_statement_fragment_count = 0
         block_stack: list[str] = []
         paren_depth = 0
-        dialect = self._dialect
         block_starters = dialect.block_starters
         block_enders = dialect.block_enders
         special_terminators = dialect.special_terminators
@@ -842,10 +1635,7 @@ class StatementSplitter:
 
         for token_idx, token in enumerate(all_tokens):
             current_statement_fragment_count += 1
-            if current_statement_writer is None:
-                current_statement_chars.append(token.value)
-            else:
-                current_statement_writer.write(token.value)
+            current_statement_chars.append(token.value)
 
             current_statement_tokens.append(token)
             if token.type in _IGNORABLE_TOKEN_TYPES:
@@ -888,10 +1678,8 @@ class StatementSplitter:
             if is_terminator:
                 if token.type == TokenType.KEYWORD and token_upper in batch_separators:
                     statement = "".join(item.value for item in current_statement_tokens[:-1]).strip()
-                elif current_statement_writer is None:
-                    statement = "".join(current_statement_chars).strip()
                 else:
-                    statement = cast("str", current_statement_writer.getvalue()).strip()
+                    statement = "".join(current_statement_chars).strip()
 
                 is_plsql_block = self._is_plsql_block(current_statement_tokens)
 
@@ -907,16 +1695,12 @@ class StatementSplitter:
                 if statement and self._contains_executable_content(content_tokens):
                     statements.append(statement)
                 current_statement_tokens = []
-                current_statement_writer = string_writer_type() if string_writer_type is not None else None
                 current_statement_chars = []
                 current_statement_fragment_count = 0
                 paren_depth = 0
 
         if current_statement_fragment_count:
-            if current_statement_writer is None:
-                statement = "".join(current_statement_chars).strip()
-            else:
-                statement = cast("str", current_statement_writer.getvalue()).strip()
+            statement = "".join(current_statement_chars).strip()
             if statement and self._contains_executable_content(current_statement_tokens):
                 statements.append(statement)
 
@@ -988,6 +1772,8 @@ def contains_statement_terminator(fragment: str, dialect: str | None = None) -> 
     if ";" not in fragment:
         return False
     splitter = _get_cached_splitter(dialect, strip_trailing_terminator=False)
+    if splitter._scan_flags is not None:
+        return _contains_semicolon_fast(fragment, splitter._scan_flags)
     return any(token.type == TokenType.TERMINATOR and token.value == ";" for token in splitter._tokenize(fragment))
 
 
@@ -1025,21 +1811,6 @@ def _get_cached_splitter(dialect: str | None, *, strip_trailing_terminator: bool
                 splitter = StatementSplitter(config_class(), strip_trailing_semicolon=strip_trailing_terminator)
                 _splitter_cache[cache_key] = splitter
     return splitter
-
-
-def _librt_string_writer_type() -> "type[Any] | None":
-    """Return librt's StringWriter when the optional performance helper exists."""
-    global _STRING_WRITER_RESOLVED, _STRING_WRITER_TYPE
-    if _STRING_WRITER_RESOLVED:
-        return _STRING_WRITER_TYPE
-    try:
-        from librt.strings import StringWriter
-    except ImportError:
-        _STRING_WRITER_TYPE = None
-    else:
-        _STRING_WRITER_TYPE = StringWriter
-    _STRING_WRITER_RESOLVED = True
-    return _STRING_WRITER_TYPE
 
 
 def _get_pattern_cache() -> LRUCache:

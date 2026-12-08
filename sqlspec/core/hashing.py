@@ -6,8 +6,9 @@ filters, and AST sub-expressions.
 
 import hashlib
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, final
 
+from mypy_extensions import mypyc_attr
 from sqlglot import exp
 
 from sqlspec.core._ordering import has_default_nulls, has_explicit_nulls
@@ -31,6 +32,16 @@ __all__ = (
 
 
 _HASH_SIMPLE_TYPES: Final[frozenset[type]] = frozenset({str, int, bool, float, type(None)})
+_DIGEST_HEADER_CACHE_LIMIT: Final[int] = 2048
+_PAIR_ARG_COUNT: Final[int] = 2
+_ARG_COUNT_HEADER_LIMIT: Final[int] = 32
+_LIST_LEN_HEADER_LIMIT: Final[int] = 64
+_STR_LEN_HEADER_LIMIT: Final[int] = 128
+_EXPR_TYPE_HEADERS: dict[type, bytes] = {}
+_VALUE_TYPE_HEADERS: dict[type, bytes] = {}
+_ARG_COUNT_HEADERS: Final[tuple[bytes, ...]] = tuple(f"A{i};".encode("ascii") for i in range(_ARG_COUNT_HEADER_LIMIT))
+_LIST_LEN_HEADERS: Final[tuple[bytes, ...]] = tuple(f"L{i};".encode("ascii") for i in range(_LIST_LEN_HEADER_LIMIT))
+_STR_LEN_HEADERS: Final[tuple[bytes, ...]] = tuple(f"S{i}:".encode("ascii") for i in range(_STR_LEN_HEADER_LIMIT))
 
 
 def hash_expression(expr: "exp.Expr | None", _seen: "set[int] | None" = None) -> int:
@@ -54,7 +65,8 @@ def hash_expression(expr: "exp.Expr | None", _seen: "set[int] | None" = None) ->
         return hash(expr_id)
 
     _seen.add(expr_id)
-    components: list[Any] = [type(expr).__name__]
+    expr_type = type(expr)
+    components: list[Any] = [expr_type.__name__]
 
     if isinstance(expr, exp.Expression):
         args = expr.args
@@ -67,7 +79,25 @@ def hash_expression(expr: "exp.Expr | None", _seen: "set[int] | None" = None) ->
                 if isinstance(value, exp.Expr)
                 else (hash(value) if type(value) in _HASH_SIMPLE_TYPES else _hash_value(value, _seen))
             )
-        elif arg_count > 1:
+        elif arg_count == _PAIR_ARG_COUNT:
+            it = iter(args.items())
+            k1, v1 = next(it)
+            k2, v2 = next(it)
+            if k1 > k2:
+                k1, v1, k2, v2 = k2, v2, k1, v1
+            components.append(k1)
+            components.append(
+                hash_expression(v1, _seen)
+                if isinstance(v1, exp.Expr)
+                else (hash(v1) if type(v1) in _HASH_SIMPLE_TYPES else _hash_value(v1, _seen))
+            )
+            components.append(k2)
+            components.append(
+                hash_expression(v2, _seen)
+                if isinstance(v2, exp.Expr)
+                else (hash(v2) if type(v2) in _HASH_SIMPLE_TYPES else _hash_value(v2, _seen))
+            )
+        elif arg_count > _PAIR_ARG_COUNT:
             for key, value in sorted(args.items()):
                 components.append(key)
                 components.append(
@@ -75,10 +105,11 @@ def hash_expression(expr: "exp.Expr | None", _seen: "set[int] | None" = None) ->
                     if isinstance(value, exp.Expr)
                     else (hash(value) if type(value) in _HASH_SIMPLE_TYPES else _hash_value(value, _seen))
                 )
-        if has_default_nulls(expr):
-            components.append("default_nulls")
-        if has_explicit_nulls(expr):
-            components.append("explicit_nulls")
+        if expr_type is exp.Ordered:
+            if has_default_nulls(expr):
+                components.append("default_nulls")
+            if has_explicit_nulls(expr):
+                components.append("explicit_nulls")
     else:
         components.append(hash(expr.sql(copy=False)))
 
@@ -106,12 +137,15 @@ def hash_parameters(
     if positional_parameters:
         hashable_parameters: list[tuple[Any, Any]] = []
         for param in positional_parameters:
-            if isinstance(param, TypedParameter):
+            param_type = type(param)
+            if param_type in _HASH_SIMPLE_TYPES:
+                hashable_parameters.append((param, "primitive"))
+            elif param_type is TypedParameter or isinstance(param, TypedParameter):
                 if isinstance(param.value, (list, dict)):
                     hashable_parameters.append((repr(param.value), param.original_type))
                 else:
                     hashable_parameters.append((param.value, param.original_type))
-            elif isinstance(param, (list, dict)):
+            elif param_type is list or param_type is dict or isinstance(param, (list, dict)):
                 hashable_parameters.append((repr(param), "unhashable"))
             else:
                 try:
@@ -125,12 +159,15 @@ def hash_parameters(
     if named_parameters:
         hashable_items: list[tuple[str, tuple[Any, Any]]] = []
         for key, value in sorted(named_parameters.items()):
-            if isinstance(value, TypedParameter):
+            value_type = type(value)
+            if value_type in _HASH_SIMPLE_TYPES:
+                hashable_items.append((key, (value, "primitive")))
+            elif value_type is TypedParameter or isinstance(value, TypedParameter):
                 if isinstance(value.value, (list, dict)):
                     hashable_items.append((key, (repr(value.value), value.original_type)))
                 else:
                     hashable_items.append((key, (value.value, value.original_type)))
-            elif isinstance(value, (list, dict)):
+            elif value_type is list or value_type is dict or isinstance(value, (list, dict)):
                 hashable_items.append((key, (repr(value), "unhashable")))
             else:
                 try:
@@ -176,7 +213,7 @@ def hash_sql_statement(statement: "SQL") -> str:
     Returns:
         Cache key string
     """
-    stmt_expr = statement.statement_expression
+    stmt_expr = statement._peek_expression()
     expr_hash = hash_expression(stmt_expr) if is_expression(stmt_expr) else hash(statement.raw_sql)
 
     param_hash = hash_parameters(
@@ -267,13 +304,50 @@ def _expression_cache_fingerprint(
     return hashlib.blake2b(repr(components).encode(), digest_size=16).hexdigest()
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _ArgKey:
     """Marks an argument name on the digest work stack."""
 
-    __slots__ = ("name",)
+    __slots__ = ("header", "name")
 
     def __init__(self, name: str) -> None:
         self.name = name
+        self.header = b"K" + name.encode() + b";"
+
+
+_ARG_KEY_CACHE: dict[str, _ArgKey] = {}
+_COMMENTS_ARG_KEY: Final[_ArgKey] = _ArgKey("comments")
+
+
+def _get_arg_key(name: str) -> _ArgKey:
+    cached = _ARG_KEY_CACHE.get(name)
+    if cached is not None:
+        return cached
+    key = _ArgKey(name)
+    if len(_ARG_KEY_CACHE) < _DIGEST_HEADER_CACHE_LIMIT:
+        _ARG_KEY_CACHE[name] = key
+    return key
+
+
+def _get_expr_type_header(node_type: type) -> bytes:
+    cached = _EXPR_TYPE_HEADERS.get(node_type)
+    if cached is not None:
+        return cached
+    header = b"E" + node_type.__name__.encode() + b";"
+    if len(_EXPR_TYPE_HEADERS) < _DIGEST_HEADER_CACHE_LIMIT:
+        _EXPR_TYPE_HEADERS[node_type] = header
+    return header
+
+
+def _get_value_type_header(node_type: type) -> bytes:
+    cached = _VALUE_TYPE_HEADERS.get(node_type)
+    if cached is not None:
+        return cached
+    header = b"V" + node_type.__name__.encode() + b":"
+    if len(_VALUE_TYPE_HEADERS) < _DIGEST_HEADER_CACHE_LIMIT:
+        _VALUE_TYPE_HEADERS[node_type] = header
+    return header
 
 
 def _expression_digest(expr: "exp.Expr") -> str:
@@ -284,68 +358,107 @@ def _expression_digest(expr: "exp.Expr") -> str:
     name order. Argument counts preserve node boundaries, and leaf lengths delimit adjacent values.
     Repeat visits contribute a reference to the first visit, which also ends cyclic trees.
     """
-    hasher = hashlib.blake2b(digest_size=16)
-    update = hasher.update
+    chunks: list[bytes] = []
+    append = chunks.append
     ordinals: dict[int, int] = {}
     stack: list[Any] = [expr]
+    arg_count_headers = _ARG_COUNT_HEADERS
+    list_len_headers = _LIST_LEN_HEADERS
+    str_len_headers = _STR_LEN_HEADERS
+    arg_key_cache = _ARG_KEY_CACHE
+    expr_headers = _EXPR_TYPE_HEADERS
     while stack:
         node = stack.pop()
+        node_type = type(node)
+        if node_type is _ArgKey:
+            append(node.header)
+            continue
+        if node_type is str:
+            encoded = node.encode("utf-8", "surrogatepass")
+            enc_len = len(encoded)
+            append(str_len_headers[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
+            append(encoded)
+            continue
         if isinstance(node, exp.Expr):
             node_id = id(node)
             first_visit = ordinals.get(node_id)
             if first_visit is not None:
-                update(b"R%d;" % first_visit)
+                append(b"R%d;" % first_visit)
                 continue
             ordinals[node_id] = len(ordinals)
-            update(b"E")
-            update(type(node).__name__.encode())
-            update(b";")
+            header = expr_headers.get(node_type)
+            append(header if header is not None else _get_expr_type_header(node_type))
             if not isinstance(node, exp.Expression):
-                _update_digest_text(update, node.sql(copy=False))
+                _append_digest_text(chunks, node.sql(copy=False))
                 continue
-            if has_default_nulls(node):
-                update(b"d")
-            if has_explicit_nulls(node):
-                update(b"x")
+            if node_type is exp.Ordered:
+                if has_default_nulls(node):
+                    append(b"d")
+                if has_explicit_nulls(node):
+                    append(b"x")
             pending = len(stack)
             comments = node.comments
             if comments:
                 stack.append(comments)
-                stack.append(_ArgKey("comments"))
+                stack.append(_COMMENTS_ARG_KEY)
             args = node.args
-            for name in sorted(args, reverse=True):
-                value = args[name]
-                if value is None:
-                    continue
-                stack.append(value)
-                stack.append(_ArgKey(name))
-            update(b"A%d;" % ((len(stack) - pending) // 2))
-        elif type(node) is _ArgKey:
-            update(b"K")
-            update(node.name.encode())
-            update(b";")
-        elif type(node) is str:
-            _update_digest_text(update, node)
-        elif type(node) is list or type(node) is tuple:
-            update(b"L%d;" % len(node))
-            stack.extend(reversed(node))
-        elif isinstance(node, dict):
-            update(b"M%d;" % len(node))
+            arg_len = len(args)
+            if arg_len == 1:
+                name, value = next(iter(args.items()))
+                if value is not None:
+                    stack.append(value)
+                    cached_key = arg_key_cache.get(name)
+                    stack.append(cached_key if cached_key is not None else _get_arg_key(name))
+            elif arg_len == _PAIR_ARG_COUNT:
+                it = iter(args.items())
+                k1, v1 = next(it)
+                k2, v2 = next(it)
+                if k1 < k2:
+                    k1, v1, k2, v2 = k2, v2, k1, v1
+                if v1 is not None:
+                    stack.append(v1)
+                    cached_key = arg_key_cache.get(k1)
+                    stack.append(cached_key if cached_key is not None else _get_arg_key(k1))
+                if v2 is not None:
+                    stack.append(v2)
+                    cached_key = arg_key_cache.get(k2)
+                    stack.append(cached_key if cached_key is not None else _get_arg_key(k2))
+            elif arg_len > _PAIR_ARG_COUNT:
+                for name in sorted(args, reverse=True):
+                    value = args[name]
+                    if value is None:
+                        continue
+                    stack.append(value)
+                    cached_key = arg_key_cache.get(name)
+                    stack.append(cached_key if cached_key is not None else _get_arg_key(name))
+            pushed_pairs = (len(stack) - pending) >> 1
+            append(
+                arg_count_headers[pushed_pairs] if pushed_pairs < _ARG_COUNT_HEADER_LIMIT else b"A%d;" % pushed_pairs
+            )
+        elif node_type is list or node_type is tuple:
+            seq_len = len(node)
+            append(list_len_headers[seq_len] if seq_len < _LIST_LEN_HEADER_LIMIT else b"L%d;" % seq_len)
+            if seq_len:
+                stack.extend(node[::-1])
+        elif node_type is dict or isinstance(node, dict):
+            append(b"M%d;" % len(node))
             for key in sorted(node, key=repr, reverse=True):
                 stack.append(node[key])
-                stack.append(_ArgKey(repr(key)))
+                key_repr = repr(key)
+                cached_key = arg_key_cache.get(key_repr)
+                stack.append(cached_key if cached_key is not None else _get_arg_key(key_repr))
         else:
-            update(b"V")
-            update(type(node).__name__.encode())
-            update(b":")
-            _update_digest_text(update, repr(node))
-    return hasher.hexdigest()
+            v_header = _VALUE_TYPE_HEADERS.get(node_type)
+            append(v_header if v_header is not None else _get_value_type_header(node_type))
+            _append_digest_text(chunks, repr(node))
+    return hashlib.blake2b(b"".join(chunks), digest_size=16).hexdigest()
 
 
-def _update_digest_text(update: Any, text: str) -> None:
+def _append_digest_text(chunks: "list[bytes]", text: str) -> None:
     encoded = text.encode("utf-8", "surrogatepass")
-    update(b"S%d:" % len(encoded))
-    update(encoded)
+    enc_len = len(encoded)
+    chunks.append(_STR_LEN_HEADERS[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
+    chunks.append(encoded)
 
 
 def _freeze_cache_value(value: Any) -> Any:
