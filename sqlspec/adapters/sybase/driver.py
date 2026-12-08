@@ -21,6 +21,7 @@ from sqlspec.adapters.sybase.core import (
     prepare_execute_many_statement,
     prepare_execution_statement,
     resolve_column_names,
+    resolve_column_types,
     resolve_many_rowcount,
     resolve_rowcount,
 )
@@ -76,7 +77,7 @@ class SybaseExceptionHandler(BaseSyncExceptionHandler):
 class SybaseStreamSource:
     """Native Sybase pymssql chunk source backed by ``cursor.fetchmany()``."""
 
-    __slots__ = ("_chunk_size", "_column_names", "_cursor_manager", "_driver", "_parameters", "_sql")
+    __slots__ = ("_chunk_size", "_column_names", "_cursor_manager", "_driver", "_parameters", "_sql", "column_types")
 
     def __init__(self, driver: "SybaseDriver", sql: str, parameters: Any, chunk_size: int) -> None:
         self._driver = driver
@@ -85,6 +86,7 @@ class SybaseStreamSource:
         self._chunk_size = chunk_size
         self._cursor_manager: SybaseCursor | None = None
         self._column_names: list[str] | None = None
+        self.column_types: dict[str, str] | None = None
 
     def start(self) -> None:
         cursor_manager = self._driver.with_cursor(self._driver.connection)
@@ -105,6 +107,7 @@ class SybaseStreamSource:
             else:
                 self._driver._run_with_exception_handler(handler, cursor.execute, sql, exec_params)
             self._driver._check_pending_exception(handler)
+            self.column_types = resolve_column_types(cursor.description or None)
         except BaseException:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
@@ -128,8 +131,11 @@ class SybaseStreamSource:
             return []
         column_names = self._column_names
         if column_names is None:
-            column_names = resolve_column_names(cursor.description or None, self._driver._column_name_cache)
+            description = cursor.description or None
+            column_names = resolve_column_names(description, self._driver._column_name_cache)
             self._column_names = column_names
+            if self.column_types is None:
+                self.column_types = resolve_column_types(description)
         return rows_to_dicts(rows, column_names)
 
     def close(self, error: bool = False) -> None:
@@ -187,6 +193,7 @@ class SybaseDriver(SyncDriverAdapterBase):
             fetched_data = cursor.fetchall()
             description = cursor.description or None
             rows, column_names, row_format = collect_rows(fetched_data, description, self._column_name_cache)
+            column_types = resolve_column_types(description)
             return self.create_execution_result(
                 cursor,
                 selected_data=rows,
@@ -194,6 +201,7 @@ class SybaseDriver(SyncDriverAdapterBase):
                 data_row_count=len(rows),
                 is_select_result=True,
                 row_format=row_format,
+                column_types=column_types,
             )
 
         return self.create_execution_result(cursor, rowcount_override=resolve_rowcount(cursor))

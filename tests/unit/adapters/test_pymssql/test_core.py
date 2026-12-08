@@ -1,12 +1,17 @@
 """pymssql core helper tests."""
 
+import datetime as dt
+from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
+import pymssql
 import pytest
 from pymssql import _mssql
 
 from sqlspec.adapters.pymssql.core import (
     build_connection_config,
+    build_describe_first_result_set_sql,
     build_insert_statement,
     collect_rows,
     create_mapped_exception,
@@ -15,11 +20,13 @@ from sqlspec.adapters.pymssql.core import (
     extract_error_number,
     format_identifier,
     has_literal_percent,
+    map_tsql_type_to_arrow_token,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
     prepare_execute_many_statement,
     prepare_execution_statement,
     quote_bracket_identifier,
+    resolve_column_types,
 )
 from sqlspec.core import SQL, ParameterStyle
 from sqlspec.exceptions import (
@@ -404,3 +411,130 @@ def test_replica_error_mapping_preserves_native_cause(code: int) -> None:
     mapped = create_mapped_exception(error)
     assert isinstance(mapped, ReplicaUnavailableError if code == 976 else ReadOnlyTransactionError)
     assert mapped.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (None, None),
+        ([], None),
+        ([("id",), ("name",)], None),
+        (
+            [
+                ("label", pymssql.STRING, None, None, None, None, True),
+                ("seen_at", pymssql.BINARY, None, None, None, None, True),
+                ("attempts", pymssql.NUMBER, None, None, None, None, True),
+                ("created_at", pymssql.DATETIME, None, None, None, None, True),
+                ("amount", pymssql.DECIMAL, None, None, None, None, True),
+                ("exact_dec", pymssql.DECIMAL, None, None, 10, 2, True),
+            ],
+            {
+                "label": "string",
+                "seen_at": "null",
+                "attempts": "null",
+                "created_at": "timestamp",
+                "amount": "decimal",
+                "exact_dec": "decimal(10,2)",
+            },
+        ),
+        (
+            [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)],
+            {"a": "string", "b": "null", "c": "null", "d": "timestamp", "e": "decimal"},
+        ),
+        ([("bad_bool", True), ("bad_none", None), ("unknown", 99), ("", pymssql.STRING)], None),
+    ],
+    ids=["none", "empty", "one-tuples", "real-dbapi-types", "plain-ints", "ignored-entries"],
+)
+def test_resolve_column_types_handles_unhashable_dbapi_types(
+    description: list[tuple[Any, ...]] | None, expected: dict[str, str] | None
+) -> None:
+    """resolve_column_types maps real unhashable pymssql DBAPIType objects and guards short tuples."""
+    assert resolve_column_types(description) == expected
+
+
+@pytest.mark.parametrize(
+    ("system_type_name", "expected"),
+    [
+        ("bit", "bool"),
+        ("tinyint", "int16"),
+        ("smallint", "int16"),
+        ("int", "int32"),
+        ("bigint", "int64"),
+        ("real", "float32"),
+        ("float", "float64"),
+        ("decimal(10, 2)", "decimal(10,2)"),
+        ("numeric(18,0)", "decimal(18,0)"),
+        ("decimal", "decimal"),
+        ("decimal(99,2)", "decimal"),
+        ("money", "decimal(19,4)"),
+        ("smallmoney", "decimal(10,4)"),
+        ("date", "date"),
+        ("time(7)", "time"),
+        ("datetime", "timestamp"),
+        ("datetime2(7)", "timestamp"),
+        ("smalldatetime", "timestamp"),
+        ("datetimeoffset(7)", "null"),
+        ("binary(16)", "binary"),
+        ("varbinary(max)", "binary"),
+        ("image", "binary"),
+        ("rowversion", "binary"),
+        ("timestamp", "binary"),
+        ("uniqueidentifier", "null"),
+        ("sql_variant", "null"),
+        ("nvarchar(50)", "string"),
+        ("varchar(max)", "string"),
+        ("xml", "string"),
+        ("sysname", "string"),
+        ("geography", None),
+        ("", None),
+    ],
+)
+def test_map_tsql_type_to_arrow_token(system_type_name: str, expected: str | None) -> None:
+    """map_tsql_type_to_arrow_token translates SQL Server system_type_name strings to Arrow tokens."""
+    assert map_tsql_type_to_arrow_token(system_type_name) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "parameters", "expected"),
+    [
+        ("SELECT CAST(NULL AS DATETIME2) AS seen_at", None, ("SELECT CAST(NULL AS DATETIME2) AS seen_at", None)),
+        (
+            "SELECT CAST(NULL AS INT) AS n WHERE id = %s AND flag = %s AND tag = %s",
+            (42, True, "abc"),
+            (
+                "SELECT CAST(NULL AS INT) AS n WHERE id = @_sqlspec_d0 AND flag = @_sqlspec_d1 AND tag = @_sqlspec_d2",
+                "@_sqlspec_d0 bigint, @_sqlspec_d1 bit, @_sqlspec_d2 nvarchar(max)",
+            ),
+        ),
+        (
+            "SELECT @_sqlspec_d0 AS existing WHERE ts = %s AND u = %s AND d = %s",
+            (dt.datetime(2026, 1, 1, 12, 0), UUID("12345678-1234-5678-1234-567812345678"), Decimal("1.5")),
+            (
+                "SELECT @_sqlspec_d0 AS existing WHERE ts = @__sqlspec_d0 AND u = @__sqlspec_d1 AND d = @__sqlspec_d2",
+                "@__sqlspec_d0 datetime2(7), @__sqlspec_d1 uniqueidentifier, @__sqlspec_d2 decimal(38, 9)",
+            ),
+        ),
+        (
+            "SELECT CAST(NULL AS FLOAT) AS f WHERE a = %(k)s AND b = %(k)s",
+            {"k": 1.5},
+            ("SELECT CAST(NULL AS FLOAT) AS f WHERE a = @_sqlspec_d0 AND b = @_sqlspec_d0", "@_sqlspec_d0 float"),
+        ),
+        ("SELECT CAST(NULL AS INT) AS n WHERE id = %s", (1, 2), None),
+        ("SELECT 1", (1,), None),
+    ],
+    ids=[
+        "parameterless",
+        "positional",
+        "prefix-collision-and-types",
+        "named-repeated",
+        "count-mismatch",
+        "extra-params",
+    ],
+)
+def test_build_describe_first_result_set_sql(
+    sql: str, parameters: Any, expected: tuple[str, str | None] | None
+) -> None:
+    """build_describe_first_result_set_sql rewrites bindings to non-colliding T-SQL variables."""
+    assert (
+        build_describe_first_result_set_sql(sql, parameters, default_statement_config.parameter_validator) == expected
+    )

@@ -1,16 +1,24 @@
 """pymssql driver tests."""
 
+import datetime as dt
 from typing import Any, cast
 
+import pymssql
 import pytest
 from pymssql import IntegrityError as PymssqlIntegrityError
 
 from sqlspec import StatementStack
 from sqlspec.adapters.pymssql._typing import PymssqlConnection, PymssqlRawCursor, PymssqlSessionContext
 from sqlspec.adapters.pymssql.core import default_statement_config
-from sqlspec.adapters.pymssql.driver import PymssqlDriver
+from sqlspec.adapters.pymssql.driver import PymssqlDriver, PymssqlStreamSource
 from sqlspec.core import SQL
-from sqlspec.exceptions import SQLSpecError, StackExecutionError, TransactionError, UniqueViolationError
+from sqlspec.exceptions import (
+    ImproperConfigurationError,
+    SQLSpecError,
+    StackExecutionError,
+    TransactionError,
+    UniqueViolationError,
+)
 from tests.unit.adapters.test_pymssql._fakes import FakeConnection, FakeCursor
 
 UNSAFE_SAVEPOINT_NAMES = ["1; DROP TABLE users", "sp-1", "sp 1", "", '"sp"']
@@ -525,3 +533,154 @@ def test_parameterized_literal_percent_binds_by_name(sql: str, param: int, expec
     driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
     driver.select(sql, param)
     assert cursor.raw_calls == [expected_call]
+
+
+class _QueuedCursor:
+    """Multi-query cursor returning scripted responses in call order."""
+
+    def __init__(self, responses: list[tuple[list[Any], list[tuple[Any, ...]] | None] | Exception]) -> None:
+        self._responses = list(responses)
+        self.description: list[tuple[Any, ...]] | None = None
+        self.rowcount = -1
+        self._current_rows: list[Any] = []
+        self.calls: list[tuple[str, Any]] = []
+        self.closed = False
+
+    def execute(self, sql: str, parameters: Any = None) -> None:
+        self.calls.append((sql, parameters))
+        response = self._responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        self._current_rows, self.description = response
+
+    def fetchall(self) -> list[Any]:
+        return self._current_rows
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_select_to_arrow_resolves_all_null_types_via_dmv_and_concats() -> None:
+    """select_to_arrow queries sys.dm_exec_describe_first_result_set for all-NULL ambiguous columns."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("id", pymssql.NUMBER, None, None, None, None, False),
+        ("seen_at", pymssql.BINARY, None, None, None, None, True),
+        ("attempts", pymssql.NUMBER, None, None, None, None, True),
+        ("score", pymssql.NUMBER, None, None, None, None, True),
+        ("label", pymssql.STRING, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([
+        ([(1, dt.datetime(2026, 1, 1, 12, 0), 3, 1.5, "ok")], description),
+        ([(2, None, None, None, None)], description),
+        (
+            [
+                ("id", "int"),
+                ("seen_at", "datetime2(7)"),
+                ("attempts", "int"),
+                ("score", "float"),
+                ("label", "nvarchar(50)"),
+            ],
+            [("name", pymssql.STRING), ("system_type_name", pymssql.STRING)],
+        ),
+    ])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cast("Any", cursor))))
+
+    first = driver.select_to_arrow("SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = ?", 1)
+    assert len(cursor.calls) == 1
+
+    second = driver.select_to_arrow("SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = ?", 2)
+    assert len(cursor.calls) == 3
+    assert "sys.dm_exec_describe_first_result_set" in cursor.calls[2][0]
+    assert cursor.calls[2][1] == (
+        "SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = @_sqlspec_d0",
+        "@_sqlspec_d0 bigint",
+    )
+
+    second_table = second.get_data()
+    assert second_table.schema.field("seen_at").type == pa.timestamp("us")
+    assert second_table.schema.field("attempts").type == pa.int32()
+    assert second_table.schema.field("score").type == pa.float64()
+    assert second_table.schema.field("label").type == pa.string()
+    assert second.metadata["column_types"] == {
+        "id": "null",
+        "seen_at": "timestamp",
+        "attempts": "int32",
+        "score": "float64",
+        "label": "string",
+    }
+
+    merged = pa.concat_tables([first.get_data(), second_table], promote_options="permissive")
+    assert merged.schema.field("seen_at").type == pa.timestamp("us")
+    assert merged.schema.field("attempts").type == pa.int64()
+    assert merged.schema.field("score").type == pa.float64()
+    assert merged.schema.field("label").type == pa.string()
+
+
+@pytest.mark.parametrize(
+    "dmv_response",
+    [([], [("name", pymssql.STRING), ("system_type_name", pymssql.STRING)]), RuntimeError("temp table unsupported")],
+    ids=["empty-dmv", "dmv-error"],
+)
+def test_select_to_arrow_keeps_arrow_null_when_dmv_unavailable(dmv_response: Any) -> None:
+    """Ambiguous all-NULL columns remain Arrow null when metadata inspection returns no rows or raises."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("id", pymssql.NUMBER, None, None, None, None, False),
+        ("seen_at", pymssql.BINARY, None, None, None, None, True),
+        ("created_at", pymssql.DATETIME, None, None, None, None, True),
+        ("label", pymssql.STRING, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([
+        ([(1, dt.datetime(2026, 1, 1, 12, 0), dt.datetime(2026, 1, 1, 12, 0), "ok")], description),
+        ([(2, None, None, None)], description),
+        dmv_response,
+    ])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cast("Any", cursor))))
+
+    first = driver.select_to_arrow("SELECT id, seen_at, created_at, label FROM #tmp").get_data()
+    second = driver.select_to_arrow("SELECT id, seen_at, created_at, label FROM #tmp").get_data()
+
+    assert second.schema.field("seen_at").type == pa.null()
+    assert second.schema.field("created_at").type == pa.timestamp("us")
+    assert second.schema.field("label").type == pa.string()
+    merged = pa.concat_tables([first, second], promote_options="permissive")
+    assert merged.schema.field("seen_at").type == pa.timestamp("us")
+
+
+def test_select_to_arrow_skips_dmv_for_unambiguous_or_explicit_schema_and_native_only() -> None:
+    """Explicit arrow_schema and unambiguous all-NULL columns avoid DMV queries; native_only raises."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("label", pymssql.STRING, None, None, None, None, True),
+        ("created_at", pymssql.DATETIME, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([([(None, None)], description), ([(None, None)], description)])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cast("Any", cursor))))
+
+    table = driver.select_to_arrow("SELECT label, created_at FROM dbo.events").get_data()
+    assert len(cursor.calls) == 1
+    assert table.schema.field("label").type == pa.string()
+    assert table.schema.field("created_at").type == pa.timestamp("us")
+
+    explicit = pa.schema([("label", pa.string()), ("created_at", pa.timestamp("us"))])
+    driver.select_to_arrow("SELECT label, created_at FROM dbo.events", arrow_schema=explicit)
+    assert len(cursor.calls) == 2
+
+    with pytest.raises(ImproperConfigurationError, match="native Arrow"):
+        driver.select_to_arrow("SELECT 1", native_only=True)
+
+
+def test_stream_source_populates_column_types() -> None:
+    """PymssqlStreamSource reports neutral column_types from cursor.description."""
+    cursor = FakeCursor(
+        rows=[(1, "Ada", None)],
+        description=cast("Any", [("id", pymssql.NUMBER), ("name", pymssql.STRING), ("seen_at", pymssql.BINARY)]),
+    )
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+    source = PymssqlStreamSource(driver, "SELECT id, name, seen_at FROM dbo.users", None, 10)
+    source.start()
+    try:
+        assert source.column_types == {"id": "null", "name": "string", "seen_at": "null"}
+    finally:
+        source.close()

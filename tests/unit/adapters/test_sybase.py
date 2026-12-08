@@ -40,7 +40,9 @@ from sqlspec.adapters.sybase.core import (
     format_identifier,
     prepare_execute_many_statement,
     prepare_execution_statement,
+    resolve_column_types,
 )
+from sqlspec.adapters.sybase.driver import SybaseStreamSource
 from sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from sqlspec.adapters.sybase.litestar import SybaseStore
 from sqlspec.adapters.sybase.migrations import SybaseSyncMigrationTracker
@@ -2161,3 +2163,86 @@ def test_sybase_data_dictionary_alias_and_lazy_facade() -> None:
     assert "SybaseSyncDataDictionary" in dir(sybase_dialect)
     with pytest.raises(AttributeError):
         getattr(sybase_dialect, "_nonexistent_sybase_export")
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (None, None),
+        ([("id",), ("name",)], None),
+        (
+            [
+                ("label", pymssql.STRING, None, None, None, None, True),
+                ("payload", pymssql.BINARY, None, None, None, None, True),
+                ("count", pymssql.NUMBER, None, None, None, None, True),
+                ("created_at", pymssql.DATETIME, None, None, None, None, True),
+                ("amount", pymssql.DECIMAL, None, None, 12, 4, True),
+            ],
+            {
+                "label": "string",
+                "payload": "null",
+                "count": "null",
+                "created_at": "timestamp",
+                "amount": "decimal(12,4)",
+            },
+        ),
+    ],
+    ids=["none", "one-tuples", "real-dbapi-types"],
+)
+def test_sybase_resolve_column_types(description: Any, expected: dict[str, str] | None) -> None:
+    """Sybase resolve_column_types handles unhashable pymssql DBAPIType objects."""
+    assert resolve_column_types(description) == expected
+
+
+def test_sybase_select_to_arrow_and_stream_preserve_non_string_all_null_columns() -> None:
+    """Sybase reports column_types on execute/stream so all-NULL NUMBER/BINARY columns stay Arrow null."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("id", pymssql.NUMBER, None, None, None, None, False),
+        ("created_at", pymssql.DATETIME, None, None, None, None, True),
+        ("score", pymssql.NUMBER, None, None, None, None, True),
+        ("label", pymssql.STRING, None, None, None, None, True),
+    ]
+    with_values_cursor = FakeCursor(
+        rows=[(1, datetime(2026, 1, 1, 12, 0), 2.5, "ok")], description=cast("Any", description)
+    )
+    all_null_cursor = FakeCursor(rows=[(2, None, None, None)], description=cast("Any", description))
+
+    first = (
+        SybaseDriver(
+            cast("SybaseConnection", FakeConnection(with_values_cursor)), driver_features=SybaseConfig().driver_features
+        )
+        .select_to_arrow("SELECT id, created_at, score, label FROM dbo.metrics")
+        .get_data()
+    )
+    second_driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(all_null_cursor)), driver_features=SybaseConfig().driver_features
+    )
+    second_result = second_driver.select_to_arrow("SELECT id, created_at, score, label FROM dbo.metrics")
+    second = second_result.get_data()
+
+    assert second_result.metadata["column_types"] == {
+        "id": "null",
+        "created_at": "timestamp",
+        "score": "null",
+        "label": "string",
+    }
+    assert second.schema.field("created_at").type == pa.timestamp("us")
+    assert second.schema.field("score").type == pa.null()
+    assert second.schema.field("label").type == pa.string()
+
+    merged = pa.concat_tables([first, second], promote_options="permissive")
+    assert merged.schema.field("created_at").type == pa.timestamp("us")
+    assert merged.schema.field("score").type == pa.float64()
+
+    stream_source = SybaseStreamSource(second_driver, "SELECT id, created_at, score, label FROM dbo.metrics", None, 10)
+    stream_source.start()
+    try:
+        assert stream_source.column_types == {
+            "id": "null",
+            "created_at": "timestamp",
+            "score": "null",
+            "label": "string",
+        }
+    finally:
+        stream_source.close()

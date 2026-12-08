@@ -65,6 +65,7 @@ __all__ = (
     "prepare_execution_statement",
     "quote_bracket_identifier",
     "resolve_column_names",
+    "resolve_column_types",
     "resolve_many_rowcount",
     "resolve_rowcount",
     "split_schema_and_table",
@@ -81,6 +82,16 @@ _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|
 _SYBASE_CONSTRAINT_547: Final[int] = 547
 _SYBASE_READ_ONLY: Final[int] = 3906
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
+_TYPE_CODE_STRING: Final[int] = 1
+_TYPE_CODE_BINARY: Final[int] = 2
+_TYPE_CODE_NUMBER: Final[int] = 3
+_TYPE_CODE_DATETIME: Final[int] = 4
+_TYPE_CODE_DECIMAL: Final[int] = 5
+_MIN_DESCRIPTION_LEN: Final[int] = 2
+_DECIMAL_PRECISION_INDEX: Final[int] = 4
+_DECIMAL_SCALE_INDEX: Final[int] = 5
+_MIN_DECIMAL_DESCRIPTION_LEN: Final[int] = 6
+_SYBASE_MAX_DECIMAL_PRECISION: Final[int] = 38
 _ERROR_CODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
     3906: (ReadOnlyTransactionError, "read-only database"),
     2601: (UniqueViolationError, "unique index violation"),
@@ -370,6 +381,36 @@ def resolve_column_names(
     return column_names
 
 
+def resolve_column_types(description: "Sequence[Any] | None") -> "dict[str, str] | None":
+    """Map Sybase ``pymssql`` ``cursor.description`` entries to neutral Arrow type tokens.
+
+    ``pymssql`` exposes unhashable ``DBAPIType`` values (``1=STRING``,
+    ``2=BINARY``, ``3=NUMBER``, ``4=DATETIME``, ``5=DECIMAL``), so comparisons
+    use ``==`` instead of dict lookups. Ambiguous ``BINARY`` and ``NUMBER``
+    codes map to ``"null"`` so all-NULL columns stay Arrow ``null`` rather than
+    being coerced to ``string``.
+    """
+    if not description:
+        return None
+    column_types: dict[str, str] = {}
+    for col in description:
+        if len(col) < _MIN_DESCRIPTION_LEN:
+            continue
+        name = col[0]
+        type_code = col[1]
+        if not name or type_code is None or isinstance(type_code, bool):
+            continue
+        if type_code == _TYPE_CODE_STRING:
+            column_types[name] = "string"
+        elif type_code == _TYPE_CODE_DATETIME:
+            column_types[name] = "timestamp"
+        elif type_code == _TYPE_CODE_DECIMAL:
+            column_types[name] = _decimal_token(col)
+        elif type_code in (_TYPE_CODE_BINARY, _TYPE_CODE_NUMBER):
+            column_types[name] = "null"
+    return column_types or None
+
+
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
@@ -433,8 +474,9 @@ def execute_cache_hit(
             if not cached.operation_profile.returns_rows:
                 return DMLResult(cached.operation_type, resolve_rowcount(cursor))
             fetched_data = cursor.fetchall()
-            rows, column_names, _row_format = collect_rows(fetched_data, cursor.description or None, column_name_cache)
-            return SQLResult.create_cached_select(
+            description = cursor.description or None
+            rows, column_names, _row_format = collect_rows(fetched_data, description, column_name_cache)
+            result = SQLResult.create_cached_select(
                 sql,
                 statement_config,
                 cached.processed_state,
@@ -445,6 +487,10 @@ def execute_cache_hit(
                 len(rows),
                 resolve_row_format(rows),
             )
+            column_types = resolve_column_types(description)
+            if column_types:
+                result.set_metadata("column_types", column_types)
+            return result
         finally:
             _close_cursor(cursor)
     except SQLSpecError:
@@ -624,6 +670,22 @@ def parse_sybase_replica_endpoint(endpoint: str) -> dict[str, Any]:
     if parsed.path.strip("/"):
         config["database"] = unquote(parsed.path.strip("/"))
     return config
+
+
+def _decimal_token(col: "Sequence[Any]") -> str:
+    if len(col) >= _MIN_DECIMAL_DESCRIPTION_LEN:
+        precision = col[_DECIMAL_PRECISION_INDEX]
+        scale = col[_DECIMAL_SCALE_INDEX]
+        if (
+            isinstance(precision, int)
+            and not isinstance(precision, bool)
+            and 1 <= precision <= _SYBASE_MAX_DECIMAL_PRECISION
+            and isinstance(scale, int)
+            and not isinstance(scale, bool)
+            and 0 <= scale <= precision
+        ):
+            return f"decimal({precision},{scale})"
+    return "decimal"
 
 
 def _bool_to_int(value: bool) -> int:

@@ -157,6 +157,7 @@ _ARROW_TOKEN_FACTORIES: "dict[str, Callable[[Any], Any]]" = {
     "timestamp": lambda pa: pa.timestamp("us"),
     "timestamptz": lambda pa: pa.timestamp("us", tz="UTC"),
     "duration": lambda pa: pa.duration("us"),
+    "null": lambda pa: pa.null(),
 }
 _DECIMAL128_MAX_PRECISION = 38
 _DECIMAL256_MAX_PRECISION = 76
@@ -252,7 +253,9 @@ def arrow_type_from_token(token: str) -> Any:
     Unknown tokens resolve to ``string`` so an adapter reporting a type this
     module does not model degrades to the safe fallback rather than raising.
     Exact ``decimal(P,S)`` tokens resolve to ``decimal128`` for ``P <= 38``
-    and ``decimal256`` for ``38 < P <= 76``.
+    and ``decimal256`` for ``38 < P <= 76``. The ``"null"`` token preserves
+    Arrow ``null`` when an adapter knows a column is non-string but cannot
+    determine its exact scalar type from cursor metadata alone.
     """
     import pyarrow as pa
 

@@ -18,6 +18,7 @@ from sqlspec.adapters.pymssql.core import (
     collect_rows,
     create_mapped_exception,
     default_statement_config,
+    describe_tsql_column_types,
     driver_profile,
     execute_cache_hit,
     format_identifier,
@@ -27,12 +28,14 @@ from sqlspec.adapters.pymssql.core import (
     prepare_execution_statement,
     quote_bracket_identifier,
     resolve_column_names,
+    resolve_column_types,
     resolve_many_rowcount,
     resolve_rowcount,
 )
 from sqlspec.adapters.pymssql.data_dictionary import PymssqlSyncDataDictionary
 from sqlspec.core.cache import get_cache_config
 from sqlspec.core.parameters._registry import register_driver_profile
+from sqlspec.core.result._base import create_arrow_result
 from sqlspec.driver._common import (
     ExecutionResult,
     cache_hit_hooks_unchanged,
@@ -42,7 +45,8 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError
+from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
+from sqlspec.utils.arrow_helpers import convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -57,7 +61,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, Statement, StatementConfig
     from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
-    from sqlspec.typing import StatementParameters
+    from sqlspec.typing import ArrowReturnFormat, StatementParameters
 
 __all__ = ("PymssqlCursor", "PymssqlDriver", "PymssqlExceptionHandler", "PymssqlSessionContext")
 
@@ -82,7 +86,7 @@ class PymssqlExceptionHandler(BaseSyncExceptionHandler):
 class PymssqlStreamSource:
     """Native pymssql chunk source backed by ``cursor.fetchmany()``."""
 
-    __slots__ = ("_chunk_size", "_column_names", "_cursor_manager", "_driver", "_parameters", "_sql")
+    __slots__ = ("_chunk_size", "_column_names", "_cursor_manager", "_driver", "_parameters", "_sql", "column_types")
 
     def __init__(self, driver: "PymssqlDriver", sql: str, parameters: Any, chunk_size: int) -> None:
         self._driver = driver
@@ -91,6 +95,7 @@ class PymssqlStreamSource:
         self._chunk_size = chunk_size
         self._cursor_manager: PymssqlCursor | None = None
         self._column_names: list[str] | None = None
+        self.column_types: dict[str, str] | None = None
 
     def start(self) -> None:
         cursor_manager = self._driver.with_cursor(self._driver.connection)
@@ -106,6 +111,7 @@ class PymssqlStreamSource:
                 else:
                     cursor.execute(sql, exec_params)
             self._driver._check_pending_exception(handler)
+            self.column_types = resolve_column_types(cursor.description or None)
         except BaseException:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
@@ -126,8 +132,11 @@ class PymssqlStreamSource:
             return []
         column_names = self._column_names
         if column_names is None:
-            column_names = resolve_column_names(cursor.description or None, self._driver._column_name_cache)
+            description = cursor.description or None
+            column_names = resolve_column_names(description, self._driver._column_name_cache)
             self._column_names = column_names
+            if self.column_types is None:
+                self.column_types = resolve_column_types(description)
         return rows_to_dicts(rows, column_names)
 
     def close(self, error: bool = False) -> None:
@@ -191,6 +200,7 @@ class PymssqlDriver(SyncDriverAdapterBase):
             fetched_data = cursor.fetchall()
             description = cursor.description or None
             rows, column_names, row_format = collect_rows(fetched_data, description, self._column_name_cache)
+            column_types = resolve_column_types(description)
             return self.create_execution_result(
                 cursor,
                 selected_data=rows,
@@ -198,6 +208,7 @@ class PymssqlDriver(SyncDriverAdapterBase):
                 data_row_count=len(rows),
                 is_select_result=True,
                 row_format=row_format,
+                column_types=column_types,
             )
 
         return self.create_execution_result(cursor, rowcount_override=resolve_rowcount(cursor))
@@ -353,6 +364,75 @@ class PymssqlDriver(SyncDriverAdapterBase):
             result = cursor.fetchone() is not None
         self._check_pending_exception(exc_handler)
         return result
+
+    def select_to_arrow(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
+        return_format: "ArrowReturnFormat" = "table",
+        native_only: bool = False,
+        batch_size: int | None = None,
+        arrow_schema: Any = None,
+        **kwargs: Any,
+    ) -> "ArrowResult":
+        """Execute a query and convert results to Arrow, disambiguating all-NULL columns.
+
+        When ``arrow_schema`` is omitted and at least one returned column has an
+        ambiguous ``pymssql`` ``BINARY`` or ``NUMBER`` type code with ``None`` in
+        every row, queries ``sys.dm_exec_describe_first_result_set`` once to
+        recover the declared SQL Server column types. Falls back to Arrow
+        ``null`` whenever metadata lookup is unsupported (such as ``#temp``
+        tables or multi-statement batches) so permissive concatenation still
+        succeeds.
+        """
+        if native_only:
+            msg = (
+                f"Adapter '{self.__class__.__name__}' does not support native Arrow results. "
+                f"Use native_only=False to allow conversion path, or switch to an adapter "
+                f"with native Arrow support (ADBC, DuckDB, BigQuery)."
+            )
+            raise ImproperConfigurationError(msg)
+
+        result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+        data = result.get_data()
+        column_types: dict[str, str] | None = result.get_metadata("column_types")
+        if arrow_schema is None and data and column_types:
+            ambiguous = _find_ambiguous_null_columns(data, column_types)
+            if ambiguous:
+                config = statement_config or self.statement_config
+                compiled_sql, prepared_parameters = self._compiled_sql(result.statement, config)
+                described = self._describe_ambiguous_column_types(compiled_sql, prepared_parameters, config)
+                if described:
+                    merged = dict(column_types)
+                    updated = False
+                    for col_name in ambiguous:
+                        token = described.get(col_name)
+                        if token is not None:
+                            merged[col_name] = token
+                            updated = True
+                    if updated:
+                        column_types = merged
+                        result.set_metadata("column_types", merged)
+
+        arrow_data = convert_dict_to_arrow_with_schema(
+            data,
+            return_format=return_format,
+            batch_size=batch_size,
+            arrow_schema=arrow_schema,
+            column_types=column_types,
+            column_names=result.column_names,
+        )
+
+        return create_arrow_result(
+            statement=result.statement,
+            data=arrow_data,
+            rows_affected=result.rows_affected,
+            last_inserted_id=result.last_inserted_id,
+            execution_time=result.execution_time,
+            metadata=result.metadata,
+        )
 
     def select_to_storage(
         self,
@@ -536,9 +616,33 @@ class PymssqlDriver(SyncDriverAdapterBase):
             return self._execute_cached_statement(statement)
         return super()._execute_cache_hit(sql, normalized_params, cached)
 
+    def _describe_ambiguous_column_types(
+        self, compiled_sql: str, prepared_parameters: Any, config: "StatementConfig"
+    ) -> "dict[str, str]":
+        try:
+            with self.with_cursor(self.connection) as cursor:
+                return describe_tsql_column_types(cursor, compiled_sql, prepared_parameters, config.parameter_validator)
+        except Exception:
+            return {}
+
     def _connection_in_transaction(self) -> bool:
         """Return whether a transaction opened by this driver remains active."""
         return self._transaction_active
+
+
+def _find_ambiguous_null_columns(data: "Sequence[Mapping[str, Any]]", column_types: "Mapping[str, str]") -> "list[str]":
+    ambiguous: list[str] = []
+    for col_name, col_type in column_types.items():
+        if col_type != "null":
+            continue
+        is_all_null = True
+        for row in data:
+            if row.get(col_name) is not None:
+                is_all_null = False
+                break
+        if is_all_null:
+            ambiguous.append(col_name)
+    return ambiguous
 
 
 def _alter_default_schema_sql(user_name: str, schema: str) -> str:
