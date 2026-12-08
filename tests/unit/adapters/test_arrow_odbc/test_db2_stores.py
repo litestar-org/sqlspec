@@ -140,7 +140,7 @@ async def test_db2_litestar_binds_utc_times() -> None:
         ["k", DB2_TIMESTAMP],
     )
     assert calls[6] == (
-        "SELECT COUNT(*) AS expired_count FROM sess WHERE expires_at IS NOT NULL AND expires_at < ?",
+        "SELECT COUNT(*) AS expired_count FROM sess WHERE expires_at IS NOT NULL AND expires_at <= ?",
         [DB2_TIMESTAMP],
     )
 

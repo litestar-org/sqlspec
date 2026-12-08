@@ -400,6 +400,7 @@ def test_adbc_litestar_store_snowflake_set_uses_atomic_hex_merge(expires_in: int
     [
         pytest.param(timedelta(milliseconds=250), True, id="subsecond-timedelta"),
         pytest.param(0, False, id="zero-expires-immediately"),
+        pytest.param(timedelta(0), False, id="zero-timedelta"),
         pytest.param(-3, False, id="negative-expires-immediately"),
     ],
 )

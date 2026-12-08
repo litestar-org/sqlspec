@@ -7,12 +7,14 @@ from uuid import uuid4
 
 import pytest
 from litestar import Litestar, Request, get
+from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency
-from litestar.middleware import DefineMiddleware
-from litestar.middleware.authentication import AbstractAuthenticationMiddleware, AuthenticationResult
+from litestar.enums import ScopeType
+from litestar.middleware import ASGIMiddleware
 from litestar.middleware.session.client_side import CookieBackendConfig
 from litestar.params import FromPath
 from litestar.testing import AsyncTestClient, TestClient
+from litestar.types import ASGIApp, Receive, Scope, Send
 from psycopg.conninfo import make_conninfo
 from pytest_databases.docker.postgres import PostgresService
 
@@ -86,15 +88,22 @@ async def test_tenant_native_auth_bypass_switching_and_rollback(tenant_database:
     config, table = tenant_database
     lookup_scopes: list[bool] = []
 
-    class Authentication(AbstractAuthenticationMiddleware):
-        async def authenticate_request(self, connection: Any) -> AuthenticationResult:
+    class Authentication(ASGIMiddleware):
+        scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+            connection: ASGIConnection[Any, Any, Any, Any] = ASGIConnection(scope)
             identity = connection.headers.get("authorization")
             if identity not in {"acme", "globex"}:
-                return AuthenticationResult(user=None, auth=None)
-            async with config.provide_session(bypass_tenant=True) as session:
-                assert await session.select_value("SELECT 1") == 1
-                lookup_scopes.append(TenantContext.is_bypassed())
-            return AuthenticationResult(user={"tenant_id": identity, "tenant_ids": ["acme", "globex"]}, auth={})
+                scope["user"] = None
+                scope["auth"] = None
+            else:
+                async with config.provide_session(bypass_tenant=True) as session:
+                    assert await session.select_value("SELECT 1") == 1
+                    lookup_scopes.append(TenantContext.is_bypassed())
+                scope["user"] = {"tenant_id": identity, "tenant_ids": ["acme", "globex"]}
+                scope["auth"] = {}
+            await next_app(scope, receive, send)
 
     @get("/items", guards=[require_tenant()])
     async def items(db_session: NamedDependency[AsyncDriverAdapterBase]) -> list[int]:
@@ -130,7 +139,7 @@ async def test_tenant_native_auth_bypass_switching_and_rollback(tenant_database:
     app = Litestar(
         [items, switch, selected, health, failure, worker],
         plugins=[SQLSpecPlugin(config)],
-        middleware=[DefineMiddleware(Authentication)],
+        middleware=[Authentication()],
     )
     async with AsyncTestClient(app=app, raise_server_exceptions=False) as client:
         assert (await client.get("/health")).json() is True
@@ -163,19 +172,20 @@ async def test_tenant_security_composites_cannot_authorize_unrelated_tenants(ten
     config, table = tenant_database
     config.extension_config["litestar"] = {"tenant_header": "x-tenant-id"}
 
-    class Authentication(AbstractAuthenticationMiddleware):
-        async def authenticate_request(self, connection: Any) -> AuthenticationResult:
-            return AuthenticationResult(
-                user=security.Principal(id="reader"),
-                auth=security.SecurityContext(
-                    session=security.NullSessionHandle(),
-                    authorization=security.AuthorizationSnapshot(
-                        roles=frozenset({"reader"}),
-                        tenant_ids=frozenset({"acme", "globex"}),
-                        tenant_roles={"acme": frozenset({"reader"})},
-                    ),
+    class Authentication(ASGIMiddleware):
+        scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+            scope["user"] = security.Principal(id="reader")
+            scope["auth"] = security.SecurityContext(
+                session=security.NullSessionHandle(),
+                authorization=security.AuthorizationSnapshot(
+                    roles=frozenset({"reader"}),
+                    tenant_ids=frozenset({"acme", "globex"}),
+                    tenant_roles={"acme": frozenset({"reader"})},
                 ),
             )
+            await next_app(scope, receive, send)
 
     @get("/orgs/{org_id:str}/items", guards=[security.requires_tenant(tenant_parameter="org_id")])
     async def membership(org_id: FromPath[str], db_session: NamedDependency[AsyncDriverAdapterBase]) -> list[int]:
@@ -212,7 +222,7 @@ async def test_tenant_security_composites_cannot_authorize_unrelated_tenants(ten
     app = Litestar(
         [membership, unrelated_or, role, switch],
         plugins=[SQLSpecPlugin(config)],
-        middleware=[session_config.middleware, DefineMiddleware(Authentication)],
+        middleware=[session_config.middleware, Authentication()],
     )
     async with AsyncTestClient(app=app, raise_server_exceptions=False, session_config=session_config) as client:
         response = await client.get("/orgs/acme/items")

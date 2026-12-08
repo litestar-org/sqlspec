@@ -940,6 +940,20 @@ async def test_sybase_litestar_store_async_bridge(monkeypatch: pytest.MonkeyPatc
     assert calls == ["created"]
 
 
+def test_sybase_litestar_delete_expired_uses_inclusive_boundary() -> None:
+    """SybaseStore._delete_expired deletes rows with expires_at <= GETUTCDATE()."""
+    config = MagicMock()
+    config.extension_config = {"litestar": {"session_table": "litestar_session", "manage_schema": False}}
+    conn = config.provide_connection.return_value.__enter__.return_value
+    cursor = conn.cursor.return_value
+    cursor.rowcount = 2
+    store = SybaseStore(cast("Any", config))
+
+    assert store._delete_expired() == 2
+    executed_sql = cursor.execute.call_args[0][0]
+    assert "expires_at <= GETUTCDATE()" in executed_sql
+
+
 def test_sybase_adk_store_session_list_and_memory_operations(monkeypatch: pytest.MonkeyPatch) -> None:
     """SybaseADKStore uses ROWS LIMIT ... OFFSET ... for pagination and SybaseADKMemoryStore inserts entries."""
     captured: list[tuple[str, tuple[Any, ...]]] = []

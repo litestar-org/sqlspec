@@ -371,6 +371,7 @@ def test_spanner_litestar_sharded_schema_target_and_strict_refusal() -> None:
     [
         pytest.param(timedelta(milliseconds=250), True, id="subsecond-timedelta"),
         pytest.param(0, False, id="zero-expires-immediately"),
+        pytest.param(timedelta(0), False, id="zero-timedelta"),
         pytest.param(-5, False, id="negative-expires-immediately"),
     ],
 )

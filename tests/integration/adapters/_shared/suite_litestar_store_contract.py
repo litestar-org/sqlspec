@@ -1,5 +1,9 @@
 """Shared Litestar session-store contracts."""
 
+from datetime import timedelta
+
+import pytest
+
 from tests.integration.adapters._shared._store_cases import StoreCaseContext
 from tests.integration.adapters._shared.store_behaviors import (
     assert_store_cleanup_contract,
@@ -11,12 +15,14 @@ from tests.integration.adapters._shared.store_behaviors import (
     assert_store_exists_contract,
     assert_store_expiration_int_contract,
     assert_store_expiration_timedelta_contract,
+    assert_store_expiration_zero_contract,
     assert_store_expires_in_contract,
     assert_store_expires_in_expired_contract,
     assert_store_get_nonexistent_contract,
     assert_store_large_data_contract,
     assert_store_no_expiration_contract,
     assert_store_renew_for_contract,
+    assert_store_renew_for_non_positive_contract,
     assert_store_set_and_get_contract,
     assert_store_set_string_value_contract,
     assert_store_upsert_contract,
@@ -64,6 +70,14 @@ async def test_store_expiration_timedelta_contract(store_case: StoreCaseContext)
     await assert_store_expiration_timedelta_contract(store_case.store)
 
 
+@pytest.mark.parametrize(
+    "expires_in", [pytest.param(0, id="zero-int"), pytest.param(timedelta(0), id="zero-timedelta")]
+)
+async def test_store_expiration_zero_contract(store_case: StoreCaseContext, expires_in: int | timedelta) -> None:
+    """Stores expire zero-TTL entries immediately rather than persisting without expiration."""
+    await assert_store_expiration_zero_contract(store_case.store, expires_in)
+
+
 async def test_store_no_expiration_contract(store_case: StoreCaseContext) -> None:
     """Entries without a TTL persist and report no expiry."""
     await assert_store_no_expiration_contract(store_case.store)
@@ -97,6 +111,12 @@ async def test_store_upsert_expiration_change_contract(store_case: StoreCaseCont
 async def test_store_renew_for_contract(store_case: StoreCaseContext) -> None:
     """get with renew_for extends the expiration window."""
     await assert_store_renew_for_contract(store_case.store)
+
+
+@pytest.mark.parametrize("renew_for", [pytest.param(0, id="zero-int"), pytest.param(timedelta(0), id="zero-timedelta")])
+async def test_store_renew_for_non_positive_contract(store_case: StoreCaseContext, renew_for: int | timedelta) -> None:
+    """get with zero renew_for returns data without altering the expiry window."""
+    await assert_store_renew_for_non_positive_contract(store_case.store, renew_for)
 
 
 async def test_store_large_data_contract(store_case: StoreCaseContext) -> None:

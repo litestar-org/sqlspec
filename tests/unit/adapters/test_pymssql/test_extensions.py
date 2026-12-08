@@ -143,3 +143,20 @@ def test_litestar_merge_holdlock() -> None:
     store._set("sess-1", b"data", 60)
     executed_sql = mock_cursor.execute.call_args[0][0]
     assert "MERGE INTO [dbo].[litestar_session] WITH (HOLDLOCK) AS target" in executed_sql
+
+
+def test_litestar_delete_expired_uses_inclusive_boundary() -> None:
+    """Litestar session store delete_expired deletes rows with expires_at <= SYSUTCDATETIME()."""
+    store = PymssqlStore(
+        PymssqlConfig(extension_config={"litestar": {"session_table": "litestar_session", "manage_schema": False}})
+    )
+    mock_cursor = MagicMock()
+    mock_cursor.rowcount = 2
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+    store._config = MagicMock()
+    store._config.provide_connection.return_value.__enter__.return_value = mock_conn
+
+    assert store._delete_expired() == 2
+    executed_sql = mock_cursor.execute.call_args[0][0]
+    assert "expires_at <= SYSUTCDATETIME()" in executed_sql

@@ -298,7 +298,7 @@ class _TsqlSessionSql:
                     SELECT COUNT(*) AS expired_count
                     FROM {self._table_name}
                     WHERE expires_at IS NOT NULL
-                      AND expires_at < SYSUTCDATETIME()
+                      AND expires_at <= SYSUTCDATETIME()
                     """,
             (),
         )
@@ -309,7 +309,7 @@ class _TsqlSessionSql:
             f"""
                 DELETE FROM {self._table_name}
                 WHERE expires_at IS NOT NULL
-                  AND expires_at < SYSUTCDATETIME()
+                  AND expires_at <= SYSUTCDATETIME()
                 """,
             (),
         )
@@ -500,13 +500,13 @@ class _Db2SessionSql:
     def count_expired(self) -> "tuple[str, tuple[Any, ...]]":
         """Get the query counting expired sessions."""
         return (
-            f"SELECT COUNT(*) AS expired_count FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at < ?",
+            f"SELECT COUNT(*) AS expired_count FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= ?",
             (_db2_now(),),
         )
 
     def delete_expired(self) -> "tuple[str, tuple[Any, ...]]":
         """Get the statement deleting expired sessions."""
-        return (f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at < ?", (_db2_now(),))
+        return (f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= ?", (_db2_now(),))
 
     def _index_name(self) -> str:
         return f"IX_{self._catalog_table.upper()}_EXP"

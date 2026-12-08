@@ -654,12 +654,18 @@ def _decode_sql(sql: object) -> str:
 
 
 class _RecordingSyncCursor:
-    def __init__(self, executed: "list[str]", row: Any) -> None:
+    def __init__(
+        self, executed: "list[str]", row: Any, calls: "list[tuple[str, Any, dict[str, Any]]] | None" = None
+    ) -> None:
         self._executed = executed
         self._row = row
+        self._calls = calls
 
-    def execute(self, sql: object, *_args: Any, **_kwargs: Any) -> Self:
-        self._executed.append(_decode_sql(sql))
+    def execute(self, sql: object, *args: Any, **kwargs: Any) -> Self:
+        decoded = _decode_sql(sql)
+        self._executed.append(decoded)
+        if self._calls is not None:
+            self._calls.append((decoded, args, kwargs))
         return self
 
     def fetchone(self) -> Any:
@@ -676,11 +682,22 @@ class _RecordingSyncCursor:
 
 
 class _RecordingAsyncCursor:
-    def __init__(self, executed: "list[str]", row: Any, *, record_on_init_sql: "str | None" = None) -> None:
+    def __init__(
+        self,
+        executed: "list[str]",
+        row: Any,
+        *,
+        record_on_init_sql: "str | None" = None,
+        calls: "list[tuple[str, Any, dict[str, Any]]] | None" = None,
+        record_on_init_args: Any = (),
+    ) -> None:
         self._executed = executed
         self._row = row
+        self._calls = calls
         if record_on_init_sql is not None:
             self._executed.append(record_on_init_sql)
+            if self._calls is not None:
+                self._calls.append((record_on_init_sql, record_on_init_args, {}))
 
     def __await__(self) -> Generator[Any, None, Self]:
         async def _coro() -> Self:
@@ -688,8 +705,11 @@ class _RecordingAsyncCursor:
 
         return _coro().__await__()
 
-    async def execute(self, sql: object, *_args: Any, **_kwargs: Any) -> Self:
-        self._executed.append(_decode_sql(sql))
+    async def execute(self, sql: object, *args: Any, **kwargs: Any) -> Self:
+        decoded = _decode_sql(sql)
+        self._executed.append(decoded)
+        if self._calls is not None:
+            self._calls.append((decoded, args, kwargs))
         return self
 
     async def fetchone(self) -> Any:
@@ -711,7 +731,13 @@ class _RecordingAsyncCursor:
         return None
 
 
-def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
+def _build_litestar_renewal_config(
+    mode: str,
+    executed: "list[str]",
+    *,
+    calls: "list[tuple[str, Any, dict[str, Any]]] | None" = None,
+    select_returns_none: bool = False,
+) -> Any:
     future = datetime.now(UTC) + timedelta(minutes=5)
     dict_row = {"data": b"payload", "expires_at": future}
     tuple_row = (b"payload", future)
@@ -719,16 +745,25 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
     if mode == "async_fetch":
 
         class _AsyncFetchConn:
-            async def fetchrow(self, sql: object, *_args: Any) -> dict[str, Any]:
-                executed.append(_decode_sql(sql))
+            async def fetchrow(self, sql: object, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
                 return dict_row
 
-            async def fetch(self, sql: object, *_args: Any) -> Any:
-                executed.append(_decode_sql(sql))
+            async def fetch(self, sql: object, *args: Any, **kwargs: Any) -> Any:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
                 return SimpleNamespace(result=lambda: [dict_row])
 
-            async def execute(self, sql: object, *_args: Any) -> None:
-                executed.append(_decode_sql(sql))
+            async def execute(self, sql: object, *args: Any, **kwargs: Any) -> None:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
 
         @asynccontextmanager
         async def provide_async_fetch(*_a: Any, **_kw: Any) -> AsyncGenerator[Any, None]:
@@ -741,10 +776,13 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
 
         class _AsyncCursorConn:
             def cursor(self, *_args: Any, **_kwargs: Any) -> _RecordingAsyncCursor:
-                return _RecordingAsyncCursor(executed, row)
+                return _RecordingAsyncCursor(executed, row, calls=calls)
 
-            async def execute(self, sql: object, *_args: Any) -> None:
-                executed.append(_decode_sql(sql))
+            async def execute(self, sql: object, *args: Any, **kwargs: Any) -> None:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
 
             async def commit(self) -> None:
                 return None
@@ -765,11 +803,14 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
             autocommit = False
 
             def cursor(self, *_args: Any, **_kwargs: Any) -> _RecordingSyncCursor:
-                return _RecordingSyncCursor(executed, row)
+                return _RecordingSyncCursor(executed, row, calls=calls)
 
-            def execute(self, sql: object, *_args: Any) -> _RecordingSyncCursor:
-                executed.append(_decode_sql(sql))
-                return _RecordingSyncCursor(executed, row)
+            def execute(self, sql: object, *args: Any, **kwargs: Any) -> _RecordingSyncCursor:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
+                return _RecordingSyncCursor(executed, row, calls=calls)
 
             def commit(self) -> None:
                 return None
@@ -789,9 +830,12 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
         class _DirectSyncConn:
             in_transaction = False
 
-            def execute(self, sql: object, *_args: Any) -> _RecordingSyncCursor:
-                executed.append(_decode_sql(sql))
-                return _RecordingSyncCursor(executed, direct_row)
+            def execute(self, sql: object, *args: Any, **kwargs: Any) -> _RecordingSyncCursor:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
+                return _RecordingSyncCursor(executed, direct_row, calls=calls)
 
             def commit(self) -> None:
                 return None
@@ -807,8 +851,14 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
         class _AiosqliteConn:
             in_transaction = False
 
-            def execute(self, sql: object, *_args: Any) -> _RecordingAsyncCursor:
-                return _RecordingAsyncCursor(executed, (b"payload", 2461500.5), record_on_init_sql=_decode_sql(sql))
+            def execute(self, sql: object, *args: Any) -> _RecordingAsyncCursor:
+                return _RecordingAsyncCursor(
+                    executed,
+                    (b"payload", 2461500.5),
+                    record_on_init_sql=_decode_sql(sql),
+                    calls=calls,
+                    record_on_init_args=args,
+                )
 
             async def commit(self) -> None:
                 return None
@@ -822,12 +872,18 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
     if mode == "async_session":
 
         class _AsyncDriver:
-            async def select_one_or_none(self, sql: object, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-                executed.append(_decode_sql(sql))
-                return dict_row
+            async def select_one_or_none(self, sql: object, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
+                return None if select_returns_none else dict_row
 
-            async def execute(self, sql: object, *_args: Any, **_kwargs: Any) -> None:
-                executed.append(_decode_sql(sql))
+            async def execute(self, sql: object, *args: Any, **kwargs: Any) -> None:
+                decoded = _decode_sql(sql)
+                executed.append(decoded)
+                if calls is not None:
+                    calls.append((decoded, args, kwargs))
 
             async def commit(self) -> None:
                 return None
@@ -845,16 +901,25 @@ def _build_litestar_renewal_config(mode: str, executed: "list[str]") -> Any:
     )
 
     class _SyncDriver:
-        def select_one_or_none(self, sql: object, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            executed.append(_decode_sql(sql))
-            return session_row
+        def select_one_or_none(self, sql: object, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+            decoded = _decode_sql(sql)
+            executed.append(decoded)
+            if calls is not None:
+                calls.append((decoded, args, kwargs))
+            return None if select_returns_none else session_row
 
-        def select_one(self, sql: object, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            executed.append(_decode_sql(sql))
-            return session_row
+        def select_one(self, sql: object, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+            decoded = _decode_sql(sql)
+            executed.append(decoded)
+            if calls is not None:
+                calls.append((decoded, args, kwargs))
+            return None if select_returns_none else session_row
 
-        def execute(self, sql: object, *_args: Any, **_kwargs: Any) -> None:
-            executed.append(_decode_sql(sql))
+        def execute(self, sql: object, *args: Any, **kwargs: Any) -> None:
+            decoded = _decode_sql(sql)
+            executed.append(decoded)
+            if calls is not None:
+                calls.append((decoded, args, kwargs))
 
         def commit(self) -> None:
             return None
@@ -896,3 +961,82 @@ async def test_litestar_stores_renew_only_for_positive_duration(
     assert result == b"payload"
     update_count = sum(1 for sql in executed if sql.lstrip().upper().startswith("UPDATE"))
     assert update_count == (1 if expect_renew else 0)
+
+
+def _extract_set_expiry_value(calls: "list[tuple[str, Any, dict[str, Any]]]") -> Any:
+    """Extract the bound expiry parameter from the write statement emitted by store.set."""
+    for sql, args, kwargs in calls:
+        upper = sql.lstrip().upper()
+        if not upper.startswith(("INSERT", "MERGE", "IF EXISTS")):
+            continue
+        if "expires_at" in kwargs:
+            return kwargs["expires_at"]
+        if len(args) == 1 and isinstance(args[0], dict):
+            return args[0].get("expires_in_seconds", args[0].get("expires_at"))
+        if len(args) == 1 and isinstance(args[0], (tuple, list)):
+            return args[0][2]
+        if len(args) >= 3:
+            return args[2]
+    msg = f"No write statement found in captured calls: {calls!r}"
+    raise AssertionError(msg)
+
+
+def _assert_bound_expiry_is_past(value: Any, before: datetime, after: datetime, class_name: str) -> None:
+    """Verify the bound expiry value represents an already-expired timestamp or negative interval."""
+    assert value is not None
+    if class_name in {"OracleAsyncStore", "OracleSyncStore"}:
+        assert isinstance(value, float)
+        assert value < 0
+        return
+    if class_name in {"SqliteStore", "AiosqliteStore"}:
+        assert isinstance(value, float)
+        julian_epoch = datetime(1858, 11, 17, tzinfo=UTC)
+        parsed = julian_epoch + timedelta(days=value - 2400000.5)
+        assert (
+            before - timedelta(seconds=1, milliseconds=5)
+            <= parsed
+            <= after - timedelta(seconds=1) + timedelta(milliseconds=5)
+        )
+        return
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+    else:
+        assert isinstance(value, datetime)
+        parsed = value
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    assert before - timedelta(seconds=1) <= parsed <= after - timedelta(seconds=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("module_name", "class_name", "mode"), LITESTAR_RENEWAL_STORE_SPECS)
+@pytest.mark.parametrize(
+    ("expires_in", "expect_none"),
+    [
+        pytest.param(None, True, id="none"),
+        pytest.param(0, False, id="zero-int"),
+        pytest.param(timedelta(0), False, id="zero-timedelta"),
+        pytest.param(-1, False, id="negative-int"),
+        pytest.param(timedelta(seconds=-5), False, id="negative-timedelta"),
+    ],
+)
+async def test_litestar_stores_set_non_positive_expires_immediately(
+    module_name: str, class_name: str, mode: str, expires_in: "int | timedelta | None", expect_none: bool
+) -> None:
+    """Every Litestar session store binds a past expiry for zero or negative TTLs and None only for None."""
+    module = pytest.importorskip(module_name)
+    store_cls = getattr(module, class_name)
+    executed: list[str] = []
+    calls: list[tuple[str, Any, dict[str, Any]]] = []
+    config = _build_litestar_renewal_config(mode, executed, calls=calls, select_returns_none=True)
+    store = store_cls(config)
+
+    before = datetime.now(UTC)
+    await store.set("session-1", b"payload", expires_in=expires_in)
+    after = datetime.now(UTC)
+
+    bound = _extract_set_expiry_value(calls)
+    if expect_none:
+        assert bound is None
+    else:
+        _assert_bound_expiry_is_past(bound, before, after, class_name)

@@ -7,9 +7,10 @@ import msgspec
 from litestar import Controller, Litestar, get
 from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency
-from litestar.middleware import DefineMiddleware
-from litestar.middleware.authentication import AbstractAuthenticationMiddleware, AuthenticationResult
+from litestar.enums import ScopeType
+from litestar.middleware import ASGIMiddleware
 from litestar.params import FromPath
+from litestar.types import ASGIApp, Receive, Scope, Send
 
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.extensions.litestar import SQLSpecPlugin, require_tenant
@@ -27,10 +28,15 @@ USERS = {
 }
 
 
-class HeaderAuthMiddleware(AbstractAuthenticationMiddleware):
-    async def authenticate_request(self, connection: ASGIConnection[Any, Any, Any, Any]) -> AuthenticationResult:
+class HeaderAuthMiddleware(ASGIMiddleware):
+    scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+        connection: ASGIConnection[Any, Any, Any, Any] = ASGIConnection(scope)
         user = USERS.get(connection.headers.get("x-user", ""))
-        return AuthenticationResult(user=user, auth={"authenticated": True} if user else None)
+        scope["user"] = user
+        scope["auth"] = {"authenticated": True} if user else None
+        await next_app(scope, receive, send)
 
 
 class OrgController(Controller):
@@ -59,7 +65,7 @@ plugin = SQLSpecPlugin(
         },
     )
 )
-app = Litestar(route_handlers=[OrgController], middleware=[DefineMiddleware(HeaderAuthMiddleware)], plugins=[plugin])
+app = Litestar(route_handlers=[OrgController], middleware=[HeaderAuthMiddleware()], plugins=[plugin])
 # --8<-- [end:example]
 
 __all__ = ("USERS", "HeaderAuthMiddleware", "OrgController", "User", "app", "main", "plugin")
