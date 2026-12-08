@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
 __all__ = ("generator_class_for_dialect", "invalidate_generator_dispatch")
 
+_GENERATOR_CLASS_CACHE: dict[str, type[Generator]] = {}
+
 
 def generator_class_for_dialect(dialect: "DialectType | str | None") -> "type[Generator]":
     """Resolve the SQLGlot generator class that renders a dialect.
@@ -23,15 +25,27 @@ def generator_class_for_dialect(dialect: "DialectType | str | None") -> "type[Ge
     if dialect is None:
         return Generator
 
-    dialect_class: type[Dialect]
     if isinstance(dialect, str):
-        dialect_class = type(Dialect.get_or_raise(dialect))
-    elif isinstance(dialect, type) and issubclass(dialect, Dialect):
+        cached = _GENERATOR_CLASS_CACHE.get(dialect)
+        if cached is not None:
+            return cached
+        generator_class = type(Dialect.get_or_raise(dialect)).generator_class
+        _GENERATOR_CLASS_CACHE[dialect] = generator_class
+        return generator_class
+
+    dialect_class: type[Dialect]
+    if isinstance(dialect, type) and issubclass(dialect, Dialect):
         dialect_class = dialect
     elif isinstance(dialect, Dialect):
         dialect_class = type(dialect)
     else:
-        dialect_class = type(Dialect.get_or_raise(str(dialect)))
+        dialect_key = str(dialect)
+        cached = _GENERATOR_CLASS_CACHE.get(dialect_key)
+        if cached is not None:
+            return cached
+        generator_class = type(Dialect.get_or_raise(dialect_key)).generator_class
+        _GENERATOR_CLASS_CACHE[dialect_key] = generator_class
+        return generator_class
 
     return dialect_class.generator_class
 

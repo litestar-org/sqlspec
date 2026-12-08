@@ -21,18 +21,25 @@ class _GeneratorClass(Protocol):
 
 
 _REGISTERED_LOCK_GENERATORS: set[type[_GeneratorClass]] = set()
+_REGISTERED_LOCK_DIALECTS: set[str | None] = set()
 
 
 def register_lock_generator(dialect: "DialectType | str | None") -> None:
     """Register lock-clause rendering for the dialect being rendered."""
+    if (dialect is None or isinstance(dialect, str)) and dialect in _REGISTERED_LOCK_DIALECTS:
+        return
     generator_class = cast("type[_GeneratorClass]", generator_class_for_dialect(dialect))
     if generator_class in _REGISTERED_LOCK_GENERATORS:
+        if dialect is None or isinstance(dialect, str):
+            _REGISTERED_LOCK_DIALECTS.add(dialect)
         return
 
     generator_class.TRANSFORMS[exp.Lock] = _lock_sql
     invalidate_generator_dispatch(generator_class)
 
     _REGISTERED_LOCK_GENERATORS.add(generator_class)
+    if dialect is None or isinstance(dialect, str):
+        _REGISTERED_LOCK_DIALECTS.add(dialect)
 
 
 def _render_lock_target(generator: "Generator", expression: exp.Expr) -> str:

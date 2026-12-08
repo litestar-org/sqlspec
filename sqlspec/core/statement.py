@@ -160,6 +160,7 @@ SQL_SLOTS: Final = (
     "_positional_parameters",
     "_processed_state",
     "_raw_expression",
+    "_raw_expression_is_shared",
     "_raw_sql",
     "_rebind_processor",
     "_sql_param_counters",
@@ -309,6 +310,7 @@ class SQL:
         self._sql_param_counters = {}
         self._is_script = False
         self._raw_expression: exp.Expr | None = None
+        self._raw_expression_is_shared: bool = False
         self._rebind_processor: ParameterProcessor | None = None
         self._declared_parameters: tuple[ParameterDeclaration, ...] = declared_parameters
 
@@ -471,12 +473,12 @@ class SQL:
         state = self._processed_state
         if state is not Empty:
             return state.ensure_owned_expression()
-        return self._raw_expression
+        return self._ensure_owned_raw_expression()
 
     @property
     def raw_expression(self) -> "exp.Expr | None":
         """Original expression supplied at construction, if available."""
-        return self._raw_expression
+        return self._ensure_owned_raw_expression()
 
     @property
     def filters(self) -> "list[StatementFilter]":
@@ -506,7 +508,7 @@ class SQL:
         state = self._processed_state
         if state is not Empty:
             return state.ensure_owned_expression()
-        return self._raw_expression
+        return self._ensure_owned_raw_expression()
 
     @property
     def is_many(self) -> bool:
@@ -550,6 +552,7 @@ class SQL:
         self._is_many = False
         self._is_script = False
         self._raw_expression = None
+        self._raw_expression_is_shared = False
         self._raw_sql = ""
         self._statement_config = get_default_config()
         self._dialect = self._normalize_dialect(self._statement_config.dialect)
@@ -742,6 +745,9 @@ class SQL:
             is_many=is_many,
             **kwargs,
         )
+        if statement is None and self._raw_expression is not None and new_sql._raw_expression is self._raw_expression:
+            self._raw_expression_is_shared = True
+            new_sql._raw_expression_is_shared = True
         if parameters is None:
             new_sql._named_parameters.update(self._named_parameters)
             new_sql._positional_parameters = self._positional_parameters.copy()
@@ -1347,6 +1353,15 @@ class SQL:
             self._raw_sql = self._raw_expression.sql(dialect=str(dialect) if dialect else None)
         return self._raw_sql
 
+    def _ensure_owned_raw_expression(self) -> "exp.Expr | None":
+        """Return an owned raw expression, copying once when currently shared with a cache."""
+        expr = self._raw_expression
+        if expr is not None and self._raw_expression_is_shared:
+            expr = expr.copy()
+            self._raw_expression = expr
+            self._raw_expression_is_shared = False
+        return expr
+
     def _init_from_sql_object(self, sql_obj: "SQL") -> None:
         """Initialize instance attributes from existing SQL object.
 
@@ -1354,7 +1369,11 @@ class SQL:
             sql_obj: Existing SQL object to copy from
         """
         self._raw_sql = sql_obj.raw_sql
-        self._raw_expression = sql_obj.raw_expression
+        raw_expr = sql_obj._raw_expression
+        if raw_expr is not None:
+            sql_obj._raw_expression_is_shared = True
+            self._raw_expression_is_shared = True
+        self._raw_expression = raw_expr
         self._filters = sql_obj.filters.copy()
         self._named_parameters = sql_obj.named_parameters.copy()
         self._positional_parameters = sql_obj.positional_parameters.copy()
@@ -1566,6 +1585,11 @@ class SQL:
         """Create a shell copy with shared immutable state but empty mutable state."""
         new_sql = get_sql_pool().acquire()
         new_sql._raw_sql = self._raw_sql
+        if self._raw_expression is not None:
+            self._raw_expression_is_shared = True
+            new_sql._raw_expression_is_shared = True
+        else:
+            new_sql._raw_expression_is_shared = False
         new_sql._raw_expression = self._raw_expression
         new_sql._statement_config = self._statement_config
         new_sql._dialect = self._dialect
@@ -1789,6 +1813,9 @@ class SQL:
             is_many=self._is_many,
             declared_parameters=self._declared_parameters,
         )
+        if self._raw_expression is not None and new_sql._raw_expression is self._raw_expression:
+            self._raw_expression_is_shared = True
+            new_sql._raw_expression_is_shared = True
         new_sql._named_parameters.update(self._named_parameters)
         new_sql._positional_parameters = self._positional_parameters.copy()
         new_sql._filters = self._filters.copy()
