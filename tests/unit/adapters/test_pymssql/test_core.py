@@ -16,6 +16,7 @@ from sqlspec.adapters.pymssql.core import (
     collect_rows,
     create_mapped_exception,
     default_statement_config,
+    describe_tsql_column_types,
     driver_profile,
     extract_error_number,
     format_identifier,
@@ -515,6 +516,11 @@ def test_map_tsql_type_to_arrow_token(system_type_name: str, expected: str | Non
             ),
         ),
         (
+            "SELECT @_SQLSPEC_D0 AS existing WHERE id = %s",
+            (7,),
+            ("SELECT @_SQLSPEC_D0 AS existing WHERE id = @__sqlspec_d0", "@__sqlspec_d0 bigint"),
+        ),
+        (
             "SELECT CAST(NULL AS FLOAT) AS f WHERE a = %(k)s AND b = %(k)s",
             {"k": 1.5},
             ("SELECT CAST(NULL AS FLOAT) AS f WHERE a = @_sqlspec_d0 AND b = @_sqlspec_d0", "@_sqlspec_d0 float"),
@@ -526,6 +532,7 @@ def test_map_tsql_type_to_arrow_token(system_type_name: str, expected: str | Non
         "parameterless",
         "positional",
         "prefix-collision-and-types",
+        "prefix-collision-case-insensitive",
         "named-repeated",
         "count-mismatch",
         "extra-params",
@@ -538,3 +545,41 @@ def test_build_describe_first_result_set_sql(
     assert (
         build_describe_first_result_set_sql(sql, parameters, default_statement_config.parameter_validator) == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [("seen_at", "datetime2(7)"), ("attempts", "int"), ("raw", "timestamp")],
+            {"seen_at": "timestamp", "attempts": "int32", "raw": "binary"},
+        ),
+        (
+            [{"name": "seen_at", "system_type_name": "date"}, {"name": "uid", "system_type_name": "uniqueidentifier"}],
+            {"seen_at": "date", "uid": "null"},
+        ),
+        ([("dup", "int"), ("dup", "geography"), ("keep", "float")], {"keep": "float64"}),
+        ([("dup", "int"), ("dup", None)], {}),
+        ([("bad",), ("", "int"), (123, "int"), "malformed", {"name": None, "system_type_name": "int"}], {}),
+    ],
+    ids=["tuple-rows", "mapping-rows", "duplicate-later-unmapped", "duplicate-later-none", "malformed-rows"],
+)
+def test_describe_tsql_column_types_parses_cursor_rows(rows: list[Any], expected: dict[str, str]) -> None:
+    """describe_tsql_column_types handles tuple/dict rows, skips invalid entries, and applies last-column-wins."""
+
+    class _DescribeCursor:
+        def __init__(self, scripted: list[Any]) -> None:
+            self._scripted = scripted
+            self.calls: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            self.calls.append((sql, params))
+
+        def fetchall(self) -> list[Any]:
+            return self._scripted
+
+    cursor = _DescribeCursor(rows)
+    assert (
+        describe_tsql_column_types(cursor, "SELECT 1", None, default_statement_config.parameter_validator) == expected
+    )
+    assert len(cursor.calls) == 1

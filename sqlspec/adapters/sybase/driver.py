@@ -131,11 +131,8 @@ class SybaseStreamSource:
             return []
         column_names = self._column_names
         if column_names is None:
-            description = cursor.description or None
-            column_names = resolve_column_names(description, self._driver._column_name_cache)
+            column_names = resolve_column_names(cursor.description or None, self._driver._column_name_cache)
             self._column_names = column_names
-            if self.column_types is None:
-                self.column_types = resolve_column_types(description)
         return rows_to_dicts(rows, column_names)
 
     def close(self, error: bool = False) -> None:

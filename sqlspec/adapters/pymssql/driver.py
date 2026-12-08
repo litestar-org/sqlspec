@@ -45,7 +45,7 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
+from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.arrow_helpers import convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger
 
@@ -132,11 +132,8 @@ class PymssqlStreamSource:
             return []
         column_names = self._column_names
         if column_names is None:
-            description = cursor.description or None
-            column_names = resolve_column_names(description, self._driver._column_name_cache)
+            column_names = resolve_column_names(cursor.description or None, self._driver._column_name_cache)
             self._column_names = column_names
-            if self.column_types is None:
-                self.column_types = resolve_column_types(description)
         return rows_to_dicts(rows, column_names)
 
     def close(self, error: bool = False) -> None:
@@ -388,33 +385,35 @@ class PymssqlDriver(SyncDriverAdapterBase):
         succeeds.
         """
         if native_only:
-            msg = (
-                f"Adapter '{self.__class__.__name__}' does not support native Arrow results. "
-                f"Use native_only=False to allow conversion path, or switch to an adapter "
-                f"with native Arrow support (ADBC, DuckDB, BigQuery)."
-            )
-            raise ImproperConfigurationError(msg)
+            return super().select_to_arrow(statement, native_only=True)
 
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         data = result.get_data()
         column_types: dict[str, str] | None = result.get_metadata("column_types")
         if arrow_schema is None and data and column_types:
-            ambiguous = _find_ambiguous_null_columns(data, column_types)
+            ambiguous = [
+                col_name
+                for col_name, col_type in column_types.items()
+                if col_type == "null" and all(row.get(col_name) is None for row in data)
+            ]
             if ambiguous:
                 config = statement_config or self.statement_config
                 compiled_sql, prepared_parameters = self._compiled_sql(result.statement, config)
-                described = self._describe_ambiguous_column_types(compiled_sql, prepared_parameters, config)
-                if described:
-                    merged = dict(column_types)
-                    updated = False
-                    for col_name in ambiguous:
-                        token = described.get(col_name)
-                        if token is not None:
-                            merged[col_name] = token
-                            updated = True
-                    if updated:
-                        column_types = merged
-                        result.set_metadata("column_types", merged)
+                try:
+                    with self.with_cursor(self.connection) as cursor:
+                        described = describe_tsql_column_types(
+                            cursor, compiled_sql, prepared_parameters, config.parameter_validator
+                        )
+                except Exception:
+                    described = {}
+                updates = {
+                    col_name: described[col_name]
+                    for col_name in ambiguous
+                    if col_name in described and described[col_name] != "null"
+                }
+                if updates:
+                    column_types = {**column_types, **updates}
+                    result.set_metadata("column_types", column_types)
 
         arrow_data = convert_dict_to_arrow_with_schema(
             data,
@@ -616,33 +615,9 @@ class PymssqlDriver(SyncDriverAdapterBase):
             return self._execute_cached_statement(statement)
         return super()._execute_cache_hit(sql, normalized_params, cached)
 
-    def _describe_ambiguous_column_types(
-        self, compiled_sql: str, prepared_parameters: Any, config: "StatementConfig"
-    ) -> "dict[str, str]":
-        try:
-            with self.with_cursor(self.connection) as cursor:
-                return describe_tsql_column_types(cursor, compiled_sql, prepared_parameters, config.parameter_validator)
-        except Exception:
-            return {}
-
     def _connection_in_transaction(self) -> bool:
         """Return whether a transaction opened by this driver remains active."""
         return self._transaction_active
-
-
-def _find_ambiguous_null_columns(data: "Sequence[Mapping[str, Any]]", column_types: "Mapping[str, str]") -> "list[str]":
-    ambiguous: list[str] = []
-    for col_name, col_type in column_types.items():
-        if col_type != "null":
-            continue
-        is_all_null = True
-        for row in data:
-            if row.get(col_name) is not None:
-                is_all_null = False
-                break
-        if is_all_null:
-            ambiguous.append(col_name)
-    return ambiguous
 
 
 def _alter_default_schema_sql(user_name: str, schema: str) -> str:

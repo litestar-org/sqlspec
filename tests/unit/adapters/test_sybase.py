@@ -42,7 +42,6 @@ from sqlspec.adapters.sybase.core import (
     prepare_execution_statement,
     resolve_column_types,
 )
-from sqlspec.adapters.sybase.driver import SybaseStreamSource
 from sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from sqlspec.adapters.sybase.litestar import SybaseStore
 from sqlspec.adapters.sybase.migrations import SybaseSyncMigrationTracker
@@ -2235,14 +2234,25 @@ def test_sybase_select_to_arrow_and_stream_preserve_non_string_all_null_columns(
     assert merged.schema.field("created_at").type == pa.timestamp("us")
     assert merged.schema.field("score").type == pa.float64()
 
-    stream_source = SybaseStreamSource(second_driver, "SELECT id, created_at, score, label FROM dbo.metrics", None, 10)
-    stream_source.start()
-    try:
-        assert stream_source.column_types == {
-            "id": "null",
-            "created_at": "timestamp",
-            "score": "null",
-            "label": "string",
-        }
-    finally:
-        stream_source.close()
+    with second_driver.select_stream(
+        "SELECT id, created_at, score, label FROM dbo.metrics", native_only=True, chunk_size=10
+    ) as stream:
+        assert next(stream) == {"id": 2, "created_at": None, "score": None, "label": None}
+        assert stream.column_types == {"id": "null", "created_at": "timestamp", "score": "null", "label": "string"}
+
+    cached_sql = "SELECT id, created_at, score, label FROM dbo.metrics WHERE id = ?"
+    cached_cursor = FakeCursor(rows=[(2, None, None, None)], description=cast("Any", description))
+    cached_driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cached_cursor)),
+        statement_config=default_statement_config.replace(enable_caching=True),
+        driver_features=SybaseConfig().driver_features,
+    )
+    cached_driver.select_to_arrow(cached_sql, 2)
+    cached_hit = cached_driver.select_to_arrow(cached_sql, 2)
+    assert cached_hit.metadata["column_types"] == {
+        "id": "null",
+        "created_at": "timestamp",
+        "score": "null",
+        "label": "string",
+    }
+    assert cached_hit.get_data().schema.field("score").type == pa.null()

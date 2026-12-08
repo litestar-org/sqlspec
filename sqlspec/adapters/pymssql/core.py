@@ -48,7 +48,6 @@ if TYPE_CHECKING:
 __all__ = (
     "apply_driver_features",
     "build_connection_config",
-    "build_describe_first_result_set_sql",
     "build_insert_statement",
     "build_profile",
     "build_statement_config",
@@ -62,7 +61,6 @@ __all__ = (
     "extract_error_number",
     "format_identifier",
     "has_literal_percent",
-    "map_tsql_type_to_arrow_token",
     "normalize_execute_many_parameters",
     "normalize_execute_parameters",
     "prepare_execute_many_statement",
@@ -521,52 +519,44 @@ def build_describe_first_result_set_sql(
         if info.style in {ParameterStyle.POSITIONAL_PYFORMAT, ParameterStyle.NAMED_PYFORMAT}
     ]
     if not placeholders:
-        if parameters:
-            return None
-        return sql, None
+        return None if parameters else (sql, None)
 
+    is_seq = isinstance(parameters, (tuple, list))
+    if is_seq:
+        if len(placeholders) != len(parameters):
+            return None
+    elif not isinstance(parameters, Mapping):
+        return None
+
+    sql_lower = sql.lower()
     prefix = "_sqlspec_d"
-    while f"@{prefix}" in sql:
+    while f"@{prefix}" in sql_lower:
         prefix = f"_{prefix}"
 
     segments: list[str] = []
     declarations: list[str] = []
+    name_map: dict[str, str] = {}
     copied = 0
-    if isinstance(parameters, (tuple, list)):
-        if len(placeholders) != len(parameters):
-            return None
-        for index, info in enumerate(placeholders):
+    for index, info in enumerate(placeholders):
+        if is_seq:
             if info.style is not ParameterStyle.POSITIONAL_PYFORMAT:
                 return None
             var_name = f"@{prefix}{index}"
-            pos = info.position
-            segments.append(sql[copied:pos])
-            segments.append(var_name)
-            copied = pos + len(info.placeholder_text)
             declarations.append(f"{var_name} {_infer_tsql_param_type(parameters[index])}")
-        segments.append(sql[copied:])
-        return "".join(segments), ", ".join(declarations)
-
-    if isinstance(parameters, Mapping):
-        name_map: dict[str, str] = {}
-        for info in placeholders:
+        else:
             if info.style is not ParameterStyle.NAMED_PYFORMAT or info.name is None or info.name not in parameters:
                 return None
-            var_name_or_none = name_map.get(info.name)
-            if var_name_or_none is None:
+            var_name = name_map.get(info.name, "")
+            if not var_name:
                 var_name = f"@{prefix}{len(name_map)}"
                 name_map[info.name] = var_name
                 declarations.append(f"{var_name} {_infer_tsql_param_type(parameters[info.name])}")
-            else:
-                var_name = var_name_or_none
-            pos = info.position
-            segments.append(sql[copied:pos])
-            segments.append(var_name)
-            copied = pos + len(info.placeholder_text)
-        segments.append(sql[copied:])
-        return "".join(segments), ", ".join(declarations)
-
-    return None
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(var_name)
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), ", ".join(declarations)
 
 
 def describe_tsql_column_types(
@@ -591,11 +581,13 @@ def describe_tsql_column_types(
             type_name = row[1]
         else:
             continue
-        if not isinstance(col_name, str) or not col_name or not isinstance(type_name, str):
+        if not isinstance(col_name, str) or not col_name:
             continue
-        token = map_tsql_type_to_arrow_token(type_name)
-        if token is not None:
-            described[col_name] = token
+        col_type = map_tsql_type_to_arrow_token(type_name) if isinstance(type_name, str) else None
+        if col_type is not None:
+            described[col_name] = col_type
+        else:
+            described.pop(col_name, None)
     return described
 
 

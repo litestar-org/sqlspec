@@ -10,7 +10,7 @@ from pymssql import IntegrityError as PymssqlIntegrityError
 from sqlspec import StatementStack
 from sqlspec.adapters.pymssql._typing import PymssqlConnection, PymssqlRawCursor, PymssqlSessionContext
 from sqlspec.adapters.pymssql.core import default_statement_config
-from sqlspec.adapters.pymssql.driver import PymssqlDriver, PymssqlStreamSource
+from sqlspec.adapters.pymssql.driver import PymssqlDriver
 from sqlspec.core import SQL
 from sqlspec.exceptions import (
     ImproperConfigurationError,
@@ -535,29 +535,20 @@ def test_parameterized_literal_percent_binds_by_name(sql: str, param: int, expec
     assert cursor.raw_calls == [expected_call]
 
 
-class _QueuedCursor:
+class _QueuedCursor(FakeCursor):
     """Multi-query cursor returning scripted responses in call order."""
 
     def __init__(self, responses: list[tuple[list[Any], list[tuple[Any, ...]] | None] | Exception]) -> None:
+        super().__init__()
         self._responses = list(responses)
-        self.description: list[tuple[Any, ...]] | None = None
-        self.rowcount = -1
-        self._current_rows: list[Any] = []
-        self.calls: list[tuple[str, Any]] = []
-        self.closed = False
 
     def execute(self, sql: str, parameters: Any = None) -> None:
         self.calls.append((sql, parameters))
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
-        self._current_rows, self.description = response
-
-    def fetchall(self) -> list[Any]:
-        return self._current_rows
-
-    def close(self) -> None:
-        self.closed = True
+        self.rows, description = response
+        self.description = cast("Any", description)
 
 
 def test_select_to_arrow_resolves_all_null_types_via_dmv_and_concats() -> None:
@@ -584,7 +575,7 @@ def test_select_to_arrow_resolves_all_null_types_via_dmv_and_concats() -> None:
             [("name", pymssql.STRING), ("system_type_name", pymssql.STRING)],
         ),
     ])
-    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cast("Any", cursor))))
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
 
     first = driver.select_to_arrow("SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = ?", 1)
     assert len(cursor.calls) == 1
@@ -636,7 +627,7 @@ def test_select_to_arrow_keeps_arrow_null_when_dmv_unavailable(dmv_response: Any
         ([(2, None, None, None)], description),
         dmv_response,
     ])
-    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cast("Any", cursor))))
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
 
     first = driver.select_to_arrow("SELECT id, seen_at, created_at, label FROM #tmp").get_data()
     second = driver.select_to_arrow("SELECT id, seen_at, created_at, label FROM #tmp").get_data()
@@ -651,36 +642,40 @@ def test_select_to_arrow_keeps_arrow_null_when_dmv_unavailable(dmv_response: Any
 def test_select_to_arrow_skips_dmv_for_unambiguous_or_explicit_schema_and_native_only() -> None:
     """Explicit arrow_schema and unambiguous all-NULL columns avoid DMV queries; native_only raises."""
     pa = pytest.importorskip("pyarrow")
-    description = [
+    unambiguous = [
         ("label", pymssql.STRING, None, None, None, None, True),
         ("created_at", pymssql.DATETIME, None, None, None, None, True),
     ]
-    cursor = _QueuedCursor([([(None, None)], description), ([(None, None)], description)])
-    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cast("Any", cursor))))
+    ambiguous = [
+        ("seen_at", pymssql.BINARY, None, None, None, None, True),
+        ("attempts", pymssql.NUMBER, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([([(None, None)], unambiguous), ([(None, None)], ambiguous)])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
 
     table = driver.select_to_arrow("SELECT label, created_at FROM dbo.events").get_data()
     assert len(cursor.calls) == 1
     assert table.schema.field("label").type == pa.string()
     assert table.schema.field("created_at").type == pa.timestamp("us")
 
-    explicit = pa.schema([("label", pa.string()), ("created_at", pa.timestamp("us"))])
-    driver.select_to_arrow("SELECT label, created_at FROM dbo.events", arrow_schema=explicit)
+    explicit = pa.schema([("seen_at", pa.timestamp("us")), ("attempts", pa.int64())])
+    explicit_table = driver.select_to_arrow(
+        "SELECT seen_at, attempts FROM dbo.events", arrow_schema=explicit
+    ).get_data()
     assert len(cursor.calls) == 2
+    assert explicit_table.schema == explicit
 
     with pytest.raises(ImproperConfigurationError, match="native Arrow"):
         driver.select_to_arrow("SELECT 1", native_only=True)
 
 
 def test_stream_source_populates_column_types() -> None:
-    """PymssqlStreamSource reports neutral column_types from cursor.description."""
+    """select_stream exposes neutral column_types from cursor.description once started."""
     cursor = FakeCursor(
         rows=[(1, "Ada", None)],
         description=cast("Any", [("id", pymssql.NUMBER), ("name", pymssql.STRING), ("seen_at", pymssql.BINARY)]),
     )
     driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
-    source = PymssqlStreamSource(driver, "SELECT id, name, seen_at FROM dbo.users", None, 10)
-    source.start()
-    try:
-        assert source.column_types == {"id": "null", "name": "string", "seen_at": "null"}
-    finally:
-        source.close()
+    with driver.select_stream("SELECT id, name, seen_at FROM dbo.users", native_only=True, chunk_size=10) as stream:
+        assert next(stream) == {"id": 1, "name": "Ada", "seen_at": None}
+        assert stream.column_types == {"id": "null", "name": "string", "seen_at": "null"}

@@ -204,20 +204,11 @@ def test_null_token_triggers_stream_read_ahead_for_later_values() -> None:
     """``"null"`` is not pinned on the probe batch so streaming read-ahead resolves later non-NULL values."""
     import pyarrow as pa
 
-    class _TypedRows:
-        column_types = {"id": "null", "score": "null"}
-
-        def __init__(self) -> None:
-            self._rows: Iterator[dict[str, Any]] = iter([{"id": 1, "score": None}, {"id": 2, "score": 1.5}])
-
-        def __iter__(self) -> Iterator[dict[str, Any]]:
-            return self
-
-        def __next__(self) -> dict[str, Any]:
-            return next(self._rows)
-
+    source = _TrackingSyncRowSource(
+        [{"id": 1, "score": None}, {"id": 2, "score": 1.5}], column_types={"id": "null", "score": "null"}
+    )
     seen_unsettled: list[tuple[str, ...]] = []
-    reader = arrow_batches_from_rows(_TypedRows(), batch_size=1, on_read_ahead=seen_unsettled.append)
+    reader = arrow_batches_from_rows(source, batch_size=1, on_read_ahead=seen_unsettled.append)
     assert reader is not None
     table = reader.read_all()
     assert seen_unsettled == [("score",)]
