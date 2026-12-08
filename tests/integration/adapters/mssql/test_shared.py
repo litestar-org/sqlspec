@@ -34,9 +34,12 @@ def test_pymssql_cached_dictionary_rows(case: Any, request: pytest.FixtureReques
                 with with_cursor(connection) as cursor:
                     proxy = SimpleNamespace(fetchall=cursor.fetchall, rowcount=cursor.rowcount)
 
-                    def execute(sql: str, params: Any) -> None:
+                    def execute(sql: str, params: Any = None) -> None:
                         executions(sql, params)
-                        cursor.execute(sql, params)
+                        if params is None:
+                            cursor.execute(sql)
+                        else:
+                            cursor.execute(sql, params)
                         proxy.description = cursor.description
                         proxy.rowcount = cursor.rowcount
 
