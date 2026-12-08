@@ -123,4 +123,7 @@ def test_cache_hit_declines_literal_percent_and_general_path_escapes_it() -> Non
     result = driver.execute(statement, 3)
 
     assert result.get_data() == [{"id": 1, "name": "Ada"}]
-    assert cursor.calls[-1] == ("SELECT id, name FROM dbo.users WHERE name LIKE '50%%' AND id = %s", (3,))
+    assert cursor.calls[-1] == (
+        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        {"_sqlspec_p0": 3},
+    )

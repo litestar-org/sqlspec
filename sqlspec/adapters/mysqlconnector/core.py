@@ -39,6 +39,7 @@ from sqlspec.utils.type_guards import has_lastrowid, has_rowcount, has_sqlstate,
 
 if TYPE_CHECKING:
     from sqlspec.core.cache import CachedQuery
+    from sqlspec.core.parameters._validator import ParameterValidator
     from sqlspec.core.statement import StatementConfig
 
 __all__ = (
@@ -66,6 +67,8 @@ __all__ = (
     "normalize_execute_parameters",
     "normalize_lastrowid",
     "parse_mysql_replica_shorthand",
+    "prepare_execute_many_statement",
+    "prepare_execution_statement",
     "resolve_many_rowcount",
     "resolve_row_plan",
     "resolve_rowcount",
@@ -241,7 +244,10 @@ class MysqlConnectorSyncStreamSource:
         try:
             cursor = self._driver.connection.cursor(**self._cursor_options)
             self._cursor = cursor
-            cursor.execute(self._sql, normalize_execute_parameters(self._parameters))
+            exec_sql, exec_params = prepare_execution_statement(
+                self._sql, self._parameters, self._driver.statement_config.parameter_validator
+            )
+            cursor.execute(exec_sql, exec_params)
             self._row_plan = resolve_row_plan(self._cursor.description, self._json_type_codes)
             self.column_types = _resolve_column_types(self._cursor.description)
         except BaseException:
@@ -327,7 +333,10 @@ class MysqlConnectorAsyncStreamSource:
         try:
             cursor = await self._driver.connection.cursor(**self._cursor_options)
             self._cursor = cursor
-            await cursor.execute(self._sql, normalize_execute_parameters(self._parameters))
+            exec_sql, exec_params = prepare_execution_statement(
+                self._sql, self._parameters, self._driver.statement_config.parameter_validator
+            )
+            await cursor.execute(exec_sql, exec_params)
             self._row_plan = resolve_row_plan(self._cursor.description, self._json_type_codes)
             self.column_types = _resolve_column_types(self._cursor.description)
         except BaseException as exc:
@@ -477,6 +486,68 @@ def normalize_execute_many_parameters(parameters: Any) -> Any:
     return parameters
 
 
+def prepare_execution_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameters for ``mysql-connector-python`` ``cursor.execute``.
+
+    ``mysql-connector-python`` substitutes positional ``%s`` tokens via
+    ``RE_PY_PARAM`` without a ``%%`` escape when ``params`` is truthy, so a
+    literal ``%s`` inside quotes collides with positional binding. Rewriting
+    real placeholders to ``%(name)s`` with a ``dict`` payload routes execution
+    through ``_bytestr_format_dict``, leaving ``%s``, ``%d``, and bare ``%``
+    literals untouched.
+    """
+    normalized = normalize_execute_parameters(parameters)
+    if not normalized:
+        return sql, None
+    if "%" not in sql or type(normalized) is dict or isinstance(normalized, Mapping):
+        return sql, normalized
+    if not isinstance(normalized, (tuple, list)):
+        return sql, normalized
+    param_count = len(normalized)
+    percent_count = sql.count("%")
+    if percent_count == param_count and sql.count("%s") == param_count:
+        return sql, normalized
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="mysql")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+        return sql, normalized
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, {key: normalized[index] for index, key in enumerate(keys)}
+
+
+def prepare_execute_many_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameter batch for ``mysql-connector-python`` ``cursor.executemany``."""
+    normalized = normalize_execute_many_parameters(parameters)
+    if not normalized or "%" not in sql:
+        return sql, normalized
+    rows = normalized if isinstance(normalized, (list, tuple)) else list(normalized)
+    if not rows:
+        return sql, rows
+    first = rows[0]
+    if type(first) is dict or isinstance(first, Mapping):
+        return sql, rows
+    if not isinstance(first, (tuple, list)):
+        return sql, rows
+    param_count = len(first)
+    percent_count = sql.count("%")
+    if percent_count == param_count and sql.count("%s") == param_count:
+        return sql, rows
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="mysql")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+        return sql, rows
+    if any(not isinstance(row, (tuple, list)) or len(row) != param_count for row in rows):
+        return sql, rows
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, [{key: row[index] for index, key in enumerate(keys)} for row in rows]
+
+
 def resolve_row_plan(
     description: "Sequence[Any] | None", json_type_codes: "set[int]"
 ) -> "tuple[list[str], list[int] | None]":
@@ -613,7 +684,10 @@ def execute_cache_hit(
         cursor = connection.cursor() if cursor_options is None else connection.cursor(**cursor_options)
         try:
             if params:
-                cursor.execute(compiled_sql, params)
+                exec_sql, exec_params = prepare_execution_statement(
+                    compiled_sql, params, statement_config.parameter_validator
+                )
+                cursor.execute(exec_sql, exec_params)
             else:
                 cursor.execute(compiled_sql)
             if not cached.operation_profile.returns_rows:
@@ -682,7 +756,10 @@ async def execute_cache_hit_async(
         result: SQLResult | None = None
         try:
             if params:
-                await cursor.execute(compiled_sql, params)
+                exec_sql, exec_params = prepare_execution_statement(
+                    compiled_sql, params, statement_config.parameter_validator
+                )
+                await cursor.execute(exec_sql, exec_params)
             else:
                 await cursor.execute(compiled_sql)
             if not cached.operation_profile.returns_rows:
@@ -1074,6 +1151,29 @@ def _resolve_column_types(description: Any) -> "dict[str, str] | None":
             if token is not None:
                 column_types[col[0]] = token
     return column_types or None
+
+
+def _next_named_prefix(sql: str) -> str:
+    prefix = "_sqlspec_p"
+    while f"%({prefix}" in sql:
+        prefix = f"_{prefix}"
+    return prefix
+
+
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
+    prefix = _next_named_prefix(sql)
+    segments: list[str] = []
+    keys: list[str] = []
+    copied = 0
+    for index, info in enumerate(placeholders):
+        key = f"{prefix}{index}"
+        keys.append(key)
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(f"%({key})s")
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), tuple(keys)
 
 
 default_statement_config = build_statement_config()

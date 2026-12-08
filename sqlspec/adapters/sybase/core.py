@@ -54,13 +54,15 @@ __all__ = (
     "create_mapped_exception",
     "default_statement_config",
     "driver_profile",
-    "escape_literal_percent",
     "escape_sql_literal",
     "execute_cache_hit",
     "extract_error_number",
     "format_identifier",
+    "has_literal_percent",
     "normalize_execute_many_parameters",
     "normalize_execute_parameters",
+    "prepare_execute_many_statement",
+    "prepare_execution_statement",
     "quote_bracket_identifier",
     "resolve_column_names",
     "resolve_many_rowcount",
@@ -166,12 +168,86 @@ def build_insert_statement(table: str, columns: "list[str]") -> str:
     return f"INSERT INTO {format_identifier(table)} ({column_clause}) VALUES ({placeholders})"
 
 
-def escape_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> str:
-    """Escape literal percent characters before driver-side interpolation."""
+def has_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> bool:
+    """Return whether ``sql`` contains literal percent signs outside positional placeholders."""
     if not parameters or "%" not in sql:
-        return sql
-    keep = {info.position for info in validator.extract_parameters(sql, dialect="tsql")}
-    return "".join(["%%" if char == "%" and index not in keep else char for index, char in enumerate(sql)])
+        return False
+    if type(parameters) is dict or isinstance(parameters, Mapping):
+        return False
+    percent_count = sql.count("%")
+    if isinstance(parameters, (tuple, list)):
+        param_count = len(parameters)
+        if percent_count == param_count and sql.count("%s") == param_count:
+            return False
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="sybase")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    return percent_count > len(placeholders)
+
+
+def prepare_execution_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameters for Sybase ``pymssql`` ``cursor.execute``.
+
+    ``pymssql`` runs client-side ``%s``/``%d`` substitution whenever a second
+    argument is passed (even ``None`` or ``()``) and does not unescape ``%%``.
+    Callers must omit the parameter argument when the returned parameters value
+    is ``None``. When parameters are bound and ``sql`` contains literal percent
+    characters, positional ``%s`` placeholders are rewritten to ``%(name)s``
+    keys with a ``dict`` payload so ``pymssql`` leaves ``%s``, ``%d``, and bare
+    ``%`` literals untouched.
+    """
+    normalized = normalize_execute_parameters(parameters)
+    if not normalized:
+        return sql, None
+    if "%" not in sql or type(normalized) is dict or isinstance(normalized, Mapping):
+        return sql, normalized
+    if not isinstance(normalized, tuple):
+        return sql, normalized
+    param_count = len(normalized)
+    percent_count = sql.count("%")
+    if percent_count == param_count and sql.count("%s") == param_count:
+        return sql, normalized
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="sybase")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+        return sql, normalized
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, {key: normalized[index] for index, key in enumerate(keys)}
+
+
+def prepare_execute_many_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameter batch for Sybase ``pymssql`` ``cursor.executemany``."""
+    normalized = normalize_execute_many_parameters(parameters)
+    if not normalized or "%" not in sql:
+        return sql, normalized
+    rows = normalized if isinstance(normalized, (list, tuple)) else list(normalized)
+    if not rows:
+        return sql, rows
+    first = rows[0]
+    if type(first) is dict or isinstance(first, Mapping):
+        return sql, rows
+    if not isinstance(first, (tuple, list)):
+        return sql, rows
+    param_count = len(first)
+    percent_count = sql.count("%")
+    if percent_count == param_count and sql.count("%s") == param_count:
+        return sql, rows
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="sybase")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or percent_count == len(placeholders):
+        return sql, rows
+    if any(not isinstance(row, (tuple, list)) or len(row) != param_count for row in rows):
+        return sql, rows
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, [{key: row[index] for index, key in enumerate(keys)} for row in rows]
 
 
 def normalize_execute_parameters(parameters: Any) -> Any:
@@ -356,10 +432,7 @@ def execute_cache_hit(
     if not parameters:
         return None
     compiled_sql = cached.compiled_sql
-    if (
-        "%" in compiled_sql
-        and escape_literal_percent(compiled_sql, parameters, statement_config.parameter_validator) != compiled_sql
-    ):
+    if has_literal_percent(compiled_sql, parameters, statement_config.parameter_validator):
         return None
     try:
         cursor = connection.cursor()
@@ -388,6 +461,29 @@ def execute_cache_hit(
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
+
+
+def _next_named_prefix(sql: str) -> str:
+    prefix = "_sqlspec_p"
+    while f"%({prefix}" in sql:
+        prefix = f"_{prefix}"
+    return prefix
+
+
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
+    prefix = _next_named_prefix(sql)
+    segments: list[str] = []
+    keys: list[str] = []
+    copied = 0
+    for index, info in enumerate(placeholders):
+        key = f"{prefix}{index}"
+        keys.append(key)
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(f"%({key})s")
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), tuple(keys)
 
 
 def _close_cursor(cursor: Any) -> None:

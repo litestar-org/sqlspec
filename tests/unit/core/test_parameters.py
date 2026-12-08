@@ -3478,8 +3478,6 @@ def test_static_literal_rejects_nul_characters() -> None:
     ("adapter", "sql", "params", "expected"),
     [
         ("psycopg", "SELECT 'C:\\' AS p, %s AS v, 'x' AS q", ("a",), "SELECT 'C:\\' AS p, %s AS v, 'x' AS q"),
-        ("pymssql", "SELECT 'C:\\' AS p, %s AS v, 'x' AS q", ("a",), "SELECT 'C:\\' AS p, %s AS v, 'x' AS q"),
-        ("sybase", "SELECT 'C:\\' AS p, %s AS v, 'x' AS q", ("a",), "SELECT 'C:\\' AS p, %s AS v, 'x' AS q"),
         (
             "pymysql",
             "SELECT `50%s` FROM t WHERE x = %s # don't care\n AND y = %s",

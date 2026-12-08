@@ -3,6 +3,7 @@
 from typing import Any
 
 import pytest
+from pymssql import _mssql
 
 from sqlspec.adapters.pymssql.core import (
     build_connection_config,
@@ -11,11 +12,13 @@ from sqlspec.adapters.pymssql.core import (
     create_mapped_exception,
     default_statement_config,
     driver_profile,
-    escape_literal_percent,
     extract_error_number,
     format_identifier,
+    has_literal_percent,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
     quote_bracket_identifier,
 )
 from sqlspec.core import SQL, ParameterStyle
@@ -229,16 +232,101 @@ def test_create_mapped_exception_maps_expanded_sql_server_error_codes(
     assert isinstance(mapped, expected_type)
 
 
-def test_escape_literal_percent_preserves_placeholders_and_escapes_literals() -> None:
-    """escape_literal_percent doubles literal % while keeping %s placeholders intact when parameters exist."""
+@pytest.mark.parametrize(
+    ("sql", "params", "expected_sql", "expected_params", "expected_rendered"),
+    [
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%'",
+            (),
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%'",
+            None,
+            None,
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%'",
+            None,
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%'",
+            None,
+            None,
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %s",
+            (1,),
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %(_sqlspec_p0)s",
+            {"_sqlspec_p0": 1},
+            b"SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = 1",
+        ),
+        (
+            "SELECT '100% done' AS v, %s AS p",
+            (1,),
+            "SELECT '100% done' AS v, %(_sqlspec_p0)s AS p",
+            {"_sqlspec_p0": 1},
+            b"SELECT '100% done' AS v, 1 AS p",
+        ),
+        (
+            "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s",
+            ("books",),
+            "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %(_sqlspec_p0)s",
+            {"_sqlspec_p0": "books"},
+            b"SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = N'books'",
+        ),
+        (
+            "SELECT 'C:\\50%' AS p, %s AS v, 'x' AS q",
+            ("a",),
+            "SELECT 'C:\\50%' AS p, %(_sqlspec_p0)s AS v, 'x' AS q",
+            {"_sqlspec_p0": "a"},
+            b"SELECT 'C:\\50%' AS p, N'a' AS v, 'x' AS q",
+        ),
+        (
+            "SELECT id FROM dbo.items WHERE id = %s",
+            (42,),
+            "SELECT id FROM dbo.items WHERE id = %s",
+            (42,),
+            b"SELECT id FROM dbo.items WHERE id = 42",
+        ),
+    ],
+    ids=[
+        "no-params-s3",
+        "none-params-data",
+        "like-s3-with-param",
+        "percent-done",
+        "like-50",
+        "tsql-backslash",
+        "fast-path",
+    ],
+)
+def test_prepare_execution_statement_handles_literal_percent(
+    sql: str, params: Any, expected_sql: str, expected_params: Any, expected_rendered: "bytes | None"
+) -> None:
+    """prepare_execution_statement omits empty params and binds by name when literal % is present."""
     validator = default_statement_config.parameter_validator
-    sql_with_params = "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s"
+    prepared_sql, prepared_params = prepare_execution_statement(sql, params, validator)
+    assert prepared_sql == expected_sql
+    assert prepared_params == expected_params
+    if expected_rendered is not None:
+        assert _mssql.substitute_params(prepared_sql, prepared_params) == expected_rendered
+
+
+def test_prepare_execute_many_statement_rewrites_literal_percent_batches() -> None:
+    """prepare_execute_many_statement converts positional rows to dicts when SQL contains literal %."""
+    validator = default_statement_config.parameter_validator
+    sql = "INSERT INTO [dbo].[sales_%s] ([label], [amount]) VALUES (%s, %s)"
+    prepared_sql, prepared_rows = prepare_execute_many_statement(sql, [("a", 1), ("b", 2)], validator)
+    assert prepared_sql == "INSERT INTO [dbo].[sales_%s] ([label], [amount]) VALUES (%(_sqlspec_p0)s, %(_sqlspec_p1)s)"
+    assert prepared_rows == [{"_sqlspec_p0": "a", "_sqlspec_p1": 1}, {"_sqlspec_p0": "b", "_sqlspec_p1": 2}]
     assert (
-        escape_literal_percent(sql_with_params, ("books",), validator)
-        == "SELECT * FROM dbo.items WHERE discount LIKE '50%%' AND category = %s"
+        _mssql.substitute_params(prepared_sql, prepared_rows[0])
+        == b"INSERT INTO [dbo].[sales_%s] ([label], [amount]) VALUES (N'a', 1)"
     )
-    sql_without_params = "SELECT * FROM dbo.items WHERE discount LIKE '50%'"
-    assert escape_literal_percent(sql_without_params, (), validator) == sql_without_params
+
+
+def test_has_literal_percent_detects_literals_without_scanning_plain_queries() -> None:
+    """has_literal_percent flags literal % tokens and skips plain positional queries."""
+    validator = default_statement_config.parameter_validator
+    assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '50%' AND [cat] = %s", ("books",), validator)
+    assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%s3://%' AND [cat] = %s", ("books",), validator)
+    assert not has_literal_percent("SELECT [id] FROM [t] WHERE [cat] = %s", ("books",), validator)
+    assert not has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%s3://%'", (), validator)
 
 
 def test_build_connection_config_merges_extra_mapping() -> None:
@@ -270,12 +358,13 @@ def test_freetds_error_code_mapping() -> None:
     assert isinstance(create_mapped_exception(InterfaceError("Connection broken")), DatabaseConnectionError)
 
 
-def test_percent_escaping_performance() -> None:
-    """escape_literal_percent correctly handles string literals and placeholders."""
+def test_prepare_execution_statement_avoids_existing_prefix_collision() -> None:
+    """prepare_execution_statement chooses a non-colliding parameter prefix."""
     validator = default_statement_config.parameter_validator
-    sql = "SELECT [id] FROM [t] WHERE [name] LIKE '50%' AND [cat] = %s"
-    escaped = escape_literal_percent(sql, ("books",), validator)
-    assert escaped == "SELECT [id] FROM [t] WHERE [name] LIKE '50%%' AND [cat] = %s"
+    sql = "SELECT '%(_sqlspec_p0)s' AS tag, %s AS val"
+    prepared_sql, prepared_params = prepare_execution_statement(sql, ("books",), validator)
+    assert prepared_sql == "SELECT '%(_sqlspec_p0)s' AS tag, %(__sqlspec_p0)s AS val"
+    assert prepared_params == {"__sqlspec_p0": "books"}
 
 
 def test_quote_bracket_identifier() -> None:

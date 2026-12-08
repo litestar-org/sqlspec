@@ -14,11 +14,12 @@ from sqlspec.adapters.sybase.core import (
     create_mapped_exception,
     default_statement_config,
     driver_profile,
-    escape_literal_percent,
     execute_cache_hit,
     format_identifier,
-    normalize_execute_many_parameters,
+    has_literal_percent,
     normalize_execute_parameters,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
     resolve_column_names,
     resolve_many_rowcount,
     resolve_rowcount,
@@ -90,15 +91,19 @@ class SybaseStreamSource:
         try:
             cursor = cursor_manager.__enter__()
             handler = self._driver.handle_database_exceptions()
-            normalized_params = normalize_execute_parameters(self._parameters)
-            sql = escape_literal_percent(
-                self._sql, normalized_params, self._driver.statement_config.parameter_validator
+            sql, exec_params = prepare_execution_statement(
+                self._sql, self._parameters, self._driver.statement_config.parameter_validator
             )
             if sys.exc_info()[1] is None:
                 with handler:
-                    cursor.execute(sql, normalized_params)
+                    if exec_params is None:
+                        cursor.execute(sql)
+                    else:
+                        cursor.execute(sql, exec_params)
+            elif exec_params is None:
+                self._driver._run_with_exception_handler(handler, cursor.execute, sql)
             else:
-                self._driver._run_with_exception_handler(handler, cursor.execute, sql, normalized_params)
+                self._driver._run_with_exception_handler(handler, cursor.execute, sql, exec_params)
             self._driver._check_pending_exception(handler)
         except BaseException:
             with contextlib.suppress(Exception):
@@ -170,9 +175,13 @@ class SybaseDriver(SyncDriverAdapterBase):
 
     def dispatch_execute(self, cursor: "SybaseRawCursor", statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
-        normalized_params = normalize_execute_parameters(prepared_parameters)
-        sql = escape_literal_percent(sql, normalized_params, self.statement_config.parameter_validator)
-        cursor.execute(sql, normalized_params)
+        sql, exec_params = prepare_execution_statement(
+            sql, prepared_parameters, self.statement_config.parameter_validator
+        )
+        if exec_params is None:
+            cursor.execute(sql)
+        else:
+            cursor.execute(sql, exec_params)
 
         if statement.returns_rows():
             fetched_data = cursor.fetchall()
@@ -192,8 +201,9 @@ class SybaseDriver(SyncDriverAdapterBase):
     def dispatch_execute_many(self, cursor: "SybaseRawCursor", statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
 
-        prepared_parameters = normalize_execute_many_parameters(prepared_parameters)
-        sql = escape_literal_percent(sql, prepared_parameters, self.statement_config.parameter_validator)
+        sql, prepared_parameters = prepare_execute_many_statement(
+            sql, prepared_parameters, self.statement_config.parameter_validator
+        )
         parameter_count = len(prepared_parameters) if isinstance(prepared_parameters, Sized) else None
         cursor.executemany(sql, cast("Sequence[QueryParams]", prepared_parameters))
 
@@ -211,8 +221,13 @@ class SybaseDriver(SyncDriverAdapterBase):
 
         successful_count = 0
         for stmt in statements:
-            stmt_sql = escape_literal_percent(stmt, normalized_params, self.statement_config.parameter_validator)
-            cursor.execute(stmt_sql, normalized_params)
+            stmt_sql, stmt_params = prepare_execution_statement(
+                stmt, normalized_params, self.statement_config.parameter_validator
+            )
+            if stmt_params is None:
+                cursor.execute(stmt_sql)
+            else:
+                cursor.execute(stmt_sql, stmt_params)
             successful_count += 1
         return self.create_execution_result(
             cursor, statement_count=len(statements), successful_statements=successful_count, is_script_result=True
@@ -397,16 +412,15 @@ class SybaseDriver(SyncDriverAdapterBase):
 
         columns, records = self._arrow_table_to_rows(arrow_table)
         if records:
-            insert_sql = escape_literal_percent(
-                build_insert_statement(table, columns), records, self.statement_config.parameter_validator
-            )
             needs_preparation = self._arrow_rows_need_preparation(arrow_table)
             prepared_records = (
                 self.prepare_driver_parameters(records, self.statement_config, is_many=True)
                 if needs_preparation
                 else records
             )
-            normalized_records = normalize_execute_many_parameters(prepared_records)
+            insert_sql, normalized_records = prepare_execute_many_statement(
+                build_insert_statement(table, columns), prepared_records, self.statement_config.parameter_validator
+            )
             exc_handler = self.handle_database_exceptions()
             with self.with_cursor(self.connection) as cursor:
                 if sys.exc_info()[1] is None:
@@ -487,12 +501,8 @@ class SybaseDriver(SyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         normalized_params = normalize_execute_parameters(params) if isinstance(params, list) else params
-        if not normalized_params or (
-            "%" in cached.compiled_sql
-            and escape_literal_percent(
-                cached.compiled_sql, normalized_params, self.statement_config.parameter_validator
-            )
-            != cached.compiled_sql
+        if not normalized_params or has_literal_percent(
+            cached.compiled_sql, normalized_params, self.statement_config.parameter_validator
         ):
             statement = self._cached_statement(
                 sql,

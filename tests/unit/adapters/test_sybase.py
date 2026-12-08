@@ -36,9 +36,10 @@ from sqlspec.adapters.sybase._typing import SybaseRawCursor
 from sqlspec.adapters.sybase.adk import SybaseADKMemoryStore, SybaseADKStore
 from sqlspec.adapters.sybase.core import (
     build_insert_statement,
-    escape_literal_percent,
     execute_cache_hit,
     format_identifier,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
 )
 from sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from sqlspec.adapters.sybase.litestar import SybaseStore
@@ -1097,16 +1098,29 @@ def test_sybase_has_schema_under_active_exception(monkeypatch: pytest.MonkeyPatc
 
 
 def test_sybase_format_identifier_and_insert_statements() -> None:
-    """format_identifier, build_insert_statement, and escape_literal_percent format queries correctly."""
+    """format_identifier, build_insert_statement, and prepare_execution_statement format queries correctly."""
     assert format_identifier("dbo.my_table") == "[dbo].[my_table]"
     sql = build_insert_statement("my_table", ["col1", "col2"])
     assert sql == "INSERT INTO [my_table] ([col1], [col2]) VALUES (%s, %s)"
-    escaped = escape_literal_percent(
-        "SELECT * FROM t WHERE val LIKE '100%' AND " + _exact("id"),
-        ("1",),
+    prepared_sql, prepared_params = prepare_execution_statement(
+        "SELECT * FROM t WHERE val LIKE '%s3://%' AND " + _exact("id"),
+        ("1", "1"),
         default_statement_config.parameter_validator,
     )
-    assert "100%%" in escaped
+    assert "LIKE '%s3://%'" in prepared_sql
+    assert "%(_sqlspec_p0)s" in prepared_sql
+    assert "%(_sqlspec_p1)s" in prepared_sql
+    assert prepared_params == {"_sqlspec_p0": "1", "_sqlspec_p1": "1"}
+    plain_sql, plain_params = prepare_execution_statement(
+        "SELECT * FROM t WHERE val LIKE '%s3://%'", (), default_statement_config.parameter_validator
+    )
+    assert plain_sql == "SELECT * FROM t WHERE val LIKE '%s3://%'"
+    assert plain_params is None
+    many_sql, many_params = prepare_execute_many_statement(
+        "INSERT INTO [t_%s] ([id]) VALUES (%s)", [("1",), ("2",)], default_statement_config.parameter_validator
+    )
+    assert many_sql == "INSERT INTO [t_%s] ([id]) VALUES (%(_sqlspec_p0)s)"
+    assert many_params == [{"_sqlspec_p0": "1"}, {"_sqlspec_p0": "2"}]
 
 
 def test_sybase_migration_tracker_existing_columns_query() -> None:
@@ -2106,7 +2120,10 @@ def test_sybase_cache_hit_declines_empty_parameters_and_literal_percent() -> Non
     result = driver.execute(percent, 3)
 
     assert result.get_data() == [{"id": 1, "name": "Ada"}]
-    assert cursor.calls[-1] == ("SELECT id, name FROM dbo.users WHERE name LIKE '50%%' AND id = %s", (3,))
+    assert cursor.calls[-1] == (
+        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %(_sqlspec_p0)s",
+        {"_sqlspec_p0": 3},
+    )
 
 
 @pytest.mark.parametrize(

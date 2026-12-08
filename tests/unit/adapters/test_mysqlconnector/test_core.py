@@ -9,6 +9,7 @@ from sqlspec.adapters.mysqlconnector.core import (
     MysqlConnectorAsyncStreamSource,
     MysqlConnectorSyncStreamSource,
     collect_stream_rows,
+    default_statement_config,
 )
 from sqlspec.utils.serializers import from_json
 
@@ -123,6 +124,7 @@ def test_mysqlconnector_sync_stream_source_sets_column_types_on_start() -> None:
         def __init__(self, connection: _SyncConnection) -> None:
             self.connection = connection
             self.driver_features: dict[str, Any] = {}
+            self.statement_config = default_statement_config
 
         def handle_database_exceptions(self) -> object:
             return object()
@@ -168,6 +170,7 @@ async def test_mysqlconnector_async_stream_source_sets_column_types_on_start() -
         def __init__(self, connection: _AsyncConnection) -> None:
             self.connection = connection
             self.driver_features: dict[str, Any] = {}
+            self.statement_config = default_statement_config
 
         def handle_database_exceptions(self) -> object:
             return object()
