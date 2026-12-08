@@ -37,9 +37,9 @@ from sqlspec.adapters.mysqlconnector.core import (
     execute_cache_hit,
     execute_cache_hit_async,
     format_identifier,
-    normalize_execute_many_parameters,
-    normalize_execute_parameters,
     normalize_lastrowid,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
     resolve_many_rowcount,
     resolve_row_plan,
     resolve_rowcount,
@@ -155,7 +155,10 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
 
     def dispatch_execute(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
-        cursor.execute(sql, normalize_execute_parameters(prepared_parameters))
+        sql, exec_params = prepare_execution_statement(
+            sql, prepared_parameters, statement.statement_config.parameter_validator
+        )
+        cursor.execute(sql, exec_params)
 
         if statement.returns_rows() or getattr(cursor, "with_rows", False):
             fetched_data = cursor.fetchall()
@@ -182,7 +185,9 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
     def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
 
-        prepared_parameters = normalize_execute_many_parameters(prepared_parameters)
+        sql, prepared_parameters = prepare_execute_many_statement(
+            sql, prepared_parameters, statement.statement_config.parameter_validator
+        )
         parameter_count = len(prepared_parameters) if isinstance(prepared_parameters, Sized) else None
         cursor.executemany(sql, prepared_parameters)
 
@@ -311,11 +316,13 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
                 finally:
                     Path(tmp_name).unlink(missing_ok=True)
             else:
-                insert_sql = build_insert_statement(table, columns)
                 prepared_records = (
                     self.prepare_driver_parameters(records, self.statement_config, is_many=True)
                     if needs_preparation
                     else records
+                )
+                insert_sql, prepared_records = prepare_execute_many_statement(
+                    build_insert_statement(table, columns), prepared_records, self.statement_config.parameter_validator
                 )
                 exc_handler = self.handle_database_exceptions()
                 self._run_with_exception_handler(
@@ -434,7 +441,10 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
 
     async def dispatch_execute(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
-        await cursor.execute(sql, normalize_execute_parameters(prepared_parameters))
+        sql, exec_params = prepare_execution_statement(
+            sql, prepared_parameters, statement.statement_config.parameter_validator
+        )
+        await cursor.execute(sql, exec_params)
 
         if statement.returns_rows() or getattr(cursor, "with_rows", False):
             fetched_data = await cursor.fetchall()
@@ -461,7 +471,9 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
     async def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
 
-        prepared_parameters = normalize_execute_many_parameters(prepared_parameters)
+        sql, prepared_parameters = prepare_execute_many_statement(
+            sql, prepared_parameters, statement.statement_config.parameter_validator
+        )
         parameter_count = len(prepared_parameters) if isinstance(prepared_parameters, Sized) else None
         await cursor.executemany(sql, prepared_parameters)
 
@@ -602,11 +614,13 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
                 if load_error is not None:
                     raise load_error
             else:
-                insert_sql = build_insert_statement(table, columns)
                 prepared_records = (
                     self.prepare_driver_parameters(records, self.statement_config, is_many=True)
                     if needs_preparation
                     else records
+                )
+                insert_sql, prepared_records = prepare_execute_many_statement(
+                    build_insert_statement(table, columns), prepared_records, self.statement_config.parameter_validator
                 )
                 exc_handler = self.handle_database_exceptions()
                 await self._run_with_exception_handler(

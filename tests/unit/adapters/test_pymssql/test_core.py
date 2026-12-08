@@ -1,22 +1,33 @@
 """pymssql core helper tests."""
 
+import datetime as dt
+from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
+import pymssql
 import pytest
+from pymssql import _mssql
 
 from sqlspec.adapters.pymssql.core import (
     build_connection_config,
+    build_describe_first_result_set_sql,
     build_insert_statement,
     collect_rows,
     create_mapped_exception,
     default_statement_config,
+    describe_tsql_column_types,
     driver_profile,
-    escape_literal_percent,
     extract_error_number,
     format_identifier,
+    has_literal_percent,
+    map_tsql_type_to_arrow_token,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
     quote_bracket_identifier,
+    resolve_column_types,
 )
 from sqlspec.core import SQL, ParameterStyle
 from sqlspec.exceptions import (
@@ -229,16 +240,119 @@ def test_create_mapped_exception_maps_expanded_sql_server_error_codes(
     assert isinstance(mapped, expected_type)
 
 
-def test_escape_literal_percent_preserves_placeholders_and_escapes_literals() -> None:
-    """escape_literal_percent doubles literal % while keeping %s placeholders intact when parameters exist."""
+@pytest.mark.parametrize(
+    ("sql", "params", "expected_sql", "expected_params", "expected_rendered"),
+    [
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%'",
+            (),
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%'",
+            None,
+            None,
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%'",
+            None,
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%'",
+            None,
+            None,
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %s",
+            (1,),
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %(_sqlspec_p0)s",
+            {"_sqlspec_p0": 1},
+            b"SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = 1",
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = %s",
+            (1,),
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = %(_sqlspec_p0)s",
+            {"_sqlspec_p0": 1},
+            b"SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = 1",
+        ),
+        (
+            "SELECT '100% done' AS v, %s AS p",
+            (1,),
+            "SELECT '100% done' AS v, %s AS p",
+            (1,),
+            b"SELECT '100% done' AS v, 1 AS p",
+        ),
+        (
+            "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s",
+            ("books",),
+            "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s",
+            ("books",),
+            b"SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = N'books'",
+        ),
+        (
+            "SELECT '%(other)s' AS a, '%(count)d' AS b, %s AS c",
+            ("books",),
+            "SELECT '%(other)s' AS a, '%(count)d' AS b, %s AS c",
+            ("books",),
+            b"SELECT '%(other)s' AS a, '%(count)d' AS b, N'books' AS c",
+        ),
+        (
+            "SELECT 'C:\\%s' AS p, %s AS v, 'x' AS q",
+            ("a",),
+            "SELECT 'C:\\%s' AS p, %(_sqlspec_p0)s AS v, 'x' AS q",
+            {"_sqlspec_p0": "a"},
+            b"SELECT 'C:\\%s' AS p, N'a' AS v, 'x' AS q",
+        ),
+        (
+            "SELECT id FROM dbo.items WHERE id = %s",
+            (42,),
+            "SELECT id FROM dbo.items WHERE id = %s",
+            (42,),
+            b"SELECT id FROM dbo.items WHERE id = 42",
+        ),
+    ],
+    ids=[
+        "no-params-s3",
+        "none-params-data",
+        "like-s3-with-param",
+        "like-data-with-param",
+        "percent-done",
+        "like-50",
+        "literal-named-placeholder",
+        "tsql-backslash",
+        "fast-path",
+    ],
+)
+def test_prepare_execution_statement_handles_literal_percent(
+    sql: str, params: Any, expected_sql: str, expected_params: Any, expected_rendered: "bytes | None"
+) -> None:
+    """prepare_execution_statement omits empty params and binds by name when literal % is present."""
     validator = default_statement_config.parameter_validator
-    sql_with_params = "SELECT * FROM dbo.items WHERE discount LIKE '50%' AND category = %s"
+    prepared_sql, prepared_params = prepare_execution_statement(sql, params, validator)
+    assert prepared_sql == expected_sql
+    assert prepared_params == expected_params
+    if expected_rendered is not None:
+        assert _mssql.substitute_params(prepared_sql, prepared_params) == expected_rendered
+
+
+def test_prepare_execute_many_statement_rewrites_literal_percent_batches() -> None:
+    """prepare_execute_many_statement converts positional rows to dicts when SQL contains literal %."""
+    validator = default_statement_config.parameter_validator
+    sql = "INSERT INTO [dbo].[sales_%s] ([label], [amount]) VALUES (%s, %s)"
+    prepared_sql, prepared_rows = prepare_execute_many_statement(sql, [("a", 1), ("b", 2)], validator)
+    assert prepared_sql == "INSERT INTO [dbo].[sales_%s] ([label], [amount]) VALUES (%(_sqlspec_p0)s, %(_sqlspec_p1)s)"
+    assert prepared_rows == [{"_sqlspec_p0": "a", "_sqlspec_p1": 1}, {"_sqlspec_p0": "b", "_sqlspec_p1": 2}]
     assert (
-        escape_literal_percent(sql_with_params, ("books",), validator)
-        == "SELECT * FROM dbo.items WHERE discount LIKE '50%%' AND category = %s"
+        _mssql.substitute_params(prepared_sql, prepared_rows[0])
+        == b"INSERT INTO [dbo].[sales_%s] ([label], [amount]) VALUES (N'a', 1)"
     )
-    sql_without_params = "SELECT * FROM dbo.items WHERE discount LIKE '50%'"
-    assert escape_literal_percent(sql_without_params, (), validator) == sql_without_params
+
+
+def test_has_literal_percent_detects_literals_without_scanning_plain_queries() -> None:
+    """has_literal_percent flags literal %s/%d tokens and keeps bare % on the positional fast path."""
+    validator = default_statement_config.parameter_validator
+    assert not has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '50%' AND [cat] = %s", ("books",), validator)
+    assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%s3://%' AND [cat] = %s", ("books",), validator)
+    assert has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%data%' AND [cat] = %s", ("books",), validator)
+    assert not has_literal_percent("SELECT '%(other)s' AS x, %s AS y", ("books",), validator)
+    assert not has_literal_percent("SELECT [id] FROM [t] WHERE [cat] = %s", ("books",), validator)
+    assert not has_literal_percent("SELECT [id] FROM [t] WHERE [name] LIKE '%s3://%'", (), validator)
 
 
 def test_build_connection_config_merges_extra_mapping() -> None:
@@ -270,12 +384,13 @@ def test_freetds_error_code_mapping() -> None:
     assert isinstance(create_mapped_exception(InterfaceError("Connection broken")), DatabaseConnectionError)
 
 
-def test_percent_escaping_performance() -> None:
-    """escape_literal_percent correctly handles string literals and placeholders."""
+def test_prepare_execution_statement_avoids_existing_prefix_collision() -> None:
+    """prepare_execution_statement chooses a non-colliding parameter prefix when rewriting."""
     validator = default_statement_config.parameter_validator
-    sql = "SELECT [id] FROM [t] WHERE [name] LIKE '50%' AND [cat] = %s"
-    escaped = escape_literal_percent(sql, ("books",), validator)
-    assert escaped == "SELECT [id] FROM [t] WHERE [name] LIKE '50%%' AND [cat] = %s"
+    sql = "SELECT '%(_sqlspec_p0)s' AS tag, '%s3://%' AS url, %s AS val"
+    prepared_sql, prepared_params = prepare_execution_statement(sql, ("books",), validator)
+    assert prepared_sql == "SELECT '%(_sqlspec_p0)s' AS tag, '%s3://%' AS url, %(__sqlspec_p0)s AS val"
+    assert prepared_params == {"__sqlspec_p0": "books"}
 
 
 def test_quote_bracket_identifier() -> None:
@@ -297,3 +412,174 @@ def test_replica_error_mapping_preserves_native_cause(code: int) -> None:
     mapped = create_mapped_exception(error)
     assert isinstance(mapped, ReplicaUnavailableError if code == 976 else ReadOnlyTransactionError)
     assert mapped.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (None, None),
+        ([], None),
+        ([("id",), ("name",)], None),
+        (
+            [
+                ("label", pymssql.STRING, None, None, None, None, True),
+                ("seen_at", pymssql.BINARY, None, None, None, None, True),
+                ("attempts", pymssql.NUMBER, None, None, None, None, True),
+                ("created_at", pymssql.DATETIME, None, None, None, None, True),
+                ("amount", pymssql.DECIMAL, None, None, None, None, True),
+                ("exact_dec", pymssql.DECIMAL, None, None, 10, 2, True),
+            ],
+            {
+                "label": "string",
+                "seen_at": "null",
+                "attempts": "null",
+                "created_at": "timestamp",
+                "amount": "decimal",
+                "exact_dec": "decimal(10,2)",
+            },
+        ),
+        (
+            [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)],
+            {"a": "string", "b": "null", "c": "null", "d": "timestamp", "e": "decimal"},
+        ),
+        ([("bad_bool", True), ("bad_none", None), ("unknown", 99), ("", pymssql.STRING)], None),
+    ],
+    ids=["none", "empty", "one-tuples", "real-dbapi-types", "plain-ints", "ignored-entries"],
+)
+def test_resolve_column_types_handles_unhashable_dbapi_types(
+    description: list[tuple[Any, ...]] | None, expected: dict[str, str] | None
+) -> None:
+    """resolve_column_types maps real unhashable pymssql DBAPIType objects and guards short tuples."""
+    assert resolve_column_types(description) == expected
+
+
+@pytest.mark.parametrize(
+    ("system_type_name", "expected"),
+    [
+        ("bit", "bool"),
+        ("tinyint", "int16"),
+        ("smallint", "int16"),
+        ("int", "int32"),
+        ("bigint", "int64"),
+        ("real", "float32"),
+        ("float", "float64"),
+        ("decimal(10, 2)", "decimal(10,2)"),
+        ("numeric(18,0)", "decimal(18,0)"),
+        ("decimal", "decimal"),
+        ("decimal(99,2)", "decimal"),
+        ("money", "decimal(19,4)"),
+        ("smallmoney", "decimal(10,4)"),
+        ("date", "date"),
+        ("time(7)", "time"),
+        ("datetime", "timestamp"),
+        ("datetime2(7)", "timestamp"),
+        ("smalldatetime", "timestamp"),
+        ("datetimeoffset(7)", "null"),
+        ("binary(16)", "binary"),
+        ("varbinary(max)", "binary"),
+        ("image", "binary"),
+        ("rowversion", "binary"),
+        ("timestamp", "binary"),
+        ("uniqueidentifier", "null"),
+        ("sql_variant", "null"),
+        ("nvarchar(50)", "string"),
+        ("varchar(max)", "string"),
+        ("xml", "string"),
+        ("sysname", "string"),
+        ("geography", None),
+        ("", None),
+    ],
+)
+def test_map_tsql_type_to_arrow_token(system_type_name: str, expected: str | None) -> None:
+    """map_tsql_type_to_arrow_token translates SQL Server system_type_name strings to Arrow tokens."""
+    assert map_tsql_type_to_arrow_token(system_type_name) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "parameters", "expected"),
+    [
+        ("SELECT CAST(NULL AS DATETIME2) AS seen_at", None, ("SELECT CAST(NULL AS DATETIME2) AS seen_at", None)),
+        (
+            "SELECT CAST(NULL AS INT) AS n WHERE id = %s AND flag = %s AND tag = %s",
+            (42, True, "abc"),
+            (
+                "SELECT CAST(NULL AS INT) AS n WHERE id = @_sqlspec_d0 AND flag = @_sqlspec_d1 AND tag = @_sqlspec_d2",
+                "@_sqlspec_d0 bigint, @_sqlspec_d1 bit, @_sqlspec_d2 nvarchar(max)",
+            ),
+        ),
+        (
+            "SELECT @_sqlspec_d0 AS existing WHERE ts = %s AND u = %s AND d = %s",
+            (dt.datetime(2026, 1, 1, 12, 0), UUID("12345678-1234-5678-1234-567812345678"), Decimal("1.5")),
+            (
+                "SELECT @_sqlspec_d0 AS existing WHERE ts = @__sqlspec_d0 AND u = @__sqlspec_d1 AND d = @__sqlspec_d2",
+                "@__sqlspec_d0 datetime2(7), @__sqlspec_d1 uniqueidentifier, @__sqlspec_d2 decimal(38, 9)",
+            ),
+        ),
+        (
+            "SELECT @_SQLSPEC_D0 AS existing WHERE id = %s",
+            (7,),
+            ("SELECT @_SQLSPEC_D0 AS existing WHERE id = @__sqlspec_d0", "@__sqlspec_d0 bigint"),
+        ),
+        (
+            "SELECT CAST(NULL AS FLOAT) AS f WHERE a = %(k)s AND b = %(k)s",
+            {"k": 1.5},
+            ("SELECT CAST(NULL AS FLOAT) AS f WHERE a = @_sqlspec_d0 AND b = @_sqlspec_d0", "@_sqlspec_d0 float"),
+        ),
+        ("SELECT CAST(NULL AS INT) AS n WHERE id = %s", (1, 2), None),
+        ("SELECT 1", (1,), None),
+    ],
+    ids=[
+        "parameterless",
+        "positional",
+        "prefix-collision-and-types",
+        "prefix-collision-case-insensitive",
+        "named-repeated",
+        "count-mismatch",
+        "extra-params",
+    ],
+)
+def test_build_describe_first_result_set_sql(
+    sql: str, parameters: Any, expected: tuple[str, str | None] | None
+) -> None:
+    """build_describe_first_result_set_sql rewrites bindings to non-colliding T-SQL variables."""
+    assert (
+        build_describe_first_result_set_sql(sql, parameters, default_statement_config.parameter_validator) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [("seen_at", "datetime2(7)"), ("attempts", "int"), ("raw", "timestamp")],
+            {"seen_at": "timestamp", "attempts": "int32", "raw": "binary"},
+        ),
+        (
+            [{"name": "seen_at", "system_type_name": "date"}, {"name": "uid", "system_type_name": "uniqueidentifier"}],
+            {"seen_at": "date", "uid": "null"},
+        ),
+        ([("dup", "int"), ("dup", "geography"), ("keep", "float")], {"keep": "float64"}),
+        ([("dup", "int"), ("dup", None)], {}),
+        ([("bad",), ("", "int"), (123, "int"), "malformed", {"name": None, "system_type_name": "int"}], {}),
+    ],
+    ids=["tuple-rows", "mapping-rows", "duplicate-later-unmapped", "duplicate-later-none", "malformed-rows"],
+)
+def test_describe_tsql_column_types_parses_cursor_rows(rows: list[Any], expected: dict[str, str]) -> None:
+    """describe_tsql_column_types handles tuple/dict rows, skips invalid entries, and applies last-column-wins."""
+
+    class _DescribeCursor:
+        def __init__(self, scripted: list[Any]) -> None:
+            self._scripted = scripted
+            self.calls: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            self.calls.append((sql, params))
+
+        def fetchall(self) -> list[Any]:
+            return self._scripted
+
+    cursor = _DescribeCursor(rows)
+    assert (
+        describe_tsql_column_types(cursor, "SELECT 1", None, default_statement_config.parameter_validator) == expected
+    )
+    assert len(cursor.calls) == 1

@@ -1,5 +1,6 @@
 """Tests for arrow_helpers conversion utilities."""
 
+import datetime as dt
 import logging
 import math
 from collections.abc import AsyncIterator, Iterator
@@ -170,6 +171,48 @@ def test_all_null_column_fallback_applies_to_reader_format() -> None:
 
     assert not pa.types.is_null(reader.schema.field("label").type)
     assert reader.schema.field("label").type == pa.string()
+
+
+def test_null_token_preserves_arrow_null_for_permissive_concat() -> None:
+    """Explicit ``"null"`` token keeps Arrow ``null`` while unhinted columns still fall back to ``string``."""
+    import pyarrow as pa
+
+    assert arrow_type_from_token("null") == pa.null()
+
+    all_null = convert_dict_to_arrow_with_schema(
+        [{"id": 2, "seen_at": None, "attempts": None, "unhinted": None}],
+        return_format="table",
+        column_types={"id": "null", "seen_at": "null", "attempts": "null"},
+    )
+    assert isinstance(all_null, pa.Table)
+    assert all_null.schema.field("id").type == pa.int64()
+    assert all_null.schema.field("seen_at").type == pa.null()
+    assert all_null.schema.field("attempts").type == pa.null()
+    assert all_null.schema.field("unhinted").type == pa.string()
+
+    with_values = convert_dict_to_arrow_with_schema(
+        [{"id": 1, "seen_at": dt.datetime(2026, 1, 1, 12, 0), "attempts": 3, "unhinted": "ok"}], return_format="table"
+    )
+    assert isinstance(with_values, pa.Table)
+    merged = pa.concat_tables([with_values, all_null], promote_options="permissive")
+    assert merged.schema.field("seen_at").type == pa.timestamp("us")
+    assert merged.schema.field("attempts").type == pa.int64()
+    assert merged.schema.field("unhinted").type == pa.string()
+
+
+def test_null_token_triggers_stream_read_ahead_for_later_values() -> None:
+    """``"null"`` is not pinned on the probe batch so streaming read-ahead resolves later non-NULL values."""
+    import pyarrow as pa
+
+    source = _TrackingSyncRowSource(
+        [{"id": 1, "score": None}, {"id": 2, "score": 1.5}], column_types={"id": "null", "score": "null"}
+    )
+    seen_unsettled: list[tuple[str, ...]] = []
+    reader = arrow_batches_from_rows(source, batch_size=1, on_read_ahead=seen_unsettled.append)
+    assert reader is not None
+    table = reader.read_all()
+    assert seen_unsettled == [("score",)]
+    assert table.schema.field("score").type == pa.float64()
 
 
 def test_convert_with_various_types() -> None:

@@ -1,8 +1,11 @@
 """pymssql adapter compiled helpers."""
 
+import datetime as dt
 import re
 from collections.abc import Callable, Mapping, Sized
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal
+from uuid import UUID
 
 from sqlspec.adapters.pymssql._typing import PymssqlError
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
@@ -51,16 +54,20 @@ __all__ = (
     "collect_rows",
     "create_mapped_exception",
     "default_statement_config",
+    "describe_tsql_column_types",
     "driver_profile",
-    "escape_literal_percent",
     "escape_sql_literal",
     "execute_cache_hit",
     "extract_error_number",
     "format_identifier",
+    "has_literal_percent",
     "normalize_execute_many_parameters",
     "normalize_execute_parameters",
+    "prepare_execute_many_statement",
+    "prepare_execution_statement",
     "quote_bracket_identifier",
     "resolve_column_names",
+    "resolve_column_types",
     "resolve_many_rowcount",
     "resolve_rowcount",
     "split_schema_and_table",
@@ -72,6 +79,58 @@ _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|
 _MSSQL_CONSTRAINT_547: Final[int] = 547
 _MSSQL_REPLICA_UNAVAILABLE: Final[int] = 976
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
+_TYPE_CODE_STRING: Final[int] = 1
+_TYPE_CODE_BINARY: Final[int] = 2
+_TYPE_CODE_NUMBER: Final[int] = 3
+_TYPE_CODE_DATETIME: Final[int] = 4
+_TYPE_CODE_DECIMAL: Final[int] = 5
+_MIN_DESCRIPTION_LEN: Final[int] = 2
+_DECIMAL_PRECISION_INDEX: Final[int] = 4
+_DECIMAL_SCALE_INDEX: Final[int] = 5
+_MIN_DECIMAL_DESCRIPTION_LEN: Final[int] = 6
+_TSQL_MAX_DECIMAL_PRECISION: Final[int] = 38
+_TSQL_BIGINT_MIN: Final[int] = -9223372036854775808
+_TSQL_BIGINT_MAX: Final[int] = 9223372036854775807
+_TSQL_DECIMAL_PATTERN: Final[re.Pattern[str]] = re.compile(r"^(?:decimal|numeric)\(\s*(\d+)\s*,\s*(\d+)\s*\)$")
+_DESCRIBE_FIRST_RESULT_SET_SQL: Final[str] = (
+    "SELECT name, system_type_name "
+    "FROM sys.dm_exec_describe_first_result_set(%s, %s, 0) "
+    "WHERE error_number IS NULL AND is_hidden = 0 "
+    "ORDER BY column_ordinal"
+)
+_TSQL_EXACT_TYPE_TOKENS: Final[dict[str, str]] = {
+    "bit": "bool",
+    "tinyint": "int16",
+    "smallint": "int16",
+    "int": "int32",
+    "bigint": "int64",
+    "real": "float32",
+    "float": "float64",
+    "money": "decimal(19,4)",
+    "smallmoney": "decimal(10,4)",
+    "date": "date",
+    "time": "time",
+    "datetime": "timestamp",
+    "datetime2": "timestamp",
+    "smalldatetime": "timestamp",
+    "binary": "binary",
+    "varbinary": "binary",
+    "image": "binary",
+    "rowversion": "binary",
+    "timestamp": "binary",
+    "char": "string",
+    "varchar": "string",
+    "nchar": "string",
+    "nvarchar": "string",
+    "text": "string",
+    "ntext": "string",
+    "xml": "string",
+    "sysname": "string",
+    "json": "string",
+    "datetimeoffset": "null",
+    "uniqueidentifier": "null",
+    "sql_variant": "null",
+}
 _ODBC_SQLSTATE_MAP: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
     "08S01": (DatabaseConnectionError, "communication link failure"),
     "08001": (DatabaseConnectionError, "unable to connect to data source"),
@@ -162,18 +221,78 @@ def build_insert_statement(table: str, columns: "list[str]") -> str:
     return f"INSERT INTO {format_identifier(table)} ({column_clause}) VALUES ({placeholders})"
 
 
-def escape_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> str:
-    """Escape literal percent characters before driver-side interpolation."""
-    if not parameters or "%" not in sql:
-        return sql
-    keep = {info.position for info in validator.extract_parameters(sql, dialect="tsql")}
-    result: list[str] = []
-    for index, char in enumerate(sql):
-        if char == "%" and index not in keep:
-            result.append("%%")
-        else:
-            result.append(char)
-    return "".join(result)
+def has_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> bool:
+    """Return whether ``sql`` contains literal ``%s`` or ``%d`` tokens outside positional placeholders."""
+    if not parameters or not isinstance(parameters, (tuple, list)) or "%" not in sql:
+        return False
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count == 0 or token_count == len(parameters):
+        return False
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="tsql")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    return token_count > len(placeholders)
+
+
+def prepare_execution_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameters for ``pymssql`` ``cursor.execute``.
+
+    ``pymssql`` runs client-side ``%s``/``%d`` substitution whenever a second
+    argument is passed (even ``None`` or ``()``) and does not unescape ``%%``.
+    Callers must omit the parameter argument when the returned parameters value
+    is ``None``. Positional mode leaves bare ``%``, ``%%``, and ``%(name)s``
+    literals untouched, so positional ``%s`` placeholders are rewritten to
+    ``%(name)s`` keys with a ``dict`` payload only when literal ``%s`` or
+    ``%d`` tokens appear outside real placeholders.
+    """
+    normalized = normalize_execute_parameters(parameters)
+    if not normalized:
+        return sql, None
+    if "%" not in sql or not isinstance(normalized, tuple):
+        return sql, normalized
+    param_count = len(normalized)
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count <= param_count:
+        return sql, normalized
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="tsql")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
+        return sql, normalized
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, {key: normalized[index] for index, key in enumerate(keys)}
+
+
+def prepare_execute_many_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameter batch for ``pymssql`` ``cursor.executemany``."""
+    normalized = normalize_execute_many_parameters(parameters)
+    if not normalized or "%" not in sql:
+        return sql, normalized
+    rows = normalized if isinstance(normalized, (list, tuple)) else list(normalized)
+    if not rows:
+        return sql, rows
+    first = rows[0]
+    if not isinstance(first, (tuple, list)):
+        return sql, rows
+    param_count = len(first)
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count <= param_count:
+        return sql, rows
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="tsql")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
+        return sql, rows
+    if any(not isinstance(row, (tuple, list)) or len(row) != param_count for row in rows):
+        return sql, rows
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, [{key: row[index] for index, key in enumerate(keys)} for row in rows]
 
 
 def normalize_execute_parameters(parameters: Any) -> Any:
@@ -329,6 +448,149 @@ def resolve_column_names(
     return column_names
 
 
+def resolve_column_types(description: "Sequence[Any] | None") -> "dict[str, str] | None":
+    """Map ``pymssql`` ``cursor.description`` entries to neutral Arrow type tokens.
+
+    ``pymssql`` collapses FreeTDS wire types into five unhashable ``DBAPIType``
+    values (``1=STRING``, ``2=BINARY``, ``3=NUMBER``, ``4=DATETIME``,
+    ``5=DECIMAL``), so comparisons use ``==`` rather than dict lookups.
+    ``BINARY`` (which includes TDS 7.3+ ``datetime2``, ``date``, ``time``,
+    ``datetimeoffset``, and ``uniqueidentifier``) and ``NUMBER`` (which includes
+    ``bit``, integer types, ``real``, and ``float``) map to ``"null"`` so
+    all-NULL columns are not misclassified as ``string``.
+    """
+    if not description:
+        return None
+    column_types: dict[str, str] = {}
+    for col in description:
+        if len(col) < _MIN_DESCRIPTION_LEN:
+            continue
+        name = col[0]
+        type_code = col[1]
+        if not name or type_code is None or isinstance(type_code, bool):
+            continue
+        if type_code == _TYPE_CODE_STRING:
+            column_types[name] = "string"
+        elif type_code == _TYPE_CODE_DATETIME:
+            column_types[name] = "timestamp"
+        elif type_code == _TYPE_CODE_DECIMAL:
+            column_types[name] = _decimal_token(col)
+        elif type_code in (_TYPE_CODE_BINARY, _TYPE_CODE_NUMBER):
+            column_types[name] = "null"
+    return column_types or None
+
+
+def map_tsql_type_to_arrow_token(system_type_name: str) -> str | None:
+    """Map a SQL Server ``system_type_name`` string to a neutral Arrow type token.
+
+    ``datetimeoffset`` (which carries per-value offsets that fail timezone-strict
+    PyArrow merges against UTC), ``uniqueidentifier`` (which infers as the Arrow
+    UUID extension type), and ``sql_variant`` map to ``"null"`` so permissive
+    concatenation succeeds against any materialized batch. T-SQL ``timestamp``
+    is a synonym for ``rowversion`` and maps to ``"binary"``.
+    """
+    cleaned = system_type_name.strip().lower()
+    if not cleaned:
+        return None
+    base = cleaned.split("(", 1)[0].strip()
+    if base in {"decimal", "numeric"}:
+        match = _TSQL_DECIMAL_PATTERN.match(cleaned)
+        if match is not None:
+            precision = int(match.group(1))
+            scale = int(match.group(2))
+            if 1 <= precision <= _TSQL_MAX_DECIMAL_PRECISION and 0 <= scale <= precision:
+                return f"decimal({precision},{scale})"
+        return "decimal"
+    return _TSQL_EXACT_TYPE_TOKENS.get(base)
+
+
+def build_describe_first_result_set_sql(
+    sql: str, parameters: Any, validator: "ParameterValidator"
+) -> "tuple[str, str | None] | None":
+    """Rewrite a compiled ``pymssql`` statement for ``sys.dm_exec_describe_first_result_set``.
+
+    Returns ``(tsql, params_declaration)`` where ``%s`` or ``%(name)s`` bindings
+    are rewritten to non-colliding ``@`` T-SQL variables, or ``None`` when the
+    parameter shape does not match the extracted placeholders.
+    """
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="tsql")
+        if info.style in {ParameterStyle.POSITIONAL_PYFORMAT, ParameterStyle.NAMED_PYFORMAT}
+    ]
+    if not placeholders:
+        return None if parameters else (sql, None)
+
+    is_seq = isinstance(parameters, (tuple, list))
+    if is_seq:
+        if len(placeholders) != len(parameters):
+            return None
+    elif not isinstance(parameters, Mapping):
+        return None
+
+    sql_lower = sql.lower()
+    prefix = "_sqlspec_d"
+    while f"@{prefix}" in sql_lower:
+        prefix = f"_{prefix}"
+
+    segments: list[str] = []
+    declarations: list[str] = []
+    name_map: dict[str, str] = {}
+    copied = 0
+    for index, info in enumerate(placeholders):
+        if is_seq:
+            if info.style is not ParameterStyle.POSITIONAL_PYFORMAT:
+                return None
+            var_name = f"@{prefix}{index}"
+            declarations.append(f"{var_name} {_infer_tsql_param_type(parameters[index])}")
+        else:
+            if info.style is not ParameterStyle.NAMED_PYFORMAT or info.name is None or info.name not in parameters:
+                return None
+            var_name = name_map.get(info.name, "")
+            if not var_name:
+                var_name = f"@{prefix}{len(name_map)}"
+                name_map[info.name] = var_name
+                declarations.append(f"{var_name} {_infer_tsql_param_type(parameters[info.name])}")
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(var_name)
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), ", ".join(declarations)
+
+
+def describe_tsql_column_types(
+    cursor: Any, sql: str, parameters: Any, validator: "ParameterValidator"
+) -> "dict[str, str]":
+    """Query SQL Server ``sys.dm_exec_describe_first_result_set`` for declared column types."""
+    prepared = build_describe_first_result_set_sql(sql, parameters, validator)
+    if prepared is None:
+        return {}
+    tsql, params_decl = prepared
+    cursor.execute(_DESCRIBE_FIRST_RESULT_SET_SQL, (tsql, params_decl))
+    rows = cursor.fetchall()
+    if not rows:
+        return {}
+    described: dict[str, str] = {}
+    for row in rows:
+        if isinstance(row, Mapping):
+            col_name = row.get("name")
+            type_name = row.get("system_type_name")
+        elif isinstance(row, (tuple, list)) and len(row) >= _MIN_DESCRIPTION_LEN:
+            col_name = row[0]
+            type_name = row[1]
+        else:
+            continue
+        if not isinstance(col_name, str) or not col_name:
+            continue
+        col_type = map_tsql_type_to_arrow_token(type_name) if isinstance(type_name, str) else None
+        if col_type is not None:
+            described[col_name] = col_type
+        else:
+            described.pop(col_name, None)
+    return described
+
+
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
@@ -383,12 +645,8 @@ def execute_cache_hit(
     if not parameters:
         return None
     compiled_sql = cached.compiled_sql
-    if "%" in compiled_sql:
-        param_count = len(parameters) if isinstance(parameters, (list, tuple)) else -1
-        if (param_count < 0 or compiled_sql.count("%") != param_count) and (
-            escape_literal_percent(compiled_sql, parameters, statement_config.parameter_validator) != compiled_sql
-        ):
-            return None
+    if has_literal_percent(compiled_sql, parameters, statement_config.parameter_validator):
+        return None
     try:
         cursor = connection.cursor()
         try:
@@ -396,8 +654,9 @@ def execute_cache_hit(
             if not cached.operation_profile.returns_rows:
                 return DMLResult(cached.operation_type, resolve_rowcount(cursor))
             fetched_data = cursor.fetchall()
-            rows, column_names, _row_format = collect_rows(fetched_data, cursor.description or None, column_name_cache)
-            return SQLResult.create_cached_select(
+            description = cursor.description or None
+            rows, column_names, _row_format = collect_rows(fetched_data, description, column_name_cache)
+            result = SQLResult.create_cached_select(
                 sql,
                 statement_config,
                 cached.processed_state,
@@ -408,12 +667,34 @@ def execute_cache_hit(
                 len(rows),
                 resolve_row_format(rows),
             )
+            column_types = resolve_column_types(description)
+            if column_types:
+                result.set_metadata("column_types", column_types)
+            return result
         finally:
             _close_cursor(cursor)
     except PymssqlError as exc:
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
+
+
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
+    prefix = "_sqlspec_p"
+    while f"%({prefix}" in sql:
+        prefix = f"_{prefix}"
+    segments: list[str] = []
+    keys: list[str] = []
+    copied = 0
+    for index, info in enumerate(placeholders):
+        key = f"{prefix}{index}"
+        keys.append(key)
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(f"%({key})s")
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), tuple(keys)
 
 
 def _close_cursor(cursor: Any) -> None:
@@ -495,6 +776,46 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         msg = "SQL Server read-only intent requires a target database"
         raise ImproperConfigurationError(msg)
     return config
+
+
+def _decimal_token(col: "Sequence[Any]") -> str:
+    if len(col) >= _MIN_DECIMAL_DESCRIPTION_LEN:
+        precision = col[_DECIMAL_PRECISION_INDEX]
+        scale = col[_DECIMAL_SCALE_INDEX]
+        if (
+            isinstance(precision, int)
+            and not isinstance(precision, bool)
+            and 1 <= precision <= _TSQL_MAX_DECIMAL_PRECISION
+            and isinstance(scale, int)
+            and not isinstance(scale, bool)
+            and 0 <= scale <= precision
+        ):
+            return f"decimal({precision},{scale})"
+    return "decimal"
+
+
+def _infer_tsql_param_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "bit"
+    if isinstance(value, int):
+        if _TSQL_BIGINT_MIN <= value <= _TSQL_BIGINT_MAX:
+            return "bigint"
+        return "decimal(38, 0)"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, Decimal):
+        return "decimal(38, 9)"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "varbinary(max)"
+    if isinstance(value, dt.datetime):
+        return "datetimeoffset(7)" if value.tzinfo is not None else "datetime2(7)"
+    if isinstance(value, dt.date):
+        return "date"
+    if isinstance(value, dt.time):
+        return "time(7)"
+    if isinstance(value, UUID):
+        return "uniqueidentifier"
+    return "nvarchar(max)"
 
 
 def _bool_to_int(value: bool) -> int:

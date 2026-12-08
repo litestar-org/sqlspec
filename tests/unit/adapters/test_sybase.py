@@ -36,9 +36,11 @@ from sqlspec.adapters.sybase._typing import SybaseRawCursor
 from sqlspec.adapters.sybase.adk import SybaseADKMemoryStore, SybaseADKStore
 from sqlspec.adapters.sybase.core import (
     build_insert_statement,
-    escape_literal_percent,
     execute_cache_hit,
     format_identifier,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
+    resolve_column_types,
 )
 from sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from sqlspec.adapters.sybase.litestar import SybaseStore
@@ -1097,16 +1099,29 @@ def test_sybase_has_schema_under_active_exception(monkeypatch: pytest.MonkeyPatc
 
 
 def test_sybase_format_identifier_and_insert_statements() -> None:
-    """format_identifier, build_insert_statement, and escape_literal_percent format queries correctly."""
+    """format_identifier, build_insert_statement, and prepare_execution_statement format queries correctly."""
     assert format_identifier("dbo.my_table") == "[dbo].[my_table]"
     sql = build_insert_statement("my_table", ["col1", "col2"])
     assert sql == "INSERT INTO [my_table] ([col1], [col2]) VALUES (%s, %s)"
-    escaped = escape_literal_percent(
-        "SELECT * FROM t WHERE val LIKE '100%' AND " + _exact("id"),
-        ("1",),
+    prepared_sql, prepared_params = prepare_execution_statement(
+        "SELECT * FROM t WHERE val LIKE '%s3://%' AND " + _exact("id"),
+        ("1", "1"),
         default_statement_config.parameter_validator,
     )
-    assert "100%%" in escaped
+    assert "LIKE '%s3://%'" in prepared_sql
+    assert "%(_sqlspec_p0)s" in prepared_sql
+    assert "%(_sqlspec_p1)s" in prepared_sql
+    assert prepared_params == {"_sqlspec_p0": "1", "_sqlspec_p1": "1"}
+    plain_sql, plain_params = prepare_execution_statement(
+        "SELECT * FROM t WHERE val LIKE '%s3://%'", (), default_statement_config.parameter_validator
+    )
+    assert plain_sql == "SELECT * FROM t WHERE val LIKE '%s3://%'"
+    assert plain_params is None
+    many_sql, many_params = prepare_execute_many_statement(
+        "INSERT INTO [t_%s] ([id]) VALUES (%s)", [("1",), ("2",)], default_statement_config.parameter_validator
+    )
+    assert many_sql == "INSERT INTO [t_%s] ([id]) VALUES (%(_sqlspec_p0)s)"
+    assert many_params == [{"_sqlspec_p0": "1"}, {"_sqlspec_p0": "2"}]
 
 
 def test_sybase_migration_tracker_existing_columns_query() -> None:
@@ -2092,7 +2107,7 @@ def test_sybase_cache_hit_maps_driver_errors_and_keeps_sqlspec_errors() -> None:
 
 def test_sybase_cache_hit_declines_empty_parameters_and_literal_percent() -> None:
     plain = "SELECT id, name FROM dbo.users"
-    percent = "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?"
+    percent = "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?"
     cursor = FakeCursor(rows=[(1, "Ada")], description=[("id",), ("name",)])
     driver, _ = _cache_hit_driver(cursor)
     driver.execute(plain)
@@ -2106,7 +2121,10 @@ def test_sybase_cache_hit_declines_empty_parameters_and_literal_percent() -> Non
     result = driver.execute(percent, 3)
 
     assert result.get_data() == [{"id": 1, "name": "Ada"}]
-    assert cursor.calls[-1] == ("SELECT id, name FROM dbo.users WHERE name LIKE '50%%' AND id = %s", (3,))
+    assert cursor.calls[-1] == (
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
+        {"_sqlspec_p0": 3},
+    )
 
 
 @pytest.mark.parametrize(
@@ -2144,3 +2162,97 @@ def test_sybase_data_dictionary_alias_and_lazy_facade() -> None:
     assert "SybaseSyncDataDictionary" in dir(sybase_dialect)
     with pytest.raises(AttributeError):
         getattr(sybase_dialect, "_nonexistent_sybase_export")
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (None, None),
+        ([("id",), ("name",)], None),
+        (
+            [
+                ("label", pymssql.STRING, None, None, None, None, True),
+                ("payload", pymssql.BINARY, None, None, None, None, True),
+                ("count", pymssql.NUMBER, None, None, None, None, True),
+                ("created_at", pymssql.DATETIME, None, None, None, None, True),
+                ("amount", pymssql.DECIMAL, None, None, 12, 4, True),
+            ],
+            {
+                "label": "string",
+                "payload": "null",
+                "count": "null",
+                "created_at": "timestamp",
+                "amount": "decimal(12,4)",
+            },
+        ),
+    ],
+    ids=["none", "one-tuples", "real-dbapi-types"],
+)
+def test_sybase_resolve_column_types(description: Any, expected: dict[str, str] | None) -> None:
+    """Sybase resolve_column_types handles unhashable pymssql DBAPIType objects."""
+    assert resolve_column_types(description) == expected
+
+
+def test_sybase_select_to_arrow_and_stream_preserve_non_string_all_null_columns() -> None:
+    """Sybase reports column_types on execute/stream so all-NULL NUMBER/BINARY columns stay Arrow null."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("id", pymssql.NUMBER, None, None, None, None, False),
+        ("created_at", pymssql.DATETIME, None, None, None, None, True),
+        ("score", pymssql.NUMBER, None, None, None, None, True),
+        ("label", pymssql.STRING, None, None, None, None, True),
+    ]
+    with_values_cursor = FakeCursor(
+        rows=[(1, datetime(2026, 1, 1, 12, 0), 2.5, "ok")], description=cast("Any", description)
+    )
+    all_null_cursor = FakeCursor(rows=[(2, None, None, None)], description=cast("Any", description))
+
+    first = (
+        SybaseDriver(
+            cast("SybaseConnection", FakeConnection(with_values_cursor)), driver_features=SybaseConfig().driver_features
+        )
+        .select_to_arrow("SELECT id, created_at, score, label FROM dbo.metrics")
+        .get_data()
+    )
+    second_driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(all_null_cursor)), driver_features=SybaseConfig().driver_features
+    )
+    second_result = second_driver.select_to_arrow("SELECT id, created_at, score, label FROM dbo.metrics")
+    second = second_result.get_data()
+
+    assert second_result.metadata["column_types"] == {
+        "id": "null",
+        "created_at": "timestamp",
+        "score": "null",
+        "label": "string",
+    }
+    assert second.schema.field("created_at").type == pa.timestamp("us")
+    assert second.schema.field("score").type == pa.null()
+    assert second.schema.field("label").type == pa.string()
+
+    merged = pa.concat_tables([first, second], promote_options="permissive")
+    assert merged.schema.field("created_at").type == pa.timestamp("us")
+    assert merged.schema.field("score").type == pa.float64()
+
+    with second_driver.select_stream(
+        "SELECT id, created_at, score, label FROM dbo.metrics", native_only=True, chunk_size=10
+    ) as stream:
+        assert next(stream) == {"id": 2, "created_at": None, "score": None, "label": None}
+        assert stream.column_types == {"id": "null", "created_at": "timestamp", "score": "null", "label": "string"}
+
+    cached_sql = "SELECT id, created_at, score, label FROM dbo.metrics WHERE id = ?"
+    cached_cursor = FakeCursor(rows=[(2, None, None, None)], description=cast("Any", description))
+    cached_driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cached_cursor)),
+        statement_config=default_statement_config.replace(enable_caching=True),
+        driver_features=SybaseConfig().driver_features,
+    )
+    cached_driver.select_to_arrow(cached_sql, 2)
+    cached_hit = cached_driver.select_to_arrow(cached_sql, 2)
+    assert cached_hit.metadata["column_types"] == {
+        "id": "null",
+        "created_at": "timestamp",
+        "score": "null",
+        "label": "string",
+    }
+    assert cached_hit.get_data().schema.field("score").type == pa.null()

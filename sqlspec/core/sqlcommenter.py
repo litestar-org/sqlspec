@@ -61,9 +61,7 @@ _QUOTE_CACHE: dict[str, str] = {}
 
 
 def _quote_component(value: str) -> str:
-    """Percent-encode a sqlcommenter key or value with an unreserved ASCII fast path."""
-    if _UNRESERVED_COMMENT_RE.match(value) is not None:
-        return value
+    """Percent-encode a sqlcommenter key or value. Callers skip unreserved ASCII first."""
     cached = _QUOTE_CACHE.get(value)
     if cached is not None:
         return cached

@@ -36,7 +36,7 @@ _DEFAULT_LABEL_NAMES: Final[tuple[str, str]] = ("db_system", "operation")
 class PrometheusStatementObserver:
     """Statement observer that records Prometheus metrics."""
 
-    __slots__ = ("_children", "_counters", "_duration", "_label_names", "_row_children", "_rows")
+    __slots__ = ("_children", "_counters", "_duration", "_label_names", "_rows")
 
     def __init__(
         self,
@@ -55,7 +55,6 @@ class PrometheusStatementObserver:
             raise ValueError(msg)
         self._label_names = resolved_labels
         self._children: dict[tuple[str, ...], tuple[Any, Any, Any]] = {}
-        self._row_children: dict[tuple[str, ...], Any] = {}
         self._counters = Counter(
             "query_total",
             "Total SQL statements executed",

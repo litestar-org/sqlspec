@@ -1,7 +1,9 @@
 """pymssql driver tests."""
 
+import datetime as dt
 from typing import Any, cast
 
+import pymssql
 import pytest
 from pymssql import IntegrityError as PymssqlIntegrityError
 
@@ -10,7 +12,13 @@ from sqlspec.adapters.pymssql._typing import PymssqlConnection, PymssqlRawCursor
 from sqlspec.adapters.pymssql.core import default_statement_config
 from sqlspec.adapters.pymssql.driver import PymssqlDriver
 from sqlspec.core import SQL
-from sqlspec.exceptions import SQLSpecError, StackExecutionError, TransactionError, UniqueViolationError
+from sqlspec.exceptions import (
+    ImproperConfigurationError,
+    SQLSpecError,
+    StackExecutionError,
+    TransactionError,
+    UniqueViolationError,
+)
 from tests.unit.adapters.test_pymssql._fakes import FakeConnection, FakeCursor
 
 UNSAFE_SAVEPOINT_NAMES = ["1; DROP TABLE users", "sp-1", "sp 1", "", '"sp"']
@@ -230,7 +238,7 @@ def test_select_stream_uses_fetchmany_chunks() -> None:
         rows = list(stream)
 
     assert rows == [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}, {"id": 3, "name": "Linus"}]
-    assert cursor.calls == [("SELECT id, name FROM dbo.users", ())]
+    assert cursor.calls == [("SELECT id, name FROM dbo.users", None)]
     assert cursor.fetchmany_sizes == [2, 2, 2]
     assert cursor.closed is True
 
@@ -310,19 +318,24 @@ def test_pymssql_driver_escapes_literal_percent_across_execution_paths() -> None
     driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)), statement_config=default_statement_config)
 
     stmt = SQL(
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?", 1, statement_config=default_statement_config
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?",
+        1,
+        statement_config=default_statement_config,
     )
     driver.dispatch_execute(cast("PymssqlRawCursor", cursor), stmt)
-    assert cursor.calls[-1] == ("SELECT id, name FROM dbo.users WHERE name LIKE '50%%' AND id = %s", (1,))
+    assert cursor.calls[-1] == (
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
+        {"_sqlspec_p0": 1},
+    )
 
-    script_stmt = SQL("UPDATE dbo.users SET note = '100%' WHERE id = ?", 1, statement_config=default_statement_config)
+    script_stmt = SQL("UPDATE dbo.users SET note = '%data%' WHERE id = ?", 1, statement_config=default_statement_config)
     driver.dispatch_execute_script(cast("PymssqlRawCursor", cursor), script_stmt)
-    assert cursor.calls[-1] == ("UPDATE dbo.users SET note = '100%%' WHERE id = %s", (1,))
+    assert cursor.calls[-1] == ("UPDATE dbo.users SET note = '%data%' WHERE id = %(_sqlspec_p0)s", {"_sqlspec_p0": 1})
 
     from sqlspec.core.statement import ProcessedState
 
     cached = SimpleNamespace(
-        compiled_sql="SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %s",
+        compiled_sql="SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %s",
         expression=None,
         operation_type="SELECT",
         operation_profile=SimpleNamespace(returns_rows=True, modifies_rows=False),
@@ -330,15 +343,21 @@ def test_pymssql_driver_escapes_literal_percent_across_execution_paths() -> None
         processed_state=ProcessedState("", ()),
     )
     driver._execute_cache_hit(
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = %s", [7], cast("Any", cached)
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %s", [7], cast("Any", cached)
     )
-    assert cursor.calls[-1] == ("SELECT id, name FROM dbo.users WHERE name LIKE '50%%' AND id = %s", (7,))
+    assert cursor.calls[-1] == (
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
+        {"_sqlspec_p0": 7},
+    )
 
     with driver.select_stream(
-        "SELECT id, name FROM dbo.users WHERE name LIKE '50%' AND id = ?", 9, native_only=True
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = ?", 9, native_only=True
     ) as stream:
         list(stream)
-    assert cursor.calls[-1] == ("SELECT id, name FROM dbo.users WHERE name LIKE '50%%' AND id = %s", (9,))
+    assert cursor.calls[-1] == (
+        "SELECT id, name FROM dbo.users WHERE name LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
+        {"_sqlspec_p0": 9},
+    )
 
 
 def test_pymssql_load_from_arrow_truncates_and_inserts_batches() -> None:
@@ -440,3 +459,223 @@ def test_set_migration_session_schema_raises_pending_exception_when_row_missing(
 
     with pytest.raises(SQLSpecError, match="deferred migration failure"):
         driver.set_migration_session_schema("audit")
+
+
+_NO_PARAMS = object()
+
+
+class _StrictPymssqlCursor(FakeCursor):
+    """Cursor that mirrors pymssql's NoParams sentinel behavior via ``*args``."""
+
+    def __init__(self, rows: "list[Any] | None" = None, description: "list[tuple[str, ...]] | None" = None) -> None:
+        super().__init__(rows=rows, description=description)
+        self.raw_calls: list[tuple[Any, ...]] = []
+
+    def execute(self, sql: str, parameters: Any = _NO_PARAMS) -> None:
+        if parameters is _NO_PARAMS:
+            self.raw_calls.append((sql,))
+            self.calls.append((sql, None))
+        else:
+            self.raw_calls.append((sql, parameters))
+            self.calls.append((sql, parameters))
+
+
+@pytest.mark.parametrize(
+    ("mode", "sql"),
+    [
+        ("select", "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%'"),
+        ("select", "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%'"),
+        ("script", "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%';"),
+        ("stream", "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%'"),
+        ("stream", "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' OR t.v LIKE '%data%'"),
+    ],
+    ids=["select-s3", "select-data", "script-s3", "stream-s3", "stream-both"],
+)
+def test_parameterless_execution_omits_params_argument(mode: str, sql: str) -> None:
+    """Parameterless calls omit the second cursor.execute argument so pymssql skips substitution."""
+    cursor = _StrictPymssqlCursor(rows=[(1,)], description=[("c",)])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+    if mode == "select":
+        assert driver.select(sql) == [{"c": 1}]
+    elif mode == "script":
+        driver.execute_script(sql)
+    else:
+        stream = driver.dispatch_select_stream(SQL(sql, statement_config=default_statement_config), chunk_size=10)
+        assert stream is not None
+        with stream:
+            assert list(stream) == [{"c": 1}]
+    assert len(cursor.raw_calls) == 1
+    assert len(cursor.raw_calls[0]) == 1
+    assert "%s3://%" in cursor.raw_calls[0][0] or "%data%" in cursor.raw_calls[0][0]
+
+
+@pytest.mark.parametrize(
+    ("sql", "param", "expected_call"),
+    [
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = ?",
+            1,
+            ("SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%s3://%' AND 1 = %(_sqlspec_p0)s", {"_sqlspec_p0": 1}),
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = ?",
+            1,
+            ("SELECT COUNT(*) AS c FROM t WHERE t.v LIKE '%data%' AND 1 = %(_sqlspec_p0)s", {"_sqlspec_p0": 1}),
+        ),
+        ("SELECT '100% done' AS v, ? AS p", 1, ("SELECT '100% done' AS v, %s AS p", (1,))),
+        ("SELECT '%(other)s' AS v, ? AS p", 1, ("SELECT '%(other)s' AS v, %s AS p", (1,))),
+    ],
+    ids=["like-s3-param", "like-data-param", "percent-done-param", "literal-named-param"],
+)
+def test_parameterized_literal_percent_binds_by_name(sql: str, param: int, expected_call: "tuple[str, Any]") -> None:
+    """Literal %s/%d bind by name; bare % and literal %(name)s stay positional without doubling."""
+    cursor = _StrictPymssqlCursor(rows=[(1,)], description=[("c",)])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+    driver.select(sql, param)
+    assert cursor.raw_calls == [expected_call]
+
+
+class _QueuedCursor(FakeCursor):
+    """Multi-query cursor returning scripted responses in call order."""
+
+    def __init__(self, responses: list[tuple[list[Any], list[tuple[Any, ...]] | None] | Exception]) -> None:
+        super().__init__()
+        self._responses = list(responses)
+
+    def execute(self, sql: str, parameters: Any = None) -> None:
+        self.calls.append((sql, parameters))
+        response = self._responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        self.rows, description = response
+        self.description = cast("Any", description)
+
+
+def test_select_to_arrow_resolves_all_null_types_via_dmv_and_concats() -> None:
+    """select_to_arrow queries sys.dm_exec_describe_first_result_set for all-NULL ambiguous columns."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("id", pymssql.NUMBER, None, None, None, None, False),
+        ("seen_at", pymssql.BINARY, None, None, None, None, True),
+        ("attempts", pymssql.NUMBER, None, None, None, None, True),
+        ("score", pymssql.NUMBER, None, None, None, None, True),
+        ("label", pymssql.STRING, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([
+        ([(1, dt.datetime(2026, 1, 1, 12, 0), 3, 1.5, "ok")], description),
+        ([(2, None, None, None, None)], description),
+        (
+            [
+                ("id", "int"),
+                ("seen_at", "datetime2(7)"),
+                ("attempts", "int"),
+                ("score", "float"),
+                ("label", "nvarchar(50)"),
+            ],
+            [("name", pymssql.STRING), ("system_type_name", pymssql.STRING)],
+        ),
+    ])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+
+    first = driver.select_to_arrow("SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = ?", 1)
+    assert len(cursor.calls) == 1
+
+    second = driver.select_to_arrow("SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = ?", 2)
+    assert len(cursor.calls) == 3
+    assert "sys.dm_exec_describe_first_result_set" in cursor.calls[2][0]
+    assert cursor.calls[2][1] == (
+        "SELECT id, seen_at, attempts, score, label FROM dbo.events WHERE id = @_sqlspec_d0",
+        "@_sqlspec_d0 bigint",
+    )
+
+    second_table = second.get_data()
+    assert second_table.schema.field("seen_at").type == pa.timestamp("us")
+    assert second_table.schema.field("attempts").type == pa.int32()
+    assert second_table.schema.field("score").type == pa.float64()
+    assert second_table.schema.field("label").type == pa.string()
+    assert second.metadata["column_types"] == {
+        "id": "null",
+        "seen_at": "timestamp",
+        "attempts": "int32",
+        "score": "float64",
+        "label": "string",
+    }
+
+    merged = pa.concat_tables([first.get_data(), second_table], promote_options="permissive")
+    assert merged.schema.field("seen_at").type == pa.timestamp("us")
+    assert merged.schema.field("attempts").type == pa.int64()
+    assert merged.schema.field("score").type == pa.float64()
+    assert merged.schema.field("label").type == pa.string()
+
+
+@pytest.mark.parametrize(
+    "dmv_response",
+    [([], [("name", pymssql.STRING), ("system_type_name", pymssql.STRING)]), RuntimeError("temp table unsupported")],
+    ids=["empty-dmv", "dmv-error"],
+)
+def test_select_to_arrow_keeps_arrow_null_when_dmv_unavailable(dmv_response: Any) -> None:
+    """Ambiguous all-NULL columns remain Arrow null when metadata inspection returns no rows or raises."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("id", pymssql.NUMBER, None, None, None, None, False),
+        ("seen_at", pymssql.BINARY, None, None, None, None, True),
+        ("created_at", pymssql.DATETIME, None, None, None, None, True),
+        ("label", pymssql.STRING, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([
+        ([(1, dt.datetime(2026, 1, 1, 12, 0), dt.datetime(2026, 1, 1, 12, 0), "ok")], description),
+        ([(2, None, None, None)], description),
+        dmv_response,
+    ])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+
+    first = driver.select_to_arrow("SELECT id, seen_at, created_at, label FROM #tmp").get_data()
+    second = driver.select_to_arrow("SELECT id, seen_at, created_at, label FROM #tmp").get_data()
+
+    assert second.schema.field("seen_at").type == pa.null()
+    assert second.schema.field("created_at").type == pa.timestamp("us")
+    assert second.schema.field("label").type == pa.string()
+    merged = pa.concat_tables([first, second], promote_options="permissive")
+    assert merged.schema.field("seen_at").type == pa.timestamp("us")
+
+
+def test_select_to_arrow_skips_dmv_for_unambiguous_or_explicit_schema_and_native_only() -> None:
+    """Explicit arrow_schema and unambiguous all-NULL columns avoid DMV queries; native_only raises."""
+    pa = pytest.importorskip("pyarrow")
+    unambiguous = [
+        ("label", pymssql.STRING, None, None, None, None, True),
+        ("created_at", pymssql.DATETIME, None, None, None, None, True),
+    ]
+    ambiguous = [
+        ("seen_at", pymssql.BINARY, None, None, None, None, True),
+        ("attempts", pymssql.NUMBER, None, None, None, None, True),
+    ]
+    cursor = _QueuedCursor([([(None, None)], unambiguous), ([(None, None)], ambiguous)])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+
+    table = driver.select_to_arrow("SELECT label, created_at FROM dbo.events").get_data()
+    assert len(cursor.calls) == 1
+    assert table.schema.field("label").type == pa.string()
+    assert table.schema.field("created_at").type == pa.timestamp("us")
+
+    explicit = pa.schema([("seen_at", pa.timestamp("us")), ("attempts", pa.int64())])
+    explicit_table = driver.select_to_arrow(
+        "SELECT seen_at, attempts FROM dbo.events", arrow_schema=explicit
+    ).get_data()
+    assert len(cursor.calls) == 2
+    assert explicit_table.schema == explicit
+
+    with pytest.raises(ImproperConfigurationError, match="native Arrow"):
+        driver.select_to_arrow("SELECT 1", native_only=True)
+
+
+def test_stream_source_populates_column_types() -> None:
+    """select_stream exposes neutral column_types from cursor.description once started."""
+    cursor = FakeCursor(
+        rows=[(1, "Ada", None)],
+        description=cast("Any", [("id", pymssql.NUMBER), ("name", pymssql.STRING), ("seen_at", pymssql.BINARY)]),
+    )
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+    with driver.select_stream("SELECT id, name, seen_at FROM dbo.users", native_only=True, chunk_size=10) as stream:
+        assert next(stream) == {"id": 1, "name": "Ada", "seen_at": None}
+        assert stream.column_types == {"id": "null", "name": "string", "seen_at": "null"}

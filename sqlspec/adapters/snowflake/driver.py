@@ -21,6 +21,7 @@ from sqlspec.adapters.snowflake.core import (
     descriptor_column_name,
     descriptor_type_code,
     driver_profile,
+    escape_literal_percent,
     format_snowflake_identifier,
     is_snowflake_error,
     normalize_column_names,
@@ -256,9 +257,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         return options
 
     def _execute_cursor(self, cursor: Any, sql: str, params: Any) -> None:
-        cursor.execute(
-            sql, normalize_execute_parameters(params, paramstyle=self._paramstyle), **self._statement_execute_options()
+        normalized = normalize_execute_parameters(params, paramstyle=self._paramstyle)
+        exec_sql = escape_literal_percent(
+            sql, normalized, self.statement_config.parameter_validator, paramstyle=self._paramstyle
         )
+        cursor.execute(exec_sql, normalized, **self._statement_execute_options())
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
         """Materialize rows with consistent identifier casing."""
@@ -326,7 +329,10 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             if not known_count:
                 affected = -1
         elif rows:
-            cursor.executemany(sql, rows)
+            exec_sql = escape_literal_percent(
+                sql, rows[0], self.statement_config.parameter_validator, paramstyle=self._paramstyle
+            )
+            cursor.executemany(exec_sql, rows)
             affected = resolve_rowcount(cursor)
         return self.create_execution_result(cursor, rowcount_override=affected, is_many_result=True)
 
@@ -437,11 +443,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             handler = self.handle_database_exceptions()
             result = None
             with handler, self.with_cursor(self.connection) as cursor:
-                cursor.execute_async(
-                    sql,
-                    normalize_execute_parameters(params, paramstyle=self._paramstyle),
-                    **self._statement_execute_options(),
+                normalized = normalize_execute_parameters(params, paramstyle=self._paramstyle)
+                exec_sql = escape_literal_percent(
+                    sql, normalized, config.parameter_validator, paramstyle=self._paramstyle
                 )
+                cursor.execute_async(exec_sql, normalized, **self._statement_execute_options())
                 if cursor.sfqid:
                     query_ids.append(str(cursor.sfqid))
                 result = self.build_statement_result(

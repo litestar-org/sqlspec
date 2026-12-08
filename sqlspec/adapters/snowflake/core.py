@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Literal, final
+from typing import TYPE_CHECKING, Any, Final, Literal, final
 from urllib.parse import urlsplit
 
 from mypy_extensions import mypyc_attr
@@ -38,6 +38,9 @@ from sqlspec.typing import import_optional
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.type_converters import build_uuid_coercions
 
+if TYPE_CHECKING:
+    from sqlspec.core.parameters._validator import ParameterValidator
+
 __all__ = (
     "DEFAULT_STAGE_PARQUET_THRESHOLD_ROWS",
     "POOL_CONFIG_KEYS",
@@ -52,6 +55,7 @@ __all__ = (
     "descriptor_column_name",
     "descriptor_type_code",
     "driver_profile",
+    "escape_literal_percent",
     "format_snowflake_identifier",
     "is_snowflake_error",
     "merge_snowflake_derive_overrides",
@@ -398,6 +402,41 @@ def resolve_rowcount(cursor: Any) -> int:
     """Return a known nonnegative cursor row count, or minus one."""
     count = getattr(cursor, "rowcount", None)
     return int(count) if count is not None and count >= 0 else -1
+
+
+def escape_literal_percent(
+    sql: str, parameters: Any, validator: "ParameterValidator", *, paramstyle: str = "qmark"
+) -> str:
+    """Escape literal percent signs for client-side ``pyformat``/``format`` Snowflake binding."""
+    if paramstyle not in {"pyformat", "format"} or not parameters or "%" not in sql:
+        return sql
+    if isinstance(parameters, (tuple, list)):
+        param_count = len(parameters)
+        if sql.count("%") == param_count and sql.count("%s") == param_count:
+            return sql
+    keep = {
+        info.position
+        for info in validator.extract_parameters(sql, dialect="snowflake")
+        if info.style in {ParameterStyle.POSITIONAL_PYFORMAT, ParameterStyle.NAMED_PYFORMAT}
+    }
+    if len(keep) == sql.count("%"):
+        return sql
+    segments: list[str] = []
+    copied = 0
+    index = sql.find("%")
+    while index != -1:
+        if index in keep:
+            index += 1
+        else:
+            segments.append(sql[copied:index])
+            segments.append("%%")
+            index += 1
+            copied = index
+        index = sql.find("%", index)
+    if not segments:
+        return sql
+    segments.append(sql[copied:])
+    return "".join(segments)
 
 
 def normalize_execute_parameters(parameters: Any, *, paramstyle: str = "qmark") -> Any:

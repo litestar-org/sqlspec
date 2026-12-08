@@ -227,3 +227,19 @@ async def test_execute_cache_hit_preserves_insert_last_inserted_id(
         if expected_last_id is None
         else result.last_inserted_id == expected_last_id
     )
+
+
+async def test_execute_cache_hit_rewrites_literal_percent_to_named_params(mode: str) -> None:
+    """Queries containing literal % with positional parameters bind by name on cache hits."""
+    cursor = _cursor(mode, rows=[(1,)])
+    cursor.description = [("c", 3)]
+    connection = _connection(mode, cursor)
+    sql = "SELECT COUNT(*) AS c FROM items WHERE url LIKE '%s3://%' AND id = %s"
+    cached = _cached(sql, "SELECT", returns_rows=True, param_count=1)
+
+    result = await _execute(mode, connection, sql, (7,), cached, _state())
+
+    assert result.data == [(1,)]
+    cursor.execute.assert_called_once_with(
+        "SELECT COUNT(*) AS c FROM items WHERE url LIKE '%s3://%' AND id = %(_sqlspec_p0)s", {"_sqlspec_p0": 7}
+    )

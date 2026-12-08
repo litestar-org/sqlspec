@@ -18,20 +18,24 @@ from sqlspec.adapters.pymssql.core import (
     collect_rows,
     create_mapped_exception,
     default_statement_config,
+    describe_tsql_column_types,
     driver_profile,
-    escape_literal_percent,
     execute_cache_hit,
     format_identifier,
-    normalize_execute_many_parameters,
+    has_literal_percent,
     normalize_execute_parameters,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
     quote_bracket_identifier,
     resolve_column_names,
+    resolve_column_types,
     resolve_many_rowcount,
     resolve_rowcount,
 )
 from sqlspec.adapters.pymssql.data_dictionary import PymssqlSyncDataDictionary
 from sqlspec.core.cache import get_cache_config
 from sqlspec.core.parameters._registry import register_driver_profile
+from sqlspec.core.result._base import create_arrow_result
 from sqlspec.driver._common import (
     ExecutionResult,
     cache_hit_hooks_unchanged,
@@ -42,6 +46,7 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.utils.arrow_helpers import convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -56,7 +61,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, Statement, StatementConfig
     from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
-    from sqlspec.typing import StatementParameters
+    from sqlspec.typing import ArrowReturnFormat, StatementParameters
 
 __all__ = ("PymssqlCursor", "PymssqlDriver", "PymssqlExceptionHandler", "PymssqlSessionContext")
 
@@ -81,7 +86,7 @@ class PymssqlExceptionHandler(BaseSyncExceptionHandler):
 class PymssqlStreamSource:
     """Native pymssql chunk source backed by ``cursor.fetchmany()``."""
 
-    __slots__ = ("_chunk_size", "_column_names", "_cursor_manager", "_driver", "_parameters", "_sql")
+    __slots__ = ("_chunk_size", "_column_names", "_cursor_manager", "_driver", "_parameters", "_sql", "column_types")
 
     def __init__(self, driver: "PymssqlDriver", sql: str, parameters: Any, chunk_size: int) -> None:
         self._driver = driver
@@ -90,6 +95,7 @@ class PymssqlStreamSource:
         self._chunk_size = chunk_size
         self._cursor_manager: PymssqlCursor | None = None
         self._column_names: list[str] | None = None
+        self.column_types: dict[str, str] | None = None
 
     def start(self) -> None:
         cursor_manager = self._driver.with_cursor(self._driver.connection)
@@ -97,12 +103,15 @@ class PymssqlStreamSource:
             cursor = cursor_manager.__enter__()
             handler = self._driver.handle_database_exceptions()
             with handler:
-                normalized_params = normalize_execute_parameters(self._parameters)
-                sql = escape_literal_percent(
-                    self._sql, normalized_params, self._driver.statement_config.parameter_validator
+                sql, exec_params = prepare_execution_statement(
+                    self._sql, self._parameters, self._driver.statement_config.parameter_validator
                 )
-                cursor.execute(sql, normalized_params)
+                if exec_params is None:
+                    cursor.execute(sql)
+                else:
+                    cursor.execute(sql, exec_params)
             self._driver._check_pending_exception(handler)
+            self.column_types = resolve_column_types(cursor.description or None)
         except BaseException:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
@@ -176,14 +185,19 @@ class PymssqlDriver(SyncDriverAdapterBase):
 
     def dispatch_execute(self, cursor: "PymssqlRawCursor", statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
-        normalized_params = normalize_execute_parameters(prepared_parameters)
-        sql = escape_literal_percent(sql, normalized_params, self.statement_config.parameter_validator)
-        cursor.execute(sql, normalized_params)
+        sql, exec_params = prepare_execution_statement(
+            sql, prepared_parameters, self.statement_config.parameter_validator
+        )
+        if exec_params is None:
+            cursor.execute(sql)
+        else:
+            cursor.execute(sql, exec_params)
 
         if statement.returns_rows():
             fetched_data = cursor.fetchall()
             description = cursor.description or None
             rows, column_names, row_format = collect_rows(fetched_data, description, self._column_name_cache)
+            column_types = resolve_column_types(description)
             return self.create_execution_result(
                 cursor,
                 selected_data=rows,
@@ -191,6 +205,7 @@ class PymssqlDriver(SyncDriverAdapterBase):
                 data_row_count=len(rows),
                 is_select_result=True,
                 row_format=row_format,
+                column_types=column_types,
             )
 
         return self.create_execution_result(cursor, rowcount_override=resolve_rowcount(cursor))
@@ -198,8 +213,9 @@ class PymssqlDriver(SyncDriverAdapterBase):
     def dispatch_execute_many(self, cursor: "PymssqlRawCursor", statement: "SQL") -> "ExecutionResult":
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
 
-        prepared_parameters = normalize_execute_many_parameters(prepared_parameters)
-        sql = escape_literal_percent(sql, prepared_parameters, self.statement_config.parameter_validator)
+        sql, prepared_parameters = prepare_execute_many_statement(
+            sql, prepared_parameters, self.statement_config.parameter_validator
+        )
         parameter_count = len(prepared_parameters) if isinstance(prepared_parameters, Sized) else None
         cursor.executemany(sql, cast("Sequence[QueryParams]", prepared_parameters))
 
@@ -217,8 +233,13 @@ class PymssqlDriver(SyncDriverAdapterBase):
 
         successful_count = 0
         for stmt in statements:
-            stmt_sql = escape_literal_percent(stmt, normalized_params, self.statement_config.parameter_validator)
-            cursor.execute(stmt_sql, normalized_params)
+            stmt_sql, stmt_params = prepare_execution_statement(
+                stmt, normalized_params, self.statement_config.parameter_validator
+            )
+            if stmt_params is None:
+                cursor.execute(stmt_sql)
+            else:
+                cursor.execute(stmt_sql, stmt_params)
             successful_count += 1
         return self.create_execution_result(
             cursor, statement_count=len(statements), successful_statements=successful_count, is_script_result=True
@@ -341,6 +362,77 @@ class PymssqlDriver(SyncDriverAdapterBase):
         self._check_pending_exception(exc_handler)
         return result
 
+    def select_to_arrow(
+        self,
+        statement: "Statement | QueryBuilder",
+        /,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
+        return_format: "ArrowReturnFormat" = "table",
+        native_only: bool = False,
+        batch_size: int | None = None,
+        arrow_schema: Any = None,
+        **kwargs: Any,
+    ) -> "ArrowResult":
+        """Execute a query and convert results to Arrow, disambiguating all-NULL columns.
+
+        When ``arrow_schema`` is omitted and at least one returned column has an
+        ambiguous ``pymssql`` ``BINARY`` or ``NUMBER`` type code with ``None`` in
+        every row, queries ``sys.dm_exec_describe_first_result_set`` once to
+        recover the declared SQL Server column types. Falls back to Arrow
+        ``null`` whenever metadata lookup is unsupported (such as ``#temp``
+        tables or multi-statement batches) so permissive concatenation still
+        succeeds.
+        """
+        if native_only:
+            return super().select_to_arrow(statement, native_only=True)
+
+        result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+        data = result.get_data()
+        column_types: dict[str, str] | None = result.get_metadata("column_types")
+        if arrow_schema is None and data and column_types:
+            ambiguous = [
+                col_name
+                for col_name, col_type in column_types.items()
+                if col_type == "null" and all(row.get(col_name) is None for row in data)
+            ]
+            if ambiguous:
+                config = statement_config or self.statement_config
+                compiled_sql, prepared_parameters = self._compiled_sql(result.statement, config)
+                try:
+                    with self.with_cursor(self.connection) as cursor:
+                        described = describe_tsql_column_types(
+                            cursor, compiled_sql, prepared_parameters, config.parameter_validator
+                        )
+                except Exception:
+                    described = {}
+                updates = {
+                    col_name: described[col_name]
+                    for col_name in ambiguous
+                    if col_name in described and described[col_name] != "null"
+                }
+                if updates:
+                    column_types = {**column_types, **updates}
+                    result.set_metadata("column_types", column_types)
+
+        arrow_data = convert_dict_to_arrow_with_schema(
+            data,
+            return_format=return_format,
+            batch_size=batch_size,
+            arrow_schema=arrow_schema,
+            column_types=column_types,
+            column_names=result.column_names,
+        )
+
+        return create_arrow_result(
+            statement=result.statement,
+            data=arrow_data,
+            rows_affected=result.rows_affected,
+            last_inserted_id=result.last_inserted_id,
+            execution_time=result.execution_time,
+            metadata=result.metadata,
+        )
+
     def select_to_storage(
         self,
         statement: "Statement | QueryBuilder | SQL | str",
@@ -426,16 +518,15 @@ class PymssqlDriver(SyncDriverAdapterBase):
 
         columns, records = self._arrow_table_to_rows(arrow_table)
         if records:
-            insert_sql = escape_literal_percent(
-                build_insert_statement(table, columns), records, self.statement_config.parameter_validator
-            )
             needs_preparation = self._arrow_rows_need_preparation(arrow_table)
             prepared_records = (
                 self.prepare_driver_parameters(records, self.statement_config, is_many=True)
                 if needs_preparation
                 else records
             )
-            normalized_records = normalize_execute_many_parameters(prepared_records)
+            insert_sql, normalized_records = prepare_execute_many_statement(
+                build_insert_statement(table, columns), prepared_records, self.statement_config.parameter_validator
+            )
             exc_handler = self.handle_database_exceptions()
             with exc_handler, self.with_cursor(self.connection) as cursor:
                 cursor.executemany(insert_sql, cast("Sequence[QueryParams]", normalized_records))
@@ -510,16 +601,9 @@ class PymssqlDriver(SyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         normalized_params = normalize_execute_parameters(params) if isinstance(params, list) else params
-        param_count = len(normalized_params) if isinstance(normalized_params, (list, tuple)) else -1
-        has_literal_percent = (
-            "%" in cached.compiled_sql
-            and (param_count < 0 or cached.compiled_sql.count("%") != param_count)
-            and escape_literal_percent(
-                cached.compiled_sql, normalized_params, self.statement_config.parameter_validator
-            )
-            != cached.compiled_sql
-        )
-        if not normalized_params or has_literal_percent:
+        if not normalized_params or has_literal_percent(
+            cached.compiled_sql, normalized_params, self.statement_config.parameter_validator
+        ):
             statement = self._cached_statement(
                 sql,
                 normalized_params,

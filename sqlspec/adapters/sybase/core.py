@@ -54,15 +54,18 @@ __all__ = (
     "create_mapped_exception",
     "default_statement_config",
     "driver_profile",
-    "escape_literal_percent",
     "escape_sql_literal",
     "execute_cache_hit",
     "extract_error_number",
     "format_identifier",
+    "has_literal_percent",
     "normalize_execute_many_parameters",
     "normalize_execute_parameters",
+    "prepare_execute_many_statement",
+    "prepare_execution_statement",
     "quote_bracket_identifier",
     "resolve_column_names",
+    "resolve_column_types",
     "resolve_many_rowcount",
     "resolve_rowcount",
     "split_schema_and_table",
@@ -79,6 +82,16 @@ _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|
 _SYBASE_CONSTRAINT_547: Final[int] = 547
 _SYBASE_READ_ONLY: Final[int] = 3906
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
+_TYPE_CODE_STRING: Final[int] = 1
+_TYPE_CODE_BINARY: Final[int] = 2
+_TYPE_CODE_NUMBER: Final[int] = 3
+_TYPE_CODE_DATETIME: Final[int] = 4
+_TYPE_CODE_DECIMAL: Final[int] = 5
+_MIN_DESCRIPTION_LEN: Final[int] = 2
+_DECIMAL_PRECISION_INDEX: Final[int] = 4
+_DECIMAL_SCALE_INDEX: Final[int] = 5
+_MIN_DECIMAL_DESCRIPTION_LEN: Final[int] = 6
+_SYBASE_MAX_DECIMAL_PRECISION: Final[int] = 38
 _ERROR_CODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
     3906: (ReadOnlyTransactionError, "read-only database"),
     2601: (UniqueViolationError, "unique index violation"),
@@ -166,12 +179,78 @@ def build_insert_statement(table: str, columns: "list[str]") -> str:
     return f"INSERT INTO {format_identifier(table)} ({column_clause}) VALUES ({placeholders})"
 
 
-def escape_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> str:
-    """Escape literal percent characters before driver-side interpolation."""
-    if not parameters or "%" not in sql:
-        return sql
-    keep = {info.position for info in validator.extract_parameters(sql, dialect="tsql")}
-    return "".join(["%%" if char == "%" and index not in keep else char for index, char in enumerate(sql)])
+def has_literal_percent(sql: str, parameters: Any, validator: "ParameterValidator") -> bool:
+    """Return whether ``sql`` contains literal ``%s`` or ``%d`` tokens outside positional placeholders."""
+    if not parameters or not isinstance(parameters, (tuple, list)) or "%" not in sql:
+        return False
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count == 0 or token_count == len(parameters):
+        return False
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="sybase")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    return token_count > len(placeholders)
+
+
+def prepare_execution_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameters for Sybase ``pymssql`` ``cursor.execute``.
+
+    ``pymssql`` runs client-side ``%s``/``%d`` substitution whenever a second
+    argument is passed (even ``None`` or ``()``) and does not unescape ``%%``.
+    Callers must omit the parameter argument when the returned parameters value
+    is ``None``. Positional mode leaves bare ``%``, ``%%``, and ``%(name)s``
+    literals untouched, so positional ``%s`` placeholders are rewritten to
+    ``%(name)s`` keys with a ``dict`` payload only when literal ``%s`` or
+    ``%d`` tokens appear outside real placeholders.
+    """
+    normalized = normalize_execute_parameters(parameters)
+    if not normalized:
+        return sql, None
+    if "%" not in sql or not isinstance(normalized, tuple):
+        return sql, normalized
+    param_count = len(normalized)
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count <= param_count:
+        return sql, normalized
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="sybase")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
+        return sql, normalized
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, {key: normalized[index] for index, key in enumerate(keys)}
+
+
+def prepare_execute_many_statement(sql: str, parameters: Any, validator: "ParameterValidator") -> "tuple[str, Any]":
+    """Prepare SQL and parameter batch for Sybase ``pymssql`` ``cursor.executemany``."""
+    normalized = normalize_execute_many_parameters(parameters)
+    if not normalized or "%" not in sql:
+        return sql, normalized
+    rows = normalized if isinstance(normalized, (list, tuple)) else list(normalized)
+    if not rows:
+        return sql, rows
+    first = rows[0]
+    if not isinstance(first, (tuple, list)):
+        return sql, rows
+    param_count = len(first)
+    token_count = sql.count("%s") + sql.count("%d")
+    if token_count <= param_count:
+        return sql, rows
+    placeholders = [
+        info
+        for info in validator.extract_parameters(sql, dialect="sybase")
+        if info.style is ParameterStyle.POSITIONAL_PYFORMAT
+    ]
+    if not placeholders or len(placeholders) != param_count or token_count <= len(placeholders):
+        return sql, rows
+    if any(not isinstance(row, (tuple, list)) or len(row) != param_count for row in rows):
+        return sql, rows
+    rewritten_sql, keys = _rewrite_positional_to_named(sql, placeholders)
+    return rewritten_sql, [{key: row[index] for index, key in enumerate(keys)} for row in rows]
 
 
 def normalize_execute_parameters(parameters: Any) -> Any:
@@ -302,6 +381,36 @@ def resolve_column_names(
     return column_names
 
 
+def resolve_column_types(description: "Sequence[Any] | None") -> "dict[str, str] | None":
+    """Map Sybase ``pymssql`` ``cursor.description`` entries to neutral Arrow type tokens.
+
+    ``pymssql`` exposes unhashable ``DBAPIType`` values (``1=STRING``,
+    ``2=BINARY``, ``3=NUMBER``, ``4=DATETIME``, ``5=DECIMAL``), so comparisons
+    use ``==`` instead of dict lookups. Ambiguous ``BINARY`` and ``NUMBER``
+    codes map to ``"null"`` so all-NULL columns stay Arrow ``null`` rather than
+    being coerced to ``string``.
+    """
+    if not description:
+        return None
+    column_types: dict[str, str] = {}
+    for col in description:
+        if len(col) < _MIN_DESCRIPTION_LEN:
+            continue
+        name = col[0]
+        type_code = col[1]
+        if not name or type_code is None or isinstance(type_code, bool):
+            continue
+        if type_code == _TYPE_CODE_STRING:
+            column_types[name] = "string"
+        elif type_code == _TYPE_CODE_DATETIME:
+            column_types[name] = "timestamp"
+        elif type_code == _TYPE_CODE_DECIMAL:
+            column_types[name] = _decimal_token(col)
+        elif type_code in (_TYPE_CODE_BINARY, _TYPE_CODE_NUMBER):
+            column_types[name] = "null"
+    return column_types or None
+
+
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
@@ -356,10 +465,7 @@ def execute_cache_hit(
     if not parameters:
         return None
     compiled_sql = cached.compiled_sql
-    if (
-        "%" in compiled_sql
-        and escape_literal_percent(compiled_sql, parameters, statement_config.parameter_validator) != compiled_sql
-    ):
+    if has_literal_percent(compiled_sql, parameters, statement_config.parameter_validator):
         return None
     try:
         cursor = connection.cursor()
@@ -368,8 +474,9 @@ def execute_cache_hit(
             if not cached.operation_profile.returns_rows:
                 return DMLResult(cached.operation_type, resolve_rowcount(cursor))
             fetched_data = cursor.fetchall()
-            rows, column_names, _row_format = collect_rows(fetched_data, cursor.description or None, column_name_cache)
-            return SQLResult.create_cached_select(
+            description = cursor.description or None
+            rows, column_names, _row_format = collect_rows(fetched_data, description, column_name_cache)
+            result = SQLResult.create_cached_select(
                 sql,
                 statement_config,
                 cached.processed_state,
@@ -380,6 +487,10 @@ def execute_cache_hit(
                 len(rows),
                 resolve_row_format(rows),
             )
+            column_types = resolve_column_types(description)
+            if column_types:
+                result.set_metadata("column_types", column_types)
+            return result
         finally:
             _close_cursor(cursor)
     except SQLSpecError:
@@ -388,6 +499,24 @@ def execute_cache_hit(
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
+
+
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
+    prefix = "_sqlspec_p"
+    while f"%({prefix}" in sql:
+        prefix = f"_{prefix}"
+    segments: list[str] = []
+    keys: list[str] = []
+    copied = 0
+    for index, info in enumerate(placeholders):
+        key = f"{prefix}{index}"
+        keys.append(key)
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(f"%({key})s")
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), tuple(keys)
 
 
 def _close_cursor(cursor: Any) -> None:
@@ -541,6 +670,22 @@ def parse_sybase_replica_endpoint(endpoint: str) -> dict[str, Any]:
     if parsed.path.strip("/"):
         config["database"] = unquote(parsed.path.strip("/"))
     return config
+
+
+def _decimal_token(col: "Sequence[Any]") -> str:
+    if len(col) >= _MIN_DECIMAL_DESCRIPTION_LEN:
+        precision = col[_DECIMAL_PRECISION_INDEX]
+        scale = col[_DECIMAL_SCALE_INDEX]
+        if (
+            isinstance(precision, int)
+            and not isinstance(precision, bool)
+            and 1 <= precision <= _SYBASE_MAX_DECIMAL_PRECISION
+            and isinstance(scale, int)
+            and not isinstance(scale, bool)
+            and 0 <= scale <= precision
+        ):
+            return f"decimal({precision},{scale})"
+    return "decimal"
 
 
 def _bool_to_int(value: bool) -> int:

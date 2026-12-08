@@ -9,6 +9,9 @@ from sqlspec.adapters.mysqlconnector.core import (
     MysqlConnectorAsyncStreamSource,
     MysqlConnectorSyncStreamSource,
     collect_stream_rows,
+    default_statement_config,
+    prepare_execute_many_statement,
+    prepare_execution_statement,
 )
 from sqlspec.utils.serializers import from_json
 
@@ -123,6 +126,7 @@ def test_mysqlconnector_sync_stream_source_sets_column_types_on_start() -> None:
         def __init__(self, connection: _SyncConnection) -> None:
             self.connection = connection
             self.driver_features: dict[str, Any] = {}
+            self.statement_config = default_statement_config
 
         def handle_database_exceptions(self) -> object:
             return object()
@@ -168,6 +172,7 @@ async def test_mysqlconnector_async_stream_source_sets_column_types_on_start() -
         def __init__(self, connection: _AsyncConnection) -> None:
             self.connection = connection
             self.driver_features: dict[str, Any] = {}
+            self.statement_config = default_statement_config
 
         def handle_database_exceptions(self) -> object:
             return object()
@@ -183,3 +188,44 @@ async def test_mysqlconnector_async_stream_source_sets_column_types_on_start() -
     await source.start()
     assert source.column_types == {"id": "int64", "amount": "decimal"}
     await source.close()
+
+
+@pytest.mark.parametrize(
+    ("sql", "params", "expected_sql", "expected_params"),
+    [
+        (
+            "SELECT COUNT(*) FROM items WHERE url LIKE '%s3://%' AND id = %s",
+            (5,),
+            "SELECT COUNT(*) FROM items WHERE url LIKE '%s3://%' AND id = %(_sqlspec_p0)s",
+            {"_sqlspec_p0": 5},
+        ),
+        ("SELECT '100% done' AS label, %s AS id", (5,), "SELECT '100% done' AS label, %s AS id", (5,)),
+        ("SELECT '%(name)s' AS a, %s AS b", ("alice",), "SELECT '%(name)s' AS a, %s AS b", ("alice",)),
+        ("SELECT '%(count)d' AS a, %s AS b", (5,), "SELECT '%(count)d' AS a, %s AS b", (5,)),
+        ("SELECT '%(x)%' AS a, %s AS b", ("alice",), "SELECT '%(x)%' AS a, %s AS b", ("alice",)),
+        ("SELECT DATE_FORMAT(ts, '%Y-%m-%d'), %s", (1,), "SELECT DATE_FORMAT(ts, '%Y-%m-%d'), %s", (1,)),
+    ],
+    ids=["literal-percent-s", "bare-percent", "named-s-literal", "named-d-literal", "named-pct-literal", "date-format"],
+)
+def test_mysqlconnector_prepare_execution_statement(
+    sql: str, params: "tuple[Any, ...]", expected_sql: str, expected_params: Any
+) -> None:
+    """Only literal %s triggers named-dict rewriting; %(name)s, %d, and bare % stay positional."""
+    rewritten, rewritten_params = prepare_execution_statement(sql, params, default_statement_config.parameter_validator)
+    assert rewritten == expected_sql
+    assert rewritten_params == expected_params
+
+
+def test_mysqlconnector_prepare_execute_many_statement() -> None:
+    """prepare_execute_many_statement rewrites batches only when a literal %s is present."""
+    validator = default_statement_config.parameter_validator
+    many_sql, many_params = prepare_execute_many_statement(
+        "INSERT INTO `t_%s` (`id`) VALUES (%s)", [(1,), (2,)], validator
+    )
+    assert many_sql == "INSERT INTO `t_%s` (`id`) VALUES (%(_sqlspec_p0)s)"
+    assert many_params == [{"_sqlspec_p0": 1}, {"_sqlspec_p0": 2}]
+    plain_sql, plain_params = prepare_execute_many_statement(
+        "INSERT INTO `t_50%` (`id`) VALUES (%s)", [(1,), (2,)], validator
+    )
+    assert plain_sql == "INSERT INTO `t_50%` (`id`) VALUES (%s)"
+    assert plain_params == [(1,), (2,)]

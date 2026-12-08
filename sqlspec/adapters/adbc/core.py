@@ -1845,7 +1845,6 @@ def _is_uuid_array_data_type(target: Any) -> bool:
     return len(element_types) == 1 and _is_uuid_data_type(element_types[0])
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _RewriteCacheState:
