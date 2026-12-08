@@ -6144,7 +6144,7 @@ wheels = [
 
 [[package]]
 name = "sqlspec"
-version = "0.75.0"
+version = "0.75.1"
 source = { editable = "." }
 dependencies = [
     { name = "mypy-extensions" },

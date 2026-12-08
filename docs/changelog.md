@@ -7,6 +7,22 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.75.1 - Hot-path performance optimizations and client-side literal percent fixes
+
+**Changed:**
+
+* Optimized parameter scanning, validation, conversion, and `mypyc` compiled coverage across `sqlspec.core.parameters`. ([#968](https://github.com/litestar-org/sqlspec/pull/968))
+* Optimized statement splitting (`StatementSplitter`, `contains_statement_terminator`, dual-mode scanning for compiled and interpreted runs), AST and parameter hashing, statement compilation caching (`SQLProcessor`, `LRUCache`), `SQLCommenter` generation/appending, and unrolled 1–5 column tuple-to-dict materialization in `SQLResult`. ([#969](https://github.com/litestar-org/sqlspec/pull/969))
+* Avoided redundant SQLGlot AST copies in `QueryBuilder.to_statement()` via copy-on-access ownership on `SQL`, cached default builder configs and DDL type mappings, and precompiled builder regexes. ([#970](https://github.com/litestar-org/sqlspec/pull/970))
+* Optimized `SQLFileLoader` parsing and cached query lookup, `to_schema()` flat `msgspec.Struct` decoding, split typed dict/list key transformation in `transform_dict_keys()`, dual-mode text and SQL comment scanners (`snake_case()`, `slugify()`, `split_qualified_identifier()`), `serialize_collection()`, and `StorageRegistry` / storage path resolution (`glob_to_regex()`, `resolve_storage_path()`). ([#971](https://github.com/litestar-org/sqlspec/pull/971))
+* Optimized cached driver execution (`run_cached_execution()`), unrolled tuple-to-dict streaming in `rows_to_dicts()`, adapter hot paths across all 27 adapters (including `pg8000.core.collect_rows()` and `oracledb.core.create_mapped_exception()`), compiled extension state (`PrometheusStatementObserver`, Litestar/FastAPI filter providers, Flask/Sanic/Starlette config state), and PGO training coverage. ([#972](https://github.com/litestar-org/sqlspec/pull/972))
+
+**Fixed:**
+
+* Fixed literal `%` handling in `PymssqlDriver` and `PymssqlStreamSource` (`sqlspec.adapters.pymssql`) and `SybaseDriver` and `SybaseStreamSource` (`sqlspec.adapters.sybase`): omit the `params` argument on `cursor.execute(sql)` when no parameters are bound so `pymssql` skips client-side substitution (preventing silent `NULL` substitution on `params=None` and `ValueError` on `params=()`), and replace `escape_literal_percent()` (since `pymssql` has no `%%` escape) with `prepare_execution_statement()` and `prepare_execute_many_statement()`, rewriting real `%s` placeholders to `%(name)s` with dict payloads only when literal `%` appears alongside positional parameters. ([#973](https://github.com/litestar-org/sqlspec/issues/973))
+* Fixed positional literal `%s` handling in `MysqlConnectorSyncDriver`, `MysqlConnectorAsyncDriver`, `MysqlConnectorSyncStreamSource`, `MysqlConnectorAsyncStreamSource`, `execute_cache_hit()`, and `execute_cache_hit_async()` (`sqlspec.adapters.mysqlconnector`) via `prepare_execution_statement()` and `prepare_execute_many_statement()`, routing queries with literal `%` and positional parameters through `mysql-connector-python`'s named mapping path.
+* Added `escape_literal_percent()` to `sqlspec.adapters.snowflake.core` and applied it in `SnowflakeDriver` when client-side `pyformat` or `format` `paramstyle` is configured, preventing `TypeError`/`ValueError` from unescaped literal `%` tokens during Python `%` interpolation.
+
 ### v0.75.0 - Databricks, pg8000, and pyDRDA adapters, Arrow reader consistency, and adapter correctness fixes
 
 **Added:**
