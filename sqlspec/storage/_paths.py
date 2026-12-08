@@ -1,6 +1,7 @@
 """Pure storage path helpers safe for mypyc compilation."""
 
 import re
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Final
 from urllib.parse import unquote, urlparse
@@ -42,13 +43,14 @@ def reject_parent_traversal(path: "str | Path") -> None:
     Raises:
         StoragePathTraversalError: If a ``..`` segment, NUL byte, or encoded control sequence is present.
     """
-    path_str = str(path)
-    if "\x00" in path_str or _ENCODED_PATH_CONTROL_RE.search(path_str) is not None:
+    path_str = path if isinstance(path, str) else str(path)
+    if "\x00" in path_str or ("%" in path_str and _ENCODED_PATH_CONTROL_RE.search(path_str) is not None):
         raise StoragePathTraversalError(path_str)
-    posix_parts = PurePosixPath(path_str).parts
-    windows_parts = PureWindowsPath(path_str).parts
-    if ".." in posix_parts or ".." in windows_parts:
-        raise StoragePathTraversalError(path_str)
+    if ".." in path_str:
+        posix_parts = PurePosixPath(path_str).parts
+        windows_parts = PureWindowsPath(path_str).parts
+        if ".." in posix_parts or ".." in windows_parts:
+            raise StoragePathTraversalError(path_str)
 
 
 def ensure_path_within_root(path: "str | Path", root: "str | Path") -> str:
@@ -129,6 +131,7 @@ def extract_glob_static_prefix(pattern: str) -> str:
     return "/".join(static) + "/" if static else ""
 
 
+@lru_cache(maxsize=512)
 def glob_to_regex(pattern: str) -> "re.Pattern[str]":
     """Compile a glob pattern to an anchored regex with pathlib semantics.
 
@@ -173,7 +176,7 @@ def strip_windows_drive_prefix(path: str) -> str:
 
 def parse_file_uri_path(uri: str) -> str:
     """Extract, unquote, validate, and normalize a filesystem path from a ``file://`` URI."""
-    if "\x00" in uri or _ENCODED_PATH_CONTROL_RE.search(uri) is not None:
+    if "\x00" in uri or ("%" in uri and _ENCODED_PATH_CONTROL_RE.search(uri) is not None):
         raise StoragePathTraversalError(uri)
     parsed = urlparse(uri)
     if not parsed.netloc and not parsed.path:
@@ -182,7 +185,7 @@ def parse_file_uri_path(uri: str) -> str:
         raw_path = f"{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
     if parsed.fragment:
         raw_path = f"{raw_path}#{parsed.fragment}"
-    decoded = strip_windows_drive_prefix(unquote(raw_path))
+    decoded = strip_windows_drive_prefix(unquote(raw_path) if "%" in raw_path else raw_path)
     reject_parent_traversal(decoded)
     return decoded
 
@@ -220,16 +223,16 @@ def resolve_storage_path(
     Raises:
         StoragePathTraversalError: If the path contains a parent reference or escapes ``base_path``.
     """
-    reject_parent_traversal(path)
-
-    path_str = str(path)
+    path_str = path if isinstance(path, str) else str(path)
 
     if path_str.startswith(FILE_SCHEME_PREFIX):
+        if ".." in path_str:
+            reject_parent_traversal(path_str)
         decoded_file_path = parse_file_uri_path(path_str)
         if strip_file_scheme or bool(base_path):
             path_str = decoded_file_path
-
-    reject_parent_traversal(path_str)
+    else:
+        reject_parent_traversal(path_str)
 
     if protocol in _LOCAL_PROTOCOLS:
         if _is_windows_drive_path(path_str):
@@ -246,21 +249,35 @@ def resolve_storage_path(
                 return f"{trimmed_base}/{win_rel.as_posix()}"
             return path_str
 
-        path_obj = Path(path_str)
+        if path_str.startswith("/"):
+            if not base_path:
+                return path_str.lstrip("/") if strip_file_scheme else path_str
+            base_obj = Path(base_path)
+            if not base_obj.is_absolute():
+                raise StoragePathTraversalError(path_str, base_path)
+            try:
+                relative = Path(path_str).relative_to(base_obj)
+            except ValueError as exc:
+                raise with_cause(StoragePathTraversalError(path_str, base_path), exc) from exc
+            if str(relative) == ".":
+                return base_path
+            return f"{base_path.rstrip('/')}/{relative.as_posix()}"
 
-        if path_obj.is_absolute():
-            if base_path:
-                base_obj = Path(base_path)
-                if not base_obj.is_absolute():
-                    raise StoragePathTraversalError(path_str, base_path)
-                try:
-                    relative = path_obj.relative_to(base_obj)
-                except ValueError as exc:
-                    raise with_cause(StoragePathTraversalError(path_str, base_path), exc) from exc
-                if str(relative) == ".":
-                    return base_path
-                return f"{base_path.rstrip('/')}/{relative.as_posix()}"
-            return path_str.lstrip("/") if strip_file_scheme else path_str
+        if "\\" in path_str:
+            path_obj = Path(path_str)
+            if path_obj.is_absolute():
+                if base_path:
+                    base_obj = Path(base_path)
+                    if not base_obj.is_absolute():
+                        raise StoragePathTraversalError(path_str, base_path)
+                    try:
+                        relative = path_obj.relative_to(base_obj)
+                    except ValueError as exc:
+                        raise with_cause(StoragePathTraversalError(path_str, base_path), exc) from exc
+                    if str(relative) == ".":
+                        return base_path
+                    return f"{base_path.rstrip('/')}/{relative.as_posix()}"
+                return path_str.lstrip("/") if strip_file_scheme else path_str
 
         if base_path:
             return f"{base_path.rstrip('/')}/{path_str}"
@@ -308,6 +325,9 @@ def _glob_segment_regex(segment: str) -> str:
             out.append(f"[{prefix}{escaped}]")
             index = close + 1
         else:
-            out.append(re.escape(char))
+            literal_start = index
             index += 1
+            while index < length and segment[index] not in "*?[":
+                index += 1
+            out.append(re.escape(segment[literal_start:index]))
     return "".join(out)

@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from functools import partial
 from pathlib import Path, PurePath
-from types import UnionType
+from types import GenericAlias, UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Final, TypeGuard, Union, cast, get_args, get_origin, overload
 from uuid import UUID
 
@@ -48,11 +48,71 @@ DataT = TypeVar("DataT", default=dict[str, Any])
 ValueT = TypeVar("ValueT")
 
 _DATETIME_TYPES: Final[set[type]] = {dt.datetime, dt.date, dt.time}
+_SAFE_FLAT_FIELD_TYPES: Final[frozenset[type]] = frozenset({
+    int,
+    str,
+    float,
+    bool,
+    bytes,
+    bytearray,
+    Decimal,
+    UUID,
+    dt.datetime,
+    dt.date,
+    dt.time,
+    dt.timedelta,
+    Path,
+    PurePath,
+})
 _MAPPING_TYPE_ARGUMENT_COUNT: Final = 2
 _SCHEMA_CACHE_MAX_SIZE: Final[int] = 1024
-_MSGSPEC_FIELD_CACHE: "dict[type, tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str]]]" = {}
+_MSGSPEC_FIELD_CACHE: "dict[type, tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool, bool, Any]]" = {}
 _NUMPY_RECURSIVE_DISPATCHER: "TypeDispatcher[Callable[[Any], Any]] | None" = None
 _NULLABLE_UNION_ARGUMENT_COUNT: Final = 2
+
+
+def _transform_dict_keys_dict(
+    data: "dict[Any, Any]", converter: Callable[[str], str], key_cache: "dict[str, str]"
+) -> "dict[Any, Any]":
+    transformed: dict[Any, Any] = {}
+    for key, value in data.items():
+        if type(key) is str:
+            cached_key = key_cache.get(key)
+            if cached_key is None:
+                try:
+                    cached_key = converter(key)
+                except (TypeError, ValueError, AttributeError):
+                    cached_key = key
+                key_cache[key] = cached_key
+            converted_key: Any = cached_key
+        elif isinstance(key, str):
+            try:
+                converted_key = converter(key)
+            except (TypeError, ValueError, AttributeError):
+                converted_key = key
+        else:
+            converted_key = key
+        if isinstance(value, dict):
+            transformed[converted_key] = _transform_dict_keys_dict(value, converter, key_cache)
+        elif isinstance(value, list):
+            transformed[converted_key] = _transform_dict_keys_list(value, converter, key_cache)
+        else:
+            transformed[converted_key] = value
+    return transformed
+
+
+def _transform_dict_keys_list(
+    data: "list[Any]", converter: Callable[[str], str], key_cache: "dict[str, str]"
+) -> "list[Any]":
+    result: list[Any] = []
+    for item in data:
+        if isinstance(item, dict):
+            result.append(_transform_dict_keys_dict(item, converter, key_cache))
+        elif isinstance(item, list):
+            result.append(_transform_dict_keys_list(item, converter, key_cache))
+        else:
+            result.append(item)
+    return result
 
 
 def transform_dict_keys(data: dict | list | Any, converter: Callable[[str], str]) -> dict | list | Any:
@@ -71,18 +131,9 @@ def transform_dict_keys(data: dict | list | Any, converter: Callable[[str], str]
         are returned unchanged.
     """
     if isinstance(data, dict):
-        transformed = {}
-        for key, value in data.items():
-            converted_key = key
-            if isinstance(key, str):
-                try:
-                    converted_key = converter(key)
-                except (TypeError, ValueError, AttributeError):
-                    converted_key = key
-            transformed[converted_key] = transform_dict_keys(value, converter)
-        return transformed
+        return _transform_dict_keys_dict(data, converter, {})
     if isinstance(data, list):
-        return [transform_dict_keys(item, converter) for item in data]
+        return _transform_dict_keys_list(data, converter, {})
     return data
 
 
@@ -450,21 +501,53 @@ def _get_numpy_recursive_dispatcher() -> "TypeDispatcher[Callable[[Any], Any]]":
 
 def _convert_msgspec(data: Any, schema_type: Any, *, normalize_nested: bool = False) -> Any:
     """Convert data to msgspec Struct."""
-    is_batch = _is_sequence_input(data)
-    transformed_data = (
-        [_normalize_msgspec_struct(item, schema_type, normalize_nested=normalize_nested) for item in data]
-        if is_batch
-        else _normalize_msgspec_struct(data, schema_type, normalize_nested=normalize_nested)
-    )
+    data_type = type(data)
+    is_batch = data_type is list or data_type is tuple or _is_sequence_input(data)
+    fields, python_names, encoded_names, has_renames, has_nested_struct, list_type = _msgspec_field_plan(schema_type)
+    skipped_normalization = not has_renames and (not normalize_nested or not has_nested_struct)
+    if skipped_normalization:
+        transformed_data = data
+    elif is_batch:
+        transformed_data = [
+            _normalize_msgspec_struct_with_plan(
+                item, fields, python_names, encoded_names, normalize_nested=normalize_nested
+            )
+            for item in data
+        ]
+    else:
+        transformed_data = _normalize_msgspec_struct_with_plan(
+            data, fields, python_names, encoded_names, normalize_nested=normalize_nested
+        )
 
-    target_type = list[schema_type] if is_batch else schema_type
+    target_type = list_type if is_batch else schema_type
 
     try:
         return convert(
             obj=transformed_data, type=target_type, from_attributes=True, dec_hook=_DEFAULT_MSGSPEC_DESERIALIZER
         )
     except MsgspecValidationError:
-        if not NUMPY_INSTALLED:
+        if skipped_normalization:
+            normalized_data = (
+                [
+                    _normalize_msgspec_struct_with_plan(
+                        item, fields, python_names, encoded_names, normalize_nested=normalize_nested
+                    )
+                    for item in data
+                ]
+                if is_batch
+                else _normalize_msgspec_struct_with_plan(
+                    data, fields, python_names, encoded_names, normalize_nested=normalize_nested
+                )
+            )
+            transformed_data = normalized_data
+            try:
+                return convert(
+                    obj=transformed_data, type=target_type, from_attributes=True, dec_hook=_DEFAULT_MSGSPEC_DESERIALIZER
+                )
+            except MsgspecValidationError:
+                if not NUMPY_INSTALLED:
+                    raise
+        elif not NUMPY_INSTALLED:
             raise
         transformed_data = _convert_numpy_recursive(transformed_data)
         return convert(
@@ -506,11 +589,17 @@ def _normalize_msgspec_input(data: Any, target_type: Any) -> Any:
     return data
 
 
-def _normalize_msgspec_struct(data: Any, schema_type: type, *, normalize_nested: bool) -> Any:
-    if not isinstance(data, Mapping):
+def _normalize_msgspec_struct_with_plan(
+    data: Any,
+    fields: "tuple[tuple[str, str, Any], ...]",
+    python_names: "frozenset[str]",
+    encoded_names: "frozenset[str]",
+    *,
+    normalize_nested: bool,
+) -> Any:
+    if type(data) is not dict and not isinstance(data, Mapping):
         return data
 
-    fields, python_names, encoded_names = _msgspec_field_plan(schema_type)
     normalized = {key: value for key, value in data.items() if key not in python_names and key not in encoded_names}
 
     for name, encode_name, _ in fields:
@@ -527,20 +616,50 @@ def _normalize_msgspec_struct(data: Any, schema_type: type, *, normalize_nested:
     return normalized
 
 
-def _msgspec_field_plan(schema_type: type) -> "tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str]]":
-    try:
-        return _MSGSPEC_FIELD_CACHE[schema_type]
-    except KeyError:
-        from msgspec import structs
+def _normalize_msgspec_struct(data: Any, schema_type: type, *, normalize_nested: bool) -> Any:
+    if type(data) is not dict and not isinstance(data, Mapping):
+        return data
 
-        fields = tuple(
-            (field.name, field.encode_name, field.type) for field in structs.fields(cast("Any", schema_type))
-        )
-        plan = fields, frozenset(field[0] for field in fields), frozenset(field[1] for field in fields)
-        if len(_MSGSPEC_FIELD_CACHE) >= _SCHEMA_CACHE_MAX_SIZE:
-            _MSGSPEC_FIELD_CACHE.pop(next(iter(_MSGSPEC_FIELD_CACHE)), None)
-        _MSGSPEC_FIELD_CACHE[schema_type] = plan
-        return plan
+    fields, python_names, encoded_names, has_renames, has_nested_struct, _ = _msgspec_field_plan(schema_type)
+    if not has_renames and (not normalize_nested or not has_nested_struct):
+        return data
+    return _normalize_msgspec_struct_with_plan(
+        data, fields, python_names, encoded_names, normalize_nested=normalize_nested
+    )
+
+
+def _field_type_may_need_nested_normalization(field_type: Any) -> bool:
+    unwrapped = _unwrap_msgspec_target(field_type)
+    if unwrapped is None:
+        return True
+    if unwrapped in _SAFE_FLAT_FIELD_TYPES:
+        return False
+    return not (isinstance(unwrapped, type) and issubclass(unwrapped, Enum))
+
+
+def _msgspec_field_plan(
+    schema_type: type,
+) -> "tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool, bool, Any]":
+    cached = _MSGSPEC_FIELD_CACHE.get(schema_type)
+    if cached is not None:
+        return cached
+    from msgspec import structs
+
+    fields = tuple((field.name, field.encode_name, field.type) for field in structs.fields(cast("Any", schema_type)))
+    has_renames = any(field[0] != field[1] for field in fields)
+    has_nested_struct = any(_field_type_may_need_nested_normalization(field[2]) for field in fields)
+    plan = (
+        fields,
+        frozenset(field[0] for field in fields),
+        frozenset(field[1] for field in fields),
+        has_renames,
+        has_nested_struct,
+        GenericAlias(list, (schema_type,)),
+    )
+    if len(_MSGSPEC_FIELD_CACHE) >= _SCHEMA_CACHE_MAX_SIZE:
+        _MSGSPEC_FIELD_CACHE.pop(next(iter(_MSGSPEC_FIELD_CACHE)), None)
+    _MSGSPEC_FIELD_CACHE[schema_type] = plan
+    return plan
 
 
 def _unwrap_msgspec_target(target_type: Any) -> Any:

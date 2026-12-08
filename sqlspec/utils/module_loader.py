@@ -6,9 +6,12 @@ module paths to filesystem paths, and ensuring optional dependencies are install
 """
 
 import importlib
+from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import MissingDependencyError, SQLSpecError, with_cause
 
@@ -46,6 +49,7 @@ __all__ = (
 
 _dependency_cache: "dict[str, bool]" = {}
 _optional_module_cache: "dict[str, ModuleType | None]" = {}
+_dependency_cache_generation: int = 0
 T = TypeVar("T")
 
 
@@ -83,6 +87,8 @@ def reset_dependency_cache(module_name: str | None = None) -> None:
         module_name: Specific dotted module path to drop from the cache.
             Clears the full cache when ``None``.
     """
+    global _dependency_cache_generation
+    _dependency_cache_generation += 1
 
     if module_name is None:
         _dependency_cache.clear()
@@ -169,19 +175,34 @@ def resolve_optional_attr(module_name: str, attr: "str | None", fallback: T) -> 
     return fallback if resolved is None else resolved
 
 
+_DEFAULT_MODULE_AVAILABLE: Callable[[str], bool] = module_available
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class OptionalDependencyFlag:
     """Boolean-like wrapper that evaluates module availability lazily."""
 
-    __slots__ = ("module_name",)
+    __slots__ = ("_cached", "_generation", "module_name")
 
     def __init__(self, module_name: str) -> None:
         self.module_name = module_name
+        self._cached = False
+        self._generation = -1
 
     def __bool__(self) -> bool:
-        return module_available(self.module_name)
+        if module_available is _DEFAULT_MODULE_AVAILABLE:
+            generation = _dependency_cache_generation
+            if self._generation == generation:
+                return self._cached
+            available = module_available(self.module_name)
+            self._cached = available
+            self._generation = generation
+            return available
+        return bool(module_available(self.module_name))
 
     def __repr__(self) -> str:
-        status = "available" if module_available(self.module_name) else "missing"
+        status = "available" if bool(self) else "missing"
         return f"OptionalDependencyFlag(module='{self.module_name}', status='{status}')"
 
 

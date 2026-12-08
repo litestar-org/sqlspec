@@ -1,13 +1,18 @@
 """Schema dumping and cache helpers for ``sqlspec.utils.serializers``."""
 
+import datetime as dt
 import os
 import sys
 from collections import OrderedDict
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
+from decimal import Decimal
 from functools import partial
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
+from uuid import UUID
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.typing import MSGSPEC_INSTALLED, UNSET, ArrowReturnFormat, Empty, msgspec_fields
 from sqlspec.utils.module_loader import import_optional_attr
@@ -40,10 +45,25 @@ __all__ = (
 DEBUG_ENV_FLAG: Final[str] = "SQLSPEC_DEBUG_PIPELINE_CACHE"
 _PRIMITIVE_TYPES: Final[tuple[type[Any], ...]] = (str, bytes, int, float, bool)
 _PRIMITIVE_TYPES_SET: Final[frozenset[type[Any]]] = frozenset(_PRIMITIVE_TYPES)
+_SCALAR_PASSTHROUGH_TYPES: Final[frozenset[type[Any]]] = frozenset((
+    str,
+    bytes,
+    int,
+    float,
+    bool,
+    dt.datetime,
+    dt.date,
+    dt.time,
+    dt.timedelta,
+    Decimal,
+    UUID,
+))
 _SCHEMA_SERIALIZER_CACHE_MAX_SIZE: Final[int] = 1000
 _DATACLASS_FIELDS_CACHE_MAX_SIZE: Final[int] = 1024
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _SerializerCacheMetrics:
     __slots__ = ("hits", "max_size", "misses", "size")
 
@@ -82,6 +102,8 @@ class _SerializerCacheMetrics:
         }
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SchemaSerializer:
     """Serializer pipeline that caches conversions for repeated schema dumps."""
 
@@ -117,6 +139,8 @@ _SERIALIZER_METRICS = _SerializerCacheMetrics()
 
 _DATACLASS_FIELDS_CACHE: "dict[type[Any], tuple[Field[Any], ...]]" = {}
 
+_MSGSPEC_FIELD_PAIRS_CACHE: "dict[tuple[type[Any], bool], tuple[tuple[str, str], ...]]" = {}
+
 
 def get_collection_serializer(
     sample: Any, *, exclude_unset: bool = True, wire_format: bool = False
@@ -144,19 +168,30 @@ def serialize_collection(
 ) -> "list[Any]":
     """Serialize a collection using cached pipelines keyed by item type."""
     serialized: list[Any] = []
-    cache: dict[tuple[type[Any] | None, bool, bool], SchemaSerializer] = {}
+    cache: dict[type[Any], Callable[[Any], dict[str, Any]]] = {}
+    last_type: type[Any] | None = None
+    last_dump: Callable[[Any], dict[str, Any]] | None = None
+    append = serialized.append
+    primitives = _PRIMITIVE_TYPES_SET
 
     for item in items:
-        if type(item) in _PRIMITIVE_TYPES_SET or item is None or isinstance(item, dict):
-            serialized.append(item)
+        item_type = type(item)
+        if item_type is dict or item is None or item_type in primitives or isinstance(item, dict):
+            append(item)
             continue
 
-        key = _make_serializer_key(item, exclude_unset, wire_format)
-        pipeline = cache.get(key)
-        if pipeline is None:
+        if item_type is last_type and last_dump is not None:
+            append(last_dump(item))
+            continue
+
+        dump = cache.get(item_type)
+        if dump is None:
             pipeline = get_collection_serializer(item, exclude_unset=exclude_unset, wire_format=wire_format)
-            cache[key] = pipeline
-        serialized.append(pipeline.dump_one(item))
+            dump = pipeline._dump
+            cache[item_type] = dump
+        last_type = item_type
+        last_dump = dump
+        append(dump(item))
     return serialized
 
 
@@ -165,6 +200,7 @@ def reset_serializer_cache() -> None:
     with _SERIALIZER_LOCK:
         _SCHEMA_SERIALIZERS.clear()
         _DATACLASS_FIELDS_CACHE.clear()
+        _MSGSPEC_FIELD_PAIRS_CACHE.clear()
         _SERIALIZER_METRICS.reset()
         schema_module = sys.modules.get("sqlspec.utils.schema")
         if schema_module is not None:
@@ -230,16 +266,27 @@ def _dataclass_fields(schema_type: type[Any]) -> "tuple[Field[Any], ...]":
 
 
 def _msgspec_field_pairs(schema_type: type[Any], *, wire_format: bool) -> "tuple[tuple[str, str], ...]":
+    cache_key = (schema_type, wire_format)
+    cached = _MSGSPEC_FIELD_PAIRS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     if not MSGSPEC_INSTALLED:
         msg = "msgspec is required to serialize msgspec.Struct values"
         raise RuntimeError(msg)
 
     if wire_format:
-        return tuple((field.encode_name, field.name) for field in msgspec_fields(schema_type))
-    return tuple((field.name, field.name) for field in msgspec_fields(schema_type))
+        pairs = tuple((field.encode_name, field.name) for field in msgspec_fields(schema_type))
+    else:
+        pairs = tuple((field.name, field.name) for field in msgspec_fields(schema_type))
+    if len(_MSGSPEC_FIELD_PAIRS_CACHE) >= _DATACLASS_FIELDS_CACHE_MAX_SIZE:
+        _MSGSPEC_FIELD_PAIRS_CACHE.clear()
+    _MSGSPEC_FIELD_PAIRS_CACHE[cache_key] = pairs
+    return pairs
 
 
 def _dump_msgspec_nested(value: Any, *, exclude_unset: bool, wire_format: bool) -> Any:
+    if value is None or type(value) in _SCALAR_PASSTHROUGH_TYPES:
+        return value
     if is_msgspec_struct(value):
         return _dump_msgspec_struct(
             value,
@@ -247,11 +294,12 @@ def _dump_msgspec_nested(value: Any, *, exclude_unset: bool, wire_format: bool) 
             exclude_unset=exclude_unset,
             wire_format=wire_format,
         )
-    if isinstance(value, list):
+    value_type = type(value)
+    if value_type is list or isinstance(value, list):
         return [_dump_msgspec_nested(item, exclude_unset=exclude_unset, wire_format=wire_format) for item in value]
-    if isinstance(value, tuple):
+    if value_type is tuple or isinstance(value, tuple):
         return tuple(_dump_msgspec_nested(item, exclude_unset=exclude_unset, wire_format=wire_format) for item in value)
-    if isinstance(value, dict):
+    if value_type is dict or isinstance(value, dict):
         return {
             key: _dump_msgspec_nested(item, exclude_unset=exclude_unset, wire_format=wire_format)
             for key, item in value.items()
@@ -262,18 +310,27 @@ def _dump_msgspec_nested(value: Any, *, exclude_unset: bool, wire_format: bool) 
 def _dump_msgspec_struct(
     value: Any, *, field_pairs: "tuple[tuple[str, str], ...]", exclude_unset: bool, wire_format: bool = False
 ) -> "dict[str, Any]":
+    scalars = _SCALAR_PASSTHROUGH_TYPES
+    result: dict[str, Any] = {}
     if not exclude_unset:
-        return {
-            output_name: _dump_msgspec_nested(
-                value.__getattribute__(field_name), exclude_unset=exclude_unset, wire_format=wire_format
+        for output_name, field_name in field_pairs:
+            field_value = value.__getattribute__(field_name)
+            result[output_name] = (
+                field_value
+                if (field_value is None or type(field_value) in scalars)
+                else _dump_msgspec_nested(field_value, exclude_unset=False, wire_format=wire_format)
             )
-            for output_name, field_name in field_pairs
-        }
-    return {
-        output_name: _dump_msgspec_nested(field_value, exclude_unset=exclude_unset, wire_format=wire_format)
-        for output_name, field_name in field_pairs
-        if (field_value := value.__getattribute__(field_name)) != UNSET
-    }
+        return result
+    for output_name, field_name in field_pairs:
+        field_value = value.__getattribute__(field_name)
+        if field_value is UNSET:
+            continue
+        result[output_name] = (
+            field_value
+            if (field_value is None or type(field_value) in scalars)
+            else _dump_msgspec_nested(field_value, exclude_unset=True, wire_format=wire_format)
+        )
+    return result
 
 
 def _dump_dataclass(value: Any, *, dataclass_fields: "tuple[Field[Any], ...]", exclude_unset: bool) -> "dict[str, Any]":

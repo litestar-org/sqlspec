@@ -14,10 +14,12 @@ import logging
 import re
 import time
 from datetime import UTC, datetime
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, final
 from urllib.parse import unquote, urlparse
 
+from mypy_extensions import i64, mypyc_attr
 from sqlglot import exp
 
 from sqlspec.core.cache import get_cache, get_cache_config
@@ -71,6 +73,21 @@ SLOT_DIRECTIVE_PATTERN = re.compile(
 SLOT_COMMENT_PATTERN = re.compile(r"--\s*slot\s*:", re.IGNORECASE)
 
 SQL_LEXEME_PATTERN = re.compile(r"'|\"|--|/\*|\$[A-Za-z_]*\$")
+_CANONICAL_QUERY_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\A[a-z0-9]+(?:_[a-z0-9]+)*(?:\.[a-z0-9]+(?:_[a-z0-9]+)*)*\Z"
+)
+_USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
+_ORD_SINGLE_QUOTE: Final[int] = 39
+_ORD_DOUBLE_QUOTE: Final[int] = 34
+_ORD_DASH: Final[int] = 45
+_ORD_SLASH: Final[int] = 47
+_ORD_STAR: Final[int] = 42
+_ORD_DOLLAR: Final[int] = 36
+_ORD_A_UPPER: Final[int] = 65
+_ORD_Z_UPPER: Final[int] = 90
+_ORD_A_LOWER: Final[int] = 97
+_ORD_Z_LOWER: Final[int] = 122
+_ORD_UNDERSCORE: Final[int] = 95
 
 SLOT_MARKER_PATTERN = re.compile(r"/\*\s*slot\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*/")
 
@@ -99,6 +116,8 @@ DIALECT_ALIASES: Final = {
 }
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SlotDeclaration:
     """A fill point declared by a ``/* slot: name */`` marker.
 
@@ -124,6 +143,8 @@ class SlotDeclaration:
         return f"SlotDeclaration(name={self.name!r}, default={self.default!r})"
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SQLFragment:
     """A reusable SQL section declared with ``-- fragment: name``.
 
@@ -901,7 +922,7 @@ class SQLFileLoader:
                     status="malformed",
                 )
         body_text = "\n".join(raw_lines[body_start:])
-        if SLOT_COMMENT_PATTERN.search(body_text) is not None:
+        if "--" in body_text and "slot" in body_text.lower() and SLOT_COMMENT_PATTERN.search(body_text) is not None:
             for start, end, is_block in _scan_sql_comments(body_text):
                 if is_block or SLOT_COMMENT_PATTERN.match(body_text, start) is None:
                     continue
@@ -999,32 +1020,58 @@ class SQLFileLoader:
         statements: dict[str, NamedStatement] = {}
         fragments: dict[str, SQLFragment] = {}
 
-        section_matches = _section_markers(content)
+        if "--" not in content:
+            return {}, {}
+
+        all_comments = _scan_sql_comments(content)
+        section_matches = _section_markers(content, comments=all_comments)
         if not section_matches:
             return {}, {}
+
+        total_len = len(content)
+        total_comments = len(all_comments)
+        comment_idx = 0
+        prev_line_pos = 0
+        prev_line_num = 0
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
 
         for i, match in enumerate(section_matches):
             fragment_name = match.group("fragment")
             is_fragment = fragment_name is not None
             raw_statement_name = (fragment_name if is_fragment else match.group("name")).strip()
-            statement_start_line = content[: match.start()].count("\n")
+            match_start = match.start()
+            prev_line_num += content.count("\n", prev_line_pos, match_start)
+            prev_line_pos = match_start
+            statement_start_line = prev_line_num
 
             start_pos = match.end()
-            end_pos = section_matches[i + 1].start() if i + 1 < len(section_matches) else len(content)
+            end_pos = section_matches[i + 1].start() if i + 1 < len(section_matches) else total_len
+
+            while comment_idx < total_comments and all_comments[comment_idx][0] < start_pos:
+                comment_idx += 1
+            section_has_block_comment = False
+            scan_idx = comment_idx
+            while scan_idx < total_comments and all_comments[scan_idx][0] < end_pos:
+                if all_comments[scan_idx][2]:
+                    section_has_block_comment = True
+                    break
+                scan_idx += 1
 
             section_raw = content[start_pos:end_pos]
             statement_section = section_raw.strip()
             if not raw_statement_name or not statement_section:
                 continue
 
+            prev_line_num += content.count("\n", prev_line_pos, start_pos)
+            prev_line_pos = start_pos
             section_lead = len(section_raw) - len(section_raw.lstrip())
-            section_start_line = content[:start_pos].count("\n") + section_raw[:section_lead].count("\n")
+            section_start_line = prev_line_num + section_raw.count("\n", 0, section_lead)
 
             dialect, declared_params, statement_sql, declared_slots = SQLFileLoader._parse_directive_block(
                 statement_section, file_path, strict_parameter_annotations or is_fragment, base_line=section_start_line
             )
 
-            clean_sql = SQLFileLoader._strip_leading_comments(statement_sql)
+            clean_sql = statement_sql.strip()
             if not clean_sql:
                 continue
             normalized_name = _normalize_query_name(raw_statement_name)
@@ -1060,8 +1107,12 @@ class SQLFileLoader:
                     line=statement_start_line + 1,
                 )
 
-            slots = _merge_slot_markers(declared_slots, clean_sql)
-            has_includes = bool(_include_markers(clean_sql))
+            if section_has_block_comment:
+                slots = _merge_slot_markers(declared_slots, clean_sql)
+                has_includes = bool(_include_markers(clean_sql))
+            else:
+                slots = declared_slots
+                has_includes = False
             if not slots and not has_includes:
                 SQLFileLoader._check_declared_parameters(
                     clean_sql,
@@ -1081,9 +1132,10 @@ class SQLFileLoader:
                 slots=slots,
                 has_includes=has_includes,
             )
-            log_with_context(
-                logger, logging.DEBUG, "sql.parse", file_path=file_path, query_name=normalized_name, dialect=dialect
-            )
+            if debug_enabled:
+                log_with_context(
+                    logger, logging.DEBUG, "sql.parse", file_path=file_path, query_name=normalized_name, dialect=dialect
+                )
 
         if not statements and not fragments:
             raise SQLFileParseError(file_path, file_path, ValueError("No valid SQL statements found after parsing"))
@@ -1542,13 +1594,13 @@ def _normalize_query_name(name: str) -> str:
     Returns:
         Normalized query name suitable as Python identifier.
     """
+    if _CANONICAL_QUERY_NAME_PATTERN.fullmatch(name) is not None:
+        return name
     parts = name.split(".")
-    normalized_parts = []
-
-    for part in parts:
-        normalized_part = slugify(part, separator="_")
-        normalized_parts.append(normalized_part)
-
+    normalized_parts = [
+        part if _CANONICAL_QUERY_NAME_PATTERN.fullmatch(part) is not None else slugify(part, separator="_")
+        for part in parts
+    ]
     return ".".join(normalized_parts)
 
 
@@ -1604,6 +1656,65 @@ def _merge_slot_markers(declared: "tuple[SlotDeclaration, ...]", text: str) -> "
     return (*declared, *required)
 
 
+def _scan_sql_comments_native(text: str) -> "list[tuple[int, int, bool]]":
+    """Locate SQL comments using an unboxed index scanner for compiled builds."""
+    comments: list[tuple[int, int, bool]] = []
+    length: i64 = len(text)
+    pos: i64 = 0
+    while pos < length:
+        code: i64 = ord(text[pos])
+        if code == _ORD_DASH:
+            if pos + 1 < length and ord(text[pos + 1]) == _ORD_DASH:
+                end = text.find("\n", pos + 2)
+                end_pos: i64 = length if end == -1 else end
+                comments.append((pos, end_pos, False))
+                pos = end_pos
+                continue
+            pos += 1
+        elif code == _ORD_SLASH:
+            if pos + 1 < length and ord(text[pos + 1]) == _ORD_STAR:
+                end = text.find("*/", pos + 2)
+                end_pos = length if end == -1 else end + 2
+                comments.append((pos, end_pos, True))
+                pos = end_pos
+                continue
+            pos += 1
+        elif code in (_ORD_SINGLE_QUOTE, _ORD_DOUBLE_QUOTE):
+            quote = "'" if code == _ORD_SINGLE_QUOTE else '"'
+            scan = pos + 1
+            while True:
+                close = text.find(quote, scan)
+                if close == -1:
+                    pos = length
+                    break
+                if close + 1 < length and text[close + 1] == quote:
+                    scan = close + 2
+                    continue
+                pos = close + 1
+                break
+        elif code == _ORD_DOLLAR:
+            tag_idx: i64 = pos + 1
+            while tag_idx < length:
+                tc: i64 = ord(text[tag_idx])
+                if (
+                    (_ORD_A_UPPER <= tc <= _ORD_Z_UPPER)
+                    or (_ORD_A_LOWER <= tc <= _ORD_Z_LOWER)
+                    or tc == _ORD_UNDERSCORE
+                ):
+                    tag_idx += 1
+                    continue
+                break
+            if tag_idx < length and ord(text[tag_idx]) == _ORD_DOLLAR:
+                tag = text[pos : tag_idx + 1]
+                close = text.find(tag, tag_idx + 1)
+                pos = length if close == -1 else close + len(tag)
+                continue
+            pos += 1
+        else:
+            pos += 1
+    return comments
+
+
 def _scan_sql_comments(text: str) -> "list[tuple[int, int, bool]]":
     """Locate SQL comments outside quoted strings, quoted identifiers, and dollar-quoted bodies.
 
@@ -1613,6 +1724,8 @@ def _scan_sql_comments(text: str) -> "list[tuple[int, int, bool]]":
     Returns:
         ``(start, end, is_block)`` for each ``--`` line comment and ``/* */`` block comment.
     """
+    if _USE_NATIVE_SCAN:
+        return _scan_sql_comments_native(text)
     comments: list[tuple[int, int, bool]] = []
     length = len(text)
     position = 0
@@ -1649,11 +1762,12 @@ def _scan_sql_comments(text: str) -> "list[tuple[int, int, bool]]":
     return comments
 
 
-def _section_markers(text: str) -> "list[re.Match[str]]":
+def _section_markers(text: str, *, comments: "list[tuple[int, int, bool]] | None" = None) -> "list[re.Match[str]]":
     """Find ``-- name:`` and ``-- fragment:`` markers outside quoted SQL literals and block comments."""
     if "--" not in text:
         return []
-    line_comment_starts = {start for start, _, is_block in _scan_sql_comments(text) if not is_block}
+    scanned = _scan_sql_comments(text) if comments is None else comments
+    line_comment_starts = {start for start, _, is_block in scanned if not is_block}
     if not line_comment_starts:
         return []
     markers: list[re.Match[str]] = []

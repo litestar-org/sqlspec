@@ -1,6 +1,6 @@
 """Cached MRO-aware type dispatch registry compatible with mypyc compilation."""
 
-from typing import Any, Final, Generic, TypeVar, cast
+from typing import Any, Final, Generic, TypeVar, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -12,6 +12,7 @@ _CACHE_MISS: Final[object] = object()
 _NO_MATCH: Final[object] = object()
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class TypeDispatcher(Generic[T]):
     """O(1) MRO-aware type lookup registry.
@@ -53,7 +54,13 @@ class TypeDispatcher(Generic[T]):
         Returns:
             The associated value or None if not found.
         """
-        return self.resolve_type(type(obj))
+        obj_type = type(obj)
+        cached_value = self._cache.get(obj_type, _CACHE_MISS)
+        if cached_value is _NO_MATCH:
+            return None
+        if cached_value is not _CACHE_MISS:
+            return cast("T", cached_value)
+        return self._resolve(obj_type)
 
     def resolve_type(self, obj_type: type) -> T | None:
         """Resolve a value directly from a concrete runtime type."""
