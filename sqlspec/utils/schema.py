@@ -71,54 +71,48 @@ _NUMPY_RECURSIVE_DISPATCHER: "TypeDispatcher[Callable[[Any], Any]] | None" = Non
 _NULLABLE_UNION_ARGUMENT_COUNT: Final = 2
 
 
-_NONE_TYPE: Any = type(None)
-_TRANSFORM_SCALAR_TYPES: Final[frozenset[type]] = frozenset({
-    str,
-    int,
-    float,
-    bool,
-    bytes,
-    _NONE_TYPE,
-    Decimal,
-    UUID,
-    dt.datetime,
-    dt.date,
-    dt.time,
-})
-
-
-def _transform_dict_keys_cached(data: Any, converter: Callable[[str], str], key_cache: "dict[str, str]") -> Any:
-    data_type = type(data)
-    scalars = _TRANSFORM_SCALAR_TYPES
-    if data_type is dict or isinstance(data, dict):
-        get_key = key_cache.get
-        transformed: dict[Any, Any] = {}
-        for key, value in data.items():
-            if type(key) is str:
-                cached_key = get_key(key)
-                if cached_key is None:
-                    try:
-                        cached_key = converter(key)
-                    except (TypeError, ValueError, AttributeError):
-                        cached_key = key
-                    key_cache[key] = cached_key
-                converted_key: Any = cached_key
-            elif isinstance(key, str):
+def _transform_dict_keys_dict(
+    data: "dict[Any, Any]", converter: Callable[[str], str], key_cache: "dict[str, str]"
+) -> "dict[Any, Any]":
+    transformed: dict[Any, Any] = {}
+    for key, value in data.items():
+        if type(key) is str:
+            cached_key = key_cache.get(key)
+            if cached_key is None:
                 try:
-                    converted_key = converter(key)
+                    cached_key = converter(key)
                 except (TypeError, ValueError, AttributeError):
-                    converted_key = key
-            else:
+                    cached_key = key
+                key_cache[key] = cached_key
+            converted_key: Any = cached_key
+        elif isinstance(key, str):
+            try:
+                converted_key = converter(key)
+            except (TypeError, ValueError, AttributeError):
                 converted_key = key
-            transformed[converted_key] = (
-                value if type(value) in scalars else _transform_dict_keys_cached(value, converter, key_cache)
-            )
-        return transformed
-    if data_type is list or isinstance(data, list):
-        return [
-            item if type(item) in scalars else _transform_dict_keys_cached(item, converter, key_cache) for item in data
-        ]
-    return data
+        else:
+            converted_key = key
+        if isinstance(value, dict):
+            transformed[converted_key] = _transform_dict_keys_dict(value, converter, key_cache)
+        elif isinstance(value, list):
+            transformed[converted_key] = _transform_dict_keys_list(value, converter, key_cache)
+        else:
+            transformed[converted_key] = value
+    return transformed
+
+
+def _transform_dict_keys_list(
+    data: "list[Any]", converter: Callable[[str], str], key_cache: "dict[str, str]"
+) -> "list[Any]":
+    result: list[Any] = []
+    for item in data:
+        if isinstance(item, dict):
+            result.append(_transform_dict_keys_dict(item, converter, key_cache))
+        elif isinstance(item, list):
+            result.append(_transform_dict_keys_list(item, converter, key_cache))
+        else:
+            result.append(item)
+    return result
 
 
 def transform_dict_keys(data: dict | list | Any, converter: Callable[[str], str]) -> dict | list | Any:
@@ -136,9 +130,11 @@ def transform_dict_keys(data: dict | list | Any, converter: Callable[[str], str]
         The transformed data structure with converted keys. Non-dict values
         are returned unchanged.
     """
-    if type(data) in _TRANSFORM_SCALAR_TYPES:
-        return data
-    return _transform_dict_keys_cached(data, converter, {})
+    if isinstance(data, dict):
+        return _transform_dict_keys_dict(data, converter, {})
+    if isinstance(data, list):
+        return _transform_dict_keys_list(data, converter, {})
+    return data
 
 
 @overload
