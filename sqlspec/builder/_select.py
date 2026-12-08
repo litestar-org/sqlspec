@@ -8,6 +8,7 @@ parameter binding and validation.
 
 import re
 from collections.abc import Iterable, Mapping
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, Self, Union, cast
 
 from mypy_extensions import mypyc_attr, trait
@@ -72,6 +73,7 @@ __all__ = (
 BETWEEN_BOUND_COUNT = 2
 PAIR_LENGTH = 2
 TRIPLE_LENGTH = 3
+_APPROX_LIMIT_FETCH_RE: Final[re.Pattern[str]] = re.compile(r"\bFETCH\s+FIRST\s+(\S+)\s+ROWS\s+ONLY\b", re.IGNORECASE)
 
 
 def is_explicitly_quoted(identifier: Any) -> bool:
@@ -1361,9 +1363,7 @@ class Select(
                     if acc is None
                     else rf"FETCH APPROX FIRST \1 ROWS ONLY WITH TARGET ACCURACY {int(cast('int', acc))}"
                 )
-                modified_sql = re.sub(
-                    r"\bFETCH\s+FIRST\s+(\S+)\s+ROWS\s+ONLY\b", replacement, modified_sql, count=1, flags=re.IGNORECASE
-                )
+                modified_sql = _APPROX_LIMIT_FETCH_RE.sub(replacement, modified_sql, count=1)
                 continue
             if (
                 hint_dict.get("location") == "table"
@@ -1375,9 +1375,8 @@ class Select(
             ):
                 table = str(hint_dict["table"])
                 hint = str(hint_dict["hint"])
-                pattern = TABLE_HINT_PATTERN.format(re.escape(table))
-                modified_sql = re.sub(
-                    pattern, _TableHintReplacer(hint, table), modified_sql, count=1, flags=re.IGNORECASE
+                modified_sql = _compile_table_hint_pattern(table).sub(
+                    _TableHintReplacer(hint, table), modified_sql, count=1
                 )
         return modified_sql
 
@@ -1505,3 +1504,9 @@ def _hint_expression(hint: Any) -> exp.Expr:
     inside ``/*+ ... */``.
     """
     return exp.Var(this=_validate_hint_text(hint))
+
+
+@lru_cache(maxsize=128)
+def _compile_table_hint_pattern(table: str) -> re.Pattern[str]:
+    """Compile and cache the table-hint replacement pattern for ``table``."""
+    return re.compile(TABLE_HINT_PATTERN.format(re.escape(table)), re.IGNORECASE)

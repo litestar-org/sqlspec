@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, cast
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from sqlspec.builder._parsing_utils import (
     _truthy_metadata_flag,
     parse_order_expression,
 )
+from sqlspec.core.compiler import _get_cached_dialect
 from sqlspec.core.splitter import contains_statement_terminator
 from sqlspec.core.statement import SQL
 from sqlspec.data_dictionary._types import (
@@ -154,6 +156,9 @@ _MYSQL_KEYWORD_DEFAULT_RE = re.compile(
     re.IGNORECASE,
 )
 _MYSQL_BIT_HEX_LITERAL_RE = re.compile(r"^[bBxX]'[0-9a-fA-F]*'$")
+_WHITESPACE_RUN_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
+_FK_ACTION_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[\s_]+")
+_BASE_DDL_DIALECT: Final[Dialect] = Dialect()
 _UNPARSEABLE_DEFAULT: Final[object] = object()
 _RESERVED_IDENTIFIER_WORDS = frozenset({
     "ACCESS",
@@ -490,7 +495,8 @@ class DDLBuilder(QueryBuilder):
         if expression.find(exp.Query) is not None:
             return super()._optimize_expression(expression, force=force, dialect=dialect)
         target_dialect = _normalize_dialect(dialect) if dialect is not None else self.dialect_name
-        normalizer = Dialect.get_or_raise(None if target_dialect in _GENERIC_NORMALIZATION_DIALECTS else target_dialect)
+        normalizer_key = None if target_dialect in _GENERIC_NORMALIZATION_DIALECTS else target_dialect
+        normalizer = _get_cached_dialect(normalizer_key) or _BASE_DDL_DIALECT
         return expression.transform(lambda node: _normalize_ddl_identifier(node, normalizer), copy=True)
 
     def _resolve_select_query(self, query: object, context: str, *, require_select_type: bool = True) -> exp.Expr:
@@ -1136,7 +1142,9 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
             msg = "Cannot infer table schema from empty records"
             raise SQLBuilderError(msg)
 
-        norm_records = [row if isinstance(row, Mapping) else _normalize_metadata_row(row) for row in records]
+        norm_records = [
+            row if (type(row) is dict or isinstance(row, Mapping)) else _normalize_metadata_row(row) for row in records
+        ]
         ordered_columns: list[str] = []
         seen_columns: set[str] = set()
         for row in norm_records:
@@ -3369,7 +3377,7 @@ def _parse_metadata_default(value: Any, *, source_dialect: "DialectType | None" 
     stripped = value.strip()
     if not stripped or stripped.upper() == "NULL":
         return None
-    normalized_kw = re.sub(r"\s+", "_", stripped.upper())
+    normalized_kw = _WHITESPACE_RUN_RE.sub("_", stripped.upper())
     if normalized_kw in {CURRENT_TIMESTAMP_KEYWORD, CURRENT_DATE_KEYWORD, CURRENT_TIME_KEYWORD}:
         return normalized_kw
 
@@ -3527,7 +3535,7 @@ def _strip_check_wrapper(definition: str) -> str:
 def _normalize_fk_action(action: str | None) -> str | None:
     if not action:
         return None
-    cleaned = re.sub(r"[\s_]+", " ", action.strip().upper())
+    cleaned = _FK_ACTION_SEP_RE.sub(" ", action.strip().upper())
     if cleaned == FOREIGN_KEY_ACTION_NO_ACTION:
         return None
     return cleaned if cleaned in VALID_FOREIGN_KEY_ACTIONS else None
@@ -3955,15 +3963,12 @@ def _wrap_properties(properties: "Sequence[exp.Expr]") -> exp.Properties | None:
     return exp.Properties(expressions=list(properties)) if properties else None
 
 
-def _parse_column_type(name: str | None, dtype: str, dialect: "DialectType | None") -> exp.DataType:
-    """Parse a column type for ``dialect``.
-
-    SQLite derives column affinity from the declared type name, so SQLite keeps the type
-    text verbatim (``NUMERIC(12,2)`` must not become ``REAL``). Types SQLGlot cannot parse
-    (for example Oracle ``RAW(16)``) are kept verbatim as user-defined types.
-    """
-    target_dialect = dialect
-    norm_dialect = _normalize_dialect(dialect) if dialect else None
+@lru_cache(maxsize=512)
+def _parse_column_type_cached(
+    dtype: str, raw_dialect: "str | None", norm_dialect: "str | None"
+) -> "exp.DataType | None":
+    """Parse and cache a template column type AST for string or ``None`` dialects."""
+    target_dialect: str | None = raw_dialect
     if norm_dialect == "sqlite":
         declared = dtype.strip()
         with contextlib.suppress(ParseError):
@@ -3975,14 +3980,53 @@ def _parse_column_type(name: str | None, dtype: str, dialect: "DialectType | Non
         target_dialect = None
     with contextlib.suppress(ParseError):
         return exp.DataType.build(dtype, dialect=target_dialect)
-    if _QUALIFIED_TYPE_NAME_RE.fullmatch(dtype.strip()):
-        type_name = _mark_explicit_table_quotes(exp.to_table(dtype.strip(), dialect=norm_dialect), dtype.strip())
+    stripped = dtype.strip()
+    if _QUALIFIED_TYPE_NAME_RE.fullmatch(stripped):
+        type_name = _mark_explicit_table_quotes(exp.to_table(stripped, dialect=norm_dialect), stripped)
         return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=type_name.sql(dialect=norm_dialect, copy=False))
     if target_dialect is not None:
         with contextlib.suppress(ParseError):
             return exp.DataType.build(dtype)
-        if _VERBATIM_TYPE_NAME_RE.fullmatch(dtype.strip()):
-            return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=dtype.strip())
+        if _VERBATIM_TYPE_NAME_RE.fullmatch(stripped):
+            return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=stripped)
+    return None
+
+
+def _parse_column_type(name: str | None, dtype: str, dialect: "DialectType | None") -> exp.DataType:
+    """Parse a column type for ``dialect``.
+
+    SQLite derives column affinity from the declared type name, so SQLite keeps the type
+    text verbatim (``NUMERIC(12,2)`` must not become ``REAL``). Types SQLGlot cannot parse
+    (for example Oracle ``RAW(16)``) are kept verbatim as user-defined types.
+    """
+    norm_dialect = _normalize_dialect(dialect) if dialect else None
+    if dialect is None or type(dialect) is str:
+        cached = _parse_column_type_cached(dtype, dialect, norm_dialect)
+        if cached is not None:
+            return cached.copy()
+        msg = f"Column {name!r}: cannot parse type {dtype!r} for dialect {dialect!r}"
+        raise SQLBuilderError(msg)
+    target_dialect: DialectType | None = dialect
+    if norm_dialect == "sqlite":
+        declared = dtype.strip()
+        with contextlib.suppress(ParseError):
+            built = exp.DataType.build(declared, dialect=target_dialect)
+            if _sqlite_type_affinity(built.sql(dialect="sqlite", copy=False)) == _sqlite_type_affinity(declared):
+                return built
+        return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=declared)
+    if norm_dialect in ("tsql", "mssql") and dtype.strip().upper().startswith("TIMESTAMP"):
+        target_dialect = None
+    with contextlib.suppress(ParseError):
+        return exp.DataType.build(dtype, dialect=target_dialect)
+    stripped = dtype.strip()
+    if _QUALIFIED_TYPE_NAME_RE.fullmatch(stripped):
+        type_name = _mark_explicit_table_quotes(exp.to_table(stripped, dialect=norm_dialect), stripped)
+        return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=type_name.sql(dialect=norm_dialect, copy=False))
+    if target_dialect is not None:
+        with contextlib.suppress(ParseError):
+            return exp.DataType.build(dtype)
+        if _VERBATIM_TYPE_NAME_RE.fullmatch(stripped):
+            return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=stripped)
     msg = f"Column {name!r}: cannot parse type {dtype!r} for dialect {dialect!r}"
     raise SQLBuilderError(msg)
 
@@ -3992,6 +4036,8 @@ def _parse_ddl_identifier(name: str, dialect: "DialectType | None" = None) -> ex
     stripped = name.strip()
     if not stripped:
         return exp.to_identifier(name)
+    if _is_simple_identifier(stripped):
+        return exp.to_identifier(stripped)
     parsed = _mark_explicit_table_quotes(exp.to_table(stripped, dialect=dialect), stripped)
     if isinstance(parsed.this, exp.Identifier) and not parsed.args.get("db"):
         return parsed.this

@@ -251,7 +251,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
             raise SQLBuilderError(msg)
 
         for index, record in enumerate(raw_rows):
-            if not isinstance(record, Mapping) or not record:
+            if (type(record) is not dict and not isinstance(record, Mapping)) or not record:
                 msg = f"MERGE USING row {index} must be a non-empty mapping."
                 raise SQLBuilderError(msg)
             for key in record:
@@ -738,7 +738,7 @@ class MergeNotMatchedClauseMixin(_MergeAssignmentMixin):
         column_names: list[str]
         column_values: list[Any]
 
-        if isinstance(columns, Mapping):
+        if type(columns) is dict or isinstance(columns, Mapping):
             combined = dict(columns)
             if value_kwargs:
                 combined.update(value_kwargs)

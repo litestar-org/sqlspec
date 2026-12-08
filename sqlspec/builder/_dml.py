@@ -362,7 +362,7 @@ class UpdateSetClauseMixin:
             col, val = args
             col_expr = col if isinstance(col, exp.Column) else self._assignment_target(col)
             assignments.append(exp.EQ(this=col_expr, expression=self._process_update_value(val, col)))
-        elif (len(args) == SINGLE_VALUE_COUNT and isinstance(args[0], Mapping)) or kwargs:
+        elif (len(args) == SINGLE_VALUE_COUNT and (type(args[0]) is dict or isinstance(args[0], Mapping))) or kwargs:
             all_values = dict(args[0] if args else {}, **kwargs)
             for col, val in all_values.items():
                 assignments.append(
@@ -603,7 +603,7 @@ def _parse_returning_column(column: str, dialect: "DialectType | None") -> exp.E
     if _SIMPLE_IDENTIFIER_RE.fullmatch(stripped):
         return _simple_column_expression(stripped)
     if _RETURNING_WORD_RE.fullmatch(stripped):
-        return exp.column(*reversed(stripped.split(".")), copy=False)
+        return exp.column(*stripped.split(".")[::-1], copy=False)
     msg = f"Invalid RETURNING expression {column!r}: pass one column or expression per argument."
     try:
         statements = sqlglot.parse(f"SELECT {stripped}", dialect=_normalize_dialect(dialect))

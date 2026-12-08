@@ -6,7 +6,7 @@ Provides abstract base classes and core functionality for SQL query builders.
 import re
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Final, NoReturn, Self, cast
+from typing import Any, Final, NoReturn, Self, cast, final
 
 import sqlglot
 from mypy_extensions import mypyc_attr
@@ -41,7 +41,7 @@ from sqlspec.builder._parsing_utils import (
 )
 from sqlspec.builder._vector_distance import has_vector_distance_ancestor, register_vector_distance_generator
 from sqlspec.core.cache import get_cache, get_cache_config
-from sqlspec.core.compiler import validate_placeholder_names
+from sqlspec.core.compiler import _get_cached_dialect, validate_placeholder_names
 from sqlspec.core.filters import StatementFilter
 from sqlspec.core.hashing import _expression_cache_fingerprint, hash_optimized_expression
 from sqlspec.core.parameters._types import ParameterStyle, ParameterStyleConfig
@@ -71,11 +71,30 @@ _UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][\w$#]*$")
 SUBQUERY_PARAMETERS_META_KEY: Final[str] = "sqlspec_subquery_parameters"
 _SUBQUERY_FRAGMENTS_ISSUED = False
 _PLACEHOLDER_SCANNER: Final[ParameterValidator] = ParameterValidator()
+_DEFAULT_QMARK_PARAM_CONFIG: Final[ParameterStyleConfig] = ParameterStyleConfig(
+    default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
+)
+_DEFAULT_STATEMENT_CONFIG_CACHE: dict[str | None, StatementConfig] = {}
+_BASE_SQLGLOT_DIALECT: Final[Dialect] = Dialect()
+
+
+def _get_default_statement_config(dialect: "DialectType | None") -> StatementConfig:
+    """Return a cached default QMARK StatementConfig for ``dialect``."""
+    if dialect is None or isinstance(dialect, str):
+        cached = _DEFAULT_STATEMENT_CONFIG_CACHE.get(dialect)
+        if cached is not None:
+            return cached
+        config = StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
+        _DEFAULT_STATEMENT_CONFIG_CACHE[dialect] = config
+        return config
+    return StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
 
 
 logger = get_logger(__name__)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class BuiltQuery:
     """SQL query with bound parameters."""
 
@@ -235,7 +254,10 @@ class QueryBuilder:
             if param_name not in self._parameters:
                 break
         self._parameters[param_name] = value
-        self._sync_parameter_name_counter(param_name)
+        counter = self._parameter_counter
+        prev = self._parameter_name_counters.get("param", 0)
+        if counter > prev:
+            self._parameter_name_counters["param"] = counter
         return self, param_name
 
     def load_parameters(self, parameters: "Mapping[str, Any]") -> None:
@@ -805,7 +827,8 @@ class QueryBuilder:
         Returns:
             str: The placeholder name for the parameter.
         """
-        prefix = f"{sanitize_parameter_name(context)}_param_" if context else "param_"
+        base_name = f"{sanitize_parameter_name(context)}_param" if context else "param"
+        prefix = f"{base_name}_"
         while True:
             self._parameter_counter += 1
             param_name = f"{prefix}{self._parameter_counter}"
@@ -813,7 +836,10 @@ class QueryBuilder:
                 break
 
         self._parameters[param_name] = value
-        self._sync_parameter_name_counter(param_name)
+        counter = self._parameter_counter
+        prev = self._parameter_name_counters.get(base_name, 0)
+        if counter > prev:
+            self._parameter_name_counters[base_name] = counter
         return param_name
 
     def _parameterize_expression(self, expression: exp.Expr) -> exp.Expr:
@@ -974,7 +1000,7 @@ class QueryBuilder:
             A unique cache key representing the builder state and configuration
         """
         dialect_override = config.dialect if config is not None and config.dialect is not None else None
-        final_expression = self._prepare_expression_for_build(dialect=dialect_override, copy=True)
+        final_expression = self._prepare_expression_for_build(dialect=dialect_override, copy=False)
         dialect = self._build_dialect(dialect_override)
         hints = getattr(self, "_hints", None)
         settings: dict[str, Any] = {
@@ -985,7 +1011,8 @@ class QueryBuilder:
         }
         if hints:
             settings["hints"] = tuple(
-                (h.get("hint"), h.get("location"), h.get("table"), h.get("dialect")) for h in hints
+                (h.get("hint"), h.get("location"), h.get("table"), h.get("dialect"), h.get("target_accuracy"))
+                for h in hints
             )
         fingerprint = _expression_cache_fingerprint(
             final_expression,
@@ -1233,9 +1260,12 @@ class QueryBuilder:
         if not dialect or not any(node.args.get("from_") is not None for node in expression.find_all(exp.Update)):
             return
 
-        dialect_name = (
-            dialect.lower() if isinstance(dialect, str) else type(Dialect.get_or_raise(dialect)).__name__.lower()
-        )
+        if isinstance(dialect, str):
+            dialect_name = dialect.lower()
+        elif isinstance(dialect, type):
+            dialect_name = dialect.__name__.lower()
+        else:
+            dialect_name = type(dialect).__name__.lower()
         try:
             config = get_dialect_config("spanner" if dialect_name == "spangres" else dialect_name)
         except ValueError:
@@ -1265,34 +1295,40 @@ class QueryBuilder:
         register_vector_distance_generator(resolved_dialect)
         if self._folds_unquoted_to_upper(resolved_dialect):
             statement_expression = self._unquote_identifiers(statement_expression)
-        return _BuilderCacheEntry(statement_expression, resolved_dialect)
+        rendered_sql: str | None = None
+        if self._has_sql_postprocessing():
+            validate_placeholder_names(statement_expression)
+            identify = self._should_identify(resolved_dialect)
+            raw_sql = statement_expression.sql(dialect=resolved_dialect, pretty=True, identify=identify, copy=False)
+            rendered_sql = self._postprocess_built_sql(raw_sql, dialect=resolved_dialect)
+        return _BuilderCacheEntry(statement_expression, resolved_dialect, rendered_sql)
 
     def _statement_from_cache_entry(self, cache_entry: "_BuilderCacheEntry", config: "StatementConfig | None") -> "SQL":
-        statement_target: exp.Expr | str
-        if self._has_sql_postprocessing():
-            statement_target = self.build(dialect=cache_entry.dialect).sql
-        else:
-            statement_target = cache_entry.expression.copy()
-        kwargs, parameters = self._statement_parameters(self._parameters.copy())
+        rendered_sql = cache_entry.rendered_sql
+        is_shared_expr = rendered_sql is None
+        statement_target: exp.Expr | str = cache_entry.expression if rendered_sql is None else rendered_sql
 
         statement_config = config
         if statement_config is not None and statement_config.dialect != cache_entry.dialect:
             statement_config = statement_config.replace(dialect=cache_entry.dialect)
         if statement_config is None:
-            statement_config = StatementConfig(
-                parameter_config=ParameterStyleConfig(
-                    default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
-                ),
-                dialect=cache_entry.dialect,
-            )
+            statement_config = _get_default_statement_config(cache_entry.dialect)
 
-        if kwargs:
-            statement = SQL(statement_target, statement_config=statement_config)
-            statement._named_parameters.update(kwargs)
-            return statement
-        if parameters:
-            return SQL(statement_target, *parameters, statement_config=statement_config)
-        return SQL(statement_target, statement_config=statement_config)
+        statement = SQL(statement_target, statement_config=statement_config)
+        if is_shared_expr:
+            statement._raw_expression_is_shared = True
+        if self._parameters:
+            if type(self._parameters) is dict:
+                statement._named_parameters.update(self._parameters)
+            else:
+                kwargs, parameters = self._statement_parameters(self._parameters.copy())
+                if kwargs:
+                    statement._named_parameters.update(kwargs)
+                elif parameters:
+                    statement = SQL(statement_target, *parameters, statement_config=statement_config)
+                    if is_shared_expr:
+                        statement._raw_expression_is_shared = True
+        return statement
 
     def _statement_parameters(self, raw_parameters: Any) -> "tuple[dict[str, Any] | None, tuple[Any, ...] | None]":
         """Extract parameters for SQL statement creation.
@@ -1395,15 +1431,18 @@ def register_subquery_fragment(expression: exp.Expr, parameters: "Mapping[str, A
     return expression
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _BuilderCacheEntry:
-    __slots__ = ("dialect", "expression")
+    __slots__ = ("dialect", "expression", "rendered_sql")
 
-    def __init__(self, expression: exp.Expr, dialect: "DialectType | None") -> None:
+    def __init__(self, expression: exp.Expr, dialect: "DialectType | None", rendered_sql: str | None = None) -> None:
         self.expression = expression
         self.dialect = dialect
+        self.rendered_sql = rendered_sql
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _ExpressionParameterizer:
     __slots__ = ("_builder",)
@@ -1435,6 +1474,7 @@ class _ExpressionParameterizer:
         return node
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _PlaceholderReplacer:
     __slots__ = ("_param_mapping",)
@@ -1619,7 +1659,14 @@ def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: Dialect
     if not root:
         return expression
 
-    resolved_dialect = Dialect.get_or_raise(dialect)
+    if dialect is None:
+        resolved_dialect: Dialect = _BASE_SQLGLOT_DIALECT
+    elif isinstance(dialect, str):
+        resolved_dialect = _get_cached_dialect(dialect) or _BASE_SQLGLOT_DIALECT
+    elif isinstance(dialect, Dialect):
+        resolved_dialect = dialect
+    else:
+        resolved_dialect = Dialect.get_or_raise(dialect)
     unnest_requires_cross_join = isinstance(resolved_dialect, (Athena, Presto))
     scope_ref_count = root.ref_count()
 
