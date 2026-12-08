@@ -5,7 +5,7 @@ import datetime as dt
 import math
 import secrets
 import sys
-from collections.abc import Mapping, Sequence, Sized
+from collections.abc import Mapping, Sized
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -573,9 +573,7 @@ def escape_literal_percent(
     return "".join(segments)
 
 
-def collect_rows(
-    fetched_data: "Sequence[Any] | None", description: "Sequence[Any] | None"
-) -> "tuple[list[Any], list[str]]":
+def collect_rows(fetched_data: Any, description: Any) -> "tuple[list[Any], list[str]]":
     """Collect pg8000 rows and column names from DB-API 7-tuple or attribute descriptions.
 
     ``pg8000.dbapi.Cursor.fetchall()`` returns a ``tuple`` of ``list`` rows; this helper
@@ -823,7 +821,7 @@ def build_connection_config(connection_config: Mapping[str, Any] | None) -> dict
         raise ImproperConfigurationError(msg)
 
     extra_value = raw_mapping.pop("extra", None)
-    if extra_value is not None and not isinstance(extra_value, Mapping):
+    if extra_value is not None and (type(extra_value) is not dict and not isinstance(extra_value, Mapping)):
         msg = "The 'extra' field in connection_config must be a mapping."
         raise ImproperConfigurationError(msg)
 
@@ -853,7 +851,11 @@ def build_connection_config(connection_config: Mapping[str, Any] | None) -> dict
     result: dict[str, Any] = dict(parsed_dsn)
     result.update({key: value for key, value in extra_normalized.items() if key not in normalized})
     for key, value in normalized.items():
-        if key == "startup_params" and isinstance(value, Mapping) and isinstance(result.get("startup_params"), Mapping):
+        if (
+            key == "startup_params"
+            and (type(value) is dict or isinstance(value, Mapping))
+            and isinstance(result.get("startup_params"), Mapping)
+        ):
             merged_startup = dict(result["startup_params"])
             merged_startup.update(value)
             result["startup_params"] = merged_startup
@@ -921,7 +923,7 @@ def parse_pg8000_replica_shorthand(spec: str | bool | Mapping[str, Any]) -> dict
     if isinstance(spec, bool):
         msg = "pg8000 replicas require explicit endpoints or overrides."
         raise ImproperConfigurationError(msg)
-    if isinstance(spec, Mapping):
+    if type(spec) is dict or isinstance(spec, Mapping):
         return dict(spec)
     if not isinstance(spec, str):
         msg = "pg8000 replica shorthand must be a string endpoint or override mapping."
@@ -1044,7 +1046,7 @@ def is_transient_connector_error(error: BaseException) -> bool:
             default_verdict = True
 
         next_candidates = _next_connector_error_causes(current)
-        stack.extend(candidate for candidate in reversed(next_candidates) if id(candidate) not in seen)
+        stack.extend(candidate for candidate in next_candidates[::-1] if id(candidate) not in seen)
     return default_verdict
 
 
@@ -1336,26 +1338,30 @@ def _parameter_config(
     return base_config.replace(type_coercion_map=updated_type_map)
 
 
-def _materialize_tuple_rows(fetched_data: "Sequence[Any] | None") -> "list[Any]":
+def _materialize_tuple_rows(fetched_data: Any) -> "list[Any]":
     if not fetched_data:
         return []
     first_row = fetched_data[0]
     if type(first_row) is list:
         return [tuple(row) for row in fetched_data]
-    if isinstance(fetched_data, list):
+    if type(fetched_data) is list or isinstance(fetched_data, list):
         return fetched_data
     return list(fetched_data)
 
 
-def _extract_column_names(description: "Sequence[Any] | None") -> "list[str]":
+def _extract_column_names(description: Any) -> "list[str]":
     if not description:
         return []
     column_names: list[str] = []
     for col in description:
-        name = getattr(col, "name", None)
-        if name is None and isinstance(col, (tuple, list)) and col:
-            name = col[0]
-        if isinstance(name, str):
+        col_type = type(col)
+        if col_type is tuple or col_type is list:
+            name = col[0] if col else None
+        else:
+            name = getattr(col, "name", None)
+            if name is None and isinstance(col, (tuple, list)) and col:
+                name = col[0]
+        if type(name) is str:
             column_names.append(name)
         elif name is not None:
             column_names.append(str(name))

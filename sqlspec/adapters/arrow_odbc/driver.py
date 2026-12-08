@@ -816,7 +816,7 @@ def _odbc_parameters(parameters: Any, *, naive_utc_datetimes: bool = False) -> "
     """
     if parameters is None:
         return None
-    if isinstance(parameters, Mapping):
+    if type(parameters) is dict or isinstance(parameters, Mapping):
         return [_unwrap_parameter(value, naive_utc_datetimes) for value in parameters.values()]
     if isinstance(parameters, (list, tuple)):
         if not parameters:

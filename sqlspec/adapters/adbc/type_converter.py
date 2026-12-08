@@ -5,7 +5,9 @@ type conversion for different database backends (PostgreSQL, SQLite, DuckDB,
 MySQL, BigQuery, Snowflake).
 """
 
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.serializers._json import to_json
 
@@ -25,6 +27,8 @@ _JSON_DICT_DIALECTS: Final[frozenset[str]] = frozenset({
 })
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class ADBCOutputConverter:
     """ADBC-specific parameter conversion with dialect awareness."""
 

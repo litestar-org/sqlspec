@@ -5,8 +5,10 @@ data types to PyArrow types (``mssql_type_to_arrow``) and converting Python
 runtime values for mssql-python driver operations (``MssqlPythonTypeConverter``).
 """
 
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from uuid import UUID
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.module_loader import ensure_pyarrow, import_optional
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -51,6 +53,8 @@ _MSSQL_ARROW_TYPE_SPECS: Final[dict[str, tuple[str, tuple[Any, ...], dict[str, A
 }
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class MssqlPythonTypeConverter:
     """Utility converter for explicit mssql-python value coercion.
 

@@ -3,8 +3,10 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, final
 from urllib.parse import parse_qsl, unquote, urlsplit
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.databricks.type_converter import DatabricksOutputConverter
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
@@ -223,7 +225,7 @@ def resolve_paramstyle(connection_config: Mapping[str, Any] | None) -> Literal["
             raw = _extract_dsn_query_param(dsn, "paramstyle")
     if raw is None:
         extra = connection_config.get("extra")
-        if isinstance(extra, Mapping):
+        if type(extra) is dict or isinstance(extra, Mapping):
             raw = extra.get("paramstyle")
     if raw is None:
         return "qmark"
@@ -254,7 +256,7 @@ def has_explicit_paramstyle(connection_config: Mapping[str, Any] | None) -> bool
     if isinstance(dsn, str) and dsn.strip() and _extract_dsn_query_param(dsn, "paramstyle") is not None:
         return True
     extra = connection_config.get("extra")
-    return isinstance(extra, Mapping) and extra.get("paramstyle") is not None
+    return (type(extra) is dict or isinstance(extra, Mapping)) and extra.get("paramstyle") is not None
 
 
 def extract_session_query_tags(source: Mapping[str, Any] | None, *, base_tags: Any = None) -> dict[str, str]:
@@ -268,10 +270,10 @@ def extract_session_query_tags(source: Mapping[str, Any] | None, *, base_tags: A
         Merged dictionary of string query tag keys and values.
     """
     tags = _parse_query_tags_value(base_tags)
-    if not isinstance(source, Mapping):
+    if type(source) is not dict and not isinstance(source, Mapping):
         return tags
     session_cfg = source.get("session_configuration")
-    if isinstance(session_cfg, Mapping):
+    if type(session_cfg) is dict or isinstance(session_cfg, Mapping):
         for cfg_key, cfg_value in session_cfg.items():
             if str(cfg_key).upper() == "QUERY_TAGS":
                 tags.update(_parse_query_tags_value(cfg_value))
@@ -361,7 +363,7 @@ def normalize_connection_params(
                 params.setdefault(key, value)
     extra = params.pop("extra", None)
     if extra is not None:
-        if not isinstance(extra, Mapping):
+        if type(extra) is not dict and not isinstance(extra, Mapping):
             msg = "Databricks extra must be a mapping"
             raise ImproperConfigurationError(msg)
         for key, value in extra.items():
@@ -436,16 +438,18 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
     result.update(overrides)
     _clear_shadowed_auth_keys(result, overrides, shadowed)
     extra = result.get("extra")
-    if isinstance(extra, Mapping) and "extra" not in overrides:
+    if (type(extra) is dict or isinstance(extra, Mapping)) and "extra" not in overrides:
         result["extra"] = {key: value for key, value in extra.items() if key not in shadowed}
     for mapping_key in ("session_configuration", "query_tags"):
         if mapping_key in overrides:
             override_value = overrides[mapping_key]
             if override_value is None:
                 result.pop(mapping_key, None)
-            elif isinstance(override_value, Mapping):
+            elif type(override_value) is dict or isinstance(override_value, Mapping):
                 base_value = base_config.get(mapping_key)
-                merged_mapping = dict(base_value) if isinstance(base_value, Mapping) else {}
+                merged_mapping = (
+                    dict(base_value) if (type(base_value) is dict or isinstance(base_value, Mapping)) else {}
+                )
                 merged_mapping.update(override_value)
                 result[mapping_key] = merged_mapping
             else:
@@ -492,7 +496,7 @@ def create_mapped_exception(error: BaseException, *, logger: Any = None) -> SQLS
     """
     class_names = {cls.__name__ for cls in type(error).__mro__}
     raw_context = getattr(error, "context", None)
-    context: Mapping[str, Any] = raw_context if isinstance(raw_context, Mapping) else {}
+    context: Mapping[str, Any] = raw_context if (type(raw_context) is dict or isinstance(raw_context, Mapping)) else {}
     sqlstate = _extract_sqlstate(error, context)
     error_class = _extract_error_class(error, context)
     http_status = _extract_http_status(error, context)
@@ -893,7 +897,7 @@ def collect_rows(
     raw_names = tuple(descriptor_column_name(column) for column in description) if description else ()
     tuple_rows: list[tuple[Any, ...]] = []
     for row in rows:
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             tuple_rows.append(_extract_mapping_tuple(row, raw_names, names))
         elif isinstance(row, (tuple, list)) or (
             isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray))
@@ -902,7 +906,9 @@ def collect_rows(
         elif callable(as_dict := getattr(row, "asDict", None)):
             row_dict: Any = as_dict()
             tuple_rows.append(
-                _extract_mapping_tuple(row_dict, raw_names, names) if isinstance(row_dict, Mapping) else tuple(row_dict)
+                _extract_mapping_tuple(row_dict, raw_names, names)
+                if (type(row_dict) is dict or isinstance(row_dict, Mapping))
+                else tuple(row_dict)
             )
         elif (
             raw_names
@@ -958,7 +964,7 @@ def normalize_execute_parameters(parameters: Any) -> Any:
     """
     if parameters is None or (isinstance(parameters, (list, tuple, dict)) and not parameters):
         return None
-    if isinstance(parameters, Mapping) and not parameters:
+    if (type(parameters) is dict or isinstance(parameters, Mapping)) and not parameters:
         return None
     if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)) and not parameters:
         return None
@@ -1076,6 +1082,8 @@ def build_empty_arrow_table_from_description(
     return pa.Table.from_batches([], schema=pa.schema(fields))
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _DatabricksM2MCredentialsProvider:
     """Callable OAuth M2M credentials provider backed by ``databricks.sdk.core``."""
 
@@ -1118,7 +1126,7 @@ def _parse_bool_query_value(key: str, value: str, *, label: str = "Databricks DS
 
 
 def _parse_query_tags_value(raw: Any) -> dict[str, str]:
-    if isinstance(raw, Mapping):
+    if type(raw) is dict or isinstance(raw, Mapping):
         return {str(key): str(value) for key, value in raw.items()}
     if isinstance(raw, str):
         tags: dict[str, str] = {}
@@ -1191,13 +1199,13 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
 def _normalize_mappings(params: dict[str, Any]) -> None:
     if "session_configuration" in params:
         raw_session = params["session_configuration"]
-        if not isinstance(raw_session, Mapping):
+        if type(raw_session) is not dict and not isinstance(raw_session, Mapping):
             msg = "Databricks session_configuration must be a mapping"
             raise ImproperConfigurationError(msg)
         params["session_configuration"] = dict(raw_session)
     if "query_tags" in params:
         raw_tags = params["query_tags"]
-        if not isinstance(raw_tags, Mapping):
+        if type(raw_tags) is not dict and not isinstance(raw_tags, Mapping):
             msg = "Databricks query_tags must be a mapping"
             raise ImproperConfigurationError(msg)
         params["query_tags"] = {str(key): str(value) for key, value in raw_tags.items()}

@@ -8,9 +8,10 @@ from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import urlsplit
 
+from mypy_extensions import mypyc_attr
 from sqlglot import Dialect, exp, parse
 from sqlglot.errors import ParseError
 
@@ -1219,6 +1220,8 @@ def _identity(value: Any) -> Any:
     return value
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _DuckDBStreamSource:
     """Native DuckDB chunk source backed by an Arrow record batch reader."""
 

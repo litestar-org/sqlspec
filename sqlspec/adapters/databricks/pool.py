@@ -9,7 +9,9 @@ import time
 import weakref
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.databricks.core import create_mapped_exception, is_databricks_error, normalize_connection_params
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, MissingDependencyError
@@ -22,6 +24,8 @@ if TYPE_CHECKING:
 __all__ = ("DatabricksConnectionPool",)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DatabricksConnectionPool:
     """Own bounded exclusive sessions and reuse healthy handles between leases."""
 
@@ -461,6 +465,8 @@ class DatabricksConnectionPool:
                 entry.connection.close()
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _PoolEntry:
     """Per-connection pool entry tracking handle lifetime and explicit closed state."""
 
@@ -473,6 +479,8 @@ class _PoolEntry:
         self.closed = False
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _LeaseState:
     """Re-entrant lease owned by one asyncio task or, outside a task, one thread."""
 
@@ -498,7 +506,7 @@ def _resolve_ignore_transactions(connection_parameters: Mapping[str, Any]) -> bo
         raw = connection_parameters.get("ignore_transactions")
         if raw is None:
             extra = connection_parameters.get("extra")
-            if isinstance(extra, Mapping):
+            if type(extra) is dict or isinstance(extra, Mapping):
                 raw = extra.get("ignore_transactions")
         return True if raw is None else bool(raw)
     return bool(normalized.get("ignore_transactions", True))

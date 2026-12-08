@@ -1,7 +1,9 @@
 """Prometheus statement observer implementation."""
 
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Final, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.observability._common import resolve_db_system
 from sqlspec.observability._config import ObservabilityConfig, StatementObserver
@@ -26,8 +28,11 @@ _ALLOWED_LABEL_NAMES = frozenset({
     "transaction_state",
 })
 _MAX_CACHED_LABEL_SETS = 1024
+_DEFAULT_LABEL_NAMES: Final[tuple[str, str]] = ("db_system", "operation")
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class PrometheusStatementObserver:
     """Statement observer that records Prometheus metrics."""
 
@@ -49,7 +54,7 @@ class PrometheusStatementObserver:
             msg = f"High-cardinality Prometheus label names are not allowed: {disallowed_names}"
             raise ValueError(msg)
         self._label_names = resolved_labels
-        self._children: dict[tuple[str, ...], tuple[Any, Any]] = {}
+        self._children: dict[tuple[str, ...], tuple[Any, Any, Any]] = {}
         self._row_children: dict[tuple[str, ...], Any] = {}
         self._counters = Counter(
             "query_total",
@@ -85,23 +90,34 @@ class PrometheusStatementObserver:
         label_values = self._label_values(event)
         children = self._children.get(label_values)
         if children is None:
-            children = (self._counters.labels(*label_values), self._duration.labels(*label_values))
+            children = (
+                self._counters.labels(*label_values),
+                self._duration.labels(*label_values),
+                self._rows.labels(*label_values) if event.rows_affected is not None else None,
+            )
             if len(self._children) < _MAX_CACHED_LABEL_SETS:
                 self._children[label_values] = children
         children[0].inc()
-        children[1].observe(max(event.duration_s, 0.0))
+        duration = event.duration_s
+        children[1].observe(max(0.0, duration))
         if event.rows_affected is not None:
-            rows = self._row_children.get(label_values)
+            rows = children[2]
             if rows is None:
                 rows = self._rows.labels(*label_values)
-                if len(self._row_children) < _MAX_CACHED_LABEL_SETS:
-                    self._row_children[label_values] = rows
+                if label_values in self._children:
+                    self._children[label_values] = (children[0], children[1], rows)
             rows.observe(float(event.rows_affected))
 
     def _label_values(self, event: StatementEvent) -> tuple[str, ...]:
+        label_names = self._label_names
+        if label_names == _DEFAULT_LABEL_NAMES:
+            db_system = event.db_system
+            if db_system is None:
+                db_system = resolve_db_system(event.adapter)
+            return (db_system, event.operation or "EXECUTE")
         values: list[str] = []
         payload: dict[str, Any] | None = None
-        for name in self._label_names:
+        for name in label_names:
             match name:
                 case "db_system":
                     db_system = event.db_system

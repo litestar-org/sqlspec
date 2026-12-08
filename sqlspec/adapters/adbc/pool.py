@@ -5,7 +5,9 @@ import math
 import os
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.adbc._typing import AdbcNativeError
 from sqlspec.adapters.adbc.core import create_mapped_exception
@@ -19,6 +21,8 @@ if TYPE_CHECKING:
 __all__ = ("AdbcConnectionPool",)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class AdbcConnectionPool:
     """Own one original seed and bounded exclusive native clone leases.
 

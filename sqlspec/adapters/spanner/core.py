@@ -6,9 +6,10 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from functools import partial
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, final
 
 import sqlglot
+from mypy_extensions import mypyc_attr
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
@@ -609,6 +610,8 @@ def resolve_transaction_completion(transaction: Any, *, failed: bool) -> "Litera
     return "skip"
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _SpannerSyncTransactionWork:
     """Run a unit of work for the sync Spanner transaction runner."""
 
@@ -630,6 +633,8 @@ class _SpannerSyncTransactionWork:
             raise
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _SpannerAsyncTransactionWork:
     """Run a unit of work for the async Spanner transaction runner."""
 
@@ -1139,7 +1144,7 @@ def _json_param_type() -> Any:
 
 def _extract_spanner_json_codecs(config: Any) -> "tuple[Callable[[Any], str], Callable[[str], Any]]":
     driver_features = getattr(config, "driver_features", None)
-    features = driver_features if isinstance(driver_features, Mapping) else {}
+    features = driver_features if (type(driver_features) is dict or isinstance(driver_features, Mapping)) else {}
     serializer = features.get("json_serializer")
     deserializer = features.get("json_deserializer")
     return (
@@ -1184,6 +1189,8 @@ def _adk_config(config: Any) -> "dict[str, Any]":
     return adk_config
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _SpannerSyncUpdateJob:
     """Callable transaction work item for Spanner sync single DML updates."""
 
@@ -1199,6 +1206,8 @@ class _SpannerSyncUpdateJob:
         return int(writer.execute_update(self._sql, params=self._params, param_types=self._types))
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _SpannerAsyncUpdateJob:
     """Callable async transaction work item for Spanner async single DML updates."""
 

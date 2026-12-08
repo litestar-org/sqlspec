@@ -53,7 +53,7 @@ def prepare_teradata_parameters(parameters: Any, *, is_many: bool = False) -> An
     """Prepare native positional parameters without losing Decimal precision."""
     if is_many:
         return [prepare_teradata_parameters(row) for row in parameters or ()]
-    if isinstance(parameters, Mapping):
+    if type(parameters) is dict or isinstance(parameters, Mapping):
         return {k: _prepare(v) for k, v in parameters.items()}
     return tuple(_prepare(v) for v in parameters or ())
 

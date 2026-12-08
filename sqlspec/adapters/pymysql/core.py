@@ -390,7 +390,7 @@ def is_transient_connector_error(error: BaseException) -> bool:
             default_verdict = True
 
         next_candidates = _next_connector_error_causes(current)
-        stack.extend(candidate for candidate in reversed(next_candidates) if id(candidate) not in seen)
+        stack.extend(candidate for candidate in next_candidates[::-1] if id(candidate) not in seen)
     return default_verdict
 
 
@@ -867,7 +867,7 @@ def parse_mysql_replica_shorthand(spec: str | bool | Mapping[str, Any]) -> dict[
     if isinstance(spec, bool):
         msg = "MySQL replicas require explicit endpoints or overrides"
         raise ImproperConfigurationError(msg)
-    if isinstance(spec, Mapping):
+    if type(spec) is dict or isinstance(spec, Mapping):
         return dict(spec)
     endpoint = spec if "://" in spec else "mysql://" + spec
     if not endpoint.startswith(("mysql://", "mariadb://")):

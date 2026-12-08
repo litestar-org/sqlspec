@@ -150,7 +150,9 @@ class OracleSyncClientContextStrategy:
         _validate_oracle_identifier(attribute, "attribute")
         self._tenant_attribute = attribute
         self._variable_keys = _validate_variable_keys(variable_keys)
-        self.source_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+        self.source_hook = (
+            OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
+        )
 
     def checkout(self, connection: Any, payload: TenantContextPayload) -> TenantLeaseState:
         """Attach tenant attributes and apply the captured session hook."""
@@ -186,7 +188,9 @@ class OracleAsyncClientContextStrategy:
         _validate_oracle_identifier(attribute, "attribute")
         self._tenant_attribute = attribute
         self._variable_keys = _validate_variable_keys(variable_keys)
-        self.source_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+        self.source_hook = (
+            OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
+        )
 
     async def checkout(self, connection: Any, payload: TenantContextPayload) -> TenantLeaseState:
         """Attach tenant attributes and apply the captured session hook."""
@@ -240,7 +244,9 @@ class OracleSyncEndUserSecurityStrategy:
         self._database_access_token = database_access_token
         self._identity_provider = identity_provider
         self._variable_keys = _validate_variable_keys(variable_keys)
-        self.source_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+        self.source_hook = (
+            OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
+        )
 
     def checkout(self, connection: Any, payload: TenantContextPayload) -> TenantLeaseState:
         """Attach a security context without a SQL cursor or thread-local secrets."""
@@ -293,7 +299,9 @@ class OracleAsyncEndUserSecurityStrategy:
         self._database_access_token = database_access_token
         self._identity_provider = identity_provider
         self._variable_keys = _validate_variable_keys(variable_keys)
-        self.source_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+        self.source_hook = (
+            OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
+        )
 
     async def checkout(self, connection: Any, payload: TenantContextPayload) -> TenantLeaseState:
         """Attach a security context without a SQL cursor or thread-local secrets."""
@@ -333,7 +341,11 @@ def compose_tenant_session_hook(
     Raises:
         ImproperConfigurationError: An existing client identifier conflicts.
     """
-    source = OracleSessionContextConfig(**existing) if isinstance(existing, Mapping) else existing
+    source = (
+        OracleSessionContextConfig(**existing)
+        if (type(existing) is dict or isinstance(existing, Mapping))
+        else existing
+    )
     if source is None:
         source = OracleSessionContextConfig()
     if source.client_identifier not in (None, tenant_client_identifier):
@@ -380,7 +392,9 @@ class OracleSyncIdentifierStrategy:
     def __init__(
         self, hook: OracleSessionContextConfig | Mapping[str, Any] | None = None, *, variable_keys: Sequence[str] = ()
     ) -> None:
-        self.source_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+        self.source_hook = (
+            OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
+        )
         self._hook = compose_tenant_session_hook(self.source_hook)
         self._variable_keys = _validate_variable_keys(variable_keys)
 
@@ -431,7 +445,9 @@ class OracleAsyncIdentifierStrategy:
     def __init__(
         self, hook: OracleSessionContextConfig | Mapping[str, Any] | None = None, *, variable_keys: Sequence[str] = ()
     ) -> None:
-        self.source_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+        self.source_hook = (
+            OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
+        )
         self._hook = compose_tenant_session_hook(self.source_hook)
         self._variable_keys = _validate_variable_keys(variable_keys)
 
@@ -515,7 +531,7 @@ class OracleAsyncIdentifierStrategy:
 
 def validate_oracle_tenant_hook(strategy: Any, hook: OracleSessionContextConfig | Mapping[str, Any] | None) -> None:
     """Reject a hook that a tenant strategy would silently bypass."""
-    normalized_hook = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+    normalized_hook = OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
     if (
         strategy is not None
         and normalized_hook is not None
@@ -527,7 +543,7 @@ def validate_oracle_tenant_hook(strategy: Any, hook: OracleSessionContextConfig 
 
 def bind_oracle_tenant_hook(strategy: Any, hook: OracleSessionContextConfig | Mapping[str, Any] | None) -> Any:
     """Attach hooks to hookless built-ins while preserving every strategy option."""
-    normalized = OracleSessionContextConfig(**hook) if isinstance(hook, Mapping) else hook
+    normalized = OracleSessionContextConfig(**hook) if (type(hook) is dict or isinstance(hook, Mapping)) else hook
     if strategy is None or normalized is None:
         return strategy
     if getattr(strategy, "source_hook", None) is not None:

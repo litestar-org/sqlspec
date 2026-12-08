@@ -408,7 +408,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
         handler = self.handle_database_exceptions()
         row = self._run_with_exception_handler(handler, self._fetch_single_row, "SELECT pg_current_wal_lsn()::text")
         self._check_pending_exception(handler)
-        value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
+        value = next(iter(row.values())) if (type(row) is dict or isinstance(row, Mapping)) else row[0] if row else None
         if value is None:
             msg = "PostgreSQL returned no current WAL location"
             raise SQLSpecError(msg)
@@ -427,7 +427,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
             (lsn,),
         )
         self._check_pending_exception(handler)
-        value = next(iter(row.values())) if isinstance(row, Mapping) else row[0] if row else None
+        value = next(iter(row.values())) if (type(row) is dict or isinstance(row, Mapping)) else row[0] if row else None
         return bool(value)
 
     def handle_database_exceptions(self) -> "Pg8000ExceptionHandler":

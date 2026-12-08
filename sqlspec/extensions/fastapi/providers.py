@@ -502,17 +502,25 @@ def _set_provider_metadata(
 
 def _aggregate_filter_provider(**kwargs: Any) -> list[FilterTypes]:
     filters: list[FilterTypes] = []
+    append = filters.append
     for filter_value in kwargs.values():
         if filter_value is None:
             continue
-        if isinstance(filter_value, list):
+        value_type = type(filter_value)
+        if value_type is list or isinstance(filter_value, list):
             filters.extend(filter_value)
+        elif value_type is SearchFilter:
+            if filter_value.value is not None:
+                append(filter_value)
+        elif value_type is OrderByFilter:
+            if filter_value.field_name is not None:
+                append(filter_value)
         elif (isinstance(filter_value, SearchFilter) and filter_value.value is None) or (
             isinstance(filter_value, OrderByFilter) and filter_value.field_name is None
         ):
             continue
         else:
-            filters.append(filter_value)
+            append(filter_value)
     return filters
 
 

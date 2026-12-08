@@ -863,7 +863,7 @@ def build_inventory(root: Path | None = None) -> dict[str, Any]:
             "modules": adapter_drivers,
             "status": "compiled",
             "classification": "compile_now",
-            "reason": "All 25 adapter driver shells compile directly with single inheritance, allow_interpreted_subclasses=True, and direct submodule imports.",
+            "reason": "All 27 adapter driver shells compile directly with single inheritance, allow_interpreted_subclasses=True, and direct submodule imports.",
         },
         "adapter_pool_runtimes": {
             "count": len(adapter_pools),

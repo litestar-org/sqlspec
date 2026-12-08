@@ -4,7 +4,7 @@ import datetime as dt
 import re
 import secrets
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import urlsplit, urlunsplit
 
 from mypy_extensions import mypyc_attr
@@ -240,7 +240,7 @@ def build_connection_config(config: "Mapping[str, Any] | None") -> "dict[str, An
     """Prepare CockroachDB AsyncPG connection config, extracting multi-region server settings."""
     normalized: dict[str, Any] = dict(normalize_connection_config(config))
     extra = normalized.pop("extra", None)
-    if isinstance(extra, Mapping):
+    if type(extra) is dict or isinstance(extra, Mapping):
         for key, value in extra.items():
             if value is not None:
                 normalized.setdefault(key, value)
@@ -650,6 +650,7 @@ def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
     }
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonEncoder:
     __slots__ = ("_encoder",)
@@ -661,6 +662,7 @@ class _JsonEncoder:
         return _encode_json_payload(value, self._encoder)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonDecoder:
     __slots__ = ("_decoder",)
@@ -672,6 +674,7 @@ class _JsonDecoder:
         return _decode_json_payload(value, self._decoder)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonbEncoder:
     __slots__ = ("_encoder",)
@@ -683,6 +686,7 @@ class _JsonbEncoder:
         return _encode_jsonb_payload(value, self._encoder)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonbDecoder:
     __slots__ = ("_decoder",)

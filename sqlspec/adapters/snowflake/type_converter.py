@@ -1,7 +1,9 @@
 """Snowflake scalar and semi-structured output conversion."""
 
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Any, Final, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.serializers._json import from_json
 
@@ -10,6 +12,8 @@ SNOWFLAKE_VARIANT_TYPE_CODES: Final[frozenset[int]] = frozenset({5, 9, 10})
 __all__ = ("SNOWFLAKE_VARIANT_TYPE_CODES", "SnowflakeOutputConverter")
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SnowflakeOutputConverter:
     """Decode Snowflake semi-structured values while preserving native scalars."""
 

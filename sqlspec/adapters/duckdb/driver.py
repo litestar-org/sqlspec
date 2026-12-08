@@ -40,7 +40,7 @@ from sqlspec.core.result._base import DMLResult, build_arrow_result_from_reader,
 from sqlspec.core.statement import SQL, StatementConfig
 from sqlspec.driver._common import cache_hit_hooks_unchanged, validate_load_from_storage_kwargs
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
-from sqlspec.driver._stream import SyncRowStream
+from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError, with_cause
 from sqlspec.storage._utils import import_pyarrow
@@ -1125,7 +1125,7 @@ class _DuckDBFetchManyReader:
         if not rows:
             self.close()
             raise StopIteration
-        dict_rows = [dict(zip(self._column_names, row, strict=False)) for row in rows]
+        dict_rows = rows_to_dicts(rows, self._column_names) if self._column_names else [{} for _ in rows]
         return _DuckDBFetchManyBatch(dict_rows)
 
     def close(self) -> None:

@@ -678,6 +678,124 @@ def _train_parameter_parsing() -> None:
         validate_parameter_alignment(qmark_profile, many_tuples, is_many=True)
 
 
+def _train_splitters_hashing_storage_and_schemas() -> None:
+    """Exercise dual-mode scanners, AST hashing, DDL/MERGE builders, storage paths, and schema serializers."""
+    import msgspec
+    import sqlglot
+
+    from sqlspec import sql
+    from sqlspec.adapters.pg8000.core import collect_rows as pg8000_collect_rows
+    from sqlspec.core.hashing import hash_expression, hash_parameters
+    from sqlspec.core.splitter import _get_cached_splitter, contains_statement_terminator
+    from sqlspec.core.sqlcommenter import generate_comment
+    from sqlspec.driver._stream import rows_to_dicts
+    from sqlspec.loader import SQLFileLoader
+    from sqlspec.storage._paths import glob_to_regex, resolve_storage_path
+    from sqlspec.storage._staging_sql import build_stage_merge_sql
+    from sqlspec.storage.registry import StorageRegistry
+    from sqlspec.utils.schema import to_schema
+    from sqlspec.utils.serializers._json import to_jsonl
+    from sqlspec.utils.serializers._schema import serialize_collection
+    from sqlspec.utils.text import slugify, snake_case, split_qualified_identifier
+
+    scripts = (
+        ("generic", "SELECT 1; -- comment\nSELECT 'a;b' FROM t; /* block */ DELETE FROM t WHERE id = 1;"),
+        ("postgres", "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql; SELECT f();"),
+        ("oracle", "SELECT Q'[a;b]' FROM dual; BEGIN NULL; END;\n/"),
+        ("tsql", "SELECT [a;b] FROM [dbo].[t]\nGO\nSELECT 2;"),
+        ("mysql", "SELECT 'it\\'s;ok' # hash\nFROM `t`; SELECT 2;"),
+        ("snowflake", "BEGIN IF (1 = 1) THEN RETURN 1; END IF; END; SELECT 2;"),
+        ("sqlite", "SELECT 1; SELECT 2;"),
+    )
+    splitters = [(_get_cached_splitter(d, strip_trailing_terminator=False), script) for d, script in scripts]
+    for _ in range(400):
+        for splitter, script in splitters:
+            splitter._do_split(script)
+            contains_statement_terminator("SELECT id, name FROM users WHERE active = 1")
+
+    ast_expr = sqlglot.parse_one(
+        "SELECT u.id, u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id "
+        "WHERE u.active = :active GROUP BY u.id, u.name ORDER BY u.id DESC NULLS LAST LIMIT 20"
+    )
+    params = {"active": True, "min_id": 10, "region": "us", "score": 4.5, "tag": None}
+    attrs = {"controller": "users", "action": "index", "framework": "litestar", "route": "/users"}
+    for _ in range(1000):
+        hash_expression(ast_expr)
+        hash_parameters(named_parameters=params)
+        generate_comment(attrs)
+
+    select_b = sql.select("id", "name").from_("users").where_eq("active", True).limit(10)
+    insert_b = sql.insert("users").columns("id", "name").values(1, "alice")
+    update_b = sql.update("users").set("name", "bob").where_eq("id", 1)
+    ddl_b = (
+        sql
+        .create_table("events", dialect="postgres")
+        .column("id", "BIGINT", primary_key=True)
+        .column("user_id", "INTEGER", not_null=True)
+        .column("payload", "TEXT")
+        .column("created_at", "TIMESTAMP")
+    )
+    for _ in range(300):
+        select_b.to_statement()
+        insert_b.to_statement()
+        update_b.to_statement()
+        ddl_b.to_statement()
+
+    loader_script = (
+        "-- fragment: active_filter\nactive = TRUE\n\n"
+        "-- name: list_users\n-- dialect: postgres\n-- slot: extra = 1 = 1\n"
+        "SELECT id, name FROM users WHERE /* include: active_filter */ AND /* slot: extra */;\n\n"
+        "-- name: get-user-by-id\nSELECT id, name FROM users WHERE id = :user_id;\n"
+    )
+    for _ in range(300):
+        SQLFileLoader._parse_statements(loader_script, "pgo_train.sql")
+
+    class _PlainUser(msgspec.Struct):
+        id: int
+        name: str
+        active: bool
+        score: float
+
+    class _CamelUser(msgspec.Struct, rename="camel"):
+        user_id: int
+        display_name: str
+
+    plain_dicts = [{"id": i, "name": f"u{i}", "active": True, "score": 1.5} for i in range(50)]
+    camel_dicts = [{"user_id": i, "display_name": f"u{i}"} for i in range(50)]
+    struct_rows = [_PlainUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
+    for _ in range(300):
+        to_schema(plain_dicts, schema_type=_PlainUser)
+        to_schema(camel_dicts, schema_type=_CamelUser)
+        dumped = serialize_collection(struct_rows)
+        to_jsonl(dumped)
+
+    camel_samples = ("getHTTPResponseCode", "user2FAEnabled", "already_snake_case", "foo-bar.baz@qux")
+    for _ in range(1000):
+        snake_case.cache_clear()
+        for sample in camel_samples:
+            snake_case(sample)
+        slugify("Hello World Example 2026")
+        slugify("get-user-by-id", separator="_")
+        split_qualified_identifier("catalog.schema.table_name")
+        split_qualified_identifier('"my.schema"."my""table"')
+
+    registry = StorageRegistry()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        registry.register_alias("pgo_local", f"file://{tmp_dir}")
+        for _ in range(1000):
+            registry.get("pgo_local")
+            resolve_storage_path("file:///tmp/data/batch_001.jsonl")
+            glob_to_regex("warehouse/*/2026/*.parquet")
+            build_stage_merge_sql("postgres", "target_tbl", "stage_tbl", ("id", "name", "score"), conflict_keys=("id",))
+
+    desc_5 = (("id",), ("name",), ("active",), ("score",), ("tag",))
+    tuple_rows = [(i, "alice", True, 1.5, "ok") for i in range(50)]
+    cols_5 = ["id", "name", "active", "score", "tag"]
+    for _ in range(500):
+        pg8000_collect_rows(tuple_rows, desc_5)
+        rows_to_dicts(tuple_rows, cols_5)
+
+
 def _missing_optional_sdk(exc: ImportError) -> str | None:
     """Return the missing module name when an import failed because an optional SDK is absent.
 
@@ -722,6 +840,7 @@ def main(argv: "Sequence[str] | None" = None) -> None:
         ("duckdb_sync", _train_duckdb_sync),
         ("aiosqlite_async", _train_aiosqlite_async),
         ("routing_and_loader", _train_routing_and_loader),
+        ("splitters_hashing_storage_schemas", _train_splitters_hashing_storage_and_schemas),
         ("adbc_sqlite", _train_adbc_sqlite),
     ]
 

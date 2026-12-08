@@ -520,11 +520,25 @@ def _create_provide(provider: Callable[..., Any]) -> Provide:
 
 def _aggregate_filter_provider(**kwargs: Any) -> list[FilterTypes]:
     filters: list[FilterTypes] = []
+    append = filters.append
     for filter_value in kwargs.values():
         if filter_value is None:
             continue
-        if isinstance(filter_value, list):
+        value_type = type(filter_value)
+        if value_type is list or isinstance(filter_value, list):
             filters.extend(filter_value)
+        elif value_type is SearchFilter:
+            if filter_value.value is not None:
+                append(filter_value)
+        elif value_type is OrderByFilter:
+            if filter_value.field_name is not None:
+                append(filter_value)
+        elif value_type is BeforeAfterFilter:
+            if filter_value.before is not None or filter_value.after is not None:
+                append(filter_value)
+        elif value_type is InCollectionFilter or value_type is NotInCollectionFilter:
+            if filter_value.values is not None:
+                append(filter_value)
         elif (
             (isinstance(filter_value, SearchFilter) and filter_value.value is None)
             or (isinstance(filter_value, OrderByFilter) and filter_value.field_name is None)
@@ -537,7 +551,7 @@ def _aggregate_filter_provider(**kwargs: Any) -> list[FilterTypes]:
         ):
             continue
         else:
-            filters.append(filter_value)
+            append(filter_value)
     return filters
 
 
