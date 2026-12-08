@@ -680,11 +680,11 @@ def _train_parameter_parsing() -> None:
 
 def _train_splitters_hashing_storage_and_schemas() -> None:
     """Exercise dual-mode scanners, AST hashing, DDL/MERGE builders, storage paths, and schema serializers."""
-    import msgspec
+    from dataclasses import dataclass
+
     import sqlglot
 
     from sqlspec import sql
-    from sqlspec.adapters.pg8000.core import collect_rows as pg8000_collect_rows
     from sqlspec.core.hashing import hash_expression, hash_parameters
     from sqlspec.core.splitter import _get_cached_splitter, contains_statement_terminator
     from sqlspec.core.sqlcommenter import generate_comment
@@ -693,10 +693,14 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
     from sqlspec.storage._paths import glob_to_regex, resolve_storage_path
     from sqlspec.storage._staging_sql import build_stage_merge_sql
     from sqlspec.storage.registry import StorageRegistry
+    from sqlspec.utils.module_loader import import_optional, import_optional_attr
     from sqlspec.utils.schema import to_schema
     from sqlspec.utils.serializers._json import to_jsonl
     from sqlspec.utils.serializers._schema import serialize_collection
     from sqlspec.utils.text import slugify, snake_case, split_qualified_identifier
+
+    msgspec_mod = import_optional("msgspec")
+    pg8000_collect_rows = import_optional_attr("sqlspec.adapters.pg8000.core", "collect_rows")
 
     scripts = (
         ("generic", "SELECT 1; -- comment\nSELECT 'a;b' FROM t; /* block */ DELETE FROM t WHERE id = 1;"),
@@ -750,24 +754,40 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
     for _ in range(300):
         SQLFileLoader._parse_statements(loader_script, "pgo_train.sql")
 
-    class _PlainUser(msgspec.Struct):
-        id: int
-        name: str
-        active: bool
-        score: float
-
-    class _CamelUser(msgspec.Struct, rename="camel"):
-        user_id: int
-        display_name: str
-
     plain_dicts = [{"id": i, "name": f"u{i}", "active": True, "score": 1.5} for i in range(50)]
-    camel_dicts = [{"user_id": i, "display_name": f"u{i}"} for i in range(50)]
-    struct_rows = [_PlainUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
-    for _ in range(300):
-        to_schema(plain_dicts, schema_type=_PlainUser)
-        to_schema(camel_dicts, schema_type=_CamelUser)
-        dumped = serialize_collection(struct_rows)
-        to_jsonl(dumped)
+    if msgspec_mod is not None:
+
+        class _PlainUser(msgspec_mod.Struct):
+            id: int
+            name: str
+            active: bool
+            score: float
+
+        class _CamelUser(msgspec_mod.Struct, rename="camel"):
+            user_id: int
+            display_name: str
+
+        camel_dicts = [{"user_id": i, "display_name": f"u{i}"} for i in range(50)]
+        struct_rows = [_PlainUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
+        for _ in range(300):
+            to_schema(plain_dicts, schema_type=_PlainUser)
+            to_schema(camel_dicts, schema_type=_CamelUser)
+            dumped = serialize_collection(struct_rows)
+            to_jsonl(dumped)
+    else:
+
+        @dataclass(slots=True)
+        class _DataclassUser:
+            id: int
+            name: str
+            active: bool
+            score: float
+
+        dc_rows = [_DataclassUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
+        for _ in range(300):
+            to_schema(plain_dicts, schema_type=_DataclassUser)
+            dumped = serialize_collection(dc_rows)
+            to_jsonl(dumped)
 
     camel_samples = ("getHTTPResponseCode", "user2FAEnabled", "already_snake_case", "foo-bar.baz@qux")
     for _ in range(1000):
@@ -792,7 +812,8 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
     tuple_rows = [(i, "alice", True, 1.5, "ok") for i in range(50)]
     cols_5 = ["id", "name", "active", "score", "tag"]
     for _ in range(500):
-        pg8000_collect_rows(tuple_rows, desc_5)
+        if pg8000_collect_rows is not None:
+            pg8000_collect_rows(tuple_rows, desc_5)
         rows_to_dicts(tuple_rows, cols_5)
 
 
