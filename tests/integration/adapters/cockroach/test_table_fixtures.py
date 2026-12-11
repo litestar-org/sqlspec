@@ -6,11 +6,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from sqlspec.utils.fixtures import export_table_fixtures_async, load_table_fixtures_async
+from sqlspec.utils.fixtures import export_table_fixtures_async, load_table_fixtures_async, load_table_fixtures_sync
 from sqlspec.utils.serializers import to_json
 
 if TYPE_CHECKING:
     from sqlspec.adapters.cockroach_asyncpg import CockroachAsyncpgConfig
+    from sqlspec.adapters.cockroach_psycopg import CockroachPsycopgAsyncConfig, CockroachPsycopgSyncConfig
 
 pytestmark = pytest.mark.xdist_group("cockroachdb")
 
@@ -29,13 +30,20 @@ DROP TABLE IF EXISTS fixture_resync_rowid;
 """
 
 
-async def test_resync_sequences_cockroach(cockroach_asyncpg_config: "CockroachAsyncpgConfig", tmp_path: Path) -> None:
+@pytest.mark.parametrize("adapter", ["asyncpg", "psycopg"])
+async def test_resync_sequences_cockroach(
+    adapter: str,
+    cockroach_asyncpg_config: "CockroachAsyncpgConfig",
+    cockroach_psycopg_async_config: "CockroachPsycopgAsyncConfig",
+    tmp_path: Path,
+) -> None:
     """Identity sequences resync, and row-id SERIAL columns without a sequence are left alone."""
+    config = cockroach_asyncpg_config if adapter == "asyncpg" else cockroach_psycopg_async_config
     rows = [{"id": row_id, "name": f"item {row_id}"} for row_id in range(1, 6)]
-    (tmp_path / "fixture_resync_identity.json").write_text(json.dumps(rows), encoding="utf-8")
-    (tmp_path / "fixture_resync_rowid.json").write_text(json.dumps(rows), encoding="utf-8")
+    (tmp_path / "fixture_resync_identity.json").write_text(to_json(rows), encoding="utf-8")
+    (tmp_path / "fixture_resync_rowid.json").write_text(to_json(rows), encoding="utf-8")
     (tmp_path / "fixture_resync_empty.json").write_text("[]", encoding="utf-8")
-    async with cockroach_asyncpg_config.provide_session() as driver:
+    async with config.provide_session() as driver:
         await driver.execute_script(SETUP_SQL)
         try:
             counts = await load_table_fixtures_async(driver, tmp_path, resync_sequences=True)
@@ -51,6 +59,27 @@ async def test_resync_sequences_cockroach(cockroach_asyncpg_config: "CockroachAs
             assert await driver.select_value("SELECT count(*) FROM fixture_resync_rowid") == 5
         finally:
             await driver.execute_script(TEARDOWN_SQL)
+
+
+def test_resync_sequences_cockroach_sync(
+    cockroach_psycopg_sync_config: "CockroachPsycopgSyncConfig", tmp_path: Path
+) -> None:
+    """Sync CockroachDB psycopg fixture loads resync identity sequences with typed setval placeholders."""
+    rows = [{"id": row_id, "name": f"item {row_id}"} for row_id in range(1, 6)]
+    (tmp_path / "fixture_resync_identity.json").write_text(to_json(rows), encoding="utf-8")
+    (tmp_path / "fixture_resync_rowid.json").write_text(to_json(rows), encoding="utf-8")
+    (tmp_path / "fixture_resync_empty.json").write_text("[]", encoding="utf-8")
+    with cockroach_psycopg_sync_config.provide_session() as driver:
+        driver.execute_script(SETUP_SQL)
+        try:
+            counts = load_table_fixtures_sync(driver, tmp_path, resync_sequences=True)
+
+            assert counts == {"fixture_resync_empty": 0, "fixture_resync_identity": 5, "fixture_resync_rowid": 5}
+            assert driver.select_value("INSERT INTO fixture_resync_identity (name) VALUES ('next') RETURNING id") == 6
+            assert driver.select_value("INSERT INTO fixture_resync_empty (name) VALUES ('first') RETURNING id") == 1
+            assert driver.select_value("SELECT count(*) FROM fixture_resync_rowid") == 5
+        finally:
+            driver.execute_script(TEARDOWN_SQL)
 
 
 async def test_computed_columns_are_skipped_cockroach(

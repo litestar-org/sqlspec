@@ -1923,7 +1923,7 @@ def test_sequence_resync_statements_cross_dialect() -> None:
         "users", [col_seq], dialect_name="cockroach", family="postgres"
     )
     assert len(stmts_crdb) == 1
-    assert 'setval(:sequence_name, coalesce(max("id"), 1)' in stmts_crdb[0][0]
+    assert 'setval(CAST(:sequence_name AS text), coalesce(max("id"), 1)' in stmts_crdb[0][0]
     assert stmts_crdb[0][1] == {"sequence_name": "users_id_seq"}
 
     stmts_ora = fixture_module._sequence_resync_statements("users", [col_ident], dialect_name="oracle", family="oracle")

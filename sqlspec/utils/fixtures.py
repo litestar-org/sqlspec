@@ -2300,7 +2300,7 @@ def _sequence_resync_statements(
                 continue
             quoted_column = _quoted_identifier_sql(column.name)
             statement = (
-                f"SELECT setval(:sequence_name, coalesce(max({quoted_column}), 1), "
+                f"SELECT setval(CAST(:sequence_name AS text), coalesce(max({quoted_column}), 1), "
                 f"max({quoted_column}) IS NOT NULL) FROM {_quoted_table_name(table)}"
             )
             statements.append((statement, {"sequence_name": column.sequence_name}))
