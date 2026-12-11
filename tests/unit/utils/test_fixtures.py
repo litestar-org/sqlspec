@@ -1864,7 +1864,7 @@ def test_table_insert_statement_overriding_system_value_does_not_corrupt_conflic
         family="postgres",
         table="users",
         columns=["id", "note"],
-        conflict_keys=("id",),
+        conflict_keys=(("id",),),
         table_columns=cols,
     )
     assert isinstance(stmt, str)
@@ -3583,16 +3583,14 @@ def test_normalize_conflict_keys_rejects_invalid_shapes(raw_keys: Any, exc_type:
         fixture_module._normalize_conflict_keys(raw_keys, "conflict_keys['app_rules']")
 
 
-def _app_rule_columns(
-    *, identity_always: bool = False, is_identity: bool = False
-) -> "list[fixture_module._TableColumn]":
+def _app_rule_columns() -> "list[fixture_module._TableColumn]":
     return [
         fixture_module._TableColumn(
             name="id",
             data_type="integer",
             is_primary=True,
-            is_identity=is_identity,
-            identity_always=identity_always,
+            is_identity=False,
+            identity_always=False,
             sequence_name=None,
             is_generated=False,
         ),
@@ -3821,6 +3819,44 @@ def test_snowflake_merge_uses_parse_json_for_variant_columns() -> None:
     assert "VALUES (:id, :slug, PARSE_JSON(:payload))" in rendered
 
 
+def test_mysql_multi_key_empty_update_uses_noop_self_assignment() -> None:
+    """MySQL multi-key conflict_keys with no updatable columns preserves the matched primary key."""
+    columns = [
+        fixture_module._TableColumn("id", "int", True, False, False, None, False),
+        fixture_module._TableColumn("slug", "varchar", False, False, False, None, False),
+    ]
+    rendered = fixture_module._table_insert_statement(
+        "mysql", "mysql", "tags", ["id", "slug"], (("id",), ("slug",)), columns, excluded_updates={"slug"}
+    )
+    assert rendered == "INSERT INTO `tags` (`id`, `slug`) VALUES (:id, :slug) ON DUPLICATE KEY UPDATE `id` = `id`"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_cockroachdb_driver_with_postgres_statement_dialect_rejects_multi_key(
+    tmp_path: Path, is_async: bool
+) -> None:
+    """CockroachDB drivers declaring postgres statement dialect still reject multi-key conflict_keys."""
+    (tmp_path / "app_rules.json").write_text(
+        to_json([{"id": 1, "scope_id": 10, "rule_key": "r1", "enabled": True}]), encoding="utf-8"
+    )
+    driver = MagicMock()
+    driver.statement_config = MagicMock(dialect="postgres")
+    driver.data_dictionary = MagicMock(dialect="cockroachdb")
+    if is_async:
+        driver.execute_many = AsyncMock()
+        driver.data_dictionary.get_columns = AsyncMock(return_value=[])
+        with pytest.raises(ValueError, match="cockroachdb"):
+            await load_table_fixtures_async(
+                driver, tmp_path, conflict_keys={"app_rules": (("id",), ("scope_id", "rule_key"))}
+            )
+    else:
+        driver.data_dictionary.get_columns.return_value = []
+        with pytest.raises(ValueError, match="cockroachdb"):
+            load_table_fixtures_sync(driver, tmp_path, conflict_keys={"app_rules": (("id",), ("scope_id", "rule_key"))})
+    driver.execute_many.assert_not_called()
+
+
 def test_tsql_merge_brackets_identity_insert_and_omits_identity_from_update(tmp_path: Path) -> None:
     """SQL Server MERGE runs inside SET IDENTITY_INSERT ON/OFF and does not update identity columns."""
     (tmp_path / "app_rules.json").write_text(
@@ -3942,100 +3978,112 @@ def test_multi_key_conflict_keys_live_sync_scenarios(tmp_path: Path, backend: st
         else DuckDBConfig(connection_config={"database": ":memory:"})
     )
     conflict_spec = {"app_rules": (("id",), ("scope_id", "rule_key"))}
-    with config.provide_session() as driver:
-        if backend == "sqlite":
-            driver.execute("PRAGMA foreign_keys = ON")
-        driver.execute(
-            "CREATE TABLE app_rules ("
-            "id INTEGER PRIMARY KEY, "
-            "scope_id INTEGER, "
-            "rule_key VARCHAR, "
-            "enabled INTEGER NOT NULL, "
-            "created_at VARCHAR NOT NULL, "
-            "UNIQUE (scope_id, rule_key))"
-        )
-        if backend == "sqlite":
+    try:
+        with config.provide_session() as driver:
+            if backend == "sqlite":
+                driver.execute("PRAGMA foreign_keys = ON")
             driver.execute(
-                "CREATE TABLE rule_refs (id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL REFERENCES app_rules(id))"
+                "CREATE TABLE app_rules ("
+                "id INTEGER PRIMARY KEY, "
+                "scope_id INTEGER, "
+                "rule_key VARCHAR, "
+                "enabled INTEGER NOT NULL, "
+                "created_at VARCHAR NOT NULL, "
+                "UNIQUE (scope_id, rule_key))"
+            )
+            if backend == "sqlite":
+                driver.execute(
+                    "CREATE TABLE rule_refs (id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL REFERENCES app_rules(id))"
+                )
+
+            (tmp_path / "app_rules.json").write_text(
+                to_json([
+                    {"id": 1, "scope_id": 10, "rule_key": "alpha", "enabled": 1, "created_at": "2026-01-01"},
+                    {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": 1, "created_at": "2026-01-02"},
+                ]),
+                encoding="utf-8",
+            )
+            assert load_table_fixtures_sync(driver, tmp_path, conflict_keys=conflict_spec) == {"app_rules": 2}
+            if backend == "sqlite":
+                driver.execute("INSERT INTO rule_refs (id, rule_id) VALUES (100, 1)")
+
+            (tmp_path / "app_rules.json").write_text(
+                to_json([
+                    {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": 0, "created_at": "2099-01-01"},
+                    {"id": 99, "scope_id": 10, "rule_key": "beta", "enabled": 0, "created_at": "2099-01-02"},
+                    {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": 1, "created_at": "2026-01-03"},
+                    {"id": 4, "scope_id": None, "rule_key": "nullable", "enabled": 1, "created_at": "2026-01-04"},
+                ]),
+                encoding="utf-8",
+            )
+            load_table_fixtures_sync(
+                driver, tmp_path, conflict_keys=conflict_spec, exclude_update_columns=["created_at"]
             )
 
-        (tmp_path / "app_rules.json").write_text(
-            to_json([
-                {"id": 1, "scope_id": 10, "rule_key": "alpha", "enabled": 1, "created_at": "2026-01-01"},
-                {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": 1, "created_at": "2026-01-02"},
-            ]),
-            encoding="utf-8",
-        )
-        assert load_table_fixtures_sync(driver, tmp_path, conflict_keys=conflict_spec) == {"app_rules": 2}
-        if backend == "sqlite":
-            driver.execute("INSERT INTO rule_refs (id, rule_id) VALUES (100, 1)")
-
-        (tmp_path / "app_rules.json").write_text(
-            to_json([
-                {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": 0, "created_at": "2099-01-01"},
-                {"id": 99, "scope_id": 10, "rule_key": "beta", "enabled": 0, "created_at": "2099-01-02"},
+            rows = driver.select("SELECT id, scope_id, rule_key, enabled, created_at FROM app_rules ORDER BY id")
+            assert rows == [
+                {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": 0, "created_at": "2026-01-01"},
+                {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": 0, "created_at": "2026-01-02"},
                 {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": 1, "created_at": "2026-01-03"},
                 {"id": 4, "scope_id": None, "rule_key": "nullable", "enabled": 1, "created_at": "2026-01-04"},
-            ]),
-            encoding="utf-8",
-        )
-        load_table_fixtures_sync(driver, tmp_path, conflict_keys=conflict_spec, exclude_update_columns=["created_at"])
+            ]
 
-        rows = driver.select("SELECT id, scope_id, rule_key, enabled, created_at FROM app_rules ORDER BY id")
-        assert rows == [
-            {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": 0, "created_at": "2026-01-01"},
-            {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": 0, "created_at": "2026-01-02"},
-            {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": 1, "created_at": "2026-01-03"},
-            {"id": 4, "scope_id": None, "rule_key": "nullable", "enabled": 1, "created_at": "2026-01-04"},
-        ]
-
-        (tmp_path / "app_rules.json").write_text(
-            to_json([{"id": 5, "scope_id": None, "rule_key": "nullable", "enabled": 1, "created_at": "2026-01-05"}]),
-            encoding="utf-8",
-        )
-        load_table_fixtures_sync(driver, tmp_path, conflict_keys=conflict_spec)
-        assert driver.select_value("SELECT count(*) FROM app_rules WHERE rule_key = 'nullable'") == 2
-
-        (tmp_path / "app_rules.json").write_text(
-            to_json([{"id": 1, "scope_id": 10, "rule_key": "beta", "enabled": 1, "created_at": "2026-01-06"}]),
-            encoding="utf-8",
-        )
-        with pytest.raises(UniqueViolationError):
+            (tmp_path / "app_rules.json").write_text(
+                to_json([
+                    {"id": 5, "scope_id": None, "rule_key": "nullable", "enabled": 1, "created_at": "2026-01-05"}
+                ]),
+                encoding="utf-8",
+            )
             load_table_fixtures_sync(driver, tmp_path, conflict_keys=conflict_spec)
+            assert driver.select_value("SELECT count(*) FROM app_rules WHERE rule_key = 'nullable'") == 2
 
-    config.close_pool()
+            (tmp_path / "app_rules.json").write_text(
+                to_json([{"id": 1, "scope_id": 10, "rule_key": "beta", "enabled": 1, "created_at": "2026-01-06"}]),
+                encoding="utf-8",
+            )
+            with pytest.raises(UniqueViolationError):
+                load_table_fixtures_sync(driver, tmp_path, conflict_keys=conflict_spec)
+    finally:
+        config.close_pool()
 
 
 @pytest.mark.anyio
 async def test_multi_key_conflict_keys_live_async_aiosqlite(tmp_path: Path) -> None:
-    """Async multi-key upserts on aiosqlite rename in place and keep existing primary keys on natural-key matches."""
+    """Async multi-key upserts on aiosqlite handle rename and natural-key matches in one batch."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
     conflict_spec = {"app_rules": (("id",), ("scope_id", "rule_key"))}
-    async with config.provide_session() as driver:
-        await driver.execute(
-            "CREATE TABLE app_rules ("
-            "id INTEGER PRIMARY KEY, "
-            "scope_id INTEGER NOT NULL, "
-            "rule_key TEXT NOT NULL, "
-            "enabled INTEGER NOT NULL, "
-            "UNIQUE (scope_id, rule_key))"
-        )
-        (tmp_path / "app_rules.json").write_text(
-            to_json([{"id": 1, "scope_id": 10, "rule_key": "r1", "enabled": 1}]), encoding="utf-8"
-        )
-        await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
+    try:
+        async with config.provide_session() as driver:
+            await driver.execute(
+                "CREATE TABLE app_rules ("
+                "id INTEGER PRIMARY KEY, "
+                "scope_id INTEGER NOT NULL, "
+                "rule_key TEXT NOT NULL, "
+                "enabled INTEGER NOT NULL, "
+                "UNIQUE (scope_id, rule_key))"
+            )
+            (tmp_path / "app_rules.json").write_text(
+                to_json([
+                    {"id": 1, "scope_id": 10, "rule_key": "r1", "enabled": 1},
+                    {"id": 2, "scope_id": 10, "rule_key": "r2", "enabled": 1},
+                ]),
+                encoding="utf-8",
+            )
+            await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
 
-        (tmp_path / "app_rules.json").write_text(
-            to_json([{"id": 1, "scope_id": 10, "rule_key": "r1_renamed", "enabled": 0}]), encoding="utf-8"
-        )
-        await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
+            (tmp_path / "app_rules.json").write_text(
+                to_json([
+                    {"id": 1, "scope_id": 10, "rule_key": "r1_renamed", "enabled": 0},
+                    {"id": 50, "scope_id": 10, "rule_key": "r2", "enabled": 0},
+                ]),
+                encoding="utf-8",
+            )
+            await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
 
-        (tmp_path / "app_rules.json").write_text(
-            to_json([{"id": 50, "scope_id": 10, "rule_key": "r1_renamed", "enabled": 1}]), encoding="utf-8"
-        )
-        await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
-
-        rows = await driver.select("SELECT id, scope_id, rule_key, enabled FROM app_rules ORDER BY id")
-        assert rows == [{"id": 1, "scope_id": 10, "rule_key": "r1_renamed", "enabled": 1}]
-
-    await config.close_pool()
+            rows = await driver.select("SELECT id, scope_id, rule_key, enabled FROM app_rules ORDER BY id")
+            assert rows == [
+                {"id": 1, "scope_id": 10, "rule_key": "r1_renamed", "enabled": 0},
+                {"id": 2, "scope_id": 10, "rule_key": "r2", "enabled": 0},
+            ]
+    finally:
+        await config.close_pool()

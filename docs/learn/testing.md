@@ -135,7 +135,7 @@ with spec.provide_session(config) as session:
     )
 ```
 
-Multiple key sets use dialect-native `MERGE` on PostgreSQL 15+, DuckDB 1.4+, Oracle (joining on `ROWID` so natural keys can be renamed in place), SQL Server, IBM Db2, BigQuery, and Snowflake, chained `ON CONFLICT` clauses on SQLite 3.35+, and `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB. Primary-key columns, identity columns, and `exclude_update_columns` are preserved on match.
+Multiple key sets use dialect-native `MERGE` on PostgreSQL 15+, DuckDB 1.4+, Oracle (joining on `ROWID` so natural keys can be renamed in place), SQL Server, IBM Db2, BigQuery, and Snowflake. SQLite 3.35+ uses chained `ON CONFLICT` clauses, and MySQL and MariaDB use `ON DUPLICATE KEY UPDATE`. Primary-key columns, identity columns, and `exclude_update_columns` are preserved on match.
 
 ## Recap
 

@@ -26,7 +26,6 @@ from sqlspec import dialects as _dialects
 from sqlspec.core.parameters._types import TypedParameter
 from sqlspec.core.query_modifiers import sanitize_parameter_name
 from sqlspec.core.type_converter import convert_iso_date, convert_iso_datetime, convert_uuid
-from sqlspec.data_dictionary._types import VersionInfo
 from sqlspec.exceptions import with_cause
 from sqlspec.storage.registry import storage_registry
 from sqlspec.utils.logging import get_logger
@@ -37,6 +36,7 @@ from sqlspec.utils.sync_tools import async_
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
+    from sqlspec.data_dictionary._types import VersionInfo
     from sqlspec.driver._async import AsyncDriverAdapterBase
     from sqlspec.driver._sync import SyncDriverAdapterBase
     from sqlspec.typing import SupportedSchemaModel
@@ -389,11 +389,16 @@ def load_table_fixtures_sync(
         FileNotFoundError: If a requested table has no fixture file.
     """
     dialect = driver.statement_config.dialect
-    dialect_name = _dialect_name(dialect)
+    dialect_name = _effective_dialect_name(driver, dialect)
     family = _dialect_family(dialect_name)
-    _validate_load_arguments(conflict_keys, batch_size, dialect_name, family, exclude_update_columns)
+    normalized_conflict_keys = _validate_load_arguments(
+        conflict_keys, batch_size, dialect_name, family, exclude_update_columns
+    )
     table_files = _ordered_table_files(fixtures_path, tables, table_order)
-    _ensure_multi_key_supported_sync(driver, dialect_name, family, conflict_keys, table_files)
+    if family in _MULTI_KEY_MIN_VERSIONS and any(
+        len(normalized_conflict_keys.get(table, ())) > 1 for table, _ in table_files
+    ):
+        _validate_multi_key_version(family, driver.data_dictionary.get_version(driver))
     resync = _sequence_resync_enabled(resync_sequences, dialect_name, family)
     counts: dict[str, int] = {}
     for table, file_paths in table_files:
@@ -410,7 +415,7 @@ def load_table_fixtures_sync(
                 table,
                 rows,
                 columns or [],
-                _conflict_keys_for(conflict_keys, table),
+                normalized_conflict_keys.get(table, ()),
                 _excluded_update_columns_for(exclude_update_columns, table),
                 batch_size,
                 ignore_unknown_columns=ignore_unknown_columns,
@@ -512,11 +517,16 @@ async def load_table_fixtures_async(
         FileNotFoundError: If a requested table has no fixture file.
     """
     dialect = driver.statement_config.dialect
-    dialect_name = _dialect_name(dialect)
+    dialect_name = _effective_dialect_name(driver, dialect)
     family = _dialect_family(dialect_name)
-    _validate_load_arguments(conflict_keys, batch_size, dialect_name, family, exclude_update_columns)
+    normalized_conflict_keys = _validate_load_arguments(
+        conflict_keys, batch_size, dialect_name, family, exclude_update_columns
+    )
     table_files = await _async_ordered_table_files(fixtures_path, tables, table_order)
-    await _ensure_multi_key_supported_async(driver, dialect_name, family, conflict_keys, table_files)
+    if family in _MULTI_KEY_MIN_VERSIONS and any(
+        len(normalized_conflict_keys.get(table, ())) > 1 for table, _ in table_files
+    ):
+        _validate_multi_key_version(family, await driver.data_dictionary.get_version(driver))
     resync = _sequence_resync_enabled(resync_sequences, dialect_name, family)
     counts: dict[str, int] = {}
     for table, file_paths in table_files:
@@ -533,7 +543,7 @@ async def load_table_fixtures_async(
                 table,
                 rows,
                 columns or [],
-                _conflict_keys_for(conflict_keys, table),
+                normalized_conflict_keys.get(table, ()),
                 _excluded_update_columns_for(exclude_update_columns, table),
                 batch_size,
                 ignore_unknown_columns=ignore_unknown_columns,
@@ -958,6 +968,20 @@ def _dialect_name(dialect: "DialectType") -> str:
     return type(dialect).__name__.lower()
 
 
+def _effective_dialect_name(driver: Any, dialect: "DialectType") -> str:
+    """Return the concrete dialect name, refining postgres-wire drivers via data dictionary metadata."""
+    dialect_name = _dialect_name(dialect)
+    data_dictionary = getattr(driver, "data_dictionary", None)
+    dd_dialect = getattr(data_dictionary, "dialect", None)
+    if isinstance(dd_dialect, str):
+        normalized_dd = dd_dialect.lower()
+        if normalized_dd in {"cockroach", "cockroachdb"}:
+            return normalized_dd
+        if not dialect_name and normalized_dd not in {"", "generic"}:
+            return normalized_dd
+    return dialect_name
+
+
 def _dialect_family(dialect_name: str) -> str:
     """Return canonical dialect family for a dialect name."""
     if dialect_name in _POSTGRES_DIALECTS:
@@ -1041,8 +1065,8 @@ def _validate_load_arguments(
     dialect_name: str,
     family: str,
     exclude_update_columns: "Sequence[str] | Mapping[str, Sequence[str] | str] | None" = None,
-) -> None:
-    """Validate the batch size, conflict keys, and excluded update columns of a table fixture load.
+) -> "dict[str, tuple[tuple[str, ...], ...]]":
+    """Validate load arguments and return normalized per-table conflict key sets.
 
     Raises:
         ValueError: If ``batch_size`` is below 1, conflict keys are unsupported for the
@@ -1070,7 +1094,7 @@ def _validate_load_arguments(
                     raise TypeError(msg)
                 _validated_column_name(column)
     if not conflict_keys:
-        return
+        return {}
     if family not in _CONFLICT_KEY_FAMILIES:
         msg = (
             f"conflict_keys is not supported for dialect {dialect_name!r}; "
@@ -1078,74 +1102,26 @@ def _validate_load_arguments(
             "Oracle, SQL Server, IBM Db2, BigQuery, and Snowflake"
         )
         raise ValueError(msg)
+    normalized_map: dict[str, tuple[tuple[str, ...], ...]] = {}
     for table, keys in conflict_keys.items():
         _validated_table_name(table)
         normalized = _normalize_conflict_keys(keys, f"conflict_keys[{table!r}]")
         if dialect_name in {"cockroach", "cockroachdb"} and len(normalized) > 1:
             msg = f"Multiple conflict_keys are not supported for dialect {dialect_name!r}"
             raise ValueError(msg)
-
-
-def _conflict_keys_for(
-    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None", table: str
-) -> "tuple[tuple[str, ...], ...]":
-    """Return the normalized conflict key sets configured for a table."""
-    if not conflict_keys or table not in conflict_keys:
-        return ()
-    return _normalize_conflict_keys(conflict_keys[table], f"conflict_keys[{table!r}]")
-
-
-def _has_multi_key_tables(
-    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
-    table_files: "Sequence[tuple[str, tuple[Path, ...]]]",
-) -> bool:
-    """Return whether any table scheduled to load uses multiple conflict key sets."""
-    if not conflict_keys:
-        return False
-    return any(len(_conflict_keys_for(conflict_keys, table)) > 1 for table, _ in table_files)
+        normalized_map[table] = normalized
+    return normalized_map
 
 
 def _validate_multi_key_version(family: str, version: "VersionInfo | None") -> None:
     """Raise ``ValueError`` when a detected database version is below the multi-key minimum."""
     requirement = _MULTI_KEY_MIN_VERSIONS.get(family)
-    if requirement is None or not isinstance(version, VersionInfo):
+    if requirement is None or version is None:
         return
     min_tuple, label = requirement
     if version.version_tuple < min_tuple:
         msg = f"Multiple conflict_keys require {label} or later, got {version}"
         raise ValueError(msg)
-
-
-def _ensure_multi_key_supported_sync(
-    driver: "SyncDriverAdapterBase",
-    dialect_name: str,
-    family: str,
-    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
-    table_files: "Sequence[tuple[str, tuple[Path, ...]]]",
-) -> None:
-    """Verify the database server version supports multi-key upserts synchronously."""
-    if dialect_name in {"cockroach", "cockroachdb"} or family not in _MULTI_KEY_MIN_VERSIONS:
-        return
-    if not _has_multi_key_tables(conflict_keys, table_files):
-        return
-    version = driver.data_dictionary.get_version(driver)
-    _validate_multi_key_version(family, version)
-
-
-async def _ensure_multi_key_supported_async(
-    driver: "AsyncDriverAdapterBase",
-    dialect_name: str,
-    family: str,
-    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
-    table_files: "Sequence[tuple[str, tuple[Path, ...]]]",
-) -> None:
-    """Verify the database server version supports multi-key upserts asynchronously."""
-    if dialect_name in {"cockroach", "cockroachdb"} or family not in _MULTI_KEY_MIN_VERSIONS:
-        return
-    if not _has_multi_key_tables(conflict_keys, table_files):
-        return
-    version = await driver.data_dictionary.get_version(driver)
-    _validate_multi_key_version(family, version)
 
 
 def _excluded_update_columns_for(
@@ -1848,18 +1824,6 @@ def _decode_row_values(rows: "list[dict[str, Any]]", family: str, columns: "list
                 row[name] = decoder(value)
 
 
-def _coerce_conflict_key_sets(
-    conflict_keys: "tuple[tuple[str, ...], ...] | tuple[str, ...]",
-) -> "tuple[tuple[str, ...], ...]":
-    """Coerce a flat single-key tuple or nested tuple of key sets into normalized key sets."""
-    if not conflict_keys:
-        return ()
-    first = conflict_keys[0]
-    if isinstance(first, str):
-        return (tuple(str(item) for item in conflict_keys),)
-    return tuple(tuple(str(col) for col in key_set) for key_set in conflict_keys)
-
-
 def _updatable_columns(
     columns: "list[str]",
     conflict_key_sets: "tuple[tuple[str, ...], ...]",
@@ -1886,15 +1850,6 @@ def _updatable_columns(
     elif len(conflict_key_sets) == 1:
         skip |= set(conflict_key_sets[0])
     return [column for column in columns if column not in skip]
-
-
-def _use_merge_for_conflict(family: str, conflict_key_sets: "tuple[tuple[str, ...], ...]") -> bool:
-    """Return whether the dialect and key-set count should render a MERGE statement."""
-    if not conflict_key_sets:
-        return False
-    if family in _MERGE_FAMILIES:
-        return True
-    return len(conflict_key_sets) > 1 and family in {"postgres", "duckdb"}
 
 
 def _column_value_expression(
@@ -1944,15 +1899,24 @@ def _conflict_clause(
         skip_key_set=active_key_set if family != "mysql" else None,
     )
     if family == "mysql":
-        assignments = [
-            exp.EQ(
-                this=exp.column(_quoted_identifier(column), copy=False),
-                expression=exp.Anonymous(
-                    this="VALUES", expressions=[exp.column(_quoted_identifier(column), copy=False)]
-                ),
-            )
-            for column in updates or list(active_key_set)
-        ]
+        if updates:
+            assignments = [
+                exp.EQ(
+                    this=exp.column(_quoted_identifier(column), copy=False),
+                    expression=exp.Anonymous(
+                        this="VALUES", expressions=[exp.column(_quoted_identifier(column), copy=False)]
+                    ),
+                )
+                for column in updates
+            ]
+        else:
+            assignments = [
+                exp.EQ(
+                    this=exp.column(_quoted_identifier(column), copy=False),
+                    expression=exp.column(_quoted_identifier(column), copy=False),
+                )
+                for column in active_key_set
+            ]
         return exp.OnConflict(duplicate=True, action=exp.var("UPDATE"), expressions=assignments)
     keys = [_quoted_identifier(key) for key in active_key_set]
     if not updates:
@@ -2068,7 +2032,7 @@ def _table_insert_statement(
     family: str,
     table: str,
     columns: "list[str]",
-    conflict_keys: "tuple[tuple[str, ...], ...] | tuple[str, ...]",
+    conflict_keys: "tuple[tuple[str, ...], ...]",
     table_columns: "list[_TableColumn]",
     excluded_updates: "set[str] | None" = None,
     placeholder_names: "Mapping[str, str] | None" = None,
@@ -2079,15 +2043,14 @@ def _table_insert_statement(
     quoted catalog names keep their exact spelling. On PostgreSQL, an insert into
     ``GENERATED ALWAYS`` identity columns carries ``OVERRIDING SYSTEM VALUE``.
     """
-    key_sets = _coerce_conflict_key_sets(conflict_keys)
     param_map = placeholder_names if placeholder_names is not None else _fixture_placeholder_map(columns)
-    if _use_merge_for_conflict(family, key_sets):
+    if conflict_keys and (family in _MERGE_FAMILIES or (len(conflict_keys) > 1 and family in {"postgres", "duckdb"})):
         return _merge_statement(
             dialect,
             family,
             table,
             columns,
-            key_sets,
+            conflict_keys,
             table_columns,
             excluded_updates=excluded_updates,
             placeholder_names=param_map,
@@ -2108,15 +2071,15 @@ def _table_insert_statement(
     always_identity = {column.name for column in table_columns if column.identity_always}
 
     chained_sqlite_clauses: list[exp.OnConflict] = []
-    if key_sets:
-        if family == "sqlite" and len(key_sets) > 1:
+    if conflict_keys:
+        if family == "sqlite" and len(conflict_keys) > 1:
             chained_sqlite_clauses = [
-                _conflict_clause(family, columns, key_sets, table_columns, excluded_updates, key_set=key_set)
-                for key_set in key_sets
+                _conflict_clause(family, columns, conflict_keys, table_columns, excluded_updates, key_set=key_set)
+                for key_set in conflict_keys
             ]
         else:
             insert_expression.set(
-                "conflict", _conflict_clause(family, columns, key_sets, table_columns, excluded_updates)
+                "conflict", _conflict_clause(family, columns, conflict_keys, table_columns, excluded_updates)
             )
 
     rendered_sql = insert_expression.sql(dialect=sqlglot_dialect, copy=False)

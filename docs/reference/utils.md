@@ -132,7 +132,7 @@ For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).
 
 ## Table Fixtures & Environment Helpers
 
-`load_table_fixtures_sync()` and `load_table_fixtures_async()` accept a single key column (`"id"`), a composite key (`("scope_id", "rule_key")`), or multiple alternative key sets (`(("id",), ("scope_id", "rule_key"))`) in `conflict_keys`. Single keys use `ON CONFLICT` (PostgreSQL, CockroachDB, SQLite, DuckDB), `ON DUPLICATE KEY UPDATE` (MySQL, MariaDB), or `MERGE` (Oracle, SQL Server, IBM Db2, BigQuery, Snowflake); multiple key sets use `MERGE` on PostgreSQL 15+, DuckDB 1.4+, Oracle, SQL Server, IBM Db2, BigQuery, and Snowflake, chained `ON CONFLICT` on SQLite 3.35+, and `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB while keeping primary-key, identity, and `exclude_update_columns` untouched.
+`load_table_fixtures_sync()` and `load_table_fixtures_async()` accept a single key column (`"id"`), a composite key (`("scope_id", "rule_key")`), or multiple alternative key sets (`(("id",), ("scope_id", "rule_key"))`) in `conflict_keys`. See the [Testing Guide](../learn/testing.md#key-table-fixture-options) for the dialect upsert matrix and examples.
 
 ::: sqlspec.utils.fixtures.load_table_fixtures_sync
     options:
