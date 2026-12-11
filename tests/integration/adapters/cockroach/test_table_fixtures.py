@@ -76,3 +76,15 @@ async def test_computed_columns_are_skipped_cockroach(
             assert await driver.select("SELECT * FROM fixture_computed ORDER BY id") == before
         finally:
             await driver.execute_script("DROP TABLE IF EXISTS fixture_computed")
+
+
+async def test_multi_key_conflict_keys_rejected_cockroach(
+    cockroach_asyncpg_config: "CockroachAsyncpgConfig", tmp_path: Path
+) -> None:
+    """CockroachDB supports single conflict_keys and raises ValueError for multiple key sets."""
+    (tmp_path / "fixture_crdb_rules.json").write_text(json.dumps([{"id": 1, "rule_key": "alpha"}]), encoding="utf-8")
+    async with cockroach_asyncpg_config.provide_session() as driver:
+        with pytest.raises(ValueError, match="Multiple conflict_keys are not supported"):
+            await load_table_fixtures_async(
+                driver, tmp_path, conflict_keys={"fixture_crdb_rules": (("id",), ("rule_key",))}
+            )

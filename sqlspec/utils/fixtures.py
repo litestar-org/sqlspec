@@ -26,6 +26,7 @@ from sqlspec import dialects as _dialects
 from sqlspec.core.parameters._types import TypedParameter
 from sqlspec.core.query_modifiers import sanitize_parameter_name
 from sqlspec.core.type_converter import convert_iso_date, convert_iso_datetime, convert_uuid
+from sqlspec.data_dictionary._types import VersionInfo
 from sqlspec.exceptions import with_cause
 from sqlspec.storage.registry import storage_registry
 from sqlspec.utils.logging import get_logger
@@ -87,6 +88,13 @@ _SEQUENCE_RESYNC_DIALECTS: Final["frozenset[str]"] = frozenset({
 })
 _MYSQL_DIALECTS: Final["frozenset[str]"] = frozenset({"mariadb", "mysql"})
 _ON_CONFLICT_FAMILIES: Final["frozenset[str]"] = frozenset({"duckdb", "postgres", "sqlite"})
+_MERGE_FAMILIES: Final["frozenset[str]"] = frozenset({"bigquery", "db2", "oracle", "snowflake", "tsql"})
+_CONFLICT_KEY_FAMILIES: Final["frozenset[str]"] = _ON_CONFLICT_FAMILIES | _MERGE_FAMILIES | frozenset({"mysql"})
+_MULTI_KEY_MIN_VERSIONS: Final["Mapping[str, tuple[tuple[int, int, int], str]]"] = {
+    "postgres": ((15, 0, 0), "PostgreSQL 15"),
+    "sqlite": ((3, 35, 0), "SQLite 3.35"),
+    "duckdb": ((1, 4, 0), "DuckDB 1.4"),
+}
 _JSON_VALUE_FAMILIES: Final["frozenset[str]"] = frozenset({"duckdb", "mysql", "postgres", "sqlite"})
 _JSON_TYPE_NAMES: Final["frozenset[str]"] = frozenset({"json", "jsonb"})
 _BINARY_TYPES: Final["frozenset[str]"] = frozenset({
@@ -297,7 +305,7 @@ def load_table_fixtures_sync(
     *,
     tables: "Sequence[str] | None" = None,
     table_order: "Sequence[str] | None" = None,
-    conflict_keys: "Mapping[str, Sequence[str] | str] | None" = None,
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None" = None,
     batch_size: int = 500,
     resync_sequences: bool = False,
     ignore_unknown_columns: bool = False,
@@ -339,12 +347,17 @@ def load_table_fixtures_sync(
             a dot in a file name marks a schema-qualified table.
         table_order: Tables to load first, in this order. Remaining tables load
             afterwards in alphabetical order; names not being loaded are ignored.
-        conflict_keys: Mapping of table name to a column name or sequence of key column
-            names of a unique constraint; tables not being loaded are ignored. Rows for
-            matched tables are upserted, updating every non-key, non-excluded column
-            when a row with the same key already exists. Supported on PostgreSQL-family,
-            SQLite, and DuckDB drivers (``ON CONFLICT``) and MySQL
-            (``ON DUPLICATE KEY UPDATE``, which matches any unique key of the table).
+        conflict_keys: Mapping of table name to a column name, a sequence of column names
+            forming one composite key, or a sequence of key column sequences representing
+            alternative unique keys; tables not being loaded are ignored. Rows for matched
+            tables are upserted, updating every loaded column except primary-key columns,
+            identity columns, ``exclude_update_columns``, and (for a single key) the key
+            columns themselves. Supported on PostgreSQL (``ON CONFLICT`` for one key;
+            ``MERGE`` on PostgreSQL 15+ for several keys), CockroachDB (single key),
+            SQLite (``ON CONFLICT``; chained ``ON CONFLICT`` on SQLite 3.35+ for several
+            keys), DuckDB (``ON CONFLICT`` for one key; ``MERGE`` on DuckDB 1.4+ for
+            several keys), MySQL and MariaDB (``ON DUPLICATE KEY UPDATE``), and Oracle,
+            SQL Server, IBM Db2, BigQuery, and Snowflake (``MERGE``).
         batch_size: Maximum number of rows per ``execute_many`` call.
         resync_sequences: On supported database drivers (PostgreSQL, CockroachDB,
             DuckDB, Oracle, SQL Server, SQLite, IBM Db2, MySQL, MariaDB), set the
@@ -380,6 +393,7 @@ def load_table_fixtures_sync(
     family = _dialect_family(dialect_name)
     _validate_load_arguments(conflict_keys, batch_size, dialect_name, family, exclude_update_columns)
     table_files = _ordered_table_files(fixtures_path, tables, table_order)
+    _ensure_multi_key_supported_sync(driver, dialect_name, family, conflict_keys, table_files)
     resync = _sequence_resync_enabled(resync_sequences, dialect_name, family)
     counts: dict[str, int] = {}
     for table, file_paths in table_files:
@@ -414,7 +428,7 @@ async def load_table_fixtures_async(
     *,
     tables: "Sequence[str] | None" = None,
     table_order: "Sequence[str] | None" = None,
-    conflict_keys: "Mapping[str, Sequence[str] | str] | None" = None,
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None" = None,
     batch_size: int = 500,
     resync_sequences: bool = False,
     ignore_unknown_columns: bool = False,
@@ -456,12 +470,17 @@ async def load_table_fixtures_async(
             a dot in a file name marks a schema-qualified table.
         table_order: Tables to load first, in this order. Remaining tables load
             afterwards in alphabetical order; names not being loaded are ignored.
-        conflict_keys: Mapping of table name to a column name or sequence of key column
-            names of a unique constraint; tables not being loaded are ignored. Rows for
-            matched tables are upserted, updating every non-key, non-excluded column
-            when a row with the same key already exists. Supported on PostgreSQL-family,
-            SQLite, and DuckDB drivers (``ON CONFLICT``) and MySQL
-            (``ON DUPLICATE KEY UPDATE``, which matches any unique key of the table).
+        conflict_keys: Mapping of table name to a column name, a sequence of column names
+            forming one composite key, or a sequence of key column sequences representing
+            alternative unique keys; tables not being loaded are ignored. Rows for matched
+            tables are upserted, updating every loaded column except primary-key columns,
+            identity columns, ``exclude_update_columns``, and (for a single key) the key
+            columns themselves. Supported on PostgreSQL (``ON CONFLICT`` for one key;
+            ``MERGE`` on PostgreSQL 15+ for several keys), CockroachDB (single key),
+            SQLite (``ON CONFLICT``; chained ``ON CONFLICT`` on SQLite 3.35+ for several
+            keys), DuckDB (``ON CONFLICT`` for one key; ``MERGE`` on DuckDB 1.4+ for
+            several keys), MySQL and MariaDB (``ON DUPLICATE KEY UPDATE``), and Oracle,
+            SQL Server, IBM Db2, BigQuery, and Snowflake (``MERGE``).
         batch_size: Maximum number of rows per ``execute_many`` call.
         resync_sequences: On supported database drivers (PostgreSQL, CockroachDB,
             DuckDB, Oracle, SQL Server, SQLite, IBM Db2, MySQL, MariaDB), set the
@@ -497,6 +516,7 @@ async def load_table_fixtures_async(
     family = _dialect_family(dialect_name)
     _validate_load_arguments(conflict_keys, batch_size, dialect_name, family, exclude_update_columns)
     table_files = await _async_ordered_table_files(fixtures_path, tables, table_order)
+    await _ensure_multi_key_supported_async(driver, dialect_name, family, conflict_keys, table_files)
     resync = _sequence_resync_enabled(resync_sequences, dialect_name, family)
     counts: dict[str, int] = {}
     for table, file_paths in table_files:
@@ -944,6 +964,8 @@ def _dialect_family(dialect_name: str) -> str:
         return "postgres"
     if dialect_name in _MYSQL_DIALECTS:
         return "mysql"
+    if dialect_name in {"mssql", "tsql"}:
+        return "tsql"
     if dialect_name in {"teradata", "vantage"}:
         return "teradata"
     if dialect_name == "ase":
@@ -958,15 +980,63 @@ def _normalize_column_sequence(columns: "Sequence[str] | str", parameter_name: s
     if isinstance(columns, (bytes, bytearray)):
         msg = f"{parameter_name} must be a column name or sequence of column names, not bytes"
         raise TypeError(msg)
-    items = (columns,) if isinstance(columns, str) else tuple(columns)
+    if isinstance(columns, str):
+        items: tuple[Any, ...] = (columns,)
+    elif isinstance(columns, Sequence):
+        items = tuple(columns)
+    else:
+        msg = f"{parameter_name} must be a column name or sequence of column names"
+        raise TypeError(msg)
     if not items:
         msg = f"{parameter_name} must not be empty"
         raise ValueError(msg)
-    return tuple(_validated_column_name(item) for item in items)
+    normalized: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            msg = f"{parameter_name} items must be column name strings"
+            raise TypeError(msg)
+        normalized.append(_validated_column_name(item))
+    return tuple(normalized)
+
+
+def _normalize_conflict_keys(
+    keys: "Sequence[Sequence[str]] | Sequence[str] | str", parameter_name: str
+) -> "tuple[tuple[str, ...], ...]":
+    """Normalize conflict keys into a non-empty tuple of key-column tuples.
+
+    Accepts a single column name (``"id"``), a single composite key sequence
+    (``("scope_id", "rule_key")``), or a sequence of alternative key sets
+    (``(("id",), ("scope_id", "rule_key"))``).
+    """
+    if isinstance(keys, (bytes, bytearray)):
+        msg = f"{parameter_name} must be a column name, sequence of column names, or sequence of key sets, not bytes"
+        raise TypeError(msg)
+    if isinstance(keys, str):
+        return ((_validated_column_name(keys),),)
+    if not isinstance(keys, Sequence):
+        msg = f"{parameter_name} must be a column name, sequence of column names, or sequence of key sets"
+        raise TypeError(msg)
+    items = tuple(keys)
+    if not items:
+        msg = f"{parameter_name} must not be empty"
+        raise ValueError(msg)
+    str_items = [item for item in items if isinstance(item, str)]
+    if len(str_items) == len(items):
+        return (tuple(_validated_column_name(item) for item in str_items),)
+    if str_items:
+        msg = f"{parameter_name} must not mix column names and key-set sequences"
+        raise TypeError(msg)
+    key_sets: list[tuple[str, ...]] = []
+    for index, item in enumerate(items):
+        if isinstance(item, (bytes, bytearray)) or not isinstance(item, Sequence):
+            msg = f"{parameter_name}[{index}] must be a sequence of column names"
+            raise TypeError(msg)
+        key_sets.append(_normalize_column_sequence(item, f"{parameter_name}[{index}]"))
+    return tuple(dict.fromkeys(key_sets))
 
 
 def _validate_load_arguments(
-    conflict_keys: "Mapping[str, Sequence[str] | str] | None",
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
     batch_size: int,
     dialect_name: str,
     family: str,
@@ -1001,22 +1071,81 @@ def _validate_load_arguments(
                 _validated_column_name(column)
     if not conflict_keys:
         return
-    if family not in _ON_CONFLICT_FAMILIES and family != "mysql":
+    if family not in _CONFLICT_KEY_FAMILIES:
         msg = (
             f"conflict_keys is not supported for dialect {dialect_name!r}; "
-            "supported dialects are PostgreSQL-family, SQLite, DuckDB, and MySQL"
+            "supported dialects are PostgreSQL-family, SQLite, DuckDB, MySQL, MariaDB, "
+            "Oracle, SQL Server, IBM Db2, BigQuery, and Snowflake"
         )
         raise ValueError(msg)
     for table, keys in conflict_keys.items():
         _validated_table_name(table)
-        _normalize_column_sequence(keys, f"conflict_keys[{table!r}]")
+        normalized = _normalize_conflict_keys(keys, f"conflict_keys[{table!r}]")
+        if dialect_name in {"cockroach", "cockroachdb"} and len(normalized) > 1:
+            msg = f"Multiple conflict_keys are not supported for dialect {dialect_name!r}"
+            raise ValueError(msg)
 
 
-def _conflict_keys_for(conflict_keys: "Mapping[str, Sequence[str] | str] | None", table: str) -> "tuple[str, ...]":
-    """Return the conflict key columns configured for a table."""
+def _conflict_keys_for(
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None", table: str
+) -> "tuple[tuple[str, ...], ...]":
+    """Return the normalized conflict key sets configured for a table."""
     if not conflict_keys or table not in conflict_keys:
         return ()
-    return _normalize_column_sequence(conflict_keys[table], f"conflict_keys[{table!r}]")
+    return _normalize_conflict_keys(conflict_keys[table], f"conflict_keys[{table!r}]")
+
+
+def _has_multi_key_tables(
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
+    table_files: "Sequence[tuple[str, tuple[Path, ...]]]",
+) -> bool:
+    """Return whether any table scheduled to load uses multiple conflict key sets."""
+    if not conflict_keys:
+        return False
+    return any(len(_conflict_keys_for(conflict_keys, table)) > 1 for table, _ in table_files)
+
+
+def _validate_multi_key_version(family: str, version: "VersionInfo | None") -> None:
+    """Raise ``ValueError`` when a detected database version is below the multi-key minimum."""
+    requirement = _MULTI_KEY_MIN_VERSIONS.get(family)
+    if requirement is None or not isinstance(version, VersionInfo):
+        return
+    min_tuple, label = requirement
+    if version.version_tuple < min_tuple:
+        msg = f"Multiple conflict_keys require {label} or later, got {version}"
+        raise ValueError(msg)
+
+
+def _ensure_multi_key_supported_sync(
+    driver: "SyncDriverAdapterBase",
+    dialect_name: str,
+    family: str,
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
+    table_files: "Sequence[tuple[str, tuple[Path, ...]]]",
+) -> None:
+    """Verify the database server version supports multi-key upserts synchronously."""
+    if dialect_name in {"cockroach", "cockroachdb"} or family not in _MULTI_KEY_MIN_VERSIONS:
+        return
+    if not _has_multi_key_tables(conflict_keys, table_files):
+        return
+    version = driver.data_dictionary.get_version(driver)
+    _validate_multi_key_version(family, version)
+
+
+async def _ensure_multi_key_supported_async(
+    driver: "AsyncDriverAdapterBase",
+    dialect_name: str,
+    family: str,
+    conflict_keys: "Mapping[str, Sequence[Sequence[str]] | Sequence[str] | str] | None",
+    table_files: "Sequence[tuple[str, tuple[Path, ...]]]",
+) -> None:
+    """Verify the database server version supports multi-key upserts asynchronously."""
+    if dialect_name in {"cockroach", "cockroachdb"} or family not in _MULTI_KEY_MIN_VERSIONS:
+        return
+    if not _has_multi_key_tables(conflict_keys, table_files):
+        return
+    version = await driver.data_dictionary.get_version(driver)
+    _validate_multi_key_version(family, version)
 
 
 def _excluded_update_columns_for(
@@ -1719,20 +1848,101 @@ def _decode_row_values(rows: "list[dict[str, Any]]", family: str, columns: "list
                 row[name] = decoder(value)
 
 
+def _coerce_conflict_key_sets(
+    conflict_keys: "tuple[tuple[str, ...], ...] | tuple[str, ...]",
+) -> "tuple[tuple[str, ...], ...]":
+    """Coerce a flat single-key tuple or nested tuple of key sets into normalized key sets."""
+    if not conflict_keys:
+        return ()
+    first = conflict_keys[0]
+    if isinstance(first, str):
+        return (tuple(str(item) for item in conflict_keys),)
+    return tuple(tuple(str(col) for col in key_set) for key_set in conflict_keys)
+
+
+def _updatable_columns(
+    columns: "list[str]",
+    conflict_key_sets: "tuple[tuple[str, ...], ...]",
+    table_columns: "list[_TableColumn]",
+    excluded_updates: "set[str] | None" = None,
+    *,
+    skip_key_set: "tuple[str, ...] | None" = None,
+) -> "list[str]":
+    """Return loaded columns eligible for UPDATE SET on an upsert match.
+
+    Primary-key columns, identity columns, and ``excluded_updates`` are always omitted.
+    When column metadata is unavailable, the first conflict key set is treated as the
+    primary key. Single-key upserts also omit the key columns themselves; multi-key
+    upserts allow non-primary key columns to be updated unless omitted by ``skip_key_set``.
+    """
+    excluded = excluded_updates or set()
+    primary_columns = (
+        {column.name for column in table_columns if column.is_primary} if table_columns else set(conflict_key_sets[0])
+    )
+    identity_columns = {column.name for column in table_columns if column.is_identity}
+    skip = primary_columns | identity_columns | excluded
+    if skip_key_set is not None:
+        skip |= set(skip_key_set)
+    elif len(conflict_key_sets) == 1:
+        skip |= set(conflict_key_sets[0])
+    return [column for column in columns if column not in skip]
+
+
+def _use_merge_for_conflict(family: str, conflict_key_sets: "tuple[tuple[str, ...], ...]") -> bool:
+    """Return whether the dialect and key-set count should render a MERGE statement."""
+    if not conflict_key_sets:
+        return False
+    if family in _MERGE_FAMILIES:
+        return True
+    return len(conflict_key_sets) > 1 and family in {"postgres", "duckdb"}
+
+
+def _column_value_expression(
+    dialect: "DialectType",
+    family: str,
+    column: str,
+    col_map: "Mapping[str, _TableColumn]",
+    param_map: "Mapping[str, str]",
+) -> exp.Expr:
+    """Return the dialect-adjusted placeholder expression for a loaded column."""
+    col = col_map.get(column)
+    ph = exp.Placeholder(this=param_map[column])
+    if col is not None and family == "snowflake" and col.data_type in {"variant", "object", "array"}:
+        return exp.Anonymous(this="PARSE_JSON", expressions=[ph])
+    if col is not None and family == "postgres" and _postgres_vector_kind(col.data_type):
+        target_type = exp.DataType.build(col.data_type, dialect="postgres", udt=True)
+        cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
+        return exp.Cast(this=cast_text, to=target_type)
+    if col is not None and family == "postgres" and col.data_type in _JSON_TYPE_NAMES:
+        target_type = exp.DataType.build(col.data_type, dialect="postgres")
+        cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
+        return exp.Cast(this=cast_text, to=target_type)
+    if col is not None and family == "mysql" and _mysql_vector_kind(col.data_type):
+        dialect_str = _dialect_name(dialect)
+        if dialect_str == "mariadb":
+            return exp.Anonymous(this="VEC_FromText", expressions=[ph])
+        return exp.Anonymous(this="STRING_TO_VECTOR", expressions=[ph])
+    return ph
+
+
 def _conflict_clause(
     family: str,
     columns: "list[str]",
-    conflict_keys: "tuple[str, ...]",
-    always_identity: "set[str]",
+    conflict_key_sets: "tuple[tuple[str, ...], ...]",
+    table_columns: "list[_TableColumn]",
     excluded_updates: "set[str] | None" = None,
+    *,
+    key_set: "tuple[str, ...] | None" = None,
 ) -> exp.OnConflict:
-    """Return the upsert clause that updates non-key, non-identity, non-excluded columns on a key conflict."""
-    excluded = excluded_updates or set()
-    updates = [
-        column
-        for column in columns
-        if column not in conflict_keys and column not in always_identity and column not in excluded
-    ]
+    """Return an ``ON CONFLICT`` or ``ON DUPLICATE KEY UPDATE`` clause for a table upsert."""
+    active_key_set = key_set if key_set is not None else conflict_key_sets[0]
+    updates = _updatable_columns(
+        columns,
+        conflict_key_sets,
+        table_columns,
+        excluded_updates,
+        skip_key_set=active_key_set if family != "mysql" else None,
+    )
     if family == "mysql":
         assignments = [
             exp.EQ(
@@ -1741,10 +1951,10 @@ def _conflict_clause(
                     this="VALUES", expressions=[exp.column(_quoted_identifier(column), copy=False)]
                 ),
             )
-            for column in updates or list(conflict_keys)
+            for column in updates or list(active_key_set)
         ]
         return exp.OnConflict(duplicate=True, action=exp.var("UPDATE"), expressions=assignments)
-    keys = [_quoted_identifier(key) for key in conflict_keys]
+    keys = [_quoted_identifier(key) for key in active_key_set]
     if not updates:
         return exp.OnConflict(conflict_keys=keys, action=exp.var("DO NOTHING"))
     assignments = [
@@ -1755,6 +1965,86 @@ def _conflict_clause(
         for column in updates
     ]
     return exp.OnConflict(conflict_keys=keys, action=exp.var("DO UPDATE"), expressions=assignments)
+
+
+def _merge_statement(
+    dialect: "DialectType",
+    family: str,
+    table: str,
+    columns: "list[str]",
+    conflict_key_sets: "tuple[tuple[str, ...], ...]",
+    table_columns: "list[_TableColumn]",
+    excluded_updates: "set[str] | None" = None,
+    placeholder_names: "Mapping[str, str] | None" = None,
+) -> str:
+    """Return a dialect-native ``MERGE`` statement supporting one or more conflict key sets.
+
+    Parameters sit next to the columns they compare or assign so each database infers
+    column types as on a plain insert. Oracle matches via a ``DUAL LEFT JOIN`` subquery
+    and joins ``ON`` by ``ROWID`` so key columns can be updated without hitting ``ORA-38104``.
+    """
+    sqlglot_dialect = _sqlglot_dialect(dialect, family)
+    col_map = {col.name: col for col in table_columns}
+    param_map = placeholder_names if placeholder_names is not None else _fixture_placeholder_map(columns)
+
+    for key_set in conflict_key_sets:
+        for key in key_set:
+            if key not in param_map:
+                msg = f"conflict_keys column {key!r} is not present in fixture rows for table {table!r}"
+                raise ValueError(msg)
+
+    def _q(name: str) -> str:
+        return _quoted_identifier(name).sql(dialect=sqlglot_dialect, copy=False)
+
+    def _expr(col: str) -> str:
+        return _column_value_expression(dialect, family, col, col_map, param_map).sql(
+            dialect=sqlglot_dialect, copy=False
+        )
+
+    def _match_predicate(alias_sql: str) -> str:
+        clauses = [
+            "(" + " AND ".join(f"{alias_sql}.{_q(key)} = {_expr(key)}" for key in key_set) + ")"
+            for key_set in conflict_key_sets
+        ]
+        return " OR ".join(clauses)
+
+    table_sql = _quoted_table(table).sql(dialect=sqlglot_dialect, copy=False)
+    target_alias = _q("target")
+    src_alias = _q("src")
+
+    if family == "oracle":
+        match_alias = _q("match")
+        rowid_alias = _q("__sqlspec_rowid")
+        on_match = _match_predicate(match_alias)
+        head = (
+            f"MERGE INTO {table_sql} {target_alias} "
+            f"USING (SELECT {match_alias}.ROWID AS {rowid_alias} "
+            f"FROM DUAL LEFT JOIN {table_sql} {match_alias} ON {on_match}) {src_alias} "
+            f"ON ({target_alias}.ROWID = {src_alias}.{rowid_alias})"
+        )
+    else:
+        one_alias = _q("one")
+        from_dummy = " FROM SYSIBM.SYSDUMMY1" if family == "db2" else ""
+        on_match = _match_predicate(target_alias)
+        head = (
+            f"MERGE INTO {table_sql} AS {target_alias} "
+            f"USING (SELECT 1 AS {one_alias}{from_dummy}) AS {src_alias} "
+            f"ON {on_match}"
+        )
+
+    updates = _updatable_columns(columns, conflict_key_sets, table_columns, excluded_updates)
+    matched = ""
+    if updates:
+        set_clause = ", ".join(f"{_q(col)} = {_expr(col)}" for col in updates)
+        matched = f" WHEN MATCHED THEN UPDATE SET {set_clause}"
+
+    insert_cols = ", ".join(_q(col) for col in columns)
+    insert_vals = ", ".join(_expr(col) for col in columns)
+    always_identity = {column.name for column in table_columns if column.identity_always}
+    overriding = " OVERRIDING SYSTEM VALUE" if family == "postgres" and not always_identity.isdisjoint(columns) else ""
+    not_matched = f" WHEN NOT MATCHED THEN INSERT ({insert_cols}){overriding} VALUES ({insert_vals})"
+    terminator = ";" if family == "tsql" else ""
+    return f"{head}{matched}{not_matched}{terminator}"
 
 
 def _fixture_placeholder_map(columns: "Sequence[str]") -> "dict[str, str]":
@@ -1778,41 +2068,34 @@ def _table_insert_statement(
     family: str,
     table: str,
     columns: "list[str]",
-    conflict_keys: "tuple[str, ...]",
+    conflict_keys: "tuple[tuple[str, ...], ...] | tuple[str, ...]",
     table_columns: "list[_TableColumn]",
     excluded_updates: "set[str] | None" = None,
     placeholder_names: "Mapping[str, str] | None" = None,
 ) -> str:
-    """Return INSERT SQL text with a named placeholder per quoted column, upserting on conflict keys.
+    """Return INSERT or MERGE SQL text with a named placeholder per quoted column.
 
     The statement is rendered directly from the expression in the target dialect so
     quoted catalog names keep their exact spelling. On PostgreSQL, an insert into
     ``GENERATED ALWAYS`` identity columns carries ``OVERRIDING SYSTEM VALUE``.
     """
-    col_map = {col.name: col for col in table_columns}
+    key_sets = _coerce_conflict_key_sets(conflict_keys)
     param_map = placeholder_names if placeholder_names is not None else _fixture_placeholder_map(columns)
-    value_expressions: list[exp.Expr] = []
-    for column in columns:
-        col = col_map.get(column)
-        ph = exp.Placeholder(this=param_map[column])
-        if col is not None and family == "snowflake" and col.data_type in {"variant", "object", "array"}:
-            value_expressions.append(exp.Anonymous(this="PARSE_JSON", expressions=[ph]))
-        elif col is not None and family == "postgres" and _postgres_vector_kind(col.data_type):
-            target_type = exp.DataType.build(col.data_type, dialect="postgres", udt=True)
-            cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
-            value_expressions.append(exp.Cast(this=cast_text, to=target_type))
-        elif col is not None and family == "postgres" and col.data_type in _JSON_TYPE_NAMES:
-            target_type = exp.DataType.build(col.data_type, dialect="postgres")
-            cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
-            value_expressions.append(exp.Cast(this=cast_text, to=target_type))
-        elif col is not None and family == "mysql" and _mysql_vector_kind(col.data_type):
-            dialect_str = _dialect_name(dialect)
-            if dialect_str == "mariadb":
-                value_expressions.append(exp.Anonymous(this="VEC_FromText", expressions=[ph]))
-            else:
-                value_expressions.append(exp.Anonymous(this="STRING_TO_VECTOR", expressions=[ph]))
-        else:
-            value_expressions.append(ph)
+    if _use_merge_for_conflict(family, key_sets):
+        return _merge_statement(
+            dialect,
+            family,
+            table,
+            columns,
+            key_sets,
+            table_columns,
+            excluded_updates=excluded_updates,
+            placeholder_names=param_map,
+        )
+
+    sqlglot_dialect = _sqlglot_dialect(dialect, family)
+    col_map = {col.name: col for col in table_columns}
+    value_expressions = [_column_value_expression(dialect, family, column, col_map, param_map) for column in columns]
 
     insert_expression = exp.Insert(
         this=exp.Schema(this=_quoted_table(table), expressions=[_quoted_identifier(column) for column in columns]),
@@ -1823,11 +2106,23 @@ def _table_insert_statement(
     ):
         insert_expression.set("expression", exp.Select(expressions=value_expressions))
     always_identity = {column.name for column in table_columns if column.identity_always}
-    if conflict_keys:
-        insert_expression.set(
-            "conflict", _conflict_clause(family, columns, conflict_keys, always_identity, excluded_updates)
-        )
-    rendered_sql = insert_expression.sql(dialect=_sqlglot_dialect(dialect, family), copy=False)
+
+    chained_sqlite_clauses: list[exp.OnConflict] = []
+    if key_sets:
+        if family == "sqlite" and len(key_sets) > 1:
+            chained_sqlite_clauses = [
+                _conflict_clause(family, columns, key_sets, table_columns, excluded_updates, key_set=key_set)
+                for key_set in key_sets
+            ]
+        else:
+            insert_expression.set(
+                "conflict", _conflict_clause(family, columns, key_sets, table_columns, excluded_updates)
+            )
+
+    rendered_sql = insert_expression.sql(dialect=sqlglot_dialect, copy=False)
+    if chained_sqlite_clauses:
+        clauses_sql = " ".join(clause.sql(dialect=sqlglot_dialect, copy=False) for clause in chained_sqlite_clauses)
+        rendered_sql = f"{rendered_sql} {clauses_sql}"
     if family != "postgres" or always_identity.isdisjoint(columns):
         return rendered_sql
     return _INSERT_VALUES_CLAUSE_PATTERN.sub(") OVERRIDING SYSTEM VALUE VALUES (", rendered_sql, count=1)
@@ -1858,7 +2153,7 @@ def _insert_table_rows_sync(
     table: str,
     rows: "list[dict[str, Any]]",
     columns: "list[_TableColumn]",
-    conflict_keys: "tuple[str, ...]",
+    conflict_keys: "tuple[tuple[str, ...], ...]",
     excluded_updates: "set[str]",
     batch_size: int,
     *,
@@ -1900,7 +2195,7 @@ async def _insert_table_rows_async(
     table: str,
     rows: "list[dict[str, Any]]",
     columns: "list[_TableColumn]",
-    conflict_keys: "tuple[str, ...]",
+    conflict_keys: "tuple[tuple[str, ...], ...]",
     excluded_updates: "set[str]",
     batch_size: int,
     *,
