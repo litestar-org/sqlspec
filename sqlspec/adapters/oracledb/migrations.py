@@ -223,7 +223,7 @@ class OracleMigrationTrackerMixin:
 class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMixin):
     """Oracle-specific sync migration tracker."""
 
-    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
+    uses_explicit_applied_columns: ClassVar[bool] = True
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
@@ -456,7 +456,7 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
 class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerMixin):
     """Oracle-specific async migration tracker."""
 
-    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
+    uses_explicit_applied_columns: ClassVar[bool] = True
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)

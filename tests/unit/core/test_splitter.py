@@ -6,7 +6,14 @@ from typing import Any
 import pytest
 
 import sqlspec.core.splitter as splitter_module
-from sqlspec.core.splitter import GenericDialectConfig, StatementSplitter, Token, TokenType, split_sql_script
+from sqlspec.core.splitter import (
+    GenericDialectConfig,
+    StatementSplitter,
+    Token,
+    TokenType,
+    split_sql_script,
+    tokenize_sql_script,
+)
 from sqlspec.exceptions import SQLParsingError
 
 _SPLITTER_COMPILED = (splitter_module.__file__ or "").endswith((".so", ".pyd"))
@@ -619,3 +626,69 @@ def test_splitter_dual_mode_matches_tokenizer(
 
     assert native_out == regex_out == legacy_out
     assert native_term == regex_term == legacy_term
+
+
+@pytest.mark.parametrize(
+    ("dialect", "script", "expected"),
+    [
+        (
+            "oracle",
+            "SELECT 10 / 2 FROM dual;\nBEGIN\n  NULL;\nEND;\n/\n",
+            [
+                (TokenType.OTHER, "/"),
+                (TokenType.TERMINATOR, ";"),
+                (TokenType.KEYWORD, "BEGIN"),
+                (TokenType.TERMINATOR, ";"),
+                (TokenType.KEYWORD, "END"),
+                (TokenType.TERMINATOR, ";"),
+                (TokenType.TERMINATOR, "/"),
+            ],
+        ),
+        (
+            "tsql",
+            "SELECT go FROM t;\nSELECT 'line1\nline2' GO\nFROM t;\nGO\nSELECT 2;\n",
+            [
+                (TokenType.KEYWORD, "go"),
+                (TokenType.TERMINATOR, ";"),
+                (TokenType.STRING_LITERAL, "'line1\nline2'"),
+                (TokenType.KEYWORD, "GO"),
+                (TokenType.TERMINATOR, ";"),
+                (TokenType.BATCH_SEPARATOR, "GO"),
+                (TokenType.TERMINATOR, ";"),
+            ],
+        ),
+        (
+            "postgres",
+            "-- line note\nSELECT $$ -- inner $$ FROM t;",
+            [
+                (TokenType.COMMENT_LINE, "-- line note"),
+                (TokenType.STRING_LITERAL, "$$ -- inner $$"),
+                (TokenType.TERMINATOR, ";"),
+            ],
+        ),
+        (
+            "mysql",
+            "SELECT 1; # mysql note\nSELECT 2;",
+            [(TokenType.TERMINATOR, ";"), (TokenType.COMMENT_LINE, "# mysql note"), (TokenType.TERMINATOR, ";")],
+        ),
+        (
+            "snowflake",
+            "// sf note\nSELECT 'https://x';",
+            [
+                (TokenType.COMMENT_LINE, "// sf note"),
+                (TokenType.STRING_LITERAL, "'https://x'"),
+                (TokenType.TERMINATOR, ";"),
+            ],
+        ),
+    ],
+    ids=["oracle-division-and-slash", "tsql-go-separator", "postgres-dollar-quote", "mysql-hash", "snowflake-slash"],
+)
+def test_tokenize_sql_script_dialect_tokens(dialect: str, script: str, expected: list[tuple[TokenType, str]]) -> None:
+    """tokenize_sql_script classifies dialect comments, batch separators, and standalone terminators."""
+    tokens = tokenize_sql_script(script, dialect=dialect)
+    observed = [
+        (token.type, token.value)
+        for token in tokens
+        if token.type != TokenType.WHITESPACE and (token.type != TokenType.OTHER or token.value in {"/", "go"})
+    ]
+    assert observed == expected

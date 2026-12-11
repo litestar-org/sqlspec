@@ -133,7 +133,6 @@ class Db2MigrationTrackerMixin:
             "applied_at",
             "execution_time_ms",
             "checksum",
-            "down_checksum",
             "applied_by",
         ]
         values: list[object] = [
@@ -144,9 +143,11 @@ class Db2MigrationTrackerMixin:
             utc_now(),
             execution_time_ms,
             checksum,
-            down_checksum,
             applied_by,
         ]
+        if down_checksum is not None:
+            columns.append("down_checksum")
+            values.append(down_checksum)
         if replaces:
             columns.append("replaces")
             values.append(replaces if isinstance(replaces, str) else ",".join(replaces))

@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from sqlspec.migrations.checksum import MigrationChecksums
+from sqlspec.exceptions import MigrationError
+from sqlspec.migrations.checksum import MigrationChecksums, match_migration_checksums
 from sqlspec.migrations.runner import BaseMigrationRunner, SyncMigrationRunner
+from sqlspec.migrations.utils import read_git_ref_migration_files
 
 
 @pytest.fixture
@@ -680,3 +682,55 @@ def test_content_only_checksum_golden_digests(
     digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
     assert digests.up == expected_up
     assert digests.down == expected_down
+
+
+def test_content_only_checksum_preserves_oracle_inline_division_and_standalone_slash() -> None:
+    """Oracle inline division stays in the digest while standalone / statement terminators are dropped."""
+    div_a = "-- name: migrate-0001-up\nSELECT 10 / 2 FROM dual;\n"
+    div_b = "-- name: migrate-0001-up\nSELECT 10 / 3 FROM dual;\n"
+    assert (
+        MigrationChecksums.from_content(div_a, dialect="oracle").up
+        != MigrationChecksums.from_content(div_b, dialect="oracle").up
+    )
+
+    with_slash = "-- name: migrate-0001-up\nBEGIN\n  NULL;\nEND;\n/\n"
+    without_slash = "-- name: migrate-0001-up\nBEGIN\n  NULL;\nEND;\n"
+    assert (
+        MigrationChecksums.from_content(with_slash, dialect="oracle").up
+        == MigrationChecksums.from_content(without_slash, dialect="oracle").up
+    )
+
+
+def test_content_only_checksum_preserves_python_code_sharing_line_with_docstring() -> None:
+    """A docstring sharing a line with executable code does not strip the executable statement."""
+    first = '"""doc"""; SQL = "SELECT 1"\ndef up():\n    return [SQL]\n'
+    second = '"""doc"""; SQL = "SELECT 2"\ndef up():\n    return [SQL]\n'
+    assert (
+        MigrationChecksums.from_content(first, suffix=".py").up
+        != MigrationChecksums.from_content(second, suffix=".py").up
+    )
+
+    unicode_doc_v1 = '"""Migration \u2014 adds table"""  # note v1\ndef up():\n    return ["SELECT 1"]\n'
+    unicode_doc_v2 = '"""Migration \u2014 updated text"""  # note v2\ndef up():\n    return ["SELECT 1"]\n'
+    assert (
+        MigrationChecksums.from_content(unicode_doc_v1, suffix=".py").up
+        == MigrationChecksums.from_content(unicode_doc_v2, suffix=".py").up
+    )
+
+
+def test_match_migration_checksums_rejects_non_ascii_down_checksum() -> None:
+    """Corrupted non-ASCII recorded_down_checksum reports a downgrade mismatch rather than passing."""
+    content = "-- name: migrate-0001-up\nCREATE TABLE t (id INT);\n-- name: migrate-0001-down\nDROP TABLE t;\n"
+    current = MigrationChecksums.from_content(content, dialect="postgres")
+    result = match_migration_checksums(
+        content, recorded_checksum=current.up, recorded_down_checksum="corrupted-\u00e9", dialect="postgres"
+    )
+    assert result.matched is False
+    assert result.drift_section == "downgrade"
+
+
+@pytest.mark.parametrize("bad_ref", ["", "   ", "-n", "--all"])
+def test_read_git_ref_migration_files_rejects_empty_or_flag_refs(tmp_path: Path, bad_ref: str) -> None:
+    """Empty or option-like git refs are rejected before running git commands."""
+    with pytest.raises(MigrationError, match="Invalid git ref"):
+        read_git_ref_migration_files(tmp_path, bad_ref)

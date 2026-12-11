@@ -1,5 +1,6 @@
 """Snowflake public execution, transaction, and migration behavior."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,6 +10,8 @@ from sqlspec.adapters.snowflake import SnowflakeDriver
 from sqlspec.core import StatementStack
 from sqlspec.exceptions import PermissionDeniedError, SQLParsingError, SQLSpecError
 from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.fixtures import load_table_fixtures_sync
+from sqlspec.utils.serializers import to_json
 
 
 def test_select_normalizes_names_and_decodes_variant(snowflake_connection: Any) -> None:
@@ -372,3 +375,29 @@ def test_async_query_reports_statement_and_emits_observer_events(snowflake_conne
         "SELECT ID FROM items WHERE ID = ?",
         "SELECT * FROM TABLE(RESULT_SCAN(?))",
     ]
+
+
+def test_execute_many_merge_and_fixtures_use_scalar_execute(snowflake_connection: Any, tmp_path: Path) -> None:
+    """Snowflake MERGE execute_many runs per-row scalar execute instead of connector executemany."""
+    driver = SnowflakeDriver(snowflake_connection)
+    merge_sql = (
+        'MERGE INTO "app_rules" AS t USING (SELECT :id AS "id", :rule_key AS "rule_key") AS s '
+        'ON t."id" = s."id" WHEN MATCHED THEN UPDATE SET "rule_key" = s."rule_key" '
+        'WHEN NOT MATCHED THEN INSERT ("id", "rule_key") VALUES (s."id", s."rule_key")'
+    )
+    result = driver.execute_many(merge_sql, [{"id": 1, "rule_key": "a"}, {"id": 2, "rule_key": "b"}])
+
+    assert result.rows_affected == 2
+    assert snowflake_connection.batch_calls == 0
+    assert len(snowflake_connection.calls) == 2
+
+    snowflake_connection.calls.clear()
+    (tmp_path / "app_rules.json").write_text(
+        to_json([{"id": 1, "rule_key": "a"}, {"id": 2, "rule_key": "b"}]), encoding="utf-8"
+    )
+    counts = load_table_fixtures_sync(driver, tmp_path, conflict_keys={"app_rules": (("id",), ("rule_key",))})
+
+    assert counts == {"app_rules": 2}
+    assert snowflake_connection.batch_calls == 0
+    merge_calls = [call for call in snowflake_connection.calls if call[0].startswith('MERGE INTO "app_rules"')]
+    assert len(merge_calls) == 2

@@ -291,6 +291,7 @@ class _ScriptRecordingDataDictionary:
                 "APPLIED_AT",
                 "EXECUTION_TIME_MS",
                 "CHECKSUM",
+                "DOWN_CHECKSUM",
                 "APPLIED_BY",
                 "REPLACES",
             )

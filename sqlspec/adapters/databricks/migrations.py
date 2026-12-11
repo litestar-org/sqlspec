@@ -38,7 +38,7 @@ _LEGACY_LEDGER_COLUMNS: Final[tuple[str, ...]] = tuple(c for c in _LEDGER_COLUMN
 class DatabricksSyncMigrationTracker(SyncMigrationTracker):
     """Track migrations with Delta Lake column types, backtick qualification, and UTC timestamps."""
 
-    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
+    uses_explicit_applied_columns: ClassVar[bool] = True
     _version_table_catalog: str | None
 
     def __init__(
@@ -152,6 +152,47 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
             .where_in("version_num", versions)
         )
 
+    def _record_statement(
+        self,
+        version: str,
+        version_type: str,
+        execution_sequence: int,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        applied_by: str,
+        replaces: Sequence[str] | str | None = None,
+        down_checksum: str | None = None,
+    ) -> Insert:
+        columns = [
+            "version_num",
+            "version_type",
+            "execution_sequence",
+            "description",
+            "applied_at",
+            "execution_time_ms",
+            "checksum",
+            "applied_by",
+        ]
+        values: list[object] = [
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            dt.datetime.now(dt.UTC),
+            execution_time_ms,
+            checksum,
+            applied_by,
+        ]
+        if down_checksum is not None:
+            columns.append("down_checksum")
+            values.append(down_checksum)
+        if replaces:
+            replaces_value = replaces if isinstance(replaces, str) else ",".join(replaces)
+            columns.append("replaces")
+            values.append(replaces_value)
+        return Insert(self.version_table, dialect="databricks").columns(*columns).values(*values)
+
     def _record_migration_statement(
         self,
         version: str,
@@ -163,30 +204,16 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
         applied_by: str,
         down_checksum: str | None = None,
     ) -> Insert:
-        return (
-            Insert(self.version_table, dialect="databricks")
-            .columns(
-                "version_num",
-                "version_type",
-                "execution_sequence",
-                "description",
-                "applied_at",
-                "execution_time_ms",
-                "checksum",
-                "down_checksum",
-                "applied_by",
-            )
-            .values(
-                version,
-                version_type,
-                execution_sequence,
-                description,
-                dt.datetime.now(dt.UTC),
-                execution_time_ms,
-                checksum,
-                down_checksum,
-                applied_by,
-            )
+        return self._record_statement(
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            None,
+            down_checksum,
         )
 
     def _record_squashed_migration_statement(
@@ -201,33 +228,16 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
         replaces: Sequence[str] | str,
         down_checksum: str | None = None,
     ) -> Insert:
-        replaces_value = replaces if isinstance(replaces, str) else ",".join(replaces)
-        return (
-            Insert(self.version_table, dialect="databricks")
-            .columns(
-                "version_num",
-                "version_type",
-                "execution_sequence",
-                "description",
-                "applied_at",
-                "execution_time_ms",
-                "checksum",
-                "down_checksum",
-                "applied_by",
-                "replaces",
-            )
-            .values(
-                version,
-                version_type,
-                execution_sequence,
-                description,
-                dt.datetime.now(dt.UTC),
-                execution_time_ms,
-                checksum,
-                down_checksum,
-                applied_by,
-                replaces_value,
-            )
+        return self._record_statement(
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+            down_checksum,
         )
 
 

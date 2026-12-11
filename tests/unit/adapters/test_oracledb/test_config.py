@@ -2609,44 +2609,59 @@ async def test_oracle_pool_checkout_tolerates_unsupported_transaction_priority(
             return oracledb.NotSupportedError(error_obj)
         return oracledb.DatabaseError(error_obj)
 
-    class Thick19cConnection:
+    class Thick19cPool:
         def __init__(self) -> None:
+            self.thin = False
+            self.priority_reads = 0
+            self.connections: list[Thick19cConnection] = []
+            self.release = AsyncMock() if asynchronous else Mock()
+            self.drop = AsyncMock() if asynchronous else Mock()
+
+            def _next_connection() -> "Thick19cConnection":
+                connection = Thick19cConnection(self)
+                self.connections.append(connection)
+                return connection
+
+            self.acquire = (
+                AsyncMock(side_effect=_next_connection) if asynchronous else Mock(side_effect=_next_connection)
+            )
+
+    class Thick19cConnection:
+        def __init__(self, owner: Thick19cPool) -> None:
+            self._pool = owner
             self.thin = False
             self.tag = ""
             self.autocommit = True
-            self.priority_reads = 0
             self.rollback = AsyncMock() if asynchronous else Mock()
 
         @property
         def transaction_priority(self) -> Any:
-            self.priority_reads += 1
+            self._pool.priority_reads += 1
             raise _unsupported_error()
 
         @transaction_priority.setter
         def transaction_priority(self, _value: Any) -> None:
             raise _unsupported_error()
 
-    conn = Thick19cConnection()
-    pool = MagicMock()
-    pool.thin = False
-    pool.acquire = AsyncMock(return_value=conn) if asynchronous else Mock(return_value=conn)
-    pool.release = AsyncMock() if asynchronous else Mock()
-    pool.drop = AsyncMock() if asynchronous else Mock()
+    pool = Thick19cPool()
 
     cfg_cls: Any = OracleAsyncConfig if asynchronous else OracleSyncConfig
     cfg = cfg_cls(connection_instance=pool)
 
     try:
+        acquired_connections: list[Any] = []
         for _ in range(2):
             ctx = cfg.provide_connection()
             if asynchronous:
                 async with ctx as acquired:
-                    assert acquired is conn
+                    acquired_connections.append(acquired)
             else:
                 with ctx as acquired:
-                    assert acquired is conn
+                    acquired_connections.append(acquired)
 
-        assert conn.priority_reads == 1
+        assert len(acquired_connections) == 2
+        assert acquired_connections[0] is not acquired_connections[1]
+        assert pool.priority_reads == 1
         assert pool.release.call_count == 2
         assert pool.drop.call_count == 0
 
@@ -2661,4 +2676,4 @@ async def test_oracle_pool_checkout_tolerates_unsupported_transaction_priority(
 
         assert pool.drop.call_count == 1
     finally:
-        oracle_core_module.forget_oracle_session_state(conn)
+        oracle_core_module.forget_oracle_session_state(pool)

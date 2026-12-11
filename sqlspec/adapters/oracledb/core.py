@@ -3374,24 +3374,26 @@ def get_oracle_transaction_priority(connection: Any, *, configured_priority: Any
     which corresponds to ``TransactionPriority.DEFAULT``. Mock connections that do
     not expose ``None`` or a ``TransactionPriority`` enum member return ``None``.
     Connections whose server or Oracle Client library does not support native
-    transaction priority return ``None`` and cache that result so subsequent
-    pool checkouts skip the attribute read.
+    transaction priority return ``None`` and cache that result by pool (or by
+    connection when unpooled) so subsequent pool checkouts skip the attribute read.
     """
     priority_type = getattr(oracledb_module, "TransactionPriority", None)
     if priority_type is None:
         return None
     if configured_priority is not None:
         return normalize_oracle_transaction_priority(configured_priority)
-    conn_id = id(connection)
-    if conn_id in _UNSUPPORTED_TX_PRIORITY_CONN_IDS:
+    pool = getattr(connection, "_pool", None)
+    cache_target = connection if pool is None else pool
+    cache_key = id(cache_target)
+    if cache_key in _UNSUPPORTED_TX_PRIORITY_CONN_IDS:
         return None
     try:
         current = getattr(connection, "transaction_priority", _MISSING_TRANSACTION_PRIORITY)
     except oracledb_module.Error as exc:
         if not _is_transaction_priority_unsupported(exc):
             raise with_cause(create_mapped_exception(exc), exc) from exc
-        _ensure_session_state_finalizer(connection)
-        _UNSUPPORTED_TX_PRIORITY_CONN_IDS.add(conn_id)
+        _ensure_session_state_finalizer(cache_target)
+        _UNSUPPORTED_TX_PRIORITY_CONN_IDS.add(cache_key)
         return None
     if current is _MISSING_TRANSACTION_PRIORITY:
         return None
@@ -5378,7 +5380,7 @@ def _is_transaction_priority_unsupported(error: BaseException) -> bool:
     """Return whether an Oracle error indicates transaction priority is unavailable."""
     if isinstance(error, oracledb_module.NotSupportedError):
         return True
-    error_obj = error.args[0] if getattr(error, "args", None) else None
+    error_obj = error.args[0] if error.args else None
     if error_obj is None:
         return False
     full_code = getattr(error_obj, "full_code", None)

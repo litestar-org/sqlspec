@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -26,6 +28,7 @@ from sqlspec.core import SQL, StatementConfig
 from sqlspec.core.result import SQLResult
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from sqlspec.exceptions import MigrationError, SQLSpecError
+from sqlspec.migrations.checksum import MigrationChecksums
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 
@@ -2045,60 +2048,78 @@ async def test_postgres_acquire_lock_timeout_raises_migration_error(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-async def test_tracker_migrates_missing_down_checksum_column(is_async: bool) -> None:
+async def test_tracker_migrates_missing_down_checksum_column(tmp_path: Path, is_async: bool) -> None:
     """Tracker self-healing adds down_checksum when existing tracking tables predate it."""
-    if is_async:
-        tracker_async = AsyncMigrationTracker()
-        existing = [
-            {"column_name": column.name}
-            for column in tracker_async._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-            if column.name != "down_checksum"
-        ]
-        driver_async = MagicMock()
-        driver_async.data_dictionary.get_columns = AsyncMock(return_value=existing)
-        driver_async.execute = AsyncMock()
-        await tracker_async._migrate_schema_if_needed(driver_async)  # pyright: ignore[reportPrivateUsage]
-        executed_sql = [str(call.args[0]) for call in driver_async.execute.call_args_list]
-    else:
-        tracker_sync = SyncMigrationTracker()
-        existing = [
-            {"column_name": column.name}
-            for column in tracker_sync._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-            if column.name != "down_checksum"
-        ]
-        driver_sync = MagicMock()
-        driver_sync.data_dictionary.get_columns.return_value = existing
-        tracker_sync._migrate_schema_if_needed(driver_sync)  # pyright: ignore[reportPrivateUsage]
-        executed_sql = [str(call.args[0]) for call in driver_sync.execute.call_args_list]
+    db_path = tmp_path / f"legacy_{'async' if is_async else 'sync'}.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "CREATE TABLE ddl_migrations ("
+            "version_num VARCHAR(32) PRIMARY KEY, "
+            "version_type VARCHAR(16), "
+            "execution_sequence INTEGER, "
+            "description TEXT, "
+            "applied_at TIMESTAMP, "
+            "execution_time_ms INTEGER, "
+            "checksum VARCHAR(64), "
+            "applied_by VARCHAR(255), "
+            "replaces VARCHAR(255))"
+        )
 
-    assert len(executed_sql) == 1
-    assert "ALTER TABLE" in executed_sql[0].upper()
-    assert "down_checksum" in executed_sql[0].lower()
+    if is_async:
+        config_async = AiosqliteConfig(connection_config={"database": str(db_path)})
+        try:
+            async with config_async.provide_session() as driver_async:
+                await AsyncMigrationTracker().ensure_tracking_table(driver_async)
+        finally:
+            await config_async.close_pool()
+    else:
+        config_sync = SqliteConfig(connection_config={"database": str(db_path)})
+        try:
+            with config_sync.provide_session() as driver_sync:
+                SyncMigrationTracker().ensure_tracking_table(driver_sync)
+        finally:
+            config_sync.close_pool()
+
+    with sqlite3.connect(db_path) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(ddl_migrations)").fetchall()}
+    assert "down_checksum" in columns
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-async def test_tracker_update_checksum_updates_down_checksum_and_description(is_async: bool) -> None:
+async def test_tracker_update_checksum_updates_down_checksum_and_description(tmp_path: Path, is_async: bool) -> None:
     """update_checksum updates checksum, down_checksum, and optional description."""
+    db_path = tmp_path / f"update_{'async' if is_async else 'sync'}.db"
     if is_async:
+        config_async = AiosqliteConfig(connection_config={"database": str(db_path)})
         tracker_async = AsyncMigrationTracker()
-        driver_async = MagicMock()
-        driver_async.execute = AsyncMock()
-        driver_async.commit = AsyncMock()
-        await tracker_async.update_checksum(
-            driver_async, "0001", "a" * 64, down_checksum="b" * 64, description="updated_desc"
-        )
-        stmt = driver_async.execute.call_args.args[0]
+        try:
+            async with config_async.provide_session() as driver_async:
+                await tracker_async.ensure_tracking_table(driver_async)
+                await tracker_async.record_migration(driver_async, "0001", "initial", 1, "0" * 64)
+                await tracker_async.update_checksum(
+                    driver_async, "0001", "a" * 64, down_checksum="b" * 64, description="updated_desc"
+                )
+        finally:
+            await config_async.close_pool()
     else:
+        config_sync = SqliteConfig(connection_config={"database": str(db_path)})
         tracker_sync = SyncMigrationTracker()
-        driver_sync = MagicMock()
-        tracker_sync.update_checksum(driver_sync, "0001", "a" * 64, down_checksum="b" * 64, description="updated_desc")
-        stmt = driver_sync.execute.call_args.args[0]
+        try:
+            with config_sync.provide_session() as driver_sync:
+                tracker_sync.ensure_tracking_table(driver_sync)
+                tracker_sync.record_migration(driver_sync, "0001", "initial", 1, "0" * 64)
+                tracker_sync.update_checksum(
+                    driver_sync, "0001", "a" * 64, down_checksum="b" * 64, description="updated_desc"
+                )
+        finally:
+            config_sync.close_pool()
 
-    rendered = str(stmt)
-    assert "checksum" in rendered.lower()
-    assert "down_checksum" in rendered.lower()
-    assert "description" in rendered.lower()
+    with sqlite3.connect(db_path) as connection:
+        row = connection.execute(
+            "SELECT checksum, down_checksum, description FROM ddl_migrations WHERE version_num = '0001'"
+        ).fetchone()
+    assert row == ("a" * 64, "b" * 64, "updated_desc")
 
 
 @pytest.mark.parametrize(
@@ -2106,26 +2127,47 @@ async def test_tracker_update_checksum_updates_down_checksum_and_description(is_
     [OracleSyncMigrationTracker, DatabricksSyncMigrationTracker, SnowflakeSyncMigrationTracker],
     ids=["oracle", "databricks", "snowflake"],
 )
-def test_explicit_column_trackers_toggle_down_checksum_in_select(tracker_cls: type[SyncMigrationTracker]) -> None:
-    """Explicit-column trackers omit down_checksum when include_down_checksum=False and include it when True."""
+def test_explicit_column_trackers_toggle_down_checksum_in_select(
+    tmp_path: Path, tracker_cls: type[SyncMigrationTracker]
+) -> None:
+    """Explicit-column trackers omit down_checksum on legacy tables and select it when present."""
     tracker = tracker_cls()
-    assert tracker._EXPLICIT_APPLIED_COLUMNS is True  # pyright: ignore[reportPrivateUsage]
+    assert tracker.uses_explicit_applied_columns is True
 
-    with_down = str(tracker._applied_migrations_query(include_down_checksum=True))  # pyright: ignore[reportPrivateUsage]
-    without_down = str(tracker._applied_migrations_query(include_down_checksum=False))  # pyright: ignore[reportPrivateUsage]
-
-    assert "down_checksum" in with_down.lower()
-    assert "down_checksum" not in without_down.lower()
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    sql_body = "-- name: migrate-0001-up\nCREATE TABLE items (id INT);\n"
+    (migrations_dir / "0001_init.sql").write_text(sql_body, encoding="utf-8")
+    expected_checksum = MigrationChecksums.from_content(sql_body, dialect="sqlite").up
 
     driver = MagicMock()
     driver.data_dictionary.get_tables.return_value = [{"table_name": tracker.version_table_name}]
     driver.data_dictionary.get_columns.return_value = [{"column_name": "version_num"}, {"column_name": "checksum"}]
-    driver.execute.return_value = SQLResult(data=[{"version_num": "0001", "checksum": "abc"}])
+    driver.execute.return_value = SQLResult(data=[{"version_num": "0001", "checksum": expected_checksum}])
 
-    commands = SyncMigrationCommands.__new__(SyncMigrationCommands)
+    tracker.get_applied_migrations(driver, include_down_checksum=True)
+    with_down = str(driver.execute.call_args.args[0])
+    tracker.get_applied_migrations(driver, include_down_checksum=False)
+    without_down = str(driver.execute.call_args.args[0])
+
+    assert "down_checksum" in with_down.lower()
+    assert "down_checksum" not in without_down.lower()
+
+    @contextmanager
+    def _fake_session() -> Iterator[Any]:
+        yield driver
+
+    config = SqliteConfig(
+        connection_config={"database": ":memory:"},
+        migration_config={"script_location": str(migrations_dir), "enabled": True},
+    )
+    commands = SyncMigrationCommands(config)
     commands.tracker = tracker
-    rows = commands._read_applied_migrations(driver)  # pyright: ignore[reportPrivateUsage]
+    driver.execute.reset_mock()
+    config.provide_session = _fake_session  # type: ignore[method-assign]
 
-    assert rows == [{"version_num": "0001", "checksum": "abc"}]
+    report = commands.verify(echo=False)
+
+    assert report["valid"] is True
     executed_query = str(driver.execute.call_args.args[0])
     assert "down_checksum" not in executed_query.lower()

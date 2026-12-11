@@ -179,8 +179,12 @@ async def test_verify_strict_fails_on_tampered_files(
     else:
         (directory / "0002_orders.sql").write_text(ORDERS_SQL_TAMPERED, encoding="utf-8")
 
-    with pytest.raises(MigrationError, match="checksum mismatch"):
+    with pytest.raises(MigrationError) as exc_info:
         await _call(commands, "verify", strict=True, echo=False)
+    message = str(exc_info.value)
+    assert "checksum mismatch" in message
+    assert "recorded " in message
+    assert "current " in message
 
 
 @pytest.mark.parametrize("command", ["upgrade", "verify"])
@@ -403,7 +407,7 @@ async def test_direction_aware_drift_and_per_run_verify_checksums_override(
     assert report["checksum_mismatches"][0]["file_path"] == str(migration_file)
     assert report["checksum_mismatches"][0]["expected_down"] != report["checksum_mismatches"][0]["actual_down"]
 
-    with pytest.raises(MigrationError, match="0001 \\(downgrade section\\)"):
+    with pytest.raises(MigrationError, match="0001 \\(downgrade section:"):
         await _call(commands, "downgrade", "-1", echo=False)
 
     monkeypatch.setenv("SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS", "bogus")
@@ -424,7 +428,7 @@ async def test_direction_aware_drift_and_per_run_verify_checksums_override(
         "-- name: migrate-0001-down\nDROP TABLE IF EXISTS items;\n",
         encoding="utf-8",
     )
-    with pytest.raises(MigrationError, match="0001 \\(upgrade section\\)"):
+    with pytest.raises(MigrationError, match="0001 \\(upgrade section:"):
         await _call(commands, "upgrade", echo=False)
     await _call(commands, "upgrade", verify_checksums=False, echo=False)
 
@@ -468,7 +472,24 @@ async def test_fix_accept_checksums_versions_and_prompt_safety(
     with pytest.raises(MigrationError, match="not applied"):
         await _call(commands, "fix", accept_checksums=True, versions=["9999"])
 
+    with pytest.raises(MigrationError, match="At least one version must be specified"):
+        await _call(commands, "fix", accept_checksums=True, versions=[])
+
+    with pytest.raises(MigrationError, match="Cannot combine --no-database"):
+        await _call(commands, "fix", accept_checksums=True, update_database=False)
+
+    with pytest.raises(MigrationError, match="Cannot combine --no-database"):
+        await _call(commands, "fix", versions=["0001"], update_database=False)
+
+    timestamp_file = directory / "20260101120000_pending.sql"
+    timestamp_file.write_text(
+        "-- name: migrate-20260101120000-up\nCREATE TABLE pending_t (id INT);\n", encoding="utf-8"
+    )
+
     await _call(commands, "fix", accept_checksums=True, versions=["0001"])
+    assert timestamp_file.exists()
+    timestamp_file.unlink()
+
     report_after_0001 = await _call(commands, "verify", echo=False)
     assert [item["version"] for item in report_after_0001["checksum_mismatches"]] == ["0002"]
 
@@ -552,8 +573,34 @@ def test_verify_against_ref_detects_edits_deletions_formatting_renames_and_squas
 
     (migrations_dir / "0001_users.sql").unlink()
     (migrations_dir / "0001_squashed.sql").write_text(
-        "-- Squashed from: 0001, 0002\n-- name: migrate-0001-up\nCREATE TABLE users (id INT);\n", encoding="utf-8"
+        "-- Squashed from: 0001, 0002\n-- name: migrate-0001-up\nCREATE TABLE users (id INT);\nCREATE TABLE posts (id INT);\n",
+        encoding="utf-8",
     )
+    reused_version_squash = commands.verify(against_ref="main", echo=False)
+    assert reused_version_squash["valid"] is True
+
+    _git("add", "-A")
+    _git("commit", "-m", "squash 0001 and 0002")
+    (migrations_dir / "0001_squashed.sql").write_text(
+        "-- Squashed from: 0001, 0002\n-- name: migrate-0001-up\nCREATE TABLE users (id INT, hacked INT);\nCREATE TABLE posts (id INT);\n",
+        encoding="utf-8",
+    )
+    edited_squash = commands.verify(against_ref="HEAD", echo=False)
+    assert edited_squash["valid"] is False
+    assert [item["version"] for item in edited_squash["checksum_mismatches"]] == ["0001"]
+
+    (migrations_dir / "0003_tags.sql").unlink()
+    (migrations_dir / "0001_squashed.sql").write_text(
+        "-- Squashed from: 0001, 0002, 0003\n-- name: migrate-0001-up\nCREATE TABLE users (id INT);\n"
+        "CREATE TABLE posts (id INT);\nCREATE TABLE tags (id INT);\n",
+        encoding="utf-8",
+    )
+    resquash_report = commands.verify(against_ref="HEAD", echo=False)
+    assert resquash_report["valid"] is True
+    (migrations_dir / "0003_tags.sql").write_text(
+        "-- name: migrate-0003-up\nCREATE TABLE tags (id INT);\n", encoding="utf-8"
+    )
+
     (migrations_dir / "0001_squashed.sql").unlink()
     (migrations_dir / "0005_squashed.sql").write_text(
         "-- Squashed from: 0001, 0002\n-- name: migrate-0005-up\nCREATE TABLE users (id INT);\n", encoding="utf-8"

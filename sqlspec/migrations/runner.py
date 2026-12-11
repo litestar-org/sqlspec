@@ -10,20 +10,12 @@ import re
 import time
 from abc import abstractmethod
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from sqlspec.core.statement import SQL
 from sqlspec.exceptions import MigrationError, with_cause
 from sqlspec.loader import SQLFileLoader
-from sqlspec.migrations.checksum import (
-    ChecksumMatch,
-    MigrationChecksums,
-    _canonicalize_legacy_content,
-    _canonicalize_marker_content,
-    _canonicalize_md5_with_version_header,
-    _matches_md5_checksum,
-    match_migration_checksums,
-)
+from sqlspec.migrations.checksum import MigrationChecksums, _canonicalize_marker_content, match_migration_checksums
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.loaders import (
     PythonFileLoader,
@@ -60,7 +52,6 @@ logger = get_logger("sqlspec.migrations.runner")
 
 _SCHEMA_DIRECTIVE_PATTERN = re.compile(r"^--\s*schema:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
 _SCHEMA_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
-_GENERIC_DIALECTS: Final[frozenset[str]] = frozenset({"", "generic", "unknown"})
 
 
 def _driver_in_transaction_sync(driver: Any) -> bool:
@@ -214,26 +205,6 @@ class BaseMigrationRunner:
             return None
         return cast("Literal['content', 'marker', 'legacy']", result.format)
 
-    @staticmethod
-    def audit_migration_checksums(
-        content: str,
-        recorded_checksum: str,
-        recorded_down_checksum: "str | None" = None,
-        *,
-        suffix: str = ".sql",
-        dialect: "str | None" = None,
-        previous_version: "str | None" = None,
-    ) -> ChecksumMatch:
-        """Compare recorded upgrade and downgrade digests against current file content."""
-        return match_migration_checksums(
-            content,
-            recorded_checksum,
-            recorded_down_checksum,
-            suffix=suffix,
-            dialect=dialect,
-            previous_version=previous_version,
-        )
-
     def set_summary_only(self, value: bool) -> None:
         """Set summary-only logging behavior for migration runner."""
         self.summary_only = value
@@ -324,7 +295,8 @@ class BaseMigrationRunner:
         Returns:
             ``MigrationChecksums`` containing ``up`` and optional ``down`` digests.
         """
-        resolved_dialect = self._checksum_dialect() if dialect is None else dialect
+        raw_dialect = self.context.dialect if self.context is not None else None
+        resolved_dialect = (raw_dialect or None) if dialect is None else (dialect or None)
         return MigrationChecksums.from_content(content, suffix=suffix, dialect=resolved_dialect)
 
     @abstractmethod
@@ -368,32 +340,10 @@ class BaseMigrationRunner:
         migration_config = cast("dict[str, Any]", config.migration_config) or {}
         return bool(migration_config.get("transactional", True))
 
-    def _checksum_dialect(self) -> "str | None":
-        """Return the normalized dialect from the migration context, or None for generic SQL."""
-        raw_dialect = self.context.dialect if self.context is not None else None
-        if raw_dialect is None or raw_dialect.lower() in _GENERIC_DIALECTS:
-            return None
-        return raw_dialect
-
     @staticmethod
     def _canonicalize_migration_content(content: str) -> str:
         """Replace version-dependent headers with version-free markers before hashing."""
         return _canonicalize_marker_content(content)
-
-    @staticmethod
-    def _canonicalize_legacy_migration_content(content: str) -> str:
-        """Strip version-dependent single-line headers entirely, matching earlier recorded digests."""
-        return _canonicalize_legacy_content(content)
-
-    @staticmethod
-    def _canonicalize_md5_with_version_header(content: str) -> str:
-        """Strip own-version name headers while retaining ``Version:`` header lines."""
-        return _canonicalize_md5_with_version_header(content)
-
-    @staticmethod
-    def _matches_md5_checksum(content: str, recorded: bytes, *, previous_version: "str | None" = None) -> bool:
-        """Check historical MD5 digest forms that retained ``Version:`` headers or raw content."""
-        return _matches_md5_checksum(content, recorded, previous_version=previous_version)
 
     def _log_migration_event(self, level: int, event: str, **extra_fields: Any) -> None:
         """Log migration events, respecting use_logger and summary_only settings."""
@@ -592,13 +542,9 @@ class BaseMigrationRunner:
         self._metric("migrations.metadata.bytes", float(stat_result.st_size))
 
         content = file_path.read_text(encoding="utf-8")
-        if file_path.suffix.lower() == ".sql":
-            checksum = self.calculate_checksum(content)
-            down_checksum = self.calculate_checksums(content, suffix=file_path.suffix).down
-        else:
-            checksums = self.calculate_checksums(content, suffix=file_path.suffix)
-            checksum = checksums.up
-            down_checksum = checksums.down
+        checksums = self.calculate_checksums(content, suffix=file_path.suffix)
+        checksum = checksums.up
+        down_checksum = checksums.down
         if version is None:
             version = self._extract_version(file_path.name)
             if version and not version.startswith("ext_"):

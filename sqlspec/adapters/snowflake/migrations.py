@@ -16,7 +16,7 @@ __all__ = ("SnowflakeSyncMigrationTracker",)
 class SnowflakeSyncMigrationTracker(SyncMigrationTracker):
     """Track migrations with Snowflake types and explicit lowercase result aliases."""
 
-    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
+    uses_explicit_applied_columns: ClassVar[bool] = True
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         name = quote_identifier(normalize_identifier(version_table_name, "snowflake"))

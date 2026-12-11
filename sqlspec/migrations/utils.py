@@ -366,9 +366,14 @@ def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[t
         ``migrations_path`` at ``git_ref``.
 
     Raises:
-        MigrationError: If ``migrations_path`` is outside a git repository, ``git`` is unavailable,
-            or ``git_ref`` cannot be resolved (for example in a shallow clone).
+        MigrationError: If ``git_ref`` is invalid, ``migrations_path`` is outside a git repository,
+            ``git`` is unavailable, or ``git_ref`` cannot be resolved (for example in a shallow clone).
     """
+    cleaned_ref = git_ref.strip()
+    if not cleaned_ref or cleaned_ref.startswith("-"):
+        msg = f"Invalid git ref {git_ref!r}: must be a non-empty ref not starting with '-'."
+        raise MigrationError(msg)
+
     resolved_dir = migrations_path.resolve()
     probe_dir = resolved_dir
     while not probe_dir.exists() and probe_dir != probe_dir.parent:
@@ -399,32 +404,42 @@ def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[t
 
     try:
         ref_result = subprocess.run(  # noqa: S603
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{git_ref}^{{commit}}"],  # noqa: S607
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(repo_root),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                f"{cleaned_ref}^{{commit}}",
+            ],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
     except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
-        msg = f"Failed to resolve git ref '{git_ref}': {exc}"
+        msg = f"Failed to resolve git ref '{cleaned_ref}': {exc}"
         raise with_cause(MigrationError(msg), exc) from exc
 
-    if ref_result.returncode != 0:
+    resolved_commit = ref_result.stdout.strip()
+    if ref_result.returncode != 0 or not resolved_commit:
         msg = (
-            f"Git ref '{git_ref}' was not found in '{repo_root}'. "
-            f"If this is a shallow clone, fetch the ref first (for example: git fetch origin {git_ref})."
+            f"Git ref '{cleaned_ref}' was not found in '{repo_root}'. "
+            f"If this is a shallow clone, fetch the ref first (for example: git fetch origin {cleaned_ref})."
         )
         raise MigrationError(msg)
 
-    ls_cmd = ["git", "-C", str(repo_root), "ls-tree", "-z", "--name-only", git_ref]
+    ls_cmd = ["git", "-C", str(repo_root), "ls-tree", "-z", "--name-only", resolved_commit]
     if rel_dir and rel_dir != ".":
-        ls_cmd.append(f"{rel_dir}/")
+        ls_cmd.extend(["--", f"{rel_dir}/"])
     try:
         ls_result = subprocess.run(  # noqa: S603
             ls_cmd, capture_output=True, text=True, timeout=10, check=False
         )
     except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
-        msg = f"Failed to list files at git ref '{git_ref}': {exc}"
+        msg = f"Failed to list files at git ref '{cleaned_ref}': {exc}"
         raise with_cause(MigrationError(msg), exc) from exc
 
     if ls_result.returncode != 0:
@@ -439,17 +454,22 @@ def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[t
             continue
         try:
             show_result = subprocess.run(  # noqa: S603
-                ["git", "-C", str(repo_root), "show", f"{git_ref}:{entry}"],  # noqa: S607
+                ["git", "-C", str(repo_root), "show", "--end-of-options", f"{resolved_commit}:{entry}"],  # noqa: S607
                 capture_output=True,
                 timeout=10,
                 check=False,
             )
         except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
-            msg = f"Failed to read '{entry}' at git ref '{git_ref}': {exc}"
+            msg = f"Failed to read '{entry}' at git ref '{cleaned_ref}': {exc}"
             raise with_cause(MigrationError(msg), exc) from exc
         if show_result.returncode != 0:
             continue
-        files.append((entry, show_result.stdout.decode("utf-8")))
+        try:
+            content = show_result.stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            msg = f"Migration file '{entry}' at git ref '{cleaned_ref}' is not valid UTF-8."
+            raise with_cause(MigrationError(msg), exc) from exc
+        files.append((entry, content))
     return files
 
 

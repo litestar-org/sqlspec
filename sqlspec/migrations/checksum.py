@@ -12,13 +12,16 @@ import io
 import re
 import tokenize
 from collections.abc import Callable
-from typing import Final, Literal, NamedTuple, cast
+from typing import Final, Literal, NamedTuple
 
 from sqlspec.core.splitter import TokenType, tokenize_sql_script
 from sqlspec.loader import INCLUDE_MARKER_PATTERN, SLOT_MARKER_PATTERN, _section_markers
 
 __all__ = (
+    "AuditDirection",
+    "ChecksumFormat",
     "ChecksumMatch",
+    "DriftSection",
     "MigrationChecksums",
     "canonicalize_python_sections",
     "canonicalize_sql_sections",
@@ -180,7 +183,8 @@ def canonicalize_python_sections(content: str) -> tuple[str, str | None]:
     except SyntaxError:
         return normalized_content, None
 
-    docstring_lines = _collect_docstring_lines(tree)
+    raw_lines = normalized_content.split("\n")
+    docstring_lines = _collect_docstring_lines(tree, raw_lines)
     down_lines = _collect_down_function_lines(tree)
     replaces_directive = _extract_python_docstring_replaces(tree)
 
@@ -197,7 +201,7 @@ def canonicalize_python_sections(content: str) -> tuple[str, str | None]:
         up_lines.append(replaces_directive)
     down_out: list[str] = []
 
-    for lineno, raw_line in enumerate(normalized_content.split("\n"), start=1):
+    for lineno, raw_line in enumerate(raw_lines, start=1):
         if lineno in docstring_lines:
             continue
         cleaned = raw_line
@@ -249,15 +253,14 @@ def match_migration_checksums(
         return ChecksumMatch(False, "mismatch", False, "unknown", current)
 
     recorded_up = recorded_checksum.lower().encode("ascii")
-    recorded_down = (
-        recorded_down_checksum.lower().encode("ascii")
-        if recorded_down_checksum and recorded_down_checksum.isascii()
-        else None
-    )
+    has_recorded_down = bool(recorded_down_checksum)
+    recorded_down: bytes | None = None
+    if recorded_down_checksum and recorded_down_checksum.isascii():
+        recorded_down = recorded_down_checksum.lower().encode("ascii")
 
     up_matches = hmac.compare_digest(current.up.encode("ascii"), recorded_up)
     if up_matches:
-        if recorded_down is None and current.down is None:
+        if not has_recorded_down and current.down is None:
             return ChecksumMatch(True, "content", False, None, current)
         if (
             recorded_down is not None
@@ -267,8 +270,12 @@ def match_migration_checksums(
             return ChecksumMatch(True, "content", False, None, current)
         return ChecksumMatch(False, "mismatch", False, "downgrade", current)
 
-    if recorded_down is not None:
-        down_matches = current.down is not None and hmac.compare_digest(current.down.encode("ascii"), recorded_down)
+    if has_recorded_down:
+        down_matches = (
+            recorded_down is not None
+            and current.down is not None
+            and hmac.compare_digest(current.down.encode("ascii"), recorded_down)
+        )
         drift: DriftSection = "upgrade" if down_matches else "both"
         return ChecksumMatch(False, "mismatch", False, drift, current)
 
@@ -345,15 +352,7 @@ def _canonicalize_sql_fragment(fragment: str, *, dialect: str | None) -> str:
             pending_space = False
             suppress_next_space = False
             continue
-        if tok_type in {TokenType.STRING_LITERAL, TokenType.QUOTED_IDENTIFIER}:
-            if parts and pending_space and not suppress_next_space:
-                parts.append(" ")
-            parts.append(val)
-            pending_space = False
-            suppress_next_space = False
-            continue
-
-        if val in _PUNCTUATION_NO_SPACE:
+        if tok_type not in {TokenType.STRING_LITERAL, TokenType.QUOTED_IDENTIFIER} and val in _PUNCTUATION_NO_SPACE:
             parts.append(val)
             pending_space = False
             suppress_next_space = True
@@ -390,8 +389,8 @@ def _normalize_kept_block_comment(value: str) -> str | None:
     return None
 
 
-def _collect_docstring_lines(tree: ast.Module) -> set[int]:
-    """Collect 1-indexed line numbers covered by module, class, and function docstrings."""
+def _collect_docstring_lines(tree: ast.Module, raw_lines: list[str]) -> set[int]:
+    """Collect 1-indexed line numbers covered exclusively by module, class, and function docstrings."""
     lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
@@ -401,8 +400,20 @@ def _collect_docstring_lines(tree: ast.Module) -> set[int]:
                 and isinstance(first.value, ast.Constant)
                 and isinstance(first.value.value, str)
             ):
-                end_line = first.end_lineno if first.end_lineno is not None else first.lineno
-                lines.update(range(first.lineno, end_line + 1))
+                start_line = first.lineno
+                end_line = first.end_lineno if first.end_lineno is not None else start_line
+                if not isinstance(node, ast.Module) and start_line <= node.lineno:
+                    continue
+                if len(node.body) > 1 and node.body[1].lineno <= end_line:
+                    continue
+                first_line_bytes = raw_lines[start_line - 1].encode("utf-8")
+                if first_line_bytes[: first.col_offset].strip():
+                    continue
+                if first.end_col_offset is not None:
+                    trailing = raw_lines[end_line - 1].encode("utf-8")[first.end_col_offset :].strip()
+                    if trailing and not trailing.startswith(b"#"):
+                        continue
+                lines.update(range(start_line, end_line + 1))
     return lines
 
 
@@ -486,11 +497,6 @@ def _canonicalize_marker_content(content: str) -> str:
     return _CHECKSUM_HEADER_PATTERN.sub(_checksum_substitution(False), content)
 
 
-def _canonicalize_legacy_content(content: str) -> str:
-    """Compute the stripped-header legacy canonicalization."""
-    return _CHECKSUM_HEADER_PATTERN.sub(_checksum_substitution(True), content)
-
-
 def _canonicalize_md5_with_version_header(content: str) -> str:
     """Strip own-version name headers while retaining ``Version:`` lines for pre-v0.67 MD5 matching."""
     return _CHECKSUM_HEADER_PATTERN.sub(_checksum_substitution(True, strip_version=False), content)
@@ -521,7 +527,7 @@ def _match_historical_checksum(
         ch in "0123456789abcdefABCDEF" for ch in recorded_checksum
     )
     marker_bytes = _canonicalize_marker_content(content).encode("utf-8")
-    legacy_bytes = _canonicalize_legacy_content(content).encode("utf-8")
+    legacy_bytes = _CHECKSUM_HEADER_PATTERN.sub(_checksum_substitution(True), content).encode("utf-8")
     if use_md5:
         marker_digest = hashlib.md5(marker_bytes, usedforsecurity=False).hexdigest()
         legacy_digest = hashlib.md5(legacy_bytes, usedforsecurity=False).hexdigest()
@@ -534,4 +540,4 @@ def _match_historical_checksum(
         return "legacy"
     if use_md5 and _matches_md5_checksum(content, recorded, previous_version=previous_version):
         return "legacy"
-    return cast("Literal['marker', 'legacy'] | None", None)
+    return None

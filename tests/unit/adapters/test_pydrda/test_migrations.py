@@ -198,6 +198,20 @@ def test_record_migration_statement_binds_naive_utc_timestamp() -> None:
     assert applied_at.tzinfo is None
     assert before <= applied_at <= after
     assert "replaces" not in built.sql
+    assert "down_checksum" not in built.sql
+
+    with_down = tracker._record_migration_statement(
+        version="0001",
+        version_type="sequential",
+        execution_sequence=1,
+        description="initial",
+        execution_time_ms=42,
+        checksum="abc123",
+        applied_by="tester",
+        down_checksum="down123",
+    ).build(dialect="db2")
+    assert "down_checksum" in with_down.sql
+    assert with_down.parameters["down_checksum"] == "down123"
 
 
 @pytest.mark.parametrize(
@@ -229,6 +243,21 @@ def test_record_squashed_migration_statement_binds_naive_utc_and_replaces(
     assert before <= applied_at <= after
     assert params[-1] == expected_replaces
     assert "replaces" in built.sql
+    assert "down_checksum" not in built.sql
+
+    with_down = tracker._record_squashed_migration_statement(
+        version="0003",
+        version_type="squashed",
+        execution_sequence=3,
+        description="squash",
+        execution_time_ms=15,
+        checksum="def456",
+        applied_by="tester",
+        replaces=replaces_input,
+        down_checksum="down456",
+    ).build(dialect="db2")
+    assert "down_checksum" in with_down.sql
+    assert with_down.parameters["down_checksum"] == "down456"
 
 
 @pytest.mark.parametrize(

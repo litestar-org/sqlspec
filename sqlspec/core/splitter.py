@@ -1771,6 +1771,11 @@ def split_sql_script(script: str, dialect: str | None = None, strip_trailing_ter
 def tokenize_sql_script(script: str, dialect: str | None = None) -> "list[Token]":
     """Tokenize a SQL script using the dialect-aware statement splitter lexer.
 
+    Validates dialect special terminator handlers (such as Oracle standalone ``/``)
+    so non-terminating occurrences like inline division emit ``TokenType.OTHER``, and
+    tags standalone dialect batch separators (such as T-SQL ``GO``) as
+    ``TokenType.BATCH_SEPARATOR``.
+
     Args:
         script: SQL text to tokenize.
         dialect: Optional SQL dialect name.
@@ -1779,7 +1784,29 @@ def tokenize_sql_script(script: str, dialect: str | None = None) -> "list[Token]
         Ordered list of lexical tokens.
     """
     splitter = _get_cached_splitter(dialect, strip_trailing_terminator=False)
-    return splitter._tokenize(script)
+    tokens = splitter._tokenize(script)
+    dialect_cfg = splitter._dialect
+    special_terminators = dialect_cfg.special_terminators
+    batch_separators = dialect_cfg.batch_separators
+    if not special_terminators and not batch_separators:
+        return tokens
+    normalized: list[Token] = []
+    for idx, token in enumerate(tokens):
+        if token.type == TokenType.TERMINATOR and token.value in special_terminators:
+            handler = special_terminators[token.value]
+            if not handler(tokens, idx) or not _has_only_ignorable_rest_of_line(tokens, idx):
+                normalized.append(Token(TokenType.OTHER, token.value, token.line, token.column, token.position))
+                continue
+        elif (
+            token.type == TokenType.KEYWORD
+            and batch_separators
+            and token.value.upper() in batch_separators
+            and _is_standalone_line_token(tokens, idx)
+        ):
+            normalized.append(Token(TokenType.BATCH_SEPARATOR, token.value, token.line, token.column, token.position))
+            continue
+        normalized.append(token)
+    return normalized
 
 
 def contains_statement_terminator(fragment: str, dialect: str | None = None) -> bool:
@@ -1915,3 +1942,35 @@ def _nested_block_comment_token(text: str, position: int, line: int, column: int
                 next_open = text.find("/*", idx)
             next_close = text.find("*/", idx)
     return Token(type=TokenType.COMMENT_BLOCK, value=text[position:idx], line=line, column=column, position=position)
+
+
+def _has_only_ignorable_rest_of_line(tokens: "list[Token]", current_pos: int) -> bool:
+    """Return whether only whitespace or comments follow ``current_pos`` on the same line."""
+    pos = current_pos + 1
+    while pos < len(tokens):
+        token = tokens[pos]
+        if token.type == TokenType.WHITESPACE:
+            if "\n" in token.value:
+                return True
+            pos += 1
+            continue
+        if token.type in _COMMENT_TOKEN_TYPES:
+            if "\n" in token.value:
+                return True
+            pos += 1
+            continue
+        return False
+    return True
+
+
+def _is_standalone_line_token(tokens: "list[Token]", current_pos: int) -> bool:
+    """Return whether ``current_pos`` is the sole non-comment, non-whitespace token on its line."""
+    pos = current_pos - 1
+    while pos >= 0:
+        token = tokens[pos]
+        if token.type not in _SLASH_PREFIX_TOKEN_TYPES:
+            return False
+        if "\n" in token.value:
+            break
+        pos -= 1
+    return _has_only_ignorable_rest_of_line(tokens, current_pos)

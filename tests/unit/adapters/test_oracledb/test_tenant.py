@@ -951,40 +951,53 @@ async def test_tenant_lease_checkout_tolerates_unsupported_transaction_priority(
             return oracledb.NotSupportedError(error_obj)
         return oracledb.DatabaseError(error_obj)
 
+    class FakePool:
+        def __init__(self) -> None:
+            self.priority_reads = 0
+            self.connections: list[Any] = []
+            self.release = (AsyncMock if mode == "async" else MagicMock)()
+            self.drop = (AsyncMock if mode == "async" else MagicMock)()
+
+            def _next_connection() -> Any:
+                connection = _connection(mode, connection_type=UnsupportedPriorityConnection)
+                connection._pool = self
+                connection.rollback = (AsyncMock if mode == "async" else MagicMock)()
+                self.connections.append(connection)
+                return connection
+
+            self.acquire = (AsyncMock if mode == "async" else MagicMock)(side_effect=_next_connection)
+
     class UnsupportedPriorityConnection(SimpleNamespace):
-        priority_reads: int = 0
+        _pool: FakePool
 
         @property
         def transaction_priority(self) -> Any:
-            self.priority_reads += 1
+            self._pool.priority_reads += 1
             raise _unsupported_error()
 
         @transaction_priority.setter
         def transaction_priority(self, _value: Any) -> None:
             raise _unsupported_error()
 
-    conn = _connection(mode, connection_type=UnsupportedPriorityConnection)
-    conn.rollback = (AsyncMock if mode == "async" else MagicMock)()
-    pool = SimpleNamespace(
-        acquire=(AsyncMock if mode == "async" else MagicMock)(return_value=conn),
-        release=(AsyncMock if mode == "async" else MagicMock)(),
-        drop=(AsyncMock if mode == "async" else MagicMock)(),
-    )
+    pool = FakePool()
     cfg_cls: Any = OracleSyncConfig if mode == "sync" else OracleAsyncConfig
     config = cfg_cls(driver_features={"tenant_strategy": "identifier"})
     config.connection_instance = pool
 
     try:
         with TenantContext.bind(TenantContextPayload("tenant-a")):
+            acquired_connections: list[Any] = []
             for _ in range(2):
                 if mode == "sync":
                     with config.provide_connection() as acquired:
-                        assert acquired is conn
+                        acquired_connections.append(acquired)
                 else:
                     async with config.provide_connection() as acquired:
-                        assert acquired is conn
+                        acquired_connections.append(acquired)
 
-            assert conn.priority_reads == 1
+            assert len(acquired_connections) == 2
+            assert acquired_connections[0] is not acquired_connections[1]
+            assert pool.priority_reads == 1
             assert pool.release.call_count == 2
             assert pool.drop.call_count == 0
 
@@ -998,4 +1011,4 @@ async def test_tenant_lease_checkout_tolerates_unsupported_transaction_priority(
 
             assert pool.drop.call_count == 1
     finally:
-        forget_oracle_session_state(conn)
+        forget_oracle_session_state(pool)

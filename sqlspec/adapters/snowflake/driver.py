@@ -64,20 +64,23 @@ __all__ = ("SnowflakeDriver", "SnowflakeExceptionHandler")
 _RESULT_SCAN_SQL = "SELECT * FROM TABLE(RESULT_SCAN(?))"
 
 
-_INSERT_SOURCE_TOKENS = re.compile(
-    r"'(?:''|\\.|[^'])*'|\"(?:\"\"|[^\"])*\"|\$\$.*?\$\$|--[^\r\n]*|//[^\r\n]*|/\*.*?\*/|(?P<paren>[()])|(?P<source>\b(?:INSERT|SELECT|VALUES)\b)",
+_SCALAR_MANY_TOKENS = re.compile(
+    r"'(?:''|\\.|[^'])*'|\"(?:\"\"|[^\"])*\"|\$\$.*?\$\$|--[^\r\n]*|//[^\r\n]*|/\*.*?\*/|(?P<paren>[()])|(?P<source>\b(?:INSERT|MERGE|SELECT|VALUES)\b)",
     re.IGNORECASE | re.DOTALL,
 )
 
 
-def _insert_uses_select(sql: str) -> bool:
+def _uses_scalar_execute_many(sql: str) -> bool:
+    """Return whether Snowflake must run ``execute_many`` per row instead of array-binding."""
     depth = 0
     insert_seen = False
-    for token in _INSERT_SOURCE_TOKENS.finditer(sql):
+    for token in _SCALAR_MANY_TOKENS.finditer(sql):
         if token.lastgroup == "paren":
             depth += 1 if token.group() == "(" else -1
         elif token.lastgroup == "source" and depth == 0:
             keyword = token.group().upper()
+            if not insert_seen and keyword == "MERGE":
+                return True
             if keyword == "INSERT":
                 insert_seen = True
             elif insert_seen:
@@ -319,7 +322,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         sql, params = self._compiled_sql(statement, self.statement_config)
         rows = normalize_many_parameters(params, paramstyle=self._paramstyle)
         affected = 0
-        if rows and _insert_uses_select(sql):
+        if rows and _uses_scalar_execute_many(sql):
             known_count = True
             for parameters in rows:
                 self._execute_cursor(cursor, sql, parameters)

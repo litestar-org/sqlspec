@@ -20,7 +20,8 @@ from sqlspec.builder._insert import Insert
 from sqlspec.builder._select import Select
 from sqlspec.builder._update import Update
 from sqlspec.exceptions import MigrationError, SQLSpecError, SquashValidationError, with_cause
-from sqlspec.migrations.runner import BaseMigrationRunner, extract_replaces_versions
+from sqlspec.migrations.checksum import match_migration_checksums
+from sqlspec.migrations.runner import extract_replaces_versions
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.migrations.templates import MigrationTemplateSettings, build_template_settings
 from sqlspec.migrations.utils import (
@@ -213,7 +214,7 @@ class AppliedMigrationRecord(TypedDict):
 class BaseMigrationTracker(Generic[DriverT]):
     """Base class for migration version tracking."""
 
-    _EXPLICIT_APPLIED_COLUMNS: "ClassVar[bool]" = False
+    uses_explicit_applied_columns: "ClassVar[bool]" = False
     _POSTGRES_LOCK_DIALECTS: "ClassVar[frozenset[str]]" = frozenset({
         "postgres",
         "postgresql",
@@ -1331,7 +1332,7 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
             recorded_up = str(record.get("checksum") or "")
             raw_down = record.get("down_checksum")
             recorded_down = str(raw_down) if raw_down else None
-            match = BaseMigrationRunner.audit_migration_checksums(
+            match = match_migration_checksums(
                 content, recorded_up, recorded_down, suffix=file_path.suffix, dialect=dialect
             )
             if match.blocks(direction):

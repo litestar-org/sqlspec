@@ -1,6 +1,7 @@
 """Click CLI migration tests: option forwarding, byte-exact dump-schema output, and real exit codes."""
 
 import gc
+import hashlib
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -792,6 +793,9 @@ def test_cli_verify_json_no_verify_checksums_and_fix_accept_checksums(tmp_path: 
     bypass = _invoke(cfg, "upgrade", "--no-prompt", "--no-verify-checksums")
     assert bypass.exit_code == 0, bypass.output
 
+    bypass_down = _invoke(cfg, "downgrade", "--no-prompt", "--no-verify-checksums", "0003")
+    assert bypass_down.exit_code == 0, bypass_down.output
+
     accepted = _invoke(cfg, "fix", "--accept-checksums", "--versions", "0002")
     assert accepted.exit_code == 0, accepted.output
 
@@ -799,6 +803,43 @@ def test_cli_verify_json_no_verify_checksums_and_fix_accept_checksums(tmp_path: 
     assert clean_json.exit_code == 0, clean_json.output
     clean_payload = from_json(clean_json.stdout)
     assert clean_payload[0]["valid"] is True
+
+
+def test_cli_verify_json_stays_valid_on_legacy_table_missing_down_checksum(tmp_path: Path) -> None:
+    """verify --json emits pure JSON even when re-recording legacy checksums migrates ddl_migrations."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_users.sql").write_text(USERS_UP, encoding="utf-8")
+    legacy_digest = hashlib.md5(USERS_UP.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+    db_path = tmp_path / "legacy_json.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "CREATE TABLE ddl_migrations ("
+            "version_num VARCHAR(32) PRIMARY KEY, "
+            "version_type VARCHAR(16), "
+            "execution_sequence INTEGER, "
+            "description TEXT, "
+            "applied_at TIMESTAMP, "
+            "execution_time_ms INTEGER, "
+            "checksum VARCHAR(64), "
+            "applied_by VARCHAR(255), "
+            "replaces VARCHAR(255))"
+        )
+        connection.execute(
+            "INSERT INTO ddl_migrations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("0001", "sequential", 1, "users", "2026-01-01 00:00:00", 1, legacy_digest, "test", None),
+        )
+
+    cfg = _sqlite_config(db_path, migrations_dir)
+    result = _invoke(cfg, "verify", "--json", "--strict")
+    assert result.exit_code == 0, result.output
+    payload = from_json(result.stdout)
+    assert isinstance(payload, list)
+    assert payload[0]["valid"] is True
+    with sqlite3.connect(db_path) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(ddl_migrations)").fetchall()}
+    assert "down_checksum" in columns
 
 
 def test_cli_verify_against_ref_offline(tmp_path: Path) -> None:
