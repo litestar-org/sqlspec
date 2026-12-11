@@ -43,6 +43,7 @@ __all__ = (
     "TokenType",
     "contains_statement_terminator",
     "split_sql_script",
+    "tokenize_sql_script",
 )
 
 logger = get_logger("sqlspec.core.splitter")
@@ -1765,6 +1766,20 @@ def split_sql_script(script: str, dialect: str | None = None, strip_trailing_ter
     """
     splitter = _get_cached_splitter(dialect, strip_trailing_terminator=strip_trailing_terminator)
     return splitter.split(script)
+
+
+def tokenize_sql_script(script: str, dialect: str | None = None) -> "list[Token]":
+    """Tokenize a SQL script using the dialect-aware statement splitter lexer.
+
+    Args:
+        script: SQL text to tokenize.
+        dialect: Optional SQL dialect name.
+
+    Returns:
+        Ordered list of lexical tokens.
+    """
+    splitter = _get_cached_splitter(dialect, strip_trailing_terminator=False)
+    return splitter._tokenize(script)
 
 
 def contains_statement_terminator(fragment: str, dialect: str | None = None) -> bool:

@@ -199,6 +199,7 @@ def test_tracker_catalog_schema_name_and_schema_target(
         {"column_name": "applied_at"},
         {"column_name": "execution_time_ms"},
         {"column_name": "checksum"},
+        {"column_name": "down_checksum"},
         {"column_name": "applied_by"},
     ])
     setattr(driver, "_data_dictionary", spy_dictionary)
@@ -214,6 +215,7 @@ def test_tracker_catalog_schema_name_and_schema_target(
             "`applied_at` TIMESTAMP NOT NULL, "
             "`execution_time_ms` INT, "
             "`checksum` STRING, "
+            "`down_checksum` STRING, "
             "`applied_by` STRING)"
         )
         connection.statements.clear()
@@ -275,6 +277,7 @@ def test_tracker_query_builders_emit_backtick_lowercase_aliases() -> None:
         "applied_at",
         "execution_time_ms",
         "checksum",
+        "down_checksum",
         "applied_by",
         "replaces",
     }

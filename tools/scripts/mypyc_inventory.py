@@ -423,6 +423,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
             "Prometheus observer implementation stays behind ensure_prometheus() and is admitted through compiled-wheel smoke."
         ),
     },
+    "sqlspec/migrations/checksum.py": {
+        "classification": "compile_now",
+        "reason": "Content-only migration checksum tokenizer and section canonicalizer compile with the migration runtime.",
+    },
     "sqlspec/migrations/commands.py": {
         "classification": "keep_interpreted",
         "reason": "CLI command surface keeps dynamic imports and rich-click behavior interpreted.",

@@ -46,6 +46,7 @@ class MssqlPythonMigrationTrackerMixin:
             .column("applied_at", "DATETIME2(6)", default="SYSUTCDATETIME()", not_null=True)
             .column("execution_time_ms", "INT")
             .column("checksum", "NVARCHAR(64)")
+            .column("down_checksum", "NVARCHAR(64)")
             .column("applied_by", "NVARCHAR(255)")
             .column("replaces", "NVARCHAR(MAX)")
         )

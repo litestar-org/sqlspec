@@ -27,6 +27,7 @@ __all__ = (
     "ExtensionMigrationMode",
     "create_migration_file",
     "get_author",
+    "read_git_ref_migration_files",
     "resolve_default_schema",
     "resolve_extension_migration_mode",
     "resolve_extension_migrations_path",
@@ -351,6 +352,105 @@ def resolve_extension_migrations_path(ext_name: str, spec: "str | Path") -> "Pat
         raise MigrationError(msg)
 
     return candidate if candidate.is_dir() else None
+
+
+def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[tuple[str, str]]":
+    """Read migration file contents from a git commit or ref without touching the working tree.
+
+    Args:
+        migrations_path: Local migration directory path inside a git repository.
+        git_ref: Git ref, branch, tag, or commit SHA to compare against.
+
+    Returns:
+        List of ``(repo_relative_path, content)`` tuples for direct ``.sql`` and ``.py`` files in
+        ``migrations_path`` at ``git_ref``.
+
+    Raises:
+        MigrationError: If ``migrations_path`` is outside a git repository, ``git`` is unavailable,
+            or ``git_ref`` cannot be resolved (for example in a shallow clone).
+    """
+    resolved_dir = migrations_path.resolve()
+    probe_dir = resolved_dir
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+
+    try:
+        top_result = subprocess.run(  # noqa: S603
+            ["git", "-C", str(probe_dir), "rev-parse", "--show-toplevel"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        msg = f"Failed to run git while inspecting '{migrations_path}': {exc}"
+        raise with_cause(MigrationError(msg), exc) from exc
+
+    if top_result.returncode != 0 or not top_result.stdout.strip():
+        msg = f"Migration directory '{migrations_path}' is not inside a git repository."
+        raise MigrationError(msg)
+
+    repo_root = Path(top_result.stdout.strip()).resolve()
+    try:
+        rel_dir = resolved_dir.relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        msg = f"Migration directory '{migrations_path}' is outside git repository '{repo_root}'."
+        raise with_cause(MigrationError(msg), exc) from exc
+
+    try:
+        ref_result = subprocess.run(  # noqa: S603
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{git_ref}^{{commit}}"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        msg = f"Failed to resolve git ref '{git_ref}': {exc}"
+        raise with_cause(MigrationError(msg), exc) from exc
+
+    if ref_result.returncode != 0:
+        msg = (
+            f"Git ref '{git_ref}' was not found in '{repo_root}'. "
+            f"If this is a shallow clone, fetch the ref first (for example: git fetch origin {git_ref})."
+        )
+        raise MigrationError(msg)
+
+    ls_cmd = ["git", "-C", str(repo_root), "ls-tree", "-z", "--name-only", git_ref]
+    if rel_dir and rel_dir != ".":
+        ls_cmd.append(f"{rel_dir}/")
+    try:
+        ls_result = subprocess.run(  # noqa: S603
+            ls_cmd, capture_output=True, text=True, timeout=10, check=False
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        msg = f"Failed to list files at git ref '{git_ref}': {exc}"
+        raise with_cause(MigrationError(msg), exc) from exc
+
+    if ls_result.returncode != 0:
+        return []
+
+    files: list[tuple[str, str]] = []
+    for entry in ls_result.stdout.split("\0"):
+        if not entry:
+            continue
+        name = entry.rsplit("/", 1)[-1]
+        if name.startswith(".") or name == "__init__.py" or not name.endswith((".sql", ".py")):
+            continue
+        try:
+            show_result = subprocess.run(  # noqa: S603
+                ["git", "-C", str(repo_root), "show", f"{git_ref}:{entry}"],  # noqa: S607
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+            msg = f"Failed to read '{entry}' at git ref '{git_ref}': {exc}"
+            raise with_cause(MigrationError(msg), exc) from exc
+        if show_result.returncode != 0:
+            continue
+        files.append((entry, show_result.stdout.decode("utf-8")))
+    return files
 
 
 def _validate_migration_mode_value(value: object, *, extension_name: str) -> ExtensionMigrationMode:

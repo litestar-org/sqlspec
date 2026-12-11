@@ -96,16 +96,19 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         result = driver.execute(self._current_version_query())
         return _finalize_current_version(driver, result)
 
-    def get_applied_migrations(self, driver: "SyncDriverAdapterBase") -> "list[AppliedMigrationRecord]":
+    def get_applied_migrations(
+        self, driver: "SyncDriverAdapterBase", *, include_down_checksum: bool = True
+    ) -> "list[AppliedMigrationRecord]":
         """Get all applied migrations in order.
 
         Args:
             driver: The database driver to use.
+            include_down_checksum: Whether explicit-column trackers should select ``down_checksum``.
 
         Returns:
             List of migration records.
         """
-        result = driver.execute(self._applied_migrations_query())
+        result = driver.execute(self._applied_migrations_query(include_down_checksum=include_down_checksum))
         return _finalize_applied_migrations(driver, result)
 
     def record_migration(
@@ -116,6 +119,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         execution_time_ms: int,
         checksum: str,
         *,
+        down_checksum: "str | None" = None,
         commit: bool = True,
         replaces: "Sequence[str] | None" = None,
     ) -> None:
@@ -129,7 +133,8 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             version: Version number of the migration.
             description: Description of the migration.
             execution_time_ms: Execution time in milliseconds.
-            checksum: SHA-256 checksum hex string of the migration content.
+            checksum: SHA-256 checksum hex string of the migration upgrade content.
+            down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
             commit: Whether to commit immediately after recording.
             replaces: Optional sequence of replaced migration versions for squashed migrations.
         """
@@ -137,7 +142,14 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         replaces_csv = ",".join(replaces) if replaces else None
         if self._uses_sequenced_insert(driver):
             statement: Any = self._record_sequenced_migration_statement(
-                version, version_type, description, execution_time_ms, checksum, self._applied_by(), replaces_csv
+                version,
+                version_type,
+                description,
+                execution_time_ms,
+                checksum,
+                self._applied_by(),
+                replaces_csv,
+                down_checksum,
             )
         else:
             seq_result = driver.execute(self._next_execution_sequence_query())
@@ -152,6 +164,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
                 checksum,
                 self._applied_by(),
                 replaces,
+                down_checksum,
             )
         driver.execute(statement)
         if commit:
@@ -209,15 +222,25 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         self._safe_commit(driver)
         _log_version_updated(driver, old_version, new_version)
 
-    def update_checksum(self, driver: "SyncDriverAdapterBase", version: str, checksum: str) -> None:
-        """Replace the recorded checksum of an applied migration.
+    def update_checksum(
+        self,
+        driver: "SyncDriverAdapterBase",
+        version: str,
+        checksum: str,
+        down_checksum: "str | None" = None,
+        *,
+        description: "str | None" = None,
+    ) -> None:
+        """Replace the recorded checksums (and optionally description) of an applied migration.
 
         Args:
             driver: The database driver to use.
             version: Version whose checksum is replaced.
-            checksum: New checksum hex string.
+            checksum: New upgrade checksum hex string.
+            down_checksum: New downgrade checksum hex string, or None.
+            description: Optional updated description.
         """
-        driver.execute(self._update_checksum_statement(version, checksum))
+        driver.execute(self._update_checksum_statement(version, checksum, down_checksum, description=description))
         self._safe_commit(driver)
 
     def replace_with_squash(
@@ -227,6 +250,8 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         replaced_versions: "list[str]",
         description: str,
         checksum: str,
+        *,
+        down_checksum: "str | None" = None,
     ) -> None:
         """Replace multiple migration records with a single squashed record.
 
@@ -238,7 +263,8 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             squashed_version: Version number of the squashed migration.
             replaced_versions: List of version strings being replaced.
             description: Description of the squashed migration.
-            checksum: SHA-256 checksum hex string of the squashed migration content.
+            checksum: SHA-256 checksum hex string of the squashed migration upgrade content.
+            down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
         """
         driver.execute(self._delete_versions_statement(replaced_versions))
 
@@ -246,7 +272,14 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         replaces_csv = ",".join(replaced_versions) if replaced_versions else None
         if self._uses_sequenced_insert(driver):
             statement: Any = self._record_sequenced_migration_statement(
-                squashed_version, version_type, description, 0, checksum, self._applied_by(), replaces_csv
+                squashed_version,
+                version_type,
+                description,
+                0,
+                checksum,
+                self._applied_by(),
+                replaces_csv,
+                down_checksum,
             )
         else:
             seq_result = driver.execute(self._next_execution_sequence_query())
@@ -260,6 +293,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
                 checksum,
                 self._applied_by(),
                 replaced_versions,
+                down_checksum,
             )
         driver.execute(statement)
 
@@ -406,6 +440,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | None" = None,
+        down_checksum: "str | None" = None,
     ) -> Any:
         """Build an INSERT statement for a standard or squashed migration record."""
         return _build_record_statement(
@@ -418,6 +453,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             checksum,
             applied_by,
             replaces,
+            down_checksum,
         )
 
 
@@ -470,16 +506,19 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         result = await driver.execute(self._current_version_query())
         return _finalize_current_version(driver, result)
 
-    async def get_applied_migrations(self, driver: "AsyncDriverAdapterBase") -> "list[AppliedMigrationRecord]":
+    async def get_applied_migrations(
+        self, driver: "AsyncDriverAdapterBase", *, include_down_checksum: bool = True
+    ) -> "list[AppliedMigrationRecord]":
         """Get all applied migrations in order.
 
         Args:
             driver: The database driver to use.
+            include_down_checksum: Whether explicit-column trackers should select ``down_checksum``.
 
         Returns:
             List of migration records.
         """
-        result = await driver.execute(self._applied_migrations_query())
+        result = await driver.execute(self._applied_migrations_query(include_down_checksum=include_down_checksum))
         return _finalize_applied_migrations(driver, result)
 
     async def record_migration(
@@ -490,6 +529,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         execution_time_ms: int,
         checksum: str,
         *,
+        down_checksum: "str | None" = None,
         commit: bool = True,
         replaces: "Sequence[str] | None" = None,
     ) -> None:
@@ -503,7 +543,8 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             version: Version number of the migration.
             description: Description of the migration.
             execution_time_ms: Execution time in milliseconds.
-            checksum: SHA-256 checksum hex string of the migration content.
+            checksum: SHA-256 checksum hex string of the migration upgrade content.
+            down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
             commit: Whether to commit immediately after recording.
             replaces: Optional sequence of replaced migration versions for squashed migrations.
         """
@@ -511,7 +552,14 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         replaces_csv = ",".join(replaces) if replaces else None
         if self._uses_sequenced_insert(driver):
             statement: Any = self._record_sequenced_migration_statement(
-                version, version_type, description, execution_time_ms, checksum, self._applied_by(), replaces_csv
+                version,
+                version_type,
+                description,
+                execution_time_ms,
+                checksum,
+                self._applied_by(),
+                replaces_csv,
+                down_checksum,
             )
         else:
             seq_result = await driver.execute(self._next_execution_sequence_query())
@@ -526,6 +574,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
                 checksum,
                 self._applied_by(),
                 replaces,
+                down_checksum,
             )
         await driver.execute(statement)
         if commit:
@@ -583,15 +632,25 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         await self._safe_commit(driver)
         _log_version_updated(driver, old_version, new_version)
 
-    async def update_checksum(self, driver: "AsyncDriverAdapterBase", version: str, checksum: str) -> None:
-        """Replace the recorded checksum of an applied migration.
+    async def update_checksum(
+        self,
+        driver: "AsyncDriverAdapterBase",
+        version: str,
+        checksum: str,
+        down_checksum: "str | None" = None,
+        *,
+        description: "str | None" = None,
+    ) -> None:
+        """Replace the recorded checksums (and optionally description) of an applied migration.
 
         Args:
             driver: The database driver to use.
             version: Version whose checksum is replaced.
-            checksum: New checksum hex string.
+            checksum: New upgrade checksum hex string.
+            down_checksum: New downgrade checksum hex string, or None.
+            description: Optional updated description.
         """
-        await driver.execute(self._update_checksum_statement(version, checksum))
+        await driver.execute(self._update_checksum_statement(version, checksum, down_checksum, description=description))
         await self._safe_commit(driver)
 
     async def replace_with_squash(
@@ -601,6 +660,8 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         replaced_versions: "list[str]",
         description: str,
         checksum: str,
+        *,
+        down_checksum: "str | None" = None,
     ) -> None:
         """Replace multiple migration records with a single squashed record.
 
@@ -612,7 +673,8 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             squashed_version: Version number of the squashed migration.
             replaced_versions: List of version strings being replaced.
             description: Description of the squashed migration.
-            checksum: SHA-256 checksum hex string of the squashed migration content.
+            checksum: SHA-256 checksum hex string of the squashed migration upgrade content.
+            down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
         """
         await driver.execute(self._delete_versions_statement(replaced_versions))
 
@@ -620,7 +682,14 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         replaces_csv = ",".join(replaced_versions) if replaced_versions else None
         if self._uses_sequenced_insert(driver):
             statement: Any = self._record_sequenced_migration_statement(
-                squashed_version, version_type, description, 0, checksum, self._applied_by(), replaces_csv
+                squashed_version,
+                version_type,
+                description,
+                0,
+                checksum,
+                self._applied_by(),
+                replaces_csv,
+                down_checksum,
             )
         else:
             seq_result = await driver.execute(self._next_execution_sequence_query())
@@ -634,6 +703,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
                 checksum,
                 self._applied_by(),
                 replaced_versions,
+                down_checksum,
             )
         await driver.execute(statement)
 
@@ -780,6 +850,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | None" = None,
+        down_checksum: "str | None" = None,
     ) -> Any:
         """Build an INSERT statement for a standard or squashed migration record."""
         return _build_record_statement(
@@ -792,6 +863,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             checksum,
             applied_by,
             replaces,
+            down_checksum,
         )
 
 
@@ -805,6 +877,7 @@ def _build_record_statement(
     checksum: str,
     applied_by: str,
     replaces: "Sequence[str] | None" = None,
+    down_checksum: "str | None" = None,
 ) -> Any:
     """Return an INSERT builder for either a standard or squashed migration record."""
     if replaces:
@@ -817,9 +890,10 @@ def _build_record_statement(
             checksum,
             applied_by,
             ",".join(replaces),
+            down_checksum,
         )
     return tracker._record_migration_statement(
-        version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+        version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by, down_checksum
     )
 
 

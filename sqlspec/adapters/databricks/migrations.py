@@ -2,7 +2,7 @@
 
 import datetime as dt
 from collections.abc import Sequence
-from typing import Final
+from typing import ClassVar, Final
 
 from mypy_extensions import mypyc_attr
 
@@ -27,15 +27,18 @@ _LEDGER_COLUMNS: Final[tuple[str, ...]] = (
     "applied_at",
     "execution_time_ms",
     "checksum",
+    "down_checksum",
     "applied_by",
     "replaces",
 )
+_LEGACY_LEDGER_COLUMNS: Final[tuple[str, ...]] = tuple(c for c in _LEDGER_COLUMNS if c != "down_checksum")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class DatabricksSyncMigrationTracker(SyncMigrationTracker):
     """Track migrations with Delta Lake column types, backtick qualification, and UTC timestamps."""
 
+    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
     _version_table_catalog: str | None
 
     def __init__(
@@ -116,6 +119,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
             .column("applied_at", "TIMESTAMP", not_null=True)
             .column("execution_time_ms", "INT")
             .column("checksum", "STRING")
+            .column("down_checksum", "STRING")
             .column("applied_by", "STRING")
             .column("replaces", "STRING")
         )
@@ -128,9 +132,10 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
             .limit(1)
         )
 
-    def _applied_migrations_query(self) -> Select:
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
+        columns = _LEDGER_COLUMNS if include_down_checksum else _LEGACY_LEDGER_COLUMNS
         return (
-            Select(*(f"{name} AS `{name}`" for name in _LEDGER_COLUMNS), dialect="databricks")
+            Select(*(f"{name} AS `{name}`" for name in columns), dialect="databricks")
             .from_(self.version_table)
             .order_by("execution_sequence")
         )
@@ -156,6 +161,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
         execution_time_ms: int,
         checksum: str,
         applied_by: str,
+        down_checksum: str | None = None,
     ) -> Insert:
         return (
             Insert(self.version_table, dialect="databricks")
@@ -167,6 +173,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
                 "applied_at",
                 "execution_time_ms",
                 "checksum",
+                "down_checksum",
                 "applied_by",
             )
             .values(
@@ -177,6 +184,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
                 dt.datetime.now(dt.UTC),
                 execution_time_ms,
                 checksum,
+                down_checksum,
                 applied_by,
             )
         )
@@ -191,6 +199,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
         checksum: str,
         applied_by: str,
         replaces: Sequence[str] | str,
+        down_checksum: str | None = None,
     ) -> Insert:
         replaces_value = replaces if isinstance(replaces, str) else ",".join(replaces)
         return (
@@ -203,6 +212,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
                 "applied_at",
                 "execution_time_ms",
                 "checksum",
+                "down_checksum",
                 "applied_by",
                 "replaces",
             )
@@ -214,6 +224,7 @@ class DatabricksSyncMigrationTracker(SyncMigrationTracker):
                 dt.datetime.now(dt.UTC),
                 execution_time_ms,
                 checksum,
+                down_checksum,
                 applied_by,
                 replaces_value,
             )

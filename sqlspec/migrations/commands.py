@@ -31,6 +31,7 @@ from sqlspec.migrations.base import (
     _ensure_schema_extraction_safe_async,
     _ensure_schema_extraction_safe_sync,
 )
+from sqlspec.migrations.checksum import AuditDirection, MigrationChecksums
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.fix import MigrationFixer
 from sqlspec.migrations.runner import (
@@ -38,12 +39,18 @@ from sqlspec.migrations.runner import (
     BaseMigrationRunner,
     SyncMigrationRunner,
     _driver_in_transaction_async,
+    extract_replaces_versions,
 )
 from sqlspec.migrations.squash import MigrationSquasher, schema_ddl_statements
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
-from sqlspec.migrations.utils import create_migration_file
+from sqlspec.migrations.utils import create_migration_file, read_git_ref_migration_files
 from sqlspec.migrations.validation import validate_migration_order, validate_squash_range
-from sqlspec.migrations.version import generate_conversion_map, generate_timestamp_version, parse_version
+from sqlspec.migrations.version import (
+    extract_migration_version,
+    generate_conversion_map,
+    generate_timestamp_version,
+    parse_version,
+)
 from sqlspec.observability import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_pyarrow
@@ -112,6 +119,16 @@ _OTHER_DATA_FILE_SUFFIXES: Final[tuple[str, ...]] = (
 )
 _GENERIC_DIALECTS: Final[frozenset[str]] = frozenset({"", "generic", "unknown"})
 _AUTO_DUMP_ERRORS: Final[tuple[type[Exception], ...]] = (OSError, SQLSpecError, SqlglotError, ValueError)
+_VERIFY_CHECKSUMS_ENV_VAR: Final[str] = "SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS"
+_SHORT_CHECKSUM_LENGTH: Final[int] = 12
+_TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+_SECTION_LABELS: Final[dict[str, str]] = {
+    "upgrade": "upgrade section",
+    "downgrade": "downgrade section",
+    "both": "upgrade and downgrade sections",
+    "unknown": "unknown section",
+}
 
 
 MetadataBuilder = Callable[[dict[str, Any]], tuple[str | None, dict[str, Any]]]
@@ -228,6 +245,7 @@ class SquashReconciliation(NamedTuple):
     replaced_versions: tuple[str, ...]
     description: str
     checksum: str
+    down_checksum: str | None = None
 
 
 class VersionRename(NamedTuple):
@@ -235,13 +253,14 @@ class VersionRename(NamedTuple):
 
     ``claimed_versions`` is the set of versions already accounted for when the rename was planned; the tracker uses
     it to recognise a rename that another process already performed. ``checksum`` is set when the stored digest
-    matched an older MD5 or stripped-header form and should be upgraded to the current SHA-256 marker digest.
+    matched an older MD5 or stripped-header form and should be upgraded to the current SHA-256 content-only digest.
     """
 
     old_version: str
     new_version: str
     claimed_versions: frozenset[str]
     checksum: str | None = None
+    down_checksum: str | None = None
 
 
 class VersionReconciliationPlan(NamedTuple):
@@ -699,7 +718,9 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                 pending.
         """
         retained_versions = self._retained_reconcile_versions(applied_migrations)
-        report = self._evaluate_verification(applied_migrations, loaded_files, retained_versions=retained_versions)
+        report = self._evaluate_verification(
+            applied_migrations, loaded_files, retained_versions=retained_versions, dialect=self._context_dialect()
+        )
         problems: list[str] = []
         if report["checksum_mismatches"]:
             mismatched = ", ".join(item["version"] for item in report["checksum_mismatches"])
@@ -728,6 +749,9 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             )
             return report
 
+        if report["checksum_mismatches"] and echo and not use_logger:
+            self._print_checksum_mismatches_table(report["checksum_mismatches"])
+
         summary_text = "; ".join(problems)
         _output_error(
             use_logger,
@@ -741,6 +765,167 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             msg = f"Verification failed: {summary_text}"
             raise MigrationError(msg)
         return report
+
+    def _verify_against_git_ref(
+        self, git_ref: str, *, strict: bool, use_logger: bool, echo: bool, summary_only: bool
+    ) -> "dict[str, Any]":
+        """Compare working-tree migration files against ``git_ref`` without opening a database connection."""
+        dialect = self._context_dialect()
+        ref_entries = read_git_ref_migration_files(self.migrations_path, git_ref)
+
+        ref_by_version: dict[str, tuple[str, str, MigrationChecksums]] = {}
+        for rel_path, ref_content in ref_entries:
+            filename = rel_path.rsplit("/", 1)[-1]
+            version = extract_migration_version(filename)
+            if not version:
+                continue
+            suffix = Path(filename).suffix
+            ref_by_version[version] = (
+                rel_path,
+                ref_content,
+                MigrationChecksums.from_content(ref_content, suffix=suffix, dialect=dialect),
+            )
+
+        work_by_version: dict[str, tuple[Path, str, MigrationChecksums]] = {}
+        squashed_replaced: set[str] = set()
+        if self.migrations_path.exists():
+            for file_path in sorted(self.migrations_path.iterdir()):
+                if (
+                    not file_path.is_file()
+                    or file_path.name.startswith(".")
+                    or file_path.name == "__init__.py"
+                    or file_path.suffix not in {".sql", ".py"}
+                ):
+                    continue
+                version = extract_migration_version(file_path.name)
+                if not version:
+                    continue
+                work_content = file_path.read_text(encoding="utf-8")
+                work_checksums = MigrationChecksums.from_content(work_content, suffix=file_path.suffix, dialect=dialect)
+                work_by_version[version] = (file_path, work_content, work_checksums)
+                squashed_replaced.update(extract_replaces_versions(work_content, file_path.suffix))
+
+        new_work_by_digest: dict[tuple[str, str | None], list[str]] = {}
+        for version, (_, _, work_checksums) in work_by_version.items():
+            if version not in ref_by_version:
+                new_work_by_digest.setdefault((work_checksums.up, work_checksums.down), []).append(version)
+
+        checksum_mismatches: list[dict[str, Any]] = []
+        deleted_versions: list[dict[str, str]] = []
+        formatting_changes: list[dict[str, str]] = []
+
+        for version in sorted(ref_by_version):
+            ref_path, ref_content, ref_checksums = ref_by_version[version]
+            if version in work_by_version:
+                work_path, work_content, work_checksums = work_by_version[version]
+                if work_checksums == ref_checksums:
+                    if work_content != ref_content:
+                        formatting_changes.append({
+                            "version": version,
+                            "file_path": str(work_path),
+                            "change": "formatting",
+                        })
+                    continue
+                up_changed = work_checksums.up != ref_checksums.up
+                down_changed = work_checksums.down != ref_checksums.down
+                section = "both" if (up_changed and down_changed) else ("upgrade" if up_changed else "downgrade")
+                checksum_mismatches.append({
+                    "version": version,
+                    "file_path": str(work_path),
+                    "section": section,
+                    "expected": ref_checksums.up,
+                    "actual": work_checksums.up,
+                    "expected_down": ref_checksums.down,
+                    "actual_down": work_checksums.down,
+                })
+                continue
+
+            if version in squashed_replaced:
+                continue
+            digest_key = (ref_checksums.up, ref_checksums.down)
+            renamed_targets = new_work_by_digest.get(digest_key)
+            if renamed_targets:
+                renamed_targets.pop(0)
+                continue
+            deleted_versions.append({"version": version, "file_path": ref_path})
+
+        report: dict[str, Any] = {
+            "valid": not (checksum_mismatches or deleted_versions),
+            "against_ref": git_ref,
+            "checksum_mismatches": checksum_mismatches,
+            "deleted_versions": deleted_versions,
+            "formatting_changes": formatting_changes,
+            "orphaned_records": [],
+            "pending_versions": [],
+            "partial_squash_errors": [],
+            "unrecorded_replaces": [],
+        }
+
+        if report["valid"]:
+            formatting_note = f" ({len(formatting_changes)} formatting-only)" if formatting_changes else ""
+            _output_info(
+                use_logger,
+                echo,
+                summary_only,
+                "Migration verification against %s passed%s",
+                git_ref,
+                formatting_note,
+                rich_message=f"[green]✓ Migration verification against {git_ref} passed{formatting_note}[/]",
+            )
+            return report
+
+        if checksum_mismatches and echo and not use_logger:
+            self._print_checksum_mismatches_table(checksum_mismatches)
+
+        problems: list[str] = []
+        if checksum_mismatches:
+            mismatched = ", ".join(f"{item['version']} ({item['section']})" for item in checksum_mismatches)
+            problems.append(f"modified migrations [{mismatched}]")
+        if deleted_versions:
+            deleted = ", ".join(item["version"] for item in deleted_versions)
+            problems.append(f"deleted migrations [{deleted}]")
+        summary_text = "; ".join(problems)
+        _output_error(
+            use_logger,
+            echo,
+            summary_only,
+            "Verification against %s failed: %s",
+            git_ref,
+            summary_text,
+            rich_message=f"[red]✗ Verification against {git_ref} failed: {summary_text}[/]",
+        )
+        if strict:
+            msg = f"Verification against {git_ref} failed: {summary_text}"
+            raise MigrationError(msg)
+        return report
+
+    @staticmethod
+    def _print_checksum_mismatches_table(
+        mismatches: "Sequence[dict[str, Any]]", *, title: str = "Checksum Mismatches"
+    ) -> None:
+        """Render a Rich summary table of checksum mismatches."""
+        table = Table(title=title)
+        table.add_column("Version", style="cyan")
+        table.add_column("Section", style="yellow")
+        table.add_column("Recorded", style="dim")
+        table.add_column("Current", style="red")
+        table.add_column("File")
+        for item in mismatches:
+            section = str(item.get("section") or "unknown")
+            if section == "downgrade":
+                recorded = str(item.get("expected_down") or "-")
+                current = str(item.get("actual_down") or "-")
+            else:
+                recorded = str(item.get("expected") or "-")
+                current = str(item.get("actual") or "-")
+            table.add_row(
+                str(item["version"]),
+                section,
+                recorded[:_SHORT_CHECKSUM_LENGTH] if len(recorded) > _SHORT_CHECKSUM_LENGTH else recorded,
+                current[:_SHORT_CHECKSUM_LENGTH] if len(current) > _SHORT_CHECKSUM_LENGTH else current,
+                str(item.get("file_path") or ""),
+            )
+        console.print(table)
 
     def _plan_version_reconciliation(
         self,
@@ -797,6 +982,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                     replaced_versions=tuple(applied_replaces),
                     description=migration["description"],
                     checksum=migration["checksum"],
+                    down_checksum=migration.get("down_checksum"),
                 )
             )
             for old_version in applied_replaces:
@@ -811,11 +997,13 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                     "version_num": target_version,
                     "description": migration["description"],
                     "checksum": migration["checksum"],
+                    "down_checksum": migration.get("down_checksum"),
                     "replaces": ",".join(applied_replaces),
                 },
             )
             claimed_versions.add(target_version)
 
+        dialect = self._context_dialect()
         core_migrations = [(v, p) for v, p in all_migrations if not v.startswith("ext_")]
         for old_version, new_version in generate_conversion_map(core_migrations).items():
             if old_version not in applied_map or new_version in claimed_versions:
@@ -825,19 +1013,30 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                 continue
             reconciled_old_versions.add(old_version)
             recorded_checksum = str(applied_map[old_version].get("checksum") or "")
-            checksum_match = BaseMigrationRunner.match_migration_checksum(
-                renamed_migration["content"], recorded_checksum, previous_version=old_version
+            raw_down = applied_map[old_version].get("down_checksum")
+            recorded_down = str(raw_down) if raw_down else None
+            checksum_match = BaseMigrationRunner.audit_migration_checksums(
+                renamed_migration["content"],
+                recorded_checksum,
+                recorded_down,
+                suffix=renamed_migration["file_path"].suffix,
+                dialect=dialect,
+                previous_version=old_version,
             )
-            if checksum_match is None:
+            if not checksum_match.matched:
                 checksum_mismatches.append((old_version, new_version))
                 continue
             target_checksum = renamed_migration["checksum"]
+            target_down = renamed_migration.get("down_checksum")
             upgraded_checksum = (
                 target_checksum
-                if checksum_match == "legacy" or recorded_checksum.lower() != target_checksum.lower()
+                if checksum_match.needs_upgrade or recorded_checksum.lower() != target_checksum.lower()
                 else None
             )
-            renames.append(VersionRename(old_version, new_version, frozenset(claimed_versions), upgraded_checksum))
+            upgraded_down = target_down if upgraded_checksum is not None else None
+            renames.append(
+                VersionRename(old_version, new_version, frozenset(claimed_versions), upgraded_checksum, upgraded_down)
+            )
             claimed_versions.discard(old_version)
             claimed_versions.add(new_version)
             applied_versions = [new_version if v == old_version else v for v in applied_versions]
@@ -850,22 +1049,33 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             ):
                 continue
             recorded_checksum = str(applied_record.get("checksum") or "")
+            raw_down = applied_record.get("down_checksum")
+            recorded_down = str(raw_down) if raw_down else None
             for file_version, _ in core_migrations:
                 file_migration = loaded_files.get(file_version)
                 if file_migration is None or file_version in claimed_versions:
                     continue
-                checksum_match = BaseMigrationRunner.match_migration_checksum(
-                    file_migration["content"], recorded_checksum, previous_version=applied_version
+                checksum_match = BaseMigrationRunner.audit_migration_checksums(
+                    file_migration["content"],
+                    recorded_checksum,
+                    recorded_down,
+                    suffix=file_migration["file_path"].suffix,
+                    dialect=dialect,
+                    previous_version=applied_version,
                 )
-                if checksum_match is not None:
+                if checksum_match.matched:
                     target_checksum = file_migration["checksum"]
+                    target_down = file_migration.get("down_checksum")
                     upgraded_checksum = (
                         target_checksum
-                        if checksum_match == "legacy" or recorded_checksum.lower() != target_checksum.lower()
+                        if checksum_match.needs_upgrade or recorded_checksum.lower() != target_checksum.lower()
                         else None
                     )
+                    upgraded_down = target_down if upgraded_checksum is not None else None
                     renames.append(
-                        VersionRename(applied_version, file_version, frozenset(claimed_versions), upgraded_checksum)
+                        VersionRename(
+                            applied_version, file_version, frozenset(claimed_versions), upgraded_checksum, upgraded_down
+                        )
                     )
                     claimed_versions.discard(applied_version)
                     claimed_versions.add(file_version)
@@ -1037,9 +1247,11 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         for plan in plans:
             console.print(f"[green]✓ Created squashed migration: {plan.target_path.name}[/]")
 
-    def _squash_record_checksum(self, plan: "SquashPlan") -> str:
-        """Return the checksum recorded for a squashed migration in the tracking table."""
-        return self.runner.calculate_checksum(plan.target_path.read_text(encoding="utf-8"))
+    def _squash_record_checksums(self, plan: "SquashPlan") -> MigrationChecksums:
+        """Return the upgrade and downgrade checksums recorded for a squashed migration."""
+        return self.runner.calculate_checksums(
+            plan.target_path.read_text(encoding="utf-8"), suffix=plan.target_path.suffix
+        )
 
     def _finish_squash(self, squasher: MigrationSquasher) -> None:
         """Remove the squash backup, drop stale migration caches, and report completion."""
@@ -1088,10 +1300,11 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         loaded_files: "dict[str, LoadedMigrationMetadata]",
         *,
         retained_versions: "AbstractSet[str]" = frozenset(),
+        dialect: "str | None" = None,
     ) -> "dict[str, Any]":
         """Compare applied tracking records against loaded migration files."""
         applied_map = {m["version_num"]: m for m in applied_migrations}
-        checksum_mismatches: list[dict[str, str]] = []
+        checksum_mismatches: list[dict[str, Any]] = []
         orphaned_records: list[str] = []
         pending_versions: list[str] = []
         partial_squash_errors: list[dict[str, Any]] = []
@@ -1100,7 +1313,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
         for version, migration in loaded_files.items():
             state, applied_replaces, missing_replaces = MigrationCommandsCore._classify_squash_state(
-                version, migration, applied_map
+                version, migration, applied_map, dialect=dialect
             )
             if state in {"replace", "partial"}:
                 covered_applied_versions.update(applied_replaces)
@@ -1122,9 +1335,25 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             if version in retained_versions:
                 continue
             applied_checksum = str(applied_map[version].get("checksum") or "")
-            file_checksum = str(migration.get("checksum") or "")
-            if not BaseMigrationRunner.verify_migration_checksum(migration["content"], applied_checksum):
-                checksum_mismatches.append({"version": version, "expected": applied_checksum, "actual": file_checksum})
+            raw_down = applied_map[version].get("down_checksum")
+            applied_down_checksum = str(raw_down) if raw_down else None
+            match = BaseMigrationRunner.audit_migration_checksums(
+                migration["content"],
+                applied_checksum,
+                applied_down_checksum,
+                suffix=migration["file_path"].suffix,
+                dialect=dialect,
+            )
+            if not match.matched:
+                checksum_mismatches.append({
+                    "version": version,
+                    "file_path": str(migration["file_path"]),
+                    "section": match.drift_section or "unknown",
+                    "expected": applied_checksum,
+                    "actual": match.current.up,
+                    "expected_down": applied_down_checksum,
+                    "actual_down": match.current.down,
+                })
 
         orphaned_records.extend(
             record["version_num"]
@@ -1140,25 +1369,82 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             "unrecorded_replaces": unrecorded_replaces,
         }
 
-    def _ensure_applied_checksums(self, mismatched: "list[str]") -> None:
+    def _resolve_verify_checksums(self, verify_checksums: "bool | None") -> bool:
+        """Resolve whether applied checksum verification is active for the current run.
+
+        Precedence order: explicit per-run override, ``SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS``,
+        then ``migration_config["verify_checksums"]`` (default ``True``).
+
+        Raises:
+            MigrationError: When ``SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS`` holds an unrecognized value.
+        """
+        if verify_checksums is not None:
+            return verify_checksums
+        raw_env = os.environ.get(_VERIFY_CHECKSUMS_ENV_VAR)
+        if raw_env is not None:
+            normalized = raw_env.strip().lower()
+            if normalized in _TRUTHY_ENV_VALUES:
+                return True
+            if normalized in _FALSY_ENV_VALUES:
+                return False
+            msg = (
+                f"Invalid {_VERIFY_CHECKSUMS_ENV_VAR} value {raw_env!r}; "
+                "expected one of 1, true, yes, on, 0, false, no, off."
+            )
+            raise MigrationError(msg)
+        return bool(self._get_migration_config().get("verify_checksums", True))
+
+    @staticmethod
+    def _parse_requested_versions(versions: "Sequence[str] | None") -> "list[str] | None":
+        """Normalize comma-separated or repeated version arguments into a deduplicated ordered list."""
+        if versions is None:
+            return None
+        parsed: list[str] = []
+        seen: set[str] = set()
+        for entry in versions:
+            for part in entry.split(","):
+                item = part.strip()
+                if item and item not in seen:
+                    seen.add(item)
+                    parsed.append(item)
+        return parsed
+
+    def _ensure_applied_checksums(
+        self, mismatched: "list[dict[str, Any]]", *, verify_checksums: "bool | None" = None
+    ) -> None:
         """Raise when applied migration files changed and checksum verification is enabled.
 
         Args:
-            mismatched: Versions whose file no longer matches the recorded checksum.
+            mismatched: Mismatch detail dictionaries whose files drifted in the active direction.
+            verify_checksums: Optional per-run checksum verification override.
 
         Raises:
-            MigrationError: When ``mismatched`` is non-empty and ``verify_checksums`` is enabled.
+            MigrationError: When ``mismatched`` is non-empty and verification is enabled.
         """
-        if mismatched and self._get_migration_config().get("verify_checksums", True):
-            msg = (
-                f"Applied migration files changed after they were applied: {', '.join(mismatched)}. "
-                "Restore the files, or review the change and set migration_config['verify_checksums'] = False."
-            )
-            raise MigrationError(msg)
+        if not mismatched or not self._resolve_verify_checksums(verify_checksums):
+            return
+        details = ", ".join(
+            f"{item['version']} ({_SECTION_LABELS.get(str(item.get('section') or 'unknown'), 'unknown section')})"
+            for item in mismatched
+        )
+        version_csv = ",".join(str(item["version"]) for item in mismatched)
+        msg = (
+            "Applied migration files changed after they were applied:\n"
+            f"  {details}\n"
+            "Restore the files, or review the change and run:\n"
+            f"  sqlspec fix --accept-checksums --versions {version_csv}\n"
+            "To skip the check for one run, pass --no-verify-checksums\n"
+            f"or set {_VERIFY_CHECKSUMS_ENV_VAR}=false."
+        )
+        raise MigrationError(msg)
 
     @staticmethod
     def _classify_squash_state(
-        target_version: str, migration: "LoadedMigrationMetadata", applied_map: "dict[str, AppliedMigrationRecord]"
+        target_version: str,
+        migration: "LoadedMigrationMetadata",
+        applied_map: "dict[str, AppliedMigrationRecord]",
+        *,
+        dialect: "str | None" = None,
     ) -> "tuple[str, list[str], list[str]]":
         """Classify a migration file against applied records for squash reconciliation.
 
@@ -1166,6 +1452,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             target_version: Version of the migration file.
             migration: Loaded migration metadata.
             applied_map: Applied records keyed by ``version_num``.
+            dialect: Optional SQL dialect for SQL canonicalization.
 
         Returns:
             Tuple of ``(state, applied_replaces, missing_replaces)`` where ``state`` is one of ``"none"``,
@@ -1184,7 +1471,13 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                 target_version not in replaces
                 or bool(target_record.get("replaces"))
                 or BaseMigrationRunner.verify_migration_checksum(
-                    migration["content"], str(target_record.get("checksum") or "")
+                    migration["content"],
+                    str(target_record.get("checksum") or ""),
+                    recorded_down_checksum=str(target_record["down_checksum"])
+                    if target_record.get("down_checksum")
+                    else None,
+                    suffix=migration["file_path"].suffix,
+                    dialect=dialect,
                 )
             )
         ):
@@ -1377,6 +1670,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         auto_sync: bool = True,
         dry_run: bool = False,
         *,
+        verify_checksums: bool | None = None,
         use_logger: bool = False,
         echo: bool | None = None,
         summary_only: bool | None = None,
@@ -1396,6 +1690,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                 ``SquashValidationError`` either way.
             dry_run: If True, report the reconciliation and migrations that would run without creating the
                 tracking table or writing any tracking rows.
+            verify_checksums: Optional per-run override for applied checksum verification.
             use_logger: If True, output to logger instead of Rich console.
                 Defaults to False. Can be set via MigrationConfig for persistent default.
             echo: Echo output to the console. Defaults to True when unset.
@@ -1436,7 +1731,13 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     summary_only=summary_value,
                 )
                 self._enforce_applied_checksums(
-                    driver, dry_run=dry_run, use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
+                    driver,
+                    dry_run=dry_run,
+                    use_logger=use_logger_value,
+                    echo=echo_value,
+                    summary_only=summary_value,
+                    direction="upgrade",
+                    verify_checksums=verify_checksums,
                 )
                 applied_set = set(applied_versions)
 
@@ -1562,6 +1863,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         revision: str = "-1",
         *,
         dry_run: bool = False,
+        verify_checksums: bool | None = None,
         use_logger: bool = False,
         echo: bool | None = None,
         summary_only: bool | None = None,
@@ -1571,6 +1873,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         Args:
             revision: Target revision or "-1" for one step back.
             dry_run: If True, show what would be done without making changes.
+            verify_checksums: Optional per-run override for applied checksum verification.
             use_logger: If True, output to logger instead of Rich console.
                 Defaults to False. Can be set via MigrationConfig for persistent default.
             echo: Echo output to the console. Defaults to True when unset.
@@ -1634,6 +1937,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                         summary_only=summary_value,
                         records=active_applied,
                         versions={record["version_num"] for record in to_revert},
+                        direction="downgrade",
+                        verify_checksums=verify_checksums,
                     )
                     output_info(
                         "Reverting %d migrations",
@@ -1794,10 +2099,12 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                         migration = self.runner.load_migration(path, v)
                         description = migration["description"] or f"Stamped to {v}"
                         checksum = migration["checksum"]
+                        down_checksum = migration.get("down_checksum")
                     else:
                         description = f"Stamped to {v}"
                         checksum = "manual-stamp"
-                    self.tracker.record_migration(driver, v, description, 0, checksum)
+                        down_checksum = None
+                    self.tracker.record_migration(driver, v, description, 0, checksum, down_checksum=down_checksum)
             console.print(f"[green]Database stamped at revision {target_version}[/]")
 
     def revision(
@@ -1902,16 +2209,24 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         )
 
     def verify(
-        self, *, strict: bool = False, fail_on_pending: bool = False, use_logger: bool = False, echo: bool | None = None
+        self,
+        *,
+        strict: bool = False,
+        fail_on_pending: bool = False,
+        against_ref: str | None = None,
+        use_logger: bool = False,
+        echo: bool | None = None,
     ) -> "dict[str, Any]":
         """Verify database migration tracking records against migration files on disk.
 
         Verification is read-only: a missing tracking table is reported as every migration pending and is never
-        created.
+        created. When ``against_ref`` is provided, compares working-tree migration files directly against the
+        given git ref without opening a database connection.
 
         Args:
             strict: Raise ``MigrationError`` when checksum drift, orphaned records, or partial squashes exist.
             fail_on_pending: Raise ``MigrationError`` when migrations are pending.
+            against_ref: Optional git ref to compare working-tree migration files against offline.
             use_logger: Output verification messages to logger instead of Rich console.
             echo: Echo output to the console.
 
@@ -1920,6 +2235,11 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             ``pending_versions``, and ``partial_squash_errors``.
         """
         use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, None)
+        if against_ref is not None:
+            return self._verify_against_git_ref(
+                against_ref, strict=strict, use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
+            )
+
         with self.config.provide_session() as driver:
             applied_migrations = self._read_applied_migrations(driver)
 
@@ -1938,9 +2258,12 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             summary_only=summary_value,
         )
         if not report["checksum_mismatches"]:
-            _, rerecord = self._applied_checksum_audit(applied_migrations, migration_files)
+            _, rerecord = self._applied_checksum_audit(
+                applied_migrations, migration_files, dialect=self._context_dialect()
+            )
             if rerecord:
                 with self.config.provide_session() as driver, self._hold_migration_lock(driver):
+                    self.tracker.ensure_tracking_table(driver)
                     self._rerecord_legacy_checksums(
                         driver,
                         rerecord,
@@ -2052,12 +2375,14 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     ]
                     self._apply_squash_files(squasher, plans)
                     for plan in applied_plans:
+                        squash_checksums = self._squash_record_checksums(plan)
                         self.tracker.replace_with_squash(
                             driver,
                             plan.target_version,
                             plan.source_versions,
                             description,
-                            self._squash_record_checksum(plan),
+                            squash_checksums.up,
+                            down_checksum=squash_checksums.down,
                         )
                     console.print("[green]✓ Updated migration tracking table[/]")
             else:
@@ -2067,106 +2392,227 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             raise
         self._finish_squash(squasher)
 
-    def fix(self, dry_run: bool = False, update_database: bool = True, yes: bool = False) -> None:
-        """Convert timestamp migrations to sequential format.
+    def fix(
+        self,
+        dry_run: bool = False,
+        update_database: bool = True,
+        yes: bool = False,
+        *,
+        accept_checksums: bool = False,
+        versions: "Sequence[str] | None" = None,
+    ) -> None:
+        """Convert timestamp migrations to sequential format and sync or accept applied checksums.
 
         Implements hybrid versioning workflow where development uses timestamps
-        and production uses sequential numbers. Creates backup before changes
-        and provides rollback on errors.
+        and production uses sequential numbers, then aligns tracking-table checksums
+        with migration files on disk. Passing ``accept_checksums=True`` skips file
+        renames and updates drifted checksums (and descriptions) in place.
 
         Args:
             dry_run: Preview changes without applying.
             update_database: Update migration records in database.
-            yes: Skip confirmation prompt.
+            yes: Skip confirmation prompt for file renames (never accepts drifted checksums alone).
+            accept_checksums: Skip file renames and accept drifted checksums without prompting.
+            versions: Optional subset of applied migration versions to accept checksums for.
         """
+        requested_versions = self._parse_requested_versions(versions)
         all_migrations = self.runner.get_migration_files()
+        conversion_map = {} if accept_checksums else generate_conversion_map(all_migrations)
 
-        conversion_map = generate_conversion_map(all_migrations)
+        if conversion_map:
+            fixer = MigrationFixer(self.migrations_path)
+            try:
+                renames = fixer.plan_renames(conversion_map)
+            except ValueError as exc:
+                raise MigrationError(str(exc)) from exc
 
-        if not conversion_map:
+            table = Table(title="Migration Conversions")
+            table.add_column("Current Version", style="cyan")
+            table.add_column("New Version", style="green")
+            table.add_column("File")
+
+            for rename in renames:
+                table.add_row(rename.old_version, rename.new_version, rename.old_path.name)
+
+            console.print(table)
+            console.print(f"\n[yellow]{len(renames)} migrations will be converted[/]")
+
+            if not dry_run:
+                if not yes and not Confirm.ask("Proceed with conversion?", default=False):
+                    console.print("[yellow]Conversion cancelled[/]")
+                    return
+
+                try:
+                    backup_path = fixer.create_backup()
+                    console.print(f"[green]✓ Created backup in {backup_path.name}[/]")
+
+                    fixer.apply_renames(renames)
+                    for rename in renames:
+                        console.print(f"[green]✓ Renamed {rename.old_path.name} → {rename.new_path.name}[/]")
+
+                    if update_database:
+                        renamed_paths = {rename.old_version: rename.new_path for rename in renames}
+                        dialect = self._context_dialect()
+                        with self.config.provide_session() as driver, self._hold_migration_lock(driver):
+                            self.tracker.ensure_tracking_table(driver)
+                            applied_migrations: list[AppliedMigrationRecord] = self.tracker.get_applied_migrations(
+                                driver
+                            )
+                            applied_by_version = {m["version_num"]: m for m in applied_migrations}
+                            applied_versions = set(applied_by_version)
+
+                            updated_count = 0
+                            for old_version, new_version in conversion_map.items():
+                                if old_version in applied_versions:
+                                    self.tracker.update_version_record(
+                                        driver, old_version, new_version, applied_versions=applied_versions
+                                    )
+                                    new_path = renamed_paths.get(old_version)
+                                    recorded_checksum = str(applied_by_version[old_version].get("checksum") or "")
+                                    raw_down = applied_by_version[old_version].get("down_checksum")
+                                    recorded_down = str(raw_down) if raw_down else None
+                                    if new_path is not None and new_path.exists():
+                                        new_content = new_path.read_text(encoding="utf-8")
+                                        match = BaseMigrationRunner.audit_migration_checksums(
+                                            new_content,
+                                            recorded_checksum,
+                                            recorded_down,
+                                            suffix=new_path.suffix,
+                                            dialect=dialect,
+                                            previous_version=old_version,
+                                        )
+                                        if match.matched and (
+                                            match.needs_upgrade
+                                            or recorded_checksum.lower() != match.current.up.lower()
+                                            or recorded_down != match.current.down
+                                        ):
+                                            self.tracker.update_checksum(
+                                                driver, new_version, match.current.up, match.current.down
+                                            )
+                                    updated_count += 1
+
+                            if updated_count > 0:
+                                console.print(
+                                    f"[green]✓ Updated {updated_count} version records in migration tracking table[/]"
+                                )
+                            else:
+                                console.print("[green]✓ No applied migrations to update in tracking table[/]")
+
+                    fixer.cleanup()
+                    self.runner.clear_caches()
+                    console.print("[green]✓ Conversion complete![/]")
+
+                except Exception as e:
+                    console.print(f"[red]✗ Error: {e}[/]")
+                    fixer.rollback()
+                    console.print("[yellow]Restored files from backup[/]")
+                    raise
+                except BaseException:
+                    fixer.rollback()
+                    raise
+        elif not update_database:
             console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
             return
 
-        fixer = MigrationFixer(self.migrations_path)
-        try:
-            renames = fixer.plan_renames(conversion_map)
-        except ValueError as exc:
-            raise MigrationError(str(exc)) from exc
-
-        table = Table(title="Migration Conversions")
-        table.add_column("Current Version", style="cyan")
-        table.add_column("New Version", style="green")
-        table.add_column("File")
-
-        for rename in renames:
-            table.add_row(rename.old_version, rename.new_version, rename.old_path.name)
-
-        console.print(table)
-        console.print(f"\n[yellow]{len(renames)} migrations will be converted[/]")
-
-        if dry_run:
-            console.print("[yellow][Preview Mode - No changes made][/]")
+        if not update_database:
+            if dry_run:
+                console.print("[yellow][Preview Mode - No changes made][/]")
             return
 
-        if not yes and not Confirm.ask("Proceed with conversion?", default=False):
-            console.print("[yellow]Conversion cancelled[/]")
-            return
+        self._fix_applied_checksums(
+            dry_run=dry_run,
+            yes=yes,
+            accept_checksums=accept_checksums,
+            requested_versions=requested_versions,
+            had_renames=bool(conversion_map),
+        )
 
-        try:
-            backup_path = fixer.create_backup()
-            console.print(f"[green]✓ Created backup in {backup_path.name}[/]")
+    def _fix_applied_checksums(
+        self,
+        *,
+        dry_run: bool,
+        yes: bool,
+        accept_checksums: bool,
+        requested_versions: "list[str] | None",
+        had_renames: bool,
+    ) -> None:
+        """Sync legacy checksum rows and optionally accept drifted checksums under the migration lock."""
+        with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
+            tables = driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
+            if not self._tracking_table_exists(tables):
+                if requested_versions:
+                    msg = f"Requested version(s) not applied: {', '.join(requested_versions)}"
+                    raise MigrationError(msg)
+                if not had_renames and not accept_checksums:
+                    console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
+                elif dry_run:
+                    console.print("[yellow][Preview Mode - No changes made][/]")
+                return
 
-            fixer.apply_renames(renames)
-            for rename in renames:
-                console.print(f"[green]✓ Renamed {rename.old_path.name} → {rename.new_path.name}[/]")
+            if dry_run:
+                applied_migrations = self._read_applied_migrations(driver)
+            else:
+                self.tracker.ensure_tracking_table(driver)
+                applied_migrations = self.tracker.get_applied_migrations(driver)
 
-            if update_database:
-                renamed_paths = {rename.old_version: rename.new_path for rename in renames}
-                with self.config.provide_session() as driver, self._hold_migration_lock(driver):
-                    self.tracker.ensure_tracking_table(driver)
-                    applied_migrations: list[AppliedMigrationRecord] = self.tracker.get_applied_migrations(driver)
-                    applied_by_version = {m["version_num"]: m for m in applied_migrations}
-                    applied_versions = set(applied_by_version)
-
-                    updated_count = 0
-                    for old_version, new_version in conversion_map.items():
-                        if old_version in applied_versions:
-                            self.tracker.update_version_record(
-                                driver, old_version, new_version, applied_versions=applied_versions
-                            )
-                            new_path = renamed_paths.get(old_version)
-                            recorded_checksum = str(applied_by_version[old_version].get("checksum") or "")
-                            if new_path is not None and new_path.exists():
-                                new_content = new_path.read_text(encoding="utf-8")
-                                match = BaseMigrationRunner.match_migration_checksum(
-                                    new_content, recorded_checksum, previous_version=old_version
-                                )
-                                new_checksum = self.runner.calculate_checksum(new_content)
-                                if match is not None and (
-                                    match == "legacy" or recorded_checksum.lower() != new_checksum.lower()
-                                ):
-                                    self.tracker.update_checksum(driver, new_version, new_checksum)
-                            updated_count += 1
-
-                    if updated_count > 0:
-                        console.print(
-                            f"[green]✓ Updated {updated_count} version records in migration tracking table[/]"
-                        )
-                    else:
-                        console.print("[green]✓ No applied migrations to update in tracking table[/]")
-
-            fixer.cleanup()
             self.runner.clear_caches()
-            console.print("[green]✓ Conversion complete![/]")
+            migration_files = self.runner.get_migration_files()
+            files_by_version = dict(migration_files)
+            applied_by_version = {m["version_num"]: m for m in applied_migrations}
 
-        except Exception as e:
-            console.print(f"[red]✗ Error: {e}[/]")
-            fixer.rollback()
-            console.print("[yellow]Restored files from backup[/]")
-            raise
-        except BaseException:
-            fixer.rollback()
-            raise
+            if requested_versions is not None:
+                not_applied = [v for v in requested_versions if v not in applied_by_version]
+                if not_applied:
+                    msg = f"Requested version(s) not applied: {', '.join(not_applied)}"
+                    raise MigrationError(msg)
+                missing_files = [v for v in requested_versions if v not in files_by_version]
+                if missing_files:
+                    msg = f"Migration file not found for requested version(s): {', '.join(missing_files)}"
+                    raise MigrationError(msg)
+
+            version_filter = set(requested_versions) if requested_versions is not None else None
+            mismatches, rerecord = self._applied_checksum_audit(
+                applied_migrations,
+                migration_files,
+                versions=version_filter,
+                direction="both",
+                dialect=self._context_dialect(),
+            )
+            if rerecord:
+                self._rerecord_legacy_checksums(
+                    driver, rerecord, dry_run=dry_run, use_logger=False, echo=True, summary_only=False
+                )
+
+            if not mismatches:
+                if dry_run:
+                    console.print("[yellow][Preview Mode - No changes made][/]")
+                elif not had_renames and not rerecord:
+                    console.print("[green]✓ All applied migration checksums are up to date[/]")
+                return
+
+            self._print_checksum_mismatches_table(mismatches, title="Changed Applied Migrations")
+            if dry_run:
+                console.print("[yellow][Preview Mode - No changes made][/]")
+                return
+
+            should_accept = accept_checksums or (
+                not yes and Confirm.ask("Accept updated checksums for these applied migrations?", default=False)
+            )
+            if not should_accept:
+                version_csv = ",".join(str(item["version"]) for item in mismatches)
+                console.print(
+                    f"[yellow]Warning: {len(mismatches)} applied migration file(s) differ from recorded checksums. "
+                    f"To accept them, run: sqlspec fix --accept-checksums --versions {version_csv}[/]"
+                )
+                return
+
+            for item in mismatches:
+                version = str(item["version"])
+                migration = self.runner.load_migration(files_by_version[version], version)
+                self.tracker.update_checksum(
+                    driver, version, str(item["actual"]), item.get("actual_down"), description=migration["description"]
+                )
+            console.print(f"[green]✓ Accepted updated checksums for {len(mismatches)} migration(s)[/]")
 
     def _run_reconcilers(
         self, driver: Any, invoked: list[str], *, use_logger: bool, echo: bool, summary_only: bool
@@ -2303,8 +2749,10 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         summary_only: bool,
         records: "list[AppliedMigrationRecord] | None" = None,
         versions: "AbstractSet[str] | None" = None,
+        direction: AuditDirection = "both",
+        verify_checksums: "bool | None" = None,
     ) -> None:
-        """Refuse changed applied migration files and re-record verified legacy checksums.
+        """Refuse changed applied migration files and re-record verified older checksums.
 
         Args:
             driver: Active database driver.
@@ -2314,16 +2762,24 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             summary_only: Whether summary-only logging is enabled.
             records: Applied records to audit. Read from the tracking table when None.
             versions: Optional subset of applied versions to audit.
+            direction: Execution direction to enforce.
+            verify_checksums: Optional per-run checksum verification override.
         """
+        if not self._resolve_verify_checksums(verify_checksums):
+            return
         audited: list[AppliedMigrationRecord] = (
             records
             if records is not None
             else (self._read_applied_migrations(driver) if dry_run else self.tracker.get_applied_migrations(driver))
         )
         mismatched, rerecord = self._applied_checksum_audit(
-            audited, self.runner.get_migration_files(), versions=versions
+            audited,
+            self.runner.get_migration_files(),
+            versions=versions,
+            direction=direction,
+            dialect=self._context_dialect(),
         )
-        self._ensure_applied_checksums(mismatched)
+        self._ensure_applied_checksums(mismatched, verify_checksums=verify_checksums)
         self._rerecord_legacy_checksums(
             driver, rerecord, dry_run=dry_run, use_logger=use_logger, echo=echo, summary_only=summary_only
         )
@@ -2331,21 +2787,22 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
     def _rerecord_legacy_checksums(
         self,
         driver: Any,
-        rerecord: "dict[str, str]",
+        rerecord: "dict[str, tuple[str, str | None]]",
         *,
         dry_run: bool,
         use_logger: bool,
         echo: bool,
         summary_only: bool,
     ) -> None:
-        """Write marker digests for applied rows that verified through the legacy checksum form."""
+        """Write content-only digests for applied rows that verified through an older checksum form."""
         if not rerecord:
             return
         versions = ", ".join(sorted(rerecord))
         verb = "Would re-record" if dry_run else "Re-recorded"
         if not dry_run:
             for version in sorted(rerecord):
-                self.tracker.update_checksum(driver, version, rerecord[version])
+                up_digest, down_digest = rerecord[version]
+                self.tracker.update_checksum(driver, version, up_digest, down_digest)
         _output_info(
             use_logger,
             echo,
@@ -2365,6 +2822,19 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         tables = driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
         if not self._tracking_table_exists(tables):
             return []
+        if getattr(self.tracker, "_EXPLICIT_APPLIED_COLUMNS", False) is True:
+            columns = driver.data_dictionary.get_columns(
+                driver, self.tracker.version_table_name, schema=self.tracker.catalog_schema_name()
+            )
+            include_down_checksum = (
+                True
+                if not columns
+                else any(str(col.get("column_name", "")).lower() == "down_checksum" for col in columns)
+            )
+            return cast(
+                "list[AppliedMigrationRecord]",
+                self.tracker.get_applied_migrations(driver, include_down_checksum=include_down_checksum),
+            )
         return cast("list[AppliedMigrationRecord]", self.tracker.get_applied_migrations(driver))
 
     def _load_reconcilable_migrations(
@@ -2425,14 +2895,19 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         """Write a reconciliation plan to the tracking table."""
         for squash in plan.squashes:
             self.tracker.replace_with_squash(
-                driver, squash.target_version, list(squash.replaced_versions), squash.description, squash.checksum
+                driver,
+                squash.target_version,
+                list(squash.replaced_versions),
+                squash.description,
+                squash.checksum,
+                down_checksum=squash.down_checksum,
             )
         for rename in plan.renames:
             self.tracker.update_version_record(
                 driver, rename.old_version, rename.new_version, applied_versions=set(rename.claimed_versions)
             )
             if rename.checksum is not None:
-                self.tracker.update_checksum(driver, rename.new_version, rename.checksum)
+                self.tracker.update_checksum(driver, rename.new_version, rename.checksum, rename.down_checksum)
 
     def _apply_single_migration(
         self,
@@ -2474,12 +2949,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                         migration["description"],
                         exec_time,
                         migration["checksum"],
+                        down_checksum=migration.get("down_checksum"),
                         commit=not use_txn,
                         replaces=migration.get("replaces"),
                     )
                 else:
                     self.tracker.record_migration(
-                        driver, recorded_version, migration["description"], exec_time, migration["checksum"]
+                        driver,
+                        recorded_version,
+                        migration["description"],
+                        exec_time,
+                        migration["checksum"],
+                        down_checksum=migration.get("down_checksum"),
                     )
 
             _, execution_time = self.runner.execute_upgrade(
@@ -2631,6 +3112,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         auto_sync: bool = True,
         dry_run: bool = False,
         *,
+        verify_checksums: bool | None = None,
         use_logger: bool = False,
         echo: bool | None = None,
         summary_only: bool | None = None,
@@ -2650,6 +3132,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                 ``SquashValidationError`` either way.
             dry_run: If True, report the reconciliation and migrations that would run without creating the
                 tracking table or writing any tracking rows.
+            verify_checksums: Optional per-run override for applied checksum verification.
             use_logger: If True, output to logger instead of Rich console.
                 Defaults to False. Can be set via MigrationConfig for persistent default.
             echo: Echo output to the console. Defaults to True when unset.
@@ -2690,7 +3173,13 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     summary_only=summary_value,
                 )
                 await self._enforce_applied_checksums(
-                    driver, dry_run=dry_run, use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
+                    driver,
+                    dry_run=dry_run,
+                    use_logger=use_logger_value,
+                    echo=echo_value,
+                    summary_only=summary_value,
+                    direction="upgrade",
+                    verify_checksums=verify_checksums,
                 )
                 applied_set = set(applied_versions)
 
@@ -2816,6 +3305,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         revision: str = "-1",
         *,
         dry_run: bool = False,
+        verify_checksums: bool | None = None,
         use_logger: bool = False,
         echo: bool | None = None,
         summary_only: bool | None = None,
@@ -2825,6 +3315,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         Args:
             revision: Target revision or "-1" for one step back.
             dry_run: If True, show what would be done without making changes.
+            verify_checksums: Optional per-run override for applied checksum verification.
             use_logger: If True, output to logger instead of Rich console.
                 Defaults to False. Can be set via MigrationConfig for persistent default.
             echo: Echo output to the console. Defaults to True when unset.
@@ -2889,6 +3380,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                         summary_only=summary_value,
                         records=active_applied,
                         versions={record["version_num"] for record in to_revert},
+                        direction="downgrade",
+                        verify_checksums=verify_checksums,
                     )
                     output_info(
                         "Reverting %d migrations",
@@ -3049,10 +3542,14 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                         migration = await self.runner.load_migration(path, v)
                         description = migration["description"] or f"Stamped to {v}"
                         checksum = migration["checksum"]
+                        down_checksum = migration.get("down_checksum")
                     else:
                         description = f"Stamped to {v}"
                         checksum = "manual-stamp"
-                    await self.tracker.record_migration(driver, v, description, 0, checksum)
+                        down_checksum = None
+                    await self.tracker.record_migration(
+                        driver, v, description, 0, checksum, down_checksum=down_checksum
+                    )
             console.print(f"[green]Database stamped at revision {target_version}[/]")
 
     async def revision(
@@ -3157,16 +3654,24 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         )
 
     async def verify(
-        self, *, strict: bool = False, fail_on_pending: bool = False, use_logger: bool = False, echo: bool | None = None
+        self,
+        *,
+        strict: bool = False,
+        fail_on_pending: bool = False,
+        against_ref: str | None = None,
+        use_logger: bool = False,
+        echo: bool | None = None,
     ) -> "dict[str, Any]":
         """Verify database migration tracking records against migration files on disk.
 
         Verification is read-only: a missing tracking table is reported as every migration pending and is never
-        created.
+        created. When ``against_ref`` is provided, compares working-tree migration files directly against the
+        given git ref without opening a database connection.
 
         Args:
             strict: Raise ``MigrationError`` when checksum drift, orphaned records, or partial squashes exist.
             fail_on_pending: Raise ``MigrationError`` when migrations are pending.
+            against_ref: Optional git ref to compare working-tree migration files against offline.
             use_logger: Output verification messages to logger instead of Rich console.
             echo: Echo output to the console.
 
@@ -3175,6 +3680,11 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             ``pending_versions``, and ``partial_squash_errors``.
         """
         use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, None)
+        if against_ref is not None:
+            return self._verify_against_git_ref(
+                against_ref, strict=strict, use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
+            )
+
         async with self.config.provide_session() as driver:
             applied_migrations = await self._read_applied_migrations(driver)
 
@@ -3193,9 +3703,12 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             summary_only=summary_value,
         )
         if not report["checksum_mismatches"]:
-            _, rerecord = self._applied_checksum_audit(applied_migrations, migration_files)
+            _, rerecord = self._applied_checksum_audit(
+                applied_migrations, migration_files, dialect=self._context_dialect()
+            )
             if rerecord:
                 async with self.config.provide_session() as driver, self._hold_migration_lock(driver):
+                    await self.tracker.ensure_tracking_table(driver)
                     await self._rerecord_legacy_checksums(
                         driver,
                         rerecord,
@@ -3312,12 +3825,14 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     ]
                     self._apply_squash_files(squasher, plans)
                     for plan in applied_plans:
+                        squash_checksums = self._squash_record_checksums(plan)
                         await self.tracker.replace_with_squash(
                             driver,
                             plan.target_version,
                             plan.source_versions,
                             description,
-                            self._squash_record_checksum(plan),
+                            squash_checksums.up,
+                            down_checksum=squash_checksums.down,
                         )
                     console.print("[green]✓ Updated migration tracking table[/]")
             else:
@@ -3327,106 +3842,230 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             raise
         self._finish_squash(squasher)
 
-    async def fix(self, dry_run: bool = False, update_database: bool = True, yes: bool = False) -> None:
-        """Convert timestamp migrations to sequential format.
+    async def fix(
+        self,
+        dry_run: bool = False,
+        update_database: bool = True,
+        yes: bool = False,
+        *,
+        accept_checksums: bool = False,
+        versions: "Sequence[str] | None" = None,
+    ) -> None:
+        """Convert timestamp migrations to sequential format and sync or accept applied checksums.
 
         Implements hybrid versioning workflow where development uses timestamps
-        and production uses sequential numbers. Creates backup before changes
-        and provides rollback on errors.
+        and production uses sequential numbers, then aligns tracking-table checksums
+        with migration files on disk. Passing ``accept_checksums=True`` skips file
+        renames and updates drifted checksums (and descriptions) in place.
 
         Args:
             dry_run: Preview changes without applying.
             update_database: Update migration records in database.
-            yes: Skip confirmation prompt.
+            yes: Skip confirmation prompt for file renames (never accepts drifted checksums alone).
+            accept_checksums: Skip file renames and accept drifted checksums without prompting.
+            versions: Optional subset of applied migration versions to accept checksums for.
         """
+        requested_versions = self._parse_requested_versions(versions)
         all_migrations = await self.runner.get_migration_files()
+        conversion_map = {} if accept_checksums else generate_conversion_map(all_migrations)
 
-        conversion_map = generate_conversion_map(all_migrations)
+        if conversion_map:
+            fixer = MigrationFixer(self.migrations_path)
+            try:
+                renames = fixer.plan_renames(conversion_map)
+            except ValueError as exc:
+                raise MigrationError(str(exc)) from exc
 
-        if not conversion_map:
+            table = Table(title="Migration Conversions")
+            table.add_column("Current Version", style="cyan")
+            table.add_column("New Version", style="green")
+            table.add_column("File")
+
+            for rename in renames:
+                table.add_row(rename.old_version, rename.new_version, rename.old_path.name)
+
+            console.print(table)
+            console.print(f"\n[yellow]{len(renames)} migrations will be converted[/]")
+
+            if not dry_run:
+                if not yes and not await asyncio.to_thread(Confirm.ask, "Proceed with conversion?", default=False):
+                    console.print("[yellow]Conversion cancelled[/]")
+                    return
+
+                try:
+                    backup_path = fixer.create_backup()
+                    console.print(f"[green]✓ Created backup in {backup_path.name}[/]")
+
+                    fixer.apply_renames(renames)
+                    for rename in renames:
+                        console.print(f"[green]✓ Renamed {rename.old_path.name} → {rename.new_path.name}[/]")
+
+                    if update_database:
+                        renamed_paths = {rename.old_version: rename.new_path for rename in renames}
+                        dialect = self._context_dialect()
+                        async with self.config.provide_session() as driver, self._hold_migration_lock(driver):
+                            await self.tracker.ensure_tracking_table(driver)
+                            applied_migrations: list[
+                                AppliedMigrationRecord
+                            ] = await self.tracker.get_applied_migrations(driver)
+                            applied_by_version = {m["version_num"]: m for m in applied_migrations}
+                            applied_versions = set(applied_by_version)
+
+                            updated_count = 0
+                            for old_version, new_version in conversion_map.items():
+                                if old_version in applied_versions:
+                                    await self.tracker.update_version_record(
+                                        driver, old_version, new_version, applied_versions=applied_versions
+                                    )
+                                    new_path = renamed_paths.get(old_version)
+                                    recorded_checksum = str(applied_by_version[old_version].get("checksum") or "")
+                                    raw_down = applied_by_version[old_version].get("down_checksum")
+                                    recorded_down = str(raw_down) if raw_down else None
+                                    if new_path is not None and new_path.exists():
+                                        new_content = new_path.read_text(encoding="utf-8")
+                                        match = BaseMigrationRunner.audit_migration_checksums(
+                                            new_content,
+                                            recorded_checksum,
+                                            recorded_down,
+                                            suffix=new_path.suffix,
+                                            dialect=dialect,
+                                            previous_version=old_version,
+                                        )
+                                        if match.matched and (
+                                            match.needs_upgrade
+                                            or recorded_checksum.lower() != match.current.up.lower()
+                                            or recorded_down != match.current.down
+                                        ):
+                                            await self.tracker.update_checksum(
+                                                driver, new_version, match.current.up, match.current.down
+                                            )
+                                    updated_count += 1
+
+                            if updated_count > 0:
+                                console.print(
+                                    f"[green]✓ Updated {updated_count} version records in migration tracking table[/]"
+                                )
+                            else:
+                                console.print("[green]✓ No applied migrations to update in tracking table[/]")
+
+                    fixer.cleanup()
+                    self.runner.clear_caches()
+                    console.print("[green]✓ Conversion complete![/]")
+
+                except Exception as e:
+                    console.print(f"[red]✗ Error: {e}[/]")
+                    fixer.rollback()
+                    console.print("[yellow]Restored files from backup[/]")
+                    raise
+                except BaseException:
+                    fixer.rollback()
+                    raise
+        elif not update_database:
             console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
             return
 
-        fixer = MigrationFixer(self.migrations_path)
-        try:
-            renames = fixer.plan_renames(conversion_map)
-        except ValueError as exc:
-            raise MigrationError(str(exc)) from exc
-
-        table = Table(title="Migration Conversions")
-        table.add_column("Current Version", style="cyan")
-        table.add_column("New Version", style="green")
-        table.add_column("File")
-
-        for rename in renames:
-            table.add_row(rename.old_version, rename.new_version, rename.old_path.name)
-
-        console.print(table)
-        console.print(f"\n[yellow]{len(renames)} migrations will be converted[/]")
-
-        if dry_run:
-            console.print("[yellow][Preview Mode - No changes made][/]")
+        if not update_database:
+            if dry_run:
+                console.print("[yellow][Preview Mode - No changes made][/]")
             return
 
-        if not yes and not await asyncio.to_thread(Confirm.ask, "Proceed with conversion?", default=False):
-            console.print("[yellow]Conversion cancelled[/]")
-            return
+        await self._fix_applied_checksums(
+            dry_run=dry_run,
+            yes=yes,
+            accept_checksums=accept_checksums,
+            requested_versions=requested_versions,
+            had_renames=bool(conversion_map),
+        )
 
-        try:
-            backup_path = fixer.create_backup()
-            console.print(f"[green]✓ Created backup in {backup_path.name}[/]")
+    async def _fix_applied_checksums(
+        self,
+        *,
+        dry_run: bool,
+        yes: bool,
+        accept_checksums: bool,
+        requested_versions: "list[str] | None",
+        had_renames: bool,
+    ) -> None:
+        """Sync legacy checksum rows and optionally accept drifted checksums under the migration lock."""
+        async with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
+            tables = await driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
+            if not self._tracking_table_exists(tables):
+                if requested_versions:
+                    msg = f"Requested version(s) not applied: {', '.join(requested_versions)}"
+                    raise MigrationError(msg)
+                if not had_renames and not accept_checksums:
+                    console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
+                elif dry_run:
+                    console.print("[yellow][Preview Mode - No changes made][/]")
+                return
 
-            fixer.apply_renames(renames)
-            for rename in renames:
-                console.print(f"[green]✓ Renamed {rename.old_path.name} → {rename.new_path.name}[/]")
+            if dry_run:
+                applied_migrations = await self._read_applied_migrations(driver)
+            else:
+                await self.tracker.ensure_tracking_table(driver)
+                applied_migrations = await self.tracker.get_applied_migrations(driver)
 
-            if update_database:
-                renamed_paths = {rename.old_version: rename.new_path for rename in renames}
-                async with self.config.provide_session() as driver, self._hold_migration_lock(driver):
-                    await self.tracker.ensure_tracking_table(driver)
-                    applied_migrations: list[AppliedMigrationRecord] = await self.tracker.get_applied_migrations(driver)
-                    applied_by_version = {m["version_num"]: m for m in applied_migrations}
-                    applied_versions = set(applied_by_version)
-
-                    updated_count = 0
-                    for old_version, new_version in conversion_map.items():
-                        if old_version in applied_versions:
-                            await self.tracker.update_version_record(
-                                driver, old_version, new_version, applied_versions=applied_versions
-                            )
-                            new_path = renamed_paths.get(old_version)
-                            recorded_checksum = str(applied_by_version[old_version].get("checksum") or "")
-                            if new_path is not None and new_path.exists():
-                                new_content = new_path.read_text(encoding="utf-8")
-                                match = BaseMigrationRunner.match_migration_checksum(
-                                    new_content, recorded_checksum, previous_version=old_version
-                                )
-                                new_checksum = self.runner.calculate_checksum(new_content)
-                                if match is not None and (
-                                    match == "legacy" or recorded_checksum.lower() != new_checksum.lower()
-                                ):
-                                    await self.tracker.update_checksum(driver, new_version, new_checksum)
-                            updated_count += 1
-
-                    if updated_count > 0:
-                        console.print(
-                            f"[green]✓ Updated {updated_count} version records in migration tracking table[/]"
-                        )
-                    else:
-                        console.print("[green]✓ No applied migrations to update in tracking table[/]")
-
-            fixer.cleanup()
             self.runner.clear_caches()
-            console.print("[green]✓ Conversion complete![/]")
+            migration_files = await self.runner.get_migration_files()
+            files_by_version = dict(migration_files)
+            applied_by_version = {m["version_num"]: m for m in applied_migrations}
 
-        except Exception as e:
-            console.print(f"[red]✗ Error: {e}[/]")
-            fixer.rollback()
-            console.print("[yellow]Restored files from backup[/]")
-            raise
-        except BaseException:
-            fixer.rollback()
-            raise
+            if requested_versions is not None:
+                not_applied = [v for v in requested_versions if v not in applied_by_version]
+                if not_applied:
+                    msg = f"Requested version(s) not applied: {', '.join(not_applied)}"
+                    raise MigrationError(msg)
+                missing_files = [v for v in requested_versions if v not in files_by_version]
+                if missing_files:
+                    msg = f"Migration file not found for requested version(s): {', '.join(missing_files)}"
+                    raise MigrationError(msg)
+
+            version_filter = set(requested_versions) if requested_versions is not None else None
+            mismatches, rerecord = self._applied_checksum_audit(
+                applied_migrations,
+                migration_files,
+                versions=version_filter,
+                direction="both",
+                dialect=self._context_dialect(),
+            )
+            if rerecord:
+                await self._rerecord_legacy_checksums(
+                    driver, rerecord, dry_run=dry_run, use_logger=False, echo=True, summary_only=False
+                )
+
+            if not mismatches:
+                if dry_run:
+                    console.print("[yellow][Preview Mode - No changes made][/]")
+                elif not had_renames and not rerecord:
+                    console.print("[green]✓ All applied migration checksums are up to date[/]")
+                return
+
+            self._print_checksum_mismatches_table(mismatches, title="Changed Applied Migrations")
+            if dry_run:
+                console.print("[yellow][Preview Mode - No changes made][/]")
+                return
+
+            should_accept = accept_checksums or (
+                not yes
+                and await asyncio.to_thread(
+                    Confirm.ask, "Accept updated checksums for these applied migrations?", default=False
+                )
+            )
+            if not should_accept:
+                version_csv = ",".join(str(item["version"]) for item in mismatches)
+                console.print(
+                    f"[yellow]Warning: {len(mismatches)} applied migration file(s) differ from recorded checksums. "
+                    f"To accept them, run: sqlspec fix --accept-checksums --versions {version_csv}[/]"
+                )
+                return
+
+            for item in mismatches:
+                version = str(item["version"])
+                migration = await self.runner.load_migration(files_by_version[version], version)
+                await self.tracker.update_checksum(
+                    driver, version, str(item["actual"]), item.get("actual_down"), description=migration["description"]
+                )
+            console.print(f"[green]✓ Accepted updated checksums for {len(mismatches)} migration(s)[/]")
 
     async def _run_reconcilers(
         self, driver: Any, invoked: list[str], *, use_logger: bool, echo: bool, summary_only: bool
@@ -3563,8 +4202,10 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         summary_only: bool,
         records: "list[AppliedMigrationRecord] | None" = None,
         versions: "AbstractSet[str] | None" = None,
+        direction: AuditDirection = "both",
+        verify_checksums: "bool | None" = None,
     ) -> None:
-        """Refuse changed applied migration files and re-record verified legacy checksums.
+        """Refuse changed applied migration files and re-record verified older checksums.
 
         Args:
             driver: Active database driver.
@@ -3574,7 +4215,11 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             summary_only: Whether summary-only logging is enabled.
             records: Applied records to audit. Read from the tracking table when None.
             versions: Optional subset of applied versions to audit.
+            direction: Execution direction to enforce.
+            verify_checksums: Optional per-run checksum verification override.
         """
+        if not self._resolve_verify_checksums(verify_checksums):
+            return
         audited: list[AppliedMigrationRecord]
         if records is not None:
             audited = records
@@ -3583,9 +4228,13 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         else:
             audited = await self.tracker.get_applied_migrations(driver)
         mismatched, rerecord = self._applied_checksum_audit(
-            audited, await self.runner.get_migration_files(), versions=versions
+            audited,
+            await self.runner.get_migration_files(),
+            versions=versions,
+            direction=direction,
+            dialect=self._context_dialect(),
         )
-        self._ensure_applied_checksums(mismatched)
+        self._ensure_applied_checksums(mismatched, verify_checksums=verify_checksums)
         await self._rerecord_legacy_checksums(
             driver, rerecord, dry_run=dry_run, use_logger=use_logger, echo=echo, summary_only=summary_only
         )
@@ -3593,21 +4242,22 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
     async def _rerecord_legacy_checksums(
         self,
         driver: Any,
-        rerecord: "dict[str, str]",
+        rerecord: "dict[str, tuple[str, str | None]]",
         *,
         dry_run: bool,
         use_logger: bool,
         echo: bool,
         summary_only: bool,
     ) -> None:
-        """Write marker digests for applied rows that verified through the legacy checksum form."""
+        """Write content-only digests for applied rows that verified through an older checksum form."""
         if not rerecord:
             return
         versions = ", ".join(sorted(rerecord))
         verb = "Would re-record" if dry_run else "Re-recorded"
         if not dry_run:
             for version in sorted(rerecord):
-                await self.tracker.update_checksum(driver, version, rerecord[version])
+                up_digest, down_digest = rerecord[version]
+                await self.tracker.update_checksum(driver, version, up_digest, down_digest)
         _output_info(
             use_logger,
             echo,
@@ -3627,6 +4277,19 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         tables = await driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
         if not self._tracking_table_exists(tables):
             return []
+        if getattr(self.tracker, "_EXPLICIT_APPLIED_COLUMNS", False) is True:
+            columns = await driver.data_dictionary.get_columns(
+                driver, self.tracker.version_table_name, schema=self.tracker.catalog_schema_name()
+            )
+            include_down_checksum = (
+                True
+                if not columns
+                else any(str(col.get("column_name", "")).lower() == "down_checksum" for col in columns)
+            )
+            return cast(
+                "list[AppliedMigrationRecord]",
+                await self.tracker.get_applied_migrations(driver, include_down_checksum=include_down_checksum),
+            )
         return cast("list[AppliedMigrationRecord]", await self.tracker.get_applied_migrations(driver))
 
     async def _load_reconcilable_migrations(
@@ -3687,14 +4350,19 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         """Write a reconciliation plan to the tracking table."""
         for squash in plan.squashes:
             await self.tracker.replace_with_squash(
-                driver, squash.target_version, list(squash.replaced_versions), squash.description, squash.checksum
+                driver,
+                squash.target_version,
+                list(squash.replaced_versions),
+                squash.description,
+                squash.checksum,
+                down_checksum=squash.down_checksum,
             )
         for rename in plan.renames:
             await self.tracker.update_version_record(
                 driver, rename.old_version, rename.new_version, applied_versions=set(rename.claimed_versions)
             )
             if rename.checksum is not None:
-                await self.tracker.update_checksum(driver, rename.new_version, rename.checksum)
+                await self.tracker.update_checksum(driver, rename.new_version, rename.checksum, rename.down_checksum)
 
     def _create_squash_runner(self) -> SyncMigrationRunner:
         """Create the synchronous runner the squasher uses to load migration files.
@@ -3755,12 +4423,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                         migration["description"],
                         exec_time,
                         migration["checksum"],
+                        down_checksum=migration.get("down_checksum"),
                         commit=not use_txn,
                         replaces=migration.get("replaces"),
                     )
                 else:
                     await self.tracker.record_migration(
-                        driver, recorded_version, migration["description"], exec_time, migration["checksum"]
+                        driver,
+                        recorded_version,
+                        migration["description"],
+                        exec_time,
+                        migration["checksum"],
+                        down_checksum=migration.get("down_checksum"),
                     )
 
             _, execution_time = await self.runner.execute_upgrade(

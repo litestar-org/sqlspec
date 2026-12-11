@@ -2,6 +2,7 @@
 
 import gc
 import sqlite3
+import subprocess
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -13,7 +14,7 @@ from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.cli import add_migration_commands
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.commands import SyncMigrationCommands
-from sqlspec.utils.serializers import to_json
+from sqlspec.utils.serializers import from_json, to_json
 
 USERS_UP = (
     "-- name: migrate-0001-up\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\n"
@@ -265,7 +266,13 @@ def test_verify_command_strict_and_fail_on_pending_exit_codes(tmp_path: Path) ->
     clean = _invoke(_sqlite_config(db_path, migrations_dir), "verify", "--strict", "--fail-on-pending")
     assert clean.exit_code == 0, clean.output
 
-    (migrations_dir / "0002_email.sql").write_text(EMAIL_UP + "\n-- edited\n", encoding="utf-8")
+    (migrations_dir / "0002_email.sql").write_text(EMAIL_UP + "\n-- edited comment only\n", encoding="utf-8")
+    comment_only = _invoke(_sqlite_config(db_path, migrations_dir), "verify", "--strict")
+    assert comment_only.exit_code == 0, comment_only.output
+
+    (migrations_dir / "0002_email.sql").write_text(
+        EMAIL_UP + "\nALTER TABLE users ADD COLUMN note TEXT;\n", encoding="utf-8"
+    )
     drifted = _invoke(_sqlite_config(db_path, migrations_dir), "verify", "--strict")
     assert drifted.exit_code == 1
     assert "checksum mismatch in [0002]" in drifted.output
@@ -754,3 +761,73 @@ def test_confirmation_prompts_are_grammatical(command: str, expected_prompt: str
     assert expected_prompt in result.output
     create_commands.return_value.upgrade.assert_not_called()
     create_commands.return_value.init.assert_not_called()
+
+
+def test_cli_verify_json_no_verify_checksums_and_fix_accept_checksums(tmp_path: Path) -> None:
+    """CLI supports verify --json, upgrade/downgrade --no-verify-checksums, and fix --accept-checksums."""
+    migrations_dir = tmp_path / "migrations"
+    _write_migrations(migrations_dir)
+    db_path = tmp_path / "cli_checksums.db"
+    sqlite3.connect(db_path).close()
+
+    cfg = _sqlite_config(db_path, migrations_dir)
+    SyncMigrationCommands(cfg).upgrade(echo=False)
+
+    (migrations_dir / "0002_email.sql").write_text(
+        EMAIL_UP + "\nALTER TABLE users ADD COLUMN extra TEXT;\n", encoding="utf-8"
+    )
+    (migrations_dir / "0004_extra.sql").write_text(
+        "-- name: migrate-0004-up\nCREATE TABLE extra (id INT);\n-- name: migrate-0004-down\nDROP TABLE extra;\n",
+        encoding="utf-8",
+    )
+
+    json_result = _invoke(cfg, "verify", "--json", "--strict")
+    assert json_result.exit_code == 1
+    payload = from_json(json_result.stdout)
+    assert isinstance(payload, list)
+    assert len(payload) == 1
+    assert payload[0]["valid"] is False
+    assert payload[0]["checksum_mismatches"][0]["version"] == "0002"
+
+    bypass = _invoke(cfg, "upgrade", "--no-prompt", "--no-verify-checksums")
+    assert bypass.exit_code == 0, bypass.output
+
+    accepted = _invoke(cfg, "fix", "--accept-checksums", "--versions", "0002")
+    assert accepted.exit_code == 0, accepted.output
+
+    clean_json = _invoke(cfg, "verify", "--json", "--strict")
+    assert clean_json.exit_code == 0, clean_json.output
+    clean_payload = from_json(clean_json.stdout)
+    assert clean_payload[0]["valid"] is True
+
+
+def test_cli_verify_against_ref_offline(tmp_path: Path) -> None:
+    """CLI verify --against-ref runs offline and exits non-zero when an existing migration changes."""
+    repo = tmp_path / "repo"
+    migrations_dir = repo / "migrations"
+    migrations_dir.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True, capture_output=True)
+    (migrations_dir / "0001_init.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INT);\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    cfg = _sqlite_config(tmp_path / "never_created" / "db.sqlite", migrations_dir)
+    ok = _invoke(cfg, "verify", "--against-ref", "main", "--json")
+    assert ok.exit_code == 0, ok.output
+    assert from_json(ok.stdout)[0]["valid"] is True
+
+    (migrations_dir / "0001_init.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INT, name TEXT);\n", encoding="utf-8"
+    )
+    failed = _invoke(cfg, "verify", "--against-ref", "main", "--json")
+    assert failed.exit_code == 1
+    parsed = from_json(failed.stdout)
+    assert parsed[0]["valid"] is False
+    assert parsed[0]["checksum_mismatches"][0]["version"] == "0001"

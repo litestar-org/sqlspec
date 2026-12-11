@@ -25,6 +25,7 @@ EXPECTED_TRACKING_DDL = """CREATE TABLE ddl_migrations (
   applied_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
   execution_time_ms INTEGER,
   checksum VARCHAR(64),
+  down_checksum VARCHAR(64),
   applied_by VARCHAR(255),
   replaces VARCHAR(1000)
 )"""

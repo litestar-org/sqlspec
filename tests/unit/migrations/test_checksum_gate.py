@@ -4,9 +4,11 @@ import hashlib
 import inspect
 import re
 import sqlite3
+import subprocess
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -87,17 +89,20 @@ def _ledger(db_path: Path) -> list[tuple[str, str]]:
         return connection.execute("SELECT version_num, checksum FROM ddl_migrations ORDER BY version_num").fetchall()
 
 
-def _set_checksum(db_path: Path, version: str, checksum: str) -> None:
+def _set_checksum(db_path: Path, version: str, checksum: str, down_checksum: str | None = None) -> None:
     with sqlite3.connect(db_path) as connection:
-        connection.execute("UPDATE ddl_migrations SET checksum = ? WHERE version_num = ?", (checksum, version))
+        connection.execute(
+            "UPDATE ddl_migrations SET checksum = ?, down_checksum = ? WHERE version_num = ?",
+            (checksum, down_checksum, version),
+        )
 
 
 def _legacy_text(content: str) -> str:
     return re.sub(LEGACY_PATTERN, "", content, flags=re.MULTILINE | re.IGNORECASE)
 
 
-def _marker_digest(tmp_path: Path, content: str) -> str:
-    return SyncMigrationRunner(tmp_path).calculate_checksum(content)
+def _marker_digest(tmp_path: Path, content: str, *, suffix: str = ".sql") -> str:
+    return SyncMigrationRunner(tmp_path).calculate_checksum(content, suffix=suffix)
 
 
 async def _applied_pair(tmp_path: Path, make_commands: CommandsFactory, mode: str, **migration_config: Any) -> Any:
@@ -297,7 +302,7 @@ async def test_md5_checksum_with_version_header_passes_and_upgrades_to_sha256(
 
     await _call(commands, command, echo=False)
 
-    assert _ledger(db_path) == [("0001", _marker_digest(tmp_path, content))]
+    assert _ledger(db_path) == [("0001", _marker_digest(tmp_path, content, suffix=f".{file_kind}"))]
 
 
 @pytest.mark.parametrize("md5_form", ["pre_067", "raw"])
@@ -361,3 +366,211 @@ async def test_fix_updates_md5_checksum_to_sha256_on_timestamp_rename(
 
     renamed_content = (directory / "0001_items.sql").read_text(encoding="utf-8")
     assert _ledger(db_path) == [("0001", _marker_digest(tmp_path, renamed_content))]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_direction_aware_drift_and_per_run_verify_checksums_override(
+    tmp_path: Path, make_commands: CommandsFactory, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Down-only edits allow upgrade and block downgrade; kwarg and env var override verification per run."""
+    directory = _migrations_dir(tmp_path)
+    migration_file = directory / "0001_items.sql"
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INT);\n-- name: migrate-0001-down\nDROP TABLE items;\n",
+        encoding="utf-8",
+    )
+    commands = make_commands(mode)
+    await _call(commands, "upgrade", echo=False)
+
+    migration_file.write_text(
+        "-- comment only\n-- name: migrate-0001-up\nCREATE TABLE items (id INT);\n"
+        "-- name: migrate-0001-down\nDROP TABLE items;\n",
+        encoding="utf-8",
+    )
+    await _call(commands, "upgrade", echo=False)
+
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INT);\n"
+        "-- name: migrate-0001-down\nDROP TABLE IF EXISTS items;\n",
+        encoding="utf-8",
+    )
+    await _call(commands, "upgrade", echo=False)
+
+    report = await _call(commands, "verify", echo=False)
+    assert report["valid"] is False
+    assert report["checksum_mismatches"][0]["version"] == "0001"
+    assert report["checksum_mismatches"][0]["section"] == "downgrade"
+    assert report["checksum_mismatches"][0]["file_path"] == str(migration_file)
+    assert report["checksum_mismatches"][0]["expected_down"] != report["checksum_mismatches"][0]["actual_down"]
+
+    with pytest.raises(MigrationError, match="0001 \\(downgrade section\\)"):
+        await _call(commands, "downgrade", "-1", echo=False)
+
+    monkeypatch.setenv("SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS", "bogus")
+    with pytest.raises(MigrationError, match="SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS"):
+        await _call(commands, "downgrade", "-1", echo=False)
+
+    monkeypatch.setenv("SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS", "false")
+    with pytest.raises(MigrationError, match="0001"):
+        await _call(commands, "downgrade", "-1", verify_checksums=True, echo=False)
+
+    await _call(commands, "downgrade", "-1", echo=False)
+    assert "items" not in _tables(_db(tmp_path, mode))
+
+    monkeypatch.delenv("SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS", raising=False)
+    await _call(commands, "upgrade", echo=False)
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INT, note TEXT);\n"
+        "-- name: migrate-0001-down\nDROP TABLE IF EXISTS items;\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MigrationError, match="0001 \\(upgrade section\\)"):
+        await _call(commands, "upgrade", echo=False)
+    await _call(commands, "upgrade", verify_checksums=False, echo=False)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_fix_accept_checksums_versions_and_prompt_safety(
+    tmp_path: Path, make_commands: CommandsFactory, mode: str
+) -> None:
+    """fix -y never accepts drifted files; fix --accept-checksums accepts chosen versions and refreshes description."""
+    directory = _migrations_dir(tmp_path)
+    file1 = directory / "0001_alpha.sql"
+    file2 = directory / "0002_beta.sql"
+    file1.write_text(
+        "-- Description: Alpha v1\n-- name: migrate-0001-up\nCREATE TABLE alpha (id INT);\n"
+        "-- name: migrate-0001-down\nDROP TABLE alpha;\n",
+        encoding="utf-8",
+    )
+    file2.write_text(
+        "-- Description: Beta v1\n-- name: migrate-0002-up\nCREATE TABLE beta (id INT);\n"
+        "-- name: migrate-0002-down\nDROP TABLE beta;\n",
+        encoding="utf-8",
+    )
+    commands = make_commands(mode)
+    await _call(commands, "upgrade", echo=False)
+
+    file1.write_text(
+        "-- Description: Alpha v2\n-- name: migrate-0001-up\nCREATE TABLE alpha (id INT, tag TEXT);\n"
+        "-- name: migrate-0001-down\nDROP TABLE alpha;\n",
+        encoding="utf-8",
+    )
+    file2.write_text(
+        "-- Description: Beta v2\n-- name: migrate-0002-up\nCREATE TABLE beta (id INT, tag TEXT);\n"
+        "-- name: migrate-0002-down\nDROP TABLE beta;\n",
+        encoding="utf-8",
+    )
+
+    await _call(commands, "fix", yes=True)
+    report_after_yes = await _call(commands, "verify", echo=False)
+    assert [item["version"] for item in report_after_yes["checksum_mismatches"]] == ["0001", "0002"]
+
+    with pytest.raises(MigrationError, match="not applied"):
+        await _call(commands, "fix", accept_checksums=True, versions=["9999"])
+
+    await _call(commands, "fix", accept_checksums=True, versions=["0001"])
+    report_after_0001 = await _call(commands, "verify", echo=False)
+    assert [item["version"] for item in report_after_0001["checksum_mismatches"]] == ["0002"]
+
+    with sqlite3.connect(_db(tmp_path, mode)) as connection:
+        desc_0001 = connection.execute("SELECT description FROM ddl_migrations WHERE version_num = '0001'").fetchone()[
+            0
+        ]
+    assert desc_0001 == "Alpha v2"
+
+    with patch("sqlspec.migrations.commands.Confirm.ask", return_value=True):
+        await _call(commands, "fix", yes=False)
+    report_after_prompt = await _call(commands, "verify", echo=False)
+    assert report_after_prompt["valid"] is True
+
+
+def test_verify_against_ref_detects_edits_deletions_formatting_renames_and_squashes(tmp_path: Path) -> None:
+    """Offline verify --against-ref classifies every migration change without opening a database."""
+    repo = tmp_path / "repo"
+    migrations_dir = repo / "migrations"
+    migrations_dir.mkdir(parents=True)
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+    _git("init", "-b", "main")
+    _git("config", "user.name", "Test User")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "commit.gpgsign", "false")
+
+    (migrations_dir / "0001_users.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE users (id INT);\n-- name: migrate-0001-down\nDROP TABLE users;\n",
+        encoding="utf-8",
+    )
+    (migrations_dir / "0002_posts.sql").write_text(
+        "-- name: migrate-0002-up\nCREATE TABLE posts (id INT);\n-- name: migrate-0002-down\nDROP TABLE posts;\n",
+        encoding="utf-8",
+    )
+    (migrations_dir / "20251011120000_tags.sql").write_text(
+        "-- name: migrate-20251011120000-up\nCREATE TABLE tags (id INT);\n", encoding="utf-8"
+    )
+    _git("add", ".")
+    _git("commit", "-m", "initial migrations")
+
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "nonexistent_dir" / "never_opened.db")},
+        migration_config={"script_location": str(migrations_dir), "enabled": True},
+    )
+    commands = SyncMigrationCommands(config)
+
+    (migrations_dir / "0001_users.sql").write_text(
+        "-- comment added\n-- name: migrate-0001-up\nCREATE TABLE   users (id INT);;\n"
+        "-- name: migrate-0001-down\nDROP TABLE users;\n",
+        encoding="utf-8",
+    )
+    (migrations_dir / "20251011120000_tags.sql").unlink()
+    (migrations_dir / "0003_tags.sql").write_text(
+        "-- name: migrate-0003-up\nCREATE TABLE tags (id INT);\n", encoding="utf-8"
+    )
+    (migrations_dir / "0004_new.sql").write_text(
+        "-- name: migrate-0004-up\nCREATE TABLE notes (id INT);\n", encoding="utf-8"
+    )
+
+    clean_report = commands.verify(against_ref="main", echo=False)
+    assert clean_report["valid"] is True
+    assert [item["version"] for item in clean_report["formatting_changes"]] == ["0001"]
+
+    (migrations_dir / "0002_posts.sql").write_text(
+        "-- name: migrate-0002-up\nCREATE TABLE posts (id INT);\n"
+        "-- name: migrate-0002-down\nDROP TABLE IF EXISTS posts;\n",
+        encoding="utf-8",
+    )
+    drift_report = commands.verify(against_ref="main", echo=False)
+    assert drift_report["valid"] is False
+    assert drift_report["checksum_mismatches"][0]["version"] == "0002"
+    assert drift_report["checksum_mismatches"][0]["section"] == "downgrade"
+
+    (migrations_dir / "0002_posts.sql").unlink()
+    deleted_report = commands.verify(against_ref="main", echo=False)
+    assert deleted_report["valid"] is False
+    assert [item["version"] for item in deleted_report["deleted_versions"]] == ["0002"]
+
+    (migrations_dir / "0001_users.sql").unlink()
+    (migrations_dir / "0001_squashed.sql").write_text(
+        "-- Squashed from: 0001, 0002\n-- name: migrate-0001-up\nCREATE TABLE users (id INT);\n", encoding="utf-8"
+    )
+    (migrations_dir / "0001_squashed.sql").unlink()
+    (migrations_dir / "0005_squashed.sql").write_text(
+        "-- Squashed from: 0001, 0002\n-- name: migrate-0005-up\nCREATE TABLE users (id INT);\n", encoding="utf-8"
+    )
+    squash_report = commands.verify(against_ref="main", echo=False)
+    assert squash_report["valid"] is True
+
+    with pytest.raises(MigrationError, match="fetch"):
+        commands.verify(against_ref="refs/heads/does-not-exist", echo=False)
+
+    outside_dir = tmp_path / "outside_migrations"
+    outside_dir.mkdir()
+    outside_commands = SyncMigrationCommands(
+        SqliteConfig(
+            connection_config={"database": ":memory:"},
+            migration_config={"script_location": str(outside_dir), "enabled": True},
+        )
+    )
+    with pytest.raises(MigrationError, match="git repository"):
+        outside_commands.verify(against_ref="main", echo=False)

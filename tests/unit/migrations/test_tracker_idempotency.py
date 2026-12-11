@@ -14,11 +14,13 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcDriver
 from sqlspec.adapters.cockroach_asyncpg.driver import CockroachAsyncpgDriver
 from sqlspec.adapters.cockroach_psycopg.driver import CockroachPsycopgSyncDriver
+from sqlspec.adapters.databricks.migrations import DatabricksSyncMigrationTracker
 from sqlspec.adapters.mssql_python.core import create_mapped_exception as mssql_python_map_exception
 from sqlspec.adapters.mssql_python.core import default_statement_config as mssql_python_statement_config
 from sqlspec.adapters.oracledb.migrations import OracleAsyncMigrationTracker, OracleSyncMigrationTracker
 from sqlspec.adapters.pymssql.core import create_mapped_exception as pymssql_map_exception
 from sqlspec.adapters.pymssql.core import default_statement_config as pymssql_statement_config
+from sqlspec.adapters.snowflake.migrations import SnowflakeSyncMigrationTracker
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.core import SQL, StatementConfig
 from sqlspec.core.result import SQLResult
@@ -2039,3 +2041,91 @@ async def test_postgres_acquire_lock_timeout_raises_migration_error(
     expected_attempts = 1 if timeout_seconds == 0 else 2
     assert sum("pg_try_advisory_lock" in sql for sql in executed) == expected_attempts
     assert not any("pg_advisory_unlock" in sql for sql in executed)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_tracker_migrates_missing_down_checksum_column(is_async: bool) -> None:
+    """Tracker self-healing adds down_checksum when existing tracking tables predate it."""
+    if is_async:
+        tracker_async = AsyncMigrationTracker()
+        existing = [
+            {"column_name": column.name}
+            for column in tracker_async._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
+            if column.name != "down_checksum"
+        ]
+        driver_async = MagicMock()
+        driver_async.data_dictionary.get_columns = AsyncMock(return_value=existing)
+        driver_async.execute = AsyncMock()
+        await tracker_async._migrate_schema_if_needed(driver_async)  # pyright: ignore[reportPrivateUsage]
+        executed_sql = [str(call.args[0]) for call in driver_async.execute.call_args_list]
+    else:
+        tracker_sync = SyncMigrationTracker()
+        existing = [
+            {"column_name": column.name}
+            for column in tracker_sync._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
+            if column.name != "down_checksum"
+        ]
+        driver_sync = MagicMock()
+        driver_sync.data_dictionary.get_columns.return_value = existing
+        tracker_sync._migrate_schema_if_needed(driver_sync)  # pyright: ignore[reportPrivateUsage]
+        executed_sql = [str(call.args[0]) for call in driver_sync.execute.call_args_list]
+
+    assert len(executed_sql) == 1
+    assert "ALTER TABLE" in executed_sql[0].upper()
+    assert "down_checksum" in executed_sql[0].lower()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_tracker_update_checksum_updates_down_checksum_and_description(is_async: bool) -> None:
+    """update_checksum updates checksum, down_checksum, and optional description."""
+    if is_async:
+        tracker_async = AsyncMigrationTracker()
+        driver_async = MagicMock()
+        driver_async.execute = AsyncMock()
+        driver_async.commit = AsyncMock()
+        await tracker_async.update_checksum(
+            driver_async, "0001", "a" * 64, down_checksum="b" * 64, description="updated_desc"
+        )
+        stmt = driver_async.execute.call_args.args[0]
+    else:
+        tracker_sync = SyncMigrationTracker()
+        driver_sync = MagicMock()
+        tracker_sync.update_checksum(driver_sync, "0001", "a" * 64, down_checksum="b" * 64, description="updated_desc")
+        stmt = driver_sync.execute.call_args.args[0]
+
+    rendered = str(stmt)
+    assert "checksum" in rendered.lower()
+    assert "down_checksum" in rendered.lower()
+    assert "description" in rendered.lower()
+
+
+@pytest.mark.parametrize(
+    "tracker_cls",
+    [OracleSyncMigrationTracker, DatabricksSyncMigrationTracker, SnowflakeSyncMigrationTracker],
+    ids=["oracle", "databricks", "snowflake"],
+)
+def test_explicit_column_trackers_toggle_down_checksum_in_select(tracker_cls: type[SyncMigrationTracker]) -> None:
+    """Explicit-column trackers omit down_checksum when include_down_checksum=False and include it when True."""
+    tracker = tracker_cls()
+    assert tracker._EXPLICIT_APPLIED_COLUMNS is True  # pyright: ignore[reportPrivateUsage]
+
+    with_down = str(tracker._applied_migrations_query(include_down_checksum=True))  # pyright: ignore[reportPrivateUsage]
+    without_down = str(tracker._applied_migrations_query(include_down_checksum=False))  # pyright: ignore[reportPrivateUsage]
+
+    assert "down_checksum" in with_down.lower()
+    assert "down_checksum" not in without_down.lower()
+
+    driver = MagicMock()
+    driver.data_dictionary.get_tables.return_value = [{"table_name": tracker.version_table_name}]
+    driver.data_dictionary.get_columns.return_value = [{"column_name": "version_num"}, {"column_name": "checksum"}]
+    driver.execute.return_value = SQLResult(data=[{"version_num": "0001", "checksum": "abc"}])
+
+    commands = SyncMigrationCommands.__new__(SyncMigrationCommands)
+    commands.tracker = tracker
+    rows = commands._read_applied_migrations(driver)  # pyright: ignore[reportPrivateUsage]
+
+    assert rows == [{"version_num": "0001", "checksum": "abc"}]
+    executed_query = str(driver.execute.call_args.args[0])
+    assert "down_checksum" not in executed_query.lower()

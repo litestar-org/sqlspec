@@ -6,7 +6,7 @@ to handle Oracle's unique SQL syntax requirements.
 
 import getpass
 import importlib
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from mypy_extensions import mypyc_attr, trait
 
@@ -92,6 +92,7 @@ class OracleMigrationTrackerMixin:
             .column("applied_at", "TIMESTAMP", default="CURRENT_TIMESTAMP")
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR2(64)")
+            .column("down_checksum", "VARCHAR2(64)")
             .column("applied_by", "VARCHAR2(255)")
             .column("replaces", "VARCHAR2(4000)")
         )
@@ -114,32 +115,32 @@ class OracleMigrationTrackerMixin:
             .limit(1)
         )
 
-    def _applied_migrations_query(self) -> Select:
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
         """Get Oracle-specific SQL for retrieving all applied migrations.
 
         Uses uppercase column names with lowercase aliases to match Python expectations.
         Oracle stores unquoted identifiers as UPPERCASE, so we query UPPERCASE columns
         and alias them as quoted "lowercase" for result consistency.
 
+        Args:
+            include_down_checksum: Whether to include ``DOWN_CHECKSUM`` in the SELECT list.
+
         Returns:
             SQL builder object for migrations query.
         """
-        return (
-            sql
-            .select(
-                'VERSION_NUM AS "version_num"',
-                'VERSION_TYPE AS "version_type"',
-                'EXECUTION_SEQUENCE AS "execution_sequence"',
-                'DESCRIPTION AS "description"',
-                'APPLIED_AT AS "applied_at"',
-                'EXECUTION_TIME_MS AS "execution_time_ms"',
-                'CHECKSUM AS "checksum"',
-                'APPLIED_BY AS "applied_by"',
-                'REPLACES AS "replaces"',
-            )
-            .from_(self.version_table)
-            .order_by("EXECUTION_SEQUENCE")
-        )
+        columns = [
+            'VERSION_NUM AS "version_num"',
+            'VERSION_TYPE AS "version_type"',
+            'EXECUTION_SEQUENCE AS "execution_sequence"',
+            'DESCRIPTION AS "description"',
+            'APPLIED_AT AS "applied_at"',
+            'EXECUTION_TIME_MS AS "execution_time_ms"',
+            'CHECKSUM AS "checksum"',
+        ]
+        if include_down_checksum:
+            columns.append('DOWN_CHECKSUM AS "down_checksum"')
+        columns.extend(['APPLIED_BY AS "applied_by"', 'REPLACES AS "replaces"'])
+        return sql.select(*columns).from_(self.version_table).order_by("EXECUTION_SEQUENCE")
 
     def _next_execution_sequence_query(self) -> Select:
         """Get Oracle-specific SQL for retrieving next execution sequence.
@@ -185,6 +186,7 @@ class OracleMigrationTrackerMixin:
                 applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 execution_time_ms INTEGER,
                 checksum VARCHAR2(64),
+                down_checksum VARCHAR2(64),
                 applied_by VARCHAR2(255),
                 replaces VARCHAR2(4000)
             )';
@@ -221,6 +223,8 @@ class OracleMigrationTrackerMixin:
 class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMixin):
     """Oracle-specific sync migration tracker."""
 
+    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
+
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
 
@@ -230,8 +234,8 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
     def _current_version_query(self) -> Select:
         return OracleMigrationTrackerMixin._current_version_query(self)
 
-    def _applied_migrations_query(self) -> Select:
-        return OracleMigrationTrackerMixin._applied_migrations_query(self)
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
+        return OracleMigrationTrackerMixin._applied_migrations_query(self, include_down_checksum=include_down_checksum)
 
     def _next_execution_sequence_query(self) -> Select:
         return OracleMigrationTrackerMixin._next_execution_sequence_query(self)
@@ -270,16 +274,19 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
         data = result.get_data()
         return data[0]["version_num"] if data else None
 
-    def get_applied_migrations(self, driver: "SyncDriverAdapterBase") -> "list[AppliedMigrationRecord]":
+    def get_applied_migrations(
+        self, driver: "SyncDriverAdapterBase", *, include_down_checksum: bool = True
+    ) -> "list[AppliedMigrationRecord]":
         """Get all applied migrations in order.
 
         Args:
             driver: The database driver to use.
+            include_down_checksum: Whether to select ``DOWN_CHECKSUM``.
 
         Returns:
             List of migration records as dictionaries with lowercase keys.
         """
-        result = driver.execute(self._applied_migrations_query())
+        result = driver.execute(self._applied_migrations_query(include_down_checksum=include_down_checksum))
         return cast("list[AppliedMigrationRecord]", result.get_data())
 
     def record_migration(
@@ -290,6 +297,7 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
         execution_time_ms: int,
         checksum: str,
         *,
+        down_checksum: "str | None" = None,
         commit: bool = True,
         replaces: "Sequence[str] | None" = None,
     ) -> None:
@@ -303,7 +311,8 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
             version: Version number of the migration.
             description: Description of the migration.
             execution_time_ms: Execution time in milliseconds.
-            checksum: MD5 checksum of the migration content.
+            checksum: SHA-256 checksum of the migration upgrade content.
+            down_checksum: Optional SHA-256 checksum of the downgrade content.
             commit: Whether to commit the transaction after recording.
             replaces: Optional sequence of replaced migration versions for squashed migrations.
         """
@@ -315,7 +324,15 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
         execution_sequence = seq_data[0]["next_seq"] if seq_data else 1
 
         record_sql = self._record_statement(
-            version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by, replaces
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+            down_checksum,
         )
         driver.execute(record_sql)
         if commit:
@@ -439,6 +456,8 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
 class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerMixin):
     """Oracle-specific async migration tracker."""
 
+    _EXPLICIT_APPLIED_COLUMNS: ClassVar[bool] = True
+
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
 
@@ -448,8 +467,8 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
     def _current_version_query(self) -> Select:
         return OracleMigrationTrackerMixin._current_version_query(self)
 
-    def _applied_migrations_query(self) -> Select:
-        return OracleMigrationTrackerMixin._applied_migrations_query(self)
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
+        return OracleMigrationTrackerMixin._applied_migrations_query(self, include_down_checksum=include_down_checksum)
 
     def _next_execution_sequence_query(self) -> Select:
         return OracleMigrationTrackerMixin._next_execution_sequence_query(self)
@@ -488,16 +507,19 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
         data = result.get_data()
         return data[0]["version_num"] if data else None
 
-    async def get_applied_migrations(self, driver: "AsyncDriverAdapterBase") -> "list[AppliedMigrationRecord]":
+    async def get_applied_migrations(
+        self, driver: "AsyncDriverAdapterBase", *, include_down_checksum: bool = True
+    ) -> "list[AppliedMigrationRecord]":
         """Get all applied migrations in order.
 
         Args:
             driver: The database driver to use.
+            include_down_checksum: Whether to select ``DOWN_CHECKSUM``.
 
         Returns:
             List of migration records as dictionaries with lowercase keys.
         """
-        result = await driver.execute(self._applied_migrations_query())
+        result = await driver.execute(self._applied_migrations_query(include_down_checksum=include_down_checksum))
         return cast("list[AppliedMigrationRecord]", result.get_data())
 
     async def record_migration(
@@ -508,6 +530,7 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
         execution_time_ms: int,
         checksum: str,
         *,
+        down_checksum: "str | None" = None,
         commit: bool = True,
         replaces: "Sequence[str] | None" = None,
     ) -> None:
@@ -521,7 +544,8 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
             version: Version number of the migration.
             description: Description of the migration.
             execution_time_ms: Execution time in milliseconds.
-            checksum: MD5 checksum of the migration content.
+            checksum: SHA-256 checksum of the migration upgrade content.
+            down_checksum: Optional SHA-256 checksum of the downgrade content.
             commit: Whether to commit the transaction after recording.
             replaces: Optional sequence of replaced migration versions for squashed migrations.
         """
@@ -534,7 +558,15 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
         execution_sequence = seq_data[0]["next_seq"] if seq_data else 1
 
         record_sql = self._record_statement(
-            version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by, replaces
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+            down_checksum,
         )
         await driver.execute(record_sql)
         if commit:

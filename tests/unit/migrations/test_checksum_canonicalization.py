@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from sqlspec.migrations.checksum import MigrationChecksums
 from sqlspec.migrations.runner import BaseMigrationRunner, SyncMigrationRunner
 
 
@@ -236,23 +237,23 @@ def test_checksum_only_headers(temp_migrations_dir: Path) -> None:
     assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
 
 
-def test_checksum_preserves_sql_comments(temp_migrations_dir: Path) -> None:
-    """Test checksum includes regular SQL comments."""
+def test_checksum_ignores_plain_sql_comments(temp_migrations_dir: Path) -> None:
+    """Plain SQL comments, extra whitespace, and empty semicolons do not change the digest."""
     runner = SyncMigrationRunner(temp_migrations_dir)
 
     content1 = """-- name: migrate-20251011120000-up
 -- This is a regular comment
-CREATE TABLE users (id INTEGER);
+/* block comment */
+CREATE TABLE   users (
+    id INTEGER
+);;
 """
 
     content2 = """-- name: migrate-20251011120000-up
 CREATE TABLE users (id INTEGER);
 """
 
-    checksum1 = runner.calculate_checksum(content1)
-    checksum2 = runner.calculate_checksum(content2)
-
-    assert checksum1 != checksum2
+    assert runner.calculate_checksum(content1) == runner.calculate_checksum(content2)
 
 
 def test_checksum_case_sensitive(temp_migrations_dir: Path) -> None:
@@ -516,3 +517,166 @@ def test_md5_checksum_matches_renamed_version_header(md5_form: str, old_content:
         BaseMigrationRunner.match_migration_checksum(new_content, md5_checksum, previous_version="20251011999999")
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("dialect", "comment_line"),
+    [
+        ("postgres", "-- regular postgres note"),
+        ("postgres", "/* block note */"),
+        ("mysql", "# mysql hash note"),
+        ("snowflake", "// snowflake slash note"),
+    ],
+    ids=["pg-line", "pg-block", "mysql-hash", "snowflake-slash"],
+)
+def test_content_only_checksum_drops_dialect_comments_and_empty_statements(dialect: str, comment_line: str) -> None:
+    """Dialect-specific plain comments and extra semicolons do not alter content-only digests."""
+    base = "-- name: migrate-0001-up\nCREATE TABLE items (id INT);\n-- name: migrate-0001-down\nDROP TABLE items;\n"
+    decorated = (
+        f"{comment_line}\n-- name: migrate-0001-up\n\nCREATE TABLE   items (\n  id INT\n);;;\n"
+        f"-- name: migrate-0001-down\n{comment_line}\nDROP TABLE   items;;\n"
+    )
+    assert MigrationChecksums.from_content(base, dialect=dialect) == MigrationChecksums.from_content(
+        decorated, dialect=dialect
+    )
+
+
+@pytest.mark.parametrize(
+    ("dialect", "directive"),
+    [
+        ("postgres", "-- fragment: helper\n"),
+        ("postgres", "-- dialect: postgres\n"),
+        ("postgres", "-- param: id int\n"),
+        ("postgres", "-- slot: extra = 1\n"),
+        ("postgres", "-- transactional: false\n"),
+        ("postgres", "-- schema: analytics\n"),
+        ("postgres", "-- Squashed from: 0001, 0002\n"),
+        ("postgres", "/* slot: extra */\n"),
+        ("postgres", "/* include: helper */\n"),
+        ("mysql", "/*!50001 SET @a = 1 */;\n"),
+        ("oracle", "/*+ FULL(items) */\n"),
+    ],
+    ids=[
+        "fragment",
+        "dialect",
+        "param",
+        "slot-directive",
+        "transactional",
+        "schema",
+        "squashed-from",
+        "slot-marker",
+        "include-marker",
+        "mysql-executable",
+        "optimizer-hint",
+    ],
+)
+def test_content_only_checksum_keeps_directives_hints_and_executable_comments(dialect: str, directive: str) -> None:
+    """Every keep-list directive, hint, and executable comment changes the content-only digest."""
+    base = "-- name: migrate-0001-up\nSELECT 1;\n"
+    with_directive = f"-- name: migrate-0001-up\n{directive}SELECT 1;\n"
+    assert (
+        MigrationChecksums.from_content(base, dialect=dialect).up
+        != MigrationChecksums.from_content(with_directive, dialect=dialect).up
+    )
+
+
+def test_content_only_checksum_preserves_postgres_dollar_quoted_bodies() -> None:
+    """Comments inside PostgreSQL dollar-quoted function bodies remain part of the digest."""
+    first = (
+        "-- name: migrate-0001-up\nCREATE FUNCTION f() RETURNS void AS $$ -- keep v1\nBEGIN END;$$ LANGUAGE plpgsql;\n"
+    )
+    second = (
+        "-- name: migrate-0001-up\nCREATE FUNCTION f() RETURNS void AS $$ -- keep v2\nBEGIN END;$$ LANGUAGE plpgsql;\n"
+    )
+    assert (
+        MigrationChecksums.from_content(first, dialect="postgres").up
+        != MigrationChecksums.from_content(second, dialect="postgres").up
+    )
+
+
+def test_content_only_checksum_splits_sql_up_and_down_sections() -> None:
+    """Editing the downgrade section changes only the down digest while keeping the up digest stable."""
+    first = "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\n-- name: migrate-0001-down\nDROP TABLE a;\n"
+    second = "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\n-- name: migrate-0001-down\nDROP TABLE IF EXISTS a;\n"
+    first_digests = MigrationChecksums.from_content(first, dialect="postgres")
+    second_digests = MigrationChecksums.from_content(second, dialect="postgres")
+    assert first_digests.up == second_digests.up
+    assert first_digests.down is not None
+    assert second_digests.down is not None
+    assert first_digests.down != second_digests.down
+
+
+def test_content_only_checksum_python_ignores_comments_docstrings_and_splits_down() -> None:
+    """Python checksums ignore comments, blank lines, and docstrings while separating down()."""
+    base = '"""Initial."""\ndef up():\n    return ["CREATE TABLE a (id INT)"]\n\ndef down():\n    return ["DROP TABLE a"]\n'
+    commented = (
+        '"""Updated docstring.\n\nMore prose.\n"""\n# header comment\n\n'
+        'def up():  # trailing\n    """Fn doc."""\n    return ["CREATE TABLE a (id INT)"]   \n\n\n'
+        'def down():\n    return ["DROP TABLE a"]\n'
+    )
+    down_changed = (
+        '"""Initial."""\ndef up():\n    return ["CREATE TABLE a (id INT)"]\n\n'
+        'def down():\n    return ["DROP TABLE IF EXISTS a"]\n'
+    )
+    base_digests = MigrationChecksums.from_content(base, suffix=".py")
+    commented_digests = MigrationChecksums.from_content(commented, suffix=".py")
+    down_digests = MigrationChecksums.from_content(down_changed, suffix=".py")
+
+    assert base_digests == commented_digests
+    assert base_digests.up == down_digests.up
+    assert base_digests.down != down_digests.down
+
+    squashed_a = '"""Squashed from: 0001, 0002"""\ndef up():\n    return ["SELECT 1"]\n'
+    squashed_b = '"""Squashed from: 0001, 0003"""\ndef up():\n    return ["SELECT 1"]\n'
+    assert (
+        MigrationChecksums.from_content(squashed_a, suffix=".py").up
+        != MigrationChecksums.from_content(squashed_b, suffix=".py").up
+    )
+
+    broken_py = "def up(:\n    pass\n"
+    broken_digests = MigrationChecksums.from_content(broken_py, suffix=".py")
+    assert len(broken_digests.up) == 64
+    assert broken_digests.down is None
+
+
+@pytest.mark.parametrize(
+    ("dialect", "suffix", "content", "expected_up", "expected_down"),
+    [
+        (
+            "postgres",
+            ".sql",
+            "-- comment\n-- name: migrate-0001-up\nCREATE FUNCTION f() RETURNS void AS $$ -- keep\nBEGIN END;$$ LANGUAGE plpgsql;;\n-- name: migrate-0001-down\nDROP FUNCTION f();\n",
+            "85118387a62635d02e954d4601b07c584c25798875914d3f5e6f661ef3e034ae",
+            "fdc41ce4ec64800c1513b00f7a1e1adcb08ba043397fead47eb40aab4f7ebb3e",
+        ),
+        (
+            "mysql",
+            ".sql",
+            "-- name: migrate-0001-up\n/*!50001 CREATE TABLE t (id INT) */; # comment\n-- name: migrate-0001-down\nDROP TABLE t;\n",
+            "83916d478bb190de0776c748f6fa6ec3d091fd4a5bebf5e7d595673af820ee9f",
+            "3e477efb5790890088df09e4961b144082078751b01aee0bcbe0a1b6875b991c",
+        ),
+        (
+            "snowflake",
+            ".sql",
+            "// sf note\n-- name: migrate-0001-up\nCREATE TABLE t (id INT);\n-- name: migrate-0001-down\nDROP TABLE t;\n",
+            "256cbf480b4e4f694e5654d10f0990e05fa6f5fbd3796e6312acf30e7d9c8ea2",
+            "3e477efb5790890088df09e4961b144082078751b01aee0bcbe0a1b6875b991c",
+        ),
+        (
+            None,
+            ".py",
+            '"""Doc."""\n# note\ndef up():\n    return ["CREATE TABLE t (id INT)"]\n\ndef down():\n    return ["DROP TABLE t"]\n',
+            "e22c88d8052c8987f1a6effbda046df996e500594b2324989056ba62bf34cae9",
+            "ac6f6bdaa092e55c449fefb5f6a7b289ed16c49c458688703b4adcbd686b2fdf",
+        ),
+    ],
+    ids=["postgres-sql", "mysql-sql", "snowflake-sql", "python"],
+)
+def test_content_only_checksum_golden_digests(
+    dialect: str | None, suffix: str, content: str, expected_up: str, expected_down: str
+) -> None:
+    """Fixed inputs map to fixed hex digests per dialect so tokenizer regressions fail CI."""
+    digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
+    assert digests.up == expected_up
+    assert digests.down == expected_down
