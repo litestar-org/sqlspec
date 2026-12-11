@@ -404,6 +404,8 @@ _ERROR_CODE_MAPPING: "dict[int, tuple[type[SQLSpecError], str]]" = {
 }
 
 _DPY_ERROR_CODE_MAPPING: "dict[str, tuple[type[SQLSpecError], str]]" = {
+    "DPI-1050": (OperationalError, "Oracle Client library version does not support feature"),
+    "DPI-1066": (OperationalError, "database version does not support feature"),
     "DPY-1001": (DatabaseConnectionError, "not connected to database"),
     "DPY-2056": (ImproperConfigurationError, "centralized config protocol handler failed"),
     "DPY-2057": (ImproperConfigurationError, "password type handler failed"),
@@ -830,7 +832,9 @@ _INITIAL_PRIORITY_BY_CONN_ID: dict[int, Any] = {}
 _INITIAL_ALTER_SESSION_BY_CONN_ID: dict[int, dict[str, Any]] = {}
 _ACTIVE_ALTER_FIELDS_BY_CONN_ID: dict[int, tuple[bool, bool, tuple[str, ...]]] = {}
 _TAGGED_ALTER_CONN_IDS: set[int] = set()
+_UNSUPPORTED_TX_PRIORITY_CONN_IDS: set[int] = set()
 _REGISTERED_SESSION_CLEANUP_IDS: set[int] = set()
+_UNSUPPORTED_TRANSACTION_PRIORITY_CODES: Final[frozenset[str]] = frozenset({"DPI-1050", "DPI-1066", "DPY-3043"})
 _UNSET_SESSION_FIELD: Final = object()
 _MISSING_TRANSACTION_PRIORITY: Final = object()
 
@@ -2648,7 +2652,7 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
 
     if not isinstance(error_code, int) or isinstance(error_code, bool) or not error_code:
         error_text = error_obj if type(error_obj) is str else str(error_obj)
-        if "DPY-" in error_text:
+        if "DPY-" in error_text or "DPI-" in error_text:
             for dpy_code, (error_class, error_desc) in _DPY_ERROR_CODE_MAPPING.items():
                 if dpy_code in error_text:
                     return _create_oracle_error(error, None, error_class, f"{error_desc} [{dpy_code}]")
@@ -3369,15 +3373,25 @@ def get_oracle_transaction_priority(connection: Any, *, configured_priority: Any
     Untouched Oracle connections report ``None`` until priority is changed,
     which corresponds to ``TransactionPriority.DEFAULT``. Mock connections that do
     not expose ``None`` or a ``TransactionPriority`` enum member return ``None``.
+    Connections whose server or Oracle Client library does not support native
+    transaction priority return ``None`` and cache that result so subsequent
+    pool checkouts skip the attribute read.
     """
     priority_type = getattr(oracledb_module, "TransactionPriority", None)
     if priority_type is None:
         return None
     if configured_priority is not None:
         return normalize_oracle_transaction_priority(configured_priority)
+    conn_id = id(connection)
+    if conn_id in _UNSUPPORTED_TX_PRIORITY_CONN_IDS:
+        return None
     try:
         current = getattr(connection, "transaction_priority", _MISSING_TRANSACTION_PRIORITY)
-    except oracledb_module.NotSupportedError:
+    except oracledb_module.Error as exc:
+        if not _is_transaction_priority_unsupported(exc):
+            raise with_cause(create_mapped_exception(exc), exc) from exc
+        _ensure_session_state_finalizer(connection)
+        _UNSUPPORTED_TX_PRIORITY_CONN_IDS.add(conn_id)
         return None
     if current is _MISSING_TRANSACTION_PRIORITY:
         return None
@@ -3914,6 +3928,7 @@ def _forget_session_state_by_id(conn_id: int) -> None:
     _INITIAL_ALTER_SESSION_BY_CONN_ID.pop(conn_id, None)
     _ACTIVE_ALTER_FIELDS_BY_CONN_ID.pop(conn_id, None)
     _TAGGED_ALTER_CONN_IDS.discard(conn_id)
+    _UNSUPPORTED_TX_PRIORITY_CONN_IDS.discard(conn_id)
     _REGISTERED_SESSION_CLEANUP_IDS.discard(conn_id)
 
 
@@ -5357,6 +5372,23 @@ def _create_oracle_error(
     exc = error_class(msg)
     exc.__cause__ = error
     return exc
+
+
+def _is_transaction_priority_unsupported(error: BaseException) -> bool:
+    """Return whether an Oracle error indicates transaction priority is unavailable."""
+    if isinstance(error, oracledb_module.NotSupportedError):
+        return True
+    error_obj = error.args[0] if getattr(error, "args", None) else None
+    if error_obj is None:
+        return False
+    full_code = getattr(error_obj, "full_code", None)
+    if isinstance(full_code, str) and full_code in _UNSUPPORTED_TRANSACTION_PRIORITY_CODES:
+        return True
+    error_code = getattr(error_obj, "code", None)
+    if isinstance(error_code, str) and error_code in _UNSUPPORTED_TRANSACTION_PRIORITY_CODES:
+        return True
+    error_text = error_obj if type(error_obj) is str else str(error_obj)
+    return any(code in error_text for code in _UNSUPPORTED_TRANSACTION_PRIORITY_CODES)
 
 
 def _resolve_transaction_priority_value(value: Any, priority_type: Any) -> Any:

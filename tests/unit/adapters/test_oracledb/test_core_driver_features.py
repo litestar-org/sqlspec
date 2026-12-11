@@ -8,8 +8,10 @@ import ssl
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import oracledb
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -40,9 +42,11 @@ from sqlspec.adapters.oracledb.core import (
     build_insert_statement,
     build_tns_description,
     build_truncate_statement,
+    create_mapped_exception,
     extract_duality_etag,
     extract_duality_view_etag,
     extract_oracle_wallet_zip,
+    forget_oracle_session_state,
     format_table_identifier,
     get_oracle_transaction_priority,
     has_oracle_transaction_priority,
@@ -51,7 +55,7 @@ from sqlspec.adapters.oracledb.core import (
     sanitize_oracle_text_query,
 )
 from sqlspec.core import StatementConfig
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
 from sqlspec.typing import NUMPY_INSTALLED
 
 if TYPE_CHECKING:
@@ -741,7 +745,6 @@ def test_end_user_security_redacts_and_validates_credentials() -> None:
 @pytest.mark.parametrize("delay", [True, False, -1, "bad"])
 def test_oracle_adg_session_delay_rejects_invalid_values(delay) -> None:
     from sqlspec.adapters.oracledb.core import OracleSessionContextConfig
-    from sqlspec.exceptions import ImproperConfigurationError
 
     with pytest.raises(ImproperConfigurationError):
         OracleSessionContextConfig(standby_max_data_delay=delay)
@@ -922,3 +925,82 @@ def test_oracle_identifier_patterns_reject_trailing_newlines() -> None:
         _validate_oracle_time_zone("UTC\n")
     with pytest.raises(ImproperConfigurationError):
         _validate_oracle_nls_parameters({"NLS_LANGUAGE\n": "AMERICAN"})
+
+
+def _build_unsupported_priority_error(code: str) -> BaseException:
+    error_obj = SimpleNamespace(full_code=code, code=0, message=f"{code}: unsupported")
+    if code == "DPY-3043":
+        return oracledb.NotSupportedError(error_obj)
+    return oracledb.DatabaseError(error_obj)
+
+
+@pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050", "DPY-3043"])
+def test_get_oracle_transaction_priority_tolerates_and_caches_unsupported_errors(error_code: str) -> None:
+    """Unsupported server and client priority errors return None and skip repeated attribute reads."""
+
+    class UnsupportedConnection:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        @property
+        def transaction_priority(self) -> object:
+            self.reads += 1
+            raise _build_unsupported_priority_error(error_code)
+
+    conn = UnsupportedConnection()
+    try:
+        assert get_oracle_transaction_priority(conn) is None
+        assert conn.reads == 1
+        assert get_oracle_transaction_priority(conn) is None
+        assert conn.reads == 1
+
+        forget_oracle_session_state(conn)
+        assert get_oracle_transaction_priority(conn) is None
+        assert conn.reads == 2
+    finally:
+        forget_oracle_session_state(conn)
+
+
+@pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050", "DPY-3043"])
+def test_apply_oracle_transaction_priority_raises_operational_error_when_unsupported(error_code: str) -> None:
+    """Explicit transaction_priority still fails with OperationalError on unsupported servers."""
+
+    class UnsupportedConnection:
+        @property
+        def transaction_priority(self) -> object:
+            raise _build_unsupported_priority_error(error_code)
+
+        @transaction_priority.setter
+        def transaction_priority(self, _value: object) -> None:
+            raise _build_unsupported_priority_error(error_code)
+
+    conn = UnsupportedConnection()
+    try:
+        assert get_oracle_transaction_priority(conn) is None
+        with pytest.raises(OperationalError, match=error_code):
+            apply_oracle_transaction_priority(conn, "HIGH")
+    finally:
+        forget_oracle_session_state(conn)
+
+
+def test_get_oracle_transaction_priority_propagates_unrelated_driver_error() -> None:
+    """Unrelated Oracle driver errors raised while reading transaction_priority still propagate."""
+
+    class BrokenConnection:
+        @property
+        def transaction_priority(self) -> object:
+            error_obj = SimpleNamespace(full_code="ORA-03113", code=3113, message="ORA-03113: end-of-file")
+            raise oracledb.DatabaseError(error_obj)
+
+    with pytest.raises(DatabaseConnectionError):
+        get_oracle_transaction_priority(BrokenConnection())
+
+
+@pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050"])
+@pytest.mark.parametrize("as_string", [False, True], ids=["structured", "string"])
+def test_create_mapped_exception_maps_dpi_version_errors_to_operational_error(error_code: str, as_string: bool) -> None:
+    """ODPI-C version errors map to OperationalError in both structured and string forms."""
+    payload: Any = f"{error_code}: unsupported" if as_string else SimpleNamespace(full_code=error_code, code=0)
+    mapped = create_mapped_exception(oracledb.DatabaseError(payload))
+    assert isinstance(mapped, OperationalError)
+    assert error_code in str(mapped)

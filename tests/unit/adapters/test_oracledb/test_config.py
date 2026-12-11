@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, NotRequired, cast, get_args, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
+import oracledb
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -41,7 +42,7 @@ from sqlspec.adapters.oracledb.config import (
     OracleSyncConfig,
 )
 from sqlspec.driver._common import _CLOSED_CONNECTION
-from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, SQLSpecError
+from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError, SQLSpecError
 from sqlspec.utils.tenant import TenantContext
 
 
@@ -2592,3 +2593,72 @@ async def test_oracle_session_hook_skips_initial_settings_probe_when_reset_disab
     assert len(executed_sql) == 1
     assert "ALTER SESSION SET" in executed_sql[0]
     assert not any("NLS_SESSION_PARAMETERS" in sql for sql in executed_sql)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050", "DPY-3043"])
+async def test_oracle_pool_checkout_tolerates_unsupported_transaction_priority(
+    asynchronous: bool, error_code: str
+) -> None:
+    """Pool checkout succeeds when transaction_priority is unset on servers without priority support."""
+
+    def _unsupported_error() -> BaseException:
+        error_obj = SimpleNamespace(full_code=error_code, code=0, message=f"{error_code}: unsupported")
+        if error_code == "DPY-3043":
+            return oracledb.NotSupportedError(error_obj)
+        return oracledb.DatabaseError(error_obj)
+
+    class Thick19cConnection:
+        def __init__(self) -> None:
+            self.thin = False
+            self.tag = ""
+            self.autocommit = True
+            self.priority_reads = 0
+            self.rollback = AsyncMock() if asynchronous else Mock()
+
+        @property
+        def transaction_priority(self) -> Any:
+            self.priority_reads += 1
+            raise _unsupported_error()
+
+        @transaction_priority.setter
+        def transaction_priority(self, _value: Any) -> None:
+            raise _unsupported_error()
+
+    conn = Thick19cConnection()
+    pool = MagicMock()
+    pool.thin = False
+    pool.acquire = AsyncMock(return_value=conn) if asynchronous else Mock(return_value=conn)
+    pool.release = AsyncMock() if asynchronous else Mock()
+    pool.drop = AsyncMock() if asynchronous else Mock()
+
+    cfg_cls: Any = OracleAsyncConfig if asynchronous else OracleSyncConfig
+    cfg = cfg_cls(connection_instance=pool)
+
+    try:
+        for _ in range(2):
+            ctx = cfg.provide_connection()
+            if asynchronous:
+                async with ctx as acquired:
+                    assert acquired is conn
+            else:
+                with ctx as acquired:
+                    assert acquired is conn
+
+        assert conn.priority_reads == 1
+        assert pool.release.call_count == 2
+        assert pool.drop.call_count == 0
+
+        with pytest.raises(OperationalError, match=error_code):
+            ctx = cfg.provide_connection(transaction_priority="HIGH")
+            if asynchronous:
+                async with ctx:
+                    pass
+            else:
+                with ctx:
+                    pass
+
+        assert pool.drop.call_count == 1
+    finally:
+        oracle_core_module.forget_oracle_session_state(conn)

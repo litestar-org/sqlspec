@@ -1,7 +1,6 @@
 import asyncio
 import sqlite3
 import threading
-import time
 from collections.abc import Iterator
 from threading import Thread
 from types import SimpleNamespace
@@ -252,15 +251,19 @@ class _FakeConnectProxy:
 async def test_pool_acquire_does_not_sleep_on_fast_path(monkeypatch: pytest.MonkeyPatch) -> None:
     from sqlspec.adapters.aiosqlite import pool as pool_module
 
+    sleep_calls: list[float] = []
+
+    async def _record_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
     proxy = _FakeConnectProxy(_FakeConnection())
     pool = AiosqliteConnectionPool({"database": "file:test_acquire?mode=memory&cache=shared", "uri": True}, pool_size=3)
     monkeypatch.setattr(pool_module.aiosqlite, "connect", lambda **_: proxy)
+    monkeypatch.setattr(pool_module.asyncio, "sleep", _record_sleep)
     pool_conn = await pool._create_connection()
     pool._queue.put_nowait(pool_conn)
-    start = time.monotonic()
     connection = await pool.acquire()
-    elapsed = time.monotonic() - start
-    assert elapsed < 0.005
+    assert sleep_calls == []
     assert connection is pool_conn
     await pool._retire_connection(pool_conn, reason="test_cleanup")
 
@@ -268,27 +271,28 @@ async def test_pool_acquire_does_not_sleep_on_fast_path(monkeypatch: pytest.Monk
 async def test_pool_acquire_acquire_multiple_concurrent_no_sleep_serialization(monkeypatch: pytest.MonkeyPatch) -> None:
     from sqlspec.adapters.aiosqlite import pool as pool_module
 
+    sleep_calls: list[float] = []
+
+    async def _record_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
     pool_size = 5
     pool = AiosqliteConnectionPool(
         {"database": "file:concurrent_test?mode=memory&cache=shared", "uri": True}, pool_size=pool_size
     )
     proxies: Iterator[_FakeConnectProxy] = iter(_FakeConnectProxy(_FakeConnection()) for _ in range(pool_size))
     monkeypatch.setattr(pool_module.aiosqlite, "connect", lambda **_: next(proxies))
+    monkeypatch.setattr(pool_module.asyncio, "sleep", _record_sleep)
     for _ in range(pool_size):
         pool_conn = await pool._create_connection()
         pool._queue.put_nowait(pool_conn)
 
-    async def _acquire_and_release() -> float:
-        t0 = time.monotonic()
+    async def _acquire_and_release() -> None:
         connection = await pool.acquire()
-        t1 = time.monotonic()
         await pool.release(connection)
-        return t1 - t0
 
-    start = time.monotonic()
-    times = await asyncio.gather(*[_acquire_and_release() for _ in range(pool_size)])
-    total = time.monotonic() - start
-    assert total < pool_size * 0.005, f"total={total:.4f}s per-call={times}"
+    await asyncio.gather(*[_acquire_and_release() for _ in range(pool_size)])
+    assert sleep_calls == []
 
 
 def test_profile_build_profile_includes_named_colon_in_supported_styles() -> None:
