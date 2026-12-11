@@ -7,7 +7,7 @@ important operational fixes.
 
 ## Recent Updates
 
-### v0.75.3 - Migration checksums, multi-key fixtures, and Oracle 19c checkout fix
+### v0.76.0 - Migration checksums, multi-key fixtures, and Oracle 19c checkout fix
 
 **Added:**
 
