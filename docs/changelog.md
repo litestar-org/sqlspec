@@ -7,6 +7,24 @@ important operational fixes.
 
 ## Recent Updates
 
+### Unreleased
+
+**Added:**
+
+* Added content-only migration checksums (`sqlspec.migrations.checksum`) that normalize SQL via `tokenize_sql_script()` and Python migrations via AST/token stripping, storing independent upgrade (`checksum`) and downgrade (`down_checksum`) SHA-256 digests in `ddl_migrations` while remaining backward compatible with historical full-file SHA-256 and MD5 checksums. Comments and whitespace edits no longer trigger false drift, while executable directives, planner hints, and MySQL versioned comments (`/*! ... */`) remain part of the digest. ([#992](https://github.com/litestar-org/sqlspec/issues/992))
+* Added per-run checksum verification overrides (`verify_checksums: bool | None = None` on `upgrade()`/`downgrade()`, `--no-verify-checksums` on the CLI, and `SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS`), direction-aware upgrade/downgrade enforcement, and checksum sync/acceptance in `sqlspec fix` (`--accept-checksums`, `--versions`) without accepting drifted files under bare `fix -y`. ([#991](https://github.com/litestar-org/sqlspec/issues/991))
+* Expanded `verify()` mismatch reports and console output with `file_path`, `section`, `expected`, `actual`, `expected_down`, and `actual_down`, added `sqlspec verify --json`, and added offline git comparison via `sqlspec verify --against-ref <git-ref>` backed by `read_git_ref_migration_files()`. ([#993](https://github.com/litestar-org/sqlspec/issues/993))
+* Extended `conflict_keys` on `load_table_fixtures_sync()` and `load_table_fixtures_async()` to accept multiple alternative key sets (`(("id",), ("scope_id", "rule_key"))`) alongside single and composite keys, using dialect-native `MERGE` (PostgreSQL 15+, DuckDB 1.4+, Oracle `ROWID` join, SQL Server, IBM Db2, BigQuery, Snowflake), chained `ON CONFLICT` (SQLite 3.35+), and `ON DUPLICATE KEY UPDATE` (MySQL/MariaDB) while preserving primary-key, identity, and `exclude_update_columns` values. ([#994](https://github.com/litestar-org/sqlspec/issues/994))
+
+**Fixed:**
+
+* Fixed Oracle 19c Thick-mode pool checkout failures (`DPI-1066: unsupported client version`) when `transaction_priority` is unset by catching unsupported `oracledb.Error` codes (`DPI-1050`, `DPI-1066`) in `get_oracle_transaction_priority()`, caching unsupported connection IDs with weakref cleanup, and mapping `DPI-1050`/`DPI-1066` in `create_mapped_exception()`. ([#987](https://github.com/litestar-org/sqlspec/issues/987))
+* Relaxed tight wall-clock timing thresholds in unit tests (`test_parameter_regex_performance.py`, `test_version.py`, `test_observability_core.py`, `test_aiosqlite/test_driver.py`) and replaced wall-clock `asyncio.sleep` assertions with deterministic spy assertions so loaded CI runners do not flake. ([#990](https://github.com/litestar-org/sqlspec/issues/990))
+
+**Changed:**
+
+* Required maintainer review approval on the `pypi` GitHub Actions environment targeted by `.github/workflows/publish.yml` before PyPI publication. ([#988](https://github.com/litestar-org/sqlspec/issues/988))
+
 ### v0.75.2 - Litestar store expiration cleanup and ASGIMiddleware migration
 
 **Fixed:**

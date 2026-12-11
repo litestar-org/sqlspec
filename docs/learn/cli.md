@@ -69,11 +69,18 @@ Pass `--use-logger` in CI/CD pipelines to emit structured log records instead of
 
 | Command | Typical Use Case |
 | --- | --- |
-| `sqlspec verify --strict` | Audit applied tracker checksums, orphaned versions, and partial squashes without creating the tracking table (`--fail-on-pending` fails when unapplied files exist). |
+| `sqlspec verify --strict` | Audit applied tracker checksums (upgrade and downgrade sections), orphaned versions, and partial squashes without creating the tracking table (`--fail-on-pending` fails when unapplied files exist; `--json` outputs one JSON report array; `--against-ref origin/main` compares files against a git ref offline). |
 | `sqlspec dump-schema -o schema.sql` | Export current schema DDL in topological order to `--output` or byte-for-byte to stdout (`--target-dialect` transpiles DDL across engines). |
 | `sqlspec stamp <revision>` | Mark an already-provisioned database at `<revision>` without executing SQL scripts. |
-| `sqlspec fix` | Convert timestamp-prefixed migration filenames to sequential `0001_...` ordering and reconcile tracker records. |
+| `sqlspec fix` | Convert timestamp-prefixed migration filenames to sequential `0001_...` ordering, sync legacy checksums, and optionally accept reviewed checksum changes (`--accept-checksums`, `--versions`). |
 | `sqlspec squash [VERSION_RANGE]` | Consolidate all migrations or an explicit `START:END` range using `--strategy concat` (default), `--strategy ddl`, or `--strategy schema`. |
+
+```bash
+uv run sqlspec verify --against-ref origin/main
+uv run sqlspec verify --strict --json
+uv run sqlspec upgrade --no-verify-checksums --no-prompt
+uv run sqlspec fix --accept-checksums --versions 0001,0007
+```
 
 ## Google ADK Memory Commands
 

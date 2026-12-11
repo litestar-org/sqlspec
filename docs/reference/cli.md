@@ -62,6 +62,8 @@ sqlspec verify [OPTIONS]
 | --- | --- | --- | --- |
 | `--strict` | `flag` | `False` | Exit non-zero on checksum mismatch, orphaned applied migration, or partially applied squash. |
 | `--fail-on-pending` | `flag` | `False` | Exit non-zero when migrations are pending. |
+| `--against-ref` | `text` | - | Compare working-tree migration files against a git ref without opening a database connection. |
+| `--json` | `flag` | `False` | Emit one JSON array of verification reports to stdout with no other stdout output. |
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
 | `--include` | `text` | - | Include only specific configurations (can be used multiple times) |
 | `--exclude` | `text` | - | Exclude specific configurations (can be used multiple times) |
@@ -131,6 +133,7 @@ sqlspec upgrade [OPTIONS] [REVISION]
 | `--summary` | `flag` | `False` | Emit a single summary log entry when logger output is enabled |
 | `--no-auto-sync` | `flag` | `False` | Disable automatic version reconciliation when migrations have been renamed |
 | `--allow-missing` | `flag` | `False` | Allow out-of-order migrations even when strict ordering is enabled. |
+| `--no-verify-checksums` | `flag` | `False` | Skip applied migration checksum verification for this run. |
 
 #### sqlspec downgrade
 
@@ -154,6 +157,7 @@ sqlspec downgrade [OPTIONS] [REVISION]
 | `--use-logger` | `flag` | `False` | Emit migration output via structured logger instead of console output |
 | `--no-echo` | `flag` | `False` | Disable console output for migration commands |
 | `--summary` | `flag` | `False` | Emit a single summary log entry when logger output is enabled |
+| `--no-verify-checksums` | `flag` | `False` | Skip applied migration checksum verification for this run. |
 
 #### sqlspec stamp
 
@@ -222,6 +226,8 @@ sqlspec fix [OPTIONS]
 | `--use-logger` | `flag` | `False` | Emit migration output via structured logger instead of console output |
 | `--no-echo` | `flag` | `False` | Disable console output for migration commands |
 | `--no-database` | `flag` | `False` | Skip database record updates |
+| `--accept-checksums` | `flag` | `False` | Skip file renames and accept drifted checksums in the tracking table. |
+| `--versions` | `text` | - | Comma-separated or repeated applied migration versions to accept checksums for. |
 
 #### sqlspec dump-schema
 
