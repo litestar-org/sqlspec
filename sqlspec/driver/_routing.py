@@ -52,7 +52,7 @@ if TYPE_CHECKING:
         StorageTelemetry,
     )
     from sqlspec.typing import ArrowReturnFormat, SchemaT, StatementParameters
-    from sqlspec.utils.schema import ValueT
+    from sqlspec.utils.schema import DataT, ValueT
 
 __all__ = ("AsyncRoutingSession", "SyncRoutingSession")
 
@@ -102,32 +102,20 @@ class _RoutingSessionState:
         """Return the primary configuration's observability runtime."""
         return cast("ObservabilityRuntime", self._config.get_observability_runtime())
 
-    @overload
     @staticmethod
+    @overload
     def to_schema(
-        data: "list[dict[str, Any]]", *, schema_type: "type[SchemaT]", normalize_nested: bool = True
+        data: "list[DataT]", *, schema_type: "type[SchemaT]", normalize_nested: bool = True
     ) -> "list[SchemaT]": ...
-    @overload
     @staticmethod
-    def to_schema(
-        data: "list[dict[str, Any]]", *, schema_type: None = None, normalize_nested: bool = True
-    ) -> "list[dict[str, Any]]": ...
     @overload
+    def to_schema(data: "list[DataT]", *, schema_type: None = None, normalize_nested: bool = True) -> "list[DataT]": ...
     @staticmethod
-    def to_schema(
-        data: "dict[str, Any]", *, schema_type: "type[SchemaT]", normalize_nested: bool = True
-    ) -> "SchemaT": ...
     @overload
+    def to_schema(data: "DataT", *, schema_type: "type[SchemaT]", normalize_nested: bool = True) -> "SchemaT": ...
     @staticmethod
-    def to_schema(
-        data: "dict[str, Any]", *, schema_type: None = None, normalize_nested: bool = True
-    ) -> "dict[str, Any]": ...
     @overload
-    @staticmethod
-    def to_schema(data: Any, *, schema_type: "type[SchemaT]", normalize_nested: bool = True) -> Any: ...
-    @overload
-    @staticmethod
-    def to_schema(data: Any, *, schema_type: None = None, normalize_nested: bool = True) -> Any: ...
+    def to_schema(data: "DataT", *, schema_type: None = None, normalize_nested: bool = True) -> "DataT": ...
     @staticmethod
     def to_schema(data: Any, *, schema_type: "type[Any] | None" = None, normalize_nested: bool = True) -> Any:
         """Map records to a public schema without checking out a connection."""

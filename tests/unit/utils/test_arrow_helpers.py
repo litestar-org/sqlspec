@@ -1070,3 +1070,24 @@ def test_coerce_arrow_rejects_mixed_record_batch_collections() -> None:
         coerce_arrow_batches([batch, {"id": 2}])
     with pytest.raises(TypeError, match="RecordBatch"):
         list(coerce_arrow_batches(iter([batch, {"id": 2}]))[1])
+
+
+def test_encode_json_bytes_caches_to_json_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_encode_json_bytes resolves to_json once via _get_to_json cache across repeated calls."""
+    from sqlspec.utils import arrow_helpers
+
+    calls: list[tuple[str, str]] = []
+    real_import = arrow_helpers.import_optional_attr
+
+    def spying_import(module_path: str, attr_name: str) -> Any:
+        calls.append((module_path, attr_name))
+        return real_import(module_path, attr_name)
+
+    arrow_helpers._get_to_json.cache_clear()
+    monkeypatch.setattr(arrow_helpers, "import_optional_attr", spying_import)
+    try:
+        assert arrow_helpers._encode_json_bytes({"a": 1}) == b'{"a":1}'
+        assert arrow_helpers._encode_json_bytes({"b": 2}) == b'{"b":2}'
+        assert calls == [("sqlspec.utils.serializers._json", "to_json")]
+    finally:
+        arrow_helpers._get_to_json.cache_clear()

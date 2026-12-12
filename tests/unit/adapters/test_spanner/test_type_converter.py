@@ -30,6 +30,25 @@ def test_spanner_json_uses_native_json_object() -> None:
     assert result == {"key": "value"}
 
 
+def test_spanner_json_with_default_and_custom_serializer() -> None:
+    """spanner_json normalizes via to_builtins for default to_json and honors custom json_serializer."""
+    from sqlspec.utils.serializers._json import to_json
+
+    uid = UUID("550e8400-e29b-41d4-a716-446655440000")
+    normalized = spanner_json({"id": uid, "tags": {"a"}}, json_serializer=to_json)
+    assert normalized == {"id": str(uid), "tags": ["a"]}
+
+    calls: list[Any] = []
+
+    def custom_ser(val: Any) -> str:
+        calls.append(val)
+        return '{"custom": true}'
+
+    custom_result = spanner_json({"raw": 1}, json_serializer=custom_ser)
+    assert custom_result == {"custom": True}
+    assert calls == [{"raw": 1}]
+
+
 def test_coerce_params_unwraps_typed_datetime_parameter() -> None:
     timestamp = datetime(2026, 7, 4, 22, 9, 0, tzinfo=UTC)
     params = {"available_at": TypedParameter(timestamp, datetime)}

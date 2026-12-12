@@ -8,11 +8,11 @@ All functions are designed for mypyc compilation using functools.partial
 instead of lambdas for adapter registration.
 """
 
-import json
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from sqlspec.adapters.sqlite._typing import sqlite_module as sqlite3
+from sqlspec.utils.serializers._json import from_json, to_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,28 +27,28 @@ def json_adapter(value: Any, serializer: "Callable[[Any], str] | None" = None) -
 
     Args:
         value: Python dict or list to serialize.
-        serializer: Optional JSON serializer callable. Defaults to standard json.dumps.
+        serializer: Optional JSON serializer callable. Defaults to :func:`to_json`.
 
     Returns:
         JSON string representation.
     """
     if serializer is None:
-        return json.dumps(value, ensure_ascii=False)
+        return to_json(value)
     return serializer(value)
 
 
 def json_converter(value: bytes, deserializer: "Callable[[str], Any] | None" = None) -> Any:
-    """Convert JSON string from SQLite to Python dict/list.
+    """Convert JSON bytes from SQLite to Python dict/list.
 
     Args:
         value: UTF-8 encoded JSON bytes from SQLite.
-        deserializer: Optional JSON deserializer callable. Defaults to standard json.loads.
+        deserializer: Optional JSON deserializer callable. Defaults to :func:`from_json`.
 
     Returns:
         Deserialized Python object (dict or list).
     """
-    if deserializer is None:
-        return json.loads(value.decode("utf-8"))
+    if deserializer is None or deserializer is from_json:
+        return from_json(value)
     return deserializer(value.decode("utf-8"))
 
 

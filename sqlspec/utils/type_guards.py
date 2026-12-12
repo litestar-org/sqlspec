@@ -6,17 +6,18 @@ understand type narrowing, replacing defensive hasattr() and duck typing pattern
 
 import inspect
 import sys
+import threading
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
 from dataclasses import is_dataclass as dataclasses_is_dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from sqlglot import exp
 from typing_extensions import is_typeddict
 
-from sqlspec._typing import Empty
+from sqlspec._typing import Empty, msgspec_is_struct, msgspec_is_struct_type
 from sqlspec.protocols import (
     DictProtocol,
     HasExpressionAndParametersProtocol,
@@ -675,6 +676,10 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[StructStub]":
     """
     if not MSGSPEC_INSTALLED:
         return False
+    is_struct_type_fn = msgspec_is_struct_type
+    is_struct_fn = msgspec_is_struct
+    if is_struct_type_fn is not None and is_struct_fn is not None:
+        return bool(is_struct_type_fn(obj)) if isinstance(obj, type) else bool(is_struct_fn(obj))
     if isinstance(obj, type):
         try:
             return issubclass(obj, Struct)
@@ -722,8 +727,23 @@ def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Str
 
 
 _MSGSPEC_RENAME_CACHE_MAX_SIZE = 1024
+_CACHE_MISS: Final = object()
+_MSGSPEC_RENAME_CACHE_LOCK = threading.Lock()
 _MSGSPEC_RENAME_CONFIG_CACHE: "dict[object, str | None]" = {}
 _MSGSPEC_RENAME_PATTERN_CACHE: "dict[tuple[str, str], str | None]" = {}
+
+
+def _cache_rename_config(schema_type: object, value: "str | None") -> "str | None":
+    global _MSGSPEC_RENAME_CONFIG_CACHE
+    with _MSGSPEC_RENAME_CACHE_LOCK:
+        current = _MSGSPEC_RENAME_CONFIG_CACHE
+        existing = current.get(schema_type, _CACHE_MISS)
+        if existing is not _CACHE_MISS:
+            return cast("str | None", existing)
+        new_cache: dict[object, str | None] = {} if len(current) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE else dict(current)
+        new_cache[schema_type] = value
+        _MSGSPEC_RENAME_CONFIG_CACHE = new_cache
+    return value
 
 
 def get_msgspec_rename_config(schema_type: type) -> "str | None":
@@ -740,36 +760,25 @@ def get_msgspec_rename_config(schema_type: type) -> "str | None":
         The rename configuration value ("camel", "kebab", "pascal", etc.) if detected,
         None if no rename configuration exists or if not a msgspec struct.
     """
-    if schema_type in _MSGSPEC_RENAME_CONFIG_CACHE:
-        return _MSGSPEC_RENAME_CONFIG_CACHE[schema_type]
+    cached = _MSGSPEC_RENAME_CONFIG_CACHE.get(schema_type, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cast("str | None", cached)
 
     if not MSGSPEC_INSTALLED or not is_msgspec_struct(schema_type):
-        if len(_MSGSPEC_RENAME_CONFIG_CACHE) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE:
-            _MSGSPEC_RENAME_CONFIG_CACHE.pop(next(iter(_MSGSPEC_RENAME_CONFIG_CACHE)), None)
-        _MSGSPEC_RENAME_CONFIG_CACHE[schema_type] = None
-        return None
+        return _cache_rename_config(schema_type, None)
 
     from msgspec import structs
 
     fields: tuple[Any, ...] = structs.fields(cast("Any", schema_type))
     if not fields:
-        if len(_MSGSPEC_RENAME_CONFIG_CACHE) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE:
-            _MSGSPEC_RENAME_CONFIG_CACHE.pop(next(iter(_MSGSPEC_RENAME_CONFIG_CACHE)), None)
-        _MSGSPEC_RENAME_CONFIG_CACHE[schema_type] = None
-        return None
+        return _cache_rename_config(schema_type, None)
 
     for field in fields:
         if field.name != field.encode_name:
             rename_config = _detect_rename_pattern(field.name, field.encode_name)
-            if len(_MSGSPEC_RENAME_CONFIG_CACHE) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE:
-                _MSGSPEC_RENAME_CONFIG_CACHE.pop(next(iter(_MSGSPEC_RENAME_CONFIG_CACHE)), None)
-            _MSGSPEC_RENAME_CONFIG_CACHE[schema_type] = rename_config
-            return rename_config
+            return _cache_rename_config(schema_type, rename_config)
 
-    if len(_MSGSPEC_RENAME_CONFIG_CACHE) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE:
-        _MSGSPEC_RENAME_CONFIG_CACHE.pop(next(iter(_MSGSPEC_RENAME_CONFIG_CACHE)), None)
-    _MSGSPEC_RENAME_CONFIG_CACHE[schema_type] = None
-    return None
+    return _cache_rename_config(schema_type, None)
 
 
 def is_attrs_instance(obj: Any) -> "TypeGuard[AttrsInstanceStub]":
@@ -1471,8 +1480,10 @@ def has_migration_config(obj: Any) -> "TypeGuard[HasMigrationConfigProtocol]":
 
 def _reset_msgspec_rename_caches() -> None:
     """Clear internal msgspec rename configuration caches."""
-    _MSGSPEC_RENAME_CONFIG_CACHE.clear()
-    _MSGSPEC_RENAME_PATTERN_CACHE.clear()
+    global _MSGSPEC_RENAME_CONFIG_CACHE, _MSGSPEC_RENAME_PATTERN_CACHE
+    with _MSGSPEC_RENAME_CACHE_LOCK:
+        _MSGSPEC_RENAME_CONFIG_CACHE = {}
+        _MSGSPEC_RENAME_PATTERN_CACHE = {}
 
 
 def _detect_rename_pattern(field_name: str, encode_name: str) -> "str | None":
@@ -1485,9 +1496,11 @@ def _detect_rename_pattern(field_name: str, encode_name: str) -> "str | None":
     Returns:
         The detected rename pattern ("camel", "kebab", "pascal") or None
     """
+    global _MSGSPEC_RENAME_PATTERN_CACHE
     key = (field_name, encode_name)
-    if key in _MSGSPEC_RENAME_PATTERN_CACHE:
-        return _MSGSPEC_RENAME_PATTERN_CACHE[key]
+    cached = _MSGSPEC_RENAME_PATTERN_CACHE.get(key, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cast("str | None", cached)
 
     result: str | None
     if encode_name == camelize(field_name) and encode_name != field_name:
@@ -1499,7 +1512,14 @@ def _detect_rename_pattern(field_name: str, encode_name: str) -> "str | None":
     else:
         result = None
 
-    if len(_MSGSPEC_RENAME_PATTERN_CACHE) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE:
-        _MSGSPEC_RENAME_PATTERN_CACHE.pop(next(iter(_MSGSPEC_RENAME_PATTERN_CACHE)), None)
-    _MSGSPEC_RENAME_PATTERN_CACHE[key] = result
+    with _MSGSPEC_RENAME_CACHE_LOCK:
+        current = _MSGSPEC_RENAME_PATTERN_CACHE
+        existing = current.get(key, _CACHE_MISS)
+        if existing is not _CACHE_MISS:
+            return cast("str | None", existing)
+        new_cache: dict[tuple[str, str], str | None] = (
+            {} if len(current) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE else dict(current)
+        )
+        new_cache[key] = result
+        _MSGSPEC_RENAME_PATTERN_CACHE = new_cache
     return result

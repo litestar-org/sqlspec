@@ -29,7 +29,7 @@ from sqlspec.core.type_converter import convert_iso_date, convert_iso_datetime, 
 from sqlspec.exceptions import with_cause
 from sqlspec.storage.registry import storage_registry
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.serializers._json import from_json, to_json
+from sqlspec.utils.serializers._json import from_json, from_jsonl, to_json, to_jsonl
 from sqlspec.utils.serializers._schema import schema_dump
 from sqlspec.utils.sync_tools import async_
 
@@ -1263,7 +1263,7 @@ def _table_fixture_rows(file_path: Path, content: str) -> "list[dict[str, Any]]"
     """
     decoded: Any
     if file_path.name.endswith((".jsonl", ".jsonl.gz")):
-        decoded = [from_json(line) for line in content.splitlines() if line.strip()]
+        decoded = from_jsonl(content)
     else:
         decoded = from_json(content)
         if not isinstance(decoded, list):
@@ -2601,7 +2601,7 @@ def _table_fixture_text(rows: "list[dict[str, Any]]", jsonl: bool) -> str:
     exportable = [{key: _exportable_value(value) for key, value in row.items()} for row in rows]
     if not jsonl:
         return to_json(exportable)
-    return "".join(f"{to_json(row)}\n" for row in exportable)
+    return to_jsonl(exportable).decode("utf-8")
 
 
 def _partition_table_fixture_shards(

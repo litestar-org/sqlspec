@@ -1292,3 +1292,133 @@ def test_arrow_result_get_data_keeps_re_readable_payload_identity(return_format:
     assert len(res) == 3
     assert res.get_data() is payload
     assert res.to_dict() == _SINGLE_PASS_ROWS
+
+
+def test_sql_result_tuple_direct_hydration_msgspec() -> None:
+    """Flat msgspec.Struct tuple hydration bypasses dict materialization across all/get_data/first/one."""
+    import msgspec
+
+    class _User(msgspec.Struct):
+        id: int
+        name: str
+        active: bool = True
+
+    stmt = SQL("SELECT id, name, active FROM users")
+    tuples = [(1, "Alice", True), (2, "Bob", False)]
+    all_res = SQLResult(
+        statement=stmt, data=tuples, rows_affected=2, column_names=["id", "name", "active"], row_format="tuple"
+    )
+    users = all_res.all(schema_type=_User)
+    assert users == [_User(id=1, name="Alice", active=True), _User(id=2, name="Bob", active=False)]
+    assert all_res._materialized_dicts is None
+    assert all_res.get_data(schema_type=_User) is users
+    assert all_res.get_first(schema_type=_User) == _User(id=1, name="Alice", active=True)
+    assert all_res._materialized_dicts is None
+
+    single_res = SQLResult(
+        statement=stmt,
+        data=[(1, "Alice", True)],
+        rows_affected=1,
+        column_names=["id", "name", "active"],
+        row_format="tuple",
+    )
+    first_one = single_res.one(schema_type=_User)
+    assert first_one == _User(id=1, name="Alice", active=True)
+    assert single_res.one_or_none(schema_type=_User) is first_one
+    assert single_res._materialized_dicts is None
+
+
+def test_sql_result_tuple_direct_hydration_edge_cases() -> None:
+    """Tuple hydration handles column reordering, defaults, forbids unknown fields, and falls back safely."""
+    from datetime import date
+    from typing import Annotated
+
+    import msgspec
+
+    class _Item(msgspec.Struct):
+        id: int
+        label: str
+        score: float = 0.0
+
+    class _StrictItem(msgspec.Struct, forbid_unknown_fields=True):
+        id: int
+        label: str
+
+    class _KwOnlyItem(msgspec.Struct, kw_only=True):
+        id: int
+        label: str
+
+    class _ConstrainedItem(msgspec.Struct):
+        id: int
+        tag: Annotated[str, msgspec.Meta(min_length=2)]
+
+    class _DateItem(msgspec.Struct):
+        id: int
+        day: date
+
+    reordered = SQLResult(
+        statement=SQL("SELECT label, id FROM items"),
+        data=[("alpha", 7)],
+        rows_affected=1,
+        column_names=["label", "id"],
+        row_format="tuple",
+    )
+    assert reordered.all(schema_type=_Item) == [_Item(id=7, label="alpha", score=0.0)]
+    assert reordered._materialized_dicts is None
+
+    strict_ok = SQLResult(
+        statement=SQL("SELECT id, label FROM items"),
+        data=[(1, "ok")],
+        rows_affected=1,
+        column_names=["id", "label"],
+        row_format="tuple",
+    )
+    assert strict_ok.one(schema_type=_StrictItem) == _StrictItem(id=1, label="ok")
+
+    strict_extra = SQLResult(
+        statement=SQL("SELECT id, label, extra FROM items"),
+        data=[(1, "ok", 9)],
+        rows_affected=1,
+        column_names=["id", "label", "extra"],
+        row_format="tuple",
+    )
+    with pytest.raises(msgspec.ValidationError):
+        strict_extra.all(schema_type=_StrictItem)
+
+    kw_res = SQLResult(
+        statement=SQL("SELECT id, label FROM items"),
+        data=[(2, "kw")],
+        rows_affected=1,
+        column_names=["id", "label"],
+        row_format="tuple",
+    )
+    assert kw_res.one(schema_type=_KwOnlyItem) == _KwOnlyItem(id=2, label="kw")
+
+    constrained_bad = SQLResult(
+        statement=SQL("SELECT id, tag FROM items"),
+        data=[(1, "x")],
+        rows_affected=1,
+        column_names=["id", "tag"],
+        row_format="tuple",
+    )
+    with pytest.raises(msgspec.ValidationError):
+        constrained_bad.all(schema_type=_ConstrainedItem)
+
+    coerced_date = SQLResult(
+        statement=SQL("SELECT id, day FROM items"),
+        data=[(1, "2026-05-01")],
+        rows_affected=1,
+        column_names=["id", "day"],
+        row_format="tuple",
+    )
+    assert coerced_date.one(schema_type=_DateItem) == _DateItem(id=1, day=date(2026, 5, 1))
+
+    bool_for_int = SQLResult(
+        statement=SQL("SELECT id, label FROM items"),
+        data=[(True, "bad")],
+        rows_affected=1,
+        column_names=["id", "label"],
+        row_format="tuple",
+    )
+    with pytest.raises(msgspec.ValidationError):
+        bool_for_int.all(schema_type=_StrictItem)
