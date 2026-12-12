@@ -132,6 +132,8 @@ For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).
 
 ## Table Fixtures & Environment Helpers
 
+`load_table_fixtures_sync()` and `load_table_fixtures_async()` accept a single key column (`"id"`), a composite key (`("scope_id", "rule_key")`), or multiple alternative key sets (`(("id",), ("scope_id", "rule_key"))`) in `conflict_keys`. See the [Testing Guide](../learn/testing.md#key-table-fixture-options) for the dialect upsert matrix and examples.
+
 ::: sqlspec.utils.fixtures.load_table_fixtures_sync
     options:
       heading_level: 4

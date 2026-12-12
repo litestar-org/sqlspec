@@ -199,6 +199,7 @@ def test_tracker_catalog_schema_name_and_schema_target(
         {"column_name": "applied_at"},
         {"column_name": "execution_time_ms"},
         {"column_name": "checksum"},
+        {"column_name": "down_checksum"},
         {"column_name": "applied_by"},
     ])
     setattr(driver, "_data_dictionary", spy_dictionary)
@@ -214,6 +215,7 @@ def test_tracker_catalog_schema_name_and_schema_target(
             "`applied_at` TIMESTAMP NOT NULL, "
             "`execution_time_ms` INT, "
             "`checksum` STRING, "
+            "`down_checksum` STRING, "
             "`applied_by` STRING)"
         )
         connection.statements.clear()
@@ -253,6 +255,7 @@ def test_tracker_delta_ddl_types_without_column_defaults(
     assert "`applied_at` TIMESTAMP NOT NULL" in sql_text
     assert "`execution_time_ms` INT" in sql_text
     assert "`checksum` STRING" in sql_text
+    assert "`down_checksum` STRING" in sql_text
     assert "`applied_by` STRING" in sql_text
     assert "`replaces` STRING" in sql_text
 
@@ -275,6 +278,7 @@ def test_tracker_query_builders_emit_backtick_lowercase_aliases() -> None:
         "applied_at",
         "execution_time_ms",
         "checksum",
+        "down_checksum",
         "applied_by",
         "replaces",
     }
@@ -291,21 +295,37 @@ def test_record_statements_bind_utc_applied_at_and_preserve_replaces(
     normal_built = tracker._record_migration_statement(
         "0003", "sequential", 3, "add_users", 25, "chk-3", "tester"
     ).build(dialect="databricks")
+    assert "down_checksum" not in normal_built.sql
     normal_params = normal_built.parameters
     assert isinstance(normal_params, dict)
     normal_applied_at = normal_params["applied_at"]
     assert isinstance(normal_applied_at, dt.datetime)
     assert normal_applied_at.tzinfo == dt.UTC
 
+    normal_with_down = tracker._record_migration_statement(
+        "0003", "sequential", 3, "add_users", 25, "chk-3", "tester", "down-3"
+    ).build(dialect="databricks")
+    assert "down_checksum" in normal_with_down.sql
+    assert isinstance(normal_with_down.parameters, dict)
+    assert normal_with_down.parameters["down_checksum"] == "down-3"
+
     squashed_built = tracker._record_squashed_migration_statement(
         "0003", "sequential", 3, "squashed", 40, "chk-s", "tester", replaces_input
     ).build(dialect="databricks")
+    assert "down_checksum" not in squashed_built.sql
     squashed_params = squashed_built.parameters
     assert isinstance(squashed_params, dict)
     squashed_applied_at = squashed_params["applied_at"]
     assert isinstance(squashed_applied_at, dt.datetime)
     assert squashed_applied_at.tzinfo == dt.UTC
     assert squashed_params["replaces"] == "0001,0002"
+
+    squashed_with_down = tracker._record_squashed_migration_statement(
+        "0003", "sequential", 3, "squashed", 40, "chk-s", "tester", replaces_input, "down-s"
+    ).build(dialect="databricks")
+    assert "down_checksum" in squashed_with_down.sql
+    assert isinstance(squashed_with_down.parameters, dict)
+    assert squashed_with_down.parameters["down_checksum"] == "down-s"
 
 
 @pytest.mark.parametrize(
@@ -329,8 +349,13 @@ def test_native_ledger_records_reads_updates_and_removes_versions(
         tracker.ensure_tracking_table(driver)
         assert tracker.get_current_version(driver) is None
 
-        tracker.record_migration(driver, "0001", "first", 12, "checksum-a")
+        tracker.record_migration(driver, "0001", "first", 12, "checksum-a", replaces=[])
         tracker.record_migration(driver, "0002", "squashed", 15, "checksum-b", replaces=["0000", "0000b"])
+
+        insert_statements = [stmt for stmt in connection.statements if stmt.startswith("INSERT INTO")]
+        assert len(insert_statements) == 2
+        assert "replaces" not in insert_statements[0].lower()
+        assert "replaces" in insert_statements[1].lower()
 
         assert tracker.get_current_version(driver) == "0002"
         applied = tracker.get_applied_migrations(driver)

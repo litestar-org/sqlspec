@@ -27,6 +27,7 @@ EXPECTED_TRACKING_DDL = """CREATE TABLE ddl_migrations (
   applied_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
   execution_time_ms INTEGER,
   checksum VARCHAR(64),
+  down_checksum VARCHAR(64),
   applied_by VARCHAR(255),
   replaces VARCHAR(1000)
 )"""
@@ -40,6 +41,7 @@ _TRACKING_COLUMNS = (
     "applied_at",
     "execution_time_ms",
     "checksum",
+    "down_checksum",
     "applied_by",
     "replaces",
 )
@@ -369,6 +371,13 @@ async def test_record_migration_binds_utc_applied_at(db2_mode: DriverMode) -> No
     assert abs(applied_at - datetime.now(UTC).replace(tzinfo=None)) < timedelta(seconds=1)
     assert statement.parameters["version_num"] == "0001"
     assert statement.parameters["applied_by"] == "me"
+    assert "down_checksum" not in statement.sql
+
+    with_down = tracker._record_migration_statement("0001", "sequential", 1, "init", 12, "abc", "me", "down-1").build(
+        dialect="db2"
+    )
+    assert "down_checksum" in with_down.sql
+    assert with_down.parameters["down_checksum"] == "down-1"
 
 
 async def test_record_squashed_migration_binds_utc_applied_at(db2_mode: DriverMode) -> None:
@@ -383,6 +392,13 @@ async def test_record_squashed_migration_binds_utc_applied_at(db2_mode: DriverMo
     assert applied_at.tzinfo is None
     assert abs(applied_at - datetime.now(UTC).replace(tzinfo=None)) < timedelta(seconds=1)
     assert statement.parameters["replaces"] == "0001,0002"
+    assert "down_checksum" not in statement.sql
+
+    with_down = tracker._record_squashed_migration_statement(
+        "0003", "sequential", 3, "squash", 0, "abc", "me", "0001,0002", "down-s"
+    ).build(dialect="db2")
+    assert "down_checksum" in with_down.sql
+    assert with_down.parameters["down_checksum"] == "down-s"
 
 
 async def test_set_and_reset_migration_session_schema(db2_mode: DriverMode) -> None:

@@ -47,6 +47,7 @@ class SqlanywhereMigrationTrackerMixin:
             .column("applied_at", "TIMESTAMP", default="CURRENT UTC TIMESTAMP", not_null=True)
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR(64)")
+            .column("down_checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
             .column("replaces", "LONG VARCHAR")
         )

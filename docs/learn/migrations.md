@@ -186,7 +186,15 @@ Remaining built-in refusals and their remedies:
 
 ## Schema Snapshots, Verification, and Data Bootstrap
 
-- **Read-Only `verify`**: Checks applied tracker rows against migration files on disk without creating `version_table_name` on empty databases. Combine `--strict` with `--fail-on-pending` as a pre-deploy CI gate.
+- **Content-Only Up and Down Checksums**: Migration checksums hash normalized SQL statements (or parsed Python migration code) independently for the upgrade (`checksum`) and downgrade (`down_checksum`) sections. Plain SQL comments, blank lines, and formatting changes do not trigger drift, while executable directives, planner hints, and MySQL versioned comments (`/*! ... */`) remain part of the digest. Existing tracking-table rows recorded under earlier full-file SHA-256 or MD5 formats continue to verify and convert automatically to content-only digests on write paths.
+- **Per-Run Verification Override and `fix --accept-checksums`**: Pass `verify_checksums=False` to `upgrade()` or `downgrade()`, pass `--no-verify-checksums` on the CLI, or set `SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS=false` to skip checksum checks for a single run without changing `migration_config` or writing to `ddl_migrations`. To update stored `checksum`, `down_checksum`, and `description` values after reviewing an intentional change, run `sqlspec fix --accept-checksums --versions 0001,0007`. Running `sqlspec fix -y` without `--accept-checksums` reports changed files without accepting them.
+- **Read-Only `verify` and Offline Git Checks**: `sqlspec verify` inspects applied tracker rows against files on disk without creating `version_table_name` on empty databases. Mismatches report `file_path`, `section`, `expected`, `actual`, `expected_down`, and `actual_down`. Pass `--json` for machine-readable output, `--strict --fail-on-pending` for pre-deploy checks, or `--against-ref <git-ref>` to verify migration immutability offline against a base branch in CI:
+
+```bash
+uv run sqlspec verify --against-ref origin/main
+uv run sqlspec verify --strict --json
+```
+
 - **Extraction limits**: `dump-schema` and `--from-schema` refuse tables protected by PostgreSQL RLS, Oracle VPD, or SQL Server security policies, and warn about PostgreSQL grants, materialized views, functions, triggers, and domains they do not emit (see Squashing Strategies above).
 - **Deterministic `dump-schema`**: Exports live schema DDL excluding `version_table_name` by default (`--include-migrations-table` includes it; `--target-dialect` transpiles across SQLGlot dialects). Omitting `--output` writes pure SQL to stdout so `sqlspec dump-schema > schema.sql` produces a clean SQL script.
 

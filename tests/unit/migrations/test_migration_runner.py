@@ -390,14 +390,14 @@ def test_load_migration_metadata_uses_cache(tmp_path: Path, monkeypatch: pytest.
     runner = SyncMigrationRunner(tmp_path, {}, None, {})
 
     checksum_calls = 0
-    original_checksum = runner_module.SyncMigrationRunner.calculate_checksum
+    original_checksums = runner_module.SyncMigrationRunner.calculate_checksums
 
-    def _tracked_checksum(self: Any, content: str) -> str:
+    def _tracked_checksums(self: Any, content: str, *, suffix: str = ".sql") -> Any:
         nonlocal checksum_calls
         checksum_calls += 1
-        return original_checksum(self, content)
+        return original_checksums(self, content, suffix=suffix)
 
-    monkeypatch.setattr(runner_module.SyncMigrationRunner, "calculate_checksum", _tracked_checksum)
+    monkeypatch.setattr(runner_module.SyncMigrationRunner, "calculate_checksums", _tracked_checksums)
 
     runner.load_migration(file_path)
     runner.load_migration(file_path)
@@ -413,14 +413,14 @@ def test_load_migration_metadata_invalidates_on_change(tmp_path: Path, monkeypat
     runner = SyncMigrationRunner(tmp_path, {}, None, {})
 
     checksum_calls = 0
-    original_checksum = runner_module.SyncMigrationRunner.calculate_checksum
+    original_checksums = runner_module.SyncMigrationRunner.calculate_checksums
 
-    def _tracked_checksum(self: Any, content: str) -> str:
+    def _tracked_checksums(self: Any, content: str, *, suffix: str = ".sql") -> Any:
         nonlocal checksum_calls
         checksum_calls += 1
-        return original_checksum(self, content)
+        return original_checksums(self, content, suffix=suffix)
 
-    monkeypatch.setattr(runner_module.SyncMigrationRunner, "calculate_checksum", _tracked_checksum)
+    monkeypatch.setattr(runner_module.SyncMigrationRunner, "calculate_checksums", _tracked_checksums)
 
     runner.load_migration(file_path)
     time.sleep(0.01)

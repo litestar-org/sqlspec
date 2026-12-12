@@ -72,6 +72,7 @@ class PydrdaMigrationTrackerMixin:
             .column("applied_at", "TIMESTAMP", default="CURRENT_TIMESTAMP", not_null=True)
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR(64)")
+            .column("down_checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
             .column("replaces", "VARCHAR(1000)")
         )
@@ -110,6 +111,7 @@ class PydrdaMigrationTrackerMixin:
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | str | None" = None,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         """Build an INSERT statement for a standard or squashed Db2 migration record."""
         columns = [
@@ -132,6 +134,9 @@ class PydrdaMigrationTrackerMixin:
             checksum,
             applied_by,
         ]
+        if down_checksum is not None:
+            columns.append("down_checksum")
+            values.append(down_checksum)
         if replaces:
             columns.append("replaces")
             values.append(replaces if isinstance(replaces, str) else ",".join(replaces))
@@ -146,6 +151,7 @@ class PydrdaMigrationTrackerMixin:
         execution_time_ms: int,
         checksum: str,
         applied_by: str,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         """Return an INSERT for a migration record with a naive-UTC applied_at."""
         return self._record_statement(
@@ -156,6 +162,7 @@ class PydrdaMigrationTrackerMixin:
             execution_time_ms=execution_time_ms,
             checksum=checksum,
             applied_by=applied_by,
+            down_checksum=down_checksum,
         )
 
     def _record_squashed_migration_statement(
@@ -168,6 +175,7 @@ class PydrdaMigrationTrackerMixin:
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | str",
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         """Return an INSERT for a squashed migration record with a naive-UTC applied_at."""
         return self._record_statement(
@@ -179,6 +187,7 @@ class PydrdaMigrationTrackerMixin:
             checksum=checksum,
             applied_by=applied_by,
             replaces=replaces,
+            down_checksum=down_checksum,
         )
 
 
@@ -218,6 +227,7 @@ class PydrdaSyncMigrationTracker(SyncMigrationTracker, PydrdaMigrationTrackerMix
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | str | None" = None,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         return PydrdaMigrationTrackerMixin._record_statement(
             self,
@@ -229,6 +239,7 @@ class PydrdaSyncMigrationTracker(SyncMigrationTracker, PydrdaMigrationTrackerMix
             checksum,
             applied_by,
             replaces,
+            down_checksum,
         )
 
     def _record_migration_statement(
@@ -240,9 +251,18 @@ class PydrdaSyncMigrationTracker(SyncMigrationTracker, PydrdaMigrationTrackerMix
         execution_time_ms: int,
         checksum: str,
         applied_by: str,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         return PydrdaMigrationTrackerMixin._record_migration_statement(
-            self, version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            down_checksum,
         )
 
     def _record_squashed_migration_statement(
@@ -255,6 +275,7 @@ class PydrdaSyncMigrationTracker(SyncMigrationTracker, PydrdaMigrationTrackerMix
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | str",
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         return PydrdaMigrationTrackerMixin._record_squashed_migration_statement(
             self,
@@ -266,6 +287,7 @@ class PydrdaSyncMigrationTracker(SyncMigrationTracker, PydrdaMigrationTrackerMix
             checksum,
             applied_by,
             replaces,
+            down_checksum,
         )
 
 
@@ -305,6 +327,7 @@ class PydrdaAsyncMigrationTracker(AsyncMigrationTracker, PydrdaMigrationTrackerM
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | str | None" = None,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         return PydrdaMigrationTrackerMixin._record_statement(
             self,
@@ -316,6 +339,7 @@ class PydrdaAsyncMigrationTracker(AsyncMigrationTracker, PydrdaMigrationTrackerM
             checksum,
             applied_by,
             replaces,
+            down_checksum,
         )
 
     def _record_migration_statement(
@@ -327,9 +351,18 @@ class PydrdaAsyncMigrationTracker(AsyncMigrationTracker, PydrdaMigrationTrackerM
         execution_time_ms: int,
         checksum: str,
         applied_by: str,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         return PydrdaMigrationTrackerMixin._record_migration_statement(
-            self, version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by
+            self,
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            down_checksum,
         )
 
     def _record_squashed_migration_statement(
@@ -342,6 +375,7 @@ class PydrdaAsyncMigrationTracker(AsyncMigrationTracker, PydrdaMigrationTrackerM
         checksum: str,
         applied_by: str,
         replaces: "Sequence[str] | str",
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         return PydrdaMigrationTrackerMixin._record_squashed_migration_statement(
             self,
@@ -353,6 +387,7 @@ class PydrdaAsyncMigrationTracker(AsyncMigrationTracker, PydrdaMigrationTrackerM
             checksum,
             applied_by,
             replaces,
+            down_checksum,
         )
 
 

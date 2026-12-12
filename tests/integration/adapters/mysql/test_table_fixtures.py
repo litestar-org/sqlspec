@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from sqlspec.utils.fixtures import export_table_fixtures_async, load_table_fixtures_async
+from sqlspec.utils.serializers import to_json
 
 if TYPE_CHECKING:
     from sqlspec.adapters.asyncmy import AsyncmyDriver
@@ -80,3 +81,51 @@ async def test_generated_columns_are_skipped(asyncmy_driver: "AsyncmyDriver", tm
         assert loaded == [{"id": 4, "doubled": 8, "shout": "DI"}]
     finally:
         await driver.execute_script(TEARDOWN_SQL)
+
+
+async def test_multi_key_conflict_keys_duplicate_key_update(asyncmy_driver: "AsyncmyDriver", tmp_path: Path) -> None:
+    """MySQL multi-key conflict_keys rename natural keys in place and preserve primary keys on natural matches."""
+    driver = asyncmy_driver
+    await driver.execute_script(
+        "DROP TABLE IF EXISTS `fixture_multi_rules`; "
+        "CREATE TABLE `fixture_multi_rules` ("
+        "id INT PRIMARY KEY, "
+        "scope_id INT NOT NULL, "
+        "rule_key VARCHAR(64) NOT NULL, "
+        "enabled TINYINT(1) NOT NULL, "
+        "created_at VARCHAR(32) NOT NULL, "
+        "UNIQUE KEY uq_scope_rule (scope_id, rule_key));"
+    )
+    conflict_spec = {"fixture_multi_rules": (("id",), ("scope_id", "rule_key"))}
+    try:
+        (tmp_path / "fixture_multi_rules.json").write_text(
+            to_json([
+                {"id": 1, "scope_id": 10, "rule_key": "alpha", "enabled": 1, "created_at": "2026-01-01"},
+                {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": 1, "created_at": "2026-01-02"},
+            ]),
+            encoding="utf-8",
+        )
+        await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
+
+        (tmp_path / "fixture_multi_rules.json").write_text(
+            to_json([
+                {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": 0, "created_at": "2099-01-01"},
+                {"id": 99, "scope_id": 10, "rule_key": "beta", "enabled": 0, "created_at": "2099-01-02"},
+                {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": 1, "created_at": "2026-01-03"},
+            ]),
+            encoding="utf-8",
+        )
+        await load_table_fixtures_async(
+            driver, tmp_path, conflict_keys=conflict_spec, exclude_update_columns=["created_at"]
+        )
+
+        rows = await driver.select(
+            "SELECT id, scope_id, rule_key, enabled, created_at FROM `fixture_multi_rules` ORDER BY id"
+        )
+        assert rows == [
+            {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": 0, "created_at": "2026-01-01"},
+            {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": 0, "created_at": "2026-01-02"},
+            {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": 1, "created_at": "2026-01-03"},
+        ]
+    finally:
+        await driver.execute_script("DROP TABLE IF EXISTS `fixture_multi_rules`")

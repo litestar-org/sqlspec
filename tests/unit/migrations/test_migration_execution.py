@@ -69,15 +69,26 @@ class MockMigrationTracker(BaseMigrationTracker):
             return None
         return max(self._applied_migrations.keys())
 
-    def get_applied_migrations(self, driver: Any) -> list[AppliedMigrationRecord]:
+    def get_applied_migrations(
+        self, driver: Any, *, include_down_checksum: bool = True
+    ) -> list[AppliedMigrationRecord]:
         """Mock get applied migrations."""
+        _ = driver, include_down_checksum
         return list(self._applied_migrations.values())
 
     def record_migration(
-        self, driver: Any, version: str, description: str, execution_time_ms: int, checksum: str, *, commit: bool = True
+        self,
+        driver: Any,
+        version: str,
+        description: str,
+        execution_time_ms: int,
+        checksum: str,
+        *,
+        down_checksum: str | None = None,
+        commit: bool = True,
     ) -> None:
         """Mock record migration."""
-        _ = commit
+        _ = driver, commit
         self._applied_migrations[version] = cast(
             "AppliedMigrationRecord",
             {
@@ -85,6 +96,7 @@ class MockMigrationTracker(BaseMigrationTracker):
                 "description": description,
                 "execution_time_ms": execution_time_ms,
                 "checksum": checksum,
+                "down_checksum": down_checksum,
             },
         )
 
@@ -1038,9 +1050,11 @@ def test_downgrade_records_reverted_metric(tmp_path: Path) -> None:
 
     commands = SyncMigrationCommands(config)
     commands.tracker.ensure_tracking_table = MagicMock()
-    checksum = commands.runner.calculate_checksum(f1.read_text(encoding="utf-8"))
+    checksums = commands.runner.calculate_checksums(f1.read_text(encoding="utf-8"), suffix=f1.suffix)
     commands.tracker.get_applied_migrations = MagicMock(
-        return_value=[{"version_num": "0001", "description": "first", "checksum": checksum}]
+        return_value=[
+            {"version_num": "0001", "description": "first", "checksum": checksums.up, "down_checksum": checksums.down}
+        ]
     )
     commands.tracker.remove_migration = MagicMock()
     commands._record_command_metric = MagicMock()

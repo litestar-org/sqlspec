@@ -1,5 +1,7 @@
 """Snowflake migration tracking and reversible session schema switches."""
 
+from typing import ClassVar
+
 from mypy_extensions import mypyc_attr
 
 from sqlspec.builder._ddl import CreateTable
@@ -13,6 +15,8 @@ __all__ = ("SnowflakeSyncMigrationTracker",)
 @mypyc_attr(allow_interpreted_subclasses=True)
 class SnowflakeSyncMigrationTracker(SyncMigrationTracker):
     """Track migrations with Snowflake types and explicit lowercase result aliases."""
+
+    uses_explicit_applied_columns: ClassVar[bool] = True
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
         name = quote_identifier(normalize_identifier(version_table_name, "snowflake"))
@@ -39,6 +43,7 @@ class SnowflakeSyncMigrationTracker(SyncMigrationTracker):
             .column("applied_at", "TIMESTAMP_TZ", default="CURRENT_TIMESTAMP()", not_null=True)
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR(64)")
+            .column("down_checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
             .column("replaces", "VARCHAR")
         )
@@ -51,8 +56,8 @@ class SnowflakeSyncMigrationTracker(SyncMigrationTracker):
             .limit(1)
         )
 
-    def _applied_migrations_query(self) -> Select:
-        columns = (
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
+        columns = [
             "version_num",
             "version_type",
             "execution_sequence",
@@ -60,9 +65,10 @@ class SnowflakeSyncMigrationTracker(SyncMigrationTracker):
             "applied_at",
             "execution_time_ms",
             "checksum",
-            "applied_by",
-            "replaces",
-        )
+        ]
+        if include_down_checksum:
+            columns.append("down_checksum")
+        columns.extend(["applied_by", "replaces"])
         return (
             Select(*(f'{name} AS "{name}"' for name in columns))
             .from_(self.version_table)

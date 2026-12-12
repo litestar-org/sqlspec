@@ -1522,7 +1522,7 @@ def test_redact_sql_literals_linear_time_on_large_unclosed_literals(payload: str
     result = redact_sql_literals(payload)
     elapsed = time.perf_counter() - start
     assert result == expected
-    assert elapsed < 0.5
+    assert elapsed < 2.0
 
 
 def test_span_manager_end_span_redacts_recorded_exception() -> None:

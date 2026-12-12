@@ -46,6 +46,7 @@ def test_tracker_creates_full_schema_on_fresh_install(sqlite_session: SqliteDriv
         "applied_at",
         "execution_time_ms",
         "checksum",
+        "down_checksum",
         "applied_by",
         "replaces",
     }
@@ -74,6 +75,7 @@ def test_tracker_migrates_legacy_schema(sqlite_session: SqliteDriver) -> None:
     assert "version_type" in columns
     assert "execution_sequence" in columns
     assert "checksum" in columns
+    assert "down_checksum" in columns
     assert "execution_time_ms" in columns
     assert "applied_by" in columns
 

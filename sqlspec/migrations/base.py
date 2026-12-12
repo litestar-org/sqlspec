@@ -7,7 +7,7 @@ import os
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, NotRequired, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, NotRequired, TypeVar, cast
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -20,7 +20,8 @@ from sqlspec.builder._insert import Insert
 from sqlspec.builder._select import Select
 from sqlspec.builder._update import Update
 from sqlspec.exceptions import MigrationError, SQLSpecError, SquashValidationError, with_cause
-from sqlspec.migrations.runner import BaseMigrationRunner, extract_replaces_versions
+from sqlspec.migrations.checksum import match_migration_checksums
+from sqlspec.migrations.runner import extract_replaces_versions
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.migrations.templates import MigrationTemplateSettings, build_template_settings
 from sqlspec.migrations.utils import (
@@ -161,7 +162,9 @@ class LoadedMigrationMetadata(TypedDict):
     file_path: "Path"
     """Filesystem path to the ``.sql`` or ``.py`` migration script."""
     checksum: str
-    """Hexadecimal digest of the normalized migration source content."""
+    """Hexadecimal digest of the normalized migration upgrade source content."""
+    down_checksum: NotRequired["str | None"]
+    """Hexadecimal digest of the normalized migration downgrade section, or ``None``."""
     content: str
     """Raw UTF-8 source text of the migration file."""
     transactional: "bool | None"
@@ -199,6 +202,8 @@ class AppliedMigrationRecord(TypedDict):
     """Wall-clock execution duration of the upgrade step in milliseconds."""
     checksum: str
     """Content digest recorded at apply time for drift detection."""
+    down_checksum: NotRequired["str | None"]
+    """Content digest of the downgrade section recorded at apply time, or ``None``."""
     applied_by: "str | None"
     """Database user or OS/git actor recorded when applying the migration."""
     replaces: "str | None"
@@ -209,6 +214,7 @@ class AppliedMigrationRecord(TypedDict):
 class BaseMigrationTracker(Generic[DriverT]):
     """Base class for migration version tracking."""
 
+    uses_explicit_applied_columns: "ClassVar[bool]" = False
     _POSTGRES_LOCK_DIALECTS: "ClassVar[frozenset[str]]" = frozenset({
         "postgres",
         "postgresql",
@@ -369,7 +375,7 @@ class BaseMigrationTracker(Generic[DriverT]):
 
     @abstractmethod
     def get_applied_migrations(
-        self, driver: DriverT
+        self, driver: DriverT, *, include_down_checksum: bool = True
     ) -> "list[AppliedMigrationRecord] | Awaitable[list[AppliedMigrationRecord]]":
         """Get all applied migrations in order."""
         ...
@@ -383,6 +389,7 @@ class BaseMigrationTracker(Generic[DriverT]):
         execution_time_ms: int,
         checksum: str,
         *,
+        down_checksum: "str | None" = None,
         commit: bool = True,
     ) -> "Awaitable[None] | None":
         """Record a successfully applied migration."""
@@ -463,6 +470,7 @@ class BaseMigrationTracker(Generic[DriverT]):
             .column("applied_at", "TIMESTAMP", default="CURRENT_TIMESTAMP", not_null=True)
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR(64)")
+            .column("down_checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
             .column("replaces", "TEXT")
         )
@@ -478,15 +486,19 @@ class BaseMigrationTracker(Generic[DriverT]):
         """
         return Select("version_num").from_(self.version_table).order_by("execution_sequence DESC").limit(1)
 
-    def _applied_migrations_query(self) -> "Select":
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> "Select":
         """Get SQL builder for retrieving all applied migrations.
 
         Orders by execution_sequence to show migrations in application order,
         which preserves the actual execution history for out-of-order migrations.
 
+        Args:
+            include_down_checksum: Whether explicit-column trackers should select ``down_checksum``.
+
         Returns:
             SQL builder object for migrations query.
         """
+        del include_down_checksum
         return Select("*").from_(self.version_table).order_by("execution_sequence")
 
     def _next_execution_sequence_query(self) -> "Select":
@@ -506,6 +518,7 @@ class BaseMigrationTracker(Generic[DriverT]):
         execution_time_ms: int,
         checksum: str,
         applied_by: str,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         """Get SQL builder for recording a migration.
 
@@ -515,25 +528,35 @@ class BaseMigrationTracker(Generic[DriverT]):
             execution_sequence: Auto-incrementing application order.
             description: Description of the migration.
             execution_time_ms: Execution time in milliseconds.
-            checksum: SHA-256 checksum hex string of the migration content.
+            checksum: SHA-256 checksum hex string of the migration upgrade content.
             applied_by: User who applied the migration.
+            down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
 
         Returns:
             SQL builder object for insert.
         """
-        return (
-            Insert(self.version_table)
-            .columns(
-                "version_num",
-                "version_type",
-                "execution_sequence",
-                "description",
-                "execution_time_ms",
-                "checksum",
-                "applied_by",
-            )
-            .values(version, version_type, execution_sequence, description, execution_time_ms, checksum, applied_by)
-        )
+        columns = [
+            "version_num",
+            "version_type",
+            "execution_sequence",
+            "description",
+            "execution_time_ms",
+            "checksum",
+            "applied_by",
+        ]
+        values: list[Any] = [
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+        ]
+        if down_checksum is not None:
+            columns.append("down_checksum")
+            values.append(down_checksum)
+        return Insert(self.version_table).columns(*columns).values(*values)
 
     def _remove_migration_statement(self, version: str) -> "Delete":
         """Get SQL builder for removing a migration record.
@@ -568,17 +591,24 @@ class BaseMigrationTracker(Generic[DriverT]):
             .where(Column("version_num") == old_version)
         )
 
-    def _update_checksum_statement(self, version: str, checksum: str) -> "Update":
-        """Get SQL builder for replacing the recorded checksum of one version.
+    def _update_checksum_statement(
+        self, version: str, checksum: str, down_checksum: "str | None" = None, *, description: "str | None" = None
+    ) -> "Update":
+        """Get SQL builder for replacing the recorded checksums of one version.
 
         Args:
             version: Version whose checksum is replaced.
-            checksum: New checksum hex string.
+            checksum: New upgrade checksum hex string.
+            down_checksum: New downgrade checksum hex string, or None.
+            description: Optional updated description to write alongside the checksums.
 
         Returns:
             SQL builder object for update.
         """
-        return Update(self.version_table).set("checksum", checksum).where(Column("version_num") == version)
+        statement = Update(self.version_table).set("checksum", checksum).set("down_checksum", down_checksum)
+        if description is not None:
+            statement = statement.set("description", description)
+        return statement.where(Column("version_num") == version)
 
     def _delete_versions_statement(self, versions: "list[str]") -> "Delete":
         """Get SQL builder for deleting multiple version records.
@@ -614,6 +644,7 @@ class BaseMigrationTracker(Generic[DriverT]):
         checksum: str,
         applied_by: str,
         replaces: str,
+        down_checksum: "str | None" = None,
     ) -> "Insert":
         """Get SQL builder for recording a squashed migration.
 
@@ -623,36 +654,38 @@ class BaseMigrationTracker(Generic[DriverT]):
             execution_sequence: Auto-incrementing application order.
             description: Description of the migration.
             execution_time_ms: Execution time in milliseconds.
-            checksum: SHA-256 checksum hex string of the migration content.
+            checksum: SHA-256 checksum hex string of the migration upgrade content.
             applied_by: User who applied the migration.
             replaces: Comma-separated list of replaced versions.
+            down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
 
         Returns:
             SQL builder object for insert.
         """
-        return (
-            Insert(self.version_table)
-            .columns(
-                "version_num",
-                "version_type",
-                "execution_sequence",
-                "description",
-                "execution_time_ms",
-                "checksum",
-                "applied_by",
-                "replaces",
-            )
-            .values(
-                version,
-                version_type,
-                execution_sequence,
-                description,
-                execution_time_ms,
-                checksum,
-                applied_by,
-                replaces,
-            )
-        )
+        columns = [
+            "version_num",
+            "version_type",
+            "execution_sequence",
+            "description",
+            "execution_time_ms",
+            "checksum",
+            "applied_by",
+            "replaces",
+        ]
+        values: list[Any] = [
+            version,
+            version_type,
+            execution_sequence,
+            description,
+            execution_time_ms,
+            checksum,
+            applied_by,
+            replaces,
+        ]
+        if down_checksum is not None:
+            columns.append("down_checksum")
+            values.append(down_checksum)
+        return Insert(self.version_table).columns(*columns).values(*values)
 
     def _record_sequenced_migration_statement(
         self,
@@ -663,6 +696,7 @@ class BaseMigrationTracker(Generic[DriverT]):
         checksum: str,
         applied_by: str,
         replaces: str | None = None,
+        down_checksum: str | None = None,
     ) -> "Insert":
         """Get SQL builder for atomically inserting a migration record with next sequence."""
         columns: list[str] = [
@@ -690,6 +724,10 @@ class BaseMigrationTracker(Generic[DriverT]):
             exp.Placeholder(this=checksum_param),
             exp.Placeholder(this=actor_param),
         ]
+        if down_checksum is not None:
+            columns.append("down_checksum")
+            _, down_checksum_param = select_query.add_parameter(down_checksum, name="down_checksum")
+            projections.append(exp.Placeholder(this=down_checksum_param))
         if replaces is not None:
             columns.append("replaces")
             _, replaces_param = select_query.add_parameter(replaces, name="replaces")
@@ -1258,7 +1296,9 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
         migration_files: "Sequence[tuple[str, Path]]",
         *,
         versions: "AbstractSet[str] | None" = None,
-    ) -> "tuple[list[str], dict[str, str]]":
+        direction: "Literal['upgrade', 'downgrade', 'both']" = "both",
+        dialect: "str | None" = None,
+    ) -> "tuple[list[dict[str, Any]], dict[str, tuple[str, str | None]]]":
         """Compare applied records against the migration files on disk.
 
         Retained reconcile versions, versions without a file, and squashed files that still await
@@ -1268,15 +1308,17 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
             applied_migrations: Applied migration records from the tracking table.
             migration_files: Migration files on disk as ``(version, path)`` pairs.
             versions: Optional subset of applied versions to audit. All applied versions when None.
+            direction: Execution direction to enforce (``"upgrade"``, ``"downgrade"``, or ``"both"``).
+            dialect: Optional SQL dialect for SQL canonicalization.
 
         Returns:
-            Tuple of the versions whose file no longer matches the recorded checksum and a map of
-            ``version -> marker digest`` for records that only match the legacy checksum form.
+            Tuple of mismatch detail dictionaries affecting ``direction`` and a map of
+            ``version -> (up_checksum, down_checksum)`` for records matching an older digest form.
         """
         files_by_version = dict(migration_files)
         retained = self._retained_reconcile_versions(applied_migrations)
-        mismatched: list[str] = []
-        rerecord: dict[str, str] = {}
+        mismatched: list[dict[str, Any]] = []
+        rerecord: dict[str, tuple[str, str | None]] = {}
         for record in applied_migrations:
             version = record["version_num"]
             if version in retained or (versions is not None and version not in versions):
@@ -1287,13 +1329,24 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
             content = file_path.read_text(encoding="utf-8")
             if not record.get("replaces") and version in extract_replaces_versions(content, file_path.suffix):
                 continue
-            match = BaseMigrationRunner.match_migration_checksum(content, str(record.get("checksum") or ""))
-            if match is None:
-                mismatched.append(version)
-            elif match == "legacy":
-                rerecord[version] = hashlib.sha256(
-                    BaseMigrationRunner._canonicalize_migration_content(content).encode("utf-8")  # pyright: ignore[reportPrivateUsage]
-                ).hexdigest()
+            recorded_up = str(record.get("checksum") or "")
+            raw_down = record.get("down_checksum")
+            recorded_down = str(raw_down) if raw_down else None
+            match = match_migration_checksums(
+                content, recorded_up, recorded_down, suffix=file_path.suffix, dialect=dialect
+            )
+            if match.blocks(direction):
+                mismatched.append({
+                    "version": version,
+                    "file_path": str(file_path),
+                    "section": match.drift_section or "unknown",
+                    "expected": recorded_up,
+                    "actual": match.current.up,
+                    "expected_down": recorded_down,
+                    "actual_down": match.current.down,
+                })
+            elif match.matched and match.needs_upgrade:
+                rerecord[version] = (match.current.up, match.current.down)
         return mismatched, rerecord
 
     def _discover_extension_migrations(self) -> "dict[str, Path]":

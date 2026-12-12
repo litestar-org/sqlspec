@@ -291,6 +291,7 @@ class _ScriptRecordingDataDictionary:
                 "APPLIED_AT",
                 "EXECUTION_TIME_MS",
                 "CHECKSUM",
+                "DOWN_CHECKSUM",
                 "APPLIED_BY",
                 "REPLACES",
             )
@@ -362,6 +363,7 @@ async def test_oracle_add_missing_replaces_column_quotes_uppercase_identifier(is
             "APPLIED_AT",
             "EXECUTION_TIME_MS",
             "CHECKSUM",
+            "DOWN_CHECKSUM",
             "APPLIED_BY",
         )
     ]

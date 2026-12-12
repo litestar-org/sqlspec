@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from sqlspec.exceptions import UniqueViolationError
 from sqlspec.utils.fixtures import (
     export_table_fixtures_async,
     export_table_fixtures_sync,
@@ -296,3 +297,65 @@ def test_generated_interval_and_timetz_columns_round_trip_psycopg(
             assert rows[0] == {"id": 1, "doubled": 2, "span": None, "at_timetz": None}
         finally:
             driver.execute_script(TEARDOWN_SQL)
+
+
+async def test_multi_key_conflict_keys_merge_asyncpg(asyncpg_async_driver: "AsyncpgDriver", tmp_path: Path) -> None:
+    """Multi-key conflict_keys use MERGE on PostgreSQL 15+ to rename in place and keep PKs on natural matches."""
+    driver = asyncpg_async_driver
+    await driver.execute_script(
+        "DROP SCHEMA IF EXISTS fixture_multi CASCADE; "
+        "CREATE SCHEMA fixture_multi; "
+        "CREATE TABLE fixture_multi.app_rules ("
+        "id INTEGER PRIMARY KEY, "
+        "scope_id INTEGER, "
+        "rule_key TEXT, "
+        "enabled BOOLEAN NOT NULL, "
+        "created_at TEXT NOT NULL, "
+        "UNIQUE (scope_id, rule_key)); "
+        "CREATE TABLE fixture_multi.rule_refs ("
+        "id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL REFERENCES fixture_multi.app_rules(id));"
+    )
+    conflict_spec = {"fixture_multi.app_rules": (("id",), ("scope_id", "rule_key"))}
+    try:
+        _write_rows(
+            tmp_path,
+            "fixture_multi.app_rules",
+            [
+                {"id": 1, "scope_id": 10, "rule_key": "alpha", "enabled": True, "created_at": "2026-01-01"},
+                {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": True, "created_at": "2026-01-02"},
+            ],
+        )
+        await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
+        await driver.execute("INSERT INTO fixture_multi.rule_refs (id, rule_id) VALUES (100, 1)")
+
+        _write_rows(
+            tmp_path,
+            "fixture_multi.app_rules",
+            [
+                {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": False, "created_at": "2099-01-01"},
+                {"id": 99, "scope_id": 10, "rule_key": "beta", "enabled": False, "created_at": "2099-01-02"},
+                {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": True, "created_at": "2026-01-03"},
+            ],
+        )
+        await load_table_fixtures_async(
+            driver, tmp_path, conflict_keys=conflict_spec, exclude_update_columns=["created_at"]
+        )
+
+        rows = await driver.select(
+            "SELECT id, scope_id, rule_key, enabled, created_at FROM fixture_multi.app_rules ORDER BY id"
+        )
+        assert rows == [
+            {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": False, "created_at": "2026-01-01"},
+            {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": False, "created_at": "2026-01-02"},
+            {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": True, "created_at": "2026-01-03"},
+        ]
+
+        _write_rows(
+            tmp_path,
+            "fixture_multi.app_rules",
+            [{"id": 1, "scope_id": 10, "rule_key": "beta", "enabled": True, "created_at": "2026-01-05"}],
+        )
+        with pytest.raises(UniqueViolationError):
+            await load_table_fixtures_async(driver, tmp_path, conflict_keys=conflict_spec)
+    finally:
+        await driver.execute_script("DROP SCHEMA IF EXISTS fixture_multi CASCADE")

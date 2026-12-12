@@ -113,7 +113,7 @@ Instead of maintaining brittle `INSERT` setup helpers in test files, store canon
 | Parameter | Applies To | Behavior |
 | --- | --- | --- |
 | `tables` / `table_order` | `load_table_fixtures_*` | Restricts which tables load and specifies explicit foreign-key dependency order. |
-| `conflict_keys` | `load_table_fixtures_*` | Mapping of `{table: key_or_keys}` enabling idempotent upsert loads across test runs. |
+| `conflict_keys` | `load_table_fixtures_*` | Mapping of `{table: key_or_keys}` enabling idempotent upsert loads. Accepts a column name (`"id"`), one composite key (`("scope_id", "rule_key")`), or several alternative key sets (`(("id",), ("scope_id", "rule_key"))`) to match on either key without rewriting primary-key columns. |
 | `exclude_update_columns` | `load_table_fixtures_*` | Columns preserved unchanged when an upsert conflict updates an existing row. |
 | `ignore_unknown_columns` | `load_table_fixtures_*` | Drops fixture fields not present in the target table so shared fixtures survive schema branches. |
 | `resync_sequences` | `load_table_fixtures_*` | Advances identity and sequence counters past explicit fixture IDs (`True` by default). On MySQL, MariaDB, and Oracle, sequence resync executes `ALTER` DDL that implicitly commits the active transaction; set `resync_sequences=False` inside rollback-only test transactions. |
@@ -127,10 +127,15 @@ with spec.provide_session(config) as session:
     load_table_fixtures_sync(
         session,
         fixtures_path=Path("tests/fixtures"),
-        tables=["teams", "members"],
-        conflict_keys={"teams": "name", "members": "email"},
+        tables=["teams", "app_rules"],
+        conflict_keys={
+            "teams": "name",
+            "app_rules": (("id",), ("scope_id", "rule_key")),
+        },
     )
 ```
+
+Multiple key sets use dialect-native `MERGE` on PostgreSQL 15+, DuckDB 1.4+, Oracle (joining on `ROWID` so natural keys can be renamed in place), SQL Server, IBM Db2, BigQuery, and Snowflake. SQLite 3.35+ uses chained `ON CONFLICT` clauses, and MySQL and MariaDB use `ON DUPLICATE KEY UPDATE`. Primary-key columns, identity columns, and `exclude_update_columns` are preserved on match.
 
 ## Recap
 

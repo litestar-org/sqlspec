@@ -46,6 +46,7 @@ class SybaseMigrationTrackerMixin:
             .column("applied_at", "BIGDATETIME", default="GETUTCDATE()", not_null=True)
             .column("execution_time_ms", "INT")
             .column("checksum", "VARCHAR(64)")
+            .column("down_checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
             .column("replaces", "TEXT")
         )

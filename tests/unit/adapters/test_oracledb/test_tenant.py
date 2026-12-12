@@ -22,7 +22,13 @@ from sqlspec.adapters.oracledb.tenant import (
     compose_tenant_session_hook,
     tenant_client_identifier,
 )
-from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, TenantCleanupError, TenantContextError
+from sqlspec.exceptions import (
+    ImproperConfigurationError,
+    OperationalError,
+    SQLSpecError,
+    TenantCleanupError,
+    TenantContextError,
+)
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 
@@ -931,3 +937,78 @@ async def test_async_tenant_pipeline_captures_and_restores_session_alter_fields(
             and "NLS_DATE_FORMAT = ''DD-MON-RR''" in stmt
             for stmt in checkin_flight
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050", "DPY-3043"])
+async def test_tenant_lease_checkout_tolerates_unsupported_transaction_priority(mode: str, error_code: str) -> None:
+    """Tenant lease succeeds when transaction_priority is unset and fails with OperationalError when requested."""
+
+    def _unsupported_error() -> BaseException:
+        error_obj = SimpleNamespace(full_code=error_code, code=0, message=f"{error_code}: unsupported")
+        if error_code == "DPY-3043":
+            return oracledb.NotSupportedError(error_obj)
+        return oracledb.DatabaseError(error_obj)
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.priority_reads = 0
+            self.connections: list[Any] = []
+            self.release = (AsyncMock if mode == "async" else MagicMock)()
+            self.drop = (AsyncMock if mode == "async" else MagicMock)()
+
+            def _next_connection() -> Any:
+                connection = _connection(mode, connection_type=UnsupportedPriorityConnection)
+                connection._pool = self
+                connection.rollback = (AsyncMock if mode == "async" else MagicMock)()
+                self.connections.append(connection)
+                return connection
+
+            self.acquire = (AsyncMock if mode == "async" else MagicMock)(side_effect=_next_connection)
+
+    class UnsupportedPriorityConnection(SimpleNamespace):
+        _pool: FakePool
+
+        @property
+        def transaction_priority(self) -> Any:
+            self._pool.priority_reads += 1
+            raise _unsupported_error()
+
+        @transaction_priority.setter
+        def transaction_priority(self, _value: Any) -> None:
+            raise _unsupported_error()
+
+    pool = FakePool()
+    cfg_cls: Any = OracleSyncConfig if mode == "sync" else OracleAsyncConfig
+    config = cfg_cls(driver_features={"tenant_strategy": "identifier"})
+    config.connection_instance = pool
+
+    try:
+        with TenantContext.bind(TenantContextPayload("tenant-a")):
+            acquired_connections: list[Any] = []
+            for _ in range(2):
+                if mode == "sync":
+                    with config.provide_connection() as acquired:
+                        acquired_connections.append(acquired)
+                else:
+                    async with config.provide_connection() as acquired:
+                        acquired_connections.append(acquired)
+
+            assert len(acquired_connections) == 2
+            assert acquired_connections[0] is not acquired_connections[1]
+            assert pool.priority_reads == 1
+            assert pool.release.call_count == 2
+            assert pool.drop.call_count == 0
+
+            with pytest.raises(OperationalError, match=error_code):
+                if mode == "sync":
+                    with config.provide_connection(transaction_priority="HIGH"):
+                        pass
+                else:
+                    async with config.provide_connection(transaction_priority="HIGH"):
+                        pass
+
+            assert pool.drop.call_count == 1
+    finally:
+        forget_oracle_session_state(pool)

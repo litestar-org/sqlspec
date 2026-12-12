@@ -53,6 +53,7 @@ async def test_asyncpg_tracker_creates_full_schema(postgres_service: "PostgresSe
                 "applied_at",
                 "execution_time_ms",
                 "checksum",
+                "down_checksum",
                 "applied_by",
                 "replaces",
             }
@@ -87,6 +88,7 @@ async def test_asyncpg_tracker_migrates_legacy_schema(postgres_service: "Postgre
             assert "version_type" in columns
             assert "execution_sequence" in columns
             assert "checksum" in columns
+            assert "down_checksum" in columns
             assert "execution_time_ms" in columns
             assert "applied_by" in columns
     finally:

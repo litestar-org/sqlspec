@@ -48,6 +48,7 @@ class TeradataSyncMigrationTracker(SyncMigrationTracker):
             .column("applied_at", "TIMESTAMP(6) WITH TIME ZONE", default="CURRENT_TIMESTAMP(6)", not_null=True)
             .column("execution_time_ms", "INTEGER")
             .column("checksum", "VARCHAR(64)")
+            .column("down_checksum", "VARCHAR(64)")
             .column("applied_by", "VARCHAR(255)")
             .column("replaces", "VARCHAR(4096)")
         )

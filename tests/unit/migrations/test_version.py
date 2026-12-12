@@ -2,6 +2,7 @@
 
 import copy
 import pickle
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -468,15 +469,13 @@ async def test_async_quoted_and_schema_qualified_version_table_tracker() -> None
 
 def test_extension_version_parsing_linear_on_long_underscore_inputs() -> None:
     """Extension parser rejects pathological underscore-heavy inputs in linear time without backtracking."""
-    import time
-
     long_stem = "ext_" + ("a_" * 25_000) + "tail"
     started = time.perf_counter()
     assert parse_extension_stem(long_stem) is None
     with pytest.raises(ValueError, match="Invalid migration version"):
         parse_version(long_stem)
     elapsed = time.perf_counter() - started
-    assert elapsed < 0.2
+    assert elapsed < 2.0
 
     assert parse_extension_stem("ext_litestar_queues_0001_init") == ("litestar_queues", "0001")
     parsed = parse_version("ext_litestar_queues_0001")

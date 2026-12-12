@@ -20,6 +20,7 @@ from sqlspec.migrations import commands as migration_commands_module
 from sqlspec.migrations.squash import parse_version_range
 from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.config_tools import discover_config_from_pyproject, resolve_config_sync
+from sqlspec.utils.serializers import to_json
 from sqlspec.utils.sync_tools import run_
 
 if TYPE_CHECKING:
@@ -603,6 +604,12 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     @use_logger_option
     @no_echo_option
     @summary_only_option
+    @click.option(
+        "--no-verify-checksums",
+        is_flag=True,
+        default=False,
+        help="Skip applied migration checksum verification for this run.",
+    )
     @click.argument("revision", type=str, default="-1")
     def downgrade_database(  # pyright: ignore[reportUnusedFunction]
         bind_key: str | None,
@@ -614,6 +621,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         use_logger: bool,
         no_echo: bool,
         summary_only: bool,
+        no_verify_checksums: bool,
     ) -> None:
         """Downgrade the database by one revision or to the given revision."""
         ctx = _ensure_click_context()
@@ -627,6 +635,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             "echo": echo_setting,
             "summary_only": summary_setting,
         }
+        if no_verify_checksums:
+            downgrade_kwargs["verify_checksums"] = False
 
         configs_to_process = process_multiple_configs(
             ctx,
@@ -690,6 +700,12 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         default=False,
         help="Allow out-of-order migrations even when strict ordering is enabled.",
     )
+    @click.option(
+        "--no-verify-checksums",
+        is_flag=True,
+        default=False,
+        help="Skip applied migration checksum verification for this run.",
+    )
     @click.argument("revision", type=str, default="head")
     def upgrade_database(  # pyright: ignore[reportUnusedFunction]
         bind_key: str | None,
@@ -703,6 +719,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         summary_only: bool,
         no_auto_sync: bool,
         allow_missing: bool,
+        no_verify_checksums: bool,
     ) -> None:
         """Upgrade the database to the latest revision."""
         ctx = _ensure_click_context()
@@ -718,6 +735,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             "echo": echo_setting,
             "summary_only": summary_setting,
         }
+        if no_verify_checksums:
+            upgrade_kwargs["verify_checksums"] = False
 
         configs_to_process = process_multiple_configs(
             ctx,
@@ -914,6 +933,17 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     @use_logger_option
     @no_echo_option
     @click.option("--no-database", is_flag=True, help="Skip database record updates")
+    @click.option(
+        "--accept-checksums",
+        is_flag=True,
+        default=False,
+        help="Skip file renames and accept drifted checksums in the tracking table.",
+    )
+    @click.option(
+        "--versions",
+        multiple=True,
+        help="Comma-separated or repeated applied migration versions to accept checksums for.",
+    )
     def fix_migrations(
         bind_key: str | None,
         dry_run: bool,
@@ -924,11 +954,17 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         use_logger: bool,
         no_echo: bool,
         no_database: bool,
+        accept_checksums: bool,
+        versions: "tuple[str, ...]",
     ) -> None:
-        """Convert timestamp migrations to sequential format."""
+        """Convert timestamp migrations to sequential format and sync applied checksums."""
         ctx = _ensure_click_context()
         _, _, echo_enabled, _should_echo = _create_echo_settings(no_echo, False, use_logger)
         fix_kwargs: dict[str, Any] = {"dry_run": dry_run, "update_database": not no_database, "yes": yes or no_prompt}
+        if accept_checksums:
+            fix_kwargs["accept_checksums"] = True
+        if versions:
+            fix_kwargs["versions"] = versions
 
         configs_to_process = process_multiple_configs(
             ctx, bind_key, include, exclude, dry_run=dry_run, operation_name="fix migrations", echo=echo_enabled
@@ -1164,6 +1200,18 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         help="Exit non-zero on checksum mismatch, orphaned applied migration, or partially applied squash.",
     )
     @click.option("--fail-on-pending", is_flag=True, default=False, help="Exit non-zero when migrations are pending.")
+    @click.option(
+        "--against-ref",
+        default=None,
+        help="Compare working-tree migration files against a git ref without opening a database connection.",
+    )
+    @click.option(
+        "--json",
+        "json_output",
+        is_flag=True,
+        default=False,
+        help="Emit one JSON array of verification reports to stdout with no other stdout output.",
+    )
     @bind_key_option
     @include_option
     @exclude_option
@@ -1172,6 +1220,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     def verify_migrations_cmd(
         strict: bool,
         fail_on_pending: bool,
+        against_ref: str | None,
+        json_output: bool,
         bind_key: str | None,
         include: "tuple[str, ...]",
         exclude: "tuple[str, ...]",
@@ -1180,20 +1230,50 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     ) -> None:
         """Verify database migration tracking records against migration files on disk.
 
-        Verification is read-only and never creates the tracking table.
+        Verification is read-only and never creates the tracking table. With ``--against-ref``,
+        verifies migration files against a git ref offline.
         """
         ctx = _ensure_click_context()
+        effective_strict = strict or against_ref is not None
         echo_setting, _, echo_enabled, _should_echo = _create_echo_settings(no_echo, False, use_logger)
+        if json_output:
+            echo_setting = False
+            echo_enabled = False
         verify_kwargs: dict[str, Any] = {
-            "strict": strict,
-            "fail_on_pending": fail_on_pending,
-            "use_logger": use_logger,
+            "strict": False if json_output else effective_strict,
+            "fail_on_pending": False if json_output else fail_on_pending,
+            "use_logger": False if json_output else use_logger,
             "echo": echo_setting,
         }
+        if against_ref is not None:
+            verify_kwargs["against_ref"] = against_ref
 
         configs_to_process = process_multiple_configs(
             ctx, bind_key, include, exclude, dry_run=False, operation_name="verify migrations", echo=echo_enabled
         )
+        if json_output:
+            target_configs: list[tuple[str, AnyDatabaseConfig]]
+            if configs_to_process is not None:
+                target_configs = list(configs_to_process)
+            else:
+                single_cfg = get_config_by_bind_key(ctx, bind_key)
+                single_name = single_cfg.bind_key or str(type(single_cfg).__name__)
+                target_configs = [(single_name, single_cfg)]
+            reports: list[dict[str, Any]] = []
+            failed = False
+            for config_name, config in target_configs:
+                report = cast("dict[str, Any]", _dispatch_migration_call(config, "verify", **verify_kwargs))
+                reports.append({"config": config_name, **report})
+                if (effective_strict and not report.get("valid", True)) or (
+                    fail_on_pending and bool(report.get("pending_versions"))
+                ):
+                    failed = True
+            sys.stdout.write(to_json(reports) + "\n")
+            sys.stdout.flush()
+            if failed:
+                raise SystemExit(1)
+            return
+
         if configs_to_process is not None:
             if not configs_to_process:
                 return
