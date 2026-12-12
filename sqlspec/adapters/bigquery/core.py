@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import sqlglot
 from sqlglot import exp
 
+from sqlspec._typing import msgspec_to_builtins
 from sqlspec.adapters.bigquery._typing import BIGQUERY_DEFAULT_RETRY as DEFAULT_RETRY
 from sqlspec.adapters.bigquery._typing import BigQueryConnection, BigQueryParam, GoogleCloudError
 from sqlspec.adapters.bigquery._typing import BigQueryLoadJobConfig as LoadJobConfig
@@ -43,7 +44,7 @@ from sqlspec.exceptions import (
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
 from sqlspec.typing import PYARROW_INSTALLED
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.serializers._json import from_json, to_json
+from sqlspec.utils.serializers._json import MsgspecSerializer, from_json, get_default_serializer, to_json
 from sqlspec.utils.type_converters import build_uuid_coercions
 from sqlspec.utils.type_guards import has_errors
 
@@ -1052,6 +1053,18 @@ def _build_multi_row_insert_script(
     return ";\n".join(statements)
 
 
+def _normalize_json_value(value: Any, json_serializer: "Callable[[Any], str]") -> Any:
+    if msgspec_to_builtins is not None and json_serializer is to_json:
+        serializer = get_default_serializer()
+        if isinstance(serializer, MsgspecSerializer):
+            try:
+                return msgspec_to_builtins(value, str_keys=True, enc_hook=serializer._enc_hook)
+            except (TypeError, ValueError) as exc:
+                if "unsupported json value" in str(exc).lower():
+                    raise
+    return from_json(json_serializer(value))
+
+
 def _create_array_parameter(
     name: str, value: Any, array_type: str, json_serializer: "Callable[[Any], str] | None" = None
 ) -> "BigQueryParam":
@@ -1078,7 +1091,7 @@ def _create_array_parameter(
             elif isinstance(item, _UUID_TYPES):
                 normalized_items.append(str(item))
             elif array_type == "JSON" and json_serializer is not None:
-                normalized_items.append(from_json(json_serializer(item)))
+                normalized_items.append(_normalize_json_value(item, json_serializer))
             else:
                 normalized_items.append(item)
     return cast("BigQueryParam", bigquery.ArrayQueryParameter(name, array_type, normalized_items))
@@ -1104,7 +1117,7 @@ def _create_json_parameter(
     """
     normalized = value
     if value is not None and json_serializer is not None:
-        normalized = from_json(json_serializer(value))
+        normalized = _normalize_json_value(value, json_serializer)
     return cast("BigQueryParam", bigquery.ScalarQueryParameter(name, "JSON", normalized))
 
 

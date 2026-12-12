@@ -357,3 +357,17 @@ def test_decode_conversion_errors_map_to_invalid_cursor_error(tag: str, raw_valu
     )
     with pytest.raises(InvalidCursorError):
         decode_cursor(body, "o", 1)
+
+
+def test_cursor_codec_stdlib_fallback_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cursor encoding and decoding succeed identically under the stdlib JSON fallback."""
+    from sqlspec import _typing as private_typing
+    from sqlspec.core import _cursor as cursor_module
+
+    monkeypatch.setattr(cursor_module, "msgspec_cursor_encode", private_typing._stdlib_cursor_encode)
+    monkeypatch.setattr(cursor_module, "msgspec_cursor_decode", private_typing._stdlib_cursor_decode)
+
+    token = encode_cursor([42, "alice", None], "ord-1", secret=b"secret", encrypted=True)
+    decoded = decode_cursor(token, "ord-1", 3, secret=b"secret", encrypted=True)
+    assert decoded.values == (42, "alice", None)
+    assert decoded.backward is False

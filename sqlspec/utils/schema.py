@@ -1,19 +1,33 @@
 """Schema transformation utilities for converting data to various schema types."""
 
 import datetime as dt
+import inspect
+import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from functools import partial
 from pathlib import Path, PurePath
 from types import GenericAlias, UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Final, TypeGuard, Union, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeGuard, Union, cast, get_args, get_origin, overload
 from uuid import UUID
 
 from typing_extensions import TypeVar
 
+from sqlspec._typing import NODEFAULT
 from sqlspec.exceptions import SQLSpecError, with_cause
-from sqlspec.typing import CATTRS_INSTALLED, NUMPY_INSTALLED, MsgspecValidationError, SchemaT, convert, get_type_adapter
+from sqlspec.typing import (
+    CATTRS_INSTALLED,
+    MSGSPEC_INSTALLED,
+    NUMPY_INSTALLED,
+    MsgspecValidationError,
+    SchemaT,
+    UnsetType,
+    convert,
+    get_type_adapter,
+)
 from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.module_loader import import_optional_attr
 from sqlspec.utils.serializers._json import from_json
@@ -33,6 +47,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "_DEFAULT_TYPE_DECODERS",
+    "_TUPLE_HYDRATE_FALLBACK",
     "ValueT",
     "_convert_numpy_recursive",
     "_convert_numpy_to_list",
@@ -42,11 +57,14 @@ __all__ = (
     "to_schema",
     "to_value_type",
     "transform_dict_keys",
+    "try_hydrate_tuple_row_to_msgspec",
+    "try_hydrate_tuple_rows_to_msgspec",
 )
 
 DataT = TypeVar("DataT", default=dict[str, Any])
 ValueT = TypeVar("ValueT")
 
+_NONE_TYPE: Final[type[None]] = type(None)
 _DATETIME_TYPES: Final[set[type]] = {dt.datetime, dt.date, dt.time}
 _SAFE_FLAT_FIELD_TYPES: Final[frozenset[type]] = frozenset({
     int,
@@ -63,12 +81,72 @@ _SAFE_FLAT_FIELD_TYPES: Final[frozenset[type]] = frozenset({
     dt.timedelta,
     Path,
     PurePath,
+    _NONE_TYPE,
+})
+_MSGSPEC_NATIVE_PRIMITIVE_TYPES: Final[frozenset[type]] = frozenset({
+    int,
+    str,
+    float,
+    bool,
+    bytes,
+    bytearray,
+    Decimal,
+    _NONE_TYPE,
+})
+_TUPLE_HYDRATION_LEAF_TYPES: Final[frozenset[type]] = frozenset({
+    int,
+    str,
+    float,
+    bool,
+    bytes,
+    bytearray,
+    Decimal,
+    UUID,
+    dt.datetime,
+    dt.date,
+    dt.time,
+    dt.timedelta,
+    _NONE_TYPE,
 })
 _MAPPING_TYPE_ARGUMENT_COUNT: Final = 2
+_MAX_FIELD_TYPE_DEPTH: Final[int] = 8
 _SCHEMA_CACHE_MAX_SIZE: Final[int] = 1024
-_MSGSPEC_FIELD_CACHE: "dict[type, tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool, bool, Any]]" = {}
+_CACHE_MISS: Final = object()
+_TUPLE_HYDRATE_FALLBACK: Final = object()
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_MSGSPEC_FIELD_CACHE: "dict[type, tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool, bool, bool, Any, tuple[Any, ...] | None]]" = {}
+_NUMPY_NDARRAY_TYPE: "type[Any] | None" = None
 _NUMPY_RECURSIVE_DISPATCHER: "TypeDispatcher[Callable[[Any], Any]] | None" = None
 _NULLABLE_UNION_ARGUMENT_COUNT: Final = 2
+_THREE_FIELDS: Final[int] = 3
+_FOUR_FIELDS: Final[int] = 4
+_FIVE_FIELDS: Final[int] = 5
+
+
+def _get_numpy_ndarray_type() -> "type[Any] | None":
+    """Return cached ``numpy.ndarray`` class when NumPy is imported, otherwise None."""
+    global _NUMPY_NDARRAY_TYPE
+    cached = _NUMPY_NDARRAY_TYPE
+    if cached is not None:
+        return cached
+    if not NUMPY_INSTALLED or "numpy" not in sys.modules:
+        return None
+    ndarray = cast("type[Any] | None", import_optional_attr("numpy", "ndarray"))
+    if ndarray is not None:
+        _NUMPY_NDARRAY_TYPE = ndarray
+    return ndarray
+
+
+def _contains_numpy_array(obj: Any, ndarray_type: "type[Any]") -> bool:
+    """Return whether ``obj`` contains any NumPy ndarray instance."""
+    if isinstance(obj, ndarray_type):
+        return True
+    obj_type = type(obj)
+    if obj_type is dict or isinstance(obj, dict):
+        return any(_contains_numpy_array(val, ndarray_type) for val in obj.values())
+    if obj_type is list or obj_type is tuple or isinstance(obj, (list, tuple)):
+        return any(_contains_numpy_array(item, ndarray_type) for item in obj)
+    return False
 
 
 def _transform_dict_keys_dict(
@@ -271,12 +349,8 @@ def _is_list_type_target(target_type: Any) -> "TypeGuard[list[object]]":
 
 def _convert_numpy_to_list(target_type: Any, value: Any) -> Any:
     """Convert numpy array to list if target is a list type."""
-    if not NUMPY_INSTALLED:
-        return value
-
-    import numpy as np
-
-    if isinstance(value, np.ndarray) and _is_list_type_target(target_type):
+    ndarray_type = _get_numpy_ndarray_type()
+    if ndarray_type is not None and isinstance(value, ndarray_type) and _is_list_type_target(target_type):
         return value.tolist()
 
     return value
@@ -410,11 +484,9 @@ def _default_msgspec_deserializer(
     Returns:
         Converted value or original value if conversion not applicable
     """
-    if NUMPY_INSTALLED:
-        import numpy as np
-
-        if isinstance(value, np.ndarray) and _is_list_type_target(target_type):
-            return value.tolist()
+    ndarray_type = _get_numpy_ndarray_type()
+    if ndarray_type is not None and isinstance(value, ndarray_type) and _is_list_type_target(target_type):
+        return value.tolist()
 
     if type_decoders:
         for predicate, decoder in type_decoders:
@@ -503,7 +575,9 @@ def _convert_msgspec(data: Any, schema_type: Any, *, normalize_nested: bool = Fa
     """Convert data to msgspec Struct."""
     data_type = type(data)
     is_batch = data_type is list or data_type is tuple or _is_sequence_input(data)
-    fields, python_names, encoded_names, has_renames, has_nested_struct, list_type = _msgspec_field_plan(schema_type)
+    fields, python_names, encoded_names, has_renames, has_nested_struct, needs_dec_hook, list_type, _tuple_plan = (
+        _msgspec_field_plan(schema_type)
+    )
     skipped_normalization = not has_renames and (not normalize_nested or not has_nested_struct)
     if skipped_normalization:
         transformed_data = data
@@ -520,6 +594,16 @@ def _convert_msgspec(data: Any, schema_type: Any, *, normalize_nested: bool = Fa
         )
 
     target_type = list_type if is_batch else schema_type
+    is_dict_input = (
+        (type(transformed_data) is dict)
+        if not is_batch
+        else (not transformed_data or type(transformed_data[0]) is dict)
+    )
+    if not needs_dec_hook and is_dict_input:
+        try:
+            return convert(obj=transformed_data, type=target_type)
+        except MsgspecValidationError:
+            pass
 
     try:
         return convert(
@@ -545,10 +629,13 @@ def _convert_msgspec(data: Any, schema_type: Any, *, normalize_nested: bool = Fa
                     obj=transformed_data, type=target_type, from_attributes=True, dec_hook=_DEFAULT_MSGSPEC_DESERIALIZER
                 )
             except MsgspecValidationError:
-                if not NUMPY_INSTALLED:
+                ndarray_type = _get_numpy_ndarray_type()
+                if ndarray_type is None or not _contains_numpy_array(transformed_data, ndarray_type):
                     raise
-        elif not NUMPY_INSTALLED:
-            raise
+        else:
+            ndarray_type = _get_numpy_ndarray_type()
+            if ndarray_type is None or not _contains_numpy_array(transformed_data, ndarray_type):
+                raise
         transformed_data = _convert_numpy_recursive(transformed_data)
         return convert(
             obj=transformed_data, type=target_type, from_attributes=True, dec_hook=_DEFAULT_MSGSPEC_DESERIALIZER
@@ -620,7 +707,9 @@ def _normalize_msgspec_struct(data: Any, schema_type: type, *, normalize_nested:
     if type(data) is not dict and not isinstance(data, Mapping):
         return data
 
-    fields, python_names, encoded_names, has_renames, has_nested_struct, _ = _msgspec_field_plan(schema_type)
+    fields, python_names, encoded_names, has_renames, has_nested_struct, _needs_dec, _list_t, _tuple_plan = (
+        _msgspec_field_plan(schema_type)
+    )
     if not has_renames and (not normalize_nested or not has_nested_struct):
         return data
     return _normalize_msgspec_struct_with_plan(
@@ -628,38 +717,332 @@ def _normalize_msgspec_struct(data: Any, schema_type: type, *, normalize_nested:
     )
 
 
-def _field_type_may_need_nested_normalization(field_type: Any) -> bool:
-    unwrapped = _unwrap_msgspec_target(field_type)
-    if unwrapped is None:
+def _field_type_may_need_nested_normalization(field_type: Any, *, depth: int = 0) -> bool:
+    if depth > _MAX_FIELD_TYPE_DEPTH:
         return True
-    if unwrapped in _SAFE_FLAT_FIELD_TYPES:
+    while get_origin(field_type) is Annotated:
+        args = get_args(field_type)
+        if not args:
+            return True
+        field_type = args[0]
+    if field_type is UnsetType or field_type in _SAFE_FLAT_FIELD_TYPES:
         return False
-    return not (isinstance(unwrapped, type) and issubclass(unwrapped, Enum))
+    if isinstance(field_type, type):
+        return not (issubclass(field_type, Enum) or field_type in _SAFE_FLAT_FIELD_TYPES)
+    origin = get_origin(field_type)
+    if origin is Literal:
+        return False
+    args = get_args(field_type)
+    if origin is Union or origin is UnionType:
+        return not args or any(_field_type_may_need_nested_normalization(arg, depth=depth + 1) for arg in args)
+    if origin is not None and isinstance(origin, type) and args:
+        if issubclass(origin, Mapping):
+            if len(args) < _MAPPING_TYPE_ARGUMENT_COUNT:
+                return True
+            return _field_type_may_need_nested_normalization(args[1], depth=depth + 1)
+        if issubclass(origin, (Sequence, AbstractSet, tuple)):
+            filtered = tuple(arg for arg in args if arg is not Ellipsis)
+            if not filtered:
+                return True
+            return any(_field_type_may_need_nested_normalization(arg, depth=depth + 1) for arg in filtered)
+    return True
+
+
+def _field_type_needs_dec_hook(field_type: Any, *, depth: int = 0) -> bool:
+    if depth > _MAX_FIELD_TYPE_DEPTH:
+        return True
+    while get_origin(field_type) is Annotated:
+        args = get_args(field_type)
+        if not args:
+            return True
+        field_type = args[0]
+    if field_type is Any or field_type is object:
+        return True
+    if field_type is UnsetType or field_type in _MSGSPEC_NATIVE_PRIMITIVE_TYPES:
+        return False
+    origin = get_origin(field_type)
+    if origin is Literal:
+        return False
+    args = get_args(field_type)
+    if origin is Union or origin is UnionType:
+        return not args or any(_field_type_needs_dec_hook(arg, depth=depth + 1) for arg in args)
+    if origin is not None and isinstance(origin, type) and args:
+        if issubclass(origin, Mapping):
+            return len(args) < _MAPPING_TYPE_ARGUMENT_COUNT or any(
+                _field_type_needs_dec_hook(arg, depth=depth + 1) for arg in args[:2]
+            )
+        if issubclass(origin, (Sequence, AbstractSet, tuple)):
+            filtered = tuple(arg for arg in args if arg is not Ellipsis)
+            return not filtered or any(_field_type_needs_dec_hook(arg, depth=depth + 1) for arg in filtered)
+    return True
+
+
+def _resolve_tuple_field_types(field_type: Any, *, depth: int = 0) -> "tuple[type[Any], ...] | None":
+    if depth > _MAX_FIELD_TYPE_DEPTH:
+        return None
+    if get_origin(field_type) is Annotated:
+        return None
+    if field_type in _TUPLE_HYDRATION_LEAF_TYPES:
+        return (cast("type[Any]", field_type),)
+    origin = get_origin(field_type)
+    if origin is Union or origin is UnionType:
+        args = get_args(field_type)
+        if not args:
+            return None
+        resolved: list[type[Any]] = []
+        for arg in args:
+            if arg is UnsetType:
+                continue
+            sub_types = _resolve_tuple_field_types(arg, depth=depth + 1)
+            if sub_types is None:
+                return None
+            resolved.extend(sub_types)
+        return tuple(resolved) if resolved else None
+    return None
+
+
+def _build_tuple_hydration_plan(
+    schema_type: type,
+    raw_fields: "tuple[Any, ...]",
+    has_renames: bool,
+    has_nested_struct: bool,
+    nodefault_sentinel: Any,
+) -> "tuple[Any, ...] | None":
+    if has_renames or has_nested_struct or not raw_fields:
+        return None
+    struct_cfg = getattr(schema_type, "__struct_config__", None)
+    if struct_cfg is not None and getattr(struct_cfg, "tag_field", None) is not None:
+        return None
+    try:
+        sig = inspect.signature(schema_type)
+    except (ValueError, TypeError):
+        return None
+    params = list(sig.parameters.values())
+    if len(params) != len(raw_fields):
+        return None
+    positional_kinds = {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+    field_specs: list[tuple[str, tuple[type[Any], ...], bool, Any]] = []
+    for field, param in zip(raw_fields, params, strict=True):
+        if param.kind not in positional_kinds or param.name != field.name:
+            return None
+        allowed_types = _resolve_tuple_field_types(field.type)
+        if allowed_types is None:
+            return None
+        if field.required:
+            has_default = False
+            default_value = nodefault_sentinel
+        elif field.default is not nodefault_sentinel and field.default_factory is nodefault_sentinel:
+            has_default = True
+            default_value = field.default
+        else:
+            has_default = False
+            default_value = nodefault_sentinel
+        field_specs.append((field.name, allowed_types, has_default, default_value))
+    forbid_unknown = bool(struct_cfg is not None and getattr(struct_cfg, "forbid_unknown_fields", False))
+    return (
+        forbid_unknown,
+        tuple(field_specs),
+        tuple(spec[0] for spec in field_specs),
+        tuple(spec[1] for spec in field_specs),
+    )
 
 
 def _msgspec_field_plan(
     schema_type: type,
-) -> "tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool, bool, Any]":
+) -> "tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool, bool, bool, Any, tuple[Any, ...] | None]":
+    global _MSGSPEC_FIELD_CACHE
     cached = _MSGSPEC_FIELD_CACHE.get(schema_type)
     if cached is not None:
         return cached
     from msgspec import structs
 
-    fields = tuple((field.name, field.encode_name, field.type) for field in structs.fields(cast("Any", schema_type)))
+    raw_fields = structs.fields(cast("Any", schema_type))
+    fields = tuple((field.name, field.encode_name, field.type) for field in raw_fields)
     has_renames = any(field[0] != field[1] for field in fields)
     has_nested_struct = any(_field_type_may_need_nested_normalization(field[2]) for field in fields)
+    needs_dec_hook = any(_field_type_needs_dec_hook(field[2]) for field in fields)
+    tuple_plan = _build_tuple_hydration_plan(schema_type, raw_fields, has_renames, has_nested_struct, NODEFAULT)
     plan = (
         fields,
         frozenset(field[0] for field in fields),
         frozenset(field[1] for field in fields),
         has_renames,
         has_nested_struct,
+        needs_dec_hook,
         GenericAlias(list, (schema_type,)),
+        tuple_plan,
     )
-    if len(_MSGSPEC_FIELD_CACHE) >= _SCHEMA_CACHE_MAX_SIZE:
-        _MSGSPEC_FIELD_CACHE.pop(next(iter(_MSGSPEC_FIELD_CACHE)), None)
-    _MSGSPEC_FIELD_CACHE[schema_type] = plan
+    with _SCHEMA_CACHE_LOCK:
+        current = _MSGSPEC_FIELD_CACHE
+        existing = current.get(schema_type)
+        if existing is not None:
+            return existing
+        new_cache: dict[
+            type,
+            tuple[
+                tuple[tuple[str, str, Any], ...],
+                frozenset[str],
+                frozenset[str],
+                bool,
+                bool,
+                bool,
+                Any,
+                tuple[Any, ...] | None,
+            ],
+        ] = {} if len(current) >= _SCHEMA_CACHE_MAX_SIZE else dict(current)
+        new_cache[schema_type] = plan
+        _MSGSPEC_FIELD_CACHE = new_cache
     return plan
+
+
+def _build_tuple_row_values(
+    row: Any, mapping: "list[tuple[bool, int, tuple[type[Any], ...], Any]]", min_len: int
+) -> "list[Any] | None":
+    if type(row) is not tuple or len(row) < min_len:
+        return None
+    args: list[Any] = []
+    append = args.append
+    for is_col, col_idx, allowed_types, default_value in mapping:
+        if is_col:
+            val = row[col_idx]
+            if type(val) not in allowed_types:
+                return None
+            append(val)
+        else:
+            append(default_value)
+    return args
+
+
+def _hydrate_tuple_exact_rows(
+    rows: "list[Any]", schema_type: type[Any], allowed_types_seq: "tuple[tuple[type[Any], ...], ...]"
+) -> "list[Any] | None":
+    field_count = len(allowed_types_seq)
+    result: list[Any] = []
+    append = result.append
+    if field_count == 1:
+        allowed0 = allowed_types_seq[0]
+        for row in rows:
+            if type(row) is not tuple or len(row) != 1:
+                return None
+            v0 = row[0]
+            if type(v0) not in allowed0:
+                return None
+            append(schema_type(v0))
+        return result
+    if field_count == _MAPPING_TYPE_ARGUMENT_COUNT:
+        allowed0, allowed1 = allowed_types_seq
+        for row in rows:
+            if type(row) is not tuple or len(row) != _MAPPING_TYPE_ARGUMENT_COUNT:
+                return None
+            v0, v1 = row
+            if type(v0) not in allowed0 or type(v1) not in allowed1:
+                return None
+            append(schema_type(v0, v1))
+        return result
+    if field_count == _THREE_FIELDS:
+        allowed0, allowed1, allowed2 = allowed_types_seq
+        for row in rows:
+            if type(row) is not tuple or len(row) != _THREE_FIELDS:
+                return None
+            v0, v1, v2 = row
+            if type(v0) not in allowed0 or type(v1) not in allowed1 or type(v2) not in allowed2:
+                return None
+            append(schema_type(v0, v1, v2))
+        return result
+    if field_count == _FOUR_FIELDS:
+        allowed0, allowed1, allowed2, allowed3 = allowed_types_seq
+        for row in rows:
+            if type(row) is not tuple or len(row) != _FOUR_FIELDS:
+                return None
+            v0, v1, v2, v3 = row
+            if (
+                type(v0) not in allowed0
+                or type(v1) not in allowed1
+                or type(v2) not in allowed2
+                or type(v3) not in allowed3
+            ):
+                return None
+            append(schema_type(v0, v1, v2, v3))
+        return result
+    if field_count == _FIVE_FIELDS:
+        allowed0, allowed1, allowed2, allowed3, allowed4 = allowed_types_seq
+        for row in rows:
+            if type(row) is not tuple or len(row) != _FIVE_FIELDS:
+                return None
+            v0, v1, v2, v3, v4 = row
+            if (
+                type(v0) not in allowed0
+                or type(v1) not in allowed1
+                or type(v2) not in allowed2
+                or type(v3) not in allowed3
+                or type(v4) not in allowed4
+            ):
+                return None
+            append(schema_type(v0, v1, v2, v3, v4))
+        return result
+    for row in rows:
+        if type(row) is not tuple or len(row) != field_count:
+            return None
+        for val, allowed in zip(row, allowed_types_seq, strict=False):
+            if type(val) not in allowed:
+                return None
+        append(schema_type(*row))
+    return result
+
+
+def try_hydrate_tuple_rows_to_msgspec(
+    rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]
+) -> "list[Any] | None":
+    """Directly hydrate tuple rows into flat ``msgspec.Struct`` instances without temporary dicts.
+
+    Returns ``None`` when direct hydration is not applicable or any value fails exact type validation
+    so the caller falls back to :func:`to_schema`.
+    """
+    if not MSGSPEC_INSTALLED or _get_schema_converter(schema_type) is not _convert_msgspec:
+        return None
+    if not rows:
+        return []
+    _, python_names, _, _, _, _, _, tuple_plan = _msgspec_field_plan(schema_type)
+    if tuple_plan is None:
+        return None
+    forbid_unknown, field_specs, field_names, allowed_types_seq = tuple_plan
+    if forbid_unknown and any(col not in python_names for col in column_names):
+        return None
+    if tuple(column_names) == field_names:
+        return _hydrate_tuple_exact_rows(rows, schema_type, allowed_types_seq)
+    col_index = {col: idx for idx, col in enumerate(column_names)}
+    mapping: list[tuple[bool, int, tuple[type[Any], ...], Any]] = []
+    min_len = 0
+    for field_name, allowed_types, has_default, default_value in field_specs:
+        idx = col_index.get(field_name)
+        if idx is not None:
+            mapping.append((True, idx, allowed_types, None))
+            min_len = max(min_len, idx + 1)
+        elif has_default:
+            mapping.append((False, 0, allowed_types, default_value))
+        else:
+            return None
+    result: list[Any] = []
+    append = result.append
+    for row in rows:
+        args = _build_tuple_row_values(row, mapping, min_len)
+        if args is None:
+            return None
+        append(schema_type(*args))
+    return result
+
+
+def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema_type: type[Any]) -> Any:
+    """Directly hydrate one tuple row into a flat ``msgspec.Struct`` instance.
+
+    Returns ``_TUPLE_HYDRATE_FALLBACK`` when direct hydration is not applicable or fails validation.
+    """
+    if type(row) is not tuple:
+        return _TUPLE_HYDRATE_FALLBACK
+    hydrated = try_hydrate_tuple_rows_to_msgspec([row], column_names, schema_type)
+    if hydrated is None or not hydrated:
+        return _TUPLE_HYDRATE_FALLBACK
+    return hydrated[0]
 
 
 def _unwrap_msgspec_target(target_type: Any) -> Any:
@@ -736,8 +1119,10 @@ def _is_foreign_key_metadata_type(schema_type: Any) -> bool:
 
 def _reset_schema_caches() -> None:
     """Clear internal schema converter and msgspec field caches."""
-    _MSGSPEC_FIELD_CACHE.clear()
-    _SCHEMA_CONVERTER_CACHE.clear()
+    global _MSGSPEC_FIELD_CACHE, _SCHEMA_CONVERTER_CACHE
+    with _SCHEMA_CACHE_LOCK:
+        _MSGSPEC_FIELD_CACHE = {}
+        _SCHEMA_CONVERTER_CACHE = {}
 
 
 def _get_schema_converter(schema_type: type) -> "Callable[[Any, Any], Any] | None":
@@ -752,27 +1137,37 @@ def _get_schema_converter(schema_type: type) -> "Callable[[Any, Any], Any] | Non
     Returns:
         Converter function if schema_type is a supported schema, None otherwise.
     """
-    try:
-        return _SCHEMA_CONVERTER_CACHE[schema_type]
-    except KeyError:
-        if is_typed_dict(schema_type):
-            conv: Callable[[Any, Any], Any] | None = _convert_typed_dict
-        elif is_dataclass(schema_type):
-            conv = _convert_dataclass
-        elif is_msgspec_struct(schema_type):
-            conv = _convert_msgspec
-        elif is_pydantic_model(schema_type):
-            conv = _convert_pydantic
-        elif is_attrs_schema(schema_type):
-            conv = _convert_attrs
-        elif _is_foreign_key_metadata_type(schema_type):
-            conv = _convert_foreign_key_metadata
-        else:
-            conv = None
-        if len(_SCHEMA_CONVERTER_CACHE) >= _SCHEMA_CACHE_MAX_SIZE:
-            _SCHEMA_CONVERTER_CACHE.pop(next(iter(_SCHEMA_CONVERTER_CACHE)), None)
-        _SCHEMA_CONVERTER_CACHE[schema_type] = conv  # pyright: ignore[reportArgumentType]
-        return conv
+    global _SCHEMA_CONVERTER_CACHE
+    cache_key: type = schema_type
+    cached = _SCHEMA_CONVERTER_CACHE.get(cache_key, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cast("Callable[[Any, Any], Any] | None", cached)
+
+    if is_typed_dict(schema_type):
+        conv: Callable[[Any, Any], Any] | None = _convert_typed_dict
+    elif is_dataclass(schema_type):
+        conv = _convert_dataclass
+    elif is_msgspec_struct(schema_type):
+        conv = _convert_msgspec
+    elif is_pydantic_model(schema_type):
+        conv = _convert_pydantic
+    elif is_attrs_schema(schema_type):
+        conv = _convert_attrs
+    elif _is_foreign_key_metadata_type(schema_type):
+        conv = _convert_foreign_key_metadata
+    else:
+        conv = None
+    with _SCHEMA_CACHE_LOCK:
+        current = _SCHEMA_CONVERTER_CACHE
+        existing = current.get(cache_key, _CACHE_MISS)
+        if existing is not _CACHE_MISS:
+            return cast("Callable[[Any, Any], Any] | None", existing)
+        new_cache: dict[type, Callable[[Any, Any], Any] | None] = (
+            {} if len(current) >= _SCHEMA_CACHE_MAX_SIZE else dict(current)
+        )
+        new_cache[cache_key] = conv
+        _SCHEMA_CONVERTER_CACHE = new_cache
+    return conv
 
 
 def _ensure_json_parsed(value: Any) -> Any:

@@ -1137,3 +1137,33 @@ def test_has_expression_and_sql_rejects_sqlglot_nodes(value: Any, expected: bool
 def test_has_expression_and_parameters_rejects_sqlglot_nodes() -> None:
     """SQLGlot nodes carry no parameter mapping."""
     assert has_expression_and_parameters(exp.column("a")) is False
+
+
+def test_is_msgspec_struct_and_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """is_msgspec_struct handles structs, GenericAliases, fallback path, and StructStub exposes metadata."""
+    from sqlspec import _typing as private_typing
+    from sqlspec.utils import type_guards as tg_module
+
+    class _Item(msgspec.Struct):
+        name: str
+
+    assert is_msgspec_struct(_Item) is True
+    assert is_msgspec_struct(_Item(name="a")) is True
+    assert is_msgspec_struct(list[_Item]) is False
+    assert is_msgspec_struct(dict[str, int]) is False
+    assert is_msgspec_struct(int) is False
+
+    monkeypatch.setattr(tg_module, "msgspec_is_struct", None)
+    monkeypatch.setattr(tg_module, "msgspec_is_struct_type", None)
+    assert is_msgspec_struct(_Item) is True
+    assert is_msgspec_struct(_Item(name="a")) is True
+    assert is_msgspec_struct(list[_Item]) is False
+
+    field_info = private_typing.FieldInfoStub(name="user_id", encode_name="userId", type=int)
+    assert field_info.name == "user_id"
+    assert field_info.encode_name == "userId"
+    assert field_info.required is True
+    assert private_typing.FieldInfoStub(name="x", default=1).required is False
+    assert private_typing.StructStub.__struct_encode_fields__ == ()
+    assert private_typing.StructStub.__struct_defaults__ == ()
+    assert private_typing.msgspec_fields_stub(_Item) == ()

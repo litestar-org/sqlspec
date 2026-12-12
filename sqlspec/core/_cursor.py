@@ -5,7 +5,6 @@ import binascii
 import datetime as dt
 import hashlib
 import hmac
-import json
 import math
 import os
 import re
@@ -18,6 +17,7 @@ from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec._typing import msgspec_cursor_decode, msgspec_cursor_encode
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
 
 __all__ = (
@@ -46,6 +46,14 @@ _ENCRYPTION_KEY_INFO = b"sqlspec-cursor-enc-v1"
 _MAC_KEY_INFO = b"sqlspec-cursor-mac-v1"
 _B64_PART_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _CURSOR_TAG_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,15}")
+
+
+def _encode_cursor_payload(payload: "dict[str, Any]") -> bytes:
+    return msgspec_cursor_encode(payload)
+
+
+def _decode_cursor_payload(raw_bytes: bytes) -> Any:
+    return msgspec_cursor_decode(raw_bytes)
 
 
 @final
@@ -283,7 +291,7 @@ def encode_cursor(
         payload["i"] = issued_at
         payload["e"] = expires_at
 
-    plaintext = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    plaintext = _encode_cursor_payload(payload)
     if encrypted:
         assert secret is not None
         encryption_key, mac_key = _derive_encryption_keys(secret)
@@ -353,7 +361,7 @@ def decode_cursor(
         raise InvalidCursorError(msg)
 
     try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
+        payload = _decode_cursor_payload(raw_bytes)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc

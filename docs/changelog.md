@@ -7,6 +7,21 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.76.1 - Msgspec serializer alignment, free-threaded cache safety, typing fixes, and hot-path optimizations
+
+**Fixed:**
+
+* Aligned `MsgspecSerializer` `Decimal` encoding with `OrjsonSerializer` and `StandardLibSerializer` via `msgspec.json.Encoder(decimal_format=...)` (with `<0.22` fallback), propagated `msgspec.DecodeError` directly without double-parsing invalid JSON, and decoded `str` inputs natively without UTF-8 re-encoding. ([#997](https://github.com/litestar-org/sqlspec/issues/997))
+* Guarded module-level serializer, schema, and type-guard caches (`_STRUCTURAL_ENCODER_CACHE`, `_DATACLASS_FIELDS_CACHE`, `_MSGSPEC_FIELD_PAIRS_CACHE`, `_MSGSPEC_FLAT_STRUCT_CACHE`, `_MSGSPEC_FIELD_CACHE`, `_SCHEMA_CONVERTER_CACHE`, `_MSGSPEC_RENAME_CONFIG_CACHE`, `_MSGSPEC_RENAME_PATTERN_CACHE`) with copy-on-write locking for free-threaded Python runtimes. ([#1002](https://github.com/litestar-org/sqlspec/issues/1002))
+* Fixed `@staticmethod`/`@overload` ordering and removed `Any`-widening overloads on `CommonDriverAttributesMixin.to_schema()` and `SyncRoutingSession.to_schema()` (plus `@classmethod`/`@overload` ordering in `sqlspec.utils.tenant._context`), adopted `msgspec.inspect.is_struct()`/`is_struct_type()` in `is_msgspec_struct()`, and completed `StructStub` and `FieldInfoStub` typing stubs. ([#1003](https://github.com/litestar-org/sqlspec/issues/1003))
+
+**Changed:**
+
+* Eliminated redundant UTF-8 transcoding in SQLite and aiosqlite JSON converters (`bytes` fast path and default `to_json`/`from_json`), routed `convert_json()` and cursor JSON codecs through centralized `msgspec` shims in `sqlspec._typing`, and cached `to_json` resolution in `sqlspec.utils.arrow_helpers`. ([#998](https://github.com/litestar-org/sqlspec/issues/998))
+* Adopted `msgspec` `encode_lines`/`decode_lines` (gated on `msgspec >= 0.23.0`) for `to_jsonl()`/`from_jsonl()`, fixture loaders, and migration table exports, and routed default BigQuery and Spanner JSON parameter normalization through `msgspec.to_builtins()`. ([#999](https://github.com/litestar-org/sqlspec/issues/999))
+* Added direct tuple-row hydration to flat `msgspec.Struct` schemas in `SQLResult` (`get_data()`, `get_first()`, `one()`, `one_or_none()`) without intermediate dict allocation, and delegated flat `msgspec.Struct` dumps with `exclude_unset=False, wire_format=False` to `msgspec.structs.asdict()`. ([#1000](https://github.com/litestar-org/sqlspec/issues/1000))
+* Tightened recursive scalar-container checks in `sqlspec.utils.schema`, hoisted `numpy.ndarray` lookups behind `sys.modules`, added primitive-only fast paths skipping `dec_hook`/`from_attributes`, and snapshotted `_LazyTypeEncoders` as a plain `dict` with exact-type probing before MRO traversal in `_EncHook`. ([#1001](https://github.com/litestar-org/sqlspec/issues/1001))
+
 ### v0.76.0 - Migration checksums, multi-key fixtures, and Oracle 19c checkout fix
 
 **Added:**

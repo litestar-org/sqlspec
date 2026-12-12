@@ -1,6 +1,5 @@
 """Base classes and scalar helpers for adapter type conversion."""
 
-import json
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -8,6 +7,7 @@ from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec._typing import msgspec_json_decode
 from sqlspec.utils.uuids import uuid_from_string
 
 __all__ = (
@@ -81,16 +81,16 @@ def convert_iso_time(value: str) -> "time":
     return time.fromisoformat(value)
 
 
-def convert_json(value: str) -> "Any":
-    """Convert JSON string to Python object.
+def convert_json(value: "str | bytes") -> "Any":
+    """Convert JSON string or bytes to Python object.
 
     Args:
-        value: JSON string.
+        value: JSON string or UTF-8 JSON bytes.
 
     Returns:
         Decoded Python object.
     """
-    return json.loads(value)
+    return msgspec_json_decode(value)
 
 
 def convert_decimal(value: str) -> "Decimal":
