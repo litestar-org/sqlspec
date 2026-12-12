@@ -313,7 +313,7 @@ def test_to_schema_mixin_with_typeddict_single_record() -> None:
     """Test CommonDriverAttributesMixin.to_schema with TypedDict for single record."""
     test_data = {"name": "test_user", "age": 30, "optional_field": "value"}
 
-    result = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
+    result: object = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
 
     assert result == test_data
     assert isinstance(result, dict)
@@ -326,7 +326,7 @@ def test_to_schema_mixin_with_typeddict_multiple_records() -> None:
         {"name": "user2", "age": 30, "optional_field": "value2"},
     ]
 
-    result = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
+    result: object = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
 
     assert isinstance(result, list)
     assert len(result) == 2
@@ -344,7 +344,7 @@ def test_to_schema_mixin_with_typeddict_mixed_data() -> None:
         {"name": "user2", "age": 30, "optional_field": "value2"},
     ]
 
-    result = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
+    result: object = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
 
     assert isinstance(result, list)
     assert len(result) == 3
@@ -356,7 +356,7 @@ def test_to_schema_mixin_with_typeddict_non_dict_data() -> None:
     """Test CommonDriverAttributesMixin.to_schema with TypedDict returns non-dict data unchanged."""
     test_data = "not_a_dict"
 
-    result = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
+    result: object = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleTypedDict)
 
     assert result == test_data
 
