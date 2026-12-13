@@ -1,15 +1,21 @@
 """Regression tests for the lazy typing hubs."""
 
+import ast
 import json
 import pickle
 import subprocess
 import sys
-from typing import Any, get_args
+from pathlib import Path
+from types import UnionType
+from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin, get_type_hints
 
 import pytest
 
+import sqlspec
 import sqlspec.typing as public_typing
+from sqlspec import StatementParameters
 from sqlspec import _typing as private_typing
+from sqlspec.core import StatementFilter
 from sqlspec.utils.module_loader import OptionalDependencyFlag
 
 
@@ -358,3 +364,192 @@ def test_lazy_msgspec_helpers_resolve_and_fallback_to_none(monkeypatch: pytest.M
     monkeypatch.delitem(private_typing.__dict__, export_name, raising=False)
     monkeypatch.setattr(private_typing, "resolve_optional_attr", lambda _m, _a, fallback: fallback)
     assert getattr(private_typing, export_name) is None
+
+
+def test_statement_parameters_supports_runtime_union_and_get_type_hints() -> None:
+    """StatementParameters composes at runtime with | and resolves via get_type_hints."""
+    public_alias: Any = sqlspec.StatementParameters
+    module_alias: Any = public_typing.StatementParameters
+
+    assert public_alias is module_alias
+    assert not isinstance(public_alias, str)
+    assert get_origin(public_alias) in (UnionType, Union)
+
+    left_union = public_alias | StatementFilter
+    right_union = StatementFilter | public_alias
+    typing_union = module_alias | StatementFilter
+
+    assert StatementFilter in get_args(left_union)
+    assert StatementFilter in get_args(right_union)
+    assert typing_union == left_union
+
+    def execute_quoted(*parameters: "StatementParameters | StatementFilter") -> None:
+        return None
+
+    def execute_direct(*parameters: StatementParameters | StatementFilter) -> None:
+        return None
+
+    quoted_hints = get_type_hints(execute_quoted)
+    direct_hints = get_type_hints(execute_direct)
+
+    assert quoted_hints["parameters"] == left_union
+    assert direct_hints["parameters"] == left_union
+
+
+def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
+    """StatementParameters works with msgspec inspection/conversion and Litestar signatures."""
+    msgspec = pytest.importorskip("msgspec")
+    pytest.importorskip("litestar")
+    from litestar import Litestar, get, post
+    from litestar.di import NamedDependency, Provide
+    from litestar.params import Body, FromQuery
+    from litestar.testing import TestClient
+    from litestar.utils.signature import ParsedSignature
+
+    public_alias: Any = sqlspec.StatementParameters
+    composed = public_alias | StatementFilter
+
+    assert msgspec.inspect.type_info(public_alias) is not None
+    assert msgspec.inspect.type_info(composed) is not None
+    assert "anyOf" in msgspec.json.schema(public_alias)
+
+    for sample in ({"a": 1}, [1, 2], (1, 2), 42, "text", None):
+        assert msgspec.convert(sample, public_alias) == sample
+
+    class Payload(msgspec.Struct):
+        params: StatementParameters | StatementFilter = None
+
+    assert msgspec.convert({"params": {"a": 1}}, Payload).params == {"a": 1}
+    assert msgspec.convert({"params": 42}, Payload).params == 42
+
+    def execute_quoted(*parameters: "StatementParameters | StatementFilter") -> None:
+        return None
+
+    parsed = ParsedSignature.from_fn(execute_quoted, {})
+    assert parsed.parameters["parameters"].annotation == composed
+
+    @post("/params")
+    async def post_params(data: Annotated[StatementParameters, Body()]) -> dict[str, Any]:
+        return {"received": data}
+
+    def dep_fn(params: FromQuery[StatementParameters] = None) -> str:
+        return type(params).__name__
+
+    @get("/dep", dependencies={"resolved": Provide(dep_fn, sync_to_thread=False)})
+    async def get_dep(resolved: NamedDependency[str]) -> str:
+        return resolved
+
+    app = Litestar(route_handlers=[post_params, get_dep])
+    schema = app.openapi_schema
+    assert schema.paths is not None
+    assert "/params" in schema.paths
+    assert "/dep" in schema.paths
+
+    with TestClient(app=app) as client:
+        for payload in ({"a": 1}, [1, 2], 42):
+            response = client.post("/params", json=payload)
+            assert response.status_code == 201
+            assert response.json() == {"received": payload}
+        dep_response = client.get("/dep")
+        assert dep_response.status_code == 200
+        assert dep_response.text == "NoneType"
+
+
+def test_all_module_type_aliases_are_runtime_objects_and_msgspec_safe() -> None:
+    """No public/internal module defines a stringified TypeAlias and runtime payload aliases work with msgspec/Litestar."""
+    repo_root = Path(__file__).resolve().parents[2]
+    string_aliases: list[str] = []
+    for module_path in sorted((repo_root / "sqlspec").rglob("*.py")):
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        for node in tree.body:
+            if (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and "TypeAlias" in ast.unparse(node.annotation)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                relative = module_path.relative_to(repo_root)
+                string_aliases.append(f"{relative}:{node.lineno}:{node.target.id}")
+
+    assert string_aliases == []
+
+    from sqlspec import config as config_module
+    from sqlspec.builder import _factory as factory_module
+    from sqlspec.core import parameters as parameters_module
+    from sqlspec.core.parameters import _types as parameter_types_module
+    from sqlspec.observability import DiagnosticsPayload
+    from sqlspec.storage.pipeline import StorageTelemetry
+
+    runtime_aliases: tuple[Any, ...] = (
+        parameters_module.ParameterMapping,
+        parameters_module.ParameterSequence,
+        parameters_module.ParameterPayload,
+        parameter_types_module.ConvertedParameters,
+        parameter_types_module.PositionalParameterOutput,
+        parameter_types_module.NamedParameterOutput,
+        DiagnosticsPayload,
+        config_module.ReplicaItemInput,
+        config_module.ReplicaGroupInput,
+        config_module.ReplicasInput,
+        factory_module.ColumnLike,
+        factory_module.OrderBySpec,
+    )
+    for alias in runtime_aliases:
+        assert not isinstance(alias, str)
+        assert not isinstance(alias | StatementFilter, str)
+        assert not isinstance(StatementFilter | alias, str)
+
+        def accept(value: Any) -> None:
+            return None
+
+        accept.__annotations__ = {"value": alias, "return": None}
+        assert get_type_hints(accept)["value"] == alias
+
+    for builder_alias in (factory_module.ColumnLike, factory_module.OrderBySpec):
+        assert all(not isinstance(arg, ForwardRef) for arg in get_args(builder_alias))
+
+    msgspec = pytest.importorskip("msgspec")
+    msgspec_safe_types: tuple[Any, ...] = (
+        StatementParameters,
+        parameters_module.ParameterMapping,
+        parameters_module.ParameterSequence,
+        parameters_module.ParameterPayload,
+        parameter_types_module.ConvertedParameters,
+        parameter_types_module.PositionalParameterOutput,
+        parameter_types_module.NamedParameterOutput,
+        DiagnosticsPayload,
+        StorageTelemetry,
+    )
+    for tp in msgspec_safe_types:
+        assert msgspec.inspect.type_info(tp) is not None
+        assert msgspec.json.schema(tp) is not None
+
+    pytest.importorskip("litestar")
+    from litestar import Litestar, get
+    from litestar.testing import TestClient
+
+    @get("/diagnostics")
+    async def get_diagnostics() -> DiagnosticsPayload:
+        return {"queries": 1.0, "storage_bridge.recent_jobs": [{"destination": "local://test.parquet"}]}
+
+    @get("/telemetry")
+    async def get_telemetry() -> StorageTelemetry:
+        return {"destination": "local://test.parquet", "extra": {"rows": 1}}
+
+    app = Litestar(route_handlers=[get_diagnostics, get_telemetry])
+    schema = app.openapi_schema
+    assert schema.paths is not None
+    assert "/diagnostics" in schema.paths
+    assert "/telemetry" in schema.paths
+
+    with TestClient(app=app) as client:
+        diag_response = client.get("/diagnostics")
+        assert diag_response.status_code == 200
+        assert diag_response.json() == {
+            "queries": 1.0,
+            "storage_bridge.recent_jobs": [{"destination": "local://test.parquet"}],
+        }
+        telemetry_response = client.get("/telemetry")
+        assert telemetry_response.status_code == 200
+        assert telemetry_response.json() == {"destination": "local://test.parquet", "extra": {"rows": 1}}

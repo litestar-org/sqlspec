@@ -127,9 +127,6 @@ ConfigT = TypeVar(
 )
 
 DriverT = TypeVar("DriverT", bound="SyncDriverAdapterBase | AsyncDriverAdapterBase")
-ReplicaItemInput: TypeAlias = "DatabaseConfigProtocol[Any, Any, Any] | ReplicaSpec | Mapping[str, Any] | str | bool"
-ReplicaGroupInput: TypeAlias = "ReplicaGroup[Any] | Sequence[ReplicaItemInput]"
-ReplicasInput: TypeAlias = "bool | ReplicaItemInput | ReplicaGroupInput | Mapping[str, Any]"
 
 logger = get_logger("sqlspec.config")
 
@@ -1608,7 +1605,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             return {"connection_config_overrides": {key: spec_input}}
         return dict(spec_input)
 
-    def _normalize_replica(self, item: ReplicaItemInput) -> ReplicaSpec:
+    def _normalize_replica(self, item: "ReplicaItemInput") -> ReplicaSpec:
         spec = item if isinstance(item, ReplicaSpec) else ReplicaSpec(item)
         config = spec.config
         if not isinstance(config, DatabaseConfigProtocol):
@@ -3285,3 +3282,8 @@ def _report_template_keys(templates: Any) -> "list[str]":
             continue
         lines.extend(_report_unknown_keys(overrides, fragment_keys, f"{path}.", f"'{path}' "))
     return lines
+
+
+ReplicaItemInput: TypeAlias = DatabaseConfigProtocol[Any, Any, Any] | ReplicaSpec | Mapping[str, Any] | str | bool
+ReplicaGroupInput: TypeAlias = ReplicaGroup[Any] | Sequence[ReplicaItemInput]
+ReplicasInput: TypeAlias = bool | ReplicaItemInput | ReplicaGroupInput | Mapping[str, Any]

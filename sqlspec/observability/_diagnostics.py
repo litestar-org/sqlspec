@@ -1,15 +1,15 @@
 """Diagnostics aggregation utilities for observability exports."""
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, TypeAlias, final
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, TypeAlias, final
 
 if TYPE_CHECKING:
-    from sqlspec.storage.pipeline import StorageDiagnostics, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageDiagnostics
 
 __all__ = ("DiagnosticsPayload", "TelemetryDiagnostics", "collect_diagnostics")
 
 
-DiagnosticsPayload: TypeAlias = "dict[str, float | list[StorageTelemetry]]"
+DiagnosticsPayload: TypeAlias = dict[str, float | Sequence[Mapping[str, Any]]]
 
 
 @final

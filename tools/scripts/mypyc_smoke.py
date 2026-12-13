@@ -14,7 +14,8 @@ import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from types import UnionType
+from typing import Any, NamedTuple, Union, get_args, get_origin, get_type_hints
 
 __all__ = (
     "SDK_PROFILE_DEPENDENCIES",
@@ -394,6 +395,7 @@ def run_construction_checks(
         _check_adapter_config_construction(required_sdks=required),
         _check_adapter_driver_construction(require_compiled=require_compiled, required_sdks=required),
         _check_statement_sentinel_identity(require_compiled=require_compiled),
+        _check_statement_parameters_typing(require_compiled=require_compiled),
         _check_statement_cache_rebind(require_compiled=require_compiled),
         _check_exception_causes(require_compiled=require_compiled),
         _check_obstore_arrow_reads(require_compiled=require_compiled),
@@ -401,6 +403,7 @@ def run_construction_checks(
         _check_service_subclasses(require_compiled=require_compiled),
         _check_aiosqlite_ambient_exception(require_compiled=require_compiled),
         _check_aiosqlite_exception_mapping(require_compiled=require_compiled),
+        _check_aiosqlite_strict_deprecation_error(require_compiled=require_compiled),
         _check_fastapi_filter_construction(require_compiled=require_compiled),
         _check_litestar_filter_construction(require_compiled=require_compiled),
         _check_sqlite_migration_lock(require_compiled=require_compiled),
@@ -580,6 +583,90 @@ def _check_statement_sentinel_identity(*, require_compiled: bool = False) -> dic
         assert statement_module.Empty is private_typing.Empty is public_typing.Empty
     except AssertionError as exc:
         result["error"] = f"{type(exc).__name__}: Empty sentinel identity mismatch"
+    return result
+
+
+def _check_statement_parameters_typing(*, require_compiled: bool = False) -> dict[str, Any]:
+    """Check runtime TypeAlias composition, get_type_hints(), and msgspec safety."""
+    result = _new_smoke_result(
+        name="statement_parameters_typing",
+        module="sqlspec.core.filters",
+        attribute="StatementFilter",
+        compiled_required=require_compiled,
+    )
+    try:
+        sqlspec_module = importlib.import_module("sqlspec")
+        public_typing = importlib.import_module("sqlspec.typing")
+        filters_module = importlib.import_module("sqlspec.core.filters")
+        param_types_module = importlib.import_module("sqlspec.core.parameters._types")
+        diagnostics_module = importlib.import_module("sqlspec.observability._diagnostics")
+        factory_module = importlib.import_module("sqlspec.builder._factory")
+        pipeline_module = importlib.import_module("sqlspec.storage.pipeline")
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    compiled_modules = (filters_module, param_types_module, diagnostics_module, factory_module, pipeline_module)
+    result["imported"] = True
+    result["compiled"] = all(is_compiled_module(mod) for mod in compiled_modules)
+    if require_compiled and not result["compiled"]:
+        result["error"] = "module was imported from Python source, not a compiled extension"
+        return result
+
+    try:
+        params_alias: Any = sqlspec_module.StatementParameters
+        assert params_alias is public_typing.StatementParameters
+        assert get_origin(params_alias) in (UnionType, Union)
+        statement_filter = filters_module.StatementFilter
+        composed = params_alias | statement_filter
+        assert statement_filter in get_args(composed)
+        assert statement_filter in get_args(statement_filter | params_alias)
+
+        def execute(*parameters: Any) -> None:
+            return None
+
+        execute.__annotations__ = {"parameters": "StatementParameters | StatementFilter", "return": None}
+
+        hints = get_type_hints(
+            execute, globalns={"StatementParameters": params_alias, "StatementFilter": statement_filter}
+        )
+        assert hints["parameters"] == composed
+
+        runtime_aliases: tuple[Any, ...] = (
+            param_types_module.ParameterMapping,
+            param_types_module.ParameterSequence,
+            param_types_module.ParameterPayload,
+            param_types_module.ConvertedParameters,
+            param_types_module.PositionalParameterOutput,
+            param_types_module.NamedParameterOutput,
+            diagnostics_module.DiagnosticsPayload,
+            factory_module.ColumnLike,
+            factory_module.OrderBySpec,
+        )
+        for alias in runtime_aliases:
+            assert not isinstance(alias, str)
+            assert not isinstance(alias | statement_filter, str)
+            assert not isinstance(statement_filter | alias, str)
+
+        if importlib.util.find_spec("msgspec") is not None:
+            msgspec_module = importlib.import_module("msgspec")
+            assert msgspec_module.inspect.type_info(composed) is not None
+            for tp in (
+                params_alias,
+                param_types_module.ParameterMapping,
+                param_types_module.ParameterSequence,
+                param_types_module.ParameterPayload,
+                param_types_module.ConvertedParameters,
+                param_types_module.PositionalParameterOutput,
+                param_types_module.NamedParameterOutput,
+                diagnostics_module.DiagnosticsPayload,
+                pipeline_module.StorageTelemetry,
+            ):
+                assert msgspec_module.inspect.type_info(tp) is not None
+                assert msgspec_module.json.schema(tp) is not None
+            assert msgspec_module.convert({"k": 1}, params_alias) == {"k": 1}
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
     return result
 
 
@@ -1243,6 +1330,52 @@ print(f"{sys.argv[1]}:SQLSpecError")
             )
             return result
     return result
+
+
+def _check_aiosqlite_strict_deprecation_error(*, require_compiled: bool = False) -> dict[str, Any]:
+    """Preserve async database errors when DeprecationWarning is elevated to an error."""
+    script = """
+import warnings
+
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.exceptions import OperationalError
+
+
+async def main():
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        async with config.provide_session() as session:
+            if await session.select_value("SELECT 1") != 1:
+                failures.append("select_value returned unexpected result")
+                return
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", DeprecationWarning)
+                try:
+                    await session.execute("SELECT * FROM missing_table")
+                except OperationalError:
+                    return
+                except Exception as exc:
+                    failures.append(f"expected OperationalError, got {type(exc).__name__}: {exc}")
+                    return
+                failures.append("expected OperationalError from missing_table query")
+    finally:
+        await config.close_pool()
+
+
+run_probe(
+    main,
+    "sqlspec.driver._async",
+    "sqlspec.adapters.aiosqlite.driver",
+    "sqlspec.adapters.aiosqlite.core",
+)
+"""
+    return _run_behaviour_probe(
+        "aiosqlite_strict_deprecation_error",
+        "sqlspec.driver._async",
+        script,
+        require_compiled=require_compiled,
+        dependencies=("aiosqlite",),
+    )
 
 
 def _check_aiosqlite_ambient_exception(*, require_compiled: bool = False) -> dict[str, Any]:

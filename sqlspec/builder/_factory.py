@@ -23,6 +23,7 @@ from sqlspec.builder._explain import Explain
 from sqlspec.builder._expression_wrappers import (
     AggregateExpression,
     ConversionExpression,
+    ExpressionWrapper,
     FunctionExpression,
     MathExpression,
     StringExpression,
@@ -75,7 +76,6 @@ if TYPE_CHECKING:
         RenameTable,
         Truncate,
     )
-    from sqlspec.builder._expression_wrappers import ExpressionWrapper
     from sqlspec.protocols import SQLBuilderProtocol
 
 
@@ -84,12 +84,10 @@ __all__ = ("SQLFactory", "build_copy_from_statement", "build_copy_statement", "b
 logger = get_logger("sqlspec.builder.factory")
 
 BuilderT = TypeVar("BuilderT", bound=QueryBuilder)
-ColumnLike: TypeAlias = Union[
-    str, exp.Expr, "ExpressionWrapper", "Case", "Column", "FunctionColumn", "ColumnExpression"
-]
-OrderBySpec: TypeAlias = Union[
-    str, list[Any], tuple[Any, ...], exp.Expr, "ExpressionWrapper", "Column", "FunctionColumn", "ColumnExpression"
-]
+ColumnLike: TypeAlias = str | exp.Expr | ExpressionWrapper | Case | Column | FunctionColumn | ColumnExpression
+OrderBySpec: TypeAlias = (
+    str | list[Any] | tuple[Any, ...] | exp.Expr | ExpressionWrapper | Column | FunctionColumn | ColumnExpression
+)
 
 MIN_SQL_LIKE_STRING_LENGTH = 6
 MIN_DECODE_ARGS = 2

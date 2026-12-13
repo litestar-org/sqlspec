@@ -1,5 +1,6 @@
 """Unit tests for MyPyC packaging, custom build hook, and bumpversion configuration."""
 
+import os
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -8,17 +9,19 @@ import pytest
 from hatchling.builders.sdist import SdistBuilder
 from hatchling.builders.wheel import WheelBuilder
 from hatchling.plugin.manager import PluginManager
-from tools.hatch_build import CustomBuildHook
+from tools.hatch_build import CustomBuildHook, patch_mypyc_misc_ops
 from tools.scripts.mypyc_inventory import classify_module, load_mypyc_patterns, validate_inventory
 
 __all__ = (
     "test_bumpversion_tracks_static_metadata",
     "test_compiled_wheel_metadata_emits_unconditional_librt",
+    "test_custom_build_hook_installs_and_cleans_up_mypyc_shim",
     "test_custom_build_hook_noop_without_wheel_and_mypyc",
     "test_hatch_wheel_hook_configuration",
     "test_librt_dependency_declarations",
     "test_mypyc_inventory_and_schema_classifications",
     "test_mypyc_mypy_args_and_options",
+    "test_patch_mypyc_misc_ops_replaces_three_arg_throw_once",
     "test_pure_python_wheel_metadata_omits_unconditional_librt",
     "test_sdist_includes_custom_build_hook_only",
 )
@@ -67,13 +70,16 @@ def test_compiled_wheel_metadata_emits_unconditional_librt(monkeypatch: pytest.M
 
     build_data: dict[str, Any] = {"build_hooks": tuple(hook_config), "dependencies": []}
     hook = CustomBuildHook(str(_REPO_ROOT), hook_config["custom"], wb.config, wb.metadata, str(tmp_path), "wheel")
-    hook.initialize("standard", build_data)
-    hook.initialize("standard", build_data)
+    try:
+        hook.initialize("standard", build_data)
+        hook.initialize("standard", build_data)
 
-    assert build_data["dependencies"] == ["librt>=0.17.0"]
+        assert build_data["dependencies"] == ["librt>=0.17.0"]
 
-    metadata = wb.config.core_metadata_constructor(wb.metadata, extra_dependencies=build_data["dependencies"])
-    assert "\nRequires-Dist: librt>=0.17.0\n" in metadata
+        metadata = wb.config.core_metadata_constructor(wb.metadata, extra_dependencies=build_data["dependencies"])
+        assert "\nRequires-Dist: librt>=0.17.0\n" in metadata
+    finally:
+        hook.finalize("standard", build_data, str(tmp_path / "out.whl"))
 
 
 def test_pure_python_wheel_metadata_omits_unconditional_librt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,3 +178,56 @@ def test_sdist_includes_custom_build_hook_only() -> None:
     assert "tools/hatch_build.py" in included_paths
     assert "tools/profiling.py" not in included_paths
     assert "hatch_build.py" not in included_paths
+
+
+def test_patch_mypyc_misc_ops_replaces_three_arg_throw_once(tmp_path: Path) -> None:
+    """patch_mypyc_misc_ops updates a copied misc_ops.c idempotently and skips forbidden roots."""
+    original = (
+        "        _m = PyObject_GetAttr(iter, mypyc_interned_str.throw_);\n"
+        "        if (_m) {\n"
+        "            _CPy_GetExcInfo(&type, &value, &traceback);\n"
+        "            res = PyObject_CallFunctionObjArgs(_m, type, value, traceback, NULL);\n"
+        "        }\n"
+    )
+    copy_path = tmp_path / "build" / "misc_ops.c"
+    copy_path.parent.mkdir(parents=True)
+    copy_path.write_text(original, encoding="utf-8")
+
+    forbidden_dir = tmp_path / "site-packages" / "mypyc" / "lib-rt"
+    forbidden_dir.mkdir(parents=True)
+    forbidden_file = forbidden_dir / "misc_ops.c"
+    forbidden_file.write_text(original, encoding="utf-8")
+
+    assert patch_mypyc_misc_ops(forbidden_file, forbidden_root=forbidden_dir) is False
+    assert forbidden_file.read_text(encoding="utf-8") == original
+
+    assert patch_mypyc_misc_ops(copy_path, forbidden_root=forbidden_dir) is True
+    patched = copy_path.read_text(encoding="utf-8")
+    assert "PY_VERSION_HEX >= 0x030c0000" in patched
+    assert "PyObject_CallOneArg(_m, value);" in patched
+    assert patch_mypyc_misc_ops(copy_path, forbidden_root=forbidden_dir) is False
+
+
+def test_custom_build_hook_installs_and_cleans_up_mypyc_shim(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """CustomBuildHook prepends a temporary PYTHONPATH shim during mypyc wheel builds and removes it on finalize."""
+    monkeypatch.setenv("HATCH_BUILD_HOOKS_ENABLE", "1")
+    monkeypatch.setenv("PYTHONPATH", "/existing/path")
+    wb = WheelBuilder(str(_REPO_ROOT), plugin_manager=PluginManager())
+    hook = CustomBuildHook(
+        str(_REPO_ROOT), {"path": "tools/hatch_build.py"}, wb.config, wb.metadata, str(tmp_path), "wheel"
+    )
+    build_data: dict[str, Any] = {"build_hooks": ("custom", "mypyc"), "dependencies": []}
+
+    hook.initialize("standard", build_data)
+    active_pythonpath = os.environ["PYTHONPATH"]
+    shim_entry = active_pythonpath.split(os.pathsep)[0]
+    shim_dir = Path(shim_entry)
+    assert active_pythonpath.endswith(f"{os.pathsep}/existing/path")
+    assert (shim_dir / "sitecustomize.py").is_file()
+
+    hook.initialize("standard", build_data)
+    assert os.environ["PYTHONPATH"] == active_pythonpath
+
+    hook.finalize("standard", build_data, str(tmp_path / "dist.whl"))
+    assert os.environ["PYTHONPATH"] == "/existing/path"
+    assert not shim_dir.exists()

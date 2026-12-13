@@ -32,19 +32,19 @@ __all__ = (
 )
 
 
-ParameterMapping: TypeAlias = "Mapping[str, object]"
+ParameterMapping: TypeAlias = Mapping[str, Any]
 """Type alias for mapping-based parameter payloads."""
 
 
-ParameterSequence: TypeAlias = "Sequence[object]"
+ParameterSequence: TypeAlias = Sequence[Any]
 """Type alias for sequence-based parameter payloads."""
 
 
-ParameterPayload: TypeAlias = "ParameterMapping | ParameterSequence | object | None"
+ParameterPayload: TypeAlias = ParameterMapping | ParameterSequence | Any | None
 """Type alias for parameter payloads accepted by the processing pipeline."""
 
 
-ConvertedParameters: TypeAlias = "dict[str, Any] | list[Any] | tuple[Any, ...] | object | None"
+ConvertedParameters: TypeAlias = dict[str, Any] | Sequence[Any] | Any | None
 """
 Type alias for parameters after conversion to driver-consumable format.
 
@@ -56,14 +56,13 @@ types and scalar objects that database drivers can directly consume.
 The union includes:
 
 - ``dict[str, Any]``: Named parameters
-- ``list[Any]``: Positional parameters as list
-- ``tuple[Any, ...]``: Positional parameters as tuple
-- ``object``: Scalar parameter payloads after type coercion
+- ``Sequence[Any]``: Positional parameters as list or tuple
+- ``Any``: Scalar parameter payloads after type coercion
 - ``None``: When parameters are statically embedded in SQL string
 """
 
 
-PositionalParameterOutput: TypeAlias = "list[Any] | tuple[Any, ...]"
+PositionalParameterOutput: TypeAlias = Sequence[Any]
 """Type alias for positional-only parameter outputs.
 
 Used when a function is known to return only positional (not named) parameters.
@@ -71,7 +70,7 @@ This is narrower than :data:`ConvertedParameters` and excludes ``dict`` and ``No
 """
 
 
-NamedParameterOutput: TypeAlias = "dict[str, Any]"
+NamedParameterOutput: TypeAlias = dict[str, Any]
 """Type alias for named-only parameter outputs.
 
 Used when a function is known to return only named (not positional) parameters.

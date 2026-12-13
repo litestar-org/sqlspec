@@ -131,7 +131,7 @@ class StorageTelemetry(TypedDict, total=False):
     """Estimated or observed Write-Ahead Log bytes generated during ingestion."""
     format: str
     """Serialized wire/file format (such as ``parquet``, ``arrow``, ``csv``, or ``jsonl``)."""
-    extra: "dict[str, object]"
+    extra: "dict[str, Any]"
     """Adapter-specific diagnostic counters or native COPY options."""
     backend: str
     """Storage backend implementation name (``local``, ``obstore``, or ``fsspec``)."""
