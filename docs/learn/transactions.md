@@ -4,7 +4,10 @@ Database reliability depends on clear, predictable transaction boundaries. SQLSp
 
 ## Transaction Context Manager
 
-The recommended way to manage transactions on a driver session is `with session.transaction():` (`async with session.transaction():` on async drivers). Entering `session.transaction()` begins a transaction, commits automatically on normal exit, and rolls back if an exception is raised. When nested inside an already-active transaction (or `service.begin_transaction()`), `session.transaction()` automatically creates, releases, or rolls back a savepoint:
+Use `with session.transaction():` (`async with session.transaction():` on async drivers) as the default transaction boundary:
+
+- **Automatic commit and rollback**: Normal block exit commits; raised exceptions roll back before propagating.
+- **Automatic savepoints**: Nesting inside an active transaction or `service.begin_transaction()` creates, releases, or rolls back a savepoint automatically.
 
 === "Sync"
 
@@ -148,7 +151,7 @@ Note dialect syntax differences if you ever write raw savepoint SQL: SQL Server 
 
 ## Exception Handling Around Compiled Drivers
 
-When using `sqlspec[mypyc]` compiled wheels, avoid executing fallback database queries directly inside an `except:` block while an active Python exception context (`sys.exception()`) is set. Capture a boolean flag inside `except:`, exit the block so `PyErr_Occurred()` clears, and run the fallback query afterward:
+With `sqlspec[mypyc]` compiled wheels, do not run fallback database queries directly inside an `except:` block while a Python exception context (`sys.exception()`) is active. Set a flag inside `except:`, exit the block so `PyErr_Occurred()` clears, and run the fallback afterward:
 
 ```python
 should_retry_fallback = False
@@ -167,17 +170,17 @@ if should_retry_fallback:
 
 Web integrations (`Litestar`, `FastAPI`, `Starlette`, `Flask`, `Sanic`) support these request-scoped commit modes:
 
-- `autocommit` (default): Commits automatically on clean `2xx` HTTP responses and rolls back on `>= 300` responses, unhandled exceptions, or request cancellations.
-- `autocommit_include_redirect`: Commits on both `2xx` and `3xx` redirect responses (`301`–`308`), useful for HTML form, HTMX, and Inertia.js workflows (`302` / `303`).
-- `manual`: Handlers or services call `commit()` explicitly; any uncommitted handler work rolls back automatically before releasing the connection.
+- `autocommit` (default): Commits on clean `2xx` HTTP responses and rolls back on `>= 300` responses, unhandled exceptions, or request cancellations.
+- `autocommit_include_redirect`: Commits on `2xx` and `3xx` redirects (`301`–`308`), suited to HTML form, HTMX, and Inertia.js flows (`302` / `303`).
+- `manual`: Requires explicit `commit()` in handlers or services; uncommitted work rolls back before releasing the connection.
+
+--8<-- "tools/docs/includes/commit_mode_stepper.html"
 
 ## Read-Only Sessions and Primary Pinning
 
-A routing session pins to one physical primary driver when `begin()` or `transaction()` starts. All reads and writes in that unit use that driver. `service.begin_transaction()` follows the same rule, even when the service has a separate reader config. An explicit conflicting replica scope raises `RoutingContextError`; it cannot move an active transaction.
-
-Direct reader sessions rely on native read-only options, a reader role, or server policy. A rejected write maps to `ReadOnlyTransactionError` (`25006` where supplied). Generic primary fallback is still a primary session and may accept writes. Use ordinary `provide_session()` for intentional writes.
-
-After an outermost successful service commit, `RoutingContext.mark_write()` pins the active request bind to primary. The scope ends with the request or explicit worker scope. See [Replica Operations](recipes/read-replicas-operations.md) for cross-request tokens and lag barriers.
+- **Primary pinning**: A routing session pins to one physical primary driver when `begin()` or `transaction()` starts, and `service.begin_transaction()` follows the same rule even with a separate reader config. Requesting a conflicting replica scope raises `RoutingContextError`.
+- **Reader sessions**: Direct reader sessions rely on native read-only options, a reader role, or server policy; rejected writes raise `ReadOnlyTransactionError` (`25006` where supplied). Generic primary fallback remains a primary session, so use `provide_session()` for intentional writes.
+- **Post-commit stickiness**: After an outermost successful service commit, `RoutingContext.mark_write()` pins the active request bind to primary until the request or worker scope ends. See [Replica Operations](recipes/read-replicas-operations.md) for cross-request tokens and lag barriers.
 
 ## Recap
 

@@ -2,12 +2,15 @@
 
 ```python
 from sqlspec.observability import (
+    SQL_LOGGER_NAME,
     AWSLogFormatter,
     AzureLogFormatter,
     CloudLogFormatter,
+    DiagnosticsPayload,
     GCPLogFormatter,
     LifecycleContext,
     LifecycleDispatcher,
+    LifecycleHook,
     LoggingConfig,
     ObservabilityConfig,
     ObservabilityRuntime,
@@ -20,11 +23,14 @@ from sqlspec.observability import (
     StatementObserver,
     TelemetryConfig,
     TelemetryDiagnostics,
+    compute_sql_hash,
     create_event,
     create_statement_observer,
     default_statement_observer,
     format_statement_event,
+    get_trace_context,
     get_w3c_trace_context,
+    resolve_db_system,
 )
 ```
 
@@ -81,7 +87,11 @@ Structured statement observers, parameter redaction, OpenTelemetry span manageme
       heading_level: 3
       members: false
 
-::: sqlspec.observability._observer.StatementObserver
+::: sqlspec.observability._observer.SQL_LOGGER_NAME
+    options:
+      heading_level: 4
+
+::: sqlspec.observability._config.StatementObserver
     options:
       heading_level: 4
 
@@ -118,12 +128,33 @@ Structured statement observers, parameter redaction, OpenTelemetry span manageme
       heading_level: 4
       members: false
 
+::: sqlspec.observability._dispatcher.LifecycleHook
+    options:
+      heading_level: 4
+
 ::: sqlspec.observability._diagnostics.TelemetryDiagnostics
     options:
       heading_level: 4
       members: false
 
+::: sqlspec.observability._diagnostics.DiagnosticsPayload
+    options:
+      heading_level: 4
+      members: false
+
+::: sqlspec.observability._common.compute_sql_hash
+    options:
+      heading_level: 4
+
+::: sqlspec.observability._common.get_trace_context
+    options:
+      heading_level: 4
+
 ::: sqlspec.observability.get_w3c_trace_context
+    options:
+      heading_level: 4
+
+::: sqlspec.observability._common.resolve_db_system
     options:
       heading_level: 4
 

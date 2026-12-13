@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Microsoft SQL Server">
+  <title>Microsoft SQL Server</title>
+  <ellipse cx="32" cy="17" rx="18" ry="7" fill="#CC2927" stroke="#F87171" stroke-width="2"/>
+  <path d="M14 17V47C14 51 22 54 32 54C42 54 50 51 50 47V17" fill="#B91C1C" stroke="#F87171" stroke-width="2"/>
+  <ellipse cx="32" cy="17" rx="18" ry="7" fill="#EF4444" stroke="#FCA5A5" stroke-width="1.5"/>
+  <path d="M21 31H43M21 38H37M21 45H43" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+</svg>

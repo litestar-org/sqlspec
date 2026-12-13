@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="pandas">
+  <title>pandas</title>
+  <rect x="16" y="10" width="7" height="16" rx="2" fill="#4F46E5"/>
+  <rect x="16" y="36" width="7" height="18" rx="2" fill="#4F46E5"/>
+  <rect x="16" y="28" width="7" height="6" rx="1.5" fill="#FACC15"/>
+  <rect x="28" y="18" width="7" height="36" rx="2" fill="#6366F1"/>
+  <rect x="41" y="10" width="7" height="18" rx="2" fill="#4F46E5"/>
+  <rect x="41" y="38" width="7" height="16" rx="2" fill="#4F46E5"/>
+  <rect x="41" y="30" width="7" height="6" rx="1.5" fill="#EC4899"/>
+</svg>

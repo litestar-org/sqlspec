@@ -2,12 +2,10 @@
 
 `sqlspec.extensions.events` provides synchronous (`SyncEventChannel`) and asynchronous (`AsyncEventChannel`) pub/sub and competing-consumer event channels backed by your existing database configuration, supporting native PostgreSQL `LISTEN`/`NOTIFY`, durable hybrid `notify_queue` wakeups, Oracle Advanced Queuing (`aq` and `txeventq`), and portable table-backed polling (`poll_queue`) across supported database adapters.
 
-```mermaid
-flowchart LR
-    Pub["Publisher (publish / publish_many)"] --> Channel["Sync / AsyncEventChannel"]
-    Channel --> Backend["Backend (notify / notify_queue / poll_queue / aq)"]
-    Backend --> Consumer["Consumer (iter_events / listen -> ack / nack)"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/adk-events-architecture-light.svg#only-light" alt="SQLSpec Events publisher, channel, backend transport, and consumer acknowledgment flow" loading="lazy" />
+  <img src="../assets/diagrams/adk-events-architecture-dark.svg#only-dark" alt="SQLSpec Events publisher, channel, backend transport, and consumer acknowledgment flow" loading="lazy" />
+</figure>
 
 ## Choosing a Transport Backend
 
@@ -23,27 +21,7 @@ Set `extension_config["events"]["backend"]` according to your delivery and durab
 
 ## Configuring EventsConfig and Publishing Events
 
-Configure the `events` extension on your database config (`EventsConfig`). When `manage_schema=True` and `create_schema=True` (the defaults), `sqlspec upgrade` automatically provisions and reconciles the queue table (`sqlspec_event_queue` by default); for standalone in-memory setups without running CLI migrations, call `await store.reconcile_schema_async(driver)` (or `store.reconcile_schema_sync(driver)`) on the adapter's `*EventQueueStore`. Channel names must be valid SQL identifiers (`^[A-Za-z_][A-Za-z0-9_]*$`, such as `"orders_created"`):
-
-<!-- GENERATED:START config-table:sqlspec.config.EventsConfig -->
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `migrations_path` | `str or Path` | - | Directory containing this extension's migrations, or a `'<dotted.module>:<subdir>'` specification. Overrides the default `sqlspec.extensions.<name>` lookup. Setting this auto-includes the extension in `migration_config["include_extensions"]`. |
-| `manage_schema` | `bool` | `True` | Apply additive target-schema reconciliation. Default: True. |
-| `create_schema` | `bool` | `True` | Create the queue table during managed reconciliation. Default: True. |
-| `backend` | `Literal['notify', 'notify_queue', 'poll_queue', 'aq', 'txeventq']` | - | Backend implementation. PostgreSQL adapters default to 'notify', others to 'poll_queue'. notify: Transient PostgreSQL LISTEN/NOTIFY wakeup; not a durable event ledger; notify_queue: Durable table queue with PostgreSQL LISTEN/NOTIFY wakeups; poll_queue: Durable table queue discovered by polling; aq: Oracle Advanced Queuing; txeventq: Oracle Transactional Event Queues |
-| `queue_table` | `str` | - | Name of the fallback queue table. Defaults to 'sqlspec_event_queue'. |
-| `lease_seconds` | `int` | `30` | Lease duration for claimed events before they can be retried. Defaults to 30 seconds. |
-| `retention_seconds` | `int` | `86400` | Retention window for acknowledged events before cleanup. Defaults to 86400 (24 hours). |
-| `max_attempts` | `int` | `5` | Maximum claims per event before `nack` marks it failed. Defaults to 5. |
-| `retry_backoff_seconds` | `float` | `1.0` | Base delay for exponential redelivery backoff after `nack`. Defaults to 1.0. |
-| `poll_interval` | `float` | `1.0` | Compatibility alias for event_poll_interval. Defaults to 1.0. |
-| `event_poll_interval` | `float` | - | Durable event reconciliation interval in seconds. Takes precedence over poll_interval. |
-| `select_for_update` | `bool` | `False` | Use SELECT FOR UPDATE locking when claiming events. Defaults to False. |
-| `skip_locked` | `bool` | `False` | Use SKIP LOCKED for non-blocking event claims. Defaults to False. |
-| `shard_count` | `int` | `1` | Number of hash shards for queue table and index prefixing (e.g. Cloud Spanner). Defaults to 1. |
-| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Extension migration strategy (`'versioned'` or `'reconcile'`). Default: `'reconcile'`. |
-<!-- GENERATED:END config-table:sqlspec.config.EventsConfig -->
+Configure the `events` extension on your database config (`EventsConfig`). When `manage_schema=True` and `create_schema=True` (the defaults), `sqlspec upgrade` automatically provisions and reconciles the queue table (`sqlspec_event_queue` by default); for standalone in-memory setups without running CLI migrations, call `await store.reconcile_schema_async(driver)` (or `store.reconcile_schema_sync(driver)`) on the adapter's `*EventQueueStore`. Channel names must be valid SQL identifiers (`^[A-Za-z_][A-Za-z0-9_]*$`, such as `"orders_created"`). See the [EventsConfig options](/reference/extensions/events/#configuration-options) for all configuration keys and defaults.
 
 `ack` and `nack` on the table-backed queues apply only to events the same channel instance received and still leases. An `ack` or `nack` for any other event is ignored and returns `False`; the event is redelivered after its lease expires.
 
@@ -129,10 +107,10 @@ When `backend="notify"` (transient PostgreSQL `LISTEN`/`NOTIFY`), reconciliation
 
 | Adapter Family | Built-In Adapters | Reconcile Scope and Boundaries |
 | --- | --- | --- |
-| PostgreSQL | `asyncpg`, `psycopg`, `psqlpy` | No-op when `backend="notify"`; converges `sqlspec_event_queue`, companion polling index, and `fillfactor`/autovacuum storage options for `"poll_queue"` and `"notify_queue"`. |
+| PostgreSQL | `asyncpg`, `psycopg`, `psqlpy`, `pg8000` | No-op when `backend="notify"`; converges `sqlspec_event_queue`, companion polling index, and `fillfactor`/autovacuum storage options for `"poll_queue"` and `"notify_queue"` (`pg8000` uses `"poll_queue"`). |
 | Oracle | `oracledb` | Converges version-detected JSON/BLOB queue tables and companion indexes for `"poll_queue"`, plus native `DBMS_AQADM` JSON queue tables and started queues (`aq_queue` and `aq_channels`) for `"aq"` and `"txeventq"`. |
-| Embedded, OLTP, and Arrow ODBC | `sqlite`, `aiosqlite`, `cockroach_asyncpg`, `cockroach_psycopg`, `aiomysql`, `asyncmy`, `pymysql`, `mysqlconnector`, `duckdb`, `mssql_python`, `pymssql`, `db2`, `sqlanywhere`, `sybase`, `teradata`, `arrow_odbc` (`mssql`, `tsql`, `db2`) | Converges `poll_queue` tables, additive columns, and companion claim/polling indexes. |
-| Cloud Spanner, BigQuery, and Snowflake | `spanner`, `bigquery`, `snowflake` | Converges `poll_queue` tables (`shard_count` prefixing and TTL-compatible indexes on `spanner`; partitioned queue tables and nullable-only additive column repair on `bigquery`; warehouse queue tables without secondary indexes on `snowflake`). |
+| Embedded, OLTP, and Arrow ODBC | `sqlite`, `aiosqlite`, `cockroach_asyncpg`, `cockroach_psycopg`, `aiomysql`, `asyncmy`, `pymysql`, `mysqlconnector`, `duckdb`, `mssql_python`, `pymssql`, `db2`, `pydrda`, `sqlanywhere`, `sybase`, `teradata`, `arrow_odbc` (`mssql`, `tsql`, `db2`) | Converges `poll_queue` tables, additive columns, and companion claim/polling indexes. |
+| Cloud Spanner, BigQuery, Snowflake, and Databricks | `spanner`, `bigquery`, `snowflake`, `databricks` | Converges `poll_queue` tables (`shard_count` prefixing and TTL-compatible indexes on `spanner`; partitioned queue tables and nullable-only additive column repair on `bigquery`; warehouse queue tables without secondary indexes on `snowflake` and `databricks`). |
 | Multi-backend ADBC | `adbc` | Converges `poll_queue` tables and companion indexes across all ADBC backends with a resolved dialect. ADBC over FlightSQL needs an explicit `statement_config` dialect or `gizmosql_backend`. |
 
 ## PostgreSQL ListenerHub and Pooler Routing

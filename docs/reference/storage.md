@@ -16,6 +16,7 @@ from sqlspec.storage import (
     StorageTelemetry,
     SyncStoragePipeline,
     WritableBytesSink,
+    aggregate_storage_telemetry,
     create_storage_bridge_job,
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
@@ -26,9 +27,15 @@ from sqlspec.storage import (
     storage_registry,
     supports_direct_stream_write,
 )
+from sqlspec.storage.backends import (
+    FSSpecBackend,
+    LocalStore,
+    ObStoreBackend,
+    ObjectStoreBase,
+)
 ```
 
-Multi-backend object storage registry supporting built-in backends (`local`, `fsspec`, `obstore`), named custom backends (`register_backend`), class or factory callables (`StorageBackendFactory`), and pre-configured `ObjectStoreProtocol` instance aliases (`register_alias`), plus Apache Arrow / Parquet / JSONL streaming storage pipelines. See [Arrow & Storage](../learn/arrow-and-storage.md) for configuration and usage examples.
+Multi-backend object storage registry supporting built-in backends (`local`, `fsspec`, `obstore`), named custom backends (`register_backend`), class or factory callables (`StorageBackendFactory`), and pre-configured `ObjectStoreProtocol` instance aliases (`register_alias`), plus Apache Arrow / Parquet / JSONL streaming storage pipelines. See [Arrow Analytics](../learn/arrow-analytics.md) and [Storage Pipelines](../learn/storage-pipelines.md) for configuration and usage examples.
 
 ## Storage Registry
 
@@ -106,6 +113,11 @@ Multi-backend object storage registry supporting built-in backends (`local`, `fs
     options:
       heading_level: 4
 
+::: sqlspec.storage.pipeline.aggregate_storage_telemetry
+    options:
+      heading_level: 4
+      separate_signature: false
+
 ::: sqlspec.storage.pipeline.create_storage_bridge_job
     options:
       heading_level: 4
@@ -164,3 +176,25 @@ Multi-backend object storage registry supporting built-in backends (`local`, `fs
       heading_level: 4
       separate_signature: false
       show_docstring_parameters: false
+
+## Storage Backends
+
+::: sqlspec.storage.backends.base.ObjectStoreBase
+    options:
+      heading_level: 4
+      members: false
+
+::: sqlspec.storage.backends.local.LocalStore
+    options:
+      heading_level: 4
+      members: false
+
+::: sqlspec.storage.backends.fsspec.FSSpecBackend
+    options:
+      heading_level: 4
+      members: false
+
+::: sqlspec.storage.backends.obstore.ObStoreBackend
+    options:
+      heading_level: 4
+      members: false

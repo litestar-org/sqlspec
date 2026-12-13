@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="DuckDB">
+  <title>DuckDB</title>
+  <circle cx="32" cy="32" r="24" fill="#FACC15" stroke="#FEF08A" stroke-width="2"/>
+  <circle cx="29" cy="31" r="11" fill="#1E293B"/>
+  <rect x="36" y="28" width="14" height="6" rx="3" fill="#F97316"/>
+  <circle cx="32" cy="28" r="2.2" fill="#FFFFFF"/>
+</svg>

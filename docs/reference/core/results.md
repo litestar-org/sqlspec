@@ -15,7 +15,7 @@ from sqlspec.core import (
 )
 ```
 
-Result containers for row dictionaries, hydrated schema models, scalar values, Apache Arrow tables/batches, statement stacks, and offset/cursor pagination envelopes. See [Querying](../../learn/querying.md) and [Arrow & Storage](../../learn/arrow-and-storage.md).
+Result containers for row dictionaries, hydrated schema models, scalar values, Apache Arrow tables/batches, statement stacks, and offset/cursor pagination envelopes. See [Querying](../../learn/querying.md), [Arrow Analytics](../../learn/arrow-analytics.md), and [Storage Pipelines](../../learn/storage-pipelines.md).
 
 ## Statement Results
 

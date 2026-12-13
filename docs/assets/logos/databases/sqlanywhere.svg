@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="SAP SQL Anywhere">
+  <title>SAP SQL Anywhere</title>
+  <rect x="8" y="12" width="48" height="40" rx="10" fill="#0284C7" stroke="#38BDF8" stroke-width="2"/>
+  <ellipse cx="26" cy="24" rx="10" ry="4" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
+  <path d="M16 24V40C16 42.5 20.5 44 26 44C31.5 44 36 42.5 36 40V24" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="44" cy="36" r="8" fill="#FBBF24"/>
+  <path d="M44 31L47 36L44 41L41 36Z" fill="#0F172A"/>
+</svg>

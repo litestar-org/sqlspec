@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="SQLite">
+  <title>SQLite</title>
+  <rect x="10" y="8" width="44" height="48" rx="10" fill="#0F80CC" stroke="#38BDF8" stroke-width="2.5"/>
+  <path d="M44 14C34 16 24 26 20 44C28 40 38 30 44 14Z" fill="#FFFFFF"/>
+  <path d="M20 44L17 51M25 36L35 24" fill="none" stroke="#BAE6FD" stroke-width="2.5" stroke-linecap="round"/>
+</svg>

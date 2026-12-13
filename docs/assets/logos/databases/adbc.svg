@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ADBC">
+  <title>ADBC</title>
+  <rect x="8" y="10" width="48" height="44" rx="10" fill="#059669" stroke="#34D399" stroke-width="2"/>
+  <path d="M18 26H42M36 20L44 26L36 32" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M46 40H22M28 34L20 40L28 46" fill="none" stroke="#A7F3D0" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

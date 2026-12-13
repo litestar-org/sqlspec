@@ -1,0 +1,117 @@
+<style>
+.sqlspec-widget--pipeline{--sw-bg:#fff;--sw-bg2:#f8fafc;--sw-bg3:#f1f5f9;--sw-bd:#cbd5e1;--sw-bd2:#e2e8f0;--sw-fg:#0f172a;--sw-fg2:#475569;--sw-acc:#1d4ed8;--sw-pbg:#eff6ff;--sw-pbd:#bfdbfe;--sw-pfg:#1d4ed8;border:1px solid var(--sw-bd);border-radius:12px;background:var(--sw-bg);color:var(--sw-fg);overflow:hidden;margin:1.25rem 0;box-shadow:0 4px 18px rgba(15,23,42,.05)}
+html.dark .sqlspec-widget--pipeline,[data-md-color-scheme="slate"] .sqlspec-widget--pipeline{--sw-bg:#0f172a;--sw-bg2:#0b1120;--sw-bg3:#1e293b;--sw-bd:#1e293b;--sw-bd2:#334155;--sw-fg:#f1f5f9;--sw-fg2:#94a3b8;--sw-acc:#2563eb;--sw-pbg:rgba(59,130,246,.16);--sw-pbd:rgba(96,165,250,.36);--sw-pfg:#93c5fd;box-shadow:0 8px 24px rgba(2,6,23,.45)}
+.sqlspec-widget--pipeline .swp-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem;padding:.75rem 1rem;background:var(--sw-bg2);border-bottom:1px solid var(--sw-bd2)}
+.sqlspec-widget--pipeline .sqlspec-widget__title{font-size:.88rem;font-weight:700}
+.sqlspec-widget--pipeline .swp-sub{font-size:.74rem;color:var(--sw-fg2)}
+.sqlspec-widget--pipeline .swp-ct{display:flex;flex-wrap:wrap;gap:.85rem;align-items:flex-end;padding:.75rem 1rem;border-bottom:1px solid var(--sw-bd2);background:var(--sw-bg)}
+.sqlspec-widget--pipeline .swp-grp{display:flex;flex-direction:column;gap:.3rem}
+.sqlspec-widget--pipeline .swp-lbl{font-size:.69rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--sw-fg2)}
+.sqlspec-widget--pipeline .swp-seg{display:inline-flex;flex-wrap:wrap;gap:.32rem}
+.sqlspec-widget--pipeline .swp-btn{border:1px solid var(--sw-bd);background:var(--sw-bg2);color:var(--sw-fg);border-radius:6px;padding:.3rem .6rem;font-size:.75rem;font-weight:500;cursor:pointer;font-family:var(--md-code-font-family,monospace)}
+.sqlspec-widget--pipeline .swp-btn[aria-pressed="true"]{background:var(--sw-acc);border-color:var(--sw-acc);color:#fff;font-weight:600}
+.sqlspec-widget--pipeline .swp-sel{border:1px solid var(--sw-bd);background:var(--sw-bg);color:var(--sw-fg);border-radius:6px;padding:.32rem .58rem;font-size:.77rem;font-weight:500}
+.sqlspec-widget--pipeline .swp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;padding:.85rem 1rem}
+.sqlspec-widget--pipeline .swp-st{border:1px solid var(--sw-bd2);border-radius:8px;background:var(--sw-bg2);padding:.68rem .78rem;display:flex;flex-direction:column;gap:.42rem;min-width:0}
+.sqlspec-widget--pipeline .swp-sh{display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap}
+.sqlspec-widget--pipeline .swp-st-t{font-size:.77rem;font-weight:700}
+.sqlspec-widget--pipeline .swp-pill{font-size:.67rem;font-weight:600;padding:.1rem .45rem;border-radius:999px;background:var(--sw-pbg);color:var(--sw-pfg);border:1px solid var(--sw-pbd);font-family:var(--md-code-font-family,monospace)}
+.sqlspec-widget--pipeline .swp-code{margin:0;padding:.52rem .62rem;border-radius:6px;border:1px solid var(--sw-bd2);background:var(--sw-bg);color:var(--sw-fg);font-family:var(--md-code-font-family,monospace);font-size:.73rem;line-height:1.42;white-space:pre-wrap;word-break:break-word}
+.sqlspec-widget--pipeline .swp-note{font-size:.72rem;color:var(--sw-fg2);line-height:1.38}
+.sqlspec-widget--pipeline .swp-toks{display:flex;flex-wrap:wrap;gap:.28rem}
+.sqlspec-widget--pipeline .swp-tok{font-family:var(--md-code-font-family,monospace);font-size:.69rem;padding:.1rem .4rem;border-radius:4px;background:var(--sw-bg3);border:1px solid var(--sw-bd)}
+@media (max-width:720px){.sqlspec-widget--pipeline .swp-grid{grid-template-columns:1fr}}
+</style>
+
+<section class="sqlspec-widget sqlspec-widget--pipeline" id="sqlspec-parameter-pipeline-explorer" aria-label="Parameter compilation pipeline explorer">
+<div class="swp-hd"><div><div class="sqlspec-widget__title">SQL Compilation &amp; Parameter Pipeline Explorer</div><div class="swp-sub">Trace SQLProcessor._compile_statement from raw placeholders to adapter wire SQL</div></div></div>
+<div class="swp-ct">
+<div class="swp-grp"><span class="swp-lbl">Input Style</span><div class="swp-seg" role="group" aria-label="Input parameter style"><button type="button" class="swp-btn" data-input-style="named" aria-pressed="true">:named</button><button type="button" class="swp-btn" data-input-style="qmark" aria-pressed="false">?</button><button type="button" class="swp-btn" data-input-style="dollar" aria-pressed="false">$1</button><button type="button" class="swp-btn" data-input-style="pyformat" aria-pressed="false">%s</button></div></div>
+<div class="swp-grp"><span class="swp-lbl">StatementFilter</span><div class="swp-seg" role="group" aria-label="Statement filter"><button type="button" class="swp-btn" data-filter="none" aria-pressed="true">None</button><button type="button" class="swp-btn" data-filter="limit" aria-pressed="false">LimitOffsetFilter(10, 20)</button><button type="button" class="swp-btn" data-filter="search" aria-pressed="false">SearchFilter("name", "ada")</button></div></div>
+<div class="swp-grp"><label class="swp-lbl" for="sqlspec-pipeline-adapter">Target Adapter</label><select id="sqlspec-pipeline-adapter" class="swp-sel" data-adapter><option value="asyncpg">asyncpg (PostgreSQL)</option><option value="psycopg">psycopg (PostgreSQL)</option><option value="sqlite">sqlite (SQLite)</option><option value="oracledb">oracledb (Oracle)</option><option value="mysql">mysql (MySQL)</option><option value="bigquery">bigquery (BigQuery)</option><option value="spanner">spanner (Cloud Spanner)</option><option value="mssql">mssql (SQL Server)</option></select></div>
+</div>
+<div class="swp-grid" data-stages aria-live="polite"></div>
+</section>
+
+<script>
+(() => {
+const root = document.getElementById("sqlspec-parameter-pipeline-explorer");
+if (!root || root.dataset.initialized === "1") return;
+root.dataset.initialized = "1";
+const BASE = "SELECT id, name, status FROM users WHERE ";
+const INPUTS = {
+  named: { pred: [":name", ":status"], payload: '{"name": "Ada", "status": "active"}', style: "NAMED_COLON", names: ["name", "status"] },
+  qmark: { pred: ["?", "?"], payload: '("Ada", "active")', style: "QMARK", names: ["param_0", "param_1"] },
+  dollar: { pred: ["$1", "$2"], payload: '("Ada", "active")', style: "NUMERIC", names: ["param_0", "param_1"] },
+  pyformat: { pred: ["%s", "%s"], payload: '("Ada", "active")', style: "POSITIONAL_PYFORMAT", names: ["param_0", "param_1"] }
+};
+const ADAPTERS = {
+  asyncpg: { dialect: "postgres", wire: "NUMERIC ($1)", p: { named: [":name", ":status"], qmark: ["$1", "$2"], dollar: ["$1", "$2"], pyformat: ["$1", "$2"] } },
+  psycopg: { dialect: "postgres", wire: "PYFORMAT (%s / %(name)s)", p: { named: [":name", ":status"], qmark: ["$1", "$2"], dollar: ["$1", "$2"], pyformat: ["$1", "$2"] } },
+  sqlite: { dialect: "sqlite", wire: "QMARK / NAMED_COLON", p: { named: [":name", ":status"], qmark: ["?", "?"], dollar: ["?", "?"], pyformat: ["?", "?"] } },
+  oracledb: { dialect: "oracle", wire: "NAMED_COLON (:name / :param_0)", p: { named: [":name", ":status"], qmark: [":param_0", ":param_1"], dollar: [":param_0", ":param_1"], pyformat: [":param_0", ":param_1"] } },
+  mysql: { dialect: "mysql", wire: "POSITIONAL_PYFORMAT (%s)", p: { named: ["?", "?"], qmark: ["?", "?"], dollar: ["?", "?"], pyformat: ["?", "?"] } },
+  bigquery: { dialect: "bigquery", wire: "NAMED_AT (@name)", p: { named: ["@name", "@status"], qmark: ["@param_0", "@param_1"], dollar: ["@param_0", "@param_1"], pyformat: ["@param_0", "@param_1"] } },
+  spanner: { dialect: "spanner", wire: "NAMED_AT (@name)", p: { named: ["@name", "@status"], qmark: ["@param_0", "@param_1"], dollar: ["@param_0", "@param_1"], pyformat: ["@param_0", "@param_1"] } },
+  mssql: { dialect: "tsql", wire: "QMARK (?)", p: { named: ["?", "?"], qmark: ["?", "?"], dollar: ["?", "?"], pyformat: ["?", "?"] } }
+};
+const state = { style: "named", filter: "none", adapter: "asyncpg" };
+const grid = root.querySelector("[data-stages]");
+const sBtns = Array.from(root.querySelectorAll("[data-input-style]"));
+const fBtns = Array.from(root.querySelectorAll("[data-filter]"));
+const aSel = root.querySelector("[data-adapter]");
+const el = (t, c, x) => { const n = document.createElement(t); if (c) n.className = c; if (x !== undefined) n.textContent = x; return n; };
+const where = (a, b) => "name = " + a + " AND status = " + b;
+const stage3 = (adp, p0, p1, flt, st) => {
+  const w = where(p0, p1);
+  if (flt === "none") return BASE + w;
+  if (flt === "search") {
+    const s = adp === "asyncpg" ? "$3" : (adp === "bigquery" || adp === "spanner") ? "@name_search" : (adp === "mysql" || adp === "mssql" || (adp === "sqlite" && st !== "named")) ? "?" : ":name_search";
+    return BASE + "(" + w + ") AND name LIKE " + s;
+  }
+  if (adp === "oracledb") return BASE + w + " OFFSET :offset ROWS FETCH FIRST :limit ROWS ONLY";
+  if (adp === "mssql") return BASE + w + " ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH FIRST ? ROWS ONLY";
+  if (adp === "asyncpg") return BASE + w + " LIMIT $3 OFFSET $4";
+  if (adp === "bigquery" || adp === "spanner") return BASE + w + " LIMIT @limit OFFSET @offset";
+  if (adp === "mysql" || (adp === "sqlite" && st !== "named")) return BASE + w + " LIMIT ? OFFSET ?";
+  return BASE + w + " LIMIT :limit OFFSET :offset";
+};
+const stage4 = (adp, st, flt) => {
+  const named = st === "named", k0 = named ? "name" : "param_0", k1 = named ? "status" : "param_1";
+  const d = (e) => "{'" + k0 + "': 'Ada', '" + k1 + "': 'active'" + (e || "") + "}";
+  const u = (e) => "('Ada', 'active'" + (e || "") + ")";
+  const fmt = (p0, p1, lim, srch, m) => flt === "none" ? { sql: BASE + where(p0, p1), args: m.none } : flt === "limit" ? { sql: BASE + where(p0, p1) + " " + lim, args: m.limit } : { sql: BASE + "(" + where(p0, p1) + ") AND name LIKE " + srch, args: m.search };
+  if (adp === "asyncpg") return fmt("$1", "$2", "LIMIT $3 OFFSET $4", "$3", { none: u(), limit: u(", 10, 20"), search: u(", '%ada%'") });
+  if (adp === "mysql") return fmt("%s", "%s", "LIMIT %s OFFSET %s", "%s", { none: u(), limit: u(", 10, 20"), search: u(", '%ada%'") });
+  if (adp === "mssql") return fmt("?", "?", "ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH FIRST ? ROWS ONLY", "?", { none: u(), limit: u(", 20, 10"), search: u(", '%ada%'") });
+  if (adp === "psycopg") return named && flt !== "none" ? fmt("%(name)s", "%(status)s", "LIMIT %(limit)s OFFSET %(offset)s", "%(name_search)s", { limit: d(", 'limit': 10, 'offset': 20"), search: d(", 'name_search': '%ada%'") }) : fmt("%s", "%s", "LIMIT %s OFFSET %s", "%s", { none: u(), limit: u(", 10, 20"), search: u(", '%ada%'") });
+  if (adp === "sqlite") return named ? fmt(":name", ":status", "LIMIT :limit OFFSET :offset", ":name_search", { none: d(), limit: d(", 'limit': 10, 'offset': 20"), search: d(", 'name_search': '%ada%'") }) : fmt("?", "?", "LIMIT ? OFFSET ?", "?", { none: u(), limit: u(", 10, 20"), search: u(", '%ada%'") });
+  if (adp === "oracledb") return fmt(":" + k0, ":" + k1, "OFFSET :offset ROWS FETCH FIRST :limit ROWS ONLY", ":name_search", { none: d(), limit: d(", 'offset': 20, 'limit': 10"), search: d(", 'name_search': '%ada%'") });
+  return fmt("@" + k0, "@" + k1, "LIMIT @limit OFFSET @offset", "@name_search", { none: d(), limit: d(", 'limit': 10, 'offset': 20"), search: d(", 'name_search': '%ada%'") });
+};
+const card = (title, badge, code, note, toks) => {
+  const c = el("div", "swp-st"), h = el("div", "swp-sh");
+  h.append(el("span", "swp-st-t", title), el("span", "swp-pill", badge));
+  c.append(h, el("pre", "swp-code", code));
+  if (toks) { const r = el("div", "swp-toks"); toks.forEach((t) => r.appendChild(el("span", "swp-tok", t))); c.appendChild(r); }
+  c.appendChild(el("div", "swp-note", note));
+  return c;
+};
+const render = () => {
+  const inp = INPUTS[state.style], cfg = ADAPTERS[state.adapter], [p0, p1] = cfg.p[state.style];
+  const s1Sql = BASE + where(inp.pred[0], inp.pred[1]), s2Sql = BASE + where(p0, p1);
+  const s3Sql = stage3(state.adapter, p0, p1, state.filter, state.style), s4 = stage4(state.adapter, state.style, state.filter);
+  const toks = inp.pred.map((t, i) => t + " [" + inp.style + " #" + i + " -> " + inp.names[i] + "]");
+  grid.replaceChildren(
+    card("Stage 1 — Parse Parameters", "ParameterValidator.extract_parameters", "SQL: " + s1Sql + "\nParams: " + inp.payload, "Scanner skips 'string literals', -- comments, and ::casts.", toks),
+    card("Stage 2 — SQLGlot-Compatible SQL", s2Sql !== s1Sql ? "Converted for parser" : "Already parser-safe", s2Sql, s2Sql !== s1Sql ? "_normalize_sql_for_parsing rewrites unsafe placeholders (avoiding %s modulo collisions) before AST parsing." : "Placeholders already parse cleanly in SQLGlot " + cfg.dialect + " dialect."),
+    card("Stage 3 — SQLGlot Normalize & Filter", "dialect=" + cfg.dialect, s3Sql, state.filter === "none" ? "sqlglot.parse_one parses identifiers without AST filter rewrites." : state.filter === "limit" ? "LimitOffsetFilter rewrites pagination per dialect (Oracle FETCH FIRST, MSSQL ORDER BY (SELECT NULL) OFFSET/FETCH)." : "SearchFilter wraps existing WHERE predicate in parentheses and appends AND name LIKE ..."),
+    card("Stage 4 — Wire SQL & Bound Args", cfg.wire, "Wire SQL: " + s4.sql + "\nBound Args: " + s4.args, state.adapter === "mssql" && state.filter === "limit" ? "SQLServer AST transformer binds offset (20) before limit (10) for OFFSET ? ROWS FETCH FIRST ? ROWS ONLY." : "Final SQLProcessor.compile output passed straight to the driver cursor.")
+  );
+};
+sBtns.forEach((b) => b.addEventListener("click", () => { state.style = b.dataset.inputStyle; sBtns.forEach((x) => x.setAttribute("aria-pressed", String(x === b))); render(); }));
+fBtns.forEach((b) => b.addEventListener("click", () => { state.filter = b.dataset.filter; fBtns.forEach((x) => x.setAttribute("aria-pressed", String(x === b))); render(); }));
+aSel.addEventListener("change", () => { state.adapter = aSel.value; render(); });
+render();
+})();
+</script>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Litestar">
+  <title>Litestar</title>
+  <path d="M32 4L56 14V34C56 47.5 45.8 56.8 32 60C18.2 56.8 8 47.5 8 34V14L32 4Z" fill="#202235" stroke="#EDB641" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M32 14L36.5 27.5L50 32L36.5 36.5L32 50L27.5 36.5L14 32L27.5 27.5Z" fill="#EDB641"/>
+  <circle cx="32" cy="32" r="4" fill="#202235"/>
+</svg>

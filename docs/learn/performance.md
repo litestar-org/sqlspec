@@ -15,13 +15,10 @@ On the first execution of a SQL string, SQLSpec parses it with SQLGlot, compiles
 
 Always open sessions with `config.provide_session()` or `spec.provide_session(config)` rather than instantiating `*Driver(connection=...)` directly; direct driver construction allocates an unshared cache per call.
 
-```mermaid
-flowchart LR
-    First["1st Execution: SQL String"] --> Parse["SQLGlot Parse + Dialect Compile"]
-    Parse --> Holder["Config StatementCacheHolder"]
-    Next["Subsequent Sessions: Same SQL"] --> Holder
-    Holder --> Fast["Direct Cursor / Wire Fast Path"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/cache-fast-path-light.svg#only-light" alt="Statement and parameter cache miss compilation path versus cache hit fast path" loading="lazy" />
+  <img src="../assets/diagrams/cache-fast-path-dark.svg#only-dark" alt="Statement and parameter cache miss compilation path versus cache hit fast path" loading="lazy" />
+</figure>
 
 ### Writing Cache-Friendly Call Shapes
 
@@ -87,13 +84,11 @@ clear_all_caches()
 
 ## Pre-Compiled MyPyC Wheels and SQLGlot C Extension
 
-SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dialects`, `migrations`, `data_dictionary`, `storage`, `service`, `observability`, `utils`, `extensions`, and each database adapter) to native C extensions with `mypyc`.
+SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dialects`, `migrations`, `data_dictionary`, `storage`, `service`, `observability`, `utils`, `extensions`, and each database adapter) to native C extensions with `mypyc`:
 
-Compatible precompiled wheels provide SQLSpec's native modules and automatically
-declare `librt>=0.17.0` as a runtime dependency, while pure-Python wheels omit
-it. The optional `mypyc` extra installs `sqlglot[c]` and `librt`; it does not
-compile SQLSpec itself. The `performance` extra installs `msgspec` and `librt`
-runtime helpers. Combine them when your deployment needs both:
+- **Precompiled wheels**: Include SQLSpec's native modules and declare `librt>=0.17.0` automatically (pure-Python wheels omit it).
+- **`mypyc` extra**: Installs `sqlglot[c]` and `librt` without compiling SQLSpec itself.
+- **`performance` extra**: Installs `msgspec` and `librt` runtime helpers; combine both extras when your deployment needs both:
 
 === "uv"
 
@@ -121,7 +116,10 @@ runtime helpers. Combine them when your deployment needs both:
 
 ## Fast Typed Hydration with msgspec.Struct
 
-When mapping rows into Python objects on latency-critical hot paths, `msgspec.Struct(..., frozen=True, gc=False)` avoids per-row Pydantic validator overhead and omits CPython's `PyGC_Head` cyclic garbage-collection tracking header. Direct tuple-row hydration also applies to flat Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas, with `msgspec.Struct(..., frozen=True, gc=False)` offering the lowest per-row overhead:
+On latency-critical hot paths, `msgspec.Struct(..., frozen=True, gc=False)` delivers the lowest per-row overhead:
+
+- Avoids per-row Pydantic validator overhead and omits CPython's `PyGC_Head` cyclic garbage-collection header.
+- Flat Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas also benefit from direct tuple-row hydration.
 
 ```python
 import msgspec
@@ -138,7 +136,8 @@ For serialization on hot HTTP or queue paths, pair `msgspec.Struct` with SQLSpec
 ## Batched Writes and Arrow Thresholds
 
 - **Prefer `execute_many` or `select_to_arrow` over row loops**: Single-pass parameter preparation in `execute_many` avoids repeated per-row compilation.
-- **DuckDB small results and container memory**: DuckDB result sets expected to return fewer than 64 rows, and columns with types that do not round-trip through Arrow, materialize with `fetchall()` to skip Arrow conversion overhead; larger scans stream through Arrow. In containers, `DuckDBConfig` reads cgroup v1/v2 memory limits so the default `memory_limit` is capped at a fraction (`0.8` by default) of the container quota rather than host RAM.
+- **DuckDB small-result threshold**: Queries expected to return fewer than `64` rows—or columns whose types do not round-trip through Arrow—use `fetchall()` to skip Arrow conversion; larger scans stream through Arrow.
+- **DuckDB container memory limits**: In containers, `DuckDBConfig` reads cgroup v1/v2 memory limits and caps `memory_limit` at a fraction (`0.8` by default) of the container quota instead of host RAM.
 - **Large Analytical Exports and Streaming Coercion**: Use `session.select_to_arrow(..., return_format="batches")`, `pipeline.read_arrow_batches(...)`, or `session.select_stream(..., chunk_size=1000)` to bound resident memory on multi-million-row reads and bulk loads.
 
 ## Summary Checklist

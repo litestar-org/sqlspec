@@ -2,13 +2,10 @@
 
 Every SQLSpec driver exposes a uniform set of query methods on `session` (sync) and `await session` (async) so you can express row cardinality intent directly at the call site without unpacking raw DB-API cursors.
 
-```mermaid
-flowchart LR
-    Input["SQL String / SQL(...) / Loader / Builder"] --> Compile["Compile & Statement Cache"]
-    Compile --> Execute["Adapter Wire Execution"]
-    Execute --> Result["SQLResult / ArrowResult"]
-    Result --> Output["dict / msgspec / Pydantic / Arrow"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/execution-architecture-light.svg#only-light" alt="SQLSpec execution pipeline from SQL string, builder, or .sql file through compilation and driver execution to SQLResult or ArrowResult" loading="lazy" />
+  <img src="../assets/diagrams/execution-architecture-dark.svg#only-dark" alt="SQLSpec execution pipeline from SQL string, builder, or .sql file through compilation and driver execution to SQLResult or ArrowResult" loading="lazy" />
+</figure>
 
 ## Unified Query Authoring and Execution Mental Model
 
@@ -94,17 +91,18 @@ with spec.provide_session(config) as session:
 
 ## Batched Writes, Scalars, and Window-Count Pagination
 
-Use `execute_many` for multi-row inserts or updates, `select_value` / `select_value_or_none` for scalar aggregates or lookups, and `select_with_total` (or `fetch_with_total`) when pairing a paginated query with a total row count. Pass `count_with_window=True` to compute the total count inside a single query via `COUNT(*) OVER()` instead of executing a separate `SELECT COUNT(*)` round-trip:
+Use `execute_many` for multi-row DML, `select_value` / `select_value_or_none` for scalar aggregates, and `select_with_total` (or `fetch_with_total`) for paginated queries paired with a total row count:
 
 ```{ .python title="docs/examples/querying/batch_operations.py" }
 --8<-- "docs/examples/querying/batch_operations.py:example"
 ```
 
-Use `count_with_window=True` when the current page typically returns at least one row and avoiding a second database round-trip matters; leave the default `count_with_window=False` when paginating past the end of the result set still needs an exact non-zero total.
+- Pass `count_with_window=True` to compute the total via `COUNT(*) OVER()` in one query when pages usually contain at least one row and eliminating a second round-trip matters.
+- Keep the default `count_with_window=False` when paginating past the end of the result set still needs an accurate non-zero total.
 
 ## Multi-Step Execution with StatementStack
 
-When you want to group ordered DDL, batched DML, and `SELECT` operations into a single logical sequence—taking advantage of native driver pipelining where supported (such as PostgreSQL `asyncpg` or Oracle 23ai/26ai)—compose a `StatementStack` and pass it to `session.execute_stack(stack)`:
+Compose a `StatementStack` and pass it to `session.execute_stack(stack)` to group ordered DDL, batched DML, and `SELECT` operations into one sequence, leveraging native driver pipelining where supported (such as PostgreSQL `asyncpg` and Oracle 23ai/26ai):
 
 ```{ .python title="docs/examples/querying/statement_stack.py" }
 --8<-- "docs/examples/querying/statement_stack.py:example"
@@ -127,9 +125,9 @@ async with session.select_stream(query, chunk_size=500) as stream:
         await process_row(row)
 ```
 
-A stream belongs to its session, so finish iterating before the session block ends. When the session closes, any stream still open is closed, and iterating it afterwards raises `ImproperConfigurationError`.
+A stream is bound to its session, so finish iterating before the session closes. Closing the session closes any open stream, and subsequent iteration raises `ImproperConfigurationError`.
 
-For columnar analytics or Parquet export over large result sets, prefer `session.select_to_arrow(...)` (covered in [Arrow and Storage](arrow-and-storage.md)).
+For columnar analytics or Parquet export over large result sets, use `session.select_to_arrow(...)` (covered in [Arrow Analytics](arrow-analytics.md) and [Storage Pipelines](storage-pipelines.md)).
 
 ## Recap
 

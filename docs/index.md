@@ -64,35 +64,174 @@ Register an adapter configuration on `SQLSpec`, open a managed session, execute 
 
 Run live SQLite queries directly in your browser in the [Interactive Playground](playground.md).
 
+## Works With
+
+=== "Databases"
+
+    <div class="sqlspec-logo-grid">
+      <a class="sqlspec-logo-card" href="databases/postgres/">
+        <img src="assets/logos/databases/postgresql.svg" alt="PostgreSQL" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">PostgreSQL</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/cockroachdb/">
+        <img src="assets/logos/databases/cockroachdb.svg" alt="CockroachDB" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">CockroachDB</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/sqlite/">
+        <img src="assets/logos/databases/sqlite.svg" alt="SQLite" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">SQLite</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/mysql/">
+        <img src="assets/logos/databases/mysql.svg" alt="MySQL" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">MySQL</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/mysql/">
+        <img src="assets/logos/databases/mariadb.svg" alt="MariaDB" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">MariaDB</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/oracledb/">
+        <img src="assets/logos/databases/oracle.svg" alt="Oracle" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Oracle</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/mssql/">
+        <img src="assets/logos/databases/mssql.svg" alt="SQL Server" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">SQL Server</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/sybase/">
+        <img src="assets/logos/databases/sybase.svg" alt="Sybase ASE" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Sybase ASE</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/sqlanywhere/">
+        <img src="assets/logos/databases/sqlanywhere.svg" alt="SQL Anywhere" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">SQL Anywhere</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/teradata/">
+        <img src="assets/logos/databases/teradata.svg" alt="Teradata Vantage" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Teradata</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/db2/">
+        <img src="assets/logos/databases/db2.svg" alt="IBM Db2" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">IBM Db2</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/duckdb/">
+        <img src="assets/logos/databases/duckdb.svg" alt="DuckDB" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">DuckDB</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/snowflake/">
+        <img src="assets/logos/databases/snowflake.svg" alt="Snowflake" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Snowflake</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/databricks/">
+        <img src="assets/logos/databases/databricks.svg" alt="Databricks" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Databricks</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/bigquery/">
+        <img src="assets/logos/databases/bigquery.svg" alt="BigQuery" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">BigQuery</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/spanner/">
+        <img src="assets/logos/databases/spanner.svg" alt="Cloud Spanner" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Cloud Spanner</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/adbc/">
+        <img src="assets/logos/databases/adbc.svg" alt="ADBC" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">ADBC</span>
+      </a>
+      <a class="sqlspec-logo-card" href="databases/arrow-odbc/">
+        <img src="assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Arrow ODBC</span>
+      </a>
+    </div>
+
+=== "Frameworks & AI"
+
+    <div class="sqlspec-logo-grid">
+      <a class="sqlspec-logo-card" href="integrations/litestar/">
+        <img src="assets/logos/frameworks/litestar.svg" alt="Litestar" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Litestar</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/fastapi/">
+        <img src="assets/logos/frameworks/fastapi.svg" alt="FastAPI" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">FastAPI</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/starlette/">
+        <img src="assets/logos/frameworks/starlette-dark.svg#only-light" alt="Starlette" width="36" height="36" loading="lazy" />
+        <img src="assets/logos/frameworks/starlette-light.svg#only-dark" alt="Starlette" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Starlette</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/flask/">
+        <img src="assets/logos/frameworks/flask.svg" alt="Flask" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Flask</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/sanic/">
+        <img src="assets/logos/frameworks/sanic.svg" alt="Sanic" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Sanic</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/dishka/">
+        <img src="assets/logos/frameworks/dishka.svg" alt="Dishka" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Dishka</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/adk/">
+        <img src="assets/logos/frameworks/google-adk.svg" alt="Google ADK" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Google ADK</span>
+      </a>
+      <a class="sqlspec-logo-card" href="integrations/events/">
+        <img src="assets/logos/frameworks/events.svg" alt="Events" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Events</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/observability/">
+        <img src="assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">OpenTelemetry</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/observability/">
+        <img src="assets/logos/observability/prometheus.svg" alt="Prometheus" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Prometheus</span>
+      </a>
+    </div>
+
+=== "Analytics & Storage"
+
+    <div class="sqlspec-logo-grid">
+      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
+        <img src="assets/logos/storage/apache-arrow.svg" alt="Apache Arrow" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Apache Arrow</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
+        <img src="assets/logos/storage/polars.svg" alt="Polars" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Polars</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
+        <img src="assets/logos/storage/pandas.svg" alt="pandas" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">pandas</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
+        <img src="assets/logos/storage/parquet.svg" alt="Parquet" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Parquet</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
+        <img src="assets/logos/storage/obstore.svg" alt="Obstore" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">Obstore</span>
+      </a>
+      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
+        <img src="assets/logos/storage/fsspec.svg" alt="fsspec" width="36" height="36" loading="lazy" />
+        <span class="sqlspec-logo-card__label">fsspec</span>
+      </a>
+    </div>
+
 ## Explore SQLSpec
 
 | Section | What You Will Find |
 | --- | --- |
-| **[Learn](learn/index.md)** | Progressive SQLite-first tutorials covering configuration, querying, parameters, typed schema mapping, transactions, `.sql` files, query builders, filtering, migrations, Arrow pipelines, observability, testing, and production recipes. |
-| **[Databases](/databases/)** | Central Capability Matrix plus concise setup, connection pool, type coercion, and dialect guides for PostgreSQL, CockroachDB, SQLite, MySQL, MariaDB, Oracle, SQL Server, Sybase ASE, SAP SQL Anywhere, Teradata Vantage, IBM Db2, DuckDB, BigQuery, Snowflake, Spanner, ADBC, and Arrow ODBC. |
-| **[Integrations](/integrations/)** | Unified plugin, dependency injection, session store, event queue, and agent memory guides for Litestar, Google ADK, Events, FastAPI, Starlette, Flask, Sanic, and Dishka. |
+| **[Learn](learn/index.md)** | Progressive SQLite-first tutorials covering configuration, [Parameter Compilation](learn/parameters.md), typed schema mapping, transactions, `.sql` files, query builders, migrations, Arrow pipelines, observability, and production recipes. |
+| **[Database Explorer](databases/index.md)** | Interactive capability explorer across all 27 adapters plus setup, connection pool, type coercion, and dialect guides for PostgreSQL, CockroachDB, SQLite, MySQL, MariaDB, Oracle, SQL Server, Sybase ASE, SAP SQL Anywhere, Teradata Vantage, IBM Db2, DuckDB, Snowflake, Databricks, BigQuery, Cloud Spanner, ADBC, and Arrow ODBC. |
+| **[Integrations](integrations/index.md)** | First-party plugins, dependency injection, session stores, event queues, and agent memory for Litestar, Google ADK, Events, FastAPI, Starlette, Flask, Sanic, and Dishka. |
 | **[Playground](playground.md)** | Zero-install WebAssembly (Pyodide) SQLite environment running `SQLSpec` directly in your browser tab. |
-| **[Reference](/reference/)** | Focused API reference pages for `SQLSpec`, configurations, drivers, statements, builders, migrations, storage, data dictionaries, extensions, CLI commands, and adapter classes. |
-| **[Project](contributing/index.md)** | Contribution guidelines, local test setup, adapter authoring guide, release history, and changelog. |
-
-## Core Capabilities
-
-| Capability | Summary |
-| --- | --- |
-| **SQL-First Execution** | Execute raw SQL strings, load named queries from `.sql` files with `SQLFileLoader`, or compose statements programmatically with `sql.select`, `sql.insert`, `sql.update`, `sql.delete`, and `sql.merge`. |
-| **Unified Sync and Async Drivers** | Consistent `execute`, `select`, `select_one`, `select_one_or_none`, `select_value`, `execute_many`, `select_stream`, and transaction APIs across synchronous and `asyncio` adapters. |
-| **Typed Row Mapping** | Decode rows directly into `msgspec.Struct`, `TypedDict`, `pydantic.BaseModel`, standard library `dataclasses`, or `attrs` models via `schema_type=...`. |
-| **Parameter Translation and Caching** | Bind `:named` or positional parameters uniformly while SQLSpec compiles dialect placeholders (`$1`, `%s`, `?`, `:1`, `@name`) and caches compiled AST plans across sessions. |
-| **Apache Arrow and Storage Pipelines** | Stream results into `pyarrow.Table`, `RecordBatchReader`, `polars`, or `pandas` via `select_to_arrow`, and read or write Parquet and JSONL across local paths, `obstore`, and `fsspec`. |
-| **Observability and Migrations** | Emit OpenTelemetry spans, Prometheus metrics, wire-level `sqlcommenter` trace tags, structured cloud logs, and manage sequential SQL or Python schema migrations from the CLI. |
+| **[Reference](reference/index.md)** | API reference for `SQLSpec`, configurations, drivers, statements, builders, migrations, storage, data dictionaries, extensions, and CLI commands. |
+| **[Project](contributing/index.md)** | Contribution guidelines, local test setup, adapter authoring guide, and release history. |
 
 ## Architecture Overview
 
-```mermaid
-flowchart LR
-    SQL["Raw SQL / SQLFileLoader / Query Builder"] --> Compiler["SQL Statement & Parameter Compiler"]
-    Compiler --> Cache["Per-Config Statement & AST Cache"]
-    Cache --> Driver["Sync or Async Adapter Driver"]
-    Driver --> DB[("PostgreSQL / SQLite / MySQL / Oracle / DuckDB / Snowflake / Spanner / BigQuery")]
-    Driver --> Output["dict / msgspec / Pydantic / Apache Arrow"]
-```
+<figure class="sqlspec-diagram">
+  <img src="assets/diagrams/execution-architecture-light.svg#only-light" alt="SQLSpec execution architecture" loading="lazy" />
+  <img src="assets/diagrams/execution-architecture-dark.svg#only-dark" alt="SQLSpec execution architecture" loading="lazy" />
+</figure>

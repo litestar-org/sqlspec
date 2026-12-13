@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="SAP ASE (Sybase)">
+  <title>SAP ASE (Sybase)</title>
+  <polygon points="8,14 56,14 38,50 8,50" fill="#008FD3" stroke="#38BDF8" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M15 26H35M15 34H30M15 42H26" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/>
+</svg>

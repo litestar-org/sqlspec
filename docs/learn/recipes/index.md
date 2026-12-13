@@ -8,24 +8,21 @@ Production services combine SQLSpec's session primitives, filters, storage pipel
 | --- | --- | --- |
 | [Service Layer](service-layer.md) | Encapsulate domain reads, existence checks, pagination, and atomic write transactions without leaking raw session lifecycles into route handlers or CLI callers. | `SQLSpecSyncService`, `SQLSpecAsyncService`, `begin_transaction`, `get_one`, `exists`, `paginate` |
 | [Read Replicas](read-replicas.md) | Scale reads across replica pools or bounded follower snapshots. | `replicas`, `provide_replica_session`, `RoutingContext`, `ReplicaGroup` |
-| [Multi-Tenancy](multi-tenancy.md) | Isolate tenant data across dedicated databases (`bind_key`), per-tenant schemas (`search_path` / `current_schema`), or row-level predicates (`tenant_id`). | `TenantContext`, `tenant_strategy`, `bind_key`, database policies |
+| [Multi-Tenancy](multi-tenancy.md) | Isolate tenant data across databases, schemas, or RLS rows using [Framework Guides](multi-tenancy-frameworks.md) and [Operations](multi-tenancy-operations.md). | `TenantContext`, `tenant_strategy`, `bind_key`, database policies |
 | [Health Checks](health-checks.md) | Expose bounded-timeout Kubernetes liveness and readiness probes without exhausting connection pools or polluting application telemetry. | `provide_session`, `select_value`, `asyncio.timeout`, `SamplingConfig` |
 | [ETL and Bulk Ingest](etl-and-bulk-ingest.md) | Move analytical or operational datasets between databases and Parquet/Arrow object storage without exhausting worker memory. | `select_stream`, `execute_many`, `select_to_arrow`, `select_to_storage`, `load_from_arrow`, `load_from_records`, `load_from_storage`, `without_indexes` |
 
 ## Choosing When to Introduce a Pattern
 
-### Start Direct, Add Structure Where Needed
+For small microservices, background scripts, or single-query HTTP routes, injecting a driver session (`session: AsyncpgDriver` or `with config.provide_session() as session:`) keeps call stacks shallow.
 
-For small microservices, background scripts, or single-query HTTP routes, injecting a driver session directly (`session: AsyncpgDriver` or `with config.provide_session() as session:`) keeps call stacks shallow and explicit.
+Adopt higher-level recipes as operational needs grow:
 
-Introduce higher-level recipes as operational requirements grow:
-
-- **Adopt [Service Layer](service-layer.md)** when multiple HTTP controllers, background workers, and CLI commands share domain queries, offset/keyset pagination, and multi-statement write transactions.
-- **Adopt [Multi-Tenancy](multi-tenancy.md)** when onboarding enterprise customers that require strict schema, database, or row-level isolation guarantees.
-- **Adopt [Health Checks](health-checks.md)** before deploying pooled adapters behind load balancers, Cloud Run, or Kubernetes readiness probes.
-- **Adopt [ETL and Bulk Ingest](etl-and-bulk-ingest.md)** whenever batch jobs process more than a few thousand rows or bridge transactional tables to DuckDB, BigQuery, S3/GCS Parquet, or Oracle `DBMS_CLOUD`.
-
-Read-heavy services can start with [Read Replicas](read-replicas.md), then use [Replica Operations](read-replicas-operations.md) to choose freshness and failover rules.
+- **[Service Layer](service-layer.md)**: Multiple controllers, workers, or CLI commands share domain queries, pagination, and multi-statement write transactions.
+- **[Read Replicas](read-replicas.md) & [Replica Operations](read-replicas-operations.md)**: Scale reads across replica pools with explicit freshness and failover rules.
+- **[Multi-Tenancy](multi-tenancy.md), [Framework Guides](multi-tenancy-frameworks.md), & [Operations](multi-tenancy-operations.md)**: Enforce schema, database, or row-level tenant isolation across Litestar, FastAPI, Starlette, Flask, and Sanic.
+- **[Health Checks](health-checks.md)**: Expose bounded-timeout Kubernetes or Cloud Run readiness probes without exhausting pools.
+- **[ETL and Bulk Ingest](etl-and-bulk-ingest.md)**: Move large datasets between transactional tables, DuckDB, BigQuery, S3/GCS Parquet, or Oracle `DBMS_CLOUD`.
 
 ## Composing Recipes with Framework Integrations
 
@@ -39,18 +36,12 @@ See [Integrations](../../integrations/index.md) for framework-specific wiring ex
 
 ## Composition Architecture
 
-In a typical production service, HTTP controllers and background workers depend on thin domain services backed by shared `SQLSpec` configurations, readiness probes monitor pool health out-of-band, and batch workers stream analytical extracts to object storage:
+Controllers and background workers call thin domain services backed by shared `SQLSpec` configs, readiness probes check pools out-of-band, and ETL workers stream columnar extracts to object storage:
 
-```mermaid
-flowchart TD
-    HTTP["HTTP / RPC Controllers"] --> Svc["Domain Service Layer"]
-    Jobs["Background / ADK Workers"] --> Svc
-    Probe["Readiness Endpoint"] --> Pool["Adapter Pool + StatementCacheHolder"]
-    Svc --> Pool
-    ETL["ETL / Analytics Job"] --> Pool
-    ETL --> Lake["Arrow / Parquet StorageRegistry"]
-    Pool --> DB["Operational Database"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../../assets/diagrams/execution-architecture-light.svg#only-light" alt="SQLSpec compilation, pooling, and storage composition architecture" loading="lazy" />
+  <img src="../../assets/diagrams/execution-architecture-dark.svg#only-dark" alt="SQLSpec compilation, pooling, and storage composition architecture" loading="lazy" />
+</figure>
 
 ## Decision Matrix by Workload Shape
 

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Dishka">
+  <title>Dishka</title>
+  <polygon points="32,6 54,19 54,45 32,58 10,45 10,19" fill="#4F46E5" stroke="#818CF8" stroke-width="2.5" stroke-linejoin="round"/>
+  <line x1="32" y1="32" x2="32" y2="14" stroke="#F8FAFC" stroke-width="3" stroke-linecap="round"/>
+  <line x1="32" y1="32" x2="47" y2="41" stroke="#F8FAFC" stroke-width="3" stroke-linecap="round"/>
+  <line x1="32" y1="32" x2="17" y2="41" stroke="#F8FAFC" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="6" fill="#FBBF24"/>
+  <circle cx="32" cy="14" r="4" fill="#FFFFFF"/>
+  <circle cx="47" cy="41" r="4" fill="#FFFFFF"/>
+  <circle cx="17" cy="41" r="4" fill="#FFFFFF"/>
+</svg>

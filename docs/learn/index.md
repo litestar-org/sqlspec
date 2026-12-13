@@ -2,43 +2,35 @@
 
 This curriculum walks through SQLSpec from your first in-memory SQLite query to production connection management, Arrow analytics, observability, and multi-database recipes.
 
-Every core guide runs out of the box against Python's built-in `sqlite3` module (or `aiosqlite` for `asyncio`) so you can copy and run examples locally without starting external database containers. When you are ready to connect to PostgreSQL, CockroachDB, Oracle, DuckDB, Spanner, BigQuery, MySQL, MariaDB, SQL Server, Sybase ASE, SAP SQL Anywhere, IBM Db2, ADBC, or Arrow ODBC, pair these guides with the adapter setup pages under [Databases](../databases/index.md).
+Every core guide runs out of the box against Python's built-in `sqlite3` module (or `aiosqlite` for `asyncio`) so you can copy and run examples locally without starting external database containers. When you are ready to connect to PostgreSQL (`asyncpg`, `psycopg`, `psqlpy`, `pg8000`), CockroachDB, Oracle, DuckDB, Snowflake, Databricks, BigQuery, Spanner, Teradata Vantage, MySQL, MariaDB, SQL Server, Sybase ASE, SAP SQL Anywhere, IBM Db2 (`db2`, `pydrda`), ADBC, or Arrow ODBC, pair these guides with the adapter setup pages under [Databases](../databases/index.md).
 
 ## Execution Architecture
 
-```mermaid
-flowchart LR
-    App["Application / Service"] --> Spec["SQLSpec Registry"]
-    Spec --> Config["Adapter Config + Pool"]
-    Config --> Session["Driver Session"]
-    Session --> Compiler["SQL + Parameter Compiler"]
-    Compiler --> Engine["Database Wire Driver"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/execution-architecture-light.svg#only-light" alt="SQLSpec compilation and execution architecture" loading="lazy" />
+  <img src="../assets/diagrams/execution-architecture-dark.svg#only-dark" alt="SQLSpec compilation and execution architecture" loading="lazy" />
+</figure>
 
 SQLSpec keeps each layer explicit:
 
 1. **Registry and Config**: `SQLSpec` and typed `*Config` classes own connection pools, statement caches, named `.sql` loaders, and observability hooks.
-2. **Driver Session**: Short-lived `session` context managers expose consistent `select*`, `fetch*`, `execute*`, `select_stream`, and `select_to_arrow` methods across all database adapters.
-3. **Statement Compiler**: Parameter styles (`:name`, `?`, `$1`, `@name`), `StatementFilter` predicates, and fluent `sql.*` builders compile once per SQL shape and reuse cached plans across sessions.
+2. **Driver Session**: Short-lived `session` context managers expose consistent `select*`, `fetch*`, `execute*`, `select_stream`, and `select_to_arrow` methods across all 27 database adapters; see [Querying](querying.md).
+3. **Statement and Parameter Compiler**: Parameter styles (`:name`, `?`, `$1`, `@name`), `StatementFilter` predicates, and fluent `sql.*` builders compile once per SQL shape and reuse cached plans across sessions; see [Parameters](parameters.md).
 
 ## Query Authoring
 
 Raw SQL strings, `SQL(...)` statements, named `.sql` files, and fluent builders all feed the same driver execution methods (`session.select*`, `session.fetch*`, `session.execute*`) and accept composable `*filters: StatementFilter` arguments. [Querying](querying.md) compares them side by side.
 
-```mermaid
-flowchart LR
-    Raw["Raw SQL String"] --> Compiler["Statement + Filter Compiler"]
-    Stmt["SQL(...) Statement"] --> Compiler
-    Loader["SQLFileLoader (spec.get_sql)"] --> Compiler
-    Builder["QueryBuilder (sql.select)"] --> Compiler
-    Compiler --> Session["session.select* / fetch* / execute*"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/parameter-pipeline-light.svg#only-light" alt="SQLSpec parameter compilation and dialect conversion pipeline" loading="lazy" />
+  <img src="../assets/diagrams/parameter-pipeline-dark.svg#only-dark" alt="SQLSpec parameter compilation and dialect conversion pipeline" loading="lazy" />
+</figure>
 
 ## How to Read This Guide
 
-- **Run Every Snippet Locally**: Examples in `Learn` import `SqliteConfig` (sync) or `AiosqliteConfig` (async) and execute as standalone modules (`uv run python -m docs.examples...`).
-- **Sync and Async Parity**: Every async driver mirrors the synchronous session surface with `async with` and `await`. Tabbed `Sync` / `Async` examples appear wherever lifecycle syntax differs.
-- **Swap Engines Without Rewriting Queries**: Moving from SQLite in local tests to `AsyncpgConfig`, `OracleAsyncConfig`, `DuckDBConfig`, or `SpannerSyncConfig` in production changes only the config object and any engine-specific SQL features.
+- **Run Locally**: Examples import `SqliteConfig` (sync) or `AiosqliteConfig` (async) and execute via `uv run python -m docs.examples...`.
+- **Sync and Async Parity**: Async drivers mirror the sync session surface with `async with` and `await`.
+- **Portable Configs**: Moving to `AsyncpgConfig`, `OracleAsyncConfig`, `DuckDBConfig`, or `SpannerSyncConfig` changes only the config object and dialect-specific SQL.
 
 ## Getting Started
 
@@ -81,7 +73,8 @@ Operate schemas, move columnar data, instrument production queries, and keep tes
 | --- | --- |
 | [Migrations](migrations.md) | Author sequential `.sql` and `.py` migrations, configure `pyproject.toml`, and isolate version-tracking schemas. |
 | [CLI](cli.md) | Inspect configs, scaffold migrations, apply or squash revisions, and run ADK memory maintenance from the `sqlspec` CLI. |
-| [Arrow and Storage](arrow-and-storage.md) | Stream query results to Apache Arrow, Polars, or Pandas via `select_to_arrow` and run Parquet/JSONL pipelines with `StorageRegistry`. |
+| [Arrow Analytics](arrow-analytics.md) | Stream query results to Apache Arrow, Polars, or Pandas via `select_to_arrow` and bulk-load with `load_from_arrow` / `load_from_records`. |
+| [Storage Pipelines](storage-pipelines.md) | Run `StorageRegistry` (`local`, `obstore`, `fsspec`, custom backends), streaming Parquet/Arrow IPC/CSV exports, and JSONL fixtures. |
 | [Data Dictionary](data-dictionary.md) | Introspect tables, columns, indexes, foreign keys, server versions, and dialect-optimal column types across engines. |
 | [Observability](observability.md) | Configure `StatementObserver` callbacks, OpenTelemetry spans, Prometheus metrics, wire-level `sqlcommenter`, and log redaction. |
 | [Testing](testing.md) | Combine in-memory SQLite unit tests, `pytest-databases` container fixtures, and JSONL table fixtures. |

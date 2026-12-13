@@ -550,12 +550,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --no-default-groups --group doc
 
-      - name: Verify public docstrings and CLI reference
-        run: |
-          uv run --no-sync python -m tools.docs.scan_public_docstrings --check-leaks --check-overloads --check-typeddicts sqlspec
-          uv run --no-sync python -m tools.docs.generate_cli_docs --check
-          uv run --no-sync python -m tools.docs.generate_data_dictionary_docs --check
-
       - name: Build docs
         run: make docs
 

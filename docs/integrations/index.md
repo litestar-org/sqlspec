@@ -2,6 +2,50 @@
 
 SQLSpec ships first-party framework plugins and ecosystem extensions under `sqlspec.extensions.*` plus native Dishka dependency-injection patterns. Every integration manages connection pools at application startup/shutdown and provides request- or task-scoped driver sessions with configurable transaction commit behavior.
 
+<div class="sqlspec-logo-grid">
+  <a class="sqlspec-logo-card" href="litestar/">
+    <img src="../assets/logos/frameworks/litestar.svg" alt="Litestar" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Litestar</span>
+  </a>
+  <a class="sqlspec-logo-card" href="fastapi/">
+    <img src="../assets/logos/frameworks/fastapi.svg" alt="FastAPI" loading="lazy" />
+    <span class="sqlspec-logo-card__label">FastAPI</span>
+  </a>
+  <a class="sqlspec-logo-card" href="starlette/">
+    <img src="../assets/logos/frameworks/starlette-dark.svg#only-light" alt="Starlette" loading="lazy" />
+    <img src="../assets/logos/frameworks/starlette-light.svg#only-dark" alt="Starlette" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Starlette</span>
+  </a>
+  <a class="sqlspec-logo-card" href="flask/">
+    <img src="../assets/logos/frameworks/flask.svg" alt="Flask" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Flask</span>
+  </a>
+  <a class="sqlspec-logo-card" href="sanic/">
+    <img src="../assets/logos/frameworks/sanic.svg" alt="Sanic" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Sanic</span>
+  </a>
+  <a class="sqlspec-logo-card" href="dishka/">
+    <img src="../assets/logos/frameworks/dishka.svg" alt="Dishka" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Dishka</span>
+  </a>
+  <a class="sqlspec-logo-card" href="adk/">
+    <img src="../assets/logos/frameworks/google-adk.svg" alt="Google ADK" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Google ADK</span>
+  </a>
+  <a class="sqlspec-logo-card" href="events/">
+    <img src="../assets/logos/frameworks/events.svg" alt="Events and Queues" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Events &amp; Queues</span>
+  </a>
+  <a class="sqlspec-logo-card" href="../learn/observability/">
+    <img src="../assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" loading="lazy" />
+    <span class="sqlspec-logo-card__label">OpenTelemetry</span>
+  </a>
+  <a class="sqlspec-logo-card" href="../learn/observability/">
+    <img src="../assets/logos/observability/prometheus.svg" alt="Prometheus" loading="lazy" />
+    <span class="sqlspec-logo-card__label">Prometheus</span>
+  </a>
+</div>
+
 ## Integration Matrix
 
 | Integration | Module / Package | Install Extra | Request DI / Entrypoint | Commit Modes | Server-Side Stores / Backends | Filter Providers | CLI Integration |

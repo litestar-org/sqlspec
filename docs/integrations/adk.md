@@ -30,12 +30,10 @@
 
 ## Architecture and Store Services
 
-```mermaid
-flowchart LR
-    Runner["Google ADK Runner"] --> Services["Session / Memory / Artifact Services"]
-    Services --> Stores["Adapter ADK Stores (*ADKStore / *ADKMemoryStore)"]
-    Stores --> DB[("Database Tables + Vector / FTS Indexes")]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/adk-events-architecture-light.svg#only-light" alt="Google ADK Runner and Events architecture across SQLSpec services, adapter stores, and database backends" loading="lazy" />
+  <img src="../assets/diagrams/adk-events-architecture-dark.svg#only-dark" alt="Google ADK Runner and Events architecture across SQLSpec services, adapter stores, and database backends" loading="lazy" />
+</figure>
 
 | ADK Service | SQLSpec Class | Adapter Store Base | Responsibility |
 | --- | --- | --- | --- |
@@ -51,31 +49,8 @@ Configure table names, full-text indexing, artifact storage URIs, and optional o
 --8<-- "docs/examples/extensions/adk/backend_config.py:example"
 ```
 
-### ADKConfig Options
-
-<!-- GENERATED:START config-table:sqlspec.config.ADKConfig -->
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `migrations_path` | `str or Path` | - | Directory containing this extension's migrations, or a `'<dotted.module>:<subdir>'` specification. Overrides the default `sqlspec.extensions.<name>` lookup. Setting this auto-includes the extension in `migration_config["include_extensions"]`. |
-| `manage_schema` | `bool` | `True` | Apply additive target-schema reconciliation. Default: True. |
-| `create_schema` | `bool` | `True` | Create missing ADK tables during managed reconciliation. Default: True. |
-| `enable_sessions` | `bool` | `True` | Enable the session store at runtime and in packaged migrations. Default: True. When False the session service is unavailable, session store operations are disabled, and packaged ADK migrations emit no session, event, state, or metadata DDL. |
-| `enable_memory` | `bool` | `True` | Enable the memory store at runtime and in packaged migrations. Default: True. When False the memory service is unavailable, memory store operations are disabled, and packaged ADK migrations emit no memory table DDL or PostgreSQL vector extension statement. |
-| `session_table` | `str` | `'adk_session'` | Name of the sessions table. Default: 'adk_session' |
-| `events_table` | `str` | `'adk_event'` | Name of the events table. Default: 'adk_event' |
-| `app_state_table` | `str` | `'adk_app_state'` | Name of the app-scoped state table. Default: 'adk_app_state' |
-| `user_state_table` | `str` | `'adk_user_state'` | Name of the user-scoped state table. Default: 'adk_user_state' |
-| `metadata_table` | `str` | `'adk_internal_metadata'` | Name of the internal metadata table. Default: 'adk_internal_metadata' |
-| `memory_table` | `str` | `'adk_memory'` | Name of the memory entries table. Default: 'adk_memory' |
-| `artifact_table` | `str` | `'adk_artifact'` | Name of the artifact metadata table. Default: 'adk_artifact' |
-| `artifact_storage_uri` | `str` | - | Base URI for artifact content storage. Points to a `sqlspec/storage/` backend where artifact binary content is stored. Can be a direct URI (`s3://bucket/path`, `file:///path`) or a registered alias in the storage registry. |
-| `memory_use_fts` | `bool` | `False` | Enable full-text search when supported. Default: False. When True, adapters will use their native FTS capabilities where available: PostgreSQL: to_tsvector/to_tsquery with GIN index; SQLite: FTS5 virtual table; DuckDB: FTS extension with match_bm25; Oracle: CONTAINS() with CTXSYS.CONTEXT index; Spanner: TOKENIZE_FULLTEXT with search index; MySQL: MATCH...AGAINST with FULLTEXT index. When False, adapters use simple LIKE/ILIKE queries (works without indexes). |
-| `memory_max_results` | `int` | `20` | Maximum number of results for memory search queries. Default: 20. Limits the number of memory entries returned by search_memory(). Can be overridden per-query via the limit parameter. |
-| `owner_id_column` | `str` | - | Optional owner ID column definition to link sessions/memories to a user, tenant, team, or other entity. Format: "column_name TYPE [NOT NULL] REFERENCES table(column) [options...]". The entire definition is passed through to DDL verbatim. We only parse the column name (first word) for use in INSERT/SELECT statements. This column is added to both session and memory tables for consistent multi-tenant isolation. Supports: Foreign key constraints: REFERENCES table(column); Nullable or NOT NULL; CASCADE options: ON DELETE CASCADE, ON UPDATE CASCADE; Dialect-specific options (DEFERRABLE, ENABLE VALIDATE, etc.); Plain columns without FK (just extra column storage) |
-| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Extension migration strategy (`'versioned'` or `'reconcile'`). Default: `'reconcile'`. |
-| `enable_replica_reads` | `bool` | - | Enable optional read configuration for ADK lookups. |
-| `default_replica_group` | `str or None` | - | Named replica group used for ADK reads. |
-<!-- GENERATED:END config-table:sqlspec.config.ADKConfig -->
+<span id="adkconfig-options"></span>
+See the [ADKConfig options](/reference/extensions/adk/#sqlspec.config.ADKConfig) for all base table, FTS, artifact, and schema flags.
 
 ### Adapter-Specific ADKConfig Subclasses
 
@@ -235,11 +210,11 @@ Reconciliation honors `manage_schema` and `create_schema`, converges enabled `en
 | Adapter Family | Built-In Adapters | Reconcile Scope and Boundaries |
 | --- | --- | --- |
 | Embedded and local ADBC | `sqlite`, `aiosqlite`, `duckdb`, local SQLite `adbc` | Converges `adk_session`, `adk_event`, `adk_memory`, and companion indexes; when `memory_use_fts=True` is enabled on a populated table, creates missing FTS5/FTS companion objects and runs a one-time index rebuild. |
-| PostgreSQL and CockroachDB | `asyncpg`, `psycopg`, `psqlpy`, `cockroach_asyncpg`, `cockroach_psycopg` | Ensures `pgvector` and `pg_textsearch` prerequisites where enabled, converges session, event, and memory tables alongside GIN, HNSW/IVFFlat/ScaNN, and BM25 indexes, and applies table storage options (`fillfactor`). |
+| PostgreSQL and CockroachDB | `asyncpg`, `psycopg`, `psqlpy`, `pg8000`, `cockroach_asyncpg`, `cockroach_psycopg` | Ensures `pgvector` and `pg_textsearch` prerequisites where enabled, converges session, event, and memory tables alongside GIN, HNSW/IVFFlat/ScaNN, and BM25 indexes, and applies table storage options (`fillfactor`). |
 | MySQL and MariaDB | `aiomysql`, `asyncmy`, `pymysql`, `mysqlconnector` | Converges session, event, and memory tables (`database.table` or bare names) plus `FULLTEXT` and secondary lookup indexes. |
-| Enterprise OLTP and Arrow ODBC | `mssql_python`, `pymssql`, `oracledb`, `db2`, `sybase`, `sqlanywhere`, `teradata`, `arrow_odbc` (`mssql`, `tsql`, `db2`) | Prepares version and storage capabilities on the active migration driver and converges session, event, and memory tables plus companion expiry, lookup, Oracle Text, and Oracle 26ai `VECTOR` indexes. |
+| Enterprise OLTP and Arrow ODBC | `mssql_python`, `pymssql`, `oracledb`, `db2`, `pydrda`, `sybase`, `sqlanywhere`, `teradata`, `arrow_odbc` (`mssql`, `tsql`, `db2`) | Prepares version and storage capabilities on the active migration driver and converges session, event, and memory tables plus companion expiry, lookup, Oracle Text, and Oracle 26ai `VECTOR` indexes. |
 | Cloud Spanner | `spanner` | Converges `adk_session`, `adk_event`, `adk_memory`, and `adk_artifact` (when `artifact_table` is set) together with search, vector, and TTL companion DDL. |
-| Cloud Warehouses | `bigquery`, `snowflake` | Converges session, state, and event tables on `bigquery` (nullable-only additive column repair; `NOT NULL` or defaulted column additions raise `MigrationError`) and session, state, event, and memory tables on `snowflake` (`VARIANT` payloads without secondary indexes). |
+| Cloud Warehouses | `bigquery`, `snowflake`, `databricks` | Converges session, state, and event tables on `bigquery` (nullable-only additive column repair; `NOT NULL` or defaulted column additions raise `MigrationError`) and session, state, event, and memory tables on `snowflake` (`VARIANT` payloads without secondary indexes) and `databricks`. |
 | Multi-backend ADBC | `adbc` | Converges ADK tables and companion objects across PostgreSQL, SQLite, DuckDB, BigQuery, Snowflake, SQL Server, Oracle, Db2, Teradata, and MySQL backends when the dialect is known. ADBC over FlightSQL needs an explicit `statement_config` dialect or `gizmosql_backend`. |
 
 Use the built-in `sqlspec adk memory` CLI commands to verify table reachability or delete memory entries older than a retention threshold:

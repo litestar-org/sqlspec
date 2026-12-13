@@ -100,15 +100,20 @@ Declare `-- param: <name> <type>[?] <description>` headers below `-- name:` to d
     --8<-- "docs/examples/sql_files/declared_params.py:example"
     ```
 
-- **Placeholder drift check at load time**: The loader raises `SQLFileParseError` when a declared `-- param:` name is missing from the query's `:placeholder` tokens or positional counts differ. Queries that use fragments or slots are checked at `get_sql()` time instead.
-- **Required vs optional at execution**: Omitting a required parameter raises `SQLSpecError` before a cursor is acquired. A `?` type suffix (or a description ending in `(optional)`) defaults an omitted keyword argument to `None`, so `(:name IS NULL OR name = :name)` or `COALESCE(:name, name)` predicates reuse one prepared-statement plan.
-- **Runtime type checks**: Non-`None` values are checked against the declared type: `str`, `int`, `float`, `bool`, `bytes`, `date`, `datetime`, `time`, `decimal`, `uuid`, `dict`, `json`, `jsonb`, `list`, `list[int]`, `list[str]`, `list[float]`, `list[bool]`, or `tuple`. Unknown type strings are documentation only unless registered with `register_param_type("money", Decimal)`. Pass `SQLFileLoader(strict_parameter_annotations=True)` to raise `SQLFileParseError` on malformed `-- param:` lines.
+- **Placeholder drift check at load time**: Missing `:placeholder` tokens or mismatched positional counts raise `SQLFileParseError`. Queries with fragments or slots are checked at `get_sql()` time instead.
+- **Required vs optional at execution**: Omitting a required parameter raises `SQLSpecError` before acquiring a cursor. A `?` suffix (or `(optional)` description ending) defaults omitted kwargs to `None`, so `(:name IS NULL OR name = :name)` and `COALESCE(:name, name)` reuse one prepared plan.
+- **Runtime type checks**: Non-`None` values are validated against `str`, `int`, `float`, `bool`, `bytes`, `date`, `datetime`, `time`, `decimal`, `uuid`, `dict`, `json`, `jsonb`, `list`, `list[int]`, `list[str]`, `list[float]`, `list[bool]`, and `tuple`. Register custom types via `register_param_type("money", Decimal)` (unregistered names remain docs-only), or pass `SQLFileLoader(strict_parameter_annotations=True)` to reject malformed `-- param:` lines with `SQLFileParseError`.
 
 <span id="sql-fragments-and-slots"></span>
 
 ## Fragments and Slots
 
 Reuse static SQL blocks across queries with `-- fragment: <name>` and `/* include: <name> */`, and fill controlled dynamic SQL markers at retrieval time with `-- slot: <name> = <default>` and `/* slot: <name> */`:
+
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/sql-files-composition-light.svg#only-light" alt="SQLFileLoader composition resolving fragments, includes, and parameterized slots into a cached SQL statement" loading="lazy" />
+  <img src="../assets/diagrams/sql-files-composition-dark.svg#only-dark" alt="SQLFileLoader composition resolving fragments, includes, and parameterized slots into a cached SQL statement" loading="lazy" />
+</figure>
 
 === "teams.sql"
 
@@ -136,7 +141,11 @@ Reuse static SQL blocks across queries with `-- fragment: <name>` and `/* includ
 
 ## Statement Modifiers and the Builder Bridge
 
-`spec.get_sql(...)` returns an immutable `SQL` instance that supports runtime predicate chaining (`.where_eq()`, `.where_in()`, `.where_like()`, `.order_by()`, `.paginate()`), column projection narrowing (`.select_only(*cols, prune_columns=True)`), execution plan inspection (`.explain(analyze=True, format="json")`), and conversion into a fluent SQLGlot AST builder via `.builder()`:
+`spec.get_sql(...)` returns an immutable `SQL` instance supporting:
+
+- **Runtime predicates**: `.where_eq()`, `.where_in()`, `.where_like()`, `.order_by()`, and `.paginate()`.
+- **Column projection**: `.select_only(*cols, prune_columns=True)` to narrow selected columns.
+- **Plans and AST conversion**: `.explain(analyze=True, format="json")` for execution plans, or `.builder()` to continue in a fluent SQLGlot AST builder.
 
 === "Dynamic Modifiers"
 

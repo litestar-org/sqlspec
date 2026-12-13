@@ -144,53 +144,7 @@ Read credentials from your environment or secret manager.
 
 Pass connection and pool keys in `connection_config`, and feature flags in `driver_features`. The pool defaults to `0` initial connections, `5` maximum connections, a `30.0`-second acquisition timeout, `3600`-second connection recycling, and `60.0`-second idle `SELECT 1` health checks that discard and replace expired sessions (`SessionAlreadyClosedError`). A pool inherited across a process fork must be recreated.
 
-<!-- GENERATED:START config-table:sqlspec.adapters.databricks.config.DatabricksConnectionParams,sqlspec.adapters.databricks.config.DatabricksPoolParams -->
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `server_hostname` | `str` | - | Databricks workspace host name, such as `adb-12345.12.azuredatabricks.net`. |
-| `http_path` | `str` | - | SQL Warehouse HTTP path, such as `/sql/1.0/warehouses/<id>`. |
-| `access_token` | `str` | - | Personal access token or bearer token for Databricks authentication. |
-| `auth_type` | `Literal['databricks-oauth', 'oauth-m2m', 'pat']` | - | Authentication mode shorthand: `databricks-oauth`, `oauth-m2m`, or `pat`. |
-| `client_id` | `str` | - | Service principal OAuth client identifier for `oauth-m2m` authentication. |
-| `client_secret` | `str` | - | Service principal OAuth client secret for `oauth-m2m` authentication. |
-| `credentials_provider` | `Callable[[], Any]` | - | Zero-argument callback compatible with `databricks-sdk` `Config.authenticate`. |
-| `catalog` | `str` | - | Initial Unity Catalog name selected for the session. |
-| `schema` | `str` | - | Initial schema name selected for the session. |
-| `http_headers` | `Sequence[tuple[str, str]]` | - | Additional HTTP headers sent with SQL Warehouse Thrift requests. |
-| `session_configuration` | `Mapping[str, Any]` | - | Spark SQL session configuration parameters applied when opening the session. |
-| `query_tags` | `Mapping[str, str]` | - | Key-value query tags forwarded to Databricks query history. |
-| `ignore_transactions` | `bool` | `True` | Ignore DB-API transaction calls on standard Delta tables; defaults to `True`. |
-| `_use_arrow_native_complex_types` | `bool` | `True` | Decode Arrow complex types natively in Cloud Fetch results; defaults to `True`. |
-| `staging_allowed_local_path` | `str or Path or Sequence[str or Path]` | - | Allowed local filesystem path or paths for Unity Catalog Volumes `PUT INTO` staging. |
-| `_user_agent_entry` | `str` | - | Custom user-agent product entry reported to Databricks SQL Warehouses. |
-| `paramstyle` | `Literal['qmark', 'named']` | `qmark` | Connector parameter binding style (`qmark` or `named`); defaults to `qmark`. |
-| `dsn` | `str` | - | Optional `databricks://` connection URL parsed with explicit options taking precedence. |
-| `extra` | `Mapping[str, Any]` | - | Additional connector keyword arguments, with explicit modeled options taking precedence. |
-| `pool_min_size` | `int` | `0` | Number of physical sessions opened when constructing the pool; defaults to `0`. |
-| `pool_max_size` | `int` | `5` | Maximum number of simultaneously owned sessions; defaults to `5`. |
-| `pool_timeout` | `float` | `30.0` | Maximum seconds waiting for an available pool slot; defaults to `30.0`. |
-| `pool_recycle_seconds` | `int` | `3600` | Maximum connection lifetime in seconds; `0` disables recycling; defaults to `3600`. |
-| `health_check_interval` | `float` | `60.0` | Idle seconds between connection health checks; defaults to `60.0`. |
-<!-- GENERATED:END config-table:sqlspec.adapters.databricks.config.DatabricksConnectionParams,sqlspec.adapters.databricks.config.DatabricksPoolParams -->
-
-### Driver Features
-
-<!-- GENERATED:START config-table:sqlspec.adapters.databricks.config.DatabricksDriverFeatures -->
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `json_serializer` | `Callable[[Any], str]` | - | Serialize structured parameters to JSON text. |
-| `json_deserializer` | `Callable[[str], Any]` | - | Decode Databricks semi-structured result values. |
-| `on_connection_create` | `Callable[[DatabricksConnection], None]` | - | Callback invoked for each newly opened physical connection. |
-| `enable_lowercase_column_names` | `bool` | `True` | Lowercase implicitly uppercase result names while preserving mixed-case aliases; defaults to `True`. |
-| `enable_json_deserialization` | `bool` | `True` | Decode VARIANT, STRUCT, ARRAY, MAP, and JSON result values with `json_deserializer`; defaults to `True`. |
-| `enable_query_tag_correlation` | `bool` | `False` | Attach statement correlation metadata to Databricks query tags; defaults to `False`. |
-| `enable_volume_staging` | `bool` | `False` | Enable Unity Catalog Volumes Parquet staging for large bulk loads; defaults to `False`. |
-| `staging_volume_path` | `str or None` | `None` | Unity Catalog Volumes prefix starting with `/Volumes/` used for staged Parquet loads; defaults to `None`. |
-| `stage_parquet_threshold_rows` | `int` | `1000` | Minimum row count selecting Volumes Parquet staging; defaults to `1000`. |
-| `enable_events` | `bool` | `True` | Enable SQLSpec table-backed event channels; defaults to `True`. |
-| `events_backend` | `Literal['poll_queue']` | - | Event backend used for Databricks table queues (`'poll_queue'`). |
-| `tenant_strategy` | `SyncTenantStrategy or TenantStrategyShorthand or None` | - | Opt-in tenant strategy, or shorthand, applied to every session and connection lease. |
-<!-- GENERATED:END config-table:sqlspec.adapters.databricks.config.DatabricksDriverFeatures -->
+See [Databricks Configuration and Parameters](../reference/adapters/databricks.md#configuration-and-parameters) for the full `DatabricksConnectionParams`, `DatabricksPoolParams`, and `DatabricksDriverFeatures` key tables.
 
 ## Cloud Fetch Arrow Export and Unity Catalog Volumes Staging
 
@@ -220,7 +174,7 @@ config = DatabricksConfig(
 
 When `staging_allowed_local_path` includes a writable directory (or allows a local Parquet file passed directly to `load_from_storage()`), SQLSpec uploads Parquet via `PUT '<local_parquet>' INTO '/Volumes/.../sqlspec_<uuid>.parquet' OVERWRITE`. When no writable local staging directory is configured, `load_from_arrow()` streams an in-memory Parquet buffer via `PUT '__input_stream__' INTO '/Volumes/.../sqlspec_<uuid>.parquet' OVERWRITE` with `input_stream`. The driver then executes `COPY INTO <table> FROM '/Volumes/.../sqlspec_<uuid>.parquet' FILEFORMAT = PARQUET` (creating the target Delta table first when `if_not_exists=True`, or clearing existing rows with `DELETE FROM` when `overwrite=True`) and always runs `REMOVE '/Volumes/.../sqlspec_<uuid>.parquet'` in a `finally` block so failed loads never orphan Volume files.
 
-When Volumes staging is disabled or the payload has fewer rows than `stage_parquet_threshold_rows`, `load_from_arrow()` falls back to batched `INSERT` statements via `execute_many()`. Pass `stage_table=True` with `conflict_keys` for staged `MERGE INTO` upserts. See [Arrow and storage](../learn/arrow-and-storage.md).
+When Volumes staging is disabled or the payload has fewer rows than `stage_parquet_threshold_rows`, `load_from_arrow()` falls back to batched `INSERT` statements via `execute_many()`. Pass `stage_table=True` with `conflict_keys` for staged `MERGE INTO` upserts. See [Arrow Analytics](../learn/arrow-analytics.md) and [Storage Pipelines](../learn/storage-pipelines.md).
 
 ## SQL Parameters, Async Warehouse Queries, and Extension Stores
 

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="CockroachDB">
+  <title>CockroachDB</title>
+  <polygon points="32,6 54,19 54,45 32,58 10,45 10,19" fill="#6933FF" stroke="#A78BFA" stroke-width="2.5" stroke-linejoin="round"/>
+  <ellipse cx="32" cy="34" rx="11" ry="15" fill="#FFFFFF"/>
+  <line x1="32" y1="22" x2="32" y2="49" stroke="#6933FF" stroke-width="2.5"/>
+  <path d="M26 21C24 15 19 13 17 14M38 21C40 15 45 13 47 14" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="32" cy="21" r="4" fill="#6933FF" stroke="#FFFFFF" stroke-width="2"/>
+</svg>

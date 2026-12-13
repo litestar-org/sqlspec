@@ -22,12 +22,13 @@ All tenant-enabled adapters accept `tenant_strategy=True` and `tenant_strategy="
 
 | Database | Adapters | Shorthand | Built-in behavior |
 | --- | --- | --- | --- |
-| PostgreSQL | `asyncpg`, `psycopg`, `psqlpy` | `"rls"` | Sets session variables for database row policies. |
+| PostgreSQL | `asyncpg`, `pg8000`, `psycopg`, `psqlpy` | `"rls"` | Sets session variables for database row policies. |
 | CockroachDB | `cockroach_asyncpg`, `cockroach_psycopg` | `"rls"` | Sets session variables for database row policies. |
 | SQL Server | `mssql_python`, `pymssql` | `"rls"` or `"session_context"` | Sets mutable `SESSION_CONTEXT` keys for database row policies. |
 | Oracle | `oracledb` | `"identifier"` | Sets client-identifier metadata. |
-| IBM Db2 | `db2` | `"rcac"` or `"global_variable"` | Sets session global variables for row and column access control. |
+| IBM Db2 | `db2`, `pydrda` | `"rcac"` or `"global_variable"` | Sets session global variables for row and column access control. |
 | Snowflake | `snowflake` | `"rls"` or `"session_attributes"` | Sets immutable session attributes for row access policies on one connection per lease. |
+| Databricks | `databricks` | `"catalog_schema"` | Sets Unity Catalog catalog and schema scope via `USE CATALOG` / `USE SCHEMA` with baseline restore. |
 
 Oracle VPD requires an explicit `OracleSyncVPDStrategy` or `OracleAsyncVPDStrategy` with trusted setter, clearer, namespace, and attribute names. There is no parameter-free `"vpd"` shorthand. See the [Oracle reference](adapters/oracledb.md#tenant-strategies).
 
@@ -154,7 +155,7 @@ A strategy returns `TenantLeaseState` or a baseline `Mapping[str, str | None]` f
 
 ## Litestar Tenant Resolution
 
-Configure `extension_config["litestar"]` on `SQLSpecPlugin(config)` or attach `require_tenant()`, which inherits the registered plugin's `TenantResolutionSettings` automatically unless overridden per route. `resolve_litestar_tenant` also integrates `litestar-security` `Principal`, `SecurityContext`, `AuthorizationSnapshot` (`tenant_ids` and `tenant_roles`), `CredentialRestrictions`, `SessionHandle`, `requires_tenant`, and `requires_tenant_role`. `set_request_tenant(..., key=...)` scopes a receipt to one database configuration. Other frameworks expose `set_request_tenant(...)` from `sqlspec.extensions.{fastapi,starlette,flask,sanic}` with the same `key=` argument. See [Litestar Multi-Tenancy](../learn/recipes/multi-tenancy-litestar.md) and the other [framework guides](../learn/recipes/multi-tenancy-frameworks.md#framework-guides) for complete examples.
+Configure `extension_config["litestar"]` on `SQLSpecPlugin(config)` or attach `require_tenant()`, which inherits the registered plugin's `TenantResolutionSettings` automatically unless overridden per route. `resolve_litestar_tenant` also integrates `litestar-security` `Principal`, `SecurityContext`, `AuthorizationSnapshot` (`tenant_ids` and `tenant_roles`), `CredentialRestrictions`, `SessionHandle`, `requires_tenant`, and `requires_tenant_role`. `set_request_tenant(..., key=...)` scopes a receipt to one database configuration. Other frameworks expose `set_request_tenant(...)` from `sqlspec.extensions.{fastapi,starlette,flask,sanic}` with the same `key=` argument. See [Multi-Tenancy Framework Guides](../learn/recipes/multi-tenancy-frameworks.md) for complete examples.
 
 ::: sqlspec.extensions.litestar.tenant.TenantResolutionSettings
     options:

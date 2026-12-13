@@ -39,7 +39,7 @@ Synchronous and asynchronous Oracle Database adapters built on `python-oracledb`
 
 ## Configuration & Parameters
 
-The [connection and pool parameter table](../../databases/oracledb.md#connection-and-pool-parameters) lists every supported key, type, and default.
+The [connection and pool parameter table](../../databases/oracledb.md#connection-and-pool-parameters) lists every `OracleConnectionParams` and `OraclePoolParams` key, type, and default.
 
 ::: sqlspec.adapters.oracledb.OracleSyncConfig
     options:
@@ -68,8 +68,41 @@ The [connection and pool parameter table](../../databases/oracledb.md#connection
 ::: sqlspec.adapters.oracledb.OracleDriverFeatures
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.oracledb.config.OracleDriverFeatures -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `retry_on_standby_lag` | `bool` | - | Allow primary fallback on standby checkout lag or switchover. |
+| `plugins` | `Sequence[OraclePluginName or str]` | - | Optional cloud configuration or token plugins imported lazily. |
+| `params_hooks` | `Sequence[Callable[[Any], None]]` | - | Native parameter hooks registered idempotently before connecting. |
+| `enable_auto_state_tagging` | `bool` | `True` | Synthesize and reuse Thick pool session state tags (defaults to True). |
+| `enable_numpy_vectors` | `bool` | `True` | Register bidirectional NumPy `ndarray` handlers for Oracle 23ai+ `VECTOR` columns (defaults to `True` when NumPy is installed). |
+| `enable_lowercase_column_names` | `bool` | `True` | Normalize unquoted uppercase Oracle column names to lowercase while preserving quoted aliases (defaults to `True`). |
+| `enable_uuid_binary` | `bool` | - | Convert Python `UUID` values to and from `RAW(16)` columns. |
+| `vector_return_format` | `OracleVectorReturnFormat` | - | Decoded type for dense `VECTOR` columns (`'numpy'`, `'list'`, or `'array'`). |
+| `oracle_varchar2_byte_limit` | `int` | `4000` | UTF-8 byte threshold above which `str` parameters bind as `DB_TYPE_CLOB` (defaults to `4000`). |
+| `oracle_raw_byte_limit` | `int` | `2000` | Byte threshold above which `bytes` parameters bind as `DB_TYPE_BLOB` (defaults to `2000`). |
+| `arraysize` | `int` | - | Per-cursor `arraysize` row fetch buffer override. |
+| `prefetchrows` | `int` | - | Per-cursor `prefetchrows` initial round-trip prefetch count override. |
+| `fetch_lobs` | `bool` | - | Return LOB columns as locator objects when `True` or inline `str`/`bytes` when `False`. |
+| `fetch_decimals` | `bool` | - | Return `NUMBER` columns as `decimal.Decimal` values when `True`. |
+| `on_connection_create` | `Callable[..., Any]` | - | Hook `(connection, tag)` invoked after built-in JSON, VECTOR, and UUID handlers are registered. |
+| `enable_events` | `bool` | - | Enable SQLSpec event channels (separate from `connection_config['events']` FAN/CQN notifications). |
+| `events_backend` | `OracleEventsBackend` | - | Event queue backend (`'poll_queue'` default, `'aq'`, or `'txeventq'`). |
+| `enable_direct_path_load` | `bool` | `True` | Route `load_from_arrow` through Thin-mode `Connection.direct_path_load` with `executemany` fallback (defaults to `True`). |
+| `tenant_strategy` | `TenantStrategy or OracleTenantStrategyShorthand or None` | - | Opt-in tenant strategy, or the `"identifier"` shorthand, applied to every session and connection lease. |
+| `session_context_hook` | `OracleSessionContextConfig or dict[str, Any]` | - | Declarative `DBMS_SESSION` / `CLIENT_IDENTIFIER` context applied on checkout and cleared on release. |
+| `sharding_key_variable` | `str` | - | Tenant variable carrying the primary shard key. |
+| `super_sharding_key_variable` | `str` | - | Tenant variable carrying the super-shard key. |
+| `shard_resolver` | `OracleShardResolver` | - | Resolve primary and super-shard keys from the captured tenant payload. |
+| `use_tenant_id_as_sharding_key` | `bool` | - | Route directly by captured tenant identity in Thick mode. |
+| `enable_otel_trace_context` | `bool` | - | Piggyback W3C trace headers on supported Oracle connections. |
+| `enable_session_tracing` | `bool` | - | Piggyback active correlation and trace identifiers onto `module`, `action`, `client_identifier`, and `econtext_id` in zero extra RTTs. |
+| `dbms_cloud_credential` | `str or None` | - | Default `DBMS_CLOUD` credential name used for server-side `DBMS_CLOUD.COPY_DATA` object-store loads. |
+<!-- GENERATED:END config-table:sqlspec.adapters.oracledb.config.OracleDriverFeatures -->
 
 ::: sqlspec.adapters.oracledb.OracleTopologyConfig
     options:

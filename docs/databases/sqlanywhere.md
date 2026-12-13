@@ -138,4 +138,5 @@ SQLCODE `-757` maps to `ReadOnlyTransactionError`. The server must supply the re
 
 - [SQL Anywhere API Reference](/reference/adapters/sqlanywhere/)
 - [SQL Anywhere Dialect Reference](/reference/data-dictionary/dialects/sqlanywhere/)
-- [Arrow and Storage Guide](../learn/arrow-and-storage.md)
+- [Arrow Analytics](../learn/arrow-analytics.md)
+- [Storage Pipelines](../learn/storage-pipelines.md)

@@ -66,7 +66,8 @@ with TenantContext.bypass() as payload:
     assert payload.is_bypass
 ```
 
-`provide_session(bypass_tenant=True)` scopes bypass to that single session without mutating outer tasks, while `TenantContext.bypass()` (for `with` or `async with`) wraps multiple sessions and `TenantContextPayload.bypass()` gives an extractor the same explicit state. Bypass skips strategy checkout and checkin. It still finishes transactions and releases or discards the connection. It does **not** disable RLS, grant admin rights, or clear an existing database policy. A lookup must use a table the app role can read under that policy.
+- **Scoped bypass**: `provide_session(bypass_tenant=True)` isolates bypass to one session without changing outer tasks. `TenantContext.bypass()` (supporting `with` and `async with`) wraps multiple sessions, and `TenantContextPayload.bypass()` returns the same explicit state for extractors.
+- **No RLS privilege escalation**: Bypass skips SQLSpec's tenant checkout and checkin while still finishing transactions and releasing or discarding the connection. It does **not** disable RLS, grant admin rights, or clear database policies; login lookups must query tables the app role is allowed to read.
 
 ## Administrative Pools
 
@@ -76,28 +77,28 @@ Migration commands reject a tenant config even inside a bypass scope. PostgreSQL
 
 ## Failure and Cancellation
 
-Without a scope or explicit bypass, acquisition raises `TenantContextError` before taking a connection. If checkout fails, the lease discards the connection. At exit it first finishes the transaction, then restores and checks tenant state, then returns the connection. A failed transaction finish skips tenant reset SQL and goes straight to disposal.
-
-Failed reset or release causes disposal too. With no body error, cleanup raises `TenantCleanupError` chained from the cause. With a body error, the body error keeps its identity and gets a cleanup note. Inspect that cause or note when diagnosing a failure. If physical close fails, psycopg closes the owning pool before its native context can return a dirty connection. Recreate that pool after diagnosing the error.
-
-Async cleanup owns a shielded task with a five-second default deadline. At the deadline, the lease cancels cleanup. It waits for that work to stop before it discards the connection. A cancelled caller also waits for owned work to stop. A native reset hook must respond to cancellation. If a hook ignores it, cleanup waits longer to keep the pool safe. No old release task may act on a connection that another lease has acquired.
+- **Missing context**: Without an active scope or explicit bypass, acquisition raises `TenantContextError` before taking a connection.
+- **Boundary cleanup order**: If checkout fails, the lease discards the connection. At exit, it finishes the transaction, restores and checks tenant state, and returns the connection. A failed transaction finish skips tenant reset SQL and disposes of the connection immediately.
+- **Error chaining and disposal**: Failed reset or release also disposes of the connection. With no body error, cleanup raises `TenantCleanupError` chained from the cause; with a body error, the body error keeps its identity and receives a cleanup note. If physical close fails, `psycopg` closes the owning pool before its native context can return a dirty connection — recreate that pool after diagnosing.
+- **Shielded async cancellation**: Async cleanup runs inside a shielded task with a five-second default deadline. At the deadline (or on caller cancellation), the lease waits for owned cleanup to stop before discarding the connection. Custom reset hooks must honor cancellation so no previous release task acts on a connection acquired by another lease.
 
 ## Database Deployment Limits
 
 | Adapter | Session strategy | Deployment constraint |
 | --- | --- | --- |
-| asyncpg, psycopg | PostgreSQL session GUCs | Session-affine pooler; reject transaction, statement, and auto modes |
-| psqlpy | PostgreSQL session GUCs | Dirty sessions require confirmed backend termination or pool disposal |
-| CockroachDB adapters | Session GUCs | Restore an unset owned key as an empty string |
-| oracledb | Client identifier or trusted VPD context | Identifier is metadata; the DBA must install the policy and trusted package |
-| mssql-python | Mutable `SESSION_CONTEXT` keys | Every config in the process uses `pool_enabled=False` |
-| pymssql | Mutable `SESSION_CONTEXT` keys | One standalone connection per tenant lease |
+| `asyncpg`, `psycopg`, `pg8000` | PostgreSQL session GUCs | Session-affine pooler (`pooler_mode="session"`); rejects transaction, statement, and auto modes |
+| `psqlpy` | PostgreSQL session GUCs | Dirty sessions require confirmed backend termination or pool disposal |
+| `cockroach_asyncpg`, `cockroach_psycopg` | Session GUCs | Restores an unset owned key as an empty string |
+| `oracledb` | Client identifier, `CLIENTCONTEXT`, Deep Data Security, or trusted VPD | Identifier is metadata only; requires a DBA policy and trusted package for VPD |
+| `mssql_python` | Mutable `SESSION_CONTEXT` keys | Every config in the process uses `pool_enabled=False` |
+| `pymssql` | Mutable `SESSION_CONTEXT` keys | One standalone connection per tenant lease |
+| `db2`, `pydrda` | RCAC global variables (`APP.CURRENT_TENANT_ID`) | Sync `db2` uses one standalone connection per lease; async `db2`/`pydrda` discard failed verifications |
+| `snowflake` | Immutable `SNOWFLAKE$SESSION_ATTRIBUTES` | Opens one standalone connection per lease and closes it on release |
+| `databricks` | Unity Catalog `USE CATALOG` / `USE SCHEMA` (`catalog_schema`) | Captures, verifies, and restores baseline catalog/schema; discards on verification failure |
 
-PostgreSQL and SQL Server batch capture/apply and restore/verify into one strategy query or batch per boundary. Finishing a transaction and native pool reset are separate operations. Oracle composes existing Python hooks and verifies state through server reads; those steps can require multiple round trips.
-
-For Oracle, `"default"`, `"identifier"`, and `True` select the client-identifier strategy, and any `driver_features["session_context_hook"]` is attached to the built-in strategy automatically when the strategy omits a hook. A client identifier alone does not enforce row access. VPD uses explicit `OracleSyncVPDStrategy` or `OracleAsyncVPDStrategy` instances and an admin-provisioned trusted package that sets and clears the context. Have your DBA confirm policy design, edition, and licensing for your deployment. See the [Oracle reference](../../reference/adapters/oracledb.md).
-
-For mssql-python, `"rls"` and `"session_context"` default `pool_enabled` to `False` automatically when omitted from `connection_config` (rejecting explicit `pool_enabled=True`). Because `mssql-python` sets pooling process-wide before the first connection, set `connection_config={"pool_enabled": False, ...}` on any non-tenant administrative `MssqlPythonConfig` created in the same process. Owned keys use mutable values (`@read_only=0`) so checkin can restore them. See the [mssql-python reference](../../reference/adapters/mssql-python.md) and [pymssql reference](../../reference/adapters/pymssql.md).
+- **Batching vs. round trips**: PostgreSQL and SQL Server batch capture/apply and restore/verify into one query or batch per boundary (transaction finish and native pool reset remain separate steps). Oracle composes Python hooks and verifies server state, which can take multiple round trips.
+- **Oracle strategies**: `"default"`, `"identifier"`, and `True` select client-identifier mode (attaching `driver_features["session_context_hook"]` automatically when omitted). Client identifiers alone do not enforce row access; VPD uses `OracleSyncVPDStrategy` or `OracleAsyncVPDStrategy` with an admin-provisioned trusted package. Confirm policy design, edition, and licensing with your DBA (see the [Oracle reference](../../reference/adapters/oracledb.md)).
+- **SQL Server pooling**: `mssql_python` `"rls"` and `"session_context"` default `pool_enabled=False` when omitted and reject explicit `pool_enabled=True`. Because `mssql-python` sets pooling process-wide before the first connection, set `connection_config={"pool_enabled": False, ...}` on any non-tenant admin `MssqlPythonConfig` in the same process. Owned keys stay mutable (`@read_only=0`) so checkin can restore them (see [mssql-python](../../reference/adapters/mssql-python.md) and [pymssql](../../reference/adapters/pymssql.md)).
 
 ## Oracle Client Context and Security
 
@@ -133,14 +134,13 @@ Pass `payload` to `config.provide_session(tenant=payload)`. The [runnable exampl
     --8<-- "docs/examples/databases/oracledb/zero_rtt_tenancy.py:example"
     ```
 
-Use `OracleSyncEndUserSecurityStrategy` or `OracleAsyncEndUserSecurityStrategy` for Deep Data Security on a supported Oracle 26ai Thin TCPS server. These bind a database access token, user identity, data roles, and declared fields. The token can be a value or a refresh callable. Token providers read the captured `end_user_token` tenant field. Trusted identities can use the tenant ID with an optional `end_user_key`. Each socket owns its security state. Checkin clears it. The SDK plugin's thread-local state is never used for request secrets.
-
-Shard routing reads the captured payload before checkout. Choose one of `use_tenant_id_as_sharding_key=True`, `sharding_key_variable`, or `shard_resolver`. A resolver returns primary and super-shard key sequences. Direct client routing needs Thick mode. Thin mode uses a suitable routing endpoint. Tenant and stateful session hooks reject `pool_boundary="statement"` because a lease needs its state to last across queries.
-
-The identifier and VPD strategies still verify the server state. Supported async Thin paths can batch setup and `SYS_CONTEXT` checks into one native pipeline. Finishing the transaction and release remain separate steps. Client-context and security strategies clear native state at checkin. If a clear, reset, or release fails, `pool.drop()` evicts the socket. The next tenant must never receive it.
+- **Deep Data Security (Oracle 26ai Thin TCPS)**: Use `OracleSyncEndUserSecurityStrategy` or `OracleAsyncEndUserSecurityStrategy` to bind a database access token (value or refresh callable reading `end_user_token`), user identity (or tenant ID with optional `end_user_key`), data roles, and declared fields. Each socket owns its security state and clears it at checkin; thread-local plugin state never holds request secrets.
+- **Shard routing**: Checkout reads the captured payload via `use_tenant_id_as_sharding_key=True`, `sharding_key_variable`, or `shard_resolver` (returning primary and super-shard key sequences). Direct client routing requires Thick mode; Thin mode uses a routing endpoint. Stateful session hooks reject `pool_boundary="statement"` so state persists across queries.
+- **Verification and socket eviction**: Identifier and VPD strategies verify server state, and supported async Thin paths batch setup and `SYS_CONTEXT` checks into one native pipeline. If clearing, resetting, or releasing fails, `pool.drop()` evicts the socket so the next tenant never receives it.
 
 ## Verify a Deployment
 
-Test with a non-owner app role and a real policy. Check reads and writes for two tenants on a size-one pool. Then inject body errors, cancellation, and reset failure; the next tenant must see only its own rows. Confirm that failed cleanup replaces the physical connection.
-
-Local integration tests use pytest-databases containers for PostgreSQL, CockroachDB, Oracle, and SQL Server. Keep fixture namespaces distinct when running lanes in parallel. A service or platform check that could not run supplies no acceptance evidence. Validate your production role, policy, SDK mode, and any Oracle licensing separately from local test results.
+1. **Test with a non-owner role**: Verify reads and writes for two tenants on a size-one pool with a real database policy enabled.
+2. **Inject faults**: Trigger body exceptions, task cancellation, and reset failures, then confirm the next tenant sees only its own rows and failed cleanup replaces the physical connection.
+3. **Isolate integration lanes**: Local container tests use `pytest-databases` for PostgreSQL, CockroachDB, Oracle, and SQL Server — keep fixture namespaces distinct across parallel lanes.
+4. **Validate production separately**: A skipped service check supplies no acceptance evidence; verify production roles, database policies, SDK mode, and Oracle licensing independently.

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Teradata Vantage">
+  <title>Teradata Vantage</title>
+  <circle cx="32" cy="18" r="10" fill="#F37421" stroke="#FDBA74" stroke-width="2"/>
+  <circle cx="20" cy="40" r="10" fill="#EA580C" stroke="#FDBA74" stroke-width="2"/>
+  <circle cx="44" cy="40" r="10" fill="#F37421" stroke="#FDBA74" stroke-width="2"/>
+  <circle cx="32" cy="33" r="5" fill="#FFFFFF"/>
+</svg>

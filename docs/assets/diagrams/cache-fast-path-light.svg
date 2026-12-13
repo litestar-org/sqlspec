@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 260" role="img" aria-label="Statement cache miss compilation path versus cache hit fast path">
+  <title>Statement &amp; Parameter Cache Fast Path</title>
+  <defs>
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="260" rx="12" fill="#ffffff"/>
+  <text x="460" y="26" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Statement &amp; Parameter Cache Fast Path</text>
+  <rect x="16" y="58" width="152" height="52" rx="8" fill="#fffbeb" stroke="#b45309" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="92" y="88" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#b45309">First Call (Cache Miss)</text>
+  <rect x="182" y="40" width="167" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="194" y="47" width="143" height="3" rx="2" fill="#1d4ed8"/>
+  <text x="265" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Parse Parameters</text>
+  <text x="265" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Extract placeholders</text>
+  <rect x="192" y="84" width="147" height="20" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="265" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#1d4ed8">ParameterValidator</text>
+  <text x="265" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Miss on cache key</text>
+  <line x1="352" y1="86" x2="363" y2="86" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="367" y="40" width="167" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="379" y="47" width="143" height="3" rx="2" fill="#4338ca"/>
+  <text x="450" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">SQLGlot AST + Filters</text>
+  <text x="450" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Parse &amp; transform</text>
+  <rect x="377" y="84" width="147" height="20" rx="6" fill="#eef2ff" stroke="#4338ca" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="450" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#4338ca">parse_one() + filter</text>
+  <text x="450" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Dialect rewrite</text>
+  <line x1="537" y1="86" x2="548" y2="86" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="552" y="40" width="167" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="564" y="47" width="143" height="3" rx="2" fill="#b45309"/>
+  <text x="635" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">StatementCacheHolder</text>
+  <text x="635" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Store compiled plan</text>
+  <rect x="562" y="84" width="147" height="20" rx="6" fill="#fffbeb" stroke="#b45309" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="635" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#b45309">cache.put(key, plan)</text>
+  <text x="635" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Bounded LRU/MRU</text>
+  <line x1="722" y1="86" x2="733" y2="86" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="737" y="40" width="167" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="749" y="47" width="143" height="3" rx="2" fill="#047857"/>
+  <text x="820" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Execute Cursor</text>
+  <text x="820" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Driver execution</text>
+  <rect x="747" y="84" width="147" height="20" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="820" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">cursor.execute()</text>
+  <text x="820" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Return SQLResult</text>
+  <rect x="16" y="162" width="152" height="52" rx="8" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="92" y="192" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#047857">Repeat Call (Cache Hit)</text>
+  <rect x="182" y="144" width="228" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="194" y="151" width="204" height="3" rx="2" fill="#047857"/>
+  <text x="296" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Lookup MRU / LRU Key</text>
+  <text x="296" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">SQL + dialect + shape</text>
+  <rect x="192" y="188" width="208" height="20" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="296" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">cache.get(key)</text>
+  <text x="296" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">O(1) key match</text>
+  <line x1="413" y1="190" x2="424" y2="190" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="428" y="144" width="228" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="440" y="151" width="204" height="3" rx="2" fill="#047857"/>
+  <text x="542" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Rebind Parameters</text>
+  <text x="542" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Zero AST re-parse</text>
+  <rect x="438" y="188" width="208" height="20" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="542" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">Cached transform</text>
+  <text x="542" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Coerce bound args</text>
+  <line x1="659" y1="190" x2="670" y2="190" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="674" y="144" width="228" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="686" y="151" width="204" height="3" rx="2" fill="#047857"/>
+  <text x="788" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Direct Cursor Execution</text>
+  <text x="788" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Precompiled SQL</text>
+  <rect x="684" y="188" width="208" height="20" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="788" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">cursor.execute()</text>
+  <text x="788" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Fast-path result</text>
+  <text x="460" y="248" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#475569">Repeat calls skip parameter extraction and SQLGlot AST parsing via per-driver MRU/LRU keys.</text>
+</svg>

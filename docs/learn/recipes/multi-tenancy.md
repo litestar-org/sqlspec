@@ -4,13 +4,22 @@ Keep each customer's rows in one `projects` table with PostgreSQL row-level secu
 
 ## Choose an Isolation Model
 
+<figure class="sqlspec-diagram">
+  <img src="../../assets/diagrams/request-tenant-lifecycle-light.svg#only-light" alt="SQLSpec request tenant resolution and lease lifecycle" loading="lazy" />
+  <img src="../../assets/diagrams/request-tenant-lifecycle-dark.svg#only-dark" alt="SQLSpec request tenant resolution and lease lifecycle" loading="lazy" />
+</figure>
+
 | Model | Boundary | SQLSpec configuration |
 | --- | --- | --- |
 | Shared tables with RLS | A database policy checks each row | `tenant_strategy="rls"` on a shared session pool |
 | Schema per tenant | Separate namespaces in one database | A trusted schema resolver or dedicated schema configs |
 | Database per tenant | Separate databases and pools | One configuration per `bind_key` |
 
-This guide uses shared tables. For request auth, see the [Tenant Request Contract](multi-tenancy-frameworks.md) and its [framework guides](multi-tenancy-frameworks.md#framework-guides). For worker tasks and server setup, see [Tenant Operations](multi-tenancy-operations.md).
+This guide focuses on shared tables across SQLSpec's 3-page multi-tenancy layout:
+
+- **[Multi-Tenancy](multi-tenancy.md)** (this page): database policies, session leases, and pool settings across all `13` tenant-capable adapters (`asyncpg`, `psycopg`, `psqlpy`, `pg8000`, `cockroach_asyncpg`, `cockroach_psycopg`, `oracledb`, `mssql_python`, `pymssql`, `db2`, `pydrda`, `snowflake`, `databricks`).
+- **[Framework Guides](multi-tenancy-frameworks.md)**: the shared request contract and tabbed setup guides for Litestar, FastAPI, Starlette, Flask, and Sanic.
+- **[Tenant Operations](multi-tenancy-operations.md)**: worker scopes, explicit bypass, failure cleanup, and per-adapter deployment limits.
 
 ## Create the Policy and Application Role
 
@@ -69,11 +78,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Choose a tenant only after the app has checked the user's right to access it. Do not trust a raw header. Without an explicit tenant or an active tenant scope, SQLSpec raises `TenantContextError` before it takes a pool slot. An insert for `globex` in the `acme` session fails the write check.
-
-Sync configs use `with config.provide_session(tenant="acme") as session`. The `tenant` argument accepts a string, UUID, or `TenantContextPayload` with session variables. It binds the tenant through acquisition, application work, and cleanup, then restores the caller's context, including on failure or cancellation. It requires a configured `tenant_strategy`.
-
-Use `TenantContext.scope("acme")` (supports both `with` and `async with`) around several sessions when they share one tenant, or pass `bypass_tenant=True` to `provide_session(bypass_tenant=True)` for a pre-tenant login lookup or health probe. Calling `provide_session()` or passing `tenant=None` inherits the ambient scope. The lease takes one snapshot of the tenant; a later scope change does not alter an open session. Enabling a tenant strategy does not change commit behavior: each adapter's sessions and connections commit or discard unfinished work exactly as they do without one. Call `session.commit()` to save writes portably.
+- **Authorize first**: Choose a tenant only after verifying the user's access; never trust a raw header. An insert for `globex` inside an `acme` session fails the RLS write check.
+- **Fail closed before checkout**: Without an explicit tenant or an active tenant scope, SQLSpec raises `TenantContextError` before taking a pool slot.
+- **Bind via `provide_session`**: Sync configs use `with config.provide_session(tenant="acme") as session`. The `tenant` argument accepts a string, UUID, or `TenantContextPayload` with session variables; it requires a configured `tenant_strategy`, snapshots the tenant for the lease, and restores the caller's context on exit, failure, or cancellation.
+- **Share scope or bypass**: Wrap multiple sessions in `TenantContext.scope("acme")` (supports `with` and `async with`) so `provide_session()` or `tenant=None` inherits the ambient scope (subsequent scope changes do not alter an already-open lease). Pass `provide_session(bypass_tenant=True)` for a pre-tenant login lookup or health probe.
+- **Commit explicitly**: Enabling a tenant strategy does not change commit semantics; call `session.commit()` to persist writes portably.
 
 ## Preserve Pool Settings
 
@@ -97,7 +106,9 @@ config = AsyncpgConfig(
 )
 ```
 
-Reserve `driver_features["tenant_session_baseline"]` for settings introduced dynamically inside `init` or `setup` pool hooks that `asyncpg`'s `RESET ALL` clears on release. Pure codec hooks registered via `on_connection_create` default `tenant_session_baseline` to `{}` automatically, whereas `init` and `setup` require an explicit `tenant_session_baseline` (`{}` when they set no lasting GUCs). A baseline value must agree with the same key in `server_settings`. See the [asyncpg reference](../../reference/adapters/asyncpg.md) for details.
+- **Pure codec hooks (`on_connection_create`)**: Default `driver_features["tenant_session_baseline"]` to `{}` automatically because they introduce no lasting server GUCs.
+- **Dynamic `init` / `setup` hooks**: Reserve `driver_features["tenant_session_baseline"]` for settings introduced dynamically inside `init` or `setup` pool hooks that `asyncpg`'s `RESET ALL` clears on release (`{}` when they set no lasting GUCs).
+- **Consistent baseline values**: Any key in `tenant_session_baseline` must match the value configured for that same key in `server_settings`. See the [asyncpg reference](../../reference/adapters/asyncpg.md) for details.
 
 ## Transaction-Mode Pooler Alternative
 
@@ -122,8 +133,6 @@ The final `true` limits the setting to that transaction. A commit or rollback cl
 
 ## Schema and Database Alternatives
 
-For PostgreSQL schemas, pass `AsyncpgRLSStrategy(schema_resolver=...)`. This trusted function maps the tenant payload to a schema. Names must match `[a-z_][a-z0-9_]*`. SQLSpec quotes the name and restores the old `search_path`. Never use raw request input as a schema name. For Oracle or Db2, use a dedicated pool with a fixed schema.
-
-For separate databases, give each tenant a config with its own `bind_key` on `SQLSpec`. Check access before choosing the config. Each config owns its pool, so it can use its own login and maintenance schedule.
-
-Run [migrations](../migrations.md) with a separate admin config and pool. Omit `tenant_strategy` on that config. See [Tenant Operations](multi-tenancy-operations.md) for bypass scopes, cleanup errors, Oracle VPD, and SQL Server setup.
+- **Schema per tenant**: For PostgreSQL schemas, pass `AsyncpgRLSStrategy(schema_resolver=...)`. This trusted function maps the tenant payload to a schema matching `[a-z_][a-z0-9_]*`. SQLSpec quotes the identifier and restores the prior `search_path`; never pass raw request input as a schema name. For Oracle or Db2, use a dedicated pool with a fixed schema.
+- **Database per tenant**: Give each tenant its own config and `bind_key` on `SQLSpec`. Verify authorization before selecting the config; each config owns an isolated pool, login, and maintenance schedule.
+- **Migrations and operations**: Run [migrations](../migrations.md) on a separate admin config and pool without `tenant_strategy`. See [Tenant Operations](multi-tenancy-operations.md) for bypass scopes, cleanup errors, and all `13` adapter deployment rules.

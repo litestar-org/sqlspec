@@ -4,17 +4,17 @@ Python database drivers disagree on parameter placeholder syntax: PostgreSQL `as
 
 ## Named and Positional Binding
 
-Pass named parameters either as keyword arguments (`status="active"`) or as a dictionary (`{"status": "active"}`), and positional parameters as positional arguments or a tuple/list:
+Pass named parameters as keyword arguments (`status="active"`) or as a dictionary (`{"status": "active"}`), and positional parameters as positional arguments or a tuple/list:
 
 ```{ .python title="docs/examples/drivers/parameter_binding.py" }
 --8<-- "docs/examples/drivers/parameter_binding.py:example"
 ```
 
-When the same named parameter (`:status`) appears multiple times in a query, SQLSpec binds the value once by name and expands positional placeholders (`$1`, `?`, `%s`) in occurrence order automatically for drivers that only support positional wire binding.
+When a named parameter (`:status`) appears multiple times, SQLSpec binds it once by name and expands positional placeholders (`$1`, `?`, `%s`) in occurrence order for positional-only drivers.
 
 ### Reusable SQL Statement Objects
 
-In addition to passing SQL strings directly to `session.select(...)` (see [Querying](querying.md) and named queries in [SQL Files](sql-files.md)), you can construct an explicit `SQL` statement object with pre-bound positional or named parameters and execute or inspect it across sessions:
+Beyond passing SQL strings directly to `session.select(...)` (see [Querying](querying.md) and named queries in [SQL Files](sql-files.md)), you can construct an explicit `SQL` statement with pre-bound parameters and run or inspect it across sessions:
 
 ```python
 from sqlspec import SQL, SQLSpec
@@ -56,12 +56,14 @@ session.execute_many(
 
 ## Cross-Dialect Placeholder Translation
 
-```mermaid
-flowchart LR
-    Params["Input SQL + Parameters (:name, ?, $1)"] --> Lexer["SQL Lexer (Skips Strings & Casts)"]
-    Lexer --> Profile["Dialect Parameter Profile"]
-    Profile --> Wire["Compiled SQL + Bound Wire Args"]
-```
+<figure class="sqlspec-diagram">
+  <img src="../assets/diagrams/parameter-pipeline-light.svg#only-light" alt="SQLSpec 4-stage parameter parsing, SQLGlot normalization, AST filtering, and wire placeholder transformation pipeline" loading="lazy" />
+  <img src="../assets/diagrams/parameter-pipeline-dark.svg#only-dark" alt="SQLSpec 4-stage parameter parsing, SQLGlot normalization, AST filtering, and wire placeholder transformation pipeline" loading="lazy" />
+</figure>
+
+Each statement passes through four compilation stages (`Parse Parameters`, `SQLGlot-Compatible SQL`, `SQLGlot Normalize & Filter`, and `Apply Parameter Transforms`) before reaching the driver.
+
+--8<-- "tools/docs/includes/parameter_pipeline_explorer.html"
 
 | Input Style Written in SQL | Example | `asyncpg` | `sqlite` | `duckdb` | `spanner` |
 | --- | --- | --- | --- | --- | --- |
@@ -69,21 +71,29 @@ flowchart LR
 | Positional qmark (`?`) | `WHERE id = ?` | `WHERE id = $1` | `WHERE id = ?` | `WHERE id = ?` | `WHERE id = @param_0` |
 | Positional numeric (`$1`) | `WHERE id = $1` | `WHERE id = $1` | `WHERE id = ?` | `WHERE id = $1` | `WHERE id = @param_0` |
 
-String literals (`'active:1'`), SQL comments, PostgreSQL type casts (`value::text`), and JSONB operators are preserved by the lexer without false-positive placeholder rewriting.
+String literals (`'active:1'`), SQL comments, PostgreSQL type casts (`value::text`), and JSONB operators are preserved by the lexer without false-positive placeholder rewriting:
 
-Bracket identifiers (`[my col]`) never contain placeholders on SQLite and the SQL Server family (SQL Server, Sybase, SQL Anywhere), and nested block comments (`/* outer /* inner */ still comment */`) never contain placeholders on PostgreSQL-family dialects and DuckDB. PostgreSQL and DuckDB array subscripts (`arr[?]`, `[1, 2, 3][:2]`) keep their placeholders. A string literal, quoted identifier, or comment that is never closed hides every placeholder after it, so execution fails with a parameter-count error instead of binding values to the wrong positions.
-
-`psycopg` receives literal `%` characters exactly as written. SQL that uses `?`, `:name`, or `$1` placeholders keeps `'100%'` and `'a%%b'` unchanged on the wire. Only SQL written with `%s` or `%(name)s` placeholders uses `%%` as the escape for a literal percent sign.
+- **Bracket identifiers**: `[my col]` never contains placeholders on SQLite or the SQL Server family (SQL Server, Sybase, SQL Anywhere).
+- **Nested block comments**: `/* outer /* inner */ still comment */` skips placeholders across the entire outer comment on PostgreSQL-family dialects and DuckDB.
+- **Array subscripts**: PostgreSQL and DuckDB subscripts (`arr[?]`, `[1, 2, 3][:2]`) retain their placeholders.
+- **Unclosed literals or comments**: An unclosed string literal, quoted identifier, or comment hides every placeholder after it, raising a parameter-count error instead of misbinding values.
+- **`psycopg` literal `%` escaping**: SQL written with `?`, `:name`, or `$1` keeps `'100%'` and `'a%%b'` unchanged on the wire; only `%s` or `%(name)s` queries use `%%` to escape a literal percent sign.
 
 ## Script Parameters
 
-`execute_script(sql, parameters)` splits the script and gives each statement only the parameters it uses. Statements that start with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `WITH`, `VALUES`, `CALL` or `EXEC` (and `BEGIN` or `DECLARE` blocks on Oracle) bind their values like any other query. Every other statement, such as DDL, `SET`, `PRAGMA`, `DO`, `NOTIFY`, `COPY` and `VACUUM`, receives escaped literals because those statements cannot bind parameters. Positional placeholders are consumed in order across the script, numeric placeholders (`$1`) are renumbered per statement, and a statement that uses a name that was not supplied raises `SQLSpecError`.
+`execute_script(sql, parameters)` splits the script and delivers each statement only the parameters it uses:
+
+- **Bound parameter statements**: Statements starting with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `WITH`, `VALUES`, `CALL`, or `EXEC` (plus `BEGIN` and `DECLARE` blocks on Oracle) bind parameters like ordinary queries.
+- **Escaped literal statements**: Statements that cannot bind parameters—such as DDL, `SET`, `PRAGMA`, `DO`, `NOTIFY`, `COPY`, and `VACUUM`—receive escaped literal values instead.
+- **Consumption and errors**: Positional placeholders consume values in script order, numeric `$1` placeholders renumber per statement, and a missing named parameter raises `SQLSpecError`.
 
 ## Keep Parameter Styles Consistent When Using Filters
 
-Composable `StatementFilter` objects—such as `LimitOffsetFilter`, `BeforeAfterFilter`, `SearchFilter`, and `InCollectionFilter`—append **named** parameters (like `:limit` and `:offset`) to the compiled statement.
+Composable `StatementFilter` objects (`LimitOffsetFilter`, `BeforeAfterFilter`, `SearchFilter`, `InCollectionFilter`) append **named** parameters such as `:limit` and `:offset` to the compiled statement.
 
-Do not mix positional query parameters (`?` with a tuple/list) and `StatementFilter` instances on the same call. When a statement contains both positional and named parameters, named parameter resolution takes precedence and positional values cannot be matched cleanly. Always bind primary query arguments as named parameters when attaching filters:
+- Do not mix positional placeholders (`?` with a tuple/list) and `StatementFilter` objects in the same call.
+- Named parameter resolution takes precedence when both styles appear, preventing clean positional matching.
+- Bind primary query arguments as named parameters whenever attaching filters:
 
 ```python
 from sqlspec import SQLSpec

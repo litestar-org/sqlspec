@@ -10,7 +10,7 @@ from sqlspec.dialects import (
     Spanner,
     SQLAnywhere,
     Sybase,
-    Teradata,
+    Vantage,
 )
 ```
 

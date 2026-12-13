@@ -25,7 +25,9 @@ _FRONTMATTER_TITLE_PATTERN = re.compile(r"^[ \t]*title:[ \t]*(.+?)[ \t]*$", re.M
 _SNIPPET_PATTERN = re.compile(r'^([ \t]*)--8<--[ \t]+"([^"\n]+)"[ \t]*$', re.MULTILINE)
 _HEADING_PATTERN = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 _HTML_BLOCK_PATTERN = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_PRE_BLOCK_PATTERN = re.compile(r"(<(?:pre|textarea)\b[^>]*>.*?</(?:pre|textarea)>)", re.IGNORECASE | re.DOTALL)
+_PRESERVED_BLOCK_PATTERN = re.compile(
+    r"<(?P<tag>pre|textarea|script|style)\b[^>]*>.*?</(?P=tag)>", re.IGNORECASE | re.DOTALL
+)
 _LEADING_SPACE_PATTERN = re.compile(r"^[ \t]+", re.MULTILINE)
 _MULTI_NEWLINE_PATTERN = re.compile(r"\n{2,}")
 _SECTION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -53,19 +55,20 @@ def build_postbuild_artifacts(config_path: Path, docs_dir: Path, site_dir: Path)
 
 
 def compact_site_html(site_dir: Path) -> int:
-    """Strip non-semantic Jinja indentation whitespace outside <pre> and <textarea> blocks in built HTML files."""
+    """Strip non-semantic Jinja indentation whitespace outside pre, textarea, script, and style blocks."""
     if not site_dir.is_dir():
         return 0
     compacted = 0
     for html_file in sorted(site_dir.rglob("*.html")):
         raw = html_file.read_text(encoding="utf-8", errors="replace")
-        parts = _PRE_BLOCK_PATTERN.split(raw)
-        updated = "".join(
-            part
-            if part.lower().startswith(("<pre", "<textarea"))
-            else _LEADING_SPACE_PATTERN.sub("", _MULTI_NEWLINE_PATTERN.sub("\n", part))
-            for part in parts
-        )
+        chunks: list[str] = []
+        cursor = 0
+        for match in _PRESERVED_BLOCK_PATTERN.finditer(raw):
+            chunks.append(_compact_html_chunk(raw[cursor : match.start()]))
+            chunks.append(match.group(0))
+            cursor = match.end()
+        chunks.append(_compact_html_chunk(raw[cursor:]))
+        updated = "".join(chunks)
         if updated != raw:
             html_file.write_text(updated, encoding="utf-8")
             compacted += 1
@@ -450,6 +453,11 @@ def _render_redirect_html(*, target_path: str, default_hash: str, refresh_url: s
         "</body>\n"
         "</html>\n"
     )
+
+
+def _compact_html_chunk(chunk: str) -> str:
+    """Collapse repeated blank lines and strip leading horizontal indentation from non-verbatim HTML."""
+    return _LEADING_SPACE_PATTERN.sub("", _MULTI_NEWLINE_PATTERN.sub("\n", chunk))
 
 
 if __name__ == "__main__":

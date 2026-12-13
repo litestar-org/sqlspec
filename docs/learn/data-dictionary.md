@@ -1,14 +1,11 @@
 # Data Dictionary
 
-Every SQLSpec driver exposes `session.data_dictionary`—a dialect-aware catalog introspection and DDL synthesis interface returning normalized typed metadata (`TableMetadata`, `ColumnMetadata`, `IndexMetadata`, `ForeignKeyMetadata`, `ColumnProfileMetadata`, `DDLResult`, `VersionInfo`) across SQLite, PostgreSQL, CockroachDB, MySQL, MariaDB, Oracle, SQL Server, Teradata Vantage, Sybase ASE, SAP SQL Anywhere, IBM Db2, DuckDB, BigQuery, Snowflake, and Cloud Spanner.
+Every SQLSpec driver exposes `session.data_dictionary`, a dialect-aware catalog introspection and DDL synthesis interface returning normalized typed metadata (`TableMetadata`, `ColumnMetadata`, `IndexMetadata`, `ForeignKeyMetadata`, `ColumnProfileMetadata`, `DDLResult`, `VersionInfo`) across 16 dialects: SQLite, PostgreSQL, CockroachDB, MySQL, MariaDB, Oracle, SQL Server, Teradata Vantage, Sybase ASE, SAP SQL Anywhere, IBM Db2, DuckDB, Databricks, BigQuery, Snowflake, and Cloud Spanner.
 
-```mermaid
-flowchart LR
-    Session["session.data_dictionary"] --> Cache["L1 / L2 Metadata Cache"]
-    Cache --> Loader["Dialect SQL Catalog (.sql)"]
-    Loader --> Normalize["Normalized Metadata Structs"]
-    Normalize --> DDL["Native / AST DDL & Transpilation"]
-```
+1. **Session entry**: Call `session.data_dictionary` on any sync or async driver session.
+2. **L1 / L2 metadata cache**: Reuse cached catalog descriptors and server version facts across calls.
+3. **Dialect `.sql` catalog**: Execute engine-specific catalog queries via SQLSpec's built-in `.sql` files.
+4. **Normalized structs and AST DDL**: Return typed metadata records or synthesize and transpile dialect-valid DDL.
 
 For the complete catalog of SQL introspection queries and `DialectConfig` profiles executed per engine, see the [Dialect SQL Catalogs Reference](../reference/data-dictionary/dialects/index.md).
 
@@ -95,13 +92,13 @@ with spec.provide_session(config) as session:
 
 ## DDL Extraction, Cross-Dialect Synthesis, and Table Profiling
 
-`get_ddl` and `get_schema_ddl` prefer native catalog DDL where supported (SQLite `sqlite_master`, DuckDB `duckdb_tables()`, CockroachDB `SHOW CREATE`, BigQuery `INFORMATION_SCHEMA.TABLES`, Snowflake `GET_DDL`) and synthesize dialect-valid AST DDL from catalog metadata otherwise—with optional cross-dialect transpilation via `target_dialect`:
+`get_ddl` and `get_schema_ddl` extract native catalog DDL where supported (`sqlite_master` on SQLite, `duckdb_tables()` on DuckDB, `SHOW CREATE` on CockroachDB, `INFORMATION_SCHEMA.TABLES` on BigQuery, `GET_DDL` on Snowflake) and synthesize dialect-valid AST DDL otherwise, with optional cross-dialect transpilation via `target_dialect`:
 
 ```{ .python title="docs/examples/patterns/schema_ddl_and_inference.py" }
 --8<-- "docs/examples/patterns/schema_ddl_and_inference.py:example"
 ```
 
-When migrating loosely typed staging tables (`TEXT` / `VARCHAR` landing zones) or raw JSON/Arrow datasets, `get_table_profile` and `infer_table_ddl_from_data` inspect live sample values to recommend tighter types (`BIGINT`, `NUMERIC(p, s)`, `BOOLEAN`, `DATE`, `TIMESTAMP`, `UUID`) and `NOT NULL` constraints.
+For loosely typed `TEXT` or `VARCHAR` staging tables and raw JSON or Arrow datasets, `get_table_profile` and `infer_table_ddl_from_data` sample live rows to recommend narrower column types (`BIGINT`, `NUMERIC(p, s)`, `BOOLEAN`, `DATE`, `TIMESTAMP`, `UUID`) and `NOT NULL` constraints.
 
 !!! note "Cross-Dialect Transpilation"
     Pass `target_dialect` to `get_ddl` or `get_schema_ddl` to transpile catalog DDL from one database engine to another using SQLGlot AST compilation.
@@ -120,14 +117,14 @@ edges = dependency_edges_from_foreign_keys(foreign_keys)
 sorted_plan = sort_dependencies(edges)
 ```
 
-`get_optimal_type` adapts automatically to server capabilities—for example, selecting native `JSON` on Oracle 21c+/26ai vs `CLOB` on older releases, `JSONB` on PostgreSQL, or `STRUCT`/`JSON` on analytical engines—making multi-adapter extension stores (`ADK`, `Events`, `Litestar`) portable without hardcoded version branches.
+`get_optimal_type` adapts automatically to server capabilities—for example, selecting `JSON` on Oracle 21c+/26ai vs `CLOB` on older releases, `JSONB` on PostgreSQL, or `STRUCT`/`JSON` on analytical engines—so multi-adapter extension stores (`ADK`, `Events`, `Litestar`) stay portable without version branches.
 
 ## Identifier Quoting vs Catalog Lookups
 
-Catalog views store unquoted identifier names (`schema_versions`, not `"schema_versions"`). Pass bare table and schema names (`table="members"`, `schema="public"`) to `data_dictionary` methods. Synthesized DDL quotes reserved words and mixed-case catalog names automatically for the target dialect.
+Catalog views store unquoted identifier names (`schema_versions`, not `"schema_versions"`).
 
 !!! tip "Bare Catalog Identifiers"
-    Always pass bare unquoted identifier names (`table="members"`, `schema="public"`) to `data_dictionary` methods. SQLSpec normalizes catalog queries and quotes reserved words or mixed-case identifiers automatically in generated DDL.
+    Always pass bare unquoted identifier names (`table="members"`, `schema="public"`) to `data_dictionary` methods. SQLSpec normalizes catalog lookups and quotes reserved words or mixed-case identifiers automatically in generated DDL.
 
 ## Recap
 

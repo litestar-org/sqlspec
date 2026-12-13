@@ -34,20 +34,90 @@ Synchronous and asynchronous CockroachDB adapters built on `psycopg` v3 with `SQ
 ::: sqlspec.adapters.cockroach_psycopg.CockroachPsycopgConnectionConfig
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
 
 ::: sqlspec.adapters.cockroach_psycopg.CockroachPsycopgPoolConfig
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgConnectionConfig,sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgPoolConfig -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `conninfo` | `str` | - | CockroachDB libpq connection URI or keyword/value conninfo string. |
+| `host` | `str` | - | CockroachDB node or load-balancer hostname. |
+| `port` | `int` | `26257` | CockroachDB SQL TCP port (defaults to `26257`). |
+| `user` | `str` | - | CockroachDB SQL username. |
+| `password` | `str` | - | Password or JWT token for `user`. |
+| `dbname` | `str` | - | Target CockroachDB database name. |
+| `connect_timeout` | `int` | - | Connection establishment timeout in seconds. |
+| `options` | `str` | - | Command-line startup session options sent to CockroachDB. |
+| `default_transaction_use_follower_reads` | `bool` | - | Enable bounded-staleness follower reads for read-only transactions. |
+| `results_buffer_size` | `int` | - | CockroachDB server result streaming buffer size in bytes. |
+| `statement_timeout` | `int` | - | Per-statement execution timeout in milliseconds. |
+| `idle_in_transaction_session_timeout` | `int` | - | Idle-in-transaction timeout in milliseconds before aborting open transactions. |
+| `application_name` | `str` | - | Application identifier visible in CockroachDB session diagnostics. |
+| `sslmode` | `str` | - | libpq TLS verification mode (such as `require` or `verify-full`). |
+| `sslcert` | `str` | - | Path to the client TLS certificate file. |
+| `sslkey` | `str` | - | Path to the client TLS private key file. |
+| `sslrootcert` | `str` | - | Path to the root CA certificate bundle. |
+| `autocommit` | `bool` | - | Enable Psycopg autocommit mode outside explicit transactions. |
+| `prepare_threshold` | `int or None` | - | Executions before Psycopg prepares a statement server-side, or `None` to disable. |
+| `row_factory` | `Callable[..., Any]` | - | Custom Psycopg row factory applied to raw connections. |
+| `cursor_factory` | `type[Any]` | - | Custom Psycopg cursor class used by raw connections. |
+| `context` | `Any` | - | Psycopg `AdaptContext` providing custom type adapters. |
+| `cluster` | `str` | - | CockroachDB Serverless / Cloud routing cluster identifier. |
+| `extra` | `dict[str, Any]` | - | Additional libpq keyword parameters merged into `connect`. |
+| `min_size` | `int` | - | Minimum number of connections maintained in `ConnectionPool` / `AsyncConnectionPool`. |
+| `max_size` | `int` | - | Maximum number of connections allowed in the pool. |
+| `name` | `str` | - | Diagnostic pool name used in logs and worker threads. |
+| `timeout` | `float` | - | Maximum wait time in seconds when acquiring a connection from the pool. |
+| `max_waiting` | `int` | - | Maximum queued callers waiting for an available connection (`0` means unlimited). |
+| `max_lifetime` | `float` | - | Maximum lifetime in seconds before a pooled connection is recycled. |
+| `max_idle` | `float` | - | Maximum idle time in seconds before shrinking connections above `min_size`. |
+| `reconnect_timeout` | `float` | - | Duration in seconds the pool retries failed connection attempts before invoking `reconnect_failed`. |
+| `reconnect_failed` | `Callable[..., Any]` | - | Callback invoked when pool reconnection attempts exceed `reconnect_timeout`. |
+| `num_workers` | `int` | - | Number of background maintenance worker threads/tasks managed by the pool. |
+| `configure` | `Callable[..., Any]` | - | Callback invoked once on each newly created connection before entering the pool. |
+| `check` | `Callable[..., Any]` | - | Health-check callback invoked before handing out a pooled connection. |
+| `reset` | `Callable[..., Any]` | - | Callback invoked to clean connection state when returned to the pool. |
+| `open` | `bool or None` | - | Whether to open the pool immediately during construction. |
+| `close_returns` | `bool` | - | Make `conn.close()` return the connection to the pool instead of closing the socket. |
+| `kwargs` | `dict[str, Any]` | - | Explicit connection keyword dictionary passed to `psycopg.connect`. |
+<!-- GENERATED:END config-table:sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgConnectionConfig,sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgPoolConfig -->
 
 ::: sqlspec.adapters.cockroach_psycopg.CockroachPsycopgDriverFeatures
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgDriverFeatures -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tenant_strategy` | `SyncTenantStrategy or AsyncTenantStrategy or TenantStrategyShorthand or None` | - | Opt-in tenant strategy, or the `"rls"` shorthand, applied to every session and connection lease. |
+| `pooler_mode` | `Literal['session', 'transaction', 'statement', 'auto'] or None` | - | Tenant connections require session affinity. |
+| `enable_native_storage` | `bool` | - | Opt in to server-side CockroachDB `EXPORT` and `IMPORT INTO` storage operations. |
+| `native_storage_csv_options` | `_NativeStorageCSVOptions` | - | Explicit CSV markers mapping supporting `nullas` (export NULL string), `nullif` (import NULL string), and `skip` (header line count to skip on import). |
+| `enable_auto_retry` | `bool` | - | Automatically retry CockroachDB `40001` serialization failure transactions with backoff. |
+| `max_retries` | `int` | - | Maximum retry attempts on `40001` transaction serialization conflicts. |
+| `retry_delay_base_ms` | `float` | - | Initial exponential backoff delay in milliseconds between serialization retries. |
+| `retry_delay_max_ms` | `float` | - | Upper bound in milliseconds on exponential backoff delay between retries. |
+| `enable_retry_logging` | `bool` | - | Emit structured debug/warning logs when serialization retries occur. |
+| `enable_follower_reads` | `bool` | - | Allow `AS OF SYSTEM TIME` follower-read clauses on read queries. |
+| `default_staleness` | `str` | - | Default `AS OF SYSTEM TIME` staleness expression (such as `'-5s'` or `follower_read_timestamp()`). |
+| `json_serializer` | `Callable[[Any], str]` | `to_json` | Custom JSON serializer applied to statement parameters (defaults to `to_json`). |
+| `json_deserializer` | `Callable[[str], Any]` | `from_json` | Custom JSON deserializer retained alongside `json_serializer` (defaults to `from_json`). |
+| `on_connection_create` | `Callable[..., Any]` | - | Sync or async callback invoked with each raw Psycopg connection after internal setup. |
+| `reset_session_on_release` | `bool` | `False` | Run `DISCARD ALL` on each connection before it returns to the pool (defaults to `False`). |
+| `enable_events` | `bool` | - | Enable durable queue-backed SQLSpec event channel support. |
+| `events_backend` | `Literal['poll_queue']` | - | Event channel backend (`poll_queue` for CockroachDB table-backed polling). |
+<!-- GENERATED:END config-table:sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgDriverFeatures -->
 
 ::: sqlspec.adapters.cockroach_psycopg.CockroachPsycopgRetryConfig
     options:
