@@ -1375,6 +1375,11 @@ def test_query_cache_mru_stats_and_clear_semantics() -> None:
     assert stats.evictions == 1
     assert stats.total_operations == 4
 
+    replacement = _make_cached_query("SELECT 4")
+    qcache.set("SELECT 1", replacement)
+    assert qcache.get("SELECT 1") is replacement
+    assert qcache.get("SELECT 3") is e3
+    assert qcache.get("SELECT 1") is replacement
     qcache.clear()
     assert qcache._last_item is None
     assert len(qcache) == 0
@@ -1382,6 +1387,7 @@ def test_query_cache_mru_stats_and_clear_semantics() -> None:
     assert qcache.get("SELECT 3") is None
 
 
+@requires_patchable_internals
 def test_query_cache_replacement_during_lookup_cannot_restore_stale_entry() -> None:
     """Interleave a replacement between the backing lookup and MRU promotion."""
     cache = cache_module.QueryCache(max_size=2)
