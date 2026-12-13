@@ -1617,7 +1617,7 @@ def test_cached_pragma_returns_rows_on_repeated_execution(sqlite_sync_driver: Sq
 def test_sync_statement_cache_respects_auto_begin_on_write(
     tmp_path: Path, auto_begin: bool, query_sql: str, params: Any, expects_begin: bool
 ) -> None:
-    cfg = SqliteConfig(connection_config={"database": str(tmp_path / "cache_sync.sqlite"), "autocommit": True})
+    cfg = SqliteConfig(connection_config={"database": str(tmp_path / "cache_sync.sqlite"), "isolation_level": None})
     try:
         with cfg.provide_session() as setup:
             setup.execute("CREATE TABLE lazy_cache_items (id INTEGER)")
@@ -1649,7 +1649,7 @@ def test_sync_statement_cache_respects_auto_begin_on_write(
 async def test_async_statement_cache_respects_auto_begin_on_write(
     tmp_path: Path, auto_begin: bool, query_sql: str, params: Any, expects_begin: bool
 ) -> None:
-    cfg = AiosqliteConfig(connection_config={"database": str(tmp_path / "cache_async.sqlite"), "autocommit": True})
+    cfg = AiosqliteConfig(connection_config={"database": str(tmp_path / "cache_async.sqlite"), "isolation_level": None})
     try:
         async with cfg.provide_session() as setup:
             await setup.execute("CREATE TABLE lazy_cache_items (id INTEGER)")
