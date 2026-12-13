@@ -23,6 +23,7 @@ Starlette lifespan management, autocommit and manual transaction ASGI middleware
 ::: sqlspec.extensions.starlette._state.SQLSpecConfigState
     options:
       heading_level: 3
+      members: false
 
 ## ASGI Transaction Middleware
 
