@@ -6,7 +6,7 @@ adapter and optional dependency shims can evolve without expanding the public
 API.
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeAlias
 
@@ -224,15 +224,18 @@ SupportedSchemaModel: TypeAlias = (
 
 :class:`msgspec.Struct` | :class:`pydantic.BaseModel` | :class:`DataclassProtocol` | :class:`AttrsInstance`
 """
-StatementParameters: TypeAlias = "dict[str, object] | list[object] | tuple[object, ...] | object | None"
-"""
-Type alias for statement parameters.
+StatementParameters: TypeAlias = Mapping[str, Any] | Sequence[Any] | Any | None
+"""Type alias for statement parameters.
+
+Uses a single ``Sequence[Any]`` branch and ``Any`` rather than separate
+``list``/``tuple`` branches or ``object`` so runtime introspection via
+``typing.get_type_hints()``, ``msgspec``, and Litestar signature models
+composes cleanly, including unions with ``StatementFilter``.
 
 Represents:
-    - :type:`dict[str, object]`
-    - :type:`list[object]`
-    - :type:`tuple[object, ...]`
-    - :type:`object`
+    - :type:`collections.abc.Mapping[str, Any]`
+    - :type:`collections.abc.Sequence[Any]`
+    - :type:`typing.Any`
     - :type:`None`
 """
 ArrowReturnFormat: TypeAlias = Literal["table", "reader", "batch", "batches"]

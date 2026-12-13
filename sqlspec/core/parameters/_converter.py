@@ -1099,7 +1099,7 @@ class ParameterConverter:
         param: "ParameterInfo",
         unique_params: "dict[str, int]",
         explicit_indexes: bool = False,
-    ) -> object | None:
+    ) -> Any:
         if param.style in _OCCURRENCE_KEYED_STYLES or not param.name:
             param_key = f"{param.placeholder_text}_{param.ordinal}"
         else:
