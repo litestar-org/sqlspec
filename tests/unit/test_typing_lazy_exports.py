@@ -325,7 +325,8 @@ def test_base_model_stub_pydantic_v2_parity() -> None:
 
     assert private_typing.BaseModelStub.model_rebuild() is None
     assert private_typing.BaseModelStub.model_rebuild(force=True) is True
-    assert constructed.model_post_init(None) is None
+    constructed.model_post_init(None)
+    assert constructed.model_dump() == {"name": "carol", "role": "admin"}
 
 
 def test_type_adapter_stub_pydantic_v2_parity() -> None:

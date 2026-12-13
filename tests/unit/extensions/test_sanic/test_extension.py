@@ -133,9 +133,9 @@ def test_sanic_live_requests_preserve_commit_rollback_and_lazy_locks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_code: int, expected_rows: list[tuple[int]]
 ) -> None:
     """Live Sanic requests skip DB objects on /nodb while preserving sync/async commit and rollback."""
-    sanic_mod = pytest.importorskip("sanic")
-    sanic_cls = sanic_mod.Sanic
-    sanic_response = sanic_mod.response
+    pytest.importorskip("sanic")
+    from sanic import Sanic, response
+
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
 
@@ -154,20 +154,20 @@ def test_sanic_live_requests_preserve_commit_rollback_and_lazy_locks(
     config = CountingSyncConfig(
         connection_config={"database": database}, extension_config={"sanic": {"commit_mode": "autocommit"}}
     )
-    app = sanic_cls(f"SQLSpecLazySanic{uuid4().hex}")
+    app: Sanic[Any, Any] = Sanic(f"SQLSpecLazySanic{uuid4().hex}")
     app.config.USE_UVLOOP = False
     plugin = SQLSpecPlugin(config, app)
 
     @app.get("/nodb")
     async def nodb(request: Any) -> Any:
         assert not any(isinstance(val, asyncio.Lock) for val in vars(request.ctx).values())
-        return sanic_response.json({"ok": True})
+        return response.json({"ok": True})
 
     @app.post("/write")
     async def write(request: Any) -> Any:
         session = plugin.get_session(request)
         session.execute("INSERT INTO items VALUES (:status)", {"status": status_code})
-        return sanic_response.json({"ok": True}, status=status_code)
+        return response.json({"ok": True}, status=status_code)
 
     try:
         assert app.test_client.get("/nodb")[1].status == 200
@@ -175,7 +175,7 @@ def test_sanic_live_requests_preserve_commit_rollback_and_lazy_locks(
         assert app.test_client.post("/write")[1].status == status_code
         assert checkouts == [1]
     finally:
-        sanic_cls.unregister_app(app)
+        Sanic.unregister_app(app)
 
     with sqlite3.connect(database) as reader:
         assert reader.execute("SELECT status FROM items").fetchall() == expected_rows

@@ -684,8 +684,8 @@ def test_artifact_part_codec_mock_val_ser_fallback_never_cached(monkeypatch: pyt
 
     codec = _PartCodec()
     part = types.Part.from_text(text="fallback-part")
-    mock_ser = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="serializer")
-    mock_val = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="validator")
+    mock_ser: MockValSer[Any] = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="serializer")
+    mock_val: MockValSer[Any] = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="validator")
     dump_calls: list[str] = []
     validate_calls: list[bytes] = []
 

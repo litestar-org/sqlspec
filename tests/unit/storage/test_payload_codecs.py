@@ -10,7 +10,7 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -959,7 +959,7 @@ def test_decode_arrow_payload_sized_round_trips_and_schema_parity(
     assert table.schema == reference.schema
     assert table.equals(reference)
 
-    explicit_schema = pa.schema([("id", pa.int64()), ("val", pa.string())])
+    explicit_schema = pa.schema(cast("Any", [("id", pa.int64()), ("val", pa.string())]))
     typed_table = decode_arrow_payload(payload, format_choice, arrow_schema=explicit_schema)
     assert typed_table.schema == explicit_schema
     assert typed_table.to_pylist() == reference.to_pylist()

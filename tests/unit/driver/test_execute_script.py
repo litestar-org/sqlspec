@@ -661,25 +661,25 @@ async def test_driver_cache_hit_zero_alloc_and_error_mapping(
         db_path = str(tmp_path / "cache_hit_async.sqlite")
         async_config = AiosqliteConfig(connection_config={"database": db_path})
         try:
-            async with async_config.provide_session() as session:
-                session._cache_hit_executor = None
-                await session.execute("CREATE TABLE uniq_cache_items (id INT PRIMARY KEY)")
-                await session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
+            async with async_config.provide_session() as async_session:
+                async_session._cache_hit_executor = None
+                await async_session.execute("CREATE TABLE uniq_cache_items (id INT PRIMARY KEY)")
+                await async_session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
                 handler_calls = 0
-                driver_cls = type(session)
-                original_handler = driver_cls.handle_database_exceptions
+                async_driver_cls = type(async_session)
+                async_original_handler = async_driver_cls.handle_database_exceptions
 
                 def counting_async_handler(self: Any) -> Any:
                     nonlocal handler_calls
                     handler_calls += 1
-                    return original_handler(self)
+                    return async_original_handler(self)
 
-                monkeypatch.setattr(driver_cls, "handle_database_exceptions", counting_async_handler)
-                await session.execute("INSERT INTO uniq_cache_items VALUES (?)", (2,))
+                monkeypatch.setattr(async_driver_cls, "handle_database_exceptions", counting_async_handler)
+                await async_session.execute("INSERT INTO uniq_cache_items VALUES (?)", (2,))
                 assert handler_calls == 0
 
                 with pytest.raises(IntegrityError) as dup_exc:
-                    await session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
+                    await async_session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
                 assert isinstance(dup_exc.value.__cause__, sqlite3.IntegrityError)
                 assert handler_calls == 1
         finally:

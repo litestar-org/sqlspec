@@ -6,6 +6,7 @@ Tests for the canonical JSON serialization surface and contract-level regression
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -1374,9 +1375,15 @@ def test_lazy_type_encoders_concurrent_reads_use_atomic_snapshots() -> None:
     registry = _LazyTypeEncoders({**DEFAULT_TYPE_ENCODERS})
     dynamic_types = [type(f"_DynamicType{i}", (), {}) for i in range(64)]
 
+    def constant_encoder(index: int) -> "Callable[[Any], Any]":
+        def encode(_value: Any) -> Any:
+            return index
+
+        return encode
+
     def writer() -> None:
         for idx, dyn_type in enumerate(dynamic_types):
-            registry[dyn_type] = lambda _v, i=idx: i
+            registry[dyn_type] = constant_encoder(idx)
         for dyn_type in dynamic_types:
             registry.pop(dyn_type, None)
 
@@ -1460,7 +1467,8 @@ def test_msgspec_dumper_unified_cache_eviction_and_reset_preserves_asdict_fast_p
 @pytest.mark.parametrize("exclude_unset", [False, True])
 def test_pydantic_dumper_fast_path_batch_and_exclude_unset(exclude_unset: bool) -> None:
     """PydanticDumper uses SchemaSerializer/TypeAdapter batch fast path only when exclude_unset is False."""
-    pydantic = pytest.importorskip("pydantic")
+    pytest.importorskip("pydantic")
+    import pydantic
 
     from sqlspec.utils.serializers._schema import PydanticDumper
 
@@ -1478,6 +1486,8 @@ def test_pydantic_dumper_fast_path_batch_and_exclude_unset(exclude_unset: bool) 
     dumper = getattr(pipeline, "_dump")
     assert isinstance(dumper, PydanticDumper)
 
+    expected: list[dict[str, Any]]
+    expected_mixed: list[dict[str, Any]]
     if exclude_unset:
         assert dumper._serializer is None
         assert dumper._list_serializer is None
@@ -1499,7 +1509,8 @@ def test_pydantic_dumper_fast_path_batch_and_exclude_unset(exclude_unset: bool) 
 
 def test_pydantic_dumper_defer_build_and_custom_model_dump_override() -> None:
     """PydanticDumper never caches incomplete defer_build models and honors model_dump overrides."""
-    pydantic = pytest.importorskip("pydantic")
+    pytest.importorskip("pydantic")
+    import pydantic
 
     from sqlspec.utils.serializers._schema import PydanticDumper
 
@@ -1631,22 +1642,24 @@ def test_dataclass_dumper_nested_containers_empty_and_partial_eviction(monkeypat
 @pytest.mark.parametrize("use_slots", [True, False])
 def test_attrs_dumper_flat_direct_and_nested_fallback(monkeypatch: pytest.MonkeyPatch, use_slots: bool) -> None:
     """AttrsDumper emits direct dicts for flat scalar classes and uses attrs.asdict for nested classes."""
-    attrs = pytest.importorskip("attrs")
+    pytest.importorskip("attrs")
     from enum import Enum
+
+    import attrs
 
     from sqlspec.utils.serializers._schema import AttrsDumper
 
     class _Status(Enum):
         ACTIVE = "active"
 
-    @attrs.define(slots=use_slots)
+    @attrs.define(slots=use_slots)  # type: ignore[literal-required]
     class _FlatAttrs:
         user_id: str = attrs.field(alias="userId")
         count: int = 1
         status: _Status = _Status.ACTIVE
         computed: int = attrs.field(init=False, default=99)
 
-    @attrs.define(slots=use_slots)
+    @attrs.define(slots=use_slots)  # type: ignore[literal-required]
     class _NestedAttrs:
         name: str
         child: _FlatAttrs
@@ -1698,10 +1711,11 @@ def test_serialize_collection_mixed_empty_none_and_iterables(exclude_unset: bool
     from collections import OrderedDict
     from types import MappingProxyType
 
+    pytest.importorskip("pydantic")
+    pytest.importorskip("attrs")
+    import attrs
     import msgspec
-
-    pydantic = pytest.importorskip("pydantic")
-    attrs = pytest.importorskip("attrs")
+    import pydantic
 
     class _StructItem(msgspec.Struct, rename="camel"):
         user_id: str
@@ -1773,8 +1787,10 @@ def test_serialize_collection_mixed_empty_none_and_iterables(exclude_unset: bool
 
 def test_pydantic_and_attrs_dumpers_partial_half_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
     """PydanticDumper and AttrsDumper evict only the older half when reaching max cache size."""
-    attrs = pytest.importorskip("attrs")
-    pydantic = pytest.importorskip("pydantic")
+    pytest.importorskip("attrs")
+    pytest.importorskip("pydantic")
+    import attrs
+    import pydantic
 
     from sqlspec.utils.serializers._schema import AttrsDumper, PydanticDumper
 

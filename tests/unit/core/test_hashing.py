@@ -35,7 +35,7 @@ from sqlspec.core.hashing import (
     _expression_cache_fingerprint,
     _hash_value,
 )
-from tests.conftest import requires_patchable_internals
+from tests.conftest import requires_interpreted_sqlglot, requires_patchable_internals
 
 
 def test_hash_expression_none() -> None:
@@ -719,7 +719,13 @@ def _build_parity_case(case: str) -> tuple[exp.Expr, tuple[str, ...], Any, Any, 
 
 @pytest.mark.parametrize(
     "case",
-    ["simple", "complex_ordered_comments", "primitives_and_containers", "cyclic_ast", "custom_non_expression_expr"],
+    [
+        "simple",
+        "complex_ordered_comments",
+        "primitives_and_containers",
+        "cyclic_ast",
+        pytest.param("custom_non_expression_expr", marks=requires_interpreted_sqlglot),
+    ],
 )
 def test_expression_cache_fingerprint_bytes_writer_matches_chunks(case: str) -> None:
     """Single-pass BytesWriter and pure-Python list[bytes] paths emit identical payloads and digests."""
@@ -894,6 +900,7 @@ def test_expression_cache_fingerprint_varies_with_metadata(overrides: dict[str, 
         )
 
 
+@requires_interpreted_sqlglot
 def test_expression_cache_fingerprint_separates_custom_non_expression_exprs() -> None:
     """Non-Expression exp.Expr subclasses are digested via sql() and back-referenced when repeated."""
     left = _CustomNonExpressionExpr("CUSTOM_A")

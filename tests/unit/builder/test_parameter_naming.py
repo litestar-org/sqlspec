@@ -450,6 +450,7 @@ def test_parameter_validator_singleton_parse_condition_expression_uses_parameter
 ) -> None:
     validator = CountingValidator(_parsing_utils._PARAMETER_VALIDATOR)
     monkeypatch.setattr(_parsing_utils, "_PARAMETER_VALIDATOR", validator)
+    _parsing_utils._parse_condition_expression_cached.cache_clear()
     _parsing_utils.parse_condition_expression("id = :id")
     assert validator.calls == 1
 

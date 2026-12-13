@@ -2,6 +2,7 @@
 
 import importlib.util
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -228,8 +229,8 @@ def test_memory_converters_mock_val_ser_fallback_never_cached(monkeypatch: pytes
     from sqlspec.extensions.adk.memory.converters import _CONTENT_CODEC
 
     fresh_codec = _PydanticModelCodec(types.Content)
-    mock_ser = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="serializer")
-    mock_val = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="validator")
+    mock_ser: MockValSer[Any] = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="serializer")
+    mock_val: MockValSer[Any] = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="validator")
     content = types.Content(parts=[types.Part(text="fallback")])
     entry = MemoryEntry(id="fallback-id", content=content, author="user")
     dump_calls: list[str] = []

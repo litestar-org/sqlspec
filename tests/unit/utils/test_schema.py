@@ -177,7 +177,7 @@ class _PydanticComputedField(BaseModel):
     id: int
     name: str
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def label(self) -> str:
         return f"{self.id}:{self.name}"
@@ -595,28 +595,26 @@ def test_attrs_class_validation_error_preserved_on_flat_path() -> None:
         to_schema({"id": -1, "name": "Alice"}, schema_type=_AttrsRejectNegative)
 
 
-def test_attrs_modified_global_converter_disables_flat_tuple_hydration() -> None:
+def test_attrs_modified_global_converter_disables_flat_tuple_hydration(monkeypatch: pytest.MonkeyPatch) -> None:
     """Custom structure hooks or forbid_extra_keys on cattrs.global_converter disable direct cls(*row)."""
-    original_converter = cattrs.global_converter
-    original_structure = cattrs.structure
-    original_unstructure = cattrs.unstructure
+    custom = cattrs.Converter()
+    custom.register_structure_hook(_FlatAttrs, lambda d, t: t(id=d["id"] + 100, name=d["name"], score=None))
     try:
-        custom = cattrs.Converter()
-        custom.register_structure_hook(_FlatAttrs, lambda d, t: t(id=d["id"] + 100, name=d["name"], score=None))
-        cattrs.global_converter = custom
-        cattrs.structure = custom.structure
-        cattrs.unstructure = custom.unstructure
-        _reset_schema_caches()
+        with monkeypatch.context() as patch:
+            patch.setattr(cattrs, "global_converter", custom)
+            patch.setattr(cattrs, "structure", custom.structure)
+            patch.setattr(cattrs, "unstructure", custom.unstructure)
+            _reset_schema_caches()
 
-        assert try_hydrate_tuple_rows([(1, "Alice", None)], ["id", "name", "score"], _FlatAttrs) is None
-        assert try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs) is _TUPLE_HYDRATE_FALLBACK
-        assert to_schema({"id": 1, "name": "Alice", "score": None}, schema_type=_FlatAttrs) == _FlatAttrs(
-            id=101, name="Alice", score=None
-        )
+            assert try_hydrate_tuple_rows([(1, "Alice", None)], ["id", "name", "score"], _FlatAttrs) is None
+            assert (
+                try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs)
+                is _TUPLE_HYDRATE_FALLBACK
+            )
+            assert to_schema({"id": 1, "name": "Alice", "score": None}, schema_type=_FlatAttrs) == _FlatAttrs(
+                id=101, name="Alice", score=None
+            )
     finally:
-        cattrs.global_converter = original_converter
-        cattrs.structure = original_structure
-        cattrs.unstructure = original_unstructure
         _reset_schema_caches()
 
     assert try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs) == _FlatAttrs(

@@ -10,6 +10,7 @@ Tests the NEW contract specified in Chapter 1 of the ADK Clean-Break Overhaul:
 
 import importlib.util
 from datetime import UTC, datetime, timedelta, timezone
+from typing import cast
 
 import pytest
 
@@ -610,7 +611,7 @@ def test_record_to_session_batch_event_deserialization_and_fallback(monkeypatch:
     @classmethod  # type: ignore[misc]
     def tracking_validate(cls: type[Event], data: dict, **kwargs: object) -> Event:
         fallback_calls.append(str(data.get("id", "")))
-        return original_validate(cls, data, **kwargs)
+        return cast("Event", original_validate(cls, data, **kwargs))
 
     monkeypatch.setattr(Event, "model_validate", tracking_validate)
     restored_fallback = record_to_session(session_record, records)

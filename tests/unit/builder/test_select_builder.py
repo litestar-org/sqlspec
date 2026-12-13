@@ -1106,10 +1106,10 @@ def test_select_lazy_shape_warm_cache_hit_avoids_ast_allocation(monkeypatch: pyt
     assert warm_builder._raw_expr is None
     assert warm_builder._shape_valid is True
     assert warm_result.sql == cold_result.sql
-    if method == "build":
-        assert warm_result.parameters == {"status": "pending", "age": 30}
-    else:
+    if isinstance(warm_result, SQL):
         assert warm_result.named_parameters == {"status": "pending", "age": 30}
+    else:
+        assert warm_result.parameters == {"status": "pending", "age": 30}
     stats = cache._caches["builder"].get_stats()
     assert (stats.misses, stats.hits) == (1, 1)
 
