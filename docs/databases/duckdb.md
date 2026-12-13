@@ -11,7 +11,7 @@ Choose `DuckDBConfig` for embedded OLAP analytics, local lakehouse queries over 
 | **Adapter Config** | `DuckDBConfig` (`sqlspec.adapters.duckdb`) |
 | **Driver Extra** | `sqlspec[duckdb]` (`duckdb`, `pyarrow`) |
 | **Execution Mode** | Synchronous |
-| **Pool Architecture** | `DuckDBConnectionPool` (thread-local cursor/connection manager with `pool_recycle_seconds`, `health_check_interval`, per-config `:memory:sqlspec_<uuid>` isolation and private spill cleanup) |
+| **Pool Architecture** | `DuckDBConnectionPool` (thread-local cursor/connection manager with `pool_recycle_seconds`, `health_check_interval`, `max_idle_task_connections`, per-config `:memory:sqlspec_<uuid>` isolation and private spill cleanup) |
 | **Extensions & Storage** | Declarative `DuckDBExtensionConfig`, `DuckDBSecretConfig`, zero-copy Arrow `select_to_arrow()` / `load_from_arrow()`, ADK FTS + cosine similarity |
 
 ## Installation & Quickstart
@@ -70,7 +70,7 @@ For persistent analytical databases, set `"database": "var/analytics.duckdb"` (a
 ### Connection and Pool Parameters
 
 > [!NOTE]
-> `DuckDBConnectionPool` is a thread-local connection manager configured via `pool_recycle_seconds` and `health_check_interval` on `DuckDBPoolParams`. When `database` is omitted, empty, or set to `":memory:"`, `DuckDBConfig` assigns an isolated `:memory:sqlspec_<uuid>` identifier per config instance so pooled checkouts share one catalog within that config without leaking state across separate configs; explicit `:memory:<name>` identifiers remain shared across configs using the same name. When an in-memory `DuckDBConfig` omits `temp_directory`, `DuckDBConfig` allocates a private temporary spill directory and removes it in `close_pool()`. In Linux containers, `DuckDBConfig` also clamps default memory limits to cgroup v1/v2 container quotas automatically.
+> `DuckDBConnectionPool` is a thread-local connection manager configured via `pool_recycle_seconds`, `health_check_interval`, and `max_idle_task_connections` (default `8`; `0` closes task connections on exit) on `DuckDBPoolParams`. When `database` is omitted, empty, or set to `":memory:"`, `DuckDBConfig` assigns an isolated `:memory:sqlspec_<uuid>` identifier per config instance so pooled checkouts share one catalog within that config without leaking state across separate configs; explicit `:memory:<name>` identifiers remain shared across configs using the same name. When an in-memory `DuckDBConfig` omits `temp_directory`, `DuckDBConfig` allocates a private temporary spill directory and removes it in `close_pool()`. In Linux containers, `DuckDBConfig` also clamps default memory limits to cgroup v1/v2 container quotas automatically.
 
 Pass `DuckDBConnectionParams` and `DuckDBPoolParams` keys inside `connection_config={...}` on `DuckDBConfig`:
 
@@ -140,7 +140,7 @@ Pass `DuckDBDriverFeatures` keys inside `driver_features={...}` on `DuckDBConfig
 
 ## Connection Exit
 
-Set `connection_config["max_idle_task_connections"]` to `0` to close released connections when their asyncio tasks finish. The default retains up to eight idle task connections. To limit DuckDB memory use, configure `memory_limit` or `memory_ceiling_fraction`.
+Set `connection_config["max_idle_task_connections"]` to `0` to close released connections when their asyncio tasks finish. The default retains up to eight idle task connections. To limit DuckDB memory use, configure `memory_limit` or `memory_ceiling_fraction`. At interpreter exit, SQLSpec closes only its own sync pools and leaves application-owned DuckDB connections intact.
 
 Uncommitted work rolls back when a pooled connection is returned, whether the context exits cleanly or with an exception, so call `commit()` before leaving the session. Statements outside an explicit transaction run in autocommit mode and are unaffected. Set `driver_features["reset_session_on_release"] = True` to also drop temporary objects and detach added databases on release. See [Session Reset on Release](../learn/configuration.md#session-reset-on-release).
 

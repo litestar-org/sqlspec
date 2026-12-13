@@ -36,6 +36,7 @@ SQLSpec's schema dispatcher supports five model families out of the box without 
 Choose the extra matching your model library; they can be combined with a driver
 extra in the same requirement. The `pydantic` extra includes `pydantic-extra-types`;
 the `attrs` extra includes `cattrs`. `TypedDict` and dataclasses need no model-library extra.
+Flat `msgspec.Struct`, Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas hydrate directly from cursor tuples on `SQLResult` and warm `select*`/`fetch*` calls without intermediate dictionary allocation.
 
 ## Comparing Schema Definitions
 
@@ -95,7 +96,7 @@ All supported schema types plug into the exact same `schema_type=` keyword argum
 Schema mapping matches SQL result column names to schema field names:
 
 - Alias computed expressions explicitly in SQL (`SELECT COUNT(*) AS total_orders`) so column names match your struct or model attributes.
-- Enterprise engines that return unquoted column identifiers in uppercase (`Oracle`, `IBM Db2`, and `ADBC` over Oracle/Db2) enable `driver_features={"enable_lowercase_column_names": True}` in SQLSpec so `SELECT id, email FROM accounts` maps cleanly onto lowercase `id` and `email` Python fields without quoting every alias.
+- Enterprise engines that return unquoted column identifiers in uppercase (`Oracle`, `IBM Db2`, and `ADBC` over Oracle/Db2/Snowflake/Teradata) enable `driver_features={"enable_lowercase_column_names": True}` in SQLSpec (`SybaseConfig` provides the same option with default `False` to preserve existing ASE casing) so `SELECT id, email FROM accounts` maps cleanly onto lowercase `id` and `email` Python fields without quoting every alias.
 - For camelCase JSON APIs backed by `snake_case` SQL columns, configure `rename="camel"` on your `msgspec.Struct` or an alias generator on `BaseModel` while keeping SQL column projections in `snake_case`. By default, msgspec requires encoded field names inside nested values.
 
 For trusted SQL projections with nested values that use Python field names, use

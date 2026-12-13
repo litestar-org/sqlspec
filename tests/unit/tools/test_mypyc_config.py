@@ -5,9 +5,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hatch_build import CustomBuildHook
+from hatchling.builders.sdist import SdistBuilder
 from hatchling.builders.wheel import WheelBuilder
 from hatchling.plugin.manager import PluginManager
+from tools.hatch_build import CustomBuildHook
 from tools.scripts.mypyc_inventory import classify_module, load_mypyc_patterns, validate_inventory
 
 __all__ = (
@@ -19,6 +20,7 @@ __all__ = (
     "test_mypyc_inventory_and_schema_classifications",
     "test_mypyc_mypy_args_and_options",
     "test_pure_python_wheel_metadata_omits_unconditional_librt",
+    "test_sdist_includes_custom_build_hook_only",
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -43,7 +45,7 @@ def test_hatch_wheel_hook_configuration() -> None:
     mypyc_hook: dict[str, Any] = hooks["mypyc"]
 
     assert custom_hook["enable-by-default"] is False
-    assert custom_hook["path"] == "hatch_build.py"
+    assert custom_hook["path"] == "tools/hatch_build.py"
     assert mypyc_hook["enable-by-default"] is False
     assert mypyc_hook["require-runtime-dependencies"] is True
     assert "mypyc" in mypyc_hook["require-runtime-features"]
@@ -99,7 +101,7 @@ def test_custom_build_hook_noop_without_wheel_and_mypyc(
     monkeypatch.delenv("HATCH_BUILD_HOOKS_ENABLE", raising=False)
     wb = WheelBuilder(str(_REPO_ROOT), plugin_manager=PluginManager())
     hook = CustomBuildHook(
-        str(_REPO_ROOT), {"path": "hatch_build.py"}, wb.config, wb.metadata, str(tmp_path), target_name
+        str(_REPO_ROOT), {"path": "tools/hatch_build.py"}, wb.config, wb.metadata, str(tmp_path), target_name
     )
 
     build_data: dict[str, Any] = {"build_hooks": build_hooks, "dependencies": []}
@@ -157,3 +159,16 @@ def test_bumpversion_tracks_static_metadata() -> None:
     assert len(metadata_entries) == 1
     assert metadata_entries[0]["search"] == '__version__ = "{current_version}"'
     assert metadata_entries[0]["replace"] == '__version__ = "{new_version}"'
+
+
+def test_sdist_includes_custom_build_hook_only() -> None:
+    """Source distributions ship tools/hatch_build.py via force-include while excluding the rest of tools/."""
+    sdist_config: dict[str, Any] = _PYPROJECT_DATA["tool"]["hatch"]["build"]["targets"]["sdist"]
+    assert sdist_config["force-include"]["tools/hatch_build.py"] == "tools/hatch_build.py"
+
+    sb = SdistBuilder(str(_REPO_ROOT), plugin_manager=PluginManager())
+    included_paths = {f.distribution_path for f in sb.recurse_included_files()}
+
+    assert "tools/hatch_build.py" in included_paths
+    assert "tools/profiling.py" not in included_paths
+    assert "hatch_build.py" not in included_paths
