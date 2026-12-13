@@ -73,6 +73,7 @@ from sqlspec.driver._common import (
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, NotFoundError, SQLSpecError
 from sqlspec.observability import LoggingConfig, ObservabilityRuntime, StatementEvent
+from tests.conftest import is_compiled, requires_patchable_internals
 
 
 def _make_cached(
@@ -128,73 +129,29 @@ def test_sync_execute_cache_hit_uses_fast_path(sqlite_sync_driver, monkeypatch) 
     assert result.rows_affected == 1
 
 
-def test_execute_uses_fast_path_when_eligible(sqlite_sync_driver, monkeypatch) -> None:
-    sentinel = object()
-    called: dict[str, object] = {}
-
-    def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any]) -> object:
-        called["args"] = (statement, params)
-        return sentinel
-
-    monkeypatch.setattr("sqlspec.driver._sync.run_cached_execution", _fake_try)
-    sqlite_sync_driver._stmt_cache_enabled = True
-
-    result = sqlite_sync_driver.execute("SELECT ?", (1,))
-
-    assert result is sentinel
-    assert called["args"] == ("SELECT ?", (1,))
+_FAST_PATH_CASES = pytest.mark.parametrize(
+    ("statement", "args", "kwargs", "override"),
+    [
+        pytest.param("SELECT ? AS n", ((1,),), {}, False, id="tuple"),
+        pytest.param("SELECT :id AS n", ({"id": 1},), {}, False, id="dict"),
+        pytest.param("SELECT :id AS n", (), {"id": 1}, False, id="kwargs"),
+        pytest.param("SELECT ? AS n", ((1,),), {}, True, id="config-override"),
+    ],
+)
 
 
-def test_execute_uses_fast_path_with_dict_payload(sqlite_sync_driver, monkeypatch) -> None:
-    sentinel = object()
-    called: dict[str, object] = {}
-
-    def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any] | dict[str, Any]) -> object:
-        called["args"] = (statement, params)
-        return sentinel
-
-    monkeypatch.setattr("sqlspec.driver._sync.run_cached_execution", _fake_try)
-    sqlite_sync_driver._stmt_cache_enabled = True
-
-    result = sqlite_sync_driver.execute("SELECT :id", {"id": 1})
-
-    assert result is sentinel
-    assert called["args"] == ("SELECT :id", {"id": 1})
-
-
-def test_execute_uses_fast_path_with_kwargs_payload(sqlite_sync_driver, monkeypatch) -> None:
-    sentinel = object()
-    called: dict[str, object] = {}
-
-    def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any] | dict[str, Any]) -> object:
-        called["args"] = (statement, params)
-        return sentinel
-
-    monkeypatch.setattr("sqlspec.driver._sync.run_cached_execution", _fake_try)
-    sqlite_sync_driver._stmt_cache_enabled = True
-
-    result = sqlite_sync_driver.execute("SELECT :id", id=1)
-
-    assert result is sentinel
-    assert called["args"] == ("SELECT :id", {"id": 1})
-
-
-def test_execute_skips_fast_path_with_statement_config_override(sqlite_sync_driver, monkeypatch) -> None:
-    called = False
-
-    def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any]) -> object:
-        nonlocal called
-        called = True
-        return object()
-
-    monkeypatch.setattr("sqlspec.driver._sync.run_cached_execution", _fake_try)
-    sqlite_sync_driver._stmt_cache_enabled = True
-
-    statement_config = sqlite_sync_driver.statement_config.replace()
-    result = sqlite_sync_driver.execute("SELECT ?", (1,), statement_config=statement_config)
-
-    assert called is False
-    assert result.operation_type == "SELECT"
+@_FAST_PATH_CASES
+def test_execute_uses_fast_path_when_eligible(
+    sqlite_sync_driver: SqliteDriver, statement: str, args: tuple[Any, ...], kwargs: dict[str, Any], override: bool
+) -> None:
+    driver = sqlite_sync_driver
+    driver._stmt_cache_enabled = True
+    driver.execute(statement, (0,) if "?" in statement else {"id": 0})
+    config = driver.statement_config.replace() if override else None
+    result = driver.execute(statement, *args, statement_config=config, **kwargs)
+    assert result.statement._is_cache_direct is not override
+    assert result.statement.raw_sql == statement
+    assert result.get_data() == [{"n": 1}]
 
 
 def test_execute_populates_fast_path_cache_on_normal_path(sqlite_sync_driver) -> None:
@@ -253,6 +210,7 @@ def test_cache_statement_skips_clone_when_raw_sql_already_cached(sqlite_sync_dri
     sqlite_sync_driver._cache_statement(statement)
 
 
+@requires_patchable_internals
 def test_stmt_cache_rebind_reuses_driver_owned_processor(sqlite_sync_driver: Any, monkeypatch: Any) -> None:
     parameter_profile = ParameterProfile([
         ParameterInfo("id", ParameterStyle.NAMED_COLON, position=31, ordinal=0, placeholder_text=":id")
@@ -432,60 +390,22 @@ def test_cached_execution_named_style_sets_needs_rebind(sqlite_sync_driver: Any,
 
 
 @pytest.mark.anyio
-async def test_async_execute_uses_fast_path_when_eligible(aiosqlite_async_driver: Any, monkeypatch: Any) -> None:
-    sentinel = object()
-    called: dict[str, object] = {}
-
-    async def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any]) -> object:
-        called["args"] = (statement, params)
-        return sentinel
-
-    monkeypatch.setattr("sqlspec.driver._async.run_cached_execution", _fake_try)
-    aiosqlite_async_driver._stmt_cache_enabled = True
-
-    result = await aiosqlite_async_driver.execute("SELECT ?", (1,))
-
-    assert result is sentinel
-    assert called["args"] == ("SELECT ?", (1,))
-
-
-@pytest.mark.anyio
-async def test_async_execute_uses_fast_path_with_kwargs_payload(aiosqlite_async_driver: Any, monkeypatch: Any) -> None:
-    sentinel = object()
-    called: dict[str, object] = {}
-
-    async def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any] | dict[str, Any]) -> object:
-        called["args"] = (statement, params)
-        return sentinel
-
-    monkeypatch.setattr("sqlspec.driver._async.run_cached_execution", _fake_try)
-    aiosqlite_async_driver._stmt_cache_enabled = True
-
-    result = await aiosqlite_async_driver.execute("SELECT :id", id=1)
-
-    assert result is sentinel
-    assert called["args"] == ("SELECT :id", {"id": 1})
-
-
-@pytest.mark.anyio
-async def test_async_execute_skips_fast_path_with_statement_config_override(
-    aiosqlite_async_driver: Any, monkeypatch: Any
+@_FAST_PATH_CASES
+async def test_async_execute_uses_fast_path_when_eligible(
+    aiosqlite_async_driver: AiosqliteDriver,
+    statement: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    override: bool,
 ) -> None:
-    called = False
-
-    async def _fake_try(driver: Any, statement: str, params: tuple[Any, ...] | list[Any]) -> object:
-        nonlocal called
-        called = True
-        return object()
-
-    monkeypatch.setattr("sqlspec.driver._async.run_cached_execution", _fake_try)
-    aiosqlite_async_driver._stmt_cache_enabled = True
-
-    statement_config = aiosqlite_async_driver.statement_config.replace()
-    result = await aiosqlite_async_driver.execute("SELECT ?", (1,), statement_config=statement_config)
-
-    assert called is False
-    assert result.operation_type == "SELECT"
+    driver = aiosqlite_async_driver
+    driver._stmt_cache_enabled = True
+    await driver.execute(statement, (0,) if "?" in statement else {"id": 0})
+    config = driver.statement_config.replace() if override else None
+    result = await driver.execute(statement, *args, statement_config=config, **kwargs)
+    assert result.statement._is_cache_direct is not override
+    assert result.statement.raw_sql == statement
+    assert result.get_data() == [{"n": 1}]
 
 
 @pytest.mark.anyio
@@ -1695,7 +1615,7 @@ def test_cached_pragma_returns_rows_on_repeated_execution(sqlite_sync_driver: Sq
     ],
 )
 def test_sync_statement_cache_respects_auto_begin_on_write(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, auto_begin: bool, query_sql: str, params: Any, expects_begin: bool
+    tmp_path: Path, auto_begin: bool, query_sql: str, params: Any, expects_begin: bool
 ) -> None:
     cfg = SqliteConfig(connection_config={"database": str(tmp_path / "cache_sync.sqlite"), "autocommit": True})
     try:
@@ -1704,25 +1624,15 @@ def test_sync_statement_cache_respects_auto_begin_on_write(
             setup.execute(query_sql, params)
             setup.execute("DELETE FROM lazy_cache_items")
 
-        begins = 0
+        traces: list[str] = []
         with cfg.provide_session() as session:
-            driver_cls = type(session)
-            orig_begin = driver_cls.begin
-
-            def tracked_begin(driver: Any) -> None:
-                nonlocal begins
-                if driver is session:
-                    begins += 1
-                orig_begin(driver)
-
-            monkeypatch.setattr(driver_cls, "begin", tracked_begin)
+            session.connection.set_trace_callback(traces.append)
             session._auto_begin_on_write = auto_begin
             session.execute(query_sql, params)
+            assert sum(sql.startswith("BEGIN") for sql in traces) == int(auto_begin and expects_begin)
+            assert session.connection.in_transaction is (auto_begin and expects_begin)
             if auto_begin and expects_begin:
-                assert begins == 1
                 session.rollback()
-            else:
-                assert begins == 0
     finally:
         cfg.close_pool()
 
@@ -1737,7 +1647,7 @@ def test_sync_statement_cache_respects_auto_begin_on_write(
     ],
 )
 async def test_async_statement_cache_respects_auto_begin_on_write(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, auto_begin: bool, query_sql: str, params: Any, expects_begin: bool
+    tmp_path: Path, auto_begin: bool, query_sql: str, params: Any, expects_begin: bool
 ) -> None:
     cfg = AiosqliteConfig(connection_config={"database": str(tmp_path / "cache_async.sqlite"), "autocommit": True})
     try:
@@ -1746,25 +1656,15 @@ async def test_async_statement_cache_respects_auto_begin_on_write(
             await setup.execute(query_sql, params)
             await setup.execute("DELETE FROM lazy_cache_items")
 
-        begins = 0
+        traces: list[str] = []
         async with cfg.provide_session() as session:
-            driver_cls = type(session)
-            orig_begin = driver_cls.begin
-
-            async def tracked_begin(driver: Any) -> None:
-                nonlocal begins
-                if driver is session:
-                    begins += 1
-                await orig_begin(driver)
-
-            monkeypatch.setattr(driver_cls, "begin", tracked_begin)
+            await session.connection.set_trace_callback(traces.append)
             session._auto_begin_on_write = auto_begin
             await session.execute(query_sql, params)
+            assert sum(sql.startswith("BEGIN") for sql in traces) == int(auto_begin and expects_begin)
+            assert session.connection.in_transaction is (auto_begin and expects_begin)
             if auto_begin and expects_begin:
-                assert begins == 1
                 await session.rollback()
-            else:
-                assert begins == 0
     finally:
         await cfg.close_pool()
 
@@ -2875,11 +2775,12 @@ def test_aiosqlite_normalize_lastrowid_reads_lastrowid_once() -> None:
 
 def test_driver_common_slots_and_lazy_open_streams(sqlite_sync_driver: SqliteDriver) -> None:
     """CommonDriverAttributesMixin omits redundant slots and allocates _open_streams lazily."""
-    slots = CommonDriverAttributesMixin.__slots__
-    for removed in ("_statement_pool", "_processed_state_pool", "_statement_cache", "_stmt_cache_rebind_processor"):
-        assert removed not in slots
-    assert "_execute_many_hit_executor" in slots
-    assert "_raw_select_executor" in slots
+    if not is_compiled():
+        slots = CommonDriverAttributesMixin.__slots__
+        for removed in ("_statement_pool", "_processed_state_pool", "_statement_cache", "_stmt_cache_rebind_processor"):
+            assert removed not in slots
+        assert "_execute_many_hit_executor" in slots
+        assert "_raw_select_executor" in slots
     assert sqlite_sync_driver._statement_cache is sqlite_sync_driver._cache_holder._statement_cache
     assert sqlite_sync_driver._stmt_cache_rebind_processor is sqlite_sync_driver._cache_holder.rebind_processor
     assert sqlite_sync_driver._open_streams is None
@@ -3829,14 +3730,12 @@ def test_sync_execute_many_auto_begin_and_execute_cached_many_special_data(
     sqlite_sync_driver.execute_many(raw_sql, [(1, "seed")])
 
     order: list[str] = []
-    orig_run_many = run_cached_execute_many
 
     def _track_begin() -> None:
         order.append("begin")
 
-    def _track_run_many(driver: Any, stmt: str, params: Any) -> Any:
-        order.append("run_cached_execute_many")
-        return orig_run_many(driver, stmt, params)
+    def _track_cached_batch(*_args: Any) -> None:
+        order.append("cache_hit")
 
     def _fake_dispatch_many(cursor: Any, statement: SQL) -> ExecutionResult:
         if has_special_data:
@@ -3853,11 +3752,11 @@ def test_sync_execute_many_auto_begin_and_execute_cached_many_special_data(
     sqlite_sync_driver._auto_begin_on_write = True
     monkeypatch.setattr(sqlite_sync_driver, "_connection_in_transaction", lambda: False)
     monkeypatch.setattr(sqlite_sync_driver, "begin", _track_begin)
-    monkeypatch.setattr("sqlspec.driver._sync.run_cached_execute_many", _track_run_many)
+    sqlite_sync_driver._execute_many_hit_executor = _track_cached_batch
     monkeypatch.setattr(sqlite_sync_driver, "dispatch_execute_many", _fake_dispatch_many)
 
     result = sqlite_sync_driver.execute_many(raw_sql, [(2, "a"), (3, "b")])
-    assert order == ["begin", "run_cached_execute_many"]
+    assert order == ["begin", "cache_hit"]
     if has_special_data:
         assert type(result) is SQLResult
         assert result.metadata["oracle_batch_errors"] == [{"offset": 1}]
@@ -3880,14 +3779,12 @@ async def test_async_execute_many_auto_begin_and_execute_cached_many_special_dat
     await aiosqlite_async_driver.execute_many(raw_sql, [(1, "seed")])
 
     order: list[str] = []
-    orig_run_many = run_cached_execute_many
 
     async def _track_begin() -> None:
         order.append("begin")
 
-    def _track_run_many(driver: Any, stmt: str, params: Any) -> Any:
-        order.append("run_cached_execute_many")
-        return orig_run_many(driver, stmt, params)
+    def _track_cached_batch(*_args: Any) -> None:
+        order.append("cache_hit")
 
     async def _fake_dispatch_many(cursor: Any, statement: SQL) -> ExecutionResult:
         if has_special_data:
@@ -3904,11 +3801,11 @@ async def test_async_execute_many_auto_begin_and_execute_cached_many_special_dat
     aiosqlite_async_driver._auto_begin_on_write = True
     monkeypatch.setattr(aiosqlite_async_driver, "_connection_in_transaction", lambda: False)
     monkeypatch.setattr(aiosqlite_async_driver, "begin", _track_begin)
-    monkeypatch.setattr("sqlspec.driver._async.run_cached_execute_many", _track_run_many)
+    aiosqlite_async_driver._execute_many_hit_executor = _track_cached_batch
     monkeypatch.setattr(aiosqlite_async_driver, "dispatch_execute_many", _fake_dispatch_many)
 
     result = await aiosqlite_async_driver.execute_many(raw_sql, [(2, "a"), (3, "b")])
-    assert order == ["begin", "run_cached_execute_many"]
+    assert order == ["begin", "cache_hit"]
     if has_special_data:
         assert type(result) is SQLResult
         assert result.metadata["oracle_batch_errors"] == [{"offset": 0}]
