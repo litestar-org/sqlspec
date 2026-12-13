@@ -409,8 +409,8 @@ def test_cursor_payload_deterministic_key_order_and_nan_rejection() -> None:
     payload_a: dict[str, Any] = {"v": 1, "d": "f", "o": "ord-1", "k": [["s", "café"]]}
     payload_b: dict[str, Any] = {"k": [["s", "café"]], "o": "ord-1", "d": "f", "v": 1}
 
-    encoded_a = cursor_module._encode_cursor_payload(payload_a)
-    encoded_b = cursor_module._encode_cursor_payload(payload_b)
+    encoded_a = cursor_module.msgspec_cursor_encode(payload_a)
+    encoded_b = cursor_module.msgspec_cursor_encode(payload_b)
     stdlib_a = cursor_module._stdlib_cursor_encode(payload_a)
     stdlib_b = cursor_module._stdlib_cursor_encode(payload_b)
 

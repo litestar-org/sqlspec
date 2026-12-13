@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from functools import partial
 from types import BuiltinFunctionType, FunctionType, MethodType
-from typing import TYPE_CHECKING, Any, Final, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, overload
 
 import sqlglot
 from mypy_extensions import mypyc_attr
@@ -929,9 +929,15 @@ class SQL:
         new_sql._named_parameters[high_param] = high
         return new_sql
 
+    @overload
+    def order_by(self, *items: "str | exp.Expr | tuple[Any, ...]", desc: bool = False) -> "SQL": ...
+
+    @overload
     def order_by(
-        self, *items: "str | exp.Expr | tuple[Any, ...]", desc: bool = False, nulls: "NullsPlacement | None" = None
-    ) -> "SQL":
+        self, *items: "str | exp.Expr | tuple[Any, ...]", desc: bool = False, nulls: "NullsPlacement | None"
+    ) -> "SQL": ...
+
+    def order_by(self, *items: "str | exp.Expr | tuple[Any, ...]", desc: bool = False, nulls: object = None) -> "SQL":
         """Add ORDER BY clause to the SQL statement.
 
         Accepts column/expression strings (with optional inline direction or NULLS

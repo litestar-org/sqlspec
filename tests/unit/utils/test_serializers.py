@@ -1229,6 +1229,13 @@ def test_normalize_json_builtins_decimals_nested_and_rich_types(
         normalize_json_builtins({"bad": object()})
 
 
+def test_normalize_json_builtins_preserves_custom_decimal_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS, normalize_json_builtins
+
+    monkeypatch.setitem(DEFAULT_TYPE_ENCODERS, Decimal, str)
+    assert normalize_json_builtins({"amount": Decimal("9007199254740993.00")}) == {"amount": "9007199254740993.00"}
+
+
 def test_normalize_json_builtins_invokes_decimal_subclass_custom_encoder() -> None:
     """Decimal subclasses invoke registered custom encoders while exact Decimal converts to float."""
     from decimal import Decimal
@@ -1324,7 +1331,6 @@ def test_msgspec_serializer_encode_lines_logs_fallback_once_per_instance(caplog:
 
 def test_json_type_encoder_structural_cache_partial_half_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
     """JSONTypeEncoder structural cache evicts only the older half when reaching max size."""
-    from sqlspec.utils.serializers import _json as json_module
     from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, JSONTypeEncoder
 
     JSONTypeEncoder.reset_structural_cache()
@@ -1365,7 +1371,7 @@ def test_json_type_encoder_structural_cache_partial_half_eviction(monkeypatch: p
         assert _Item3 in cache
         assert _Item4 in cache
 
-        json_module._reset_structural_encoder_cache()
+        JSONTypeEncoder.reset_structural_cache()
         assert JSONTypeEncoder._structural_cache == {}
     finally:
         JSONTypeEncoder.reset_structural_cache()

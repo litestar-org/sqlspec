@@ -1915,7 +1915,7 @@ class ParameterProcessor:
         if unresolved:
             spare_keys = [key for key in row if key not in reserved and key not in consumed_keys]
             all_indexes = all(name.isdigit() for name in named_order)
-            use_direct_index = all_indexes and len(unresolved) == len(named_order)
+            use_direct_index = all_indexes and len(unresolved) == len(reserved)
             for spare_rank, name in enumerate(unresolved):
                 position = int(name) - 1 if use_direct_index else spare_rank
                 if 0 <= position < len(spare_keys):

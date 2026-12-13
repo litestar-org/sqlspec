@@ -551,7 +551,7 @@ def test_case_sensitivity_handling(tmp_path: Path) -> None:
     """Test handling of case-sensitive file systems."""
     base_path = tmp_path
 
-    (base_path / "Queries.SQL").write_text(
+    (base_path / "uppercase.SQL").write_text(
         """
 -- name: uppercase_extension_query
 SELECT 'UPPERCASE' as extension_type;
@@ -570,8 +570,7 @@ SELECT 'lowercase' as extension_type;
 
     queries = loader.list_queries()
 
-    assert len(queries) >= 1
-    assert "lowercase_extension_query" in queries or "uppercase_extension_query" in queries
+    assert set(queries) == {"lowercase_extension_query", "uppercase_extension_query"}
 
 
 def test_unicode_filename_handling(tmp_path: Path) -> None:

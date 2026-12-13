@@ -4379,6 +4379,8 @@ def _normalize_cached_mapping_row(
     mapping: "Mapping[str, Any]", parameter_profile: Any, input_named_parameters: "tuple[str, ...]"
 ) -> Any:
     if input_named_parameters:
+        if input_named_parameters[0].isdigit() and all(name.isdigit() for name in input_named_parameters):
+            return mapping
         for name in input_named_parameters:
             if name not in mapping:
                 return _mapping_row_to_profile_names(mapping, parameter_profile)

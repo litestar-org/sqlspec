@@ -108,6 +108,7 @@ class DuckDBConnectionPool:
         "_recycle",
         "_reset_session_on_release",
         "_secrets",
+        "_shrink_memory_on_release",
         "_thread_local",
     )
 
@@ -121,7 +122,8 @@ class DuckDBConnectionPool:
         on_connection_create: "Callable[[DuckDBConnection], DuckDBConnection | None] | None" = None,
         enable_statement_profiling: bool = False,
         reset_session_on_release: bool = False,
-        max_idle_task_connections: int = _MAX_IDLE_TASK_CONNECTIONS,
+        max_idle_task_connections: object = _MAX_IDLE_TASK_CONNECTIONS,
+        shrink_memory_on_release: bool = False,
     ) -> None:
         """Initialize the thread-local connection manager.
 
@@ -136,6 +138,7 @@ class DuckDBConnectionPool:
             reset_session_on_release: Drop temporary objects and detach added databases when a connection is
                 released.
             max_idle_task_connections: Maximum number of idle asyncio task connections retained for reuse.
+            shrink_memory_on_release: Request memory reclamation after the outermost checkout.
 
         Raises:
             ImproperConfigurationError: If ``max_idle_task_connections`` is negative or not an integer.
@@ -157,6 +160,7 @@ class DuckDBConnectionPool:
         self._on_connection_create = on_connection_create
         self._enable_statement_profiling = enable_statement_profiling
         self._reset_session_on_release = reset_session_on_release
+        self._shrink_memory_on_release = shrink_memory_on_release
         self._baseline_databases: dict[int, tuple[frozenset[str], str]] = {}
         self._profile_paths: dict[int, Path] = {}
         self._installed_signatures: set[tuple[Any, ...]] = set()
@@ -328,22 +332,15 @@ class DuckDBConnectionPool:
         try:
             yield connection
         except BaseException:
-            if depth == 0:
+            if depth == 0 and not state.get("manual_acquire"):
                 with suppress(Exception):
                     connection.rollback()
                 if not self._is_memory_db:
                     self._close_thread_connection()
             raise
         else:
-            if depth == 0:
-                try:
-                    connection.rollback()
-                except Exception as exc:
-                    if "no transaction is active" not in str(exc).lower():
-                        if not self._is_memory_db:
-                            self._close_thread_connection()
-                        raise
-                self._reset_connection_or_retire(connection)
+            if depth == 0 and not state.get("manual_acquire"):
+                self._finish_checkout(connection)
         finally:
             state["depth"] = depth
 
@@ -396,23 +393,29 @@ class DuckDBConnectionPool:
         state = self._get_or_create_connection_holder()
         connection = self._get_thread_connection()
         if not state.get("depth", 0):
-            state["manual_acquire"] = True
+            state["manual_acquire"] = int(state.get("manual_acquire", 0)) + 1
         return connection
 
     def release(self, connection: DuckDBConnection) -> None:
-        """Release a connection; thread-local connections stay open unless a session reset fails.
-
-        The session reset runs only when no ``get_connection()`` checkout of the same connection is still
-        open on this thread or task, so an inner release leaves the outer checkout's session state intact.
-
-        Args:
-            connection: The connection to release
-        """
-        if not self._reset_session_on_release:
-            return
+        """Finish the outermost manual checkout before the task can return its connection to the pool."""
         state = self._get_connection_holder()
-        if state is not None and state.get("connection") is connection and int(state.get("depth", 0)) > 0:
+        if state is None or state.get("connection") is not connection or state.get("depth"):
             return
+        depth = int(state.get("manual_acquire", 0))
+        if depth > 1:
+            state["manual_acquire"] = depth - 1
+        elif depth == 1:
+            self._finish_checkout(connection)
+            state.pop("manual_acquire", None)
+
+    def _finish_checkout(self, connection: DuckDBConnection) -> None:
+        try:
+            connection.rollback()
+        except Exception as exc:
+            if "no transaction is active" not in str(exc).lower():
+                if not self._is_memory_db:
+                    self._close_thread_connection()
+                raise
         self._reset_connection_or_retire(connection)
 
     def _reset_connection(self, connection: DuckDBConnection) -> None:
@@ -430,6 +433,12 @@ class DuckDBConnectionPool:
     def _reset_connection_or_retire(self, connection: DuckDBConnection) -> None:
         try:
             self._reset_connection(connection)
+            if self._shrink_memory_on_release:
+                try:
+                    connection.execute("PRAGMA shrink_memory")
+                except duckdb.CatalogException:
+                    self._shrink_memory_on_release = False
+                    logger.debug("DuckDB does not support PRAGMA shrink_memory, disabling it for this pool")
         except Exception as exc:
             log_with_context(
                 logger,

@@ -605,6 +605,27 @@ def _check_exception_causes(*, require_compiled: bool = False) -> dict[str, Any]
         return result
 
     failures: list[str] = []
+    routing = importlib.import_module("sqlspec.core.routing")
+    statement = importlib.import_module("sqlspec.core.statement")
+    exceptions = importlib.import_module("sqlspec.exceptions")
+    for weight in (True, 1.5):
+        try:
+            routing.ReplicaSpec("replica", weight=weight)
+        except exceptions.ImproperConfigurationError:
+            pass
+        except Exception as exc:
+            failures.append(f"Invalid replica weight raised {type(exc).__name__}")
+        else:
+            failures.append(f"Accepted invalid replica weight {weight!r}")
+    try:
+        statement.SQL("SELECT id FROM items").order_by("id", nulls=5)
+    except exceptions.SQLParsingError:
+        pass
+    except Exception as exc:
+        failures.append(f"Invalid NULLS placement raised {type(exc).__name__}")
+    else:
+        failures.append("Accepted invalid NULLS placement")
+
     try:
         module_loader.module_to_os_path("sqlspec_smoke_missing_package.child")
     except ModuleNotFoundError as exc:

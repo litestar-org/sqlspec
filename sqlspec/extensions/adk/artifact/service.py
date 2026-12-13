@@ -142,7 +142,7 @@ class SQLSpecArtifactService(BaseArtifactService):
         )
         canonical_uri = f"{self._artifact_storage_uri}/{content_path}"
         object_key = self._to_backend_key(content_path)
-        content_bytes = _serialize_artifact(artifact_part)
+        content_bytes = _PART_CODEC.serialize(artifact_part)
         backend = self._registry.get(self._artifact_storage_uri)
         await _call_storage_backend(backend, "write_bytes_async", "write_bytes_sync", object_key, content_bytes)
         record = StoredArtifact(
@@ -419,7 +419,7 @@ class SQLSpecArtifactService(BaseArtifactService):
             version=record["version"],
             found=True,
         )
-        artifact_part = _deserialize_artifact(content_bytes)
+        artifact_part = _PART_CODEC.deserialize(content_bytes)
         if artifact_util.is_artifact_ref(artifact_part):
             file_uri = cast("str", artifact_part.file_data.file_uri) if artifact_part.file_data is not None else ""
             parsed_uri = artifact_util.resolve_artifact_reference(
@@ -577,7 +577,11 @@ class _PartCodec:
         self._codec = _PydanticModelCodec(types.Part)
 
     def serialize(self, artifact: "types.Part") -> bytes:
-        """Serialize an artifact Part to JSON bytes, omitting ``None`` fields."""
+        """Serialize an artifact Part to JSON bytes, omitting ``None`` fields.
+
+        Use the native serializer once deferred model construction completes.
+        Incomplete or customized models retain their own dump methods.
+        """
         if type(artifact) is types.Part:
             serializer = self._codec.resolve_serializer()
             if serializer is not None and types.Part.model_dump_json is BaseModel.model_dump_json:
@@ -601,34 +605,6 @@ class _PartCodec:
 
 
 _PART_CODEC: Final[_PartCodec] = _PartCodec()
-
-
-def _serialize_artifact(artifact: "types.Part") -> bytes:
-    """Serialize an artifact Part to bytes for content storage.
-
-    Uses ``SchemaSerializer.to_json(part, exclude_none=True)`` once ``types.Part``
-    passes the deferred-build completeness guard, falling back to
-    ``model_dump_json`` or ``model_dump`` when incomplete or customized.
-
-    Args:
-        artifact: ADK Part.
-
-    Returns:
-        JSON-encoded bytes.
-    """
-    return _PART_CODEC.serialize(artifact)
-
-
-def _deserialize_artifact(data: bytes) -> "types.Part":
-    """Deserialize bytes back into an ADK Part.
-
-    Args:
-        data: JSON-encoded bytes from content storage.
-
-    Returns:
-        Reconstructed Part object.
-    """
-    return _PART_CODEC.deserialize(data)
 
 
 def _record_to_artifact_version(record: "StoredArtifact") -> "ArtifactVersion":

@@ -701,10 +701,6 @@ def _dump_msgspec_struct_fields(value: Any) -> "dict[str, Any]":
     }
 
 
-def _reset_structural_encoder_cache() -> None:
-    JSONTypeEncoder.reset_structural_cache()
-
-
 def _sanitize_json_builtins(value: Any) -> Any:
     val_type = type(value)
     if val_type is str or val_type is int or val_type is bool or value is None:
@@ -712,6 +708,9 @@ def _sanitize_json_builtins(value: Any) -> Any:
     if val_type is float:
         return value if math.isfinite(value) else None
     if val_type is Decimal:
+        encoder = dict.get(DEFAULT_TYPE_ENCODERS, Decimal)
+        if encoder is not float:
+            return str(value) if encoder is None else from_json(to_json(encoder(value)))
         if not value.is_finite():
             return None
         converted = float(value)

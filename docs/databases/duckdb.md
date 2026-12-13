@@ -129,6 +129,7 @@ Pass `DuckDBDriverFeatures` keys inside `driver_features={...}` on `DuckDBConfig
 | `secrets` | `Sequence[DuckDBSecretConfig]` | - | Secrets provisioned on new connections for object stores and external catalogs. |
 | `on_connection_create` | `Callable[[DuckDBConnection], DuckDBConnection or None]` | - | Callback invoked when a new `DuckDBPyConnection` is opened. |
 | `reset_session_on_release` | `bool` | `False` | Drop temporary objects and detach added databases when a connection is released (defaults to `False`). |
+| `shrink_memory_on_release` | `bool` | `False` | Request `PRAGMA shrink_memory` on release where supported (defaults to `False`). |
 | `json_serializer` | `Callable[[Any], str]` | `sqlspec.utils.serializers.to_json` | Serializer converting dict/list parameters to JSON text (defaults to `sqlspec.utils.serializers.to_json`). |
 | `enable_uuid_conversion` | `bool` | `True` | Convert `UUID` parameters to strings on bind while returning `UUID` objects from `UUID` columns (defaults to `True`). |
 | `extension_flags` | `dict[str, Any]` | - | Startup-only extension security flags merged into `connection_config` before `duckdb.connect`. |
@@ -139,6 +140,8 @@ Pass `DuckDBDriverFeatures` keys inside `driver_features={...}` on `DuckDBConfig
 <!-- GENERATED:END config-table:sqlspec.adapters.duckdb.config.DuckDBDriverFeatures -->
 
 ## Connection Exit
+
+Set `driver_features["shrink_memory_on_release"] = True` to request `PRAGMA shrink_memory` after the outermost checkout. DuckDB 2.0.1 lacks this pragma. When DuckDB reports it unavailable, SQLSpec disables further attempts for that pool and keeps the connection open. Set `max_idle_task_connections` to `0` to close connections when their asyncio tasks finish.
 
 Uncommitted work rolls back when a pooled connection is returned, whether the context exits cleanly or with an exception, so call `commit()` before leaving the session. Statements outside an explicit transaction run in autocommit mode and are unaffected. Set `driver_features["reset_session_on_release"] = True` to also drop temporary objects and detach added databases on release. See [Session Reset on Release](../learn/configuration.md#session-reset-on-release).
 

@@ -1,6 +1,7 @@
 # pyright: reportPrivateUsage = false
 """Regression tests for structural query-builder cache identity."""
 
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -10,9 +11,23 @@ from sqlglot.dialects.dialect import Dialect
 from sqlspec import sql
 from sqlspec.builder import ExpressionBuilder, QueryBuilder, Select, _base
 from sqlspec.core import CacheConfig, LimitOffsetFilter, NamespacedCache, StatementConfig
+from sqlspec.core.cache import get_cache_config, get_cache_instances, set_cache_instances
 from sqlspec.core.parameters import TypedParameter
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import SQLBuilderError, SQLSpecError
+from tests.conftest import requires_patchable_internals
+
+
+@pytest.fixture(autouse=True)
+def cache(request: pytest.FixtureRequest) -> Iterator[NamespacedCache]:
+    """Install an isolated cache for native and interpreted builder calls."""
+    previous = get_cache_instances()
+    instance = NamespacedCache(CacheConfig(sql_cache_size=getattr(request, "param", 32)), ttl_seconds=None)
+    set_cache_instances(previous[0], instance)
+    try:
+        yield instance
+    finally:
+        set_cache_instances(*previous)
 
 
 def test_builder_cache_key_includes_complete_cte_body() -> None:
@@ -52,10 +67,7 @@ def test_insert_values_mutation_invalidates_sqlglot_structural_hash() -> None:
     assert hash(expression) != initial_hash
 
 
-def test_optimized_expression_cache_returns_owned_copies(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache = _ExpressionCache()
-    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
-    monkeypatch.setattr("sqlglot.optimizer.optimize", _copy_expression)
+def test_optimized_expression_cache_returns_owned_copies(cache: NamespacedCache) -> None:
     builder = Select("*").from_("users")
     expression = builder.get_expression()
     assert expression is not None
@@ -63,15 +75,17 @@ def test_optimized_expression_cache_returns_owned_copies(monkeypatch: pytest.Mon
     first = builder._optimize_expression(expression)
     second = builder._optimize_expression(expression)
 
+    stats = cache._caches["optimized"].get_stats()
+    assert (stats.misses, stats.hits) == (1, 1)
     assert first is not second
     first.set("limit", exp.Limit(expression=exp.Literal.number(1)))
     assert second.args.get("limit") is None
 
 
+@requires_patchable_internals
 @pytest.mark.parametrize("dialect", [None, "oracle", "postgres"], ids=["generic", "oracle", "postgres"])
 def test_optimizer_cache_key_renders_with_a_sqlglot_dialect(monkeypatch: pytest.MonkeyPatch, dialect: Any) -> None:
     """The optimizer cache key renders SQL with a dialect sqlglot accepts, never a placeholder name."""
-    _install_builder_cache(monkeypatch)
     seen: list[Any] = []
     real_hash = _base.hash_optimized_expression
 
@@ -90,10 +104,7 @@ def test_optimizer_cache_key_renders_with_a_sqlglot_dialect(monkeypatch: pytest.
 
 
 @pytest.mark.parametrize("builder_kind", ["select", "insert", "update", "delete", "merge"])
-def test_same_shape_builder_values_rebind_into_distinct_statements(
-    monkeypatch: pytest.MonkeyPatch, builder_kind: str
-) -> None:
-    cache = _install_builder_cache(monkeypatch)
+def test_same_shape_builder_values_rebind_into_distinct_statements(cache: NamespacedCache, builder_kind: str) -> None:
 
     first = _builder_for_kind(builder_kind, "first").to_statement()
     second = _builder_for_kind(builder_kind, "second").to_statement()
@@ -107,8 +118,7 @@ def test_same_shape_builder_values_rebind_into_distinct_statements(
     assert len(cache._caches["builder"]._cache) == 1
 
 
-def test_same_shape_cte_values_rebind_on_builder_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_same_shape_cte_values_rebind_on_builder_cache_hit() -> None:
     first_cte = sql.select("id").from_("events").where_eq("kind", "first")
     second_cte = sql.select("id").from_("events").where_eq("kind", "second")
 
@@ -120,8 +130,7 @@ def test_same_shape_cte_values_rebind_on_builder_cache_hit(monkeypatch: pytest.M
     assert "second" in second.named_parameters.values()
 
 
-def test_builder_cache_hit_uses_exact_current_statement_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_builder_cache_hit_uses_exact_current_statement_config() -> None:
     first_config = StatementConfig(output_transformer=_append_first_marker)
     second_config = StatementConfig(output_transformer=_append_second_marker)
 
@@ -135,8 +144,7 @@ def test_builder_cache_hit_uses_exact_current_statement_config(monkeypatch: pyte
     assert second.compile()[0].endswith("/* second */")
 
 
-def test_builder_cache_hit_preserves_current_typed_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_builder_cache_hit_preserves_current_typed_parameter() -> None:
     first_value = TypedParameter(1, int, "identifier")
     second_value = TypedParameter("2", str, "identifier")
 
@@ -147,8 +155,7 @@ def test_builder_cache_hit_preserves_current_typed_parameter(monkeypatch: pytest
     assert next(iter(second.named_parameters.values())) is second_value
 
 
-def test_builder_cache_bypasses_per_statement_disabled_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache = _install_builder_cache(monkeypatch)
+def test_builder_cache_bypasses_per_statement_disabled_config(cache: NamespacedCache) -> None:
     config = StatementConfig(enable_caching=False)
 
     first = _builder_for_kind("select", "first").to_statement(config)
@@ -161,9 +168,8 @@ def test_builder_cache_bypasses_per_statement_disabled_config(monkeypatch: pytes
     assert (stats.misses, stats.hits) == (0, 0)
 
 
-def test_builder_cache_bypasses_global_disabled_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache = _install_builder_cache(monkeypatch)
-    monkeypatch.setattr("sqlspec.builder._base.get_cache_config", lambda: CacheConfig(compiled_cache_enabled=False))
+def test_builder_cache_bypasses_global_disabled_config(cache: NamespacedCache, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_cache_config(), "compiled_cache_enabled", False)
 
     first = _builder_for_kind("select", "first").to_statement()
     second = _builder_for_kind("select", "second").to_statement()
@@ -173,8 +179,8 @@ def test_builder_cache_bypasses_global_disabled_config(monkeypatch: pytest.Monke
     assert (stats.misses, stats.hits) == (0, 0)
 
 
-def test_builder_cache_lru_evicts_distinct_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache = _install_builder_cache(monkeypatch, max_size=1)
+@pytest.mark.parametrize("cache", [1], indirect=True)
+def test_builder_cache_lru_evicts_distinct_shapes(cache: NamespacedCache) -> None:
 
     sql.select("id").from_("items").to_statement()
     sql.select("name").from_("items").to_statement()
@@ -185,8 +191,7 @@ def test_builder_cache_lru_evicts_distinct_shapes(monkeypatch: pytest.MonkeyPatc
     assert len(cache._caches["builder"]._cache) == 1
 
 
-def test_builder_mutation_after_cache_hit_uses_new_template(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_builder_mutation_after_cache_hit_uses_new_template() -> None:
     builder = sql.select("*").from_("items").where_eq("id", 1)
     first = builder.to_statement()
     builder.where_eq("active", True)
@@ -199,8 +204,7 @@ def test_builder_mutation_after_cache_hit_uses_new_template(monkeypatch: pytest.
     assert "active" in second.sql
 
 
-def test_builder_cache_hit_keeps_filters_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_builder_cache_hit_keeps_filters_isolated() -> None:
     builder = sql.select("*").from_("items")
 
     first = builder.apply_filters(LimitOffsetFilter(limit=1, offset=0))
@@ -211,8 +215,7 @@ def test_builder_cache_hit_keeps_filters_isolated(monkeypatch: pytest.MonkeyPatc
     assert first.named_parameters != second.named_parameters
 
 
-def test_dynamic_sqlcommenter_context_is_late_bound_after_builder_hit(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_dynamic_sqlcommenter_context_is_late_bound_after_builder_hit() -> None:
     config = StatementConfig(enable_sqlcommenter=True, sqlcommenter_enable_context=True)
 
     with SQLCommenterContext.scope({"route": "/first"}):
@@ -225,8 +228,7 @@ def test_dynamic_sqlcommenter_context_is_late_bound_after_builder_hit(monkeypatc
     assert "route='%2Ffirst'" not in second_sql
 
 
-def test_static_script_embedding_uses_current_builder_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_static_script_embedding_uses_current_builder_value() -> None:
 
     first_sql, first_parameters = _builder_for_kind("select", "first").to_statement().as_script().compile()
     second_sql, second_parameters = _builder_for_kind("select", "second").to_statement().as_script().compile()
@@ -236,27 +238,6 @@ def test_static_script_embedding_uses_current_builder_value(monkeypatch: pytest.
     assert "second" in second_sql
     assert first_parameters is None
     assert second_parameters is None
-
-
-class _ExpressionCache:
-    def __init__(self) -> None:
-        self.values: dict[str, exp.Expr] = {}
-
-    def get_optimized(self, key: str) -> exp.Expr | None:
-        return self.values.get(key)
-
-    def put_optimized(self, key: str, value: exp.Expr) -> None:
-        self.values[key] = value
-
-
-def _copy_expression(expression: exp.Expr, **_: Any) -> exp.Expr:
-    return expression.copy()
-
-
-def _install_builder_cache(monkeypatch: pytest.MonkeyPatch, max_size: int = 32) -> NamespacedCache:
-    cache = NamespacedCache(CacheConfig(sql_cache_size=max_size), ttl_seconds=None)
-    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
-    return cache
 
 
 def _builder_for_kind(builder_kind: str, value: Any) -> QueryBuilder:
@@ -320,9 +301,8 @@ class _LazySelectBuilder(QueryBuilder):
 
 @pytest.mark.parametrize("builder_kind", ["select", "insert", "update", "delete", "merge"])
 def test_repeated_build_hits_builder_cache_with_independent_parameters(
-    monkeypatch: pytest.MonkeyPatch, builder_kind: str
+    cache: NamespacedCache, builder_kind: str
 ) -> None:
-    cache = _install_builder_cache(monkeypatch)
 
     first = _builder_for_kind(builder_kind, "first").build()
     second = _builder_for_kind(builder_kind, "second").build()
@@ -340,9 +320,8 @@ def test_repeated_build_hits_builder_cache_with_independent_parameters(
 
 @pytest.mark.parametrize("builder_kind", ["select", "insert", "update", "delete", "merge"])
 def test_build_then_to_statement_keeps_rendered_sql_none_for_normal_builders(
-    monkeypatch: pytest.MonkeyPatch, builder_kind: str
+    cache: NamespacedCache, builder_kind: str
 ) -> None:
-    cache = _install_builder_cache(monkeypatch)
 
     built = _builder_for_kind(builder_kind, "seed").build()
     first = _builder_for_kind(builder_kind, "first").to_statement()
@@ -371,10 +350,7 @@ def test_build_then_to_statement_keeps_rendered_sql_none_for_normal_builders(
         pytest.param("build_then_statement", True, id="hints-build-first"),
     ],
 )
-def test_to_statement_and_build_share_single_cache_entry(
-    monkeypatch: pytest.MonkeyPatch, order: str, use_hints: bool
-) -> None:
-    cache = _install_builder_cache(monkeypatch)
+def test_to_statement_and_build_share_single_cache_entry(cache: NamespacedCache, order: str, use_hints: bool) -> None:
 
     def make_builder(val: str) -> Select:
         builder = sql.select("id", dialect="mysql").from_("items").where_eq("name", val)
@@ -403,18 +379,11 @@ def test_to_statement_and_build_share_single_cache_entry(
     assert (stats.misses, stats.hits) == (1, 1)
 
 
-@pytest.mark.parametrize(
-    "cache_cfg",
-    [
-        pytest.param(CacheConfig(compiled_cache_enabled=False), id="compiled-disabled"),
-        pytest.param(CacheConfig(sql_cache_enabled=False), id="sql-disabled"),
-    ],
-)
+@pytest.mark.parametrize("cache_flag", ["compiled_cache_enabled", "sql_cache_enabled"])
 def test_build_bypasses_cache_when_global_cache_disabled(
-    monkeypatch: pytest.MonkeyPatch, cache_cfg: CacheConfig
+    cache: NamespacedCache, monkeypatch: pytest.MonkeyPatch, cache_flag: str
 ) -> None:
-    cache = _install_builder_cache(monkeypatch)
-    monkeypatch.setattr("sqlspec.builder._base.get_cache_config", lambda: cache_cfg)
+    monkeypatch.setattr(get_cache_config(), cache_flag, False)
 
     first = _builder_for_kind("select", "first").build()
     second = _builder_for_kind("select", "second").build()
@@ -424,8 +393,7 @@ def test_build_bypasses_cache_when_global_cache_disabled(
     assert (stats.misses, stats.hits) == (0, 0)
 
 
-def test_lazy_shape_cold_fill_and_warm_hit_avoid_premature_materialization(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache = _install_builder_cache(monkeypatch)
+def test_lazy_shape_cold_fill_and_warm_hit_avoid_premature_materialization(cache: NamespacedCache) -> None:
 
     first_builder = _LazySelectBuilder("users", "id")
     assert first_builder.has_expression() is True
@@ -453,10 +421,7 @@ def test_lazy_shape_cold_fill_and_warm_hit_avoid_premature_materialization(monke
 
 
 @pytest.mark.parametrize("accessor", ["get_expression", "_expression"])
-def test_exposing_expression_immediately_invalidates_lazy_shape_and_in_place_mutation(
-    monkeypatch: pytest.MonkeyPatch, accessor: str
-) -> None:
-    _install_builder_cache(monkeypatch)
+def test_exposing_expression_immediately_invalidates_lazy_shape_and_in_place_mutation(accessor: str) -> None:
     builder = _LazySelectBuilder("users", "id")
     initial_key = builder._cache_key()
     initial_sql = builder.build().sql
@@ -479,8 +444,7 @@ def test_exposing_expression_immediately_invalidates_lazy_shape_and_in_place_mut
     assert "LIMIT 5" in mutated_sql
 
 
-def test_extra_cache_key_state_separates_merge_target_quoting_and_select_hints(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_extra_cache_key_state_separates_merge_target_quoting_and_select_hints() -> None:
 
     unquoted_merge = (
         sql.merge("items").using("incoming", alias="src").on("items.id = src.id").when_matched_then_update(value="a")
@@ -493,6 +457,10 @@ def test_extra_cache_key_state_separates_merge_target_quoting_and_select_hints(m
     quoted_sql = quoted_merge.build().sql
     assert unquoted_sql.startswith("MERGE INTO items")
     assert quoted_sql.startswith('MERGE INTO "items"')
+
+    for quoted, expected in [(False, unquoted_sql), (True, quoted_sql)]:
+        target = exp.Table(this=exp.to_identifier("items", quoted=quoted))
+        assert quoted_merge.into(target).build().sql == expected
 
     hint_a = (
         sql
@@ -511,8 +479,7 @@ def test_extra_cache_key_state_separates_merge_target_quoting_and_select_hints(m
     assert "idx_b" in hint_b.build().sql
 
 
-def test_schema_cache_key_handles_nested_schema_dict_in_structural_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
+def test_schema_cache_key_handles_nested_schema_dict_in_structural_key() -> None:
     first = _LazySelectBuilder("users", "id", schema={"users": {"id": "INT"}})
     second = _LazySelectBuilder("users", "id", schema={"users": {"id": "INT"}})
     different = _LazySelectBuilder("users", "id", schema={"users": {"id": "TEXT"}})
@@ -527,9 +494,9 @@ def test_schema_cache_key_handles_nested_schema_dict_in_structural_key(monkeypat
     assert first.build().sql == second.build().sql
 
 
+@requires_patchable_internals
 @pytest.mark.parametrize("stage", ["optimize", "render"])
 def test_build_wraps_recursion_error_into_sql_builder_error(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
-    _install_builder_cache(monkeypatch)
     builder = sql.select("id").from_("users").where_eq("id", 1)
 
     def raise_recursion(*_args: Any, **_kwargs: Any) -> Any:
@@ -547,7 +514,6 @@ def test_build_wraps_recursion_error_into_sql_builder_error(monkeypatch: pytest.
 
 
 def test_build_validates_placeholder_names_on_cold_fill_and_uncached(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_builder_cache(monkeypatch)
     builder = Select("*").from_("users")
     builder.set_expression(
         exp.select("*").from_("users").where(exp.EQ(this=exp.column("id"), expression=exp.Placeholder(this="bad-name")))
@@ -556,7 +522,7 @@ def test_build_validates_placeholder_names_on_cold_fill_and_uncached(monkeypatch
     with pytest.raises(SQLSpecError):
         builder.build()
 
-    monkeypatch.setattr("sqlspec.builder._base.get_cache_config", lambda: CacheConfig(compiled_cache_enabled=False))
+    monkeypatch.setattr(get_cache_config(), "compiled_cache_enabled", False)
     with pytest.raises(SQLSpecError):
         builder.build()
 

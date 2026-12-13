@@ -27,7 +27,7 @@ from sqlspec.utils.type_guards import has_field_name, has_filter_attributes
 
 if TYPE_CHECKING:
     from _thread import LockType as _StdLockType
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     import sqlglot.expressions as exp
     from librt.threading import Lock as _LibrtLock
@@ -37,11 +37,15 @@ if TYPE_CHECKING:
     from sqlspec.core.statement import SQL, ProcessedState, StatementConfig
 
 try:
-    from librt.threading import Lock as _Lock
+    from librt.threading import Lock as _NativeLock
     from librt.time import time as _now
+
+    _Lock: "Callable[[], _LibrtLock | _StdLockType]" = _NativeLock
 except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+    from threading import Lock as _FallbackLock
     from time import time as _now
+
+    _Lock = _FallbackLock
 
 
 __all__ = (

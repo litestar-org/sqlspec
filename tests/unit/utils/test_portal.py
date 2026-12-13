@@ -202,19 +202,21 @@ def test_portal_direct_future_dispatch_handles_cancelled_and_shutdown() -> None:
             provider.stop()
 
 
-def test_portal_provider_call_exception() -> None:
+@pytest.mark.parametrize("error", [ValueError, TimeoutError])
+def test_portal_provider_call_exception(error: type[Exception]) -> None:
     """PortalProvider.call propagates exceptions from async function."""
 
     async def faulty_async_function() -> None:
-        raise ValueError("Intentional error")
+        raise error("Intentional error")
 
     provider = PortalProvider()
     provider.start()
 
-    with pytest.raises(ValueError, match="Intentional error"):
-        provider.call(faulty_async_function)
-
-    provider.stop()
+    try:
+        with pytest.raises(error, match="Intentional error"):
+            provider.call(faulty_async_function)
+    finally:
+        provider.stop()
 
 
 def test_portal_provider_multiple_calls(async_multiply: Callable[[int], Coroutine[Any, Any, int]]) -> None:

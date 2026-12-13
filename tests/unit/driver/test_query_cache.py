@@ -1953,6 +1953,17 @@ def test_ast_transformer_bypasses_statement_cache_with_named_null_pruning(tmp_pa
         sqlite_pruned.close_pool()
 
 
+@pytest.mark.parametrize("query", ["SELECT $2 AS a, $1 AS b, $2 AS c", "SELECT :2 AS a, :1 AS b, :2 AS c"])
+def test_numeric_mapping_order_survives_cache_hit(query: str) -> None:
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        with config.provide_session() as session:
+            for x, y in [(5, 6), (7, 8)]:
+                assert session.select(query, {"x": x, "y": y}) == [{"a": y, "b": x, "c": y}]
+    finally:
+        config.close_pool()
+
+
 def test_warm_cache_mapping_parameters_with_numeric_and_qmark_styles(tmp_path: Path) -> None:
     """Warm statement cache aligns positional mapping keys identically to cold compilation across DuckDB and SQLite."""
     clear_all_caches()

@@ -842,6 +842,7 @@ class SQLResult(StatementResult):
             self._materialized_dicts is None
             and self._row_format == "tuple"
             and self._column_names
+            and len(set(self._column_names)) == len(self._column_names)
             and isinstance(self.data, list)
         ):
             raw = self.data
@@ -873,6 +874,7 @@ class SQLResult(StatementResult):
             self._materialized_dicts is None
             and self._row_format == "tuple"
             and self._column_names
+            and len(set(self._column_names)) == len(self._column_names)
             and isinstance(self.data, list)
         ):
             raw = self.data

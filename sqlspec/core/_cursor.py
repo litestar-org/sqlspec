@@ -304,7 +304,7 @@ def encode_cursor(
         payload["i"] = issued_at
         payload["e"] = expires_at
 
-    plaintext = _encode_cursor_payload(payload)
+    plaintext = msgspec_cursor_encode(payload)
     if encrypted:
         assert secret is not None
         encryption_key, mac_key = _derive_encryption_keys(secret)
@@ -374,7 +374,7 @@ def decode_cursor(
         raise InvalidCursorError(msg)
 
     try:
-        payload = _decode_cursor_payload(raw_bytes)
+        payload = msgspec_cursor_decode(raw_bytes)
     except (MsgspecDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc
@@ -422,14 +422,6 @@ msgspec_cursor_encode: Callable[[dict[str, Any]], bytes] = (
 msgspec_cursor_decode: Callable[[bytes], Any] = (
     _MSGSPEC_CURSOR_DECODE if _MSGSPEC_CURSOR_DECODE is not None else _stdlib_cursor_decode
 )
-
-
-def _encode_cursor_payload(payload: "dict[str, Any]") -> bytes:
-    return msgspec_cursor_encode(payload)
-
-
-def _decode_cursor_payload(raw_bytes: bytes) -> Any:
-    return msgspec_cursor_decode(raw_bytes)
 
 
 def _float(value: str) -> float:

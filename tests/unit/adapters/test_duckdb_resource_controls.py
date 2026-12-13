@@ -56,12 +56,14 @@ def test_validate_duckdb_temp_directory_detects_tmpfs() -> None:
     """validate_duckdb_temp_directory warns or raises when temp_directory is mounted on tmpfs/ramfs."""
     fake_mounts = (
         "overlay / overlay rw,relatime 0 0\n"
-        "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"
+        "tmpfs /spill tmpfs rw,nosuid,nodev 0 0\n"
         "/dev/sda1 /var/data ext4 rw,relatime 0 0\n"
     )
-    assert validate_duckdb_temp_directory("/tmp/duckdb_spill", reject_tmpfs=False, mounts_content=fake_mounts) is False
+    assert (
+        validate_duckdb_temp_directory("/spill/duckdb_spill", reject_tmpfs=False, mounts_content=fake_mounts) is False
+    )
     with pytest.raises(ImproperConfigurationError, match="tmpfs"):
-        validate_duckdb_temp_directory("/tmp/duckdb_spill", reject_tmpfs=True, mounts_content=fake_mounts)
+        validate_duckdb_temp_directory("/spill/duckdb_spill", reject_tmpfs=True, mounts_content=fake_mounts)
     assert (
         validate_duckdb_temp_directory("/var/data/duckdb_spill", reject_tmpfs=True, mounts_content=fake_mounts) is True
     )

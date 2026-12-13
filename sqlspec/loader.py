@@ -1178,11 +1178,7 @@ class SQLFileLoader:
         if runtime is not None:
             runtime.increment_metric("loader.directories.scanned")
 
-        sql_files = list(dir_path.rglob("*.sql"))
-        if not sql_files:
-            return
-
-        for file_path in sql_files:
+        for file_path in dir_path.rglob("*.[sS][qQ][lL]"):
             relative_path = file_path.relative_to(dir_path)
             namespace_parts = relative_path.parent.parts
             self._load_single_file(file_path, ".".join(namespace_parts) if namespace_parts else None)

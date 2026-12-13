@@ -204,7 +204,9 @@ class PortalProvider:
 
         try:
             return future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
+        except concurrent.futures.TimeoutError as exc:
+            if future.done() and not future.cancelled() and future.exception() is exc:
+                raise
             future.cancel()
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._cancel_call, future)

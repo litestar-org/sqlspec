@@ -106,21 +106,6 @@ def test_json_converter_bytes_fast_path_and_custom_deserializer() -> None:
         pytest.param({1.5: "f"}, {"1.5": "f"}, id="float-key"),
         pytest.param({"outer": {1: "a", 2: {3: "b"}}}, {"outer": {"1": "a", "2": {"3": "b"}}}, id="nested-int-keys"),
         pytest.param([{1: "a"}, {2.5: "b"}], [{"1": "a"}, {"2.5": "b"}], id="list-of-non-string-key-dicts"),
-    ],
-)
-def test_json_adapter_non_string_keys_fallback(payload: Any, expected: Any) -> None:
-    """Default json_adapter handles non-string dict keys via to_json fallback."""
-    result = json_adapter(payload)
-
-    assert isinstance(result, str)
-    assert result == to_json(payload)
-    assert json.loads(result) == expected
-    assert json_converter(result.encode("utf-8")) == expected
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
         pytest.param(
             {
                 "amount": Decimal("12.5"),
@@ -157,7 +142,7 @@ def test_json_adapter_non_string_keys_fallback(payload: Any, expected: Any) -> N
         ),
     ],
 )
-def test_json_adapter_default_type_encoders_with_non_string_keys(payload: Any, expected: Any) -> None:
+def test_json_adapter_default_serialization(payload: Any, expected: Any) -> None:
     """Default json_adapter preserves DEFAULT_TYPE_ENCODERS on fast and fallback paths."""
     result = json_adapter(payload)
 

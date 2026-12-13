@@ -665,10 +665,10 @@ assert getattr(types.Part, "__pydantic_complete__", False) is True
 assert type(serializer).__name__ == "SchemaSerializer"
 assert type(val).__name__ == "SchemaValidator"
 
-from sqlspec.extensions.adk.artifact.service import _deserialize_artifact, _serialize_artifact
+from sqlspec.extensions.adk.artifact.service import _PART_CODEC
 
-raw = _serialize_artifact(types.Part.from_text(text="cold-start"))
-restored = _deserialize_artifact(raw)
+raw = _PART_CODEC.serialize(types.Part.from_text(text="cold-start"))
+restored = _PART_CODEC.deserialize(raw)
 assert restored.text == "cold-start"
 print("ok")
 """

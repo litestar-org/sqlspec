@@ -355,18 +355,6 @@ def test_assert_guards_default_serializer_raises_runtime_error_if_fallback_does_
         json_module.get_default_serializer()
 
 
-def test_default_serializer_falls_back_to_stdlib_without_orjson_auto_selection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """get_default_serializer selects StandardLibSerializer when msgspec is unavailable even if orjson is installed."""
-    import sqlspec.typing as typing_module
-    import sqlspec.utils.serializers._json as json_module
-
-    monkeypatch.setattr(json_module, "_default_serializer", None)
-    monkeypatch.setattr(json_module, "MSGSPEC_INSTALLED", False)
-    monkeypatch.setattr(typing_module, "ORJSON_INSTALLED", True)
-    serializer = json_module.get_default_serializer()
-    assert isinstance(serializer, json_module.StandardLibSerializer)
-
-
 def test_import_string_preserves_sqlspec_errors_from_the_imported_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

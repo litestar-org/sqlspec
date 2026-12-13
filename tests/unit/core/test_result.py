@@ -812,6 +812,26 @@ def test_sql_result_to_polars_empty_data() -> None:
     assert len(df) == 0
 
 
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_duplicate_tuple_columns_match_materialized_rows(backend: str) -> None:
+    pytest.importorskip(backend)
+    result = SQLResult(
+        statement=SQL("SELECT 1 AS id, 2 AS id"),
+        data=[(1, 2)],
+        rows_affected=1,
+        column_names=["id", "id"],
+        row_format="tuple",
+    )
+    for _ in range(2):
+        if backend == "pandas":
+            frame = result.to_pandas()
+            assert list(frame.columns) == ["id"]
+            rows = frame.to_dict("records")
+        else:
+            rows = result.to_polars().to_dicts()
+        assert rows == result.get_data() == [{"id": 2}]
+
+
 def test_sql_result_to_polars_with_null_values() -> None:
     """Test to_polars() correctly handles NULL values."""
     pytest.importorskip("polars")

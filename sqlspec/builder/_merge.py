@@ -117,36 +117,6 @@ class _MergeAssignmentMixin:
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 @trait
-class MergeIntoClauseMixin:
-    """Mixin providing INTO clause for MERGE builders."""
-
-    __slots__ = ()
-
-    def get_expression(self) -> exp.Expr | None: ...
-    def set_expression(self, expression: exp.Expr) -> None: ...
-
-    def into(self, table: str | exp.Expr, alias: str | None = None) -> Self:
-        builder = cast("QueryBuilder", self)
-        current_expr = _ensure_merge_expression(builder)
-
-        table_expr: exp.Expr
-        if isinstance(table, str):
-            table_expr = _parse_table_reference(table, alias, builder.dialect)
-            builder._merge_target_quoted = any(  # pyright: ignore[reportPrivateUsage]
-                part.meta.get("sqlspec_explicit_table_quote") for part in table_expr.parts
-            )
-        elif alias is not None:
-            alias_ident = _parse_alias_identifier(alias)
-            table_expr = exp.alias_(table, alias_ident, table=True)
-        else:
-            table_expr = table
-
-        current_expr.set("this", table_expr)
-        return self
-
-
-@mypyc_attr(allow_interpreted_subclasses=True)
-@trait
 class MergeUsingClauseMixin(_MergeAssignmentMixin):
     """Mixin providing USING clause for MERGE builders."""
 
@@ -853,7 +823,6 @@ class Merge(
     MergeOnClauseMixin,
     MergeMatchedClauseMixin,
     MergeNotMatchedClauseMixin,
-    MergeIntoClauseMixin,
     MergeNotMatchedBySourceClauseMixin,
     ExplainMixin,
 ):
@@ -902,6 +871,22 @@ class Merge(
 
         if target_table:
             self.into(target_table)
+
+    def into(self, table: str | exp.Expr, alias: str | None = None) -> Self:
+        current_expr = _ensure_merge_expression(self)
+
+        table_expr: exp.Expr
+        if isinstance(table, str):
+            table_expr = _parse_table_reference(table, alias, self.dialect)
+            self._merge_target_quoted = any(part.meta.get("sqlspec_explicit_table_quote") for part in table_expr.parts)
+        else:
+            self._merge_target_quoted = isinstance(table, exp.Table) and any(
+                part.quoted for part in table.parts if isinstance(part, exp.Identifier)
+            )
+            table_expr = exp.alias_(table, _parse_alias_identifier(alias), table=True) if alias is not None else table
+
+        current_expr.set("this", table_expr)
+        return self
 
     def _extra_cache_key_state(self) -> Any:
         """Include explicit target quoting state in builder cache keys."""
