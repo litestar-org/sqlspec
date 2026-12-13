@@ -1427,6 +1427,7 @@ def test_sql_result_tuple_direct_hydration_edge_cases() -> None:
         bool_for_int.all(schema_type=_StrictItem)
 
 
+@pytest.mark.skipif(_RESULT_BASE_COMPILED, reason="mypyc native classes do not expose __slots__")
 def test_statement_result_slots_and_dead_sentinel_removed() -> None:
     """StatementResult moves lazy slots to CachedSelectResult and deletes _DEFAULT_DML_METADATA."""
     lazy_slots = ("_lazy_cached_state", "_lazy_compiled_sql", "_lazy_config", "_lazy_params", "_lazy_sql")

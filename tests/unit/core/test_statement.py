@@ -64,7 +64,7 @@ from sqlspec.core.stack import StackOperation, StatementStack
 from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, TableMetadata, VersionInfo
 from sqlspec.exceptions import SQLParsingError, SQLSpecError
 from sqlspec.typing import Empty
-from tests.conftest import is_compiled, requires_interpreted
+from tests.conftest import is_compiled, requires_interpreted, requires_patchable_internals
 
 DEFAULT_PARAMETER_CONFIG = ParameterStyleConfig(
     default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
@@ -1526,6 +1526,7 @@ def _make_config(*, needs_static_script_compilation: bool = False) -> StatementC
     )
 
 
+@requires_patchable_internals
 def test_fingerprint_call_count_structural_fingerprint_called_once_per_fresh_compile() -> None:
     config = _make_config()
     statement = SQL("SELECT * FROM users WHERE id = :id", statement_config=config, id=1)

@@ -27,6 +27,7 @@ from sqlspec.utils.serializers import (
 )
 from sqlspec.utils.serializers._numpy import numpy_array_predicate
 from sqlspec.utils.serializers._schema import reset_serializer_cache
+from tests.conftest import requires_patchable_internals
 
 
 def test_to_json_basic_types() -> None:
@@ -617,6 +618,7 @@ def test_numpy_serialization_with_to_json() -> None:
     assert decoded_list == [1.0, 2.0, 3.0]
 
 
+@requires_patchable_internals
 def test_structural_encoder_resolution_is_cached_by_exact_type(monkeypatch: pytest.MonkeyPatch) -> None:
     """Structural probes should run once per concrete type."""
     from sqlspec.utils.serializers import _json as json_module
@@ -645,6 +647,7 @@ def test_structural_encoder_resolution_is_cached_by_exact_type(monkeypatch: pyte
         JSONTypeEncoder.reset_structural_cache()
 
 
+@requires_patchable_internals
 def test_schema_serializer_cache_is_lru_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Schema serializer cache should evict least-recently-used entries."""
     from sqlspec.utils.serializers import _schema as schema_module
@@ -1165,6 +1168,7 @@ def test_normalize_json_builtins_floats_match_round_trip(payload: Any, expected:
     assert normalize_json_builtins(payload) == from_json(to_json(payload))
 
 
+@requires_patchable_internals
 @pytest.mark.parametrize("use_msgspec", [True, False])
 def test_normalize_json_builtins_decimals_nested_and_rich_types(
     monkeypatch: pytest.MonkeyPatch, use_msgspec: bool
@@ -1271,6 +1275,7 @@ def test_msgspec_serializer_decimal_subclass_encoder_precedence(
     assert encoded == {"exact": expected_exact, "money": "USD 9.99", "sub": "USD 4.25"}
 
 
+@requires_patchable_internals
 def test_msgspec_serializer_encode_lines_logs_fallback_once_per_instance(caplog: pytest.LogCaptureFixture) -> None:
     """MsgspecSerializer.encode_jsonl emits at most one fallback log per serializer instance."""
     import logging

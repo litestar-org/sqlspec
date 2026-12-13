@@ -46,6 +46,7 @@ from sqlspec.core import (
     reset_stats_only,
     update_cache_config,
 )
+from tests.conftest import requires_patchable_internals
 
 
 def test_cache_hash_pipeline_exports_are_additive() -> None:
@@ -1175,6 +1176,7 @@ def test_lru_cache_promotes_recency_below_capacity(promote_via: str) -> None:
         assert cache.get(k4) == "v4"
 
 
+@requires_patchable_internals
 def test_lru_cache_ttl_expiry_updates_stats_and_removes_key(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1234,7 +1236,7 @@ def test_namespaced_cache_dialect_isolation_and_direct_storage(namespace: str) -
     """NamespacedCache isolates dialects without _enabled_flags or CacheKey wrapper allocation."""
     cache = NamespacedCache(CacheConfig())
     assert not hasattr(cache, "_enabled_flags")
-    assert "_enabled_flags" not in NamespacedCache.__slots__
+    assert "_enabled_flags" not in getattr(NamespacedCache, "__slots__", ())
 
     put = getattr(cache, f"put_{namespace}")
     get = getattr(cache, f"get_{namespace}")

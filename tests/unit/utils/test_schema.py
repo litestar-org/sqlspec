@@ -43,6 +43,7 @@ from sqlspec.utils.schema._hydration import (
     SchemaConverterRegistry,
     TupleHydrator,
 )
+from tests.conftest import is_compiled, requires_patchable_internals
 
 
 class _FlatMsgspec(msgspec.Struct):
@@ -376,9 +377,10 @@ def test_schema_barrel_exports_and_compiled_codec_slots() -> None:
         "try_hydrate_tuple_rows_to_msgspec",
     }
     assert expected_exports.issubset(set(schema_utils.__all__))
-    assert hasattr(AttrsCodec, "__slots__")
-    assert hasattr(TupleHydrator, "__slots__")
-    assert hasattr(SchemaConverterRegistry, "__slots__")
+    if not is_compiled():
+        assert hasattr(AttrsCodec, "__slots__")
+        assert hasattr(TupleHydrator, "__slots__")
+        assert hasattr(SchemaConverterRegistry, "__slots__")
     assert isinstance(ATTRS_CODEC, AttrsCodec)
     assert isinstance(TUPLE_HYDRATOR, TupleHydrator)
     assert isinstance(SCHEMA_CONVERTER_REGISTRY, SchemaConverterRegistry)
@@ -622,6 +624,7 @@ def test_attrs_modified_global_converter_disables_flat_tuple_hydration(monkeypat
     )
 
 
+@requires_patchable_internals
 def test_attrs_without_cattrs_hydrates_exact_and_rejects_extra_columns(monkeypatch: pytest.MonkeyPatch) -> None:
     """When cattrs is unavailable, AttrsCodec hydrates exact tuples and falls back on extra columns."""
     monkeypatch.setattr(sqlspec_typing, "CATTRS_INSTALLED", False)
@@ -648,6 +651,7 @@ def test_attrs_without_cattrs_hydrates_exact_and_rejects_extra_columns(monkeypat
         _reset_schema_caches()
 
 
+@requires_patchable_internals
 def test_attrs_codec_caches_callables_by_dependency_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     """AttrsCodec caches cattrs/attrs callables across calls and refreshes after reset_dependency_cache."""
     _reset_schema_caches()

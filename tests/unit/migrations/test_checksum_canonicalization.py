@@ -788,18 +788,17 @@ def test_read_git_ref_migration_files_rejects_empty_or_flag_refs(tmp_path: Path,
 def test_checksum_string_writer_and_fallback_parity(
     monkeypatch: pytest.MonkeyPatch, suffix: str, dialect: str | None, content: str
 ) -> None:
-    """StringWriter and list[str] fallback paths produce byte-identical canonical text and SHA-256 digests."""
-    monkeypatch.setattr(checksum_module, "_HAS_LIBRT_STRINGS", False)
-    fallback_digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
-    fallback_sections = (
+    """The installed writer path and the list[str] fallback produce identical canonical text and SHA-256 digests."""
+    writer_digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
+    writer_sections = (
         canonicalize_python_sections(content)
         if suffix == ".py"
         else canonicalize_sql_sections(content, dialect=dialect)
     )
 
-    monkeypatch.setattr(checksum_module, "_HAS_LIBRT_STRINGS", True)
-    writer_digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
-    writer_sections = (
+    monkeypatch.setattr(checksum_module, "_HAS_LIBRT_STRINGS", False)
+    fallback_digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
+    fallback_sections = (
         canonicalize_python_sections(content)
         if suffix == ".py"
         else canonicalize_sql_sections(content, dialect=dialect)
