@@ -398,8 +398,9 @@ def test_statement_parameters_supports_runtime_union_and_get_type_hints() -> Non
 
 def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
     """StatementParameters works with msgspec inspection/conversion and Litestar signatures."""
-    msgspec = pytest.importorskip("msgspec")
+    pytest.importorskip("msgspec")
     pytest.importorskip("litestar")
+    import msgspec
     from litestar import Litestar, get, post
     from litestar.di import NamedDependency, Provide
     from litestar.params import Body, FromQuery
@@ -509,7 +510,9 @@ def test_all_module_type_aliases_are_runtime_objects_and_msgspec_safe() -> None:
     for builder_alias in (factory_module.ColumnLike, factory_module.OrderBySpec):
         assert all(not isinstance(arg, ForwardRef) for arg in get_args(builder_alias))
 
-    msgspec = pytest.importorskip("msgspec")
+    pytest.importorskip("msgspec")
+    import msgspec
+
     msgspec_safe_types: tuple[Any, ...] = (
         StatementParameters,
         parameters_module.ParameterMapping,
