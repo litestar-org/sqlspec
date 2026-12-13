@@ -170,3 +170,9 @@ def test_invalid_json() -> None:
 def test_date_only_string_with_z_is_midnight_utc(parser: Callable[[str], datetime], value: str) -> None:
     """Date-only ISO strings with a Z designator parse to midnight UTC."""
     assert parser(value) == datetime(2024, 1, 15, tzinfo=UTC)
+
+
+def test_convert_json_supports_bytes() -> None:
+    """convert_json decodes both UTF-8 bytes and strings without intermediate decode."""
+    assert convert_json(b'{"id": 1, "name": "Alice"}') == {"id": 1, "name": "Alice"}
+    assert convert_json('{"id": 2}') == {"id": 2}

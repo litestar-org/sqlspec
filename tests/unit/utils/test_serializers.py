@@ -789,7 +789,7 @@ def test_schema_dump_dataclass_fields_are_precomputed_per_serializer(monkeypatch
 
 
 def test_schema_dump_wire_format_opt_out_msgspec_dump_modes_use_one_parameterized_function() -> None:
-    """All msgspec serializer modes should share one dump implementation."""
+    """Flat msgspec dumps use msgspec.structs.asdict while other modes use _dump_msgspec_struct."""
     import msgspec
 
     from sqlspec.utils.serializers import _schema as schema_module
@@ -797,15 +797,20 @@ def test_schema_dump_wire_format_opt_out_msgspec_dump_modes_use_one_parameterize
     class _User(msgspec.Struct, rename="camel"):
         user_id: str
 
+    class _Outer(msgspec.Struct):
+        user: _User
+
     dump_function = getattr(schema_module, "_dump_msgspec_struct")
-    removed_function_names = (
-        "_dump_msgspec_fields",
-        "_dump_msgspec_excluding_unset",
-        "_dump_msgspec_fields_python",
-        "_dump_msgspec_excluding_unset_python",
+    flat_pipeline = get_collection_serializer(_User(user_id="first"), exclude_unset=False, wire_format=False)
+    assert getattr(flat_pipeline, "_dump") is msgspec.structs.asdict
+    nested_pipeline = get_collection_serializer(
+        _Outer(user=_User(user_id="first")), exclude_unset=False, wire_format=False
     )
-    assert not any(hasattr(schema_module, name) for name in removed_function_names)
-    for exclude_unset, wire_format in ((False, False), (False, True), (True, False), (True, True)):
+    assert getattr(getattr(nested_pipeline, "_dump"), "func") is dump_function
+    assert schema_dump(_Outer(user=_User(user_id="first")), exclude_unset=False, wire_format=False) == {
+        "user": {"user_id": "first"}
+    }
+    for exclude_unset, wire_format in ((False, True), (True, False), (True, True)):
         pipeline = get_collection_serializer(
             _User(user_id="first"), exclude_unset=exclude_unset, wire_format=wire_format
         )
@@ -1002,3 +1007,130 @@ def test_to_json_cursor_pagination() -> None:
         "has_next": True,
         "has_previous": False,
     }
+
+
+def test_msgspec_serializer_decimal_matches_other_serializers() -> None:
+    """MsgspecSerializer aligns Decimal encoding with OrjsonSerializer and StandardLibSerializer."""
+    from decimal import Decimal
+
+    from sqlspec.typing import MSGSPEC_INSTALLED, ORJSON_INSTALLED
+    from sqlspec.utils.serializers._json import MsgspecSerializer, OrjsonSerializer, StandardLibSerializer
+
+    if not MSGSPEC_INSTALLED:
+        pytest.skip("msgspec not installed")
+
+    payload = {"a": Decimal("1.5"), "b": Decimal("1.50"), "zero": Decimal(0)}
+    msgspec_encoded = json.loads(MsgspecSerializer().encode(payload))
+    stdlib_encoded = json.loads(StandardLibSerializer().encode(payload))
+    assert msgspec_encoded == stdlib_encoded == {"a": 1.5, "b": 1.5, "zero": 0.0}
+    if ORJSON_INSTALLED:
+        assert json.loads(OrjsonSerializer().encode(payload)) == msgspec_encoded
+
+    string_serializer = MsgspecSerializer(type_encoders={Decimal: str})
+    assert json.loads(string_serializer.encode({"a": Decimal("1.50")})) == {"a": "1.50"}
+
+    custom_serializer = MsgspecSerializer(type_encoders={Decimal: lambda d: f"dec:{d}"})
+    assert json.loads(custom_serializer.encode({"a": Decimal("1.50")})) == {"a": "dec:1.50"}
+
+
+def test_msgspec_serializer_legacy_encoder_without_decimal_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MsgspecSerializer falls back when Encoder rejects decimal_format (< 0.22)."""
+    from decimal import Decimal
+
+    import msgspec.json
+
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    real_encoder = msgspec.json.Encoder
+
+    def legacy_encoder(*, enc_hook: Any = None, **kwargs: Any) -> Any:
+        if "decimal_format" in kwargs:
+            msg = "'decimal_format' is an invalid keyword argument"
+            raise TypeError(msg)
+        return real_encoder(enc_hook=enc_hook)
+
+    monkeypatch.setattr(msgspec.json, "Encoder", legacy_encoder)
+    serializer = MsgspecSerializer()
+    assert json.loads(serializer.encode({"n": Decimal("2.5")})) == {"n": "2.5"}
+
+
+def test_msgspec_serializer_decode_error_avoids_double_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MsgspecSerializer.decode raises DecodeError directly and decodes str natively."""
+    import msgspec
+
+    from sqlspec.utils.serializers import _json as json_module
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    def fail_fallback() -> Any:
+        pytest.fail("Fallback serializer should not be called on DecodeError")
+
+    monkeypatch.setattr(json_module, "_orjson_fallback", fail_fallback)
+    monkeypatch.setattr(json_module, "_stdlib_fallback", fail_fallback)
+
+    serializer = MsgspecSerializer()
+    with pytest.raises(msgspec.DecodeError):
+        serializer.decode("{invalid json")
+    with pytest.raises(msgspec.DecodeError):
+        serializer.decode(b"{invalid json")
+
+    assert serializer.decode('{"greeting": "café 🚀"}') == {"greeting": "café 🚀"}
+
+
+def test_msgspec_serializer_jsonl_encode_and_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """encode_jsonl, decode_jsonl, to_jsonl, and from_jsonl handle sequences, generators, and blanks."""
+    import msgspec.json
+
+    from sqlspec.utils.serializers import _json as json_module
+    from sqlspec.utils.serializers._json import MsgspecSerializer, from_jsonl, to_jsonl
+
+    rows = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
+    encoded = to_jsonl(rows)
+    assert encoded == b'{"id":1,"name":"Alice"}\n{"id":2,"name":"Bob"}\n'
+    assert from_jsonl(encoded) == rows
+    assert from_jsonl("\n  \n" + encoded.decode("utf-8") + "\n") == rows
+    assert from_jsonl("") == []
+    assert from_jsonl(b"") == []
+
+    stream_encoded = to_jsonl(row for row in rows)
+    assert from_jsonl(stream_encoded) == rows
+
+    serializer = MsgspecSerializer()
+    monkeypatch.setattr(serializer, "_use_encode_lines", False)
+    assert serializer.encode_jsonl(rows) == encoded
+    monkeypatch.setattr(serializer, "_use_decode_lines", False)
+    assert serializer.decode_jsonl(encoded.decode("utf-8")) == rows
+
+    monkeypatch.setattr(msgspec, "__version__", "0.22.0")
+    assert json_module._msgspec_supports_encode_lines(msgspec.json.Encoder) is False
+
+
+def test_lazy_type_encoders_snapshot_and_enc_hook_exact_lookup() -> None:
+    """_LazyTypeEncoders.snapshot returns a plain dict refreshed on mutation."""
+    import enum
+    import uuid
+    from pathlib import PurePosixPath
+
+    from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, _enc_hook, _LazyTypeEncoders
+
+    class _Status(enum.IntEnum):
+        OK = 200
+
+    class _CustomBox:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    registry = _LazyTypeEncoders({**DEFAULT_TYPE_ENCODERS})
+    snap1 = registry.snapshot()
+    assert type(snap1) is dict
+    assert registry.snapshot() is snap1
+
+    registry[_CustomBox] = lambda box: box.label
+    snap2 = registry.snapshot()
+    assert snap2 is not snap1
+    assert _CustomBox in snap2
+
+    hook = _enc_hook(registry)
+    assert hook(_CustomBox("v1")) == "v1"
+    assert hook(_Status.OK) == 200
+    assert hook(PurePosixPath("/tmp/file")) == "/tmp/file"
+    assert hook(uuid.UUID("12345678-1234-5678-1234-567812345678")) == "12345678-1234-5678-1234-567812345678"

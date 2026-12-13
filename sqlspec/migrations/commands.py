@@ -55,6 +55,7 @@ from sqlspec.observability import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.serializers import from_json
+from sqlspec.utils.serializers._json import from_jsonl
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -1690,10 +1691,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                 raise MigrationError(msg)
             content = data_path.read_text(encoding="utf-8")
         decoded: Any
-        if suffix in _LINE_DELIMITED_SUFFIXES:
-            decoded = [from_json(line) for line in content.splitlines() if line.strip()]
-        else:
-            decoded = from_json(content)
+        decoded = from_jsonl(content) if suffix in _LINE_DELIMITED_SUFFIXES else from_json(content)
         if not isinstance(decoded, list) or not all(isinstance(row, dict) for row in decoded):
             msg = f"Data file '{data_path}' must contain a list of JSON objects"
             raise MigrationError(msg)

@@ -121,3 +121,21 @@ def test_aiosqlite_config_uses_aiosqlite_type_converter() -> None:
 
     aio_mock.assert_called_once()
     sqlite_mock.assert_not_called()
+
+
+def test_aiosqlite_json_converter_fast_path_and_custom_deserializer() -> None:
+    """aiosqlite json_converter supports default bytes decoding and custom str deserializers."""
+    from sqlspec.adapters.aiosqlite.type_converter import json_converter
+    from sqlspec.utils.serializers._json import from_json
+
+    seen: list[object] = []
+
+    def custom_deserializer(value: str) -> object:
+        seen.append(type(value))
+        return json.loads(value)
+
+    raw = b'{"k": 1}'
+    assert json_converter(raw) == {"k": 1}
+    assert json_converter(raw, deserializer=from_json) == {"k": 1}
+    assert json_converter(raw, deserializer=custom_deserializer) == {"k": 1}
+    assert seen == [str]

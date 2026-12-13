@@ -44,7 +44,12 @@ from sqlspec.utils.arrow_helpers import (
     convert_dict_to_arrow,
 )
 from sqlspec.utils.module_loader import ensure_pandas, ensure_polars
-from sqlspec.utils.schema import to_schema
+from sqlspec.utils.schema import (
+    _TUPLE_HYDRATE_FALLBACK,
+    to_schema,
+    try_hydrate_tuple_row_to_msgspec,
+    try_hydrate_tuple_rows_to_msgspec,
+)
 from sqlspec.utils.type_guards import has_arrow_table_stats
 
 if TYPE_CHECKING:
@@ -655,12 +660,13 @@ class SQLResult(StatementResult):
                 return None
             if __debug__:
                 self._assert_row_format_fidelity(raw)
-            row = _row_to_dict(raw[0], self._row_format, self._column_names)
-        else:
-            rows = self._get_rows()
-            if not rows:
-                return None
-            row = rows[0]
+            if schema_type:
+                return self._get_raw_first_schema_row(raw[0], schema_type)
+            return _row_to_dict(raw[0], self._row_format, self._column_names)
+        rows = self._get_rows()
+        if not rows:
+            return None
+        row = rows[0]
         if schema_type:
             return self._get_schema_row(schema_type, row)
         return row
@@ -759,19 +765,20 @@ class SQLResult(StatementResult):
                 raise ValueError(msg)
             if __debug__:
                 self._assert_row_format_fidelity(raw)
-            row = _row_to_dict(raw[0], self._row_format, self._column_names)
-        else:
-            rows = self._get_rows()
-            if not rows:
-                msg = "No result found, exactly one row expected"
-                raise ValueError(msg)
+            if schema_type:
+                return self._get_raw_first_schema_row(raw[0], schema_type)
+            return _row_to_dict(raw[0], self._row_format, self._column_names)
+        rows = self._get_rows()
+        if not rows:
+            msg = "No result found, exactly one row expected"
+            raise ValueError(msg)
 
-            data_len = len(rows)
-            if data_len > 1:
-                msg = f"Multiple results found ({data_len}), exactly one row expected"
-                raise ValueError(msg)
+        data_len = len(rows)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), exactly one row expected"
+            raise ValueError(msg)
 
-            row = rows[0]
+        row = rows[0]
         if schema_type:
             return self._get_schema_row(schema_type, row)
         return row
@@ -803,18 +810,19 @@ class SQLResult(StatementResult):
                 raise MultipleResultsFoundError(msg)
             if __debug__:
                 self._assert_row_format_fidelity(raw)
-            row = _row_to_dict(raw[0], self._row_format, self._column_names)
-        else:
-            rows = self._get_rows()
-            if not rows:
-                return None
+            if schema_type:
+                return self._get_raw_first_schema_row(raw[0], schema_type)
+            return _row_to_dict(raw[0], self._row_format, self._column_names)
+        rows = self._get_rows()
+        if not rows:
+            return None
 
-            data_len = len(rows)
-            if data_len > 1:
-                msg = f"Multiple results found ({data_len}), at most one row expected"
-                raise MultipleResultsFoundError(msg)
+        data_len = len(rows)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
 
-            row = rows[0]
+        row = rows[0]
         if schema_type:
             return self._get_schema_row(schema_type, row)
         return row
@@ -1026,14 +1034,39 @@ class SQLResult(StatementResult):
             if cached_rows is not None:
                 return cast("list[SchemaT]", cached_rows)
         preserve_dicts = self._materialized_dicts is not None
-        converted_rows = cast("list[SchemaT]", to_schema(self._get_rows(), schema_type=schema_type))
-        if not preserve_dicts:
-            self._materialized_dicts = None
+        converted_rows: list[SchemaT] | None = None
+        if not preserve_dicts and self._row_format == "tuple" and self._column_names and isinstance(self.data, list):
+            if __debug__:
+                self._assert_row_format_fidelity(self.data)
+            hydrated = try_hydrate_tuple_rows_to_msgspec(self.data, self._column_names, schema_type)
+            if hydrated is not None:
+                converted_rows = cast("list[SchemaT]", hydrated)
+        if converted_rows is None:
+            converted_rows = cast("list[SchemaT]", to_schema(self._get_rows(), schema_type=schema_type))
+            if not preserve_dicts:
+                self._materialized_dicts = None
         if cache is None:
             self._schema_rows_cache = {schema_type: converted_rows}
         else:
             cache[schema_type] = converted_rows
         return converted_rows
+
+    def _get_raw_first_schema_row(self, raw_first: Any, schema_type: "type[SchemaT]") -> "SchemaT":
+        row_cache = self._schema_row_cache
+        if row_cache is not None:
+            cached_row = row_cache.get(schema_type)
+            if cached_row is not None:
+                return cast("SchemaT", cached_row)
+        if self._row_format == "tuple" and self._column_names:
+            hydrated = try_hydrate_tuple_row_to_msgspec(raw_first, self._column_names, schema_type)
+            if hydrated is not _TUPLE_HYDRATE_FALLBACK:
+                converted_row = cast("SchemaT", hydrated)
+                if row_cache is None:
+                    self._schema_row_cache = {schema_type: converted_row}
+                else:
+                    row_cache[schema_type] = converted_row
+                return converted_row
+        return self._get_schema_row(schema_type, _row_to_dict(raw_first, self._row_format, self._column_names))
 
     def _get_schema_row(self, schema_type: "type[SchemaT]", row: "dict[str, Any]") -> "SchemaT":
         row_cache = self._schema_row_cache

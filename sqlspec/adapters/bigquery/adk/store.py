@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NotRequired, cast
 
 from typing_extensions import TypedDict
 
+from sqlspec._typing import msgspec_to_builtins
 from sqlspec.adapters.bigquery._typing import GoogleAPIError, GoogleCloudError
 from sqlspec.adapters.bigquery._typing import bigquery_module as bigquery
 from sqlspec.adapters.bigquery.config import BigQueryConfig
@@ -32,6 +33,7 @@ from sqlspec.extensions.adk import (
 from sqlspec.extensions.adk.converters import merge_scoped_state
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.utils.serializers import from_json, to_json
+from sqlspec.utils.serializers._json import MsgspecSerializer, get_default_serializer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -42,6 +44,18 @@ __all__ = ("BigQueryADKConfig", "BigQueryADKRetentionConfig", "BigQueryADKStore"
 
 _DEFAULT_LOOKUP_WINDOW_DAYS: Final[int] = 30
 _MAX_STATE_MERGE_ATTEMPTS: Final[int] = 8
+
+
+def _normalize_json_value(value: Any, json_serializer: "Callable[[Any], str]") -> Any:
+    if msgspec_to_builtins is not None and json_serializer is to_json:
+        serializer = get_default_serializer()
+        if isinstance(serializer, MsgspecSerializer):
+            try:
+                return msgspec_to_builtins(value, str_keys=True, enc_hook=serializer._enc_hook)
+            except (TypeError, ValueError) as exc:
+                if "unsupported json value" in str(exc).lower():
+                    raise
+    return from_json(json_serializer(value))
 
 
 class BigQueryADKRetentionConfig(TypedDict):
@@ -474,7 +488,7 @@ class BigQueryADKStore(BaseSyncADKStore[BigQueryConfig]):
         return bigquery.ScalarQueryParameter(name, bq_type, value)
 
     def _json_param(self, name: str, value: "dict[str, Any] | None") -> Any:
-        normalized = from_json(self._json_serializer(value)) if value is not None else None
+        normalized = _normalize_json_value(value, self._json_serializer) if value is not None else None
         return bigquery.ScalarQueryParameter(name, "JSON", normalized)
 
     def _get_session(

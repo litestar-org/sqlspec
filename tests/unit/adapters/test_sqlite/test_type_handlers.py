@@ -68,3 +68,21 @@ def test_julian_conversions_match_hoisted_epoch() -> None:
     assert recovered is not None
     assert recovered == now
     assert datetime_to_julian(_UNIX_EPOCH) == 2440587.5
+
+
+def test_json_converter_bytes_fast_path_and_custom_deserializer() -> None:
+    """Default json_converter passes raw bytes directly while custom deserializers receive str."""
+    from sqlspec.adapters.sqlite.type_converter import json_converter
+    from sqlspec.utils.serializers._json import from_json
+
+    seen: list[object] = []
+
+    def custom_deserializer(value: str) -> object:
+        seen.append(type(value))
+        return json.loads(value)
+
+    raw = b'{"k": "v"}'
+    assert json_converter(raw) == {"k": "v"}
+    assert json_converter(raw, deserializer=from_json) == {"k": "v"}
+    assert json_converter(raw, deserializer=custom_deserializer) == {"k": "v"}
+    assert seen == [str]

@@ -159,6 +159,7 @@ if TYPE_CHECKING:
         SyncStoragePipeline,
     )
     from sqlspec.typing import ArrowRecordBatch, ArrowTable, SchemaT, StatementParameters
+    from sqlspec.utils.schema import DataT
 
 
 __all__ = (
@@ -2037,32 +2038,20 @@ class CommonDriverAttributesMixin:
             apply_wrap_types=cached.applied_wrap_types,
         )
 
-    @overload
     @staticmethod
+    @overload
     def to_schema(
-        data: "list[dict[str, Any]]", *, schema_type: "type[SchemaT]", normalize_nested: bool = True
+        data: "list[DataT]", *, schema_type: "type[SchemaT]", normalize_nested: bool = True
     ) -> "list[SchemaT]": ...
-    @overload
     @staticmethod
-    def to_schema(
-        data: "list[dict[str, Any]]", *, schema_type: None = None, normalize_nested: bool = True
-    ) -> "list[dict[str, Any]]": ...
     @overload
+    def to_schema(data: "list[DataT]", *, schema_type: None = None, normalize_nested: bool = True) -> "list[DataT]": ...
     @staticmethod
-    def to_schema(
-        data: "dict[str, Any]", *, schema_type: "type[SchemaT]", normalize_nested: bool = True
-    ) -> "SchemaT": ...
     @overload
+    def to_schema(data: "DataT", *, schema_type: "type[SchemaT]", normalize_nested: bool = True) -> "SchemaT": ...
     @staticmethod
-    def to_schema(
-        data: "dict[str, Any]", *, schema_type: None = None, normalize_nested: bool = True
-    ) -> "dict[str, Any]": ...
     @overload
-    @staticmethod
-    def to_schema(data: Any, *, schema_type: "type[SchemaT]", normalize_nested: bool = True) -> Any: ...
-    @overload
-    @staticmethod
-    def to_schema(data: Any, *, schema_type: None = None, normalize_nested: bool = True) -> Any: ...
+    def to_schema(data: "DataT", *, schema_type: None = None, normalize_nested: bool = True) -> "DataT": ...
     @staticmethod
     def to_schema(data: Any, *, schema_type: "type[Any] | None" = None, normalize_nested: bool = True) -> Any:
         """Convert data to a specified schema type.

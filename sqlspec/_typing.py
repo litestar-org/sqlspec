@@ -7,7 +7,8 @@ aliases, and mypyc-excluded type boundaries for package internals.
 """
 
 import enum
-from collections.abc import Iterable, Mapping
+import json
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, cast, runtime_checkable
@@ -55,6 +56,7 @@ __all__ = (
     "LITESTAR_INSTALLED",
     "MSGSPEC_INSTALLED",
     "NANOID_INSTALLED",
+    "NODEFAULT",
     "NUMPY_INSTALLED",
     "OBSTORE_INSTALLED",
     "OPENTELEMETRY_INSTALLED",
@@ -92,8 +94,10 @@ __all__ = (
     "EmptyType",
     "FailFast",
     "FailFastStub",
+    "FieldInfoStub",
     "Gauge",
     "Histogram",
+    "MsgspecDecodeError",
     "MsgspecValidationError",
     "NumpyArray",
     "NumpyArrayStub",
@@ -129,8 +133,15 @@ __all__ = (
     "import_optional",
     "import_optional_attr",
     "module_available",
+    "msgspec_asdict",
+    "msgspec_cursor_decode",
+    "msgspec_cursor_encode",
     "msgspec_fields",
     "msgspec_fields_stub",
+    "msgspec_is_struct",
+    "msgspec_is_struct_type",
+    "msgspec_json_decode",
+    "msgspec_to_builtins",
     "trace",
 )
 
@@ -229,11 +240,33 @@ class FailFastStub:
     fail_fast: bool = True
 
 
+class FieldInfoStub:
+    """Placeholder implementation for msgspec.structs.FieldInfo."""
+
+    __slots__ = ("default", "default_factory", "encode_name", "name", "type")
+
+    def __init__(
+        self, name: str = "", encode_name: str = "", type: Any = Any, default: Any = None, default_factory: Any = None
+    ) -> None:
+        self.name = name
+        self.encode_name = encode_name or name
+        self.type = type
+        self.default = default
+        self.default_factory = default_factory
+
+    @property
+    def required(self) -> bool:
+        """Return whether the field has no default."""
+        return self.default is None and self.default_factory is None
+
+
 @dataclass_transform()
 class StructStub:
     """Placeholder implementation."""
 
     __struct_fields__: ClassVar[tuple[str, ...]] = ()
+    __struct_encode_fields__: ClassVar[tuple[str, ...]] = ()
+    __struct_defaults__: ClassVar[tuple[Any, ...]] = ()
     __slots__ = ()
 
     def __init__(self, **kwargs: Any) -> None:
@@ -255,7 +288,7 @@ def convert_stub(  # noqa: PLR0913
     return obj
 
 
-def msgspec_fields_stub(type_: Any, /) -> "tuple[Any, ...]":  # noqa: ARG001
+def msgspec_fields_stub(type_: Any, /) -> "tuple[FieldInfoStub, ...]":  # noqa: ARG001
     """Placeholder implementation."""
     return ()
 
@@ -265,28 +298,69 @@ class UnsetTypeStub(enum.Enum):
 
 
 UNSET_STUB = UnsetTypeStub.UNSET
+_NODEFAULT_STUB: Final[object] = object()
+
+
+def _stdlib_cursor_encode(payload: "dict[str, Any]") -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _stdlib_cursor_decode(raw_bytes: bytes) -> Any:
+    return json.loads(raw_bytes.decode("utf-8"))
+
 
 try:
+    from msgspec import NODEFAULT as _REAL_NODEFAULT
     from msgspec import UNSET as _REAL_UNSET
+    from msgspec import DecodeError as _RealMsgspecDecodeError
     from msgspec import Struct as _RealStruct
     from msgspec import UnsetType as _RealUnsetType
     from msgspec import ValidationError as _RealMsgspecValidationError
     from msgspec import convert as _real_convert
+    from msgspec import to_builtins as _real_to_builtins
+    from msgspec.json import Decoder as _RealMsgspecDecoder
+    from msgspec.json import Encoder as _RealMsgspecEncoder
+    from msgspec.structs import asdict as _real_msgspec_asdict
     from msgspec.structs import fields as _real_msgspec_fields
 
+    MsgspecDecodeError: type[Exception] = _RealMsgspecDecodeError
     MsgspecValidationError: type[Exception] = _RealMsgspecValidationError
+    NODEFAULT: Any = _REAL_NODEFAULT
     Struct = _RealStruct
     UnsetType = _RealUnsetType
     UNSET = _REAL_UNSET
     convert = _real_convert
+    msgspec_asdict: "Callable[[Any], dict[str, Any]] | None" = _real_msgspec_asdict
+    msgspec_cursor_decode: "Callable[[bytes], Any]" = _RealMsgspecDecoder().decode
+    msgspec_cursor_encode: "Callable[[dict[str, Any]], bytes]" = _RealMsgspecEncoder(order="deterministic").encode
     msgspec_fields = _real_msgspec_fields
+    msgspec_json_decode: "Callable[[str | bytes], Any]" = _RealMsgspecDecoder().decode
+    msgspec_to_builtins: "Callable[..., Any] | None" = _real_to_builtins
+    try:
+        from msgspec.inspect import is_struct as _real_is_struct
+        from msgspec.inspect import is_struct_type as _real_is_struct_type
+
+        msgspec_is_struct: "Callable[[object], bool] | None" = _real_is_struct
+        msgspec_is_struct_type: "Callable[[object], bool] | None" = _real_is_struct_type
+    except ImportError:
+        msgspec_is_struct = None
+        msgspec_is_struct_type = None
 except ImportError:
+    MsgspecDecodeError = ValueError
     MsgspecValidationError = ValueError
+    NODEFAULT = _NODEFAULT_STUB
     Struct = StructStub  # type: ignore[assignment,misc]
     UnsetType = UnsetTypeStub  # type: ignore[assignment,misc]
     UNSET = UNSET_STUB  # type: ignore[assignment] # pyright: ignore[reportConstantRedefinition]
     convert = convert_stub
+    msgspec_asdict = None
+    msgspec_cursor_decode = _stdlib_cursor_decode
+    msgspec_cursor_encode = _stdlib_cursor_encode
     msgspec_fields = msgspec_fields_stub  # type: ignore[assignment]
+    msgspec_is_struct = None
+    msgspec_is_struct_type = None
+    msgspec_json_decode = json.loads
+    msgspec_to_builtins = None
 
 
 @runtime_checkable

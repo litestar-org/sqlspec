@@ -325,12 +325,12 @@ class TenantContext:
         payload = cls.get()
         return payload is not None and payload.is_bypass
 
-    @overload
     @classmethod
+    @overload
     def set(cls, payload: TenantContextPayload) -> Token[TenantContextPayload | TenantRequestBinding | None]: ...
 
-    @overload
     @classmethod
+    @overload
     def set(cls, payload: None) -> Token[TenantContextPayload | TenantRequestBinding | None]: ...
 
     @classmethod

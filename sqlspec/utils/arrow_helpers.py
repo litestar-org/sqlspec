@@ -1364,9 +1364,14 @@ def _create_pg_column_encoder(
     return _emit_fallback
 
 
+@lru_cache(maxsize=1)
+def _get_to_json() -> "Callable[..., Any] | None":
+    return cast("Callable[..., Any] | None", import_optional_attr("sqlspec.utils.serializers._json", "to_json"))
+
+
 def _encode_json_bytes(val: Any) -> bytes:
     """Encode value to JSON bytes using msgspec or stdlib json without circular imports."""
-    encoder = import_optional_attr("sqlspec.utils.serializers._json", "to_json")
+    encoder = _get_to_json()
     if encoder is not None:
         return cast("bytes", encoder(val, as_bytes=True))
     import json

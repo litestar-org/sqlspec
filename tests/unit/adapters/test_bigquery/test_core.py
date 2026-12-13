@@ -668,6 +668,19 @@ def test_adk_store_json_param_avoids_double_encoding_and_infers_owner_id_type(mo
     assert owner_param.value == 99
 
 
+def test_bigquery_default_json_normalization_uses_to_builtins() -> None:
+    """Default to_json normalizes BigQuery JSON params via msgspec.to_builtins without JSON string round-trip."""
+    from uuid import UUID
+
+    from sqlspec.adapters.bigquery.core import _create_json_parameter
+    from sqlspec.utils.serializers._json import to_json
+
+    uid = UUID("12345678-1234-5678-1234-567812345678")
+    param = cast("Any", _create_json_parameter("payload", {"id": uid, "tags": {"a"}}, json_serializer=to_json))
+    assert param.type_ == "JSON"
+    assert param.value == {"id": str(uid), "tags": ["a"]}
+
+
 def test_bigquery_driver_session_transactions_and_dry_run() -> None:
     """Verify BigQueryDriver begin/commit/rollback session propagation and dry_run bytes processed."""
     queries: list[tuple[str, Any]] = []

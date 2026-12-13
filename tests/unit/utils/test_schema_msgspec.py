@@ -1,6 +1,6 @@
 """Tests for msgspec schema conversion."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import msgspec
 import pytest
@@ -213,3 +213,57 @@ def test_nested_python_name_does_not_set_renamed_field_in_batch() -> None:
 
 def test_top_level_python_names_still_normalize() -> None:
     assert to_schema({"id": 1, "is_admin": True}, schema_type=PrefsUser).is_admin is True
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected"),
+    [
+        (int, False),
+        (str | None, False),
+        (str | msgspec.UnsetType, False),
+        (list[int], False),
+        (list[str], False),
+        (dict[str, str], False),
+        (tuple[int, ...], False),
+        (set[str], False),
+        (list[CamelChild], True),
+        (dict[str, CamelChild], True),
+        (dict[str, object], True),
+        (CamelChild | None, True),
+        (list[Any], True),
+    ],
+)
+def test_field_type_may_need_nested_normalization_tightened(annotation: Any, expected: bool) -> None:
+    """Scalar containers stay on the fast path while nested Struct or Any containers normalize."""
+    assert schema_utils._field_type_may_need_nested_normalization(annotation) is expected
+
+
+def test_convert_msgspec_skips_numpy_fallback_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validation errors on inputs without ndarray do not run _convert_numpy_recursive."""
+
+    class _Item(msgspec.Struct):
+        count: int
+
+    def fail_numpy(_obj: Any) -> Any:
+        pytest.fail("_convert_numpy_recursive should not run when no ndarray is present")
+
+    monkeypatch.setattr(schema_utils, "_convert_numpy_recursive", fail_numpy)
+    with pytest.raises(msgspec.ValidationError):
+        to_schema({"count": "bad"}, schema_type=_Item)
+
+
+def test_convert_msgspec_flat_primitive_dict_fast_path() -> None:
+    """Flat primitive structs convert dicts and batches cleanly without breaking heterogeneous fallbacks."""
+
+    class _FlatRow(msgspec.Struct):
+        id: int
+        name: str
+        ratio: float
+        active: bool = True
+
+    rows = [{"id": 1, "name": "a", "ratio": 1.5}, {"id": 2, "name": "b", "ratio": 2.5, "active": False}]
+    converted = to_schema(rows, schema_type=_FlatRow)
+    assert converted == [
+        _FlatRow(id=1, name="a", ratio=1.5, active=True),
+        _FlatRow(id=2, name="b", ratio=2.5, active=False),
+    ]
