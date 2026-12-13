@@ -276,21 +276,21 @@ class AsyncTenantSessionContext:
 class DriverFeatureHookWrapper:
     """Compiled wrapper adapting driver_features lifecycle callbacks."""
 
-    __slots__ = ("_callback", "_context_key", "_expects_argument")
+    __slots__ = ("_context_key", "_expects_argument", "_hook_fn")
 
     def __init__(self, callback: "Callable[..., Any]", context_key: "str | None", expects_argument: bool) -> None:
-        self._callback = callback
+        self._hook_fn = callback
         self._context_key = context_key
         self._expects_argument = expects_argument
 
     def __call__(self, context: "dict[str, Any]") -> None:
         if not self._expects_argument:
-            self._callback()
+            self._hook_fn()
             return
         if self._context_key is None:
-            self._callback(context)
+            self._hook_fn(context)
             return
-        self._callback(context.get(self._context_key))
+        self._hook_fn(context.get(self._context_key))
 
 
 def build_default_statement_config(default_dialect: str) -> StatementConfig:
