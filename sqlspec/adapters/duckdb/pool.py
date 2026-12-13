@@ -108,7 +108,6 @@ class DuckDBConnectionPool:
         "_recycle",
         "_reset_session_on_release",
         "_secrets",
-        "_shrink_memory_on_release",
         "_thread_local",
     )
 
@@ -123,7 +122,6 @@ class DuckDBConnectionPool:
         enable_statement_profiling: bool = False,
         reset_session_on_release: bool = False,
         max_idle_task_connections: object = _MAX_IDLE_TASK_CONNECTIONS,
-        shrink_memory_on_release: bool = False,
     ) -> None:
         """Initialize the thread-local connection manager.
 
@@ -138,7 +136,6 @@ class DuckDBConnectionPool:
             reset_session_on_release: Drop temporary objects and detach added databases when a connection is
                 released.
             max_idle_task_connections: Maximum number of idle asyncio task connections retained for reuse.
-            shrink_memory_on_release: Request memory reclamation after the outermost checkout.
 
         Raises:
             ImproperConfigurationError: If ``max_idle_task_connections`` is negative or not an integer.
@@ -160,7 +157,6 @@ class DuckDBConnectionPool:
         self._on_connection_create = on_connection_create
         self._enable_statement_profiling = enable_statement_profiling
         self._reset_session_on_release = reset_session_on_release
-        self._shrink_memory_on_release = shrink_memory_on_release
         self._baseline_databases: dict[int, tuple[frozenset[str], str]] = {}
         self._profile_paths: dict[int, Path] = {}
         self._installed_signatures: set[tuple[Any, ...]] = set()
@@ -433,12 +429,6 @@ class DuckDBConnectionPool:
     def _reset_connection_or_retire(self, connection: DuckDBConnection) -> None:
         try:
             self._reset_connection(connection)
-            if self._shrink_memory_on_release:
-                try:
-                    connection.execute("PRAGMA shrink_memory")
-                except duckdb.CatalogException:
-                    self._shrink_memory_on_release = False
-                    logger.debug("DuckDB does not support PRAGMA shrink_memory, disabling it for this pool")
         except Exception as exc:
             log_with_context(
                 logger,

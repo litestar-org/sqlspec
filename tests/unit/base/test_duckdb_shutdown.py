@@ -1,4 +1,4 @@
-"""Exercise DuckDB shutdown in a fresh interpreter to isolate native class changes."""
+"""Exercise SQLSpec and application shutdown hooks in registration order."""
 
 import subprocess
 import sys
@@ -6,30 +6,33 @@ import sys
 import pytest
 
 
-def test_duckdb_shutdown_preserves_replaced_methods() -> None:
-    pytest.importorskip("duckdb._relation")
+def test_duckdb_shutdown_preserves_application_connections() -> None:
+    """An earlier application hook can query DuckDB after SQLSpec drains its own pool."""
+    pytest.importorskip("duckdb")
     program = """
 import atexit
 import duckdb
-from sqlspec import SQLSpec
-from sqlspec.adapters.duckdb import DuckDBConfig
 
-methods = duckdb._relation.CONNECTION_METHODS
-connection = duckdb.DuckDBPyConnection
-replacement = object()
-connection.sql = replacement
+application_connection = duckdb.connect()
 
 @atexit.register
 def verify():
-    assert connection.sql is replacement
-    assert all(vars(connection).get(name) is not method for name, method in methods.items())
-    print("detached")
+    try:
+        assert pool.size() == 0
+        assert application_connection.sql("SELECT 42").fetchall() == [(42,)]
+        print("application query succeeded")
+    finally:
+        application_connection.close()
+
+from sqlspec import SQLSpec
+from sqlspec.adapters.duckdb import DuckDBConfig
 
 manager = SQLSpec()
 config = manager.add_config(DuckDBConfig())
+pool = config.provide_pool()
 with manager.provide_connection(config) as conn:
     assert conn.execute("SELECT 1").fetchone() == (1,)
+assert pool.size() == 1
 """
-    result = subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True)
-    assert "detached" in result.stdout, result.stderr
-    assert "nanobind: leaked" not in result.stderr
+    result = subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True, timeout=30)
+    assert "application query succeeded" in result.stdout, result.stderr
