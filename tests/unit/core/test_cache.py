@@ -20,6 +20,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -1349,7 +1350,7 @@ def test_get_cache_statistics_does_not_instantiate_singletons() -> None:
 
 
 def test_query_cache_mru_stats_and_clear_semantics() -> None:
-    """QueryCache tracks MRU hits, misses, evictions, and clears _last_item with generation bump."""
+    """QueryCache tracks MRU hits, misses, evictions, and clears _last_item."""
     qcache = cache_module.QueryCache(max_size=2)
     e1 = _make_cached_query("SELECT 1")
     e2 = _make_cached_query("SELECT 2")
@@ -1374,13 +1375,32 @@ def test_query_cache_mru_stats_and_clear_semantics() -> None:
     assert stats.evictions == 1
     assert stats.total_operations == 4
 
-    gen_before = qcache._generation
     qcache.clear()
-    assert qcache._generation == gen_before + 1
     assert qcache._last_item is None
     assert len(qcache) == 0
     assert qcache.get("SELECT 1") is None
     assert qcache.get("SELECT 3") is None
+
+
+def test_query_cache_replacement_during_lookup_cannot_restore_stale_entry() -> None:
+    """Interleave a replacement between the backing lookup and MRU promotion."""
+    cache = cache_module.QueryCache(max_size=2)
+    original = _make_cached_query("SELECT 1")
+    replacement = _make_cached_query("SELECT 2")
+
+    class ReplacingCache(OrderedDict[str, cache_module.CachedQuery]):
+        def get(self, key: str, default: Any = None) -> Any:
+            entry = super().get(key, default)
+            if entry is original:
+                cache.set(key, replacement)
+            return entry
+
+    cache._cache = ReplacingCache()
+    cache.set("query", original)
+    cache.set("other", replacement)
+    cache.get("query")
+    assert cache._cache["query"] is replacement
+    assert cache.get("query") is replacement
 
 
 def test_query_cache_concurrent_get_set_clear_no_torn_reads_or_resurrection() -> None:

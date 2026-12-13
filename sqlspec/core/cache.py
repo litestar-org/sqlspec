@@ -1219,7 +1219,7 @@ class CachedQuery:
 class QueryCache:
     """LRU cache for compiled query metadata (L1 per-config fast-path cache)."""
 
-    __slots__ = ("_cache", "_evictions", "_generation", "_hits", "_last_item", "_lock", "_max_size", "_misses")
+    __slots__ = ("_cache", "_evictions", "_hits", "_last_item", "_lock", "_max_size", "_misses")
 
     def __init__(self, max_size: int = STMT_CACHE_MAX_SIZE) -> None:
         self._cache: OrderedDict[str, CachedQuery] = OrderedDict()
@@ -1229,7 +1229,6 @@ class QueryCache:
         self._misses = 0
         self._evictions = 0
         self._last_item: tuple[str, CachedQuery] | None = None
-        self._generation = 0
 
     def __len__(self) -> int:
         with self._lock:
@@ -1238,28 +1237,24 @@ class QueryCache:
     def get(self, sql: str) -> "CachedQuery | None":
         """Return the cached entry for ``sql`` and mark it most recently used.
 
-        Reads take no lock: the 1-entry MRU slot holds an atomic ``(sql, entry)`` tuple,
-        and a generation counter checked alongside cache membership prevents a racing
-        ``clear()`` from having cleared entries resurrected into ``_last_item``.
+        Repeated hits and misses avoid the lock. A different hit must still be
+        current under the writer lock before it can replace the most recent entry.
         """
         last = self._last_item
         if last is not None and last[0] == sql:
             self._hits += 1
             return last[1]
         cache = self._cache
-        gen = self._generation
         entry = cache.get(sql)
         if entry is None:
             self._misses += 1
             return None
         self._hits += 1
-        if len(cache) >= self._max_size:
-            try:
-                cache.move_to_end(sql)
-            except KeyError:
-                return entry
-        if self._generation == gen and sql in cache:
-            self._last_item = (sql, entry)
+        with self._lock:
+            if cache.get(sql) is entry:
+                if len(cache) >= self._max_size:
+                    cache.move_to_end(sql)
+                self._last_item = (sql, entry)
         return entry
 
     def set(self, sql: str, entry: "CachedQuery") -> None:
@@ -1292,7 +1287,6 @@ class QueryCache:
     def clear(self) -> None:
         """Clear all cached entries and reset statistics."""
         with self._lock:
-            self._generation += 1
             self._cache.clear()
             self._last_item = None
             self.reset_stats()
