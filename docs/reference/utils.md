@@ -48,8 +48,9 @@ See [Routing APIs](routing.md) for scoped intent, primary pins, and request midd
 | `uuid` | `uuid-utils>=0.17.0` | Accelerated UUID generation, including UUIDv6 and UUIDv7 |
 | `nanoid` | `fastnanoid>=0.4.1` | NanoID generation |
 
-Install the relevant extra as `sqlspec[extra]`. JSON serialization selects
-`msgspec`, then `orjson`, then the standard library, depending on what is installed.
+Install the relevant extra as `sqlspec[extra]`. Default JSON serialization selects
+`msgspec` when installed and otherwise falls back to the standard library;
+`OrjsonSerializer` (`sqlspec[orjson]`) is opt-in.
 Without `uuid-utils`, `uuid6()` and `uuid7()` warn and return UUIDv4 values.
 Without `fastnanoid`, `nanoid()` warns and returns a UUID hex string instead.
 For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).

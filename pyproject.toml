@@ -216,6 +216,7 @@ requires = ["hatchling", "hatch-mypyc"]
 [tool.hatch.build.targets.sdist]
 dev-mode-dirs = ["."]
 exclude = ["/.github", "/docs", "/tests", "/tools", "/uv.lock"]
+force-include = { "tools/hatch_build.py" = "tools/hatch_build.py" }
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -225,7 +226,7 @@ packages = ["sqlspec"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 enable-by-default = false
-path = "hatch_build.py"
+path = "tools/hatch_build.py"
 
 [tool.hatch.build.targets.wheel.hooks.mypyc]
 dependencies = ["hatch-mypyc", "mypy>=2.0.0"]

@@ -9,6 +9,7 @@ Every adapter config (`AsyncpgConfig`, `SqliteConfig`, `OracleAsyncConfig`, etc.
 On the first execution of a SQL string, SQLSpec parses it with SQLGlot, compiles dialect placeholders, and caches the result. Later executions of the same SQL in any session from that config take a fast path:
 
 - No SQLGlot re-parsing; the cached AST is shared and copied only if a caller mutates `.expression`.
+- Warm `select*` and `fetch*` calls on both sync and async drivers reuse cached statements on the direct fast path.
 - `SQLResult.statement` is built lazily, so read queries do not allocate `SQL` wrappers unless you inspect `.statement`.
 - `enable_sqlcommenter=True` and active `ObservabilityConfig` spans or observers keep the fast path.
 
@@ -88,10 +89,11 @@ clear_all_caches()
 
 SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dialects`, `migrations`, `data_dictionary`, `storage`, `service`, `observability`, `utils`, `extensions`, and each database adapter) to native C extensions with `mypyc`.
 
-Compatible precompiled wheels provide SQLSpec's native modules. The optional
-`mypyc` extra installs `sqlglot[c]`; it does not compile SQLSpec itself.
-The `performance` extra installs `msgspec` and `librt` runtime helpers.
-Combine them when your deployment needs both:
+Compatible precompiled wheels provide SQLSpec's native modules and automatically
+declare `librt>=0.17.0` as a runtime dependency, while pure-Python wheels omit
+it. The optional `mypyc` extra installs `sqlglot[c]` and `librt`; it does not
+compile SQLSpec itself. The `performance` extra installs `msgspec` and `librt`
+runtime helpers. Combine them when your deployment needs both:
 
 === "uv"
 
@@ -119,7 +121,7 @@ Combine them when your deployment needs both:
 
 ## Fast Typed Hydration with msgspec.Struct
 
-When mapping rows into Python objects on latency-critical hot paths, `msgspec.Struct(..., frozen=True, gc=False)` avoids per-row Pydantic validator overhead and omits CPython's `PyGC_Head` cyclic garbage-collection tracking header:
+When mapping rows into Python objects on latency-critical hot paths, `msgspec.Struct(..., frozen=True, gc=False)` avoids per-row Pydantic validator overhead and omits CPython's `PyGC_Head` cyclic garbage-collection tracking header. Direct tuple-row hydration also applies to flat Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas, with `msgspec.Struct(..., frozen=True, gc=False)` offering the lowest per-row overhead:
 
 ```python
 import msgspec

@@ -46,9 +46,9 @@ make pre-release version=0.70.0-alpha.1
 
 When a GitHub Release is published, CI automatically executes:
 
-1. **Source and Pure-Python Distributions**: Builds standard `sdist` and pure-Python wheel packages.
-2. **Compiled Mypyc Wheels**: Compiles C-extensions via `hatch-mypyc` across Linux, macOS, and Windows for Python `3.11` through `3.15`.
-3. **Profile-Guided Optimization (PGO)**: Compiles Linux binary wheels using execution profile data (GCC) to optimize statement compilation and driver dispatch hot paths.
+1. **Source and Pure-Python Distributions**: Builds standard `sdist` and pure-Python wheel packages without adding `librt` to core dependencies.
+2. **Compiled Mypyc Wheels**: Compiles C-extensions via `hatch-mypyc` across Linux, macOS, and Windows for Python `3.11` through `3.15`, injecting `librt>=0.17.0` into compiled wheel metadata via `tools/hatch_build.py`.
+3. **Profile-Guided Optimization (PGO) & LTO**: Builds Linux (GCC) and macOS (Apple Clang ThinLTO) wheels using three-stage PGO + LTO over `tools/scripts/pgo_training.py`, and Windows (MSVC) wheels with `/GL` + `/LTCG`.
 4. **Smoke Verification**: Runs `tools/scripts/mypyc_smoke.py` across compiled wheel artifacts before publishing to [PyPI](https://pypi.org/project/sqlspec/).
 
 ## See Also

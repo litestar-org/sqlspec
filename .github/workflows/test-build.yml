@@ -29,6 +29,7 @@ on:
       - '.github/workflows/publish.yml'
       - 'pyproject.toml'
       - 'uv.lock'
+      - 'tools/hatch_build.py'
       - 'tools/scripts/pgo_training.py'
       - 'sqlspec/**'
       - 'tools/scripts/mypyc_smoke.py'
@@ -78,7 +79,7 @@ jobs:
             reason="default"
             if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
               changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" || true)
-              if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/.*\.yml|pyproject\.toml|uv\.lock|tools/scripts/(pgo_training|mypyc_smoke|export_hashed_requirements)\.py)$'; then
+              if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/.*\.yml|pyproject\.toml|uv\.lock|tools/hatch_build\.py|tools/scripts/(pgo_training|mypyc_smoke|export_hashed_requirements)\.py)$'; then
                 mode=full
                 reason="PR touches build-matrix infra"
               fi
