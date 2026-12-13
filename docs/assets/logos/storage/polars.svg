@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Polars">
+  <title>Polars</title>
+  <polygon points="14,10 38,10 52,24 38,38 22,38 22,54 14,54" fill="#0EA5E9" stroke="#7DD3FC" stroke-width="2" stroke-linejoin="round"/>
+  <polygon points="22,18 36,18 42,24 36,30 22,30" fill="#F8FAFC"/>
+  <polygon points="36,38 50,38 42,54 30,54" fill="#F59E0B"/>
+</svg>

@@ -1,14 +1,15 @@
 # ETL and Bulk Ingest
 
-Moving data between operational databases, analytical engines, and cloud object storage requires bounded memory usage and batched or columnar execution. SQLSpec provides graduated execution paths depending on dataset volume: batched DB-API writes (`execute_many` + `select_stream`), zero-copy **Apache Arrow** and record transfers (`select_to_arrow` + `load_from_arrow` / `load_from_records`), and direct **Storage Bridge** jobs (`select_to_storage` + `load_from_storage`).
+Moving data between operational databases, analytical engines, and cloud object storage requires bounded memory usage and batched or columnar execution. SQLSpec provides three graduated paths depending on dataset volume:
 
-```mermaid
-flowchart LR
-    Source["Source DB / Parquet Shards"] --> Stream["RecordBatch / Row Stream"]
-    Stream --> Coerce["Target Schema Coercion"]
-    Coerce --> Bulk["Native Bulk Load (PGCOPY / BCP / Arrow / Stage)"]
-    Bulk --> Target[("Target Table / Upsert")]
-```
+- **Batched DB-API writes**: `execute_many` paired with `select_stream` for row-oriented transfers.
+- **Zero-copy Arrow and records**: `select_to_arrow`, `load_from_arrow`, and `load_from_records` (see [Arrow Analytics](../arrow-analytics.md)).
+- **Direct Storage Bridge jobs**: `select_to_storage` and `load_from_storage` (see [Storage Pipelines](../storage-pipelines.md)).
+
+<figure class="sqlspec-diagram">
+  <img src="../../assets/diagrams/arrow-storage-flow-light.svg#only-light" alt="Arrow and storage bridge flow between database sessions, RecordBatches, and StorageRegistry" loading="lazy" />
+  <img src="../../assets/diagrams/arrow-storage-flow-dark.svg#only-dark" alt="Arrow and storage bridge flow between database sessions, RecordBatches, and StorageRegistry" loading="lazy" />
+</figure>
 
 ## Cross-Database Extract, Transform, and Load
 
@@ -128,19 +129,19 @@ with (
 
 Several adapters accelerate `load_from_arrow`, `load_from_records`, and `load_from_storage` using native wire or server-side bulk paths automatically:
 
-- **PostgreSQL (`psycopg` / `asyncpg` / `psqlpy` / `adbc`)**: Uses binary `PGCOPY` streaming (`sqlspec.core.pgcopy`, including binary `pgvector` framing for `FIXED_SIZE_LIST<float32/float64>` columns) and Arrow C-stream ingestion for high-throughput table loads.
-- **SQL Server (`mssql_python`) and Arrow ODBC (`arrow_odbc`)**: Streams Arrow batches directly into native `BulkCopy` (`BCP`) or Rust ODBC batch writers (`bulk_insert_arrow`).
+- **PostgreSQL (`psycopg` / `asyncpg` / `psqlpy` / `adbc`)**: Binary `PGCOPY` streaming (`sqlspec.core.pgcopy`, including binary `pgvector` framing for `FIXED_SIZE_LIST<float32/float64>` columns) and Arrow C-stream ingestion.
+- **SQL Server (`mssql_python`) and Arrow ODBC (`arrow_odbc`)**: Direct Arrow batch streaming into native `BulkCopy` (`BCP`) or Rust ODBC batch writers (`bulk_insert_arrow`).
 - **DuckDB and ADBC**: Zero-copy Arrow C Data Interface (`__arrow_c_stream__`) registration and native Parquet reads/writes.
-- **Oracle Autonomous Database (`oracledb`)**: Supports `DBMS_CLOUD.COPY_DATA` server-side object-store ingestion when `driver_features={"dbms_cloud_credential": "..."}` is configured.
-- **BigQuery and Cloud Spanner**: Streams columnar reads via the BigQuery Storage Read API, loads Parquet/Arrow via Storage Write / load jobs, and splits Spanner batch mutations automatically under Spanner's per-commit mutation limit (`chunk_mutation_rows`).
+- **Oracle Autonomous Database (`oracledb`)**: Server-side `DBMS_CLOUD.COPY_DATA` ingestion when `driver_features={"dbms_cloud_credential": "..."}` is set.
+- **BigQuery and Cloud Spanner**: BigQuery Storage Read/Write APIs and load jobs; Spanner splits batch mutations under `chunk_mutation_rows`.
 
 ## Multi-Shard Fan-Out, Staged Bulk Upserts, and Index Drop/Restore
 
-When ingesting partitioned Parquet prefixes (`s3://bucket/events/*.parquet`), resuming interrupted jobs, or bulk-loading into indexed tables, combine the advanced orchestration parameters on `load_from_storage`, `load_from_arrow`, and `session.without_indexes`:
+When ingesting partitioned Parquet prefixes (`s3://bucket/events/*.parquet`), resuming interrupted jobs, or bulk-loading into indexed tables, combine the orchestration parameters on `load_from_storage`, `load_from_arrow`, and `session.without_indexes`:
 
-- **Multi-Shard Parallel Fan-Out and Checkpointing**: Pass a glob URI alongside `max_workers=4` and `checkpoint_table="etl_ingest_checkpoints"` to `load_from_storage(...)`. SQLSpec resolves all matching shards via `StorageRegistry`, skips already-recorded shard URIs in `checkpoint_table`, ingests unapplied shards concurrently across worker sessions, and records each shard upon completion.
-- **Cross-Dialect Staged Bulk Upsert (`stage_table` + `conflict_keys`)**: Pass `stage_table="events_staging"` and `conflict_keys=["id"]` (plus optional `update_columns=[...]` or `exclude_update_columns=[...]`) to bulk-load batches into a staging table at wire speed (`PGCOPY`, `BCP`, or Arrow ingest) and atomically merge into the target table via dialect-native upsert SQL (`INSERT ... ON CONFLICT DO UPDATE` on PostgreSQL/CockroachDB/SQLite/DuckDB, `ON DUPLICATE KEY UPDATE` on MySQL/MariaDB, `MERGE INTO` on Oracle/SQL Server/Db2/BigQuery/Sybase/SQL Anywhere, and `INSERT OR UPDATE` mutations on Cloud Spanner).
-- **Index Drop and Recreate Context Manager (`without_indexes`)**: Wrap massive initial table loads in `with session.without_indexes("events"):` (or `async with session.without_indexes("events"):`) to capture secondary index DDL, drop non-unique, non-constraint indexes before bulk ingestion, and recreate them in a single pass afterward. Unique indexes stay in place, so a duplicate row fails at insert time.
+- **Multi-Shard Fan-Out and Checkpointing**: Pass a glob URI with `max_workers=4` and `checkpoint_table="etl_ingest_checkpoints"` to `load_from_storage(...)`. SQLSpec resolves shards via [Storage Pipelines](../storage-pipelines.md), skips recorded shard URIs, ingests remaining shards across worker sessions, and checkpoints each completed shard.
+- **Cross-Dialect Staged Bulk Upsert (`stage_table` + `conflict_keys`)**: Pass `stage_table="events_staging"` and `conflict_keys=["id"]` (plus optional `update_columns` or `exclude_update_columns`) to bulk-load at wire speed (`PGCOPY`, `BCP`, Arrow) and merge via dialect-native SQL (`ON CONFLICT DO UPDATE`, `ON DUPLICATE KEY UPDATE`, `MERGE INTO`, or Spanner `INSERT OR UPDATE`).
+- **Index Drop and Recreate (`without_indexes`)**: Wrap large initial loads in `with session.without_indexes("events"):` (or `async with ...`) to capture DDL, drop non-unique secondary indexes during ingestion, and rebuild them once afterward while keeping unique indexes active.
 
 ## Recap
 

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="fsspec">
+  <title>fsspec</title>
+  <rect x="10" y="10" width="44" height="44" rx="10" fill="#1E40AF" stroke="#60A5FA" stroke-width="2"/>
+  <path d="M22 20V44M22 28H36M22 40H36" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="22" cy="18" r="4" fill="#34D399"/>
+  <circle cx="40" cy="28" r="4" fill="#FBBF24"/>
+  <circle cx="40" cy="40" r="4" fill="#34D399"/>
+</svg>

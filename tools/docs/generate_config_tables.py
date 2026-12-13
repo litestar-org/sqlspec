@@ -31,6 +31,8 @@ from sqlspec.core.filters import (
 
 __all__ = (
     "check_adapter_reference_parity",
+    "check_database_matrix_parity",
+    "check_tenant_reference_parity",
     "main",
     "render_filter_catalog_table",
     "render_typeddict_table",
@@ -109,6 +111,17 @@ _EXCLUDED_ADAPTER_SYMBOL_SUFFIXES: tuple[str, ...] = (
     "TypeConverter",
     "VersionInfo",
 )
+_ARROW_CAPABILITY_KEYS: Final[tuple[str, ...]] = (
+    "supports_native_arrow_export",
+    "supports_native_arrow_import",
+    "supports_native_parquet_export",
+    "supports_native_parquet_import",
+)
+_ADAPTER_CAPABILITY_KEYS: Final[tuple[str, ...]] = (*_ARROW_CAPABILITY_KEYS, "supports_tenant_strategy")
+_NEGATIVE_CELL_VALUES: Final[frozenset[str]] = frozenset({"-", "—", "none", "no"})
+_NEGATIVE_CELL_PREFIXES: Final[tuple[str, ...]] = ("none ", "none(", "none (", "no ", "no(", "no (")
+_MARKDOWN_SEPARATOR_CELL_PATTERN = re.compile(r"^:?-{1,}:?$")
+_FENCED_CODE_BLOCK_PATTERN = re.compile(r"```.*?```", re.DOTALL)
 
 
 def render_typeddict_table(symbol_paths: Sequence[str]) -> str:
@@ -265,6 +278,133 @@ def check_adapter_reference_parity(
     return errors
 
 
+def check_database_matrix_parity(
+    docs_dir: Path = Path("docs"), adapters_dir: Path = Path("sqlspec/adapters")
+) -> list[str]:
+    """Verify the database capability matrix matches adapter Config capability ClassVars via AST.
+
+    Args:
+        docs_dir: Documentation root directory containing ``databases/index.md``.
+        adapters_dir: Source directory containing ``sqlspec/adapters/<adapter>/config.py``.
+
+    Returns:
+        List of parity violation strings.
+    """
+    if not adapters_dir.is_dir():
+        return []
+
+    matrix_file = docs_dir / "databases" / "index.md"
+    if not matrix_file.is_file():
+        return [f"{matrix_file}: missing database capability matrix"]
+
+    capabilities = _extract_adapter_capability_flags(adapters_dir)
+    tables = _parse_markdown_tables(matrix_file.read_text(encoding="utf-8"))
+
+    target_table: tuple[list[str], list[list[str]]] | None = None
+    for headers, body_rows in tables:
+        lower_headers = [header.strip().lower() for header in headers]
+        if "adapter" in lower_headers and "native arrow" in lower_headers:
+            target_table = (lower_headers, body_rows)
+            break
+
+    if target_table is None:
+        return [f"{matrix_file}: missing adapter capability matrix table"]
+
+    lower_headers, body_rows = target_table
+    adapter_idx = lower_headers.index("adapter")
+    arrow_idx = lower_headers.index("native arrow")
+    tenant_idx = next((idx for idx, header in enumerate(lower_headers) if header.startswith("tenant")), None)
+
+    rows: dict[str, list[str]] = {}
+    for cells in body_rows:
+        if adapter_idx >= len(cells):
+            continue
+        match = re.search(r"`([a-z0-9_]+)`", cells[adapter_idx])
+        if match is not None:
+            rows[match.group(1)] = cells
+
+    errors: list[str] = []
+    missing = sorted(set(capabilities) - set(rows))
+    if missing:
+        errors.append(f"{matrix_file}: missing adapter(s) in capability matrix: {', '.join(missing)}")
+
+    unknown = sorted(set(rows) - set(capabilities))
+    if unknown:
+        errors.append(f"{matrix_file}: unknown adapter(s) in capability matrix: {', '.join(unknown)}")
+
+    for adapter, cells in rows.items():
+        if adapter not in capabilities:
+            continue
+        flags = capabilities[adapter]
+        has_native_arrow = any(flags[key] for key in _ARROW_CAPABILITY_KEYS)
+        arrow_cell = cells[arrow_idx] if arrow_idx < len(cells) else ""
+        arrow_norm = arrow_cell.strip().strip("`").lower()
+        if not has_native_arrow and not _is_negative_capability_cell(arrow_norm):
+            errors.append(
+                f"{matrix_file}: `{adapter}` sets Native Arrow to {arrow_cell.strip()!r} "
+                "but config.py has no native Arrow/Parquet support"
+            )
+        elif has_native_arrow and _is_negative_capability_cell(arrow_norm):
+            errors.append(
+                f"{matrix_file}: `{adapter}` sets Native Arrow to {arrow_cell.strip()!r} "
+                "but config.py advertises native Arrow/Parquet support"
+            )
+
+        if tenant_idx is not None:
+            tenant_cell = cells[tenant_idx] if tenant_idx < len(cells) else ""
+            tenant_norm = tenant_cell.strip().strip("`").lower()
+            has_tenant = flags["supports_tenant_strategy"]
+            if not has_tenant and not _is_negative_capability_cell(tenant_norm):
+                errors.append(
+                    f"{matrix_file}: `{adapter}` sets Tenant to {tenant_cell.strip()!r} "
+                    "but config.py has supports_tenant_strategy=False"
+                )
+            elif has_tenant and _is_negative_capability_cell(tenant_norm):
+                errors.append(
+                    f"{matrix_file}: `{adapter}` sets Tenant to {tenant_cell.strip()!r} "
+                    "but config.py sets supports_tenant_strategy=True"
+                )
+
+    return errors
+
+
+def check_tenant_reference_parity(
+    docs_dir: Path = Path("docs"), adapters_dir: Path = Path("sqlspec/adapters")
+) -> list[str]:
+    """Verify tenant reference and multi-tenancy guide match adapters with ``supports_tenant_strategy = True``.
+
+    Args:
+        docs_dir: Documentation root directory containing ``reference/tenant.md``
+            and ``learn/recipes/multi-tenancy-frameworks.md``.
+        adapters_dir: Source directory containing ``sqlspec/adapters/<adapter>/config.py``.
+
+    Returns:
+        List of parity violation strings.
+    """
+    if not adapters_dir.is_dir():
+        return []
+
+    capabilities = _extract_adapter_capability_flags(adapters_dir)
+    all_adapters = set(capabilities)
+    tenant_adapters = {name for name, flags in capabilities.items() if flags["supports_tenant_strategy"]}
+
+    errors: list[str] = []
+    targets = (docs_dir / "reference" / "tenant.md", docs_dir / "learn" / "recipes" / "multi-tenancy-frameworks.md")
+    for doc_file in targets:
+        if not doc_file.is_file():
+            errors.append(f"{doc_file}: missing tenant documentation file")
+            continue
+        documented = _extract_documented_tenant_adapters(doc_file.read_text(encoding="utf-8"), all_adapters)
+        missing = sorted(tenant_adapters - documented)
+        if missing:
+            errors.append(f"{doc_file}: missing tenant-capable adapter(s): {', '.join(missing)}")
+        unsupported = sorted(documented - tenant_adapters)
+        if unsupported:
+            errors.append(f"{doc_file}: lists unsupported tenant adapter(s): {', '.join(unsupported)}")
+
+    return errors
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for generating or checking deterministic config/filter tables and adapter parity.
 
@@ -294,6 +434,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip checking docs/reference/adapters/*.md against sqlspec/adapters/*/__init__.py.",
     )
+    parser.add_argument(
+        "--check-parity",
+        action="store_true",
+        help="Check docs/databases/index.md and tenant docs against adapter Config ClassVars.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if not args.check:
@@ -303,6 +448,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     marker_issues = sync_markdown_markers(args.docs_dir, check=True)
     parity_issues = [] if args.skip_adapter_parity else check_adapter_reference_parity(docs_dir=args.docs_dir)
+    if args.check_parity:
+        parity_issues.extend(check_database_matrix_parity(docs_dir=args.docs_dir))
+        parity_issues.extend(check_tenant_reference_parity(docs_dir=args.docs_dir))
     all_issues = [*marker_issues, *parity_issues]
     if all_issues:
         for issue in all_issues:
@@ -717,6 +865,110 @@ def _extract_opening_imports(doc_text: str, adapter: str) -> set[str]:
         return set()
     raw = match.group(1) or match.group(2) or ""
     return {item.strip() for item in raw.replace("\n", ",").split(",") if item.strip()}
+
+
+def _extract_adapter_capability_flags(adapters_dir: Path) -> dict[str, dict[str, bool]]:
+    """Parse native Arrow/Parquet and tenant capability flags from each adapter's config.py via AST."""
+    capabilities: dict[str, dict[str, bool]] = {}
+    for init_file in sorted(adapters_dir.glob("*/__init__.py")):
+        adapter = init_file.parent.name
+        flags = dict.fromkeys(_ADAPTER_CAPABILITY_KEYS, False)
+        config_file = init_file.parent / "config.py"
+        if config_file.is_file():
+            tree = ast.parse(config_file.read_text(encoding="utf-8"), filename=str(config_file))
+            for node in tree.body:
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                for stmt in node.body:
+                    if (
+                        isinstance(stmt, ast.AnnAssign)
+                        and isinstance(stmt.target, ast.Name)
+                        and stmt.target.id in flags
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, bool)
+                    ):
+                        flags[stmt.target.id] = flags[stmt.target.id] or stmt.value.value
+                    elif (
+                        isinstance(stmt, ast.Assign)
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, bool)
+                    ):
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name) and target.id in flags:
+                                flags[target.id] = flags[target.id] or stmt.value.value
+        capabilities[adapter] = flags
+    return capabilities
+
+
+def _parse_markdown_tables(text: str) -> list[tuple[list[str], list[list[str]]]]:
+    """Parse Markdown pipe tables outside fenced code blocks into ``(headers, rows)`` tuples."""
+    lines = text.splitlines()
+    tables: list[tuple[list[str], list[list[str]]]] = []
+    in_fence = False
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            idx += 1
+            continue
+        if in_fence or "|" not in stripped or idx + 1 >= len(lines):
+            idx += 1
+            continue
+
+        sep_cells = _split_markdown_row(lines[idx + 1])
+        if not sep_cells or not all(_MARKDOWN_SEPARATOR_CELL_PATTERN.fullmatch(cell) for cell in sep_cells):
+            idx += 1
+            continue
+
+        headers = _split_markdown_row(lines[idx])
+        idx += 2
+        body_rows: list[list[str]] = []
+        while idx < len(lines):
+            row_line = lines[idx].strip()
+            if not row_line or row_line.startswith("```") or "|" not in row_line:
+                break
+            body_rows.append(_split_markdown_row(lines[idx]))
+            idx += 1
+        tables.append((headers, body_rows))
+    return tables
+
+
+def _split_markdown_row(line: str) -> list[str]:
+    """Split a Markdown table row on unescaped pipes, tolerating missing trailing pipes."""
+    stripped = line.strip()
+    if "|" not in stripped:
+        return []
+    parts = re.split(r"(?<!\\)\|", stripped)
+    if stripped.startswith("|"):
+        parts = parts[1:]
+    if stripped.endswith("|") and not stripped.endswith("\\|") and parts:
+        parts = parts[:-1]
+    return [cell.strip() for cell in parts]
+
+
+def _is_negative_capability_cell(norm: str) -> bool:
+    """Return True when a normalized Markdown capability cell denotes unsupported/absent support."""
+    return norm in _NEGATIVE_CELL_VALUES or norm.startswith(_NEGATIVE_CELL_PREFIXES)
+
+
+def _extract_documented_tenant_adapters(text: str, all_adapters: set[str]) -> set[str]:
+    """Extract documented tenant adapter slugs from an Adapter/Adapters table column or prose."""
+    for headers, body_rows in _parse_markdown_tables(text):
+        adapter_cols = [idx for idx, header in enumerate(headers) if header.strip().lower() in {"adapter", "adapters"}]
+        if adapter_cols:
+            found: set[str] = set()
+            for row in body_rows:
+                for col_idx in adapter_cols:
+                    if col_idx >= len(row):
+                        continue
+                    for token in re.findall(r"`([a-z0-9_]+)`", row[col_idx]):
+                        if token in all_adapters:
+                            found.add(token)
+            return found
+
+    prose = _FENCED_CODE_BLOCK_PATTERN.sub("", text)
+    return {token for token in re.findall(r"`([a-z0-9_]+)`", prose) if token in all_adapters}
 
 
 if __name__ == "__main__":

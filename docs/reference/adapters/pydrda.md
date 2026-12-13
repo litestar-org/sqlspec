@@ -34,26 +34,62 @@ Synchronous and asynchronous IBM Db2 LUW adapters built on pure-Python DRDA tran
 ::: sqlspec.adapters.pydrda.PydrdaConnectionParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
 
 ::: sqlspec.adapters.pydrda.PydrdaPoolParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
 
 ::: sqlspec.adapters.pydrda.PydrdaAsyncPoolParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.pydrda.config.PydrdaConnectionParams,sqlspec.adapters.pydrda.config.PydrdaPoolParams,sqlspec.adapters.pydrda.config.PydrdaAsyncPoolParams -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `host` | `str` | - | Db2 server hostname or IP address. |
+| `port` | `int` | `50000` | Db2 DRDA TCP listener port (defaults to `50000`). |
+| `database` | `str` | - | Target Db2 database name. |
+| `user` | `str` | - | Authentication username. |
+| `password` | `str` | - | Authentication password. |
+| `use_ssl` | `bool` | `False` | Enable TLS transport encryption (defaults to `False`). |
+| `ssl_client_cert_path` | `str` | - | Optional TLS client certificate path forwarded to `pydrda`. |
+| `timeout` | `float` | - | Socket timeout in seconds. |
+| `current_schema` | `str` | - | Default SQL schema applied via `SET CURRENT SCHEMA` after connection open. |
+| `autocommit` | `bool` | `True` | Emulated autocommit baseline applied outside explicit transactions (defaults to `True`). |
+| `dsn` | `str` | - | Base `db2://` or `pydrda://` URL overridden by explicit keyword parameters. |
+| `pool_recycle_seconds` | `int` | `86400` | Maximum connection age in seconds before replacement (defaults to `86400`). |
+| `health_check_interval` | `float` | `30.0` | Idle seconds elapsed before a pooled connection is pinged on reuse (defaults to `30.0`). |
+| `max_size` | `int` | `10` | Maximum number of connections checked out or opening concurrently (defaults to `10`). |
+| `acquire_timeout` | `float` | `30.0` | Maximum seconds to wait for a free connection before raising `ConnectionTimeoutError` (defaults to `30.0`). |
+<!-- GENERATED:END config-table:sqlspec.adapters.pydrda.config.PydrdaConnectionParams,sqlspec.adapters.pydrda.config.PydrdaPoolParams,sqlspec.adapters.pydrda.config.PydrdaAsyncPoolParams -->
 
 ::: sqlspec.adapters.pydrda.PydrdaDriverFeatures
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.pydrda.config.PydrdaDriverFeatures -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tenant_strategy` | `SyncTenantStrategy or AsyncTenantStrategy or TenantStrategyShorthand or None` | - | Opt-in tenant strategy, or the `"rcac"` shorthand, applied to every session and connection lease. |
+| `json_serializer` | `Callable[[Any], str]` | `sqlspec.utils.serializers.to_json` | Serializer converting dict/list parameters to JSON text (defaults to `sqlspec.utils.serializers.to_json`). |
+| `json_deserializer` | `Callable[[str], Any]` | `sqlspec.utils.serializers.from_json` | Deserializer parsing JSON text payloads (defaults to `sqlspec.utils.serializers.from_json`). |
+| `on_connection_create` | `Callable[[Any], Any]` | - | Callback invoked with the raw `pydrda` sync or async connection after open. |
+| `enable_events` | `bool` | - | Enable SQLSpec table-backed event channel support. |
+| `events_backend` | `Literal['poll_queue']` | - | Event queue backend name (`'poll_queue'`). |
+| `enable_lowercase_column_names` | `bool` | `True` | Normalize unquoted uppercase Db2 column names to lowercase (defaults to `True`). |
+<!-- GENERATED:END config-table:sqlspec.adapters.pydrda.config.PydrdaDriverFeatures -->
 
 ## Tenant Strategies
 

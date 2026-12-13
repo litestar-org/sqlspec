@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Google BigQuery">
+  <title>Google BigQuery</title>
+  <polygon points="32,6 54,19 54,45 32,58 10,45 10,19" fill="#4285F4" stroke="#93C5FD" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="30" cy="30" r="12" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="3"/>
+  <line x1="39" y1="39" x2="47" y2="47" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+  <path d="M25 34V29M30 34V25M35 34V27" stroke="#FBBF24" stroke-width="2.5" stroke-linecap="round"/>
+</svg>

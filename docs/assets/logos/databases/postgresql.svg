@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="PostgreSQL">
+  <title>PostgreSQL</title>
+  <path d="M45 16C40 10 31 9 25 12C17 10 10 16 10 26C10 35 16 42 22 44V52C22 55 25 56 27 54L30 48H35C41 48 45 43 46 37L51 39C54 40 56 37 54 33L49 26C50 21 48 18 45 16Z" fill="#336791" stroke="#60A5FA" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="24" cy="24" r="2.5" fill="#FFFFFF"/>
+  <path d="M33 34V47C33 50 36 52 38 49" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M22 20C27 17 35 17 40 21" fill="none" stroke="#BFDBFE" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

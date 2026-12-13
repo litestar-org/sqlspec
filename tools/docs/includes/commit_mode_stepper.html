@@ -1,0 +1,147 @@
+<style>
+.sqlspec-widget--commit{--b:#fff;--b2:#f8fafc;--d:#cbd5e1;--d2:#e2e8f0;--f:#0f172a;--f2:#475569;--a:#1d4ed8;--ok-bg:#f0fdf4;--ok-bd:#bbf7d0;--ok-fg:#15803d;--no-bg:#fef2f2;--no-bd:#fecaca;--no-fg:#b91c1c;--wn-bg:#fffbeb;--wn-bd:#fde68a;--wn-fg:#b45309;border:1px solid var(--d);border-radius:12px;background:var(--b);color:var(--f);overflow:hidden;margin:1.25rem 0;box-shadow:0 4px 18px rgba(15,23,42,.05);font-size:.78rem}
+html.dark .sqlspec-widget--commit,[data-md-color-scheme="slate"] .sqlspec-widget--commit{--b:#0f172a;--b2:#0b1120;--d:#1e293b;--d2:#334155;--f:#f1f5f9;--f2:#94a3b8;--a:#2563eb;--ok-bg:rgba(22,163,74,.16);--ok-bd:rgba(74,222,128,.3);--ok-fg:#86efac;--no-bg:rgba(220,38,38,.18);--no-bd:rgba(248,113,113,.35);--no-fg:#fca5a5;--wn-bg:rgba(245,158,11,.15);--wn-bd:rgba(251,191,36,.35);--wn-fg:#fcd34d;box-shadow:0 8px 24px rgba(2,6,23,.45)}
+.sqlspec-widget--commit .swc-hd{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem;padding:.75rem 1rem;background:var(--b2);border-bottom:1px solid var(--d2)}
+.sqlspec-widget--commit .sqlspec-widget__title{font-size:.88rem;font-weight:700}
+.sqlspec-widget--commit .swc-sub{font-size:.73rem;color:var(--f2)}
+.sqlspec-widget--commit .swc-ct{display:flex;flex-wrap:wrap;gap:.9rem;padding:.75rem 1rem;border-bottom:1px solid var(--d2)}
+.sqlspec-widget--commit .swc-grp{display:flex;flex-direction:column;gap:.32rem}
+.sqlspec-widget--commit .swc-lbl{font-size:.69rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--f2)}
+.sqlspec-widget--commit .swc-seg{display:flex;flex-wrap:wrap;gap:.35rem}
+.sqlspec-widget--commit .swc-btn{border:1px solid var(--d);background:var(--b2);color:var(--f);border-radius:6px;padding:.3rem .62rem;font-size:.75rem;cursor:pointer;font-family:var(--md-code-font-family,monospace)}
+.sqlspec-widget--commit .swc-btn[aria-pressed="true"]{background:var(--a);border-color:var(--a);color:#fff;font-weight:600}
+.sqlspec-widget--commit .swc-body{padding:.85rem 1rem;display:grid;gap:.75rem}
+.sqlspec-widget--commit .swc-steps{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.5rem}
+.sqlspec-widget--commit .swc-step{border:1px solid var(--d2);border-radius:8px;background:var(--b2);padding:.6rem .65rem;display:flex;flex-direction:column;gap:.3rem;min-width:0}
+.sqlspec-widget--commit .swc-step-t{font-size:.73rem;font-weight:700}
+.sqlspec-widget--commit .swc-step-d{font-size:.71rem;color:var(--f2);line-height:1.35}
+.sqlspec-widget--commit .swc-badge{display:inline-block;width:fit-content;font-family:var(--md-code-font-family,monospace);font-size:.68rem;font-weight:700;padding:.12rem .45rem;border-radius:999px;border:1px solid transparent}
+.sqlspec-widget--commit .swc-badge--ok{background:var(--ok-bg);border-color:var(--ok-bd);color:var(--ok-fg)}
+.sqlspec-widget--commit .swc-badge--no{background:var(--no-bg);border-color:var(--no-bd);color:var(--no-fg)}
+.sqlspec-widget--commit .swc-badge--wn{background:var(--wn-bg);border-color:var(--wn-bd);color:var(--wn-fg)}
+.sqlspec-widget--commit .swc-cfg{border:1px solid var(--d2);border-radius:8px;background:var(--b2);padding:.68rem .8rem;display:grid;gap:.35rem}
+.sqlspec-widget--commit .swc-pre{margin:0;padding:.48rem .6rem;border-radius:6px;border:1px solid var(--d2);background:var(--b);font-family:var(--md-code-font-family,monospace);font-size:.73rem;white-space:pre-wrap;word-break:break-word}
+@media (max-width:720px){.sqlspec-widget--commit .swc-steps{grid-template-columns:1fr}}
+</style>
+
+<section class="sqlspec-widget sqlspec-widget--commit" id="sqlspec-commit-mode-stepper" aria-label="Framework commit mode and transaction lifecycle stepper">
+  <div class="swc-hd">
+    <div>
+      <div class="sqlspec-widget__title">Commit Mode &amp; Transaction Lifecycle Stepper</div>
+      <div class="swc-sub">Inspect should_commit_status and ASGI response-start finalization per HTTP outcome</div>
+    </div>
+  </div>
+  <div class="swc-ct">
+    <div class="swc-grp">
+      <span class="swc-lbl">Commit Mode</span>
+      <div class="swc-seg" role="group" aria-label="Commit mode">
+        <button type="button" class="swc-btn" data-commit-mode="autocommit" aria-pressed="true">autocommit</button>
+        <button type="button" class="swc-btn" data-commit-mode="autocommit_include_redirect" aria-pressed="false">autocommit_include_redirect</button>
+        <button type="button" class="swc-btn" data-commit-mode="manual" aria-pressed="false">manual</button>
+      </div>
+    </div>
+    <div class="swc-grp">
+      <span class="swc-lbl">HTTP Outcome</span>
+      <div class="swc-seg" role="group" aria-label="HTTP outcome">
+        <button type="button" class="swc-btn" data-http-status="200" aria-pressed="true">200 OK</button>
+        <button type="button" class="swc-btn" data-http-status="302" aria-pressed="false">302 Redirect</button>
+        <button type="button" class="swc-btn" data-http-status="400" aria-pressed="false">400 Bad Request</button>
+        <button type="button" class="swc-btn" data-http-status="500" aria-pressed="false">500 Exception</button>
+      </div>
+    </div>
+  </div>
+  <div class="swc-body" data-trace aria-live="polite"></div>
+</section>
+
+<script>
+(() => {
+  const root = document.getElementById("sqlspec-commit-mode-stepper");
+  if (!root || root.dataset.initialized === "1") return;
+  root.dataset.initialized = "1";
+
+  const MATRIX = {
+    autocommit: {
+      rule: "200 <= status < 300 and no unhandled exception",
+      outcomes: {
+        "200": { cls: "ok", action: "COMMIT", why: "200 <= status < 300 and no exception; autocommit_handler_maker commits before sending response body." },
+        "302": { cls: "no", action: "ROLLBACK", why: "302 >= 300; switch to autocommit_include_redirect or pass extra_commit_statuses={302} to commit redirects." },
+        "400": { cls: "no", action: "ROLLBACK", why: "400 >= 300; client error status triggers rollback on http.response.start." },
+        "500": { cls: "no", action: "ROLLBACK", why: "Unhandled exception recorded in ASGI scope always rolls back regardless of status overrides." }
+      }
+    },
+    autocommit_include_redirect: {
+      rule: "200 <= status < 400 and no unhandled exception",
+      outcomes: {
+        "200": { cls: "ok", action: "COMMIT", why: "200 <= status < 400 and no exception; commits on response start." },
+        "302": { cls: "ok", action: "COMMIT", why: "200 <= status < 400 includes 3xx redirects when commit_on_redirect=True." },
+        "400": { cls: "no", action: "ROLLBACK", why: "400 >= 400; 4xx and 5xx statuses still roll back automatically." },
+        "500": { cls: "no", action: "ROLLBACK", why: "Unhandled exception always rolls back before status evaluation." }
+      }
+    },
+    manual: {
+      rule: "manual mode returns False in should_commit_status (explicit commit required)",
+      outcomes: {
+        "200": { cls: "wn", action: "No-op (Explicit session.commit() required)", why: "Framework skips automatic commit; uncommitted writes roll back on pool release." },
+        "302": { cls: "wn", action: "No-op (Explicit session.commit() required)", why: "Framework skips automatic commit; call await session.commit() inside your handler." },
+        "400": { cls: "wn", action: "No-op / Rollback uncommitted", why: "No automatic commit is issued; any uncommitted transaction state is rolled back on cleanup." },
+        "500": { cls: "no", action: "ROLLBACK uncommitted on error", why: "Unhandled exception rolls back any open transaction before returning connection to the pool." }
+      }
+    }
+  };
+
+  const state = { mode: "autocommit", status: "200" };
+  const trace = root.querySelector("[data-trace]");
+  const modeBtns = Array.from(root.querySelectorAll("[data-commit-mode]"));
+  const statusBtns = Array.from(root.querySelectorAll("[data-http-status]"));
+
+  const el = (tag, cls, txt) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (txt !== undefined) n.textContent = txt;
+    return n;
+  };
+
+  const stepCard = (title, badgeTxt, badgeCls, desc) => {
+    const c = el("div", "swc-step");
+    c.append(el("div", "swc-step-t", title), el("span", "swc-badge swc-badge--" + badgeCls, badgeTxt), el("div", "swc-step-d", desc));
+    return c;
+  };
+
+  const render = () => {
+    const cfg = MATRIX[state.mode];
+    const out = cfg.outcomes[state.status];
+    const steps = el("div", "swc-steps");
+    const isErr = state.status === "500";
+    steps.append(
+      stepCard("1. Acquire Connection", "Pool borrow", "ok", "Connection acquired on first DB dependency injection."),
+      stepCard("2. BEGIN (Lazy on Write)", state.mode === "manual" ? "Explicit / Driver" : "Auto-armed", "ok", "LAZY_BEGIN_ADAPTERS defer BEGIN until the first write statement."),
+      stepCard("3. Execute Handler SQL", isErr ? "Exception raised" : "HTTP " + state.status, isErr ? "no" : "ok", isErr ? "record_request_exception stores the exception in ASGI scope state." : "Handler finishes and emits http.response.start with status " + state.status + "."),
+      stepCard("4. Finalize Transaction", out.action, out.cls, out.why),
+      stepCard("5. Release to Pool", "Connection clean", "ok", "Connection released on http.response.body after transaction finalization.")
+    );
+
+    const preview = el("div", "swc-cfg");
+    preview.append(
+      el("div", "swc-lbl", "Configuration & Status Threshold"),
+      el("pre", "swc-pre", 'extension_config={"litestar": {"commit_mode": "' + state.mode + '"}}\nRule: ' + cfg.rule),
+      el("div", "swc-sub", "Note: extra_commit_statuses and extra_rollback_statuses override default status ranges when they share no status codes.")
+    );
+
+    trace.replaceChildren(steps, preview);
+  };
+
+  modeBtns.forEach((b) => b.addEventListener("click", () => {
+    state.mode = b.dataset.commitMode;
+    modeBtns.forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    render();
+  }));
+
+  statusBtns.forEach((b) => b.addEventListener("click", () => {
+    state.status = b.dataset.httpStatus;
+    statusBtns.forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    render();
+  }));
+
+  render();
+})();
+</script>

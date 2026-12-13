@@ -10,6 +10,8 @@ from tools.docs.generate_cli_docs import _format_param_type, render_cli_referenc
 from tools.docs.generate_cli_docs import main as cli_docs_main
 from tools.docs.generate_config_tables import (
     check_adapter_reference_parity,
+    check_database_matrix_parity,
+    check_tenant_reference_parity,
     render_filter_catalog_table,
     render_typeddict_table,
     sync_markdown_markers,
@@ -22,8 +24,12 @@ import sqlspec.cli as cli_module
 import sqlspec.core.filters as filters_module
 
 __all__ = (
+    "test_adapter_capability_parity_checks_do_not_import_optional_drivers",
+    "test_check_database_matrix_parity_detects_missing_and_stale_arrow_rows",
+    "test_check_tenant_reference_parity_detects_missing_and_unsupported_adapters",
     "test_cli_docs_main_writes_and_checks_staleness",
     "test_cli_reference_renders_command_heading",
+    "test_config_tables_main_check_parity_flag",
     "test_config_tables_main_exit_codes",
     "test_dialect_capability_matrix_rows",
     "test_dialect_docs_generator_renders_all_dialects_and_checks_staleness",
@@ -41,6 +47,51 @@ __all__ = (
 
 
 _FILTER_BASE_CLASS_NAMES: frozenset[str] = frozenset({"InAnyFilter", "PaginationFilter", "StatementFilter"})
+_LIVE_ADAPTERS: tuple[str, ...] = (
+    "adbc",
+    "aiomysql",
+    "aiosqlite",
+    "arrow_odbc",
+    "asyncmy",
+    "asyncpg",
+    "bigquery",
+    "cockroach_asyncpg",
+    "cockroach_psycopg",
+    "databricks",
+    "db2",
+    "duckdb",
+    "mssql_python",
+    "mysqlconnector",
+    "oracledb",
+    "pg8000",
+    "psqlpy",
+    "psycopg",
+    "pydrda",
+    "pymssql",
+    "pymysql",
+    "snowflake",
+    "spanner",
+    "sqlanywhere",
+    "sqlite",
+    "sybase",
+    "teradata",
+)
+_NO_NATIVE_ARROW_ADAPTERS: frozenset[str] = frozenset({"asyncmy", "spanner"})
+_LIVE_TENANT_ADAPTERS: tuple[str, ...] = (
+    "asyncpg",
+    "cockroach_asyncpg",
+    "cockroach_psycopg",
+    "databricks",
+    "db2",
+    "mssql_python",
+    "oracledb",
+    "pg8000",
+    "psqlpy",
+    "psycopg",
+    "pydrda",
+    "pymssql",
+    "snowflake",
+)
 
 
 @pytest.fixture(scope="module")
@@ -450,6 +501,121 @@ def test_config_tables_main_exit_codes(tmp_path: Path, capsys: pytest.CaptureFix
     synthetic_errors = check_adapter_reference_parity(docs_dir=tmp_path)
     assert any("oracledb" in err and "OracleTopologyConfig" in err for err in synthetic_errors)
     assert config_tables_main(["--check", "--docs-dir", str(tmp_path)]) == 1
+
+
+def test_adapter_capability_parity_checks_do_not_import_optional_drivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_adapters = ("spanner", "databricks", "pydrda")
+    for adapter in target_adapters:
+        prefix = f"sqlspec.adapters.{adapter}"
+        for mod_name in [name for name in sys.modules if name == prefix or name.startswith(f"{prefix}.")]:
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    for blocked_driver in ("google.cloud.spanner", "databricks.sql", "pydrda"):
+        monkeypatch.setitem(sys.modules, blocked_driver, None)
+
+    _write_synthetic_parity_docs(tmp_path)
+
+    assert check_database_matrix_parity(docs_dir=tmp_path) == []
+    assert check_tenant_reference_parity(docs_dir=tmp_path) == []
+    for adapter in target_adapters:
+        assert f"sqlspec.adapters.{adapter}" not in sys.modules
+
+
+def test_check_database_matrix_parity_detects_missing_and_stale_arrow_rows(tmp_path: Path) -> None:
+    matrix_file, _, _ = _write_synthetic_parity_docs(tmp_path)
+    assert check_database_matrix_parity(docs_dir=tmp_path) == []
+
+    original_text = matrix_file.read_text(encoding="utf-8")
+
+    missing_pg8000 = "\n".join(line for line in original_text.splitlines() if "`pg8000`" not in line) + "\n"
+    matrix_file.write_text(missing_pg8000, encoding="utf-8")
+    missing_errors = check_database_matrix_parity(docs_dir=tmp_path)
+    assert any("pg8000" in err and "missing" in err for err in missing_errors)
+
+    stale_spanner = original_text.replace(
+        "| [`spanner`](spanner.md) | `None` |", "| [`spanner`](spanner.md) | Row / Batched |"
+    )
+    matrix_file.write_text(stale_spanner, encoding="utf-8")
+    spanner_errors = check_database_matrix_parity(docs_dir=tmp_path)
+    assert any("spanner" in err for err in spanner_errors)
+
+    stale_duckdb = original_text.replace("| [`duckdb`](duckdb.md) | Native |", "| [`duckdb`](duckdb.md) | `None` |")
+    matrix_file.write_text(stale_duckdb, encoding="utf-8")
+    duckdb_errors = check_database_matrix_parity(docs_dir=tmp_path)
+    assert any("duckdb" in err for err in duckdb_errors)
+
+
+def test_check_tenant_reference_parity_detects_missing_and_unsupported_adapters(tmp_path: Path) -> None:
+    _, tenant_ref_file, framework_guide_file = _write_synthetic_parity_docs(tmp_path)
+    assert check_tenant_reference_parity(docs_dir=tmp_path) == []
+
+    tenant_text = tenant_ref_file.read_text(encoding="utf-8")
+    tenant_ref_file.write_text(tenant_text.replace(", `databricks`", ""), encoding="utf-8")
+
+    guide_text = framework_guide_file.read_text(encoding="utf-8")
+    framework_guide_file.write_text(f"{guide_text}\nUnsupported example: `spanner`.\n", encoding="utf-8")
+
+    errors = check_tenant_reference_parity(docs_dir=tmp_path)
+    assert any("tenant.md" in err and "missing" in err and "databricks" in err for err in errors)
+    assert any("multi-tenancy-frameworks.md" in err and "unsupported" in err and "spanner" in err for err in errors)
+
+
+def test_config_tables_main_check_parity_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    matrix_file, _, _ = _write_synthetic_parity_docs(tmp_path)
+
+    assert config_tables_main(["--check", "--docs-dir", str(tmp_path), "--skip-adapter-parity", "--check-parity"]) == 0
+    capsys.readouterr()
+
+    matrix_file.write_text(
+        matrix_file.read_text(encoding="utf-8").replace(
+            "| [`spanner`](spanner.md) | `None` |", "| [`spanner`](spanner.md) | Row / Batched |"
+        ),
+        encoding="utf-8",
+    )
+    assert config_tables_main(["--check", "--docs-dir", str(tmp_path), "--skip-adapter-parity", "--check-parity"]) == 1
+    assert "spanner" in capsys.readouterr().err
+
+
+def _write_synthetic_parity_docs(docs_dir: Path) -> tuple[Path, Path, Path]:
+    """Create passing synthetic database matrix and tenant docs matching live adapter capabilities."""
+    databases_dir = docs_dir / "databases"
+    reference_dir = docs_dir / "reference"
+    recipes_dir = docs_dir / "learn" / "recipes"
+    databases_dir.mkdir(parents=True, exist_ok=True)
+    reference_dir.mkdir(parents=True, exist_ok=True)
+    recipes_dir.mkdir(parents=True, exist_ok=True)
+
+    matrix_lines = ["# Databases", "", "| Adapter | Native Arrow | Tenant |", "| --- | --- | --- |"]
+    tenant_set = set(_LIVE_TENANT_ADAPTERS)
+    for adapter in _LIVE_ADAPTERS:
+        arrow_cell = "`None`" if adapter in _NO_NATIVE_ARROW_ADAPTERS else "Native"
+        tenant_cell = "Supported" if adapter in tenant_set else "None"
+        matrix_lines.append(f"| [`{adapter}`]({adapter}.md) | {arrow_cell} | {tenant_cell} |")
+
+    matrix_file = databases_dir / "index.md"
+    matrix_file.write_text("\n".join(matrix_lines) + "\n", encoding="utf-8")
+
+    tenant_slugs = ", ".join(f"`{adapter}`" for adapter in _LIVE_TENANT_ADAPTERS)
+    tenant_ref_file = reference_dir / "tenant.md"
+    tenant_ref_file.write_text(
+        "# Tenant APIs\n\n"
+        "| Database | Adapters | Shorthand | Built-in behavior |\n"
+        "| --- | --- | --- | --- |\n"
+        f'| All supported | {tenant_slugs} | `"default"` | Sets tenant context. |\n',
+        encoding="utf-8",
+    )
+
+    framework_guide_file = recipes_dir / "multi-tenancy-frameworks.md"
+    framework_guide_file.write_text(
+        "# Tenant Request Contract\n\n"
+        f"Tenant strategies are available on {tenant_slugs}.\n\n"
+        "```python\n"
+        "# `spanner` inside a code fence is ignored\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    return matrix_file, tenant_ref_file, framework_guide_file
 
 
 def _concrete_filter_names() -> list[str]:

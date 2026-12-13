@@ -34,26 +34,67 @@ Synchronous and asynchronous IBM Db2 LUW adapters built on `ibm_db`. Inherited e
 ::: sqlspec.adapters.db2.Db2ConnectionParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
 
 ::: sqlspec.adapters.db2.Db2PoolParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
 
 ::: sqlspec.adapters.db2.Db2AsyncPoolParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.db2.config.Db2ConnectionParams,sqlspec.adapters.db2.config.Db2PoolParams,sqlspec.adapters.db2.config.Db2AsyncPoolParams -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `conn_options` | `dict[int, Any]` | - | Native CLI connection attributes copied for each connection. |
+| `read_only` | `bool` | - | Open connections using native CLI read-only access mode. |
+| `database` | `str` | - | Database name or cataloged alias mapped to the `DATABASE` CLI keyword. |
+| `hostname` | `str` | - | Db2 server hostname mapped to `HOSTNAME` (omit for cataloged local aliases). |
+| `port` | `int` | `50000` | Db2 TCP listener port mapped to `PORT` (defaults to `50000` when `hostname` is set). |
+| `protocol` | `str` | `'TCPIP'` | Communications protocol mapped to `PROTOCOL` (defaults to `'TCPIP'` when `hostname` is set). |
+| `user` | `str` | - | Authentication username mapped to the `UID` CLI keyword. |
+| `password` | `str` | - | Authentication password mapped to the `PWD` CLI keyword. |
+| `current_schema` | `str` | - | Default SQL schema mapped to the `CURRENTSCHEMA` CLI keyword. |
+| `security` | `str` | - | Transport security mode mapped to `SECURITY` (for example `'SSL'`). |
+| `ssl_server_certificate` | `str` | - | Server certificate file path mapped to the `SSLSERVERCERTIFICATE` CLI keyword. |
+| `authentication` | `str` | - | Db2 authentication mechanism mapped to the `AUTHENTICATION` CLI keyword. |
+| `connect_timeout` | `int` | - | Connection establishment timeout in seconds mapped to `CONNECTTIMEOUT`. |
+| `autocommit` | `bool` | - | Initial connection autocommit state applied via `ibm_db_dbi` outside the DSN. |
+| `dsn` | `str` | - | Base `KEY=VALUE;...` string or `db2://` URL overridden by explicit keyword parameters. |
+| `extra` | `dict[str, str or int or bool]` | - | Additional CLI keywords appended verbatim to the compiled DSN string. |
+| `pool_recycle_seconds` | `int` | `86400` | Maximum connection age in seconds before replacement (defaults to `86400`). |
+| `health_check_interval` | `float` | `30.0` | Idle seconds elapsed before a pooled connection is pinged on reuse (defaults to `30.0`). |
+| `max_size` | `int` | `10` | Maximum number of connections checked out or opening concurrently (defaults to `10`). |
+| `acquire_timeout` | `float` | `30.0` | Maximum seconds to wait for a free connection before raising `ConnectionTimeoutError` (defaults to `30.0`). |
+<!-- GENERATED:END config-table:sqlspec.adapters.db2.config.Db2ConnectionParams,sqlspec.adapters.db2.config.Db2PoolParams,sqlspec.adapters.db2.config.Db2AsyncPoolParams -->
 
 ::: sqlspec.adapters.db2.Db2DriverFeatures
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.db2.config.Db2DriverFeatures -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tenant_strategy` | `SyncTenantStrategy or AsyncTenantStrategy or TenantStrategyShorthand or None` | - | Opt-in tenant strategy, or the `"rcac"` shorthand, applied to every session and connection lease. |
+| `json_serializer` | `Callable[[Any], str]` | `sqlspec.utils.serializers.to_json` | Serializer converting dict/list parameters to JSON text (defaults to `sqlspec.utils.serializers.to_json`). |
+| `json_deserializer` | `Callable[[str], Any]` | `sqlspec.utils.serializers.from_json` | Deserializer parsing JSON text payloads (defaults to `sqlspec.utils.serializers.from_json`). |
+| `on_connection_create` | `Callable[[Any], Any]` | - | Callback invoked with the raw `ibm_db_dbi` sync or async connection after open. |
+| `enable_events` | `bool` | - | Enable SQLSpec table-backed event channel support. |
+| `events_backend` | `Literal['poll_queue']` | - | Event queue backend name (`'poll_queue'`). |
+| `enable_lowercase_column_names` | `bool` | `True` | Normalize unquoted uppercase Db2 column names to lowercase (defaults to `True`). |
+<!-- GENERATED:END config-table:sqlspec.adapters.db2.config.Db2DriverFeatures -->
 
 ## Tenant Strategies
 

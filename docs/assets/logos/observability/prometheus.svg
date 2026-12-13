@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Prometheus">
+  <title>Prometheus</title>
+  <circle cx="32" cy="32" r="24" fill="#E6522C" stroke="#FCA5A5" stroke-width="2"/>
+  <path d="M32 13C27 20 27 25 32 30C37 25 37 20 32 13ZM22 23C19 29 21 35 26 37C24 32 25 27 22 23ZM42 23C45 29 43 35 38 37C40 32 39 27 42 23Z" fill="#FFFFFF"/>
+  <rect x="21" y="40" width="22" height="4" rx="2" fill="#FFFFFF"/>
+  <rect x="25" y="46" width="14" height="3.5" rx="1.75" fill="#FFFFFF"/>
+</svg>

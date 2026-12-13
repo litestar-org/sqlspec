@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="MySQL">
+  <title>MySQL</title>
+  <circle cx="32" cy="32" r="24" fill="#00758F" stroke="#38BDF8" stroke-width="2"/>
+  <path d="M16 40C20 26 30 18 42 20C38 23 36 27 38 31C42 33 46 33 49 36C44 40 37 39 33 35C29 38 24 41 16 40Z" fill="#FFFFFF"/>
+  <path d="M14 46C22 49 42 49 50 44" fill="none" stroke="#F29111" stroke-width="3.5" stroke-linecap="round"/>
+</svg>

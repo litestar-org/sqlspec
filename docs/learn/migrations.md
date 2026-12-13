@@ -2,13 +2,12 @@
 
 SQLSpec includes a built-in schema migration runner supporting sequential `.sql` and `.py` revisions across every sync and async adapter—without requiring SQLAlchemy or Alembic when your project is pure SQL.
 
-```mermaid
-flowchart LR
-    Author["SQL / Python Revisions"] --> Upgrade["upgrade / downgrade"]
-    Upgrade --> Tracker[("ddl_migrations Table")]
-    Tracker --> Verify["verify --strict"]
-    Verify --> Squash["squash & dump-schema"]
-```
+Typical revision lifecycle:
+
+1. **Author**: Write paired `-- name: migrate-<version>-up` and `-down` blocks in `.sql` files or `up()` / `down()` functions in `.py` files.
+2. **Upgrade / Downgrade**: Apply or roll back revisions while tracking applied versions in `ddl_migrations`.
+3. **Verify**: Audit applied checksums, orphaned tracker rows, and pending files with `sqlspec verify --strict`.
+4. **Squash / Dump Schema**: Collapse historical revisions with `sqlspec squash` or snapshot live DDL with `sqlspec dump-schema`.
 
 ## Configure Migration Settings and pyproject.toml
 
@@ -35,7 +34,7 @@ Common `MigrationConfig` keys:
 - `schema_dump_path`: Default output path written by `dump_schema()` when `output_path` is omitted (`auto_dump_schema=True` falls back to `<script_location>/schema.sql` when `schema_dump_path` is unset).
 - `auto_dump_schema`: Set to `True` (or a file path) to refresh `schema.sql` automatically after every `upgrade` that applies revisions.
 
-`default_schema`, `version_table_schema`, and `-- schema:` directives require an adapter with migration schema support: PostgreSQL drivers, CockroachDB, DuckDB, Oracle, IBM Db2, SQL Server, Snowflake, and PostgreSQL-backed ADBC. Other adapters raise `MigrationError`. To keep the tracking table in a specific schema on those adapters, set `version_table_name` to `"<schema>.ddl_migrations"`.
+`default_schema`, `version_table_schema`, and `-- schema:` directives require an adapter with migration schema support: PostgreSQL drivers, CockroachDB, DuckDB, Oracle, IBM Db2, SQL Server, Snowflake, Databricks, and PostgreSQL-backed ADBC. Other adapters raise `MigrationError`. To keep the tracking table in a specific schema on those adapters, set `version_table_name` to `"<schema>.ddl_migrations"`.
 
 SQLSpec restores the session schema after each migration, whether it succeeds or fails. A failed transactional migration rolls back first, and the original error is reported.
 
@@ -83,9 +82,13 @@ Enterprise deployments frequently store application tables in `app_schema` while
 --8<-- "docs/examples/patterns/migrations_with_schema.py:example"
 ```
 
-When PostgreSQL adapters (`AsyncpgConfig`, `PsycopgSyncConfig`, `PsycopgAsyncConfig`, `PsqlpyConfig`) run behind transaction-mode PgBouncer (`pooler_mode="transaction"`) and define `direct_dsn`, `MigrationCommands` automatically routes DDL execution through `config.derive_direct_config()` so session-level locks and DDL statements bypass the transaction pooler.
+When PostgreSQL adapters (`AsyncpgConfig`, `Pg8000Config`, `PsycopgSyncConfig`, `PsycopgAsyncConfig`, `PsqlpyConfig`) run behind transaction-mode PgBouncer (`pooler_mode="transaction"`) and define `direct_dsn`, `MigrationCommands` automatically routes DDL execution through `config.derive_direct_config()` so session-level locks and DDL statements bypass the transaction pooler.
 
-On PostgreSQL (not CockroachDB), the tracking table is always resolved by schema and name, never through `search_path`. When `version_table_schema` is not configured, SQLSpec pins the table to the session's `current_schema()` and uses the qualified name for every tracking statement, so a migration that changes `search_path` or creates a temporary table of the same name cannot redirect tracking writes. The tracking table must be owned by the migrating role, by a role the migrating role belongs to, or by a superuser; a superuser that migrates a table owned by an ordinary role is refused until the table is reassigned with `ALTER TABLE ... OWNER TO`. The check runs again right after the migration lock is taken. The advisory lock key derives from the configured table name, so it does not change when the schema is pinned, and the pin is re-resolved on every locked command.
+On PostgreSQL (not CockroachDB), SQLSpec isolates tracking writes from `search_path` changes and enforces role ownership:
+
+- **Pinned tracking schema**: When `version_table_schema` is unset, SQLSpec pins the tracking table to `current_schema()` and qualifies every tracking statement so temporary tables or `search_path` changes cannot hijack writes.
+- **Role ownership check**: The tracking table must belong to the migrating role, a role it is a member of, or a superuser. A superuser migrating a table owned by an ordinary role is refused until reassigned via `ALTER TABLE ... OWNER TO` (re-checked after acquiring the migration lock).
+- **Stable lock key**: The advisory lock key derives from the configured table name and stays constant when the schema is pinned; the schema pin re-resolves on every locked command.
 
 ## Lifecycle, Squash, and Schema Commands
 
@@ -103,11 +106,10 @@ On PostgreSQL (not CockroachDB), the tracking table is always resolved by schema
 
 ### Checksum Verification
 
-`upgrade` and `downgrade` (including `--dry-run`) compare every applied migration file with the checksum recorded when it was applied, before running any migration. A changed file raises `MigrationError` naming the versions, so an edited `up` or `down` section cannot run unreviewed. Set `migration_config["verify_checksums"] = False` to skip the check after you have reviewed a deliberate edit. `verify --strict` always fails on the drift.
+`upgrade` and `downgrade` (including `--dry-run`) compare applied migration files against their recorded checksums before running DDL. Modified files raise `MigrationError` naming the drifted versions unless `migration_config["verify_checksums"] = False` is set after manual review (`verify --strict` always fails on drift).
 
-The digest ignores the version number in each single-line `-- name: migrate-<version>-up|down` header and in single-line `Version:` lines, so `fix` renames keep checksums stable. Each header is replaced by a version-free marker (`-- name:up` or `-- name:down`), so moving a `down` header changes the digest. Python assignments such as `version: str = "x"` are part of the digest.
-
-Rows recorded by earlier releases verify through the previous form, which dropped header lines entirely. When such a row matches, `verify`, `upgrade`, and `downgrade` re-record it as the current digest in the same transaction (a dry run only prints `Would re-record legacy checksums for [...]`). A header value that is not a single token, such as `-- Version: 1.0 beta`, does not verify against a legacy row.
+- **Version-free digest normalization**: Single-line `-- name: migrate-<version>-up|down` headers normalize to `-- name:up` or `-- name:down`, and single-line `Version:` metadata is ignored so `sqlspec fix` renames preserve digests. Moving a header or changing Python code (such as `version: str = "x"`) changes the digest.
+- **Legacy checksum auto-upgrade**: Older rows recorded without header lines still verify cleanly and upgrade in-place to the current digest inside the same transaction during `verify`, `upgrade`, and `downgrade` (`--dry-run` prints `Would re-record legacy checksums for [...]`). Multi-token headers such as `-- Version: 1.0 beta` do not match legacy rows.
 
 ## Squashing Strategies and Reconciliation
 
@@ -123,7 +125,10 @@ Choose the squash strategy that matches your migration history:
 - `ddl`: Parses chronological DDL with SQLGlot and folds `CREATE` / `ALTER` / `DROP` / `RENAME` operations into net `CREATE TABLE`, `CREATE SEQUENCE`, and `CREATE INDEX` statements. Fails closed with `SquashValidationError` whenever a statement (such as data DML, views/triggers, dynamic PL/SQL, or destructive column rewrites) cannot be folded faithfully.
 - `schema`: Emits topological DDL reflected directly from the live database catalog via `driver.data_dictionary.get_schema_ddl(...)`.
 
-Schema extraction (`schema` squash, `create-migration --from-schema`, and `dump-schema`) emits tables, columns, indexes, and constraints. It refuses to run when an included table is protected by row-level security: PostgreSQL RLS or policies, Oracle VPD policies, or SQL Server security policies, because rebuilding the database from the dump would silently drop that protection. On PostgreSQL it also logs one `migration.schema_extraction.omitted` warning naming the grants, materialized views, functions, triggers, and domains it does not emit; carry those over with `--strategy ddl` or hand-written migrations. The tracking table and its `_lock` table are ignored by these checks.
+Schema extraction (`schema` squash, `create-migration --from-schema`, and `dump-schema`) emits tables, columns, indexes, and constraints:
+
+- **Row-level security guard**: Extraction refuses to run if an included table uses PostgreSQL RLS policies, Oracle VPD policies, or SQL Server security policies because rebuilding from the dump would silently drop policy enforcement.
+- **Omitted database objects**: On PostgreSQL, SQLSpec logs one `migration.schema_extraction.omitted` warning listing grants, materialized views, functions, triggers, and domains that are not emitted; preserve those with `--strategy ddl` or manual migrations. The tracking table and its `_lock` table are excluded from both checks.
 
 When `upgrade()` runs against downstream environments after a squash has been committed:
 
@@ -148,14 +153,17 @@ Built-in extensions (`adk`, `litestar`, and `events`) and external packages defa
 
 ### Authoring an Extension Reconciler Callback
 
-Place a `reconcile.py` module inside `<migrations_path>` exporting a synchronous or asynchronous `reconcile(context: MigrationContext) -> None` and an optional `downgrade(context: MigrationContext) -> None` (or `down`) callback (`from sqlspec.migrations.context import MigrationContext`). Run DDL on `context.driver` within the migration runner's transaction and schema lifecycle, and pass `manage_schema=True, commit=False, strict=True` to `ensure_schema_sync` or `ensure_schema_async` (`manage_schema` defaults to `False`, `commit=False` leaves transaction commit and rollback to the runner, and `strict=True` refuses lossy or ambiguous schema changes).
+Place a `reconcile.py` module inside `<migrations_path>` exporting a sync or async `reconcile(context: MigrationContext) -> None` callback and an optional `downgrade(context: MigrationContext) -> None` (or `down`) callback (`from sqlspec.migrations.context import MigrationContext`):
+
+- Run DDL through `context.driver` inside the runner's transaction and schema lifecycle.
+- Pass `manage_schema=True, commit=False, strict=True` to `ensure_schema_sync` or `ensure_schema_async` (`manage_schema` defaults to `False`, `commit=False` delegates commit/rollback to the runner, and `strict=True` rejects lossy or ambiguous schema changes).
 
 ### Scheduling, Base-Only Downgrade, and Ledger Retention
 
-- **Upgrade execution order**: Reconcilers execute in `include_extensions` order before pending numbered revisions on every `upgrade(revision)` (both `upgrade("head")` and targeted revisions), including when zero numbered migrations are pending. Co-located numbered migration files for that extension are skipped, and zero `ext_<name>_*` rows are inserted into `ddl_migrations`.
-- **Drop-at-base downgrade**: Partial downgrades (such as rolling back `0002 -> 0001`) preserve reconciled extension tables. When `downgrade` reaches `base` (`downgrade("base")` or `downgrade("-1")` leaving zero applied revisions in `ddl_migrations`), SQLSpec executes each reconciler's `downgrade(context)` callback in reverse `include_extensions` order to drop the extension schema and removes any retained `ext_<name>_*` ledger rows. `downgrade --dry-run` at base previews reconciler downgrades without executing DDL.
-- **Retained ledger & versioned extension ordering**: Any previously applied `ext_<name>_*` rows already present in `ddl_migrations` pass `sqlspec verify --strict` without orphan warnings. When an extension uses `migration_mode="versioned"`, its `ext_<name>_*` migrations sort before core migrations in `include_extensions` order and are excluded from out-of-order and auto-sync checksum warnings.
-- **Serialized upgrades**: mutating commands (`upgrade`, `downgrade`, `stamp`, and the ledger phases of `squash` and `fix`) hold a migration lock, so concurrent migrators wait for each other and raise `MigrationError` after the lock timeout. The lock depends on the backend:
+- **Upgrade execution order**: Reconcilers run in `include_extensions` order before pending numbered revisions on every `upgrade(revision)`—even when no numbered migrations are pending—while skipping co-located numbered files and writing zero `ext_<name>_*` rows.
+- **Drop-at-base downgrade**: Partial rollbacks (`0002 -> 0001`) preserve reconciled extension tables. Rolling back to `base` (`downgrade("base")` or `downgrade("-1")` clearing `ddl_migrations`) calls each reconciler's `downgrade(context)` in reverse `include_extensions` order and cleans up any retained `ext_<name>_*` rows (`--dry-run` previews without DDL).
+- **Retained ledger & versioned ordering**: Pre-existing `ext_<name>_*` rows in `ddl_migrations` pass `sqlspec verify --strict` without orphan warnings. Extensions configured with `migration_mode="versioned"` sort before core migrations in `include_extensions` order and skip out-of-order and auto-sync checksum warnings.
+- **Serialized upgrades**: Mutating commands (`upgrade`, `downgrade`, `stamp`, and the ledger phases of `squash` and `fix`) acquire a backend-specific lock so concurrent migrators wait or fail with `MigrationError` after timeout:
 
   | Backend | Lock |
   | --- | --- |
@@ -164,17 +172,21 @@ Place a `reconcile.py` module inside `<migrations_path>` exporting a synchronous
   | SQL Server | `sp_getapplock` |
   | SQLite (native adapters) | `BEGIN IMMEDIATE` transaction lock |
   | CockroachDB, Oracle, DuckDB, Spanner, Db2, Sybase, SQL Anywhere, Teradata, and SQLite or DuckDB through ADBC or Arrow ODBC | Lease row in `<version_table_name>_lock` |
-  | BigQuery and Snowflake | None. SQLSpec logs `migration.lock.unsupported` once and continues; run one migrator at a time. |
+  | BigQuery, Databricks, and Snowflake | None. SQLSpec logs `migration.lock.unsupported` once and continues; run one migrator at a time. |
 
   The lease lasts `migration_config["lock_lease_seconds"]` (default 900) and is renewed before each migration, so set it longer than your longest single migration. An abandoned lease blocks other migrators until it expires. Lease times use the client clock, so migrator hosts should have roughly synchronized clocks.
 
 ### Strict Schema Safety and Built-In Adapter Coverage
 
-When `strict=True`, `ensure_schema_sync` and `ensure_schema_async` raise `MigrationError` before executing DDL if a target requires missing `constraint_columns` (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, or `CHECK`), `unsafe_add_columns` (generated, identity, or collated columns), defaultless `NOT NULL` columns, missing tables when `create_schema=False`, or existing-column nullability narrowing or cross-family type drift. Existing-row backfills and versioned data conversions remain separate work.
+When `strict=True`, `ensure_schema_sync` and `ensure_schema_async` raise `MigrationError` before running DDL if a target schema requires:
+
+- Missing `constraint_columns` (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, or `CHECK`) or `unsafe_add_columns` (generated, identity, or collated columns).
+- Defaultless `NOT NULL` additions, missing tables when `create_schema=False`, nullability narrowing on existing columns, or cross-family type drift.
+- Existing-row backfills and versioned data conversions, which belong in explicit numbered revisions.
 
 Built-in reconcilers (`litestar`, `events`, and `adk`) run across:
 
-- **22 unconditional adapters**: `sqlite`, `aiosqlite`, `asyncpg`, `psycopg`, `psqlpy`, `cockroach_asyncpg`, `cockroach_psycopg`, `aiomysql`, `asyncmy`, `pymysql`, `mysqlconnector`, `duckdb`, `mssql_python`, `pymssql`, `oracledb`, `spanner`, `snowflake`, `bigquery`, `db2`, `sqlanywhere`, `sybase`, and `teradata`.
+- **25 unconditional adapters**: `sqlite`, `aiosqlite`, `asyncpg`, `psycopg`, `psqlpy`, `pg8000`, `cockroach_asyncpg`, `cockroach_psycopg`, `aiomysql`, `asyncmy`, `pymysql`, `mysqlconnector`, `duckdb`, `mssql_python`, `pymssql`, `oracledb`, `spanner`, `snowflake`, `bigquery`, `databricks`, `db2`, `pydrda`, `sqlanywhere`, `sybase`, and `teradata`.
 - **Arrow ODBC (`arrow_odbc`)**: Supported when `statement_config.dialect` is `"mssql"`, `"tsql"`, or `"db2"`.
 - **Apache Arrow ADBC (`adbc`)**: Supported on every backend with a resolved dialect (`postgresql`, `sqlite`, `duckdb`, `bigquery`, `snowflake`, `mssql`, `oracle`, `db2`, `teradata`, and `mysql`).
 
@@ -186,9 +198,9 @@ Remaining built-in refusals and their remedies:
 
 ## Schema Snapshots, Verification, and Data Bootstrap
 
-- **Content-Only Up and Down Checksums**: Migration checksums hash normalized SQL statements (or parsed Python migration code) independently for the upgrade (`checksum`) and downgrade (`down_checksum`) sections. Plain SQL comments, blank lines, and formatting changes do not trigger drift, while executable directives, planner hints, and MySQL versioned comments (`/*! ... */`) remain part of the digest. Existing tracking-table rows recorded under earlier full-file SHA-256 or MD5 formats continue to verify and convert automatically to content-only digests on write paths.
-- **Per-Run Verification Override and `fix --accept-checksums`**: Pass `verify_checksums=False` to `upgrade()` or `downgrade()`, pass `--no-verify-checksums` on the CLI, or set `SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS=false` to skip checksum checks for a single run without changing `migration_config` or writing to `ddl_migrations`. To update stored `checksum`, `down_checksum`, and `description` values after reviewing an intentional change, run `sqlspec fix --accept-checksums --versions 0001,0007`. Running `sqlspec fix -y` without `--accept-checksums` reports changed files without accepting them.
-- **Read-Only `verify` and Offline Git Checks**: `sqlspec verify` inspects applied tracker rows against files on disk without creating `version_table_name` on empty databases. Mismatches report `file_path`, `section`, `expected`, `actual`, `expected_down`, and `actual_down`. Pass `--json` for machine-readable output, `--strict --fail-on-pending` for pre-deploy checks, or `--against-ref <git-ref>` to verify migration immutability offline against a base branch in CI:
+- **Content-Only Up and Down Checksums**: Migration checksums hash normalized SQL statements (or parsed Python code) independently for `up` (`checksum`) and `down` (`down_checksum`). Comments, blank lines, and formatting edits do not trigger drift, whereas directives, planner hints, and MySQL versioned comments (`/*! ... */`) remain hashed; legacy SHA-256 or MD5 tracker rows upgrade automatically on write paths.
+- **Per-Run Verification Override and `fix --accept-checksums`**: Skip checks for one invocation via `verify_checksums=False`, `--no-verify-checksums`, or `SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS=false` without mutating `ddl_migrations`. To persist reviewed intentional edits, run `sqlspec fix --accept-checksums --versions 0001,0007` (`sqlspec fix -y` alone reports drift without accepting it).
+- **Read-Only `verify` and Offline Git Checks**: `sqlspec verify` checks applied rows against disk files without creating `version_table_name` on empty databases, reporting `file_path`, `section`, `expected`, `actual`, `expected_down`, and `actual_down`. Pass `--json` for CI scripts, `--strict --fail-on-pending` for pre-deploy gates, or `--against-ref <git-ref>` to audit migration immutability offline:
 
 ```bash
 uv run sqlspec verify --against-ref origin/main

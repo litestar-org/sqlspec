@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 220" role="img" aria-label="Apache Arrow and object storage bidirectional pipeline">
+  <title>Apache Arrow &amp; Object Storage Data Flow</title>
+  <defs>
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="940" height="220" rx="12" fill="#0f172a"/>
+  <text x="470" y="28" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#f1f5f9">Apache Arrow &amp; Object Storage Data Flow</text>
+  <rect x="19" y="46" width="209" height="134" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
+  <rect x="31" y="56" width="185" height="4" rx="2" fill="#60a5fa"/>
+  <text x="123" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Database</text>
+  <text x="123" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Native ADBC / DuckDB</text>
+  <rect x="29" y="106" width="189" height="26" rx="6" fill="#172554" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="123" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#60a5fa">select_to_arrow()</text>
+  <text x="123" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Or row-to-Arrow fallback</text>
+  <line x1="231" y1="113" x2="246" y2="113" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-start="url(#arrow-end)" marker-end="url(#arrow-end)"/>
+  <rect x="250" y="46" width="209" height="134" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
+  <rect x="262" y="56" width="185" height="4" rx="2" fill="#818cf8"/>
+  <text x="354" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Arrow RecordBatch</text>
+  <text x="354" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">PyArrow Table / Stream</text>
+  <rect x="260" y="106" width="189" height="26" rx="6" fill="#1e1b4b" stroke="#818cf8" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="354" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#818cf8">load_from_arrow()</text>
+  <text x="354" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Zero-copy columnar buffer</text>
+  <line x1="462" y1="113" x2="477" y2="113" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-start="url(#arrow-end)" marker-end="url(#arrow-end)"/>
+  <rect x="481" y="46" width="209" height="134" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
+  <rect x="493" y="56" width="185" height="4" rx="2" fill="#fbbf24"/>
+  <text x="585" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">StorageRegistry</text>
+  <text x="585" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">local / obstore / fsspec</text>
+  <rect x="491" y="106" width="189" height="26" rx="6" fill="#451a03" stroke="#fbbf24" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="585" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.0" font-weight="600" fill="#fbbf24">read_arrow / write_arrow</text>
+  <text x="585" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Sync &amp; async pipelines</text>
+  <line x1="693" y1="113" x2="708" y2="113" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-start="url(#arrow-end)" marker-end="url(#arrow-end)"/>
+  <rect x="712" y="46" width="209" height="134" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
+  <rect x="724" y="56" width="185" height="4" rx="2" fill="#34d399"/>
+  <text x="816" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Frames &amp; Files</text>
+  <text x="816" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Polars / Pandas</text>
+  <rect x="722" y="106" width="189" height="26" rx="6" fill="#064e3b" stroke="#34d399" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="816" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#34d399">Parquet / JSONL / IPC</text>
+  <text x="816" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">S3, GCS, Azure, local</text>
+  <text x="470" y="206" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#94a3b8">Stream columnar batches between databases, StorageRegistry backends, and analytics frames.</text>
+</svg>

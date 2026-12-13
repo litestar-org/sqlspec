@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 270" role="img" aria-label="Google ADK persistence stores and Sync/AsyncEventChannel architecture">
+  <title>Google ADK Persistence &amp; Event Channels</title>
+  <defs>
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="270" rx="12" fill="#ffffff"/>
+  <text x="480" y="26" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Google ADK Persistence &amp; Event Channels</text>
+  <rect x="16" y="58" width="152" height="52" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="92" y="88" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#1d4ed8">Google ADK</text>
+  <rect x="182" y="40" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="194" y="47" width="153" height="3" rx="2" fill="#1d4ed8"/>
+  <text x="270" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">ADK Runner</text>
+  <text x="270" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Agent turns &amp; tools</text>
+  <rect x="192" y="84" width="157" height="20" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="270" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#1d4ed8">Session / Memory</text>
+  <text x="270" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Runtime calls</text>
+  <line x1="362" y1="86" x2="373" y2="86" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="377" y="40" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="389" y="47" width="153" height="3" rx="2" fill="#4338ca"/>
+  <text x="465" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">ADK Services</text>
+  <text x="465" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Session, Memory, Artifact</text>
+  <rect x="387" y="84" width="157" height="20" rx="6" fill="#eef2ff" stroke="#4338ca" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="465" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#4338ca">SQLSpecADKService</text>
+  <text x="465" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Unified interface</text>
+  <line x1="557" y1="86" x2="568" y2="86" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="572" y="40" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="584" y="47" width="153" height="3" rx="2" fill="#b45309"/>
+  <text x="660" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Adapter ADK Stores</text>
+  <text x="660" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Dialect-tuned SQL</text>
+  <rect x="582" y="84" width="157" height="20" rx="6" fill="#fffbeb" stroke="#b45309" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="660" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#b45309">27 Adapter Stores</text>
+  <text x="660" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">ensure_schema_adk</text>
+  <line x1="752" y1="86" x2="763" y2="86" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="767" y="40" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="779" y="47" width="153" height="3" rx="2" fill="#047857"/>
+  <text x="855" y="63" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">DB + StorageRegistry</text>
+  <text x="855" y="77" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Tables &amp; binary blobs</text>
+  <rect x="777" y="84" width="157" height="20" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="855" y="98" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">SQL + obstore/fsspec</text>
+  <text x="855" y="124" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Durable state</text>
+  <rect x="16" y="162" width="152" height="52" rx="8" fill="#eef2ff" stroke="#4338ca" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="92" y="192" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#4338ca">Events</text>
+  <rect x="182" y="144" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="194" y="151" width="153" height="3" rx="2" fill="#1d4ed8"/>
+  <text x="270" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Publisher</text>
+  <text x="270" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Emit domain payload</text>
+  <rect x="192" y="188" width="157" height="20" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="270" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#1d4ed8">channel.publish()</text>
+  <text x="270" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Sync or async</text>
+  <line x1="362" y1="190" x2="373" y2="190" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="377" y="144" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="389" y="151" width="153" height="3" rx="2" fill="#4338ca"/>
+  <text x="465" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">EventChannel</text>
+  <text x="465" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Unified channel API</text>
+  <rect x="387" y="188" width="157" height="20" rx="6" fill="#eef2ff" stroke="#4338ca" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="465" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#4338ca">Sync / AsyncChannel</text>
+  <text x="465" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">ensure_schema_events</text>
+  <line x1="557" y1="190" x2="568" y2="190" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="572" y="144" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="584" y="151" width="153" height="3" rx="2" fill="#b45309"/>
+  <text x="660" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Transport Backends</text>
+  <text x="660" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Native or table queue</text>
+  <rect x="582" y="188" width="157" height="20" rx="6" fill="#fffbeb" stroke="#b45309" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="660" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#b45309">notify / queue / aq</text>
+  <text x="660" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">poll_queue fallback</text>
+  <line x1="752" y1="190" x2="763" y2="190" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="767" y="144" width="177" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
+  <rect x="779" y="151" width="153" height="3" rx="2" fill="#047857"/>
+  <text x="855" y="167" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Consumer</text>
+  <text x="855" y="181" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">At-least-once delivery</text>
+  <rect x="777" y="188" width="157" height="20" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="855" y="202" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">listen() + ack / nack</text>
+  <text x="855" y="228" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Worker handler</text>
+  <text x="480" y="258" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#475569">Extension schemas converge automatically via ensure_schema_* reconcilers or versioned migrations.</text>
+</svg>

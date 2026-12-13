@@ -1,40 +1,121 @@
 # Databases
 
-SQLSpec supports synchronous and asynchronous **database adapters** spanning embedded engines, relational OLTP servers, enterprise mainframes, distributed SQL clusters, and cloud analytical warehouses. Every adapter exposes the same `provide_session()` lifecycle, parameter compiler, migration runner, data dictionary, Litestar store, Events queue store, and Google ADK persistence stores.
+SQLSpec supports `27` synchronous and asynchronous **database adapters** across `17` database and bridge guides spanning embedded engines, relational OLTP servers, enterprise mainframes, distributed SQL clusters, and cloud analytical warehouses. Every adapter exposes the same `provide_session()` lifecycle, parameter compiler, migration runner, data dictionary, Litestar store, Events queue store, and Google ADK persistence stores.
+
+<div class="sqlspec-logo-grid" aria-label="Supported databases and bridges">
+  <a class="sqlspec-logo-card" href="postgres/">
+    <img src="../assets/logos/databases/postgresql.svg" alt="PostgreSQL" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">PostgreSQL</span>
+  </a>
+  <a class="sqlspec-logo-card" href="cockroachdb/">
+    <img src="../assets/logos/databases/cockroachdb.svg" alt="CockroachDB" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">CockroachDB</span>
+  </a>
+  <a class="sqlspec-logo-card" href="sqlite/">
+    <img src="../assets/logos/databases/sqlite.svg" alt="SQLite" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">SQLite</span>
+  </a>
+  <a class="sqlspec-logo-card" href="mysql/">
+    <img src="../assets/logos/databases/mysql.svg" alt="MySQL" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">MySQL</span>
+  </a>
+  <a class="sqlspec-logo-card" href="mysql/">
+    <img src="../assets/logos/databases/mariadb.svg" alt="MariaDB" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">MariaDB</span>
+  </a>
+  <a class="sqlspec-logo-card" href="oracledb/">
+    <img src="../assets/logos/databases/oracle.svg" alt="Oracle Database" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Oracle</span>
+  </a>
+  <a class="sqlspec-logo-card" href="mssql/">
+    <img src="../assets/logos/databases/mssql.svg" alt="Microsoft SQL Server" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">SQL Server</span>
+  </a>
+  <a class="sqlspec-logo-card" href="sybase/">
+    <img src="../assets/logos/databases/sybase.svg" alt="SAP ASE (Sybase)" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">SAP ASE</span>
+  </a>
+  <a class="sqlspec-logo-card" href="sqlanywhere/">
+    <img src="../assets/logos/databases/sqlanywhere.svg" alt="SAP SQL Anywhere" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">SQL Anywhere</span>
+  </a>
+  <a class="sqlspec-logo-card" href="teradata/">
+    <img src="../assets/logos/databases/teradata.svg" alt="Teradata Vantage" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Teradata</span>
+  </a>
+  <a class="sqlspec-logo-card" href="db2/">
+    <img src="../assets/logos/databases/db2.svg" alt="IBM Db2" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">IBM Db2</span>
+  </a>
+  <a class="sqlspec-logo-card" href="duckdb/">
+    <img src="../assets/logos/databases/duckdb.svg" alt="DuckDB" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">DuckDB</span>
+  </a>
+  <a class="sqlspec-logo-card" href="snowflake/">
+    <img src="../assets/logos/databases/snowflake.svg" alt="Snowflake" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Snowflake</span>
+  </a>
+  <a class="sqlspec-logo-card" href="databricks/">
+    <img src="../assets/logos/databases/databricks.svg" alt="Databricks" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Databricks</span>
+  </a>
+  <a class="sqlspec-logo-card" href="bigquery/">
+    <img src="../assets/logos/databases/bigquery.svg" alt="Google BigQuery" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">BigQuery</span>
+  </a>
+  <a class="sqlspec-logo-card" href="spanner/">
+    <img src="../assets/logos/databases/spanner.svg" alt="Google Cloud Spanner" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Spanner</span>
+  </a>
+  <a class="sqlspec-logo-card" href="adbc/">
+    <img src="../assets/logos/databases/adbc.svg" alt="Apache Arrow ADBC" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Arrow ADBC</span>
+  </a>
+  <a class="sqlspec-logo-card" href="arrow-odbc/">
+    <img src="../assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" width="36" height="36" loading="lazy">
+    <span class="sqlspec-logo-card__label">Arrow ODBC</span>
+  </a>
+</div>
+
+## Interactive Adapter Explorer
+
+--8<-- "tools/docs/includes/adapter_explorer.html"
 
 ## Adapter Capability Matrix
 
-| Adapter | Install Extra | Mode | Native Param Style | Pooling | Native Arrow | Events Backend | ADK Stores and Vector Search |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| [`asyncpg`](postgres/asyncpg.md) | `sqlspec[asyncpg]` | Async | `$1` (`dollar`) | `asyncpg.Pool` | Row / COPY | `LISTEN/NOTIFY` + Table Queue | Sessions + Memory (`pgvector`, `ParadeDB`, `pg_textsearch`, RRF) |
-| [`psycopg`](postgres/psycopg.md) | `sqlspec[psycopg]` | Sync + Async | `%s` / `%(name)s` | `ConnectionPool` / `AsyncConnectionPool` / `NullPool` | Row / COPY | `LISTEN/NOTIFY` + Table Queue | Sessions + Memory (`pgvector`, `ParadeDB`, `pg_textsearch`, RRF) |
-| [`psqlpy`](postgres/psqlpy.md) | `sqlspec[psqlpy]` | Async | `$1` (`dollar`) | Rust Tokio `ConnectionPool` | Row | `LISTEN/NOTIFY` + Table Queue | Sessions + Memory (`PgVector`, `ParadeDB`, `pg_textsearch`, RRF) |
-| [`cockroach_asyncpg`](cockroachdb.md) | `sqlspec[cockroachdb]` | Async | `$1` (`dollar`) | `asyncpg.Pool` | Row | Table Queue | Sessions + Memory (`pgvector`, FTS) |
-| [`cockroach_psycopg`](cockroachdb.md) | `sqlspec[cockroachdb]` | Sync + Async | `%s` / `%(name)s` | `ConnectionPool` / `AsyncConnectionPool` | Row | Table Queue | Sessions + Memory (`pgvector`, FTS) |
-| [`sqlite`](sqlite.md) | `sqlspec` (stdlib) | Sync | `?` (`qmark`) | `SqliteConnectionPool` | Row / Batched | Table Queue | Sessions + Memory (`FTS5`, `LIKE`) |
-| [`aiosqlite`](sqlite.md) | `sqlspec[aiosqlite]` | Async | `?` (`qmark`) | `AiosqliteConnectionPool` | Row / Batched | Table Queue | Sessions + Memory (`FTS5`, `LIKE`) |
-| [`asyncmy`](mysql.md) | `sqlspec[asyncmy]` | Async | `%s` (`format`) | `asyncmy.Pool` | Row / `LOAD DATA` | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) |
-| [`aiomysql`](mysql.md) | `sqlspec[aiomysql]` | Async | `%s` (`format`) | `aiomysql.Pool` | Row / `LOAD DATA` | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) |
-| [`pymysql`](mysql.md) | `sqlspec[pymysql]` | Sync | `%s` (`format`) | `PyMysqlConnectionPool` | Row / `LOAD DATA` | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) |
-| [`mysqlconnector`](mysql.md) | `sqlspec[mysql-connector]` | Sync + Async | `%s` (`format`) | `MySQLConnectionPool` / Async Pool | Row / `LOAD DATA` | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) |
-| [`oracledb`](oracledb.md) | `sqlspec[oracledb]` | Sync + Async | `:1` / `:name` | `ConnectionPool` / `AsyncConnectionPool` + DRCP | Zero-Copy Batches | Oracle AQ (`DBMS_AQ`) + Table Queue | Sessions + Memory (Oracle 26ai `VECTOR` HNSW, Oracle Text, RRF) |
-| [`mssql_python`](mssql.md) | `sqlspec[mssql-python]` | Sync | `?` (`qmark`) | `MssqlPythonConnectionPool` | Native `BulkCopy` | Table Queue | Sessions + Memory (`LIKE`) |
-| [`pymssql`](mssql.md) | `sqlspec[pymssql]` | Sync | `%(name)s` / `%s` | `PymssqlConnectionPool` | Row | Table Queue | Sessions + Memory (`LIKE`) |
-| [`sybase`](sybase.md) | `sqlspec[sybase]` | Sync | `?` (`qmark`) / `%(name)s` | `SybaseConnectionPool` | Row / Stream | Table Queue | Sessions + Memory (`LIKE`) |
-| [`sqlanywhere`](sqlanywhere.md) | `sqlspec[sqlanywhere]` | Sync | `?` (`qmark`) | `SqlanywhereConnectionPool` | Row / Stream | Table Queue | Sessions + Memory (`LIKE`) |
-| [`db2`](db2.md) | `sqlspec[db2]` | Sync + Async | `?` (`qmark`) | `Db2SyncConnectionPool` / `Db2AsyncConnectionPool` | Schema-Guided Row | Table Queue (`SKIP LOCKED DATA`) | Sessions + Memory (`LOCATE`) |
-| [`duckdb`](duckdb.md) | `sqlspec[duckdb]` | Sync | `?` (`qmark`) | `DuckDBConnectionPool` | Native Zero-Copy | Table Queue | Sessions + Memory (`FTS`, `ARRAY` Cosine) |
-| [`snowflake`](snowflake.md) | `sqlspec[snowflake]` | Sync | `?` (`qmark`) | `SnowflakeConnectionPool` | Native Arrow batches / stage Parquet | Table Queue | Sessions + Memory (`ILIKE`) |
-| [`databricks`](databricks.md) | `sqlspec[databricks]` | Sync | `?` (`qmark`) / `:name` (`named`) | `DatabricksConnectionPool` | Cloud Fetch Arrow / UC Volumes Parquet | Table Queue | Sessions + Memory (`CONTAINS`) |
-| [`bigquery`](bigquery.md) | `sqlspec[bigquery]` | Sync | `@name` (`named`) | Stateless HTTP/gRPC Client | Storage Read / Write API | Table Queue | Sessions + Events (analytics replica) |
-| [`spanner`](spanner.md) | `sqlspec[spanner]` | Sync + Async | `@name` (`named`) | `FixedSizePool` / `AsyncFixedSizePool` | Row / Batched | Lock-Free Snapshot + `run_in_transaction` | Sessions + Memory (`ARRAY<FLOAT32>`, FTS `SCORE`, RRF) + Artifacts |
-| [`adbc`](adbc.md) | `sqlspec[adbc]` | Sync | `?` / `$1` / `:1` | Optional PostgreSQL clone pool | Native C-Stream | Table Queue | Sessions + Memory (PostgreSQL `pgvector` RRF, SQLite `FTS5`, DuckDB, Oracle, Db2, Teradata) |
-| [`arrow_odbc`](arrow-odbc.md) | `sqlspec[arrow-odbc]` | Sync | `?` (`qmark`) | ODBC Driver Pool (`enable_pooling`) | Native Rust ODBC Batch | Table Queue | Sessions + Memory (`LIKE`) |
-| [`teradata`](teradata.md) | `sqlspec[teradata]` | Sync | `?` (`qmark`) | `TeradataConnectionPool` | Row / Stream | Table Queue | Sessions + Memory |
+| Adapter | Install Extra | Mode | Native Param Style | Pooling | Native Arrow | Events Backend | ADK Stores | Tenant |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [`asyncpg`](postgres/asyncpg.md) | `sqlspec[asyncpg]` | Async | `$1` | `asyncpg.Pool` | Import only (COPY) | `LISTEN/NOTIFY` + Queue | Sessions + Memory (`pgvector`, `ParadeDB`, `pg_textsearch`, RRF) | Yes |
+| [`psycopg`](postgres/psycopg.md) | `sqlspec[psycopg]` | Sync + Async | `%s` / `%(name)s` | `ConnectionPool` / `AsyncConnectionPool` / `NullPool` | Arrow + Parquet (COPY) | `LISTEN/NOTIFY` + Queue | Sessions + Memory (`pgvector`, `ParadeDB`, `pg_textsearch`, RRF) | Yes |
+| [`psqlpy`](postgres/psqlpy.md) | `sqlspec[psqlpy]` | Async | `$1` | Rust Tokio `ConnectionPool` | Import only (COPY) | `LISTEN/NOTIFY` + Queue | Sessions + Memory (`PgVector`, `ParadeDB`, `pg_textsearch`, RRF) | Yes |
+| [`pg8000`](postgres/pg8000.md) | `sqlspec[pg8000]` | Sync | `%s` | `Pg8000ConnectionPool` | Export only (Row) | Table Queue | Sessions + Memory (`pgvector`, `ParadeDB`, `pg_textsearch`, RRF) | Yes |
+| [`cockroach_asyncpg`](cockroachdb.md) | `sqlspec[cockroachdb]` | Async | `$1` | `asyncpg.Pool` | Arrow + Parquet (Export/Import) | Table Queue | Sessions + Memory (`pgvector`, FTS) | Yes |
+| [`cockroach_psycopg`](cockroachdb.md) | `sqlspec[cockroachdb]` | Sync + Async | `%s` / `%(name)s` | `ConnectionPool` / `AsyncConnectionPool` | Arrow + Parquet (Export/Import) | Table Queue | Sessions + Memory (`pgvector`, FTS) | Yes |
+| [`sqlite`](sqlite.md) | `sqlspec` (stdlib) | Sync | `?` / `:name` | `SqliteConnectionPool` | Arrow + Parquet (Batched) | Table Queue | Sessions + Memory (`FTS5`, `LIKE`) | — |
+| [`aiosqlite`](sqlite.md) | `sqlspec[aiosqlite]` | Async | `?` / `:name` | `AiosqliteConnectionPool` | Arrow + Parquet (Batched) | Table Queue | Sessions + Memory (`FTS5`, `LIKE`) | — |
+| [`duckdb`](duckdb.md) | `sqlspec[duckdb]` | Sync | `?` / `$1` | `DuckDBConnectionPool` | Native Zero-Copy Arrow + Parquet | Table Queue | Sessions + Memory (`FTS`, `ARRAY` Cosine) | — |
+| [`asyncmy`](mysql.md) | `sqlspec[asyncmy]` | Async | `%s` | `asyncmy.Pool` | — | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) | — |
+| [`aiomysql`](mysql.md) | `sqlspec[aiomysql]` | Async | `%s` | `aiomysql.Pool` | Arrow + Parquet (`LOAD DATA`) | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) | — |
+| [`pymysql`](mysql.md) | `sqlspec[pymysql]` | Sync | `%s` | `PyMysqlConnectionPool` | Arrow + Parquet (`LOAD DATA`) | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) | — |
+| [`mysqlconnector`](mysql.md) | `sqlspec[mysql-connector]` | Sync + Async | `%s` | `MySQLConnectionPool` / Async Pool | Arrow + Parquet (`LOAD DATA`) | Table Queue | Sessions + Memory (`FULLTEXT`, `LIKE`) | — |
+| [`oracledb`](oracledb.md) | `sqlspec[oracledb]` | Sync + Async | `:name` / `:1` | `ConnectionPool` / `AsyncConnectionPool` + DRCP | Zero-Copy Arrow + Parquet | Oracle AQ (`DBMS_AQ`) + Queue | Sessions + Memory (Oracle 26ai `VECTOR` HNSW, Oracle Text, RRF) | Yes |
+| [`mssql_python`](mssql.md) | `sqlspec[mssql-python]` | Sync | `?` | `MssqlPythonConnectionPool` | Arrow Export + Import (`BulkCopy`) | Table Queue | Sessions + Memory (`LIKE`) | Yes |
+| [`pymssql`](mssql.md) | `sqlspec[pymssql]` | Sync | `%s` | `PymssqlConnectionPool` | Arrow + Parquet (Row) | Table Queue | Sessions + Memory (`LIKE`) | Yes |
+| [`sybase`](sybase.md) | `sqlspec[sybase]` | Sync | `%s` | `SybaseConnectionPool` | Arrow + Parquet (Stream) | Table Queue | Sessions + Memory (`LIKE`) | — |
+| [`sqlanywhere`](sqlanywhere.md) | `sqlspec[sqlanywhere]` | Sync | `?` | `SqlanywhereConnectionPool` | Arrow + Parquet (Stream) | Table Queue | Sessions + Memory (`LIKE`) | — |
+| [`db2`](db2.md) | `sqlspec[db2]` | Sync + Async | `?` | `Db2SyncConnectionPool` / `Db2AsyncConnectionPool` | Export only (Row) | Table Queue (`SKIP LOCKED DATA`) | Sessions + Memory (`LOCATE`) | Yes |
+| [`pydrda`](db2.md) | `sqlspec[pydrda]` | Sync + Async | `?` | `PydrdaSyncConnectionPool` / `PydrdaAsyncConnectionPool` | Export only (Row) | Table Queue | Sessions + Memory (`LOCATE`) | Yes |
+| [`teradata`](teradata.md) | `sqlspec[teradata]` | Sync | `?` | `TeradataConnectionPool` | Arrow + Parquet (Stream) | Table Queue | Sessions + Memory | — |
+| [`snowflake`](snowflake.md) | `sqlspec[snowflake]` | Sync | `?` | `SnowflakeConnectionPool` | Native Arrow + Stage Parquet | Table Queue | Sessions + Memory (`ILIKE`) | Yes |
+| [`databricks`](databricks.md) | `sqlspec[databricks]` | Sync | `?` / `:name` | `DatabricksConnectionPool` | Cloud Fetch Arrow + UC Parquet | Table Queue | Sessions + Memory (`CONTAINS`) | Yes |
+| [`bigquery`](bigquery.md) | `sqlspec[bigquery]` | Sync | `@name` | Stateless HTTP/gRPC Client | Arrow Export + Parquet (Storage API) | Table Queue | Sessions (`BigQueryADKStore`) | — |
+| [`spanner`](spanner.md) | `sqlspec[spanner]` | Sync + Async | `@name` | `FixedSizePool` / `AsyncFixedSizePool` | — | Table Queue | Sessions + Memory (`ARRAY<FLOAT32>`, FTS `SCORE`, RRF) + Artifacts | — |
+| [`adbc`](adbc.md) | `sqlspec[adbc]` | Sync | `?` / `$1` / `:1` | Optional PostgreSQL clone pool | Native C-Stream Arrow + Parquet | Table Queue | Sessions + Memory (PostgreSQL `pgvector` RRF, SQLite `FTS5`, DuckDB, Oracle, Db2, Teradata) | — |
+| [`arrow_odbc`](arrow-odbc.md) | `sqlspec[arrow-odbc]` | Sync | `?` | ODBC Driver Pool (`enable_pooling`) | Arrow Export + Import (Rust ODBC) | Table Queue | Sessions + Memory (`LIKE`) | — |
 
 ## Database Setup Guides
 
-- **[PostgreSQL and AlloyDB](postgres/index.md)**: Compare [`asyncpg`](postgres/asyncpg.md), [`psycopg`](postgres/psycopg.md), and [`psqlpy`](postgres/psqlpy.md), configure PgBouncer `pooler_mode` with `direct_dsn` bypasses, and enable Google Cloud AlloyDB columnar scans.
+- **[PostgreSQL and AlloyDB](postgres/index.md)**: Compare [`asyncpg`](postgres/asyncpg.md), [`psycopg`](postgres/psycopg.md), [`psqlpy`](postgres/psqlpy.md), and [`pg8000`](postgres/pg8000.md), configure PgBouncer `pooler_mode` with `direct_dsn` bypasses, and enable Google Cloud AlloyDB columnar scans.
 - **[CockroachDB](cockroachdb.md)**: Distributed `cockroach_asyncpg` and `cockroach_psycopg` pools with automatic `40001` serialization retry and `AS OF SYSTEM TIME` follower reads.
 - **[SQLite and Aiosqlite](sqlite.md)**: Zero-dependency local persistence, WAL pragma tuning, shared-memory `:memory:` URIs, and custom SQL functions.
 - **[MySQL and MariaDB](mysql.md)**: Side-by-side setup for `asyncmy`, `pymysql`, `aiomysql`, and `mysql-connector-python`, TLS verification, and `LOAD DATA LOCAL INFILE` bulk loading.
@@ -43,7 +124,7 @@ SQLSpec supports synchronous and asynchronous **database adapters** spanning emb
 - **[SAP Adaptive Server Enterprise](sybase.md)**: Sybase ASE 16.0+ via FreeTDS TDS 5.0 (`pymssql`), transactional DDL behavior, and catalog introspection.
 - **[SAP SQL Anywhere](sqlanywhere.md)**: Embedded and client-server SQL Anywhere 12+ via `sqlanydb`, recursive dependency analysis, and automatic rollback on context exit.
 - **[Teradata Vantage](teradata.md)**: Synchronous `teradatasql` connections, TERA and ANSI transactions, Arrow streaming, and Unicode catalog introspection.
-- **[IBM Db2](db2.md)**: Sync and async DRDA pooling (`Db2SyncConfig` / `Db2AsyncConfig`), savepoint cursor retention, and lowercase column normalization.
+- **[IBM Db2](db2.md)**: Dual-adapter support via `db2` (`ibm_db`, `Db2SyncConfig` / `Db2AsyncConfig`) and `pydrda` (pure-Python DRDA, `PydrdaSyncConfig` / `PydrdaAsyncConfig`), savepoint cursor retention, and lowercase column normalization.
 - **[DuckDB](duckdb.md)**: In-process OLAP queries over Parquet/S3, hybrid native/Arrow materialization, and JSON statement profiling.
 - **[Snowflake](snowflake.md)**: Python connector authentication, bounded pooling, Arrow batches, stage loads, and VARIANT extension stores.
 - **[Databricks](databricks.md)**: SQL Warehouse authentication (PAT, OAuth, `databricks-sdk`), bounded pooling, Cloud Fetch Arrow export, Unity Catalog Volumes Parquet staging, catalog/schema tenant isolation, and Delta extension stores.

@@ -26,20 +26,92 @@ Microsoft SQL Server and Azure SQL adapter built on Microsoft's official `mssql-
 ::: sqlspec.adapters.mssql_python.MssqlPythonConnectionParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
 
 ::: sqlspec.adapters.mssql_python.MssqlPythonPoolParams
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.mssql_python.config.MssqlPythonConnectionParams,sqlspec.adapters.mssql_python.config.MssqlPythonPoolParams -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `connection_string` | `str` | - | Full ODBC/TDS semicolon-delimited connection string passed to `mssql_python.connect`. |
+| `host` | `str` | - | Alias for the SQL Server endpoint. |
+| `server` | `str` | - | SQL Server hostname, `host,port`, or `host\instance` target. |
+| `address` | `str` | - | ODBC `Address` alias for `server`. |
+| `addr` | `str` | - | ODBC `Addr` alias for `server`. |
+| `port` | `int` | `1433` | SQL Server TCP port (defaults to `1433` when omitted). |
+| `database` | `str` | - | Initial SQL Server or Azure SQL database name. |
+| `db` | `str` | - | Alias normalized to `Database` in the connection string. |
+| `uid` | `str` | - | SQL authentication login ID. |
+| `user` | `str` | - | Alias normalized to `UID` in the connection string. |
+| `username` | `str` | - | Alias normalized to `UID` in the connection string. |
+| `pwd` | `str` | - | SQL authentication password. |
+| `password` | `str` | - | Alias normalized to `PWD` in the connection string. |
+| `authentication` | `str` | - | ODBC `Authentication` mode (such as `ActiveDirectoryDefault` or `SqlPassword`). |
+| `trusted_connection` | `bool or str` | - | Use integrated Windows / Kerberos authentication (`yes`/`no`). |
+| `trust_server_certificate` | `bool or str` | - | Bypass TLS server certificate chain validation (`yes`/`no`). |
+| `trust` | `bool or str` | - | Short alias for `trust_server_certificate`. |
+| `encrypt` | `bool or str` | - | TLS encryption policy (`yes`, `no`, `strict`, `mandatory`, or `optional`). |
+| `hostname_in_certificate` | `str` | - | Expected DNS subject name validated in the server TLS certificate. |
+| `hostnameincertificate` | `str` | - | ODBC keyword alias for `hostname_in_certificate`. |
+| `server_certificate` | `str` | - | Filesystem path to an expected server certificate file for pinning. |
+| `servercertificate` | `str` | - | ODBC keyword alias for `server_certificate`. |
+| `server_spn` | `str` | - | Kerberos Service Principal Name for the SQL Server target. |
+| `serverspn` | `str` | - | ODBC keyword alias for `server_spn`. |
+| `multi_subnet_failover` | `bool or str` | - | Enable parallel IP connection attempts for Always On availability groups. |
+| `multisubnetfailover` | `bool or str` | - | ODBC keyword alias for `multi_subnet_failover`. |
+| `application_intent` | `str` | - | Availability group workload routing intent (`ReadWrite` or `ReadOnly`). |
+| `applicationintent` | `str` | - | ODBC keyword alias for `application_intent`. |
+| `connect_retry_count` | `int` | - | Number of automatic connection retry attempts on broken idle connections. |
+| `connectretrycount` | `int` | - | ODBC keyword alias for `connect_retry_count`. |
+| `connect_retry_interval` | `int` | - | Delay in seconds between automatic connection recovery attempts. |
+| `connectretryinterval` | `int` | - | ODBC keyword alias for `connect_retry_interval`. |
+| `keep_alive` | `int` | - | TCP keepalive idle interval in milliseconds. |
+| `keepalive` | `int` | - | ODBC keyword alias for `keep_alive`. |
+| `keep_alive_interval` | `int` | - | Interval in milliseconds between TCP keepalive probes. |
+| `keepaliveinterval` | `int` | - | ODBC keyword alias for `keep_alive_interval`. |
+| `ip_address_preference` | `str` | - | Address family preference during DNS resolution (`IPv4First`, `IPv6First`, or `UsePlatformDefault`). |
+| `ipaddresspreference` | `str` | - | ODBC keyword alias for `ip_address_preference`. |
+| `packet_size` | `int` | - | TDS network packet size in bytes. |
+| `packetsize` | `int` | - | ODBC keyword alias for `packet_size`. |
+| `connection_timeout` | `int` | - | Connection establishment timeout in seconds. |
+| `login_timeout` | `int` | - | Login handshake timeout in seconds. |
+| `command_timeout` | `int` | - | Default SQL statement execution timeout in seconds. |
+| `autocommit` | `bool` | - | Enable autocommit mode on new `mssql-python` connections. |
+| `attrs_before` | `dict[int, int or str or bytes]` | - | Pre-connect SQL_ATTR_* ODBC connection attributes dictionary (such as access tokens). |
+| `timeout` | `int` | - | Query execution timeout in seconds assigned on the connection. |
+| `native_uuid` | `bool` | - | Return `UNIQUEIDENTIFIER` columns as `uuid.UUID` objects instead of strings. |
+| `token_provider` | `TokenProvider` | - | Callable or Entra ID credential provider supplying OAuth access tokens. |
+| `extra` | `dict[str, Any]` | - | Additional connection attributes forwarded to `mssql_python.connect`. |
+| `pool_size` | `int` | - | Maximum number of connections retained in `MssqlPythonConnectionPool`. |
+| `pool_idle_timeout` | `int` | - | Idle duration in seconds before pooled SQL Server connections are closed. |
+| `pool_enabled` | `bool` | - | Enable `mssql-python` driver-level connection pooling. |
+<!-- GENERATED:END config-table:sqlspec.adapters.mssql_python.config.MssqlPythonConnectionParams,sqlspec.adapters.mssql_python.config.MssqlPythonPoolParams -->
 
 ::: sqlspec.adapters.mssql_python.MssqlPythonDriverFeatures
     options:
       heading_level: 3
+      members: []
       separate_signature: false
       show_signature_annotations: true
+
+<!-- GENERATED:START config-table:sqlspec.adapters.mssql_python.config.MssqlPythonDriverFeatures -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tenant_strategy` | `SyncTenantStrategy or TenantStrategyShorthand or None` | - | Opt-in tenant strategy, or the `"session_context"` shorthand, applied to every session and connection lease. |
+| `enable_pooling` | `bool` | `True` | Enable SQLSpec connection pooling around `mssql-python` connections (defaults to `True`). |
+| `json_serializer` | `Callable[[Any], str]` | `to_json` | Custom JSON serializer applied to bound JSON parameters (defaults to `to_json`). |
+| `json_deserializer` | `Callable[[str], Any]` | `from_json` | Custom JSON deserializer applied to JSON result columns (defaults to `from_json`). |
+| `on_connection_create` | `Callable[[MssqlPythonConnection], None]` | - | Synchronous hook invoked with each raw `mssql-python` connection upon creation. |
+| `enable_events` | `bool` | - | Enable durable table-backed SQLSpec event queue support. |
+| `events_backend` | `Literal['poll_queue']` | - | Event channel backend (`poll_queue` is the sole SQL Server backend). |
+<!-- GENERATED:END config-table:sqlspec.adapters.mssql_python.config.MssqlPythonDriverFeatures -->
 
 ## Tenant Strategies
 

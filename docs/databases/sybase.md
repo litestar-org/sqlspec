@@ -159,4 +159,5 @@ Pass `SybaseDriverFeatures` keys inside `driver_features={...}` on `SybaseConfig
 
 - [Sybase API Reference](/reference/adapters/sybase/)
 - [Sybase ASE Dialect Reference](/reference/data-dictionary/dialects/sybase/)
-- [Arrow and Storage Guide](../learn/arrow-and-storage.md)
+- [Arrow Analytics](../learn/arrow-analytics.md)
+- [Storage Pipelines](../learn/storage-pipelines.md)

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="OpenTelemetry">
+  <title>OpenTelemetry</title>
+  <path d="M38 10L54 26L46 34L30 18Z" fill="#425CC7" stroke="#93C5FD" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M32 24L40 32L24 48L16 40Z" fill="#F5A800"/>
+  <circle cx="17" cy="47" r="7" fill="#425CC7" stroke="#FFFFFF" stroke-width="2"/>
+  <line x1="10" y1="54" x2="21" y2="43" stroke="#F5A800" stroke-width="3" stroke-linecap="round"/>
+</svg>

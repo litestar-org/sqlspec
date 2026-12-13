@@ -45,7 +45,7 @@ Each guide lists its required packages and any platform prerequisites:
 - [Databases](../databases/index.md): driver choices, cloud connectors, and native clients.
 - [Integrations](../integrations/index.md): framework plugins and Google ADK.
 - [Schema Mapping](schema-mapping.md): optional model libraries for typed rows.
-- [Arrow & Storage](arrow-and-storage.md): Arrow, DataFrames, and storage backends.
+- [Arrow Analytics](arrow-analytics.md) and [Storage Pipelines](storage-pipelines.md): Arrow, DataFrames, and storage backends.
 - [Observability](observability.md): OpenTelemetry and Prometheus.
 - [Performance](performance.md): compiled wheels and runtime helpers.
 - [Utilities](../reference/utils.md#schema-serialization-identifiers): JSON serializers and identifier generation.

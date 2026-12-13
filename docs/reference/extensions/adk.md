@@ -112,6 +112,31 @@ Store subclasses can declare extra `extension_config["adk"]` keys through the `e
       heading_level: 4
       separate_signature: false
       show_signature_annotations: true
+      members: []
+
+<!-- GENERATED:START config-table:sqlspec.config.ADKConfig -->
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `migrations_path` | `str or Path` | - | Directory containing this extension's migrations, or a `'<dotted.module>:<subdir>'` specification. Overrides the default `sqlspec.extensions.<name>` lookup. Setting this auto-includes the extension in `migration_config["include_extensions"]`. |
+| `manage_schema` | `bool` | `True` | Apply additive target-schema reconciliation. Default: True. |
+| `create_schema` | `bool` | `True` | Create missing ADK tables during managed reconciliation. Default: True. |
+| `enable_sessions` | `bool` | `True` | Enable the session store at runtime and in packaged migrations. Default: True. When False the session service is unavailable, session store operations are disabled, and packaged ADK migrations emit no session, event, state, or metadata DDL. |
+| `enable_memory` | `bool` | `True` | Enable the memory store at runtime and in packaged migrations. Default: True. When False the memory service is unavailable, memory store operations are disabled, and packaged ADK migrations emit no memory table DDL or PostgreSQL vector extension statement. |
+| `session_table` | `str` | `'adk_session'` | Name of the sessions table. Default: 'adk_session' |
+| `events_table` | `str` | `'adk_event'` | Name of the events table. Default: 'adk_event' |
+| `app_state_table` | `str` | `'adk_app_state'` | Name of the app-scoped state table. Default: 'adk_app_state' |
+| `user_state_table` | `str` | `'adk_user_state'` | Name of the user-scoped state table. Default: 'adk_user_state' |
+| `metadata_table` | `str` | `'adk_internal_metadata'` | Name of the internal metadata table. Default: 'adk_internal_metadata' |
+| `memory_table` | `str` | `'adk_memory'` | Name of the memory entries table. Default: 'adk_memory' |
+| `artifact_table` | `str` | `'adk_artifact'` | Name of the artifact metadata table. Default: 'adk_artifact' |
+| `artifact_storage_uri` | `str` | - | Base URI for artifact content storage. Points to a `sqlspec/storage/` backend where artifact binary content is stored. Can be a direct URI (`s3://bucket/path`, `file:///path`) or a registered alias in the storage registry. |
+| `memory_use_fts` | `bool` | `False` | Enable full-text search when supported. Default: False. When True, adapters will use their native FTS capabilities where available: PostgreSQL: to_tsvector/to_tsquery with GIN index; SQLite: FTS5 virtual table; DuckDB: FTS extension with match_bm25; Oracle: CONTAINS() with CTXSYS.CONTEXT index; Spanner: TOKENIZE_FULLTEXT with search index; MySQL: MATCH...AGAINST with FULLTEXT index. When False, adapters use simple LIKE/ILIKE queries (works without indexes). |
+| `memory_max_results` | `int` | `20` | Maximum number of results for memory search queries. Default: 20. Limits the number of memory entries returned by search_memory(). Can be overridden per-query via the limit parameter. |
+| `owner_id_column` | `str` | - | Optional owner ID column definition to link sessions/memories to a user, tenant, team, or other entity. Format: "column_name TYPE [NOT NULL] REFERENCES table(column) [options...]". The entire definition is passed through to DDL verbatim. We only parse the column name (first word) for use in INSERT/SELECT statements. This column is added to both session and memory tables for consistent multi-tenant isolation. Supports: Foreign key constraints: REFERENCES table(column); Nullable or NOT NULL; CASCADE options: ON DELETE CASCADE, ON UPDATE CASCADE; Dialect-specific options (DEFERRABLE, ENABLE VALIDATE, etc.); Plain columns without FK (just extra column storage) |
+| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Extension migration strategy (`'versioned'` or `'reconcile'`). Default: `'reconcile'`. |
+| `enable_replica_reads` | `bool` | - | Enable optional read configuration for ADK lookups. |
+| `default_replica_group` | `str or None` | - | Named replica group used for ADK reads. |
+<!-- GENERATED:END config-table:sqlspec.config.ADKConfig -->
 
 ::: sqlspec.extensions.adk._types.StoredSession
     options:

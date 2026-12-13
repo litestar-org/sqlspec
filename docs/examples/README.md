@@ -28,12 +28,15 @@ Embed any example module in Markdown documentation pages using `pymdownx.snippet
 - `sql_files/`: `SQLFileLoader`, named queries, declared parameters, and dynamic `WHERE` filters.
 - `builder/`: Fluent SQL query builder (`SELECT`, `INSERT`, `UPDATE`, `MERGE`/upsert, joins, raw expressions).
 - `drivers/`: Adapter connection pools, parameter binding, transactions, and service wrappers.
+- `databases/`: Adapter-specific workflow modules (`databases/oracledb/` sessionless transactions and zero-RTT tenancy).
+- `teradata/`: Teradata Vantage quickstart example (`teradata/quickstart.py`).
 - `configuration/`: Multi-database registries and migration warm-up lifecycles.
 - `frameworks/`: Litestar, FastAPI, Flask, Starlette, and Sanic integration examples.
 - `extensions/`: Litestar plugin/dependency keys and Google ADK session and memory stores.
 - `patterns/`: Offset/cursor pagination, filter dependencies, ETL pipelines, schema migrations, integration testing, and observability (`patterns/observability/`).
-- `reference/`: Concise API-level snippets for reference pages.
+- `usage/`: Additional usage scenarios referenced by topic guides.
 - `contributing/`: Minimal driver adapter skeleton.
+- Top-level migration runner scripts: `migration_quickstart_config.py` and `quickstart_migrations.py`.
 
 ## Running and Verifying Examples
 

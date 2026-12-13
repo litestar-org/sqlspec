@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="MariaDB">
+  <title>MariaDB</title>
+  <circle cx="32" cy="32" r="24" fill="#1F5A8A" stroke="#60A5FA" stroke-width="2"/>
+  <path d="M16 42C19 31 27 21 37 21C41 21 44 24 44 28C44 33 38 36 33 36C29 36 26 39 25 43" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="40" cy="27" r="2.2" fill="#F59E0B"/>
+  <path d="M18 46H46" stroke="#F59E0B" stroke-width="3" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="IBM Db2">
+  <title>IBM Db2</title>
+  <rect x="8" y="10" width="48" height="44" rx="10" fill="#054ADA" stroke="#60A5FA" stroke-width="2"/>
+  <path d="M15 21H49M15 28H49M15 35H34M15 42H49" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="43" cy="35" r="5" fill="#93C5FD"/>
+</svg>
