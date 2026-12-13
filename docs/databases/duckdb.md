@@ -115,6 +115,7 @@ Pass `DuckDBConnectionParams` and `DuckDBPoolParams` keys inside `connection_con
 | `extra` | `dict[str, Any]` | - | Additional DuckDB configuration options merged into `config`. |
 | `pool_recycle_seconds` | `int` | `86400` | Maximum connection lifetime in seconds before recycling (defaults to `86400`; `0` disables). |
 | `health_check_interval` | `float` | - | Idle seconds between lightweight connection health checks. |
+| `max_idle_task_connections` | `int` | `8` | Maximum idle asyncio task connections retained for reuse (defaults to `8`; `0` disables). |
 <!-- GENERATED:END config-table:sqlspec.adapters.duckdb.config.DuckDBConnectionParams,sqlspec.adapters.duckdb.config.DuckDBPoolParams -->
 
 ### Driver Features
@@ -134,6 +135,7 @@ Pass `DuckDBDriverFeatures` keys inside `driver_features={...}` on `DuckDBConfig
 | `enable_events` | `bool` | - | Enable SQLSpec table-backed event channel support. |
 | `events_backend` | `Literal['poll_queue']` | - | Event queue backend name (`'poll_queue'`). |
 | `enable_statement_profiling` | `bool` | `False` | Capture per-statement DuckDB JSON operator profiles on `StatementEvent.profile` (defaults to `False`). |
+| `enable_arrow_ingest` | `bool` | `True` | Use Arrow bulk-ingest registration for plain multi-row INSERT batches at or above `ARROW_MIN_ROWS` rows (defaults to `True`). |
 <!-- GENERATED:END config-table:sqlspec.adapters.duckdb.config.DuckDBDriverFeatures -->
 
 ## Connection Exit

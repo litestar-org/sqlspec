@@ -7,9 +7,22 @@ from litestar.config.app import AppConfig
 from litestar.datastructures.state import State
 
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
+from sqlspec.adapters.asyncpg.config import AsyncpgConfig
+from sqlspec.adapters.sqlite.config import SqliteConfig
 from sqlspec.base import SQLSpec
-from sqlspec.extensions.litestar._utils import set_sqlspec_scope_state
-from sqlspec.extensions.litestar.plugin import DEFAULT_CONNECTION_KEY, DEFAULT_SESSION_KEY, SQLSpecPlugin
+from sqlspec.extensions.litestar._utils import (
+    _SCOPE_NAMESPACE,
+    delete_sqlspec_scope_state,
+    get_sqlspec_scope_state,
+    set_sqlspec_scope_state,
+)
+from sqlspec.extensions.litestar.plugin import (
+    DEFAULT_CONNECTION_KEY,
+    DEFAULT_SESSION_KEY,
+    ConnectionCleanupMiddleware,
+    SQLSpecPlugin,
+    _ConnectionCleanupTarget,
+)
 
 if TYPE_CHECKING:
     from litestar.types import HTTPScope
@@ -146,3 +159,119 @@ def test_bind_key_wins_over_colliding_dependency_key() -> None:
     connection = object()
     set_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY, connection)
     assert plugin.provide_db_connection(DEFAULT_SESSION_KEY, State(), scope) is connection
+
+
+@pytest.mark.parametrize("pop", [False, True])
+def test_scope_state_reads_and_deletes_do_not_mutate_empty_scope(pop: bool) -> None:
+    """Read-only lookups and deletes must leave scopes without _sqlspec completely untouched."""
+    scope = cast("HTTPScope", {"type": "http"})
+    sentinel = object()
+
+    assert get_sqlspec_scope_state(scope, "missing", pop=pop) is None
+    assert _SCOPE_NAMESPACE not in scope
+    assert get_sqlspec_scope_state(scope, "missing", default=sentinel, pop=pop) is sentinel
+    assert _SCOPE_NAMESPACE not in scope
+
+    delete_sqlspec_scope_state(scope, "missing")
+    assert _SCOPE_NAMESPACE not in scope
+
+    set_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY, "conn-value")
+    assert _SCOPE_NAMESPACE in scope
+    assert get_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY) == "conn-value"
+
+    delete_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY)
+    assert get_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY) is None
+
+    set_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY, "conn-value-2")
+    assert get_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY, pop=True) == "conn-value-2"
+    assert get_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY) is None
+
+
+@pytest.mark.parametrize(
+    ("config_factory", "expected_async", "expected_auto_begin"),
+    [
+        (lambda: SqliteConfig(connection_config={"database": ":memory:"}), False, False),
+        (lambda: AiosqliteConfig(connection_config={"database": ":memory:"}), True, False),
+        (lambda: AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"}), True, True),
+    ],
+    ids=["sqlite", "aiosqlite", "asyncpg"],
+)
+def test_plugin_config_state_precomputes_derived_keys_and_flags(
+    config_factory: Any, expected_async: bool, expected_auto_begin: bool
+) -> None:
+    """PluginConfigState precomputes async flag, lazy-begin flag, and derived scope keys."""
+    sqlspec = SQLSpec()
+    cfg = sqlspec.add_config(config_factory())
+    plugin = SQLSpecPlugin(sqlspec=sqlspec)
+    state = plugin._plugin_configs[0]
+
+    assert state.is_async is expected_async
+    assert state.auto_begin_on_write is expected_auto_begin
+    assert state.connection_ctx_key == f"{DEFAULT_CONNECTION_KEY}_ctx"
+    assert state.connection_session_key == f"{DEFAULT_CONNECTION_KEY}_session"
+    assert state.session_instance_key == f"{DEFAULT_SESSION_KEY}_instance"
+    assert state.deferred_session_key == f"{DEFAULT_SESSION_KEY}_deferred"
+    assert state.tenant_payload_key == f"{DEFAULT_CONNECTION_KEY}_tenant_payload"
+    assert state.resolved_tenant_key == f"_sqlspec_resolved_tenant_{id(cfg)}"
+    assert state.tenant_receipt_keys == ("_sqlspec_tenant_context_db_session", "_sqlspec_tenant_context_db_connection")
+
+    target = _ConnectionCleanupTarget(
+        connection_key=DEFAULT_CONNECTION_KEY,
+        session_key=DEFAULT_SESSION_KEY,
+        commit_mode="autocommit",
+        extra_commit_statuses=frozenset(),
+        extra_rollback_statuses=frozenset(),
+        is_async=state.is_async,
+        auto_begin_on_write=state.auto_begin_on_write,
+    )
+    assert target.ctx_scope_key == f"{DEFAULT_CONNECTION_KEY}_ctx"
+    assert target.session_scope_key == f"{DEFAULT_SESSION_KEY}_instance"
+    assert target.deferred_scope_key == f"{DEFAULT_SESSION_KEY}_deferred"
+    assert target.stream_deferred_scope_key == f"{DEFAULT_CONNECTION_KEY}_stream_deferred"
+    assert target.lock_scope_key == f"{DEFAULT_CONNECTION_KEY}_lock"
+    assert target.should_commit(200) is True
+    assert target.should_commit(500) is False
+    assert target.should_commit(None) is False
+
+
+@pytest.mark.anyio
+async def test_cleanup_middleware_non_db_request_leaves_scope_untouched_and_allocates_no_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-DB requests through ConnectionCleanupMiddleware neither mutate scope nor allocate asyncio.Lock."""
+    import asyncio
+
+    lock_calls = 0
+    real_lock = asyncio.Lock
+
+    def tracking_lock() -> asyncio.Lock:
+        nonlocal lock_calls
+        lock_calls += 1
+        return real_lock()
+
+    monkeypatch.setattr(asyncio, "Lock", tracking_lock)
+
+    target = _ConnectionCleanupTarget(
+        connection_key=DEFAULT_CONNECTION_KEY,
+        session_key=DEFAULT_SESSION_KEY,
+        commit_mode="autocommit",
+        extra_commit_statuses=frozenset(),
+        extra_rollback_statuses=frozenset(),
+    )
+
+    async def non_db_app(_scope: Any, _receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    middleware = ConnectionCleanupMiddleware(non_db_app, targets=(target,))
+    scope = cast("HTTPScope", {"type": "http", "state": {}})
+
+    async def noop_receive() -> dict[str, str]:
+        return {"type": "http.request"}
+
+    async def noop_send(_message: Any) -> None:
+        return None
+
+    await middleware(cast("Any", scope), cast("Any", noop_receive), cast("Any", noop_send))
+    assert _SCOPE_NAMESPACE not in scope
+    assert lock_calls == 0

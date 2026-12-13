@@ -54,17 +54,10 @@ __all__ = (
 
 ConditionFactory = Callable[[exp.Expr, exp.Expr], exp.Expr]
 _COLUMN_SEGMENT_RE: Final["re.Pattern[str]"] = re.compile(r"\A[\w$-]+\Z", re.UNICODE)
-
-
-def _is_valid_column_segment(segment: str) -> bool:
-    return "--" not in segment and _COLUMN_SEGMENT_RE.fullmatch(segment) is not None
-
-
 _TABLE_QUALIFIED_PARTS: Final[int] = 2
 _DATABASE_QUALIFIED_PARTS: Final[int] = 3
 _CATALOG_QUALIFIED_PARTS: Final[int] = 4
 _NON_PARAM_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]+")
-_PARAMETER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", re.ASCII)
 
 
 def expr_eq(col: exp.Expr, operand: exp.Expr) -> exp.Expr:
@@ -137,7 +130,7 @@ def is_valid_parameter_name(name: object) -> bool:
     Returns:
         ``True`` for strings matching ``[A-Za-z_][A-Za-z0-9_]*`` or ``[0-9]+``.
     """
-    return isinstance(name, str) and _PARAMETER_NAME_RE.fullmatch(name) is not None
+    return isinstance(name, str) and bool(name) and name.isascii() and (name.isidentifier() or name.isdigit())
 
 
 def sanitize_parameter_name(name: str) -> str:
@@ -557,3 +550,7 @@ def apply_column_pruning(
     if isinstance(pruned, exp.Expr):
         return pruned
     return expression
+
+
+def _is_valid_column_segment(segment: str) -> bool:
+    return "--" not in segment and _COLUMN_SEGMENT_RE.fullmatch(segment) is not None

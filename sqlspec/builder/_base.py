@@ -6,7 +6,7 @@ Provides abstract base classes and core functionality for SQL query builders.
 import re
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Final, NoReturn, Self, cast, final
+from typing import Any, ClassVar, Final, NoReturn, Self, cast, final
 
 import sqlglot
 from mypy_extensions import mypyc_attr
@@ -43,7 +43,7 @@ from sqlspec.builder._vector_distance import has_vector_distance_ancestor, regis
 from sqlspec.core.cache import get_cache, get_cache_config
 from sqlspec.core.compiler import _get_cached_dialect, validate_placeholder_names
 from sqlspec.core.filters import StatementFilter
-from sqlspec.core.hashing import _expression_cache_fingerprint, hash_optimized_expression
+from sqlspec.core.hashing import _expression_cache_fingerprint, _freeze_cache_value, hash_optimized_expression
 from sqlspec.core.parameters._types import ParameterStyle, ParameterStyleConfig
 from sqlspec.core.parameters._validator import ParameterValidator
 from sqlspec.core.query_modifiers import is_valid_parameter_name, sanitize_parameter_name
@@ -76,19 +76,6 @@ _DEFAULT_QMARK_PARAM_CONFIG: Final[ParameterStyleConfig] = ParameterStyleConfig(
 )
 _DEFAULT_STATEMENT_CONFIG_CACHE: dict[str | None, StatementConfig] = {}
 _BASE_SQLGLOT_DIALECT: Final[Dialect] = Dialect()
-
-
-def _get_default_statement_config(dialect: "DialectType | None") -> StatementConfig:
-    """Return a cached default QMARK StatementConfig for ``dialect``."""
-    if dialect is None or isinstance(dialect, str):
-        cached = _DEFAULT_STATEMENT_CONFIG_CACHE.get(dialect)
-        if cached is not None:
-            return cached
-        config = StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
-        _DEFAULT_STATEMENT_CONFIG_CACHE[dialect] = config
-        return config
-    return StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
-
 
 logger = get_logger(__name__)
 
@@ -127,11 +114,13 @@ class QueryBuilder:
     """
 
     __slots__ = (
-        "_expression",
         "_merge_target_quoted",
         "_parameter_counter",
         "_parameter_name_counters",
         "_parameters",
+        "_raw_expr",
+        "_shape_ops",
+        "_shape_valid",
         "_with_ctes",
         "dialect",
         "enable_optimization",
@@ -140,6 +129,8 @@ class QueryBuilder:
         "schema",
         "simplify_expressions",
     )
+
+    _SUPPORTS_LAZY_SHAPE: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -157,7 +148,9 @@ class QueryBuilder:
         self.optimize_predicates = optimize_predicates
         self.simplify_expressions = simplify_expressions
 
-        self._expression: exp.Expr | None = None
+        self._raw_expr: exp.Expr | None = None
+        self._shape_ops: list[tuple[Any, ...]] | None = None
+        self._shape_valid: bool = False
         self._parameter_name_counters: dict[str, int] = {}
         self._parameters: dict[str, Any] = {}
         self._parameter_counter: int = 0
@@ -187,6 +180,21 @@ class QueryBuilder:
         """Get WITH clause CTEs (public API)."""
         return dict(self._with_ctes)
 
+    @property
+    def _expression(self) -> exp.Expr | None:
+        """Return the underlying SQLGlot AST, materializing and invalidating lazy shape state."""
+        if self._raw_expr is None and self._shape_ops is not None:
+            self._raw_expr = self._materialize_expression()
+        self._shape_valid = False
+        self._shape_ops = None
+        return self._raw_expr
+
+    @_expression.setter
+    def _expression(self, value: exp.Expr | None) -> None:
+        self._raw_expr = value
+        self._shape_ops = None
+        self._shape_valid = False
+
     def get_expression(self) -> exp.Expr | None:
         """Get expression reference (no copy).
 
@@ -211,7 +219,7 @@ class QueryBuilder:
         Returns:
             True if expression is set, False otherwise
         """
-        return self._expression is not None
+        return self._raw_expr is not None or self._shape_ops is not None
 
     def add_parameter_for_expression(self, value: Any, context: str | None = None) -> str:
         """Add a parameter for expression parameterization.
@@ -299,8 +307,7 @@ class QueryBuilder:
         Returns:
             Tuple of placeholder expression and the final parameter name.
         """
-        param_name = self._next_parameter_name(base_name)
-        _, param_name = self.add_parameter(value, name=param_name)
+        param_name = self._bind_unique_parameter(value, base_name)
         return exp.Placeholder(this=param_name), param_name
 
     def with_cte(
@@ -375,41 +382,37 @@ class QueryBuilder:
         Returns:
             BuiltQuery: A dataclass containing the SQL string and parameters.
         """
-        final_expression = self._prepare_expression_for_build(dialect=dialect, copy=True)
-        target_dialect = self._build_dialect(dialect)
-        self._validate_update_from(final_expression, _resolve_dialect(dialect, self.dialect))
+        cache_config = get_cache_config()
+        if not cache_config.compiled_cache_enabled or not cache_config.sql_cache_enabled:
+            sql_string, target_dialect, _ = self._build_expression_sql(dialect, preserve_expression=False)
+            return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=target_dialect)
 
-        if self.enable_optimization and isinstance(final_expression, exp.Expr):
-            try:
-                final_expression = self._optimize_expression(final_expression, dialect=target_dialect)
-            except RecursionError as e:
-                self._raise_builder_error(f"Error generating SQL from expression: {e!s}", e)
+        cache_key = self._cache_key(dialect_override=dialect)
+        cache = get_cache()
+        cached_entry = cache.get_builder(cache_key)
+        if cached_entry is not None:
+            entry = cast("_BuilderCacheEntry", cached_entry)
+            if entry.built_sql is not None:
+                return BuiltQuery(sql=entry.built_sql, parameters=self._parameters.copy(), dialect=entry.dialect)
+            if entry.rendered_sql is not None:
+                entry.built_sql = entry.rendered_sql
+                return BuiltQuery(sql=entry.built_sql, parameters=self._parameters.copy(), dialect=entry.dialect)
+            sql_string = self._render_entry_built_sql(entry, dialect)
+            entry.built_sql = sql_string
+            return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=entry.dialect)
 
-        final_expression = self._prepare_dialect_expression(final_expression, target_dialect, dialect)
-        if isinstance(final_expression, exp.Expr):
-            validate_placeholder_names(final_expression)
-
-        try:
-            if isinstance(final_expression, exp.Expr):
-                normalized_expression = (
-                    self._unquote_identifiers(final_expression)
-                    if self._folds_unquoted_to_upper(target_dialect)
-                    else final_expression
-                )
-                identify = self._should_identify(target_dialect)
-                if normalized_expression.find(exp.Lock) and target_dialect != "db2":
-                    register_lock_generator(target_dialect)
-                register_vector_distance_generator(target_dialect)
-                sql_string = normalized_expression.sql(
-                    dialect=target_dialect, pretty=True, identify=identify, copy=False
-                )
-                sql_string = self._postprocess_built_sql(sql_string, dialect=dialect)
-            else:
-                sql_string = str(final_expression)
-        except Exception as e:
-            err_msg = f"Error generating SQL from expression: {e!s}"
-            self._raise_builder_error(err_msg, e)
-
+        has_postprocessing = self._has_sql_postprocessing()
+        sql_string, target_dialect, normalized_expression = self._build_expression_sql(
+            dialect, preserve_expression=not has_postprocessing
+        )
+        if normalized_expression is not None:
+            entry = _BuilderCacheEntry(
+                normalized_expression,
+                target_dialect,
+                rendered_sql=sql_string if has_postprocessing else None,
+                built_sql=sql_string,
+            )
+            cache.put_builder(cache_key, entry)
         return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=target_dialect)
 
     def to_sql(self, show_parameters: bool = False, dialect: DialectType = None) -> str:
@@ -473,13 +476,13 @@ class QueryBuilder:
         ):
             return self._statement_from_cache_entry(self._create_builder_cache_entry(config), config)
 
-        cache_key_str = self._cache_key(config)
+        cache_key = self._cache_key(config)
 
         cache = get_cache()
-        cached_entry = cache.get_builder(cache_key_str)
+        cached_entry = cache.get_builder(cache_key)
         if cached_entry is None:
             cache_entry = self._create_builder_cache_entry(config)
-            cache.put_builder(cache_key_str, cache_entry)
+            cache.put_builder(cache_key, cache_entry)
         else:
             cache_entry = cast("_BuilderCacheEntry", cached_entry)
 
@@ -619,9 +622,24 @@ class QueryBuilder:
 
     def _initialize_expression(self) -> None:
         """Initialize the base expression. Called after __init__."""
-        self._expression = self._create_base_expression()
-        if not self._expression:
+        expr = self._create_base_expression()
+        if not expr:
             self._raise_builder_error("QueryBuilder._create_base_expression must return a valid sqlglot expression.")
+        self._raw_expr = expr
+        self._shape_ops = None
+        self._shape_valid = False
+
+    def _materialize_expression(self) -> exp.Expr:
+        """Materialize a SQLGlot expression from recorded shape operations."""
+        return self._create_base_expression()
+
+    def _materialize_for_build(self) -> exp.Expr | None:
+        """Return an expression for cold-fill builds without exposing ``_raw_expr`` under ``_shape_valid = True``."""
+        if self._raw_expr is not None:
+            return self._raw_expr
+        if self._shape_ops is not None:
+            return self._materialize_expression()
+        return None
 
     @abstractmethod
     def _create_base_expression(self) -> exp.Expr:
@@ -689,10 +707,12 @@ class QueryBuilder:
         Returns:
             Expression representing the current builder state with CTEs applied.
         """
-        if self._expression is None:
+        base_expr = self._materialize_for_build()
+        if base_expr is None:
             self._raise_builder_error("QueryBuilder expression not initialized.")
 
-        base_expression = self._expression.copy() if copy or self._with_ctes else self._expression
+        needs_copy = (copy or bool(self._with_ctes)) and base_expr is self._raw_expr
+        base_expression = base_expr.copy() if needs_copy else base_expr
 
         if not self._with_ctes:
             return base_expression
@@ -709,6 +729,68 @@ class QueryBuilder:
         if any(cte.meta.get("recursive") for cte in self._with_ctes.values()):
             final_expression.args["with_"].set("recursive", True)
         return final_expression
+
+    def _build_expression_sql(
+        self, dialect: DialectType = None, *, preserve_expression: bool = False
+    ) -> tuple[str, str | None, exp.Expr | None]:
+        """Prepare, optimize, validate, and render SQL for ``build()``."""
+        final_expression = self._prepare_expression_for_build(dialect=dialect, copy=True)
+        target_dialect = self._build_dialect(dialect)
+        self._validate_update_from(final_expression, _resolve_dialect(dialect, self.dialect))
+
+        if self.enable_optimization and isinstance(final_expression, exp.Expr):
+            try:
+                final_expression = self._optimize_expression(final_expression, dialect=target_dialect)
+            except RecursionError as e:
+                self._raise_builder_error(f"Error generating SQL from expression: {e!s}", e)
+
+        final_expression = self._prepare_dialect_expression(final_expression, target_dialect, dialect)
+        if isinstance(final_expression, exp.Expr):
+            validate_placeholder_names(final_expression)
+
+        normalized_expression: exp.Expr | None = None
+        try:
+            if isinstance(final_expression, exp.Expr):
+                normalized_expression = (
+                    self._unquote_identifiers(final_expression)
+                    if self._folds_unquoted_to_upper(target_dialect)
+                    else final_expression
+                )
+                identify = self._should_identify(target_dialect)
+                if normalized_expression.find(exp.Lock) and target_dialect != "db2":
+                    register_lock_generator(target_dialect)
+                register_vector_distance_generator(target_dialect)
+                sql_string = normalized_expression.sql(
+                    dialect=target_dialect, pretty=True, identify=identify, copy=preserve_expression
+                )
+                sql_string = self._postprocess_built_sql(sql_string, dialect=dialect)
+            else:
+                sql_string = str(final_expression)
+        except Exception as e:
+            err_msg = f"Error generating SQL from expression: {e!s}"
+            self._raise_builder_error(err_msg, e)
+
+        return sql_string, target_dialect, normalized_expression
+
+    def _render_entry_built_sql(self, entry: "_BuilderCacheEntry", dialect: DialectType = None) -> str:
+        """Render and postprocess ``built_sql`` from a cached expression entry without mutating it."""
+        target_dialect = (
+            entry.dialect
+            if entry.dialect is None or isinstance(entry.dialect, str)
+            else _normalize_dialect(entry.dialect)
+        )
+        expr_copy = entry.expression.copy()
+        validate_placeholder_names(expr_copy)
+        try:
+            identify = self._should_identify(target_dialect)
+            if expr_copy.find(exp.Lock) and target_dialect != "db2":
+                register_lock_generator(target_dialect)
+            register_vector_distance_generator(target_dialect)
+            sql_string = expr_copy.sql(dialect=target_dialect, pretty=True, identify=identify, copy=False)
+            return self._postprocess_built_sql(sql_string, dialect=dialect)
+        except Exception as e:
+            err_msg = f"Error generating SQL from expression: {e!s}"
+            self._raise_builder_error(err_msg, e)
 
     def _spawn_like_self(self: Self) -> Self:
         """Create a new builder instance with matching configuration."""
@@ -932,6 +1014,20 @@ class QueryBuilder:
                 param_mapping[old_name] = actual_name
         return param_mapping
 
+    def _bind_unique_parameter(self, value: Any, base_name: str) -> str:
+        """Bind a value under a unique sanitized parameter name without redundant regex checks.
+
+        Args:
+            value: Parameter value to bind.
+            base_name: Seed for parameter naming.
+
+        Returns:
+            The unique bound parameter name.
+        """
+        param_name = self._next_parameter_name(base_name)
+        self._parameters[param_name] = value
+        return param_name
+
     def _next_parameter_name(self, base_name: str) -> str:
         """Generate unique parameter name when collision occurs.
 
@@ -990,30 +1086,59 @@ class QueryBuilder:
         """
         return expression.transform(_PlaceholderReplacer(param_mapping), copy=False)
 
-    def _cache_key(self, config: "StatementConfig | None" = None) -> str:
+    def _extra_cache_key_state(self) -> Any:
+        """Return builder-specific hashable state not captured by the base AST."""
+        return None
+
+    def _schema_cache_key(self) -> Any:
+        """Return a hashable representation of ``self.schema`` for structural cache keys."""
+        if self.schema is None:
+            return None
+        return _freeze_cache_value(self.schema)
+
+    def _cache_key(
+        self, config: "StatementConfig | None" = None, *, dialect_override: "DialectType | None" = None
+    ) -> str | tuple[Any, ...]:
         """Generate cache key based on builder state and configuration.
 
         Args:
-            config: Optional SQL configuration that affects the generated SQL
+            config: Optional SQL configuration that affects the generated SQL.
+            dialect_override: Optional explicit dialect override (e.g., from ``build(dialect=...)``).
 
         Returns:
-            A unique cache key representing the builder state and configuration
+            A unique hashable cache key representing the builder state and configuration.
         """
-        dialect_override = config.dialect if config is not None and config.dialect is not None else None
-        final_expression = self._prepare_expression_for_build(dialect=dialect_override, copy=False)
-        dialect = self._build_dialect(dialect_override)
-        hints = getattr(self, "_hints", None)
+        effective_override = (
+            dialect_override
+            if dialect_override is not None
+            else (config.dialect if config is not None and config.dialect is not None else None)
+        )
+        dialect = self._build_dialect(effective_override)
+        extra_state = self._extra_cache_key_state()
+        if self._shape_valid and self._shape_ops is not None and not self._with_ctes and extra_state is None:
+            return (
+                "shape",
+                type(self).__name__,
+                tuple(self._shape_ops),
+                tuple(self._parameters),
+                dialect,
+                self._schema_cache_key(),
+                self.enable_optimization,
+                self.optimize_joins,
+                self.optimize_predicates,
+                self.simplify_expressions,
+            )
+
+        final_expression = self._prepare_expression_for_build(dialect=effective_override, copy=False)
         settings: dict[str, Any] = {
             "enable_optimization": self.enable_optimization,
             "optimize_joins": self.optimize_joins,
             "optimize_predicates": self.optimize_predicates,
             "simplify_expressions": self.simplify_expressions,
         }
-        if hints:
-            settings["hints"] = tuple(
-                (h.get("hint"), h.get("location"), h.get("table"), h.get("dialect"), h.get("target_accuracy"))
-                for h in hints
-            )
+        raw_dialect = _resolve_dialect(effective_override, self.dialect)
+        if isinstance(raw_dialect, str) and raw_dialect.lower() == "mariadb" and final_expression.find(exp.Lock):
+            settings["source_dialect"] = "mariadb"
         fingerprint = _expression_cache_fingerprint(
             final_expression,
             parameter_signature=tuple(self._parameters),
@@ -1021,7 +1146,7 @@ class QueryBuilder:
             schema=self.schema,
             settings=settings,
         )
-        return f"builder:{fingerprint}"
+        return ("builder", fingerprint, extra_state)
 
     def _has_sql_postprocessing(self) -> bool:
         return False
@@ -1059,7 +1184,7 @@ class QueryBuilder:
         if dialect is None:
             return expression
         if dialect == "tsql":
-            expression = _rewrite_tsql_aliased_target(_qualify_tsql_output(expression))
+            expression = QueryBuilder._rewrite_tsql_aliased_target(QueryBuilder._qualify_tsql_output(expression))
         try:
             config = get_dialect_config("spanner" if dialect == "spangres" else dialect)
         except ValueError:
@@ -1211,7 +1336,7 @@ class QueryBuilder:
         schema: Any = (
             cast("dict[str, object]", self.schema)
             if self.schema is not None
-            else _infer_single_table_schema(expression, dialect=optimizer_dialect)
+            else QueryBuilder._infer_single_table_schema(expression, dialect=optimizer_dialect)
         )
         for rule_set in rule_sets:
             try:
@@ -1312,7 +1437,7 @@ class QueryBuilder:
         if statement_config is not None and statement_config.dialect != cache_entry.dialect:
             statement_config = statement_config.replace(dialect=cache_entry.dialect)
         if statement_config is None:
-            statement_config = _get_default_statement_config(cache_entry.dialect)
+            statement_config = QueryBuilder._get_default_statement_config(cache_entry.dialect)
 
         statement = SQL(statement_target, statement_config=statement_config)
         if is_shared_expr:
@@ -1376,7 +1501,7 @@ class QueryBuilder:
         Upper-folding dialects resolve quoted lowercase names case-sensitively, so quoting is
         removed to keep lookups aligned with how unquoted DDL created the objects.
         """
-        return expression.transform(_unquote_identifier, copy=False)
+        return expression.transform(QueryBuilder._unquote_identifier, copy=False)
 
     def _strip_merge_target_quotes(self, sql_string: str) -> str:
         if sql_string.startswith('MERGE INTO "') and not self._merge_target_quoted:
@@ -1394,6 +1519,187 @@ class QueryBuilder:
             return True
         return str(dialect).lower() not in _UPPER_FOLDING_DIALECTS
 
+    @staticmethod
+    def _get_default_statement_config(dialect: "DialectType | None") -> StatementConfig:
+        """Return a cached default QMARK StatementConfig for ``dialect``."""
+        if dialect is None or isinstance(dialect, str):
+            cached = _DEFAULT_STATEMENT_CONFIG_CACHE.get(dialect)
+            if cached is not None:
+                return cached
+            config = StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
+            _DEFAULT_STATEMENT_CONFIG_CACHE[dialect] = config
+            return config
+        return StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
+
+    @staticmethod
+    def _infer_single_table_schema(expression: exp.Expr, dialect: DialectType = None) -> MappingSchema | None:
+        """Synthesize a lightweight MappingSchema for single-table scopes when no schema is provided."""
+        try:
+            root = build_scope(expression)
+            if root is None:
+                return None
+            inferred: dict[str, Any] = {}
+            visible: dict[str, Any] = {}
+            for scope in root.traverse():
+                if len(scope.selected_sources) != 1 or scope.lateral_sources:
+                    continue
+                alias_name, (_, source) = next(iter(scope.selected_sources.items()))
+                if not isinstance(source, exp.Table) or not source.name:
+                    continue
+                select_aliases = {
+                    s.alias
+                    for s in (scope.expression.selects if isinstance(scope.expression, exp.Select) else ())
+                    if isinstance(s, exp.Alias)
+                    and s.alias
+                    and not (isinstance(s.this, exp.Column) and s.this.name == s.alias)
+                }
+                cols = {
+                    col.name: "UNKNOWN"
+                    for col in scope.columns
+                    if col.name
+                    and col.name != "*"
+                    and (col.table in {alias_name, source.name} or (not col.table and col.name not in select_aliases))
+                }
+                if not cols:
+                    continue
+                parts = [p.name for p in source.parts]
+                target = inferred
+                vis_target = visible
+                for part in parts[:-1]:
+                    target = target.setdefault(part, {})
+                    vis_target = vis_target.setdefault(part, {})
+                leaf = parts[-1]
+                existing = target.get(leaf)
+                if isinstance(existing, dict):
+                    existing.update(cols)
+                else:
+                    target[leaf] = cols
+                vis_target[leaf] = []
+            if not inferred:
+                return None
+            return MappingSchema(inferred, visible=visible, dialect=dialect, normalize=False)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _unquote_identifier(node: exp.Expr) -> exp.Expr:
+        if (
+            isinstance(node, exp.Identifier)
+            and not node.meta.get("sqlspec_explicit_table_quote")
+            and _UNQUOTED_IDENTIFIER_PATTERN.fullmatch(node.name)
+        ):
+            node.set("quoted", False)
+        return node
+
+    @staticmethod
+    def _rewrite_tsql_aliased_target(expression: exp.Expr) -> exp.Expr:
+        """Rewrite a copy of an aliased DML target into the form SQL Server accepts.
+
+        An aliased update becomes ``UPDATE u ... FROM t AS u`` and an aliased delete becomes
+        ``DELETE u FROM t AS u``.
+
+        Args:
+            expression: Statement about to render for T-SQL.
+
+        Returns:
+            The rewritten copy, or the original expression when its target has no alias.
+
+        Raises:
+            SQLBuilderError: If the statement is an INSERT with an aliased target.
+        """
+        if not isinstance(expression, (exp.Insert, exp.Update, exp.Delete)):
+            return expression
+        target_node = expression.this.this if isinstance(expression.this, exp.Schema) else expression.this
+        if not isinstance(target_node, exp.Table) or not target_node.alias:
+            return expression
+        if isinstance(expression, exp.Insert):
+            msg = "T-SQL INSERT targets do not support aliases."
+            raise SQLBuilderError(msg)
+        rewritten = expression.copy()
+        target = rewritten.this
+        if isinstance(rewritten, exp.Delete):
+            if not rewritten.args.get("tables"):
+                rewritten.set("tables", [QueryBuilder._tsql_target_reference(target)])
+            return rewritten
+        existing_from = rewritten.args.get("from_")
+        if existing_from is not None:
+            target.append("joins", exp.Join(this=existing_from.this))
+        rewritten.set("this", QueryBuilder._tsql_target_reference(target))
+        rewritten.set("from_", exp.From(this=target))
+        return rewritten
+
+    @staticmethod
+    def _qualify_tsql_output(expression: exp.Expr) -> exp.Expr:
+        """Rewrite a copy of a DML statement so its ``OUTPUT`` clause is valid T-SQL.
+
+        Projections read from ``INSERTED`` on insert and update and from ``DELETED`` on delete. A delete
+        without explicit tables names its target before ``OUTPUT``, the only position SQL Server accepts.
+
+        Args:
+            expression: Statement about to render for T-SQL.
+
+        Returns:
+            The rewritten copy, or the original expression when it has no ``RETURNING`` clause.
+        """
+        if not isinstance(expression, (exp.Insert, exp.Update, exp.Delete)) or not expression.args.get("returning"):
+            return expression
+        qualified = expression.copy()
+        source = "DELETED" if isinstance(qualified, exp.Delete) else "INSERTED"
+        target_node = qualified.this.this if isinstance(qualified.this, exp.Schema) else qualified.this
+        target = target_node if isinstance(target_node, exp.Table) else None
+        returning = qualified.args["returning"]
+        returning.set(
+            "expressions",
+            [
+                QueryBuilder._qualify_output_projection(projection, source, target)
+                for projection in returning.expressions
+            ],
+        )
+        if target is not None and isinstance(qualified, exp.Delete) and not qualified.args.get("tables"):
+            qualified.set("tables", [QueryBuilder._tsql_target_reference(target)])
+        return qualified
+
+    @staticmethod
+    def _qualify_output_projection(projection: exp.Expr, source: str, target: exp.Table | None) -> exp.Expr:
+        """Point a projection's unqualified and target-qualified columns at a pseudo-table.
+
+        Args:
+            projection: ``RETURNING`` projection.
+            source: ``INSERTED`` or ``DELETED``.
+            target: Table the statement modifies, when known.
+
+        Returns:
+            The projection reading from ``source``.
+
+        Raises:
+            SQLBuilderError: If the projection contains a subquery.
+        """
+        if projection.find(exp.Query):
+            msg = "T-SQL OUTPUT clauses do not allow subqueries."
+            raise SQLBuilderError(msg)
+        if isinstance(projection, exp.Star):
+            return exp.Column(this=projection, table=exp.to_identifier(source))
+        for column in list(projection.find_all(exp.Column)):
+            if not column.table or QueryBuilder._is_output_target_column(column, target):
+                column.set("table", exp.to_identifier(source))
+                column.set("db", None)
+                column.set("catalog", None)
+        return projection
+
+    @staticmethod
+    def _is_output_target_column(column: exp.Column, target: exp.Table | None) -> bool:
+        """Check whether a column names the modified table, comparing any written schema."""
+        if target is None or column.table.lower() != (target.alias or target.name).lower():
+            return False
+        return not column.db or column.db.lower() == target.db.lower()
+
+    @staticmethod
+    def _tsql_target_reference(target: exp.Table) -> exp.Table:
+        """Return the reference T-SQL uses for a modified table: its alias, or the table itself."""
+        if target.alias:
+            return exp.Table(this=exp.to_identifier(target.alias))
+        return target.copy()
+
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class ExpressionBuilder(QueryBuilder):
@@ -1405,13 +1711,15 @@ class ExpressionBuilder(QueryBuilder):
         self._init_query_builder(kwargs)
         if not is_expression(expression):
             self._raise_invalid_expression_type(expression)
-        self._expression = expression
+        self._raw_expr = expression
+        self._shape_ops = None
+        self._shape_valid = False
 
     def _create_base_expression(self) -> exp.Expr:
-        if self._expression is None:
+        if self._raw_expr is None:
             msg = "ExpressionBuilder requires an expression at construction."
             self._raise_builder_error(msg)
-        return self._expression
+        return self._raw_expr
 
 
 def register_subquery_fragment(expression: exp.Expr, parameters: "Mapping[str, Any]") -> exp.Expr:
@@ -1434,12 +1742,19 @@ def register_subquery_fragment(expression: exp.Expr, parameters: "Mapping[str, A
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _BuilderCacheEntry:
-    __slots__ = ("dialect", "expression", "rendered_sql")
+    __slots__ = ("built_sql", "dialect", "expression", "rendered_sql")
 
-    def __init__(self, expression: exp.Expr, dialect: "DialectType | None", rendered_sql: str | None = None) -> None:
+    def __init__(
+        self,
+        expression: exp.Expr,
+        dialect: "DialectType | None",
+        rendered_sql: str | None = None,
+        built_sql: str | None = None,
+    ) -> None:
         self.expression = expression
         self.dialect = dialect
         self.rendered_sql = rendered_sql
+        self.built_sql = built_sql
 
 
 @final
@@ -1486,171 +1801,6 @@ class _PlaceholderReplacer:
         if isinstance(node, exp.Placeholder) and str(node.this) in self._param_mapping:
             return exp.Placeholder(this=self._param_mapping[str(node.this)])
         return node
-
-
-def _infer_single_table_schema(expression: exp.Expr, dialect: DialectType = None) -> MappingSchema | None:
-    """Synthesize a lightweight MappingSchema for single-table scopes when no schema is provided."""
-    try:
-        root = build_scope(expression)
-        if root is None:
-            return None
-        inferred: dict[str, Any] = {}
-        visible: dict[str, Any] = {}
-        for scope in root.traverse():
-            if len(scope.selected_sources) != 1 or scope.lateral_sources:
-                continue
-            alias_name, (_, source) = next(iter(scope.selected_sources.items()))
-            if not isinstance(source, exp.Table) or not source.name:
-                continue
-            select_aliases = {
-                s.alias
-                for s in (scope.expression.selects if isinstance(scope.expression, exp.Select) else ())
-                if isinstance(s, exp.Alias)
-                and s.alias
-                and not (isinstance(s.this, exp.Column) and s.this.name == s.alias)
-            }
-            cols = {
-                col.name: "UNKNOWN"
-                for col in scope.columns
-                if col.name
-                and col.name != "*"
-                and (col.table in {alias_name, source.name} or (not col.table and col.name not in select_aliases))
-            }
-            if not cols:
-                continue
-            parts = [p.name for p in source.parts]
-            target = inferred
-            vis_target = visible
-            for part in parts[:-1]:
-                target = target.setdefault(part, {})
-                vis_target = vis_target.setdefault(part, {})
-            leaf = parts[-1]
-            existing = target.get(leaf)
-            if isinstance(existing, dict):
-                existing.update(cols)
-            else:
-                target[leaf] = cols
-            vis_target[leaf] = []
-        if not inferred:
-            return None
-        return MappingSchema(inferred, visible=visible, dialect=dialect, normalize=False)
-    except Exception:
-        return None
-
-
-def _unquote_identifier(node: exp.Expr) -> exp.Expr:
-    if (
-        isinstance(node, exp.Identifier)
-        and not node.meta.get("sqlspec_explicit_table_quote")
-        and _UNQUOTED_IDENTIFIER_PATTERN.fullmatch(node.name)
-    ):
-        node.set("quoted", False)
-    return node
-
-
-def _rewrite_tsql_aliased_target(expression: exp.Expr) -> exp.Expr:
-    """Rewrite a copy of an aliased DML target into the form SQL Server accepts.
-
-    An aliased update becomes ``UPDATE u ... FROM t AS u`` and an aliased delete becomes
-    ``DELETE u FROM t AS u``.
-
-    Args:
-        expression: Statement about to render for T-SQL.
-
-    Returns:
-        The rewritten copy, or the original expression when its target has no alias.
-
-    Raises:
-        SQLBuilderError: If the statement is an INSERT with an aliased target.
-    """
-    if not isinstance(expression, (exp.Insert, exp.Update, exp.Delete)):
-        return expression
-    target_node = expression.this.this if isinstance(expression.this, exp.Schema) else expression.this
-    if not isinstance(target_node, exp.Table) or not target_node.alias:
-        return expression
-    if isinstance(expression, exp.Insert):
-        msg = "T-SQL INSERT targets do not support aliases."
-        raise SQLBuilderError(msg)
-    rewritten = expression.copy()
-    target = rewritten.this
-    if isinstance(rewritten, exp.Delete):
-        if not rewritten.args.get("tables"):
-            rewritten.set("tables", [_tsql_target_reference(target)])
-        return rewritten
-    existing_from = rewritten.args.get("from_")
-    if existing_from is not None:
-        target.append("joins", exp.Join(this=existing_from.this))
-    rewritten.set("this", _tsql_target_reference(target))
-    rewritten.set("from_", exp.From(this=target))
-    return rewritten
-
-
-def _qualify_tsql_output(expression: exp.Expr) -> exp.Expr:
-    """Rewrite a copy of a DML statement so its ``OUTPUT`` clause is valid T-SQL.
-
-    Projections read from ``INSERTED`` on insert and update and from ``DELETED`` on delete. A delete
-    without explicit tables names its target before ``OUTPUT``, the only position SQL Server accepts.
-
-    Args:
-        expression: Statement about to render for T-SQL.
-
-    Returns:
-        The rewritten copy, or the original expression when it has no ``RETURNING`` clause.
-    """
-    if not isinstance(expression, (exp.Insert, exp.Update, exp.Delete)) or not expression.args.get("returning"):
-        return expression
-    qualified = expression.copy()
-    source = "DELETED" if isinstance(qualified, exp.Delete) else "INSERTED"
-    target_node = qualified.this.this if isinstance(qualified.this, exp.Schema) else qualified.this
-    target = target_node if isinstance(target_node, exp.Table) else None
-    returning = qualified.args["returning"]
-    returning.set(
-        "expressions", [_qualify_output_projection(projection, source, target) for projection in returning.expressions]
-    )
-    if target is not None and isinstance(qualified, exp.Delete) and not qualified.args.get("tables"):
-        qualified.set("tables", [_tsql_target_reference(target)])
-    return qualified
-
-
-def _qualify_output_projection(projection: exp.Expr, source: str, target: exp.Table | None) -> exp.Expr:
-    """Point a projection's unqualified and target-qualified columns at a pseudo-table.
-
-    Args:
-        projection: ``RETURNING`` projection.
-        source: ``INSERTED`` or ``DELETED``.
-        target: Table the statement modifies, when known.
-
-    Returns:
-        The projection reading from ``source``.
-
-    Raises:
-        SQLBuilderError: If the projection contains a subquery.
-    """
-    if projection.find(exp.Query):
-        msg = "T-SQL OUTPUT clauses do not allow subqueries."
-        raise SQLBuilderError(msg)
-    if isinstance(projection, exp.Star):
-        return exp.Column(this=projection, table=exp.to_identifier(source))
-    for column in list(projection.find_all(exp.Column)):
-        if not column.table or _is_output_target_column(column, target):
-            column.set("table", exp.to_identifier(source))
-            column.set("db", None)
-            column.set("catalog", None)
-    return projection
-
-
-def _is_output_target_column(column: exp.Column, target: exp.Table | None) -> bool:
-    """Check whether a column names the modified table, comparing any written schema."""
-    if target is None or column.table.lower() != (target.alias or target.name).lower():
-        return False
-    return not column.db or column.db.lower() == target.db.lower()
-
-
-def _tsql_target_reference(target: exp.Table) -> exp.Table:
-    """Return the reference T-SQL uses for a modified table: its alias, or the table itself."""
-    if target.alias:
-        return exp.Table(this=exp.to_identifier(target.alias))
-    return target.copy()
 
 
 def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:

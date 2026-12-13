@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Mapping, Sequence
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, final
 
 from sqlspec.observability._config import LoggingConfig, StatementObserver
 from sqlspec.utils.logging import SQL_LOGGER_NAME, get_logger
@@ -28,6 +28,7 @@ sql_logger = get_logger(SQL_LOGGER_NAME)
 _DEFAULT_LOGGING_CONFIG = LoggingConfig()
 
 
+@final
 class StatementEvent:
     """Structured payload describing a SQL execution."""
 
@@ -301,6 +302,8 @@ def create_event(
 def _emit_otel_statement_log(
     event: StatementEvent, logging_config: "LoggingConfig", *, cloud_formatter: "CloudLogFormatter | None" = None
 ) -> None:
+    if not sql_logger.isEnabledFor(logging.INFO):
+        return
     sql_preview, sql_truncated, sql_length = _truncate_text(event.sql, max_chars=logging_config.sql_truncation_length)
     if event.sql_original_length is not None:
         sql_length = event.sql_original_length

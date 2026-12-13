@@ -35,6 +35,13 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError, IntegrityError, NotFoundError
+from sqlspec.extensions._web_common import (
+    has_tenant_strategy,
+    should_auto_begin_on_write,
+    should_commit_status,
+    tenant_receipt_key,
+    uses_request_routing,
+)
 from sqlspec.extensions.litestar._utils import (
     delete_sqlspec_scope_state,
     get_sqlspec_scope_state,
@@ -60,7 +67,6 @@ from sqlspec.extensions.litestar.handlers import (
     db_replica_session_provider_maker,
     db_routing_session_provider_maker,
     db_session_provider_maker,
-    has_tenant_strategy,
     lifespan_handler_maker,
     manual_handler_maker,
     record_request_exception,
@@ -70,7 +76,6 @@ from sqlspec.extensions.litestar.tenant import (
     TenantResolutionSettings,
     raise_missing_tenant_http_exception,
     resolve_route_tenant,
-    tenant_receipt_key,
 )
 from sqlspec.typing import NUMPY_INSTALLED, ConnectionT, PoolT, SchemaT, import_optional_attr
 from sqlspec.utils.config_tools import resolve_extension_commit_mode
@@ -250,18 +255,8 @@ class CorrelationMiddleware:
         try:
             await self._app(scope, receive, send)
         finally:
-            with suppress(KeyError):
-                delete_sqlspec_scope_state(scope, CORRELATION_STATE_KEY)
+            delete_sqlspec_scope_state(scope, CORRELATION_STATE_KEY)
             CorrelationContext.set(previous_correlation_id)
-
-
-@dataclass(frozen=True)
-class _TenantResolutionTarget:
-    """Resolution inputs for one tenant-enabled configuration."""
-
-    config: Any
-    settings: TenantResolutionSettings
-    receipt_state_keys: tuple[str, ...]
 
 
 class SQLSpecTenantRequestMiddleware:
@@ -424,29 +419,22 @@ class ConnectionCleanupMiddleware:
         primary_exc: BaseException | None = None
         for target in self._targets:
             try:
-                ctx_scope_key = f"{target.connection_key}_ctx"
-                session_scope_key = f"{target.session_key}_instance"
-                deferred_scope_key = f"{target.session_key}_deferred"
-                stream_deferred_scope_key = f"{target.connection_key}_stream_deferred"
-                lock_scope_key = f"{target.connection_key}_lock"
                 connection = get_sqlspec_scope_state(scope, target.connection_key)
-                connection_cm = get_sqlspec_scope_state(scope, ctx_scope_key)
+                connection_cm = get_sqlspec_scope_state(scope, target.ctx_scope_key)
 
                 if connection is None and connection_cm is None:
-                    delete_sqlspec_scope_state(scope, session_scope_key)
-                    _pop_and_close_session(scope, deferred_scope_key)
-                    delete_sqlspec_scope_state(scope, lock_scope_key)
-                    delete_sqlspec_scope_state(scope, stream_deferred_scope_key)
+                    delete_sqlspec_scope_state(scope, target.session_scope_key)
+                    self._pop_and_close_session(scope, target.deferred_scope_key)
+                    delete_sqlspec_scope_state(scope, target.lock_scope_key)
+                    delete_sqlspec_scope_state(scope, target.stream_deferred_scope_key)
                     continue
 
                 if effective_exc is not None and get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY) is None:
                     set_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY, effective_exc)
 
-                session = get_sqlspec_scope_state(scope, session_scope_key)
+                session = get_sqlspec_scope_state(scope, target.session_scope_key)
                 transaction_target = (
-                    session
-                    if session is not None
-                    else get_sqlspec_scope_state(scope, f"{target.connection_key}_session")
+                    session if session is not None else get_sqlspec_scope_state(scope, target.connection_session_key)
                 )
                 exc_override: BaseException | None = None
                 try:
@@ -457,32 +445,52 @@ class ConnectionCleanupMiddleware:
                         elif target.commit_mode == "manual":
                             await _finalize_request_transaction(transaction_target, connection, commit=False)
                         else:
-                            commit_range = range(
-                                200, 400 if target.commit_mode == "autocommit_include_redirect" else 300
+                            await _finalize_request_transaction(
+                                transaction_target, connection, commit=target.should_commit(response_status)
                             )
-                            should_commit = (
-                                response_status is not None
-                                and (response_status in commit_range or response_status in target.extra_commit_statuses)
-                                and response_status not in target.extra_rollback_statuses
-                            )
-                            await _finalize_request_transaction(transaction_target, connection, commit=should_commit)
                 except BaseException as finalization_exc:
                     exc_override = finalization_exc
                     raise
                 finally:
                     try:
                         await _release_request_connection(
-                            scope, target.connection_key, session_scope_key, connection, exc_override=exc_override
+                            scope,
+                            target.connection_key,
+                            target.session_scope_key,
+                            connection,
+                            exc_override=exc_override,
+                            ctx_scope_key=target.ctx_scope_key,
+                            connection_session_key=target.connection_session_key,
+                            deferred_scope_key=target.deferred_scope_key,
+                            provider_owned_key=target.provider_owned_key,
+                            stream_deferred_key=target.stream_deferred_scope_key,
+                            tenant_key=target.tenant_payload_key,
                         )
                     finally:
-                        _pop_and_close_session(scope, deferred_scope_key)
-                        delete_sqlspec_scope_state(scope, stream_deferred_scope_key)
-                        delete_sqlspec_scope_state(scope, lock_scope_key)
+                        self._pop_and_close_session(scope, target.deferred_scope_key)
+                        delete_sqlspec_scope_state(scope, target.stream_deferred_scope_key)
+                        delete_sqlspec_scope_state(scope, target.lock_scope_key)
             except BaseException as exc:
-                primary_exc = _select_teardown_exception(primary_exc, exc)
+                primary_exc = self._select_teardown_exception(primary_exc, exc)
 
         if primary_exc is not None:
             raise primary_exc
+
+    @staticmethod
+    def _pop_and_close_session(scope: "Scope", key: str) -> None:
+        """Pop one deferred session from scope state and mark it closed when present."""
+        deferred: DeferredAsyncSession | None = get_sqlspec_scope_state(scope, key, pop=True)
+        if deferred is not None:
+            deferred._mark_closed()
+
+    @staticmethod
+    def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
+        """Select the primary teardown exception to re-raise after completing all targets."""
+        if current is None:
+            return candidate
+        if isinstance(current, Exception) and not isinstance(candidate, Exception):
+            return candidate
+        return current
 
 
 @dataclass
@@ -518,19 +526,81 @@ class PluginConfigState:
     before_send_handler: "BeforeMessageSendHookHandler | None" = field(default=None, init=False)
     lifespan_handler: "Callable[[Litestar], AbstractAsyncContextManager[None]] | None" = field(default=None, init=False)
     annotation: "type[DatabaseConfigProtocol[Any, Any, Any]] | None" = field(default=None, init=False)
-
-
-def _dependency_keys(state: PluginConfigState) -> tuple[str | None, ...]:
-    """Return every Litestar dependency key registered for one configuration."""
-    return (
-        state.connection_key,
-        state.pool_key,
-        state.session_key,
-        state.replica_connection_key,
-        state.replica_pool_key,
-        state.replica_session_key,
-        state.routing_session_key,
+    is_async: bool = field(default=False, init=False, repr=False, compare=False)
+    auto_begin_on_write: bool = field(default=False, init=False, repr=False, compare=False)
+    has_tenant_strategy: bool = field(default=False, init=False, repr=False, compare=False)
+    uses_request_routing: bool = field(default=False, init=False, repr=False, compare=False)
+    routing_header_bytes: bytes | None = field(default=None, init=False, repr=False, compare=False)
+    connection_ctx_key: str = field(default="", init=False, repr=False, compare=False)
+    connection_session_key: str = field(default="", init=False, repr=False, compare=False)
+    session_instance_key: str = field(default="", init=False, repr=False, compare=False)
+    deferred_session_key: str = field(default="", init=False, repr=False, compare=False)
+    tenant_payload_key: str = field(default="", init=False, repr=False, compare=False)
+    resolved_tenant_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_connection_lock_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_connection_ctx_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_connection_tenant_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_session_lock_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_session_ctx_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_session_tenant_key: str = field(default="", init=False, repr=False, compare=False)
+    replica_session_deferred_key: str = field(default="", init=False, repr=False, compare=False)
+    routing_session_lock_key: str | None = field(default=None, init=False, repr=False, compare=False)
+    routing_session_ctx_key: str | None = field(default=None, init=False, repr=False, compare=False)
+    routing_session_tenant_key: str | None = field(default=None, init=False, repr=False, compare=False)
+    routing_session_deferred_key: str | None = field(default=None, init=False, repr=False, compare=False)
+    tenant_receipt_keys: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
+    dependency_keys: tuple[str | None, ...] = field(default=(), init=False, repr=False, compare=False)
+    resource_cleanup_modes: tuple[tuple[str | None, CommitMode], ...] = field(
+        default=(), init=False, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        self.is_async = bool(getattr(self.config, "is_async", False))
+        self.auto_begin_on_write = should_auto_begin_on_write(self.config, self.commit_mode)
+        self.has_tenant_strategy = has_tenant_strategy(self.config)
+        self.uses_request_routing = uses_request_routing(self)
+        self.routing_header_bytes = (
+            self.routing_header.lower().encode("ascii") if self.routing_header is not None else None
+        )
+        self.connection_ctx_key = f"{self.connection_key}_ctx"
+        self.connection_session_key = f"{self.connection_key}_session"
+        self.session_instance_key = f"{self.session_key}_instance"
+        self.deferred_session_key = f"{self.session_key}_deferred"
+        self.tenant_payload_key = tenant_payload_key(self.connection_key)
+        self.resolved_tenant_key = f"_sqlspec_resolved_tenant_{id(self.config)}"
+        self.replica_connection_lock_key = f"{self.replica_connection_key}_lock"
+        self.replica_connection_ctx_key = f"{self.replica_connection_key}_ctx"
+        self.replica_connection_tenant_key = tenant_payload_key(self.replica_connection_key)
+        self.replica_session_lock_key = f"{self.replica_session_key}_lock"
+        self.replica_session_ctx_key = f"{self.replica_session_key}_ctx"
+        self.replica_session_tenant_key = tenant_payload_key(self.replica_session_key)
+        self.replica_session_deferred_key = f"{self.replica_session_key}_deferred"
+        if self.routing_session_key is not None:
+            self.routing_session_lock_key = f"{self.routing_session_key}_lock"
+            self.routing_session_ctx_key = f"{self.routing_session_key}_ctx"
+            self.routing_session_tenant_key = tenant_payload_key(self.routing_session_key)
+            self.routing_session_deferred_key = f"{self.routing_session_key}_deferred"
+        self.tenant_receipt_keys = tuple(
+            dict.fromkeys(
+                tenant_receipt_key(key)
+                for key in (self.session_key, self.connection_key, getattr(self.config, "bind_key", None))
+                if isinstance(key, str) and key
+            )
+        )
+        self.dependency_keys = (
+            self.connection_key,
+            self.pool_key,
+            self.session_key,
+            self.replica_connection_key,
+            self.replica_pool_key,
+            self.replica_session_key,
+            self.routing_session_key,
+        )
+        self.resource_cleanup_modes = (
+            (self.replica_connection_key, "manual"),
+            (self.replica_session_key, "manual"),
+            (self.routing_session_key, self.commit_mode),
+        )
 
 
 class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
@@ -616,10 +686,6 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
             config_count=len(self._plugin_configs),
             correlation_headers=len(self._correlation_headers),
         )
-
-    def _tenant_configs(self) -> "tuple[Any, ...]":
-        """Return the tenant-enabled configurations in registration order."""
-        return tuple(state.config for state in self._plugin_configs if has_tenant_strategy(state.config))
 
     @property
     def pagination_cursor_secret(self) -> str | bytes | None:
@@ -754,7 +820,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         new_middlewares: list[DefineMiddleware] = []
         tenant_targets = self._tenant_targets()
         if self._correlation_headers:
-            existing_correlation = _find_correlation_middleware(app_config.middleware)
+            existing_correlation = self._find_middleware(app_config.middleware, CorrelationMiddleware)
             if existing_correlation is not None:
                 headers_honored = self._correlation_headers == TRACE_CONTEXT_FALLBACK_HEADERS or (
                     isinstance(existing_correlation, DefineMiddleware)
@@ -780,14 +846,14 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
                 commit_mode=state.commit_mode,
                 bind_key=state.config.bind_key,
                 default_routing_mode=state.default_routing_mode,
-                enable_routing_middleware=_uses_request_routing(state),
-                routing_header_bytes=state.routing_header.lower().encode("ascii")
-                if state.routing_header is not None
-                else None,
+                enable_routing_middleware=state.uses_request_routing,
+                routing_header_bytes=state.routing_header_bytes,
                 primary_pin_cookie=state.primary_pin_cookie,
                 primary_pin_secret=state.primary_pin_secret,
                 extra_commit_statuses=frozenset(state.extra_commit_statuses or ()),
                 extra_rollback_statuses=frozenset(state.extra_rollback_statuses or ()),
+                is_async=state.is_async,
+                auto_begin_on_write=state.auto_begin_on_write,
             )
             for state in self._plugin_configs
         ) + tuple(
@@ -797,13 +863,15 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
                 commit_mode=mode,
                 extra_commit_statuses=frozenset(state.extra_commit_statuses or ()),
                 extra_rollback_statuses=frozenset(state.extra_rollback_statuses or ()),
+                is_async=state.is_async,
+                auto_begin_on_write=should_auto_begin_on_write(state.config, mode),
             )
             for state in self._plugin_configs
-            for key, mode in _resource_cleanup_modes(state)
+            for key, mode in state.resource_cleanup_modes
             if key is not None
         )
         if cleanup_targets:
-            existing_cleanup = _find_cleanup_middleware(app_config.middleware)
+            existing_cleanup = self._find_middleware(app_config.middleware, ConnectionCleanupMiddleware)
             if isinstance(existing_cleanup, DefineMiddleware):
                 prior_targets = tuple(existing_cleanup.kwargs.get("targets", ()))
                 seen_keys = {item.connection_key for item in prior_targets}
@@ -939,7 +1007,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if key is not None:
             state = self._registry_state(key) or self._dependency_state(key)
             return state.tenant_settings
-        tenant_states = [state for state in self._plugin_configs if has_tenant_strategy(state.config)]
+        tenant_states = [state for state in self._plugin_configs if state.has_tenant_strategy]
         if len(tenant_states) == 1:
             return tenant_states[0].tenant_settings
         if tenant_states:
@@ -981,7 +1049,16 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if resource_key is None or scope is None:
             msg = "A request scope and configured resource key are required"
             raise ImproperConfigurationError(msg)
-        return await _open_request_resource_async(selected.config, scope, resource_key, "session")
+        return await _open_request_resource_async(
+            selected.config,
+            scope,
+            resource_key,
+            "session",
+            lock_key=selected.replica_session_lock_key,
+            ctx_key=selected.replica_session_ctx_key,
+            tenant_key=selected.replica_session_tenant_key,
+            tenant_cache_key=selected.resolved_tenant_key,
+        )
 
     def get_db_replica_connection(self, request: Any, key: Any = None) -> Any:
         """Return the request's lazy replica connection view."""
@@ -1005,7 +1082,16 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if resource_key is None or scope is None:
             msg = "A request scope and configured resource key are required"
             raise ImproperConfigurationError(msg)
-        return await _open_request_resource_async(selected.config, scope, resource_key, "connection")
+        return await _open_request_resource_async(
+            selected.config,
+            scope,
+            resource_key,
+            "connection",
+            lock_key=selected.replica_connection_lock_key,
+            ctx_key=selected.replica_connection_ctx_key,
+            tenant_key=selected.replica_connection_tenant_key,
+            tenant_cache_key=selected.resolved_tenant_key,
+        )
 
     def get_db_routing_session(self, request: Any, key: Any = None) -> Any:
         """Return the request's lazy routing session view."""
@@ -1029,7 +1115,16 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if resource_key is None or scope is None:
             msg = "A request scope and configured resource key are required"
             raise ImproperConfigurationError(msg)
-        return await _open_request_resource_async(selected.config, scope, resource_key, "routing")
+        return await _open_request_resource_async(
+            selected.config,
+            scope,
+            resource_key,
+            "routing",
+            lock_key=selected.routing_session_lock_key,
+            ctx_key=selected.routing_session_ctx_key,
+            tenant_key=selected.routing_session_tenant_key,
+            tenant_cache_key=selected.resolved_tenant_key,
+        )
 
     @overload
     def provide_request_session(
@@ -1223,13 +1318,13 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
             A driver session instance for the specified database configuration.
         """
         plugin_state = self._get_plugin_state(cast("Any", key))
-        deferred_key = f"{plugin_state.session_key}_deferred"
+        deferred_key = plugin_state.deferred_session_key
         deferred = get_sqlspec_scope_state(scope, deferred_key)
         if deferred is not None:
             return cast("AsyncDriverAdapterBase", deferred)
         connection = get_sqlspec_scope_state(scope, plugin_state.connection_key)
         if connection is None:
-            if plugin_state.config.is_async:
+            if plugin_state.is_async:
                 deferred = self._create_deferred_session(plugin_state, state, scope)
                 set_sqlspec_scope_state(scope, deferred_key, deferred)
                 return cast("AsyncDriverAdapterBase", deferred)
@@ -1274,7 +1369,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
             A sync driver session instance for the specified database configuration.
         """
         plugin_state = self._get_plugin_state(cast("Any", key))
-        if plugin_state.config.is_async:
+        if plugin_state.is_async:
             return self.provide_db_session(plugin_state.session_key, state, scope)
         connection = self._ensure_connection_sync(plugin_state, state, scope)
         return cast("SyncDriverAdapterBase", self._get_or_create_db_session(plugin_state, connection, scope))
@@ -1361,7 +1456,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         plugin_state = self._get_plugin_state(cast("Any", key))
         connection = get_sqlspec_scope_state(scope, plugin_state.connection_key)
         if connection is None:
-            if plugin_state.config.is_async:
+            if plugin_state.is_async:
                 raise_async_connection_required("await plugin.provide_db_connection_async(key, state, scope)")
             self._raise_missing_connection(plugin_state.connection_key)
         return connection
@@ -1407,7 +1502,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
             A database connection instance for the specified database configuration.
         """
         plugin_state = self._get_plugin_state(cast("Any", key))
-        if plugin_state.config.is_async:
+        if plugin_state.is_async:
             return self.provide_db_connection(plugin_state.connection_key, state, scope)
         return self._ensure_connection_sync(plugin_state, state, scope)
 
@@ -1451,20 +1546,52 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         plugin_state = self._get_plugin_state(cast("Any", key))
         return await self._ensure_connection_async(plugin_state, state, scope)
 
+    @staticmethod
+    def _normalize_header_list(headers: Any) -> list[str]:
+        if headers is None:
+            return []
+        if isinstance(headers, str):
+            return [headers.lower()]
+        if isinstance(headers, Iterable):
+            normalized: list[str] = []
+            for header in headers:
+                if not isinstance(header, str):
+                    msg = "litestar correlation headers must be strings"
+                    raise ImproperConfigurationError(msg)
+                normalized.append(header.lower())
+            return normalized
+        msg = "litestar correlation_headers must be a string or iterable of strings"
+        raise ImproperConfigurationError(msg)
+
+    @staticmethod
+    def _build_correlation_headers(*, primary: str, configured: list[str], auto_trace_headers: bool) -> tuple[str, ...]:
+        header_order: list[str] = [primary.lower()]
+        header_order.extend(configured)
+        if auto_trace_headers:
+            header_order.extend(TRACE_CONTEXT_FALLBACK_HEADERS)
+        return tuple(dict.fromkeys(header.lower() for header in header_order if header))
+
+    @staticmethod
+    def _find_middleware(middleware: "Iterable[Middleware] | None", middleware_type: type[Any]) -> "Middleware | None":
+        """Return the first entry in the middleware stack that installs ``middleware_type``."""
+        for entry in middleware or ():
+            candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
+            if isinstance(candidate, type) and issubclass(candidate, middleware_type):
+                return entry
+        return None
+
+    def _tenant_configs(self) -> "tuple[Any, ...]":
+        """Return the tenant-enabled configurations in registration order."""
+        return tuple(state.config for state in self._plugin_configs if state.has_tenant_strategy)
+
     def _tenant_targets(self) -> "tuple[_TenantResolutionTarget, ...]":
         """Return the resolution inputs of every tenant-enabled configuration."""
         return tuple(
             _TenantResolutionTarget(
-                config=state.config,
-                settings=state.tenant_settings,
-                receipt_state_keys=tuple(
-                    tenant_receipt_key(key)
-                    for key in (state.session_key, state.connection_key, getattr(state.config, "bind_key", None))
-                    if isinstance(key, str) and key
-                ),
+                config=state.config, settings=state.tenant_settings, receipt_state_keys=state.tenant_receipt_keys
             )
             for state in self._plugin_configs
-            if has_tenant_strategy(state.config)
+            if state.has_tenant_strategy
         )
 
     def _read_request_parts(self, request: Any, key: Any = None) -> tuple[PluginConfigState, Any, Any]:
@@ -1483,23 +1610,34 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if scope is None:
             msg = "A request scope is required"
             raise ImproperConfigurationError(msg)
-        resource_key = (
-            selected.replica_session_key
-            if kind == "session"
-            else selected.replica_connection_key
-            if kind == "connection"
-            else selected.routing_session_key
-        )
+        if kind == "session":
+            resource_key: str | None = selected.replica_session_key
+            lock_key: str | None = selected.replica_session_lock_key
+            ctx_key: str | None = selected.replica_session_ctx_key
+            tenant_key: str | None = selected.replica_session_tenant_key
+            deferred_key: str | None = selected.replica_session_deferred_key
+        elif kind == "connection":
+            resource_key = selected.replica_connection_key
+            lock_key = selected.replica_connection_lock_key
+            ctx_key = selected.replica_connection_ctx_key
+            tenant_key = selected.replica_connection_tenant_key
+            deferred_key = None
+        else:
+            resource_key = selected.routing_session_key
+            lock_key = selected.routing_session_lock_key
+            ctx_key = selected.routing_session_ctx_key
+            tenant_key = selected.routing_session_tenant_key
+            deferred_key = selected.routing_session_deferred_key
         if resource_key is None:
             msg = "routing_session_key must be configured to use request routing sessions"
             raise ImproperConfigurationError(msg)
         current = get_sqlspec_scope_state(scope, resource_key)
         if current is not None:
             return current
-        if selected.config.is_async:
+        if selected.is_async:
             if kind == "connection":
                 raise_async_connection_required("await plugin.provide_db_replica_connection_async(key, state, scope)")
-            deferred_key = f"{resource_key}_deferred"
+            assert deferred_key is not None
             deferred = get_sqlspec_scope_state(scope, deferred_key)
             if deferred is None:
                 accessor = (
@@ -1509,14 +1647,31 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
                 )
                 deferred = DeferredAsyncSession(
                     selected.config,
-                    lambda: _open_request_resource_async(selected.config, scope, resource_key, kind),
+                    lambda: _open_request_resource_async(
+                        selected.config,
+                        scope,
+                        resource_key,
+                        kind,
+                        lock_key=lock_key,
+                        ctx_key=ctx_key,
+                        tenant_key=tenant_key,
+                        tenant_cache_key=selected.resolved_tenant_key,
+                    ),
                     lambda: get_sqlspec_scope_state(scope, resource_key),
                     accessor,
                     target_type=AsyncRoutingSession if kind == "routing" else None,
                 )
                 set_sqlspec_scope_state(scope, deferred_key, deferred)
             return deferred
-        return _open_request_resource_sync(selected.config, scope, resource_key, kind)
+        return _open_request_resource_sync(
+            selected.config,
+            scope,
+            resource_key,
+            kind,
+            ctx_key=ctx_key,
+            tenant_key=tenant_key,
+            tenant_cache_key=selected.resolved_tenant_key,
+        )
 
     def _extract_extension_settings(self, config: "AnyDatabaseConfig") -> "dict[str, Any]":
         """Extract Litestar settings from config.extension_config."""
@@ -1531,7 +1686,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
             pool_key = f"_{DEFAULT_POOL_KEY}_{id(config)}"
 
         correlation_header = str(litestar_config.get("correlation_header", DEFAULT_CORRELATION_HEADER)).lower()
-        configured_headers = _normalize_header_list(litestar_config.get("correlation_headers"))
+        configured_headers = self._normalize_header_list(litestar_config.get("correlation_headers"))
         auto_trace_headers = bool(litestar_config.get("auto_trace_headers", True))
 
         disable_di = litestar_config.get("disable_di", False)
@@ -1570,7 +1725,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
             "extra_rollback_statuses": litestar_config.get("extra_rollback_statuses"),
             "enable_correlation_middleware": litestar_config.get("enable_correlation_middleware", True),
             "correlation_header": correlation_header,
-            "correlation_headers": _build_correlation_headers(
+            "correlation_headers": self._build_correlation_headers(
                 primary=correlation_header, configured=configured_headers, auto_trace_headers=auto_trace_headers
             ),
             "disable_di": disable_di,
@@ -1621,7 +1776,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """Build the dependency providers and before-send handler for the plugin state."""
         connection_key = state.connection_key
         pool_key = state.pool_key
-        session_scope_key = f"{state.session_key}_instance"
+        session_scope_key = state.session_instance_key
         commit_mode = state.commit_mode
         config = state.config
 
@@ -1653,8 +1808,14 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if pool is None:
             self._raise_missing_connection(plugin_state.connection_key)
 
-        payload = _resolve_connection_tenant_sync(plugin_state.config, scope, plugin_state.connection_key)
-        payload_key = tenant_payload_key(plugin_state.connection_key)
+        payload = _resolve_connection_tenant_sync(
+            plugin_state.config,
+            scope,
+            plugin_state.connection_key,
+            cache_key=plugin_state.resolved_tenant_key,
+            payload_key=plugin_state.tenant_payload_key,
+        )
+        payload_key = plugin_state.tenant_payload_key
         set_sqlspec_scope_state(scope, payload_key, payload)
         try:
             with TenantContext.bind(payload):
@@ -1663,7 +1824,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         except BaseException:
             delete_sqlspec_scope_state(scope, payload_key)
             raise
-        set_sqlspec_scope_state(scope, f"{plugin_state.connection_key}_ctx", cm)
+        set_sqlspec_scope_state(scope, plugin_state.connection_ctx_key, cm)
         set_sqlspec_scope_state(scope, plugin_state.connection_key, connection)
         return connection
 
@@ -1677,15 +1838,21 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if pool is None:
             self._raise_missing_connection(plugin_state.connection_key)
 
-        payload = await _resolve_connection_tenant_async(plugin_state.config, scope, plugin_state.connection_key)
+        payload = await _resolve_connection_tenant_async(
+            plugin_state.config,
+            scope,
+            plugin_state.connection_key,
+            cache_key=plugin_state.resolved_tenant_key,
+            payload_key=plugin_state.tenant_payload_key,
+        )
         try:
             with TenantContext.bind(payload):
                 cm = cast("AbstractAsyncContextManager[Any]", plugin_state.config.provide_connection(pool))
                 connection = await cm.__aenter__()
         except BaseException:
-            delete_sqlspec_scope_state(scope, tenant_payload_key(plugin_state.connection_key))
+            delete_sqlspec_scope_state(scope, plugin_state.tenant_payload_key)
             raise
-        set_sqlspec_scope_state(scope, f"{plugin_state.connection_key}_ctx", cm)
+        set_sqlspec_scope_state(scope, plugin_state.connection_ctx_key, cm)
         set_sqlspec_scope_state(scope, plugin_state.connection_key, connection)
         return connection
 
@@ -1707,16 +1874,21 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         self, plugin_state: PluginConfigState, connection: Any, scope: "Scope"
     ) -> "tuple[SyncDriverAdapterBase | AsyncDriverAdapterBase, bool]":
         """Return the cached request session for this connection or build and cache a fresh one."""
-        session_scope_key = f"{plugin_state.session_key}_instance"
+        session_scope_key = plugin_state.session_instance_key
         session = get_sqlspec_scope_state(scope, session_scope_key)
         if session is not None and getattr(session, "connection", None) is connection:
-            set_sqlspec_scope_state(scope, f"{plugin_state.connection_key}_session", session)
+            set_sqlspec_scope_state(scope, plugin_state.connection_session_key, session)
             publish_request_session(plugin_state.config, session, manual=plugin_state.commit_mode == "manual")
             return cast("SyncDriverAdapterBase | AsyncDriverAdapterBase", session), False
 
-        session = build_db_session(plugin_state.config, connection, plugin_state.commit_mode)
+        session = build_db_session(
+            plugin_state.config,
+            connection,
+            plugin_state.commit_mode,
+            auto_begin_on_write=plugin_state.auto_begin_on_write,
+        )
         set_sqlspec_scope_state(scope, session_scope_key, session)
-        set_sqlspec_scope_state(scope, f"{plugin_state.connection_key}_session", session)
+        set_sqlspec_scope_state(scope, plugin_state.connection_session_key, session)
         publish_request_session(plugin_state.config, session, manual=plugin_state.commit_mode == "manual")
         return cast("SyncDriverAdapterBase | AsyncDriverAdapterBase", session), True
 
@@ -1786,7 +1958,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """
         if isinstance(name, str):
             for state in self._plugin_configs:
-                if name in _dependency_keys(state):
+                if name in state.dependency_keys:
                     if any(candidate.annotation is None for candidate in self._plugin_configs):
                         self._raise_plugin_not_registered()
                     return state
@@ -1800,7 +1972,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """Get plugin state for a configuration by Litestar dependency key, instance, or annotation."""
         if isinstance(key, str):
             for state in self._plugin_configs:
-                if key in _dependency_keys(state):
+                if key in state.dependency_keys:
                     return state
 
         matches: list[PluginConfigState] = []
@@ -1832,7 +2004,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """Validate that connection and pool keys are unique across configurations."""
         seen: set[str] = set()
         for state in self._plugin_configs:
-            for key in _dependency_keys(state):
+            for key in state.dependency_keys:
                 if key is None:
                     continue
                 if key in seen:
@@ -1925,23 +2097,6 @@ class SQLCommenterMiddleware:
             SQLCommenterContext.set(previous)
 
 
-@dataclass(frozen=True, slots=True)
-class _ConnectionCleanupTarget:
-    """Configuration descriptor for ASGI residual connection cleanup."""
-
-    connection_key: str
-    session_key: str
-    commit_mode: CommitMode
-    extra_commit_statuses: frozenset[int]
-    extra_rollback_statuses: frozenset[int]
-    bind_key: str | None = None
-    default_routing_mode: str = "auto"
-    enable_routing_middleware: bool = False
-    routing_header_bytes: bytes | None = None
-    primary_pin_cookie: str | None = None
-    primary_pin_secret: bytes | None = None
-
-
 class _OffsetPaginationSchemaPlugin(OpenAPISchemaPlugin):
     """OpenAPI schema plugin expanding OffsetPagination[T] into a concrete schema.
 
@@ -1977,6 +2132,63 @@ class _OffsetPaginationSchemaPlugin(OpenAPISchemaPlugin):
         )
 
 
+@dataclass(frozen=True)
+class _TenantResolutionTarget:
+    """Resolution inputs for one tenant-enabled configuration."""
+
+    config: Any
+    settings: TenantResolutionSettings
+    receipt_state_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ConnectionCleanupTarget:
+    """Configuration descriptor for ASGI residual connection cleanup."""
+
+    connection_key: str
+    session_key: str
+    commit_mode: CommitMode
+    extra_commit_statuses: frozenset[int]
+    extra_rollback_statuses: frozenset[int]
+    bind_key: str | None = None
+    default_routing_mode: str = "auto"
+    enable_routing_middleware: bool = False
+    routing_header_bytes: bytes | None = None
+    primary_pin_cookie: str | None = None
+    primary_pin_secret: bytes | None = None
+    is_async: bool = False
+    auto_begin_on_write: bool = False
+    ctx_scope_key: str = field(default="", init=False)
+    connection_session_key: str = field(default="", init=False)
+    session_scope_key: str = field(default="", init=False)
+    deferred_scope_key: str = field(default="", init=False)
+    stream_deferred_scope_key: str = field(default="", init=False)
+    lock_scope_key: str = field(default="", init=False)
+    provider_owned_key: str = field(default="", init=False)
+    tenant_payload_key: str = field(default="", init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ctx_scope_key", f"{self.connection_key}_ctx")
+        object.__setattr__(self, "connection_session_key", f"{self.connection_key}_session")
+        object.__setattr__(self, "session_scope_key", f"{self.session_key}_instance")
+        object.__setattr__(self, "deferred_scope_key", f"{self.session_key}_deferred")
+        object.__setattr__(self, "stream_deferred_scope_key", f"{self.connection_key}_stream_deferred")
+        object.__setattr__(self, "lock_scope_key", f"{self.connection_key}_lock")
+        object.__setattr__(self, "provider_owned_key", f"{self.connection_key}_provider_owned")
+        object.__setattr__(self, "tenant_payload_key", tenant_payload_key(self.connection_key))
+
+    def should_commit(self, status_code: int | None) -> bool:
+        """Return whether an HTTP status code should trigger transaction commit."""
+        if status_code is None:
+            return False
+        return should_commit_status(
+            status_code,
+            self.commit_mode,
+            cast("set[int] | None", self.extra_commit_statuses),
+            cast("set[int] | None", self.extra_rollback_statuses),
+        )
+
+
 class _NumpySignatureNamespace:
     """Proxy ``numpy`` module namespace that maps ``ndarray`` to SQLSpec's decoder-safe subclass."""
 
@@ -1988,72 +2200,6 @@ class _NumpySignatureNamespace:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._numpy, name)
-
-
-def _resource_cleanup_modes(state: PluginConfigState) -> tuple[tuple[str | None, CommitMode], ...]:
-    return (
-        (state.replica_connection_key, "manual"),
-        (state.replica_session_key, "manual"),
-        (state.routing_session_key, state.commit_mode),
-    )
-
-
-def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
-    """Select the primary teardown exception to re-raise after completing all targets."""
-    if current is None:
-        return candidate
-    if isinstance(current, Exception) and not isinstance(candidate, Exception):
-        return candidate
-    return current
-
-
-def _normalize_header_list(headers: Any) -> list[str]:
-    if headers is None:
-        return []
-    if isinstance(headers, str):
-        return [headers.lower()]
-    if isinstance(headers, Iterable):
-        normalized: list[str] = []
-        for header in headers:
-            if not isinstance(header, str):
-                msg = "litestar correlation headers must be strings"
-                raise ImproperConfigurationError(msg)
-            normalized.append(header.lower())
-        return normalized
-    msg = "litestar correlation_headers must be a string or iterable of strings"
-    raise ImproperConfigurationError(msg)
-
-
-def _build_correlation_headers(*, primary: str, configured: list[str], auto_trace_headers: bool) -> tuple[str, ...]:
-    header_order: list[str] = [primary.lower()]
-    header_order.extend(configured)
-    if auto_trace_headers:
-        header_order.extend(TRACE_CONTEXT_FALLBACK_HEADERS)
-    return tuple(dict.fromkeys(header.lower() for header in header_order if header))
-
-
-def _find_correlation_middleware(middleware: "Iterable[Middleware] | None") -> "Middleware | None":
-    """Return the first entry in the middleware stack that installs :class:`CorrelationMiddleware`.
-
-    Matches :class:`CorrelationMiddleware` or a subclass, either as a bare class or wrapped in
-    :class:`litestar.middleware.DefineMiddleware`. Factories such as :func:`functools.partial`,
-    middleware added after the plugin's ``on_app_init`` runs, and router, controller, or route
-    middleware are not detected.
-    """
-    for entry in middleware or ():
-        candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
-        if isinstance(candidate, type) and issubclass(candidate, CorrelationMiddleware):
-            return entry
-    return None
-
-
-def _find_cleanup_middleware(middleware: "Iterable[Middleware] | None") -> "Middleware | None":
-    """Return the first entry in the middleware stack that installs :class:`ConnectionCleanupMiddleware`."""
-    for entry in middleware or ():
-        candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
-        if isinstance(candidate, type) and issubclass(candidate, ConnectionCleanupMiddleware):
-            return entry
-    return None
 
 
 def _resolve_exception_handlers(request: "Request[Any, Any, Any]") -> "ExceptionHandlersMap":
@@ -2125,23 +2271,3 @@ def _build_litestar_type_decoders() -> "list[tuple[Callable[[Any], bool], Callab
     if uuid_utils_uuid is not None:
         decoders.append((lambda t: t is uuid_utils_uuid, lambda t, v: t(str(v))))
     return decoders
-
-
-def _pop_and_close_session(scope: "Scope", key: str) -> None:
-    """Pop one deferred session from scope state and mark it closed when present."""
-    deferred: DeferredAsyncSession | None = get_sqlspec_scope_state(scope, key, pop=True)
-    if deferred is not None:
-        deferred._mark_closed()
-
-
-def _uses_request_routing(state: PluginConfigState) -> bool:
-    return bool(
-        state.enable_routing_middleware
-        and (
-            getattr(state.config, "has_replicas", False)
-            or getattr(state.config, "supports_read_routing", False)
-            or state.routing_header is not None
-            or state.primary_pin_cookie is not None
-            or state.default_routing_mode != "auto"
-        )
-    )

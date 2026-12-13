@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from sqlspec.adapters.pg8000._typing import Pg8000DatabaseError
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import import_optional
-from sqlspec.utils.serializers import from_json, to_json
+from sqlspec.utils.serializers._json import from_json, to_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable

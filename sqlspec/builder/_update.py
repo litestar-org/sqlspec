@@ -4,12 +4,12 @@ Provides a fluent interface for building SQL UPDATE queries with
 parameter binding and validation.
 """
 
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, ClassVar, Self
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
 
-from sqlspec.builder._base import BuiltQuery, QueryBuilder
+from sqlspec.builder._base import QueryBuilder
 from sqlspec.builder._dml import (
     ReturningClauseMixin,
     UpdateFromClauseMixin,
@@ -18,14 +18,14 @@ from sqlspec.builder._dml import (
 )
 from sqlspec.builder._explain import ExplainMixin
 from sqlspec.builder._join import build_join_clause
-from sqlspec.builder._select import WhereClauseMixin
+from sqlspec.builder._parsing_utils import _parse_table_reference
+from sqlspec.builder._select import WhereClauseMixin, _build_where_shape_condition
 from sqlspec.exceptions import SQLBuilderError
 
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
     from sqlspec.builder._select import Select
-    from sqlspec.protocols import SQLBuilderProtocol
 
 __all__ = ("Update",)
 
@@ -46,16 +46,40 @@ class Update(
     """
 
     __slots__ = ()
-    _expression: exp.Expr | None
 
-    def __init__(self, table: str | None = None, **kwargs: Any) -> None:
+    _SUPPORTS_LAZY_SHAPE: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        table: str | None = None,
+        dialect: "DialectType | None" = None,
+        *,
+        schema: dict[str, dict[str, str]] | None = None,
+        enable_optimization: bool = True,
+        optimize_joins: bool = True,
+        optimize_predicates: bool = True,
+        simplify_expressions: bool = False,
+    ) -> None:
         """Initialize UPDATE with optional table.
 
         Args:
-            table: Target table name
-            **kwargs: Additional QueryBuilder arguments
+            table: Target table name.
+            dialect: Target SQL dialect.
+            schema: Optional schema mapping for optimization.
+            enable_optimization: Enable SQLGlot query optimization.
+            optimize_joins: Enable join optimization when optimization is enabled.
+            optimize_predicates: Enable predicate pushdown when optimization is enabled.
+            simplify_expressions: Enable expression simplification when optimization is enabled.
         """
-        self._init_query_builder(kwargs)
+        QueryBuilder.__init__(
+            self,
+            dialect=dialect,
+            schema=schema,
+            enable_optimization=enable_optimization,
+            optimize_joins=optimize_joins,
+            optimize_predicates=optimize_predicates,
+            simplify_expressions=simplify_expressions,
+        )
         self._initialize_expression()
 
         if table:
@@ -91,43 +115,66 @@ class Update(
             msg = "Cannot add JOIN clause before the UPDATE target table is set."
             raise SQLBuilderError(msg)
 
-        join_expr = build_join_clause(cast("SQLBuilderProtocol", self), table, on, alias, join_type)
+        join_expr = build_join_clause(self, table, on, alias, join_type)
         target_table.append("joins", join_expr)
 
         return self
 
-    def build(self, dialect: "DialectType" = None) -> "BuiltQuery":
-        """Build the UPDATE query with validation.
+    def _initialize_expression(self) -> None:
+        """Initialize lazy shape state for UPDATE without allocating an AST."""
+        self._raw_expr = None
+        self._shape_ops = [("update",)]
+        self._shape_valid = True
 
-        Args:
-            dialect: Optional dialect override for SQL generation.
-
-        Returns:
-            BuiltQuery: The built query with SQL and parameters.
-
-        Raises:
-            SQLBuilderError: If no table is set or expression is not an UPDATE.
-        """
-        return super().build(dialect=dialect)
+    def _materialize_expression(self) -> exp.Update:
+        """Materialize a SQLGlot Update AST from recorded shape operations."""
+        expr = exp.Update(this=None, expressions=[])
+        ops = self._shape_ops
+        if not ops:
+            return expr
+        for op in ops:
+            if len(op) == 1:
+                continue
+            op_name = op[0]
+            if op_name == "update_table":
+                expr.set("this", _parse_table_reference(op[1], op[2], self.dialect))
+            elif op_name == "update_set":
+                assignments: list[exp.Expr] = [
+                    exp.EQ(
+                        this=exp.Column(this=exp.Identifier(this=col, quoted=False)),
+                        expression=exp.Placeholder(this=param_name),
+                    )
+                    for col, param_name in op[1]
+                ]
+                existing = expr.args.get("expressions", [])
+                expr.set("expressions", existing + assignments)
+            else:
+                condition = _build_where_shape_condition(op)
+                if condition is not None:
+                    expr = expr.where(condition, copy=False)
+        return expr
 
     def _prepare_expression_for_build(self, dialect: "DialectType" = None, *, copy: bool = True) -> exp.Expr:
         """Validate that the UPDATE target table and SET clauses are set before building."""
-        if self._expression is None:
+        expr = self._materialize_for_build()
+        if expr is None:
             msg = "UPDATE expression not initialized."
             raise SQLBuilderError(msg)
 
-        if not isinstance(self._expression, exp.Update):
+        if not isinstance(expr, exp.Update):
             msg = "No UPDATE expression to build or expression is of the wrong type."
             raise SQLBuilderError(msg)
 
-        if self._expression.this is None:
+        if expr.this is None:
             msg = "No table specified for UPDATE statement."
             raise SQLBuilderError(msg)
 
-        if not self._expression.args.get("expressions"):
+        if not expr.args.get("expressions"):
             msg = "At least one SET clause must be specified for UPDATE statement."
             raise SQLBuilderError(msg)
 
+        if not self._with_ctes and expr is not self._raw_expr:
+            return expr
         return super()._prepare_expression_for_build(dialect=dialect, copy=copy)
 
     def _create_base_expression(self) -> exp.Update:

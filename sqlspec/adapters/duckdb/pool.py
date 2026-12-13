@@ -101,6 +101,7 @@ class DuckDBConnectionPool:
         "_installed_signatures",
         "_is_memory_db",
         "_lock",
+        "_max_idle_task_connections",
         "_on_connection_create",
         "_pool_id",
         "_profile_paths",
@@ -120,6 +121,7 @@ class DuckDBConnectionPool:
         on_connection_create: "Callable[[DuckDBConnection], DuckDBConnection | None] | None" = None,
         enable_statement_profiling: bool = False,
         reset_session_on_release: bool = False,
+        max_idle_task_connections: int = _MAX_IDLE_TASK_CONNECTIONS,
     ) -> None:
         """Initialize the thread-local connection manager.
 
@@ -133,7 +135,19 @@ class DuckDBConnectionPool:
             enable_statement_profiling: Whether to enable per-connection JSON statement profiling
             reset_session_on_release: Drop temporary objects and detach added databases when a connection is
                 released.
+            max_idle_task_connections: Maximum number of idle asyncio task connections retained for reuse.
+
+        Raises:
+            ImproperConfigurationError: If ``max_idle_task_connections`` is negative or not an integer.
         """
+        if (
+            isinstance(max_idle_task_connections, bool)
+            or not isinstance(max_idle_task_connections, int)
+            or max_idle_task_connections < 0
+        ):
+            msg = "max_idle_task_connections must be a non-negative integer"
+            raise ImproperConfigurationError(msg)
+        self._max_idle_task_connections = max_idle_task_connections
         self._connection_config = connection_config
         self._recycle = pool_recycle_seconds
         self._health_check_interval = health_check_interval
@@ -671,7 +685,7 @@ class DuckDBConnectionPool:
                 if (
                     state.get("generation") == self._generation
                     and connection in self._connection_registry
-                    and len(self._idle_task_holders) < _MAX_IDLE_TASK_CONNECTIONS
+                    and len(self._idle_task_holders) < self._max_idle_task_connections
                 ):
                     idle_state: dict[str, Any] = {
                         "connection": connection,

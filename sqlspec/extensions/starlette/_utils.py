@@ -4,8 +4,7 @@ from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
-from sqlspec.extensions.starlette._state import tenant_receipt_key
-from sqlspec.utils.adapters import resolve_adapter_name
+from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS, merge_tenant_payload, tenant_receipt_key
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
 
@@ -30,20 +29,7 @@ __all__ = (
 )
 
 _MISSING = object()
-_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = frozenset({
-    "adbc",
-    "arrow_odbc",
-    "asyncpg",
-    "cockroach_asyncpg",
-    "db2",
-    "duckdb",
-    "pg8000",
-    "psqlpy",
-    "pydrda",
-    "snowflake",
-    "sybase",
-    "teradata",
-})
+_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
 
 
 def get_state_value(state: Any, key: str, default: Any = _MISSING) -> Any:
@@ -112,35 +98,17 @@ def get_or_create_db_session(request: "Request", config_state: "SQLSpecConfigSta
     Returns:
         Database session (driver instance).
     """
-    deferred_key = deferred_session_key(config_state)
+    deferred_key = config_state.deferred_session_key
     deferred = get_state_value(request.state, deferred_key, None)
     if deferred is not None:
         return deferred
-    if config_state.config.is_async and not has_state_value(request.state, config_state.connection_key):
+    if config_state.is_async and not has_state_value(request.state, config_state.connection_key):
         from sqlspec.extensions.starlette.middleware import create_deferred_request_session
 
         deferred = create_deferred_request_session(request, config_state)
         set_state_value(request.state, deferred_key, deferred)
         return deferred
     return _get_connected_db_session(request, config_state)
-
-
-def _get_connected_db_session(request: "Request", config_state: "SQLSpecConfigState") -> Any:
-    """Get or create the driver session bound to the request connection.
-
-    Args:
-        request: Starlette request instance.
-        config_state: Configuration state for the database.
-
-    Returns:
-        Database session (driver instance).
-    """
-    session, created = _resolve_or_build_db_session(request, config_state)
-    if created:
-        runtime = session.observability
-        if not runtime.is_idle:
-            runtime.emit_session_start_sync(session)
-    return session
 
 
 async def get_or_create_db_session_async(request: "Request", config_state: "SQLSpecConfigState") -> Any:
@@ -163,7 +131,7 @@ async def get_or_create_db_session_async(request: "Request", config_state: "SQLS
 
 def deferred_session_key(config_state: "SQLSpecConfigState") -> str:
     """Return the request-state key caching a configuration's deferred session."""
-    return f"{config_state.session_key}_deferred"
+    return config_state.deferred_session_key
 
 
 def set_request_tenant(
@@ -188,7 +156,9 @@ def set_request_tenant(
     payload = tenant_id if isinstance(tenant_id, TenantContextPayload) else TenantContextPayload(tenant_id)
     if variables is not None:
         payload = TenantContextPayload(
-            payload.tenant_id, variables={**payload.variables, **variables}, is_bypass=payload.is_bypass
+            payload.tenant_id,
+            variables=merge_tenant_payload(dict(payload.variables), dict(variables)),
+            is_bypass=payload.is_bypass,
         )
     target_key = tenant_receipt_key(key)
     if isinstance(request_or_scope, MutableMapping):
@@ -229,9 +199,36 @@ def get_scope_tenant(scope: "Mapping[str, Any]", config_state: "SQLSpecConfigSta
     return None
 
 
+@deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
+def get_or_create_session(request: "Request", config_state: "SQLSpecConfigState") -> Any:
+    """Return the request's database session.
+
+    Deprecated alias of :func:`get_or_create_db_session`.
+    """
+    return get_or_create_db_session(request, config_state)
+
+
+def _get_connected_db_session(request: "Request", config_state: "SQLSpecConfigState") -> Any:
+    """Get or create the driver session bound to the request connection.
+
+    Args:
+        request: Starlette request instance.
+        config_state: Configuration state for the database.
+
+    Returns:
+        Database session (driver instance).
+    """
+    session, created = _resolve_or_build_db_session(request, config_state)
+    if created:
+        runtime = session.observability
+        if not runtime.is_idle:
+            runtime.emit_session_start_sync(session)
+    return session
+
+
 def _resolve_or_build_db_session(request: "Request", config_state: "SQLSpecConfigState") -> "tuple[Any, bool]":
     """Return the cached database session or build and cache a fresh one."""
-    session_instance_key = f"{config_state.session_key}_instance"
+    session_instance_key = config_state.session_instance_key
     existing_session = get_state_value(request.state, session_instance_key, None)
     if existing_session is not None:
         return existing_session, False
@@ -243,10 +240,7 @@ def _resolve_or_build_db_session(request: "Request", config_state: "SQLSpecConfi
             driver_features=config.driver_features,
         )
     )
-    if (
-        config_state.commit_mode in {"manual", "autocommit", "autocommit_include_redirect"}
-        and resolve_adapter_name(config) in _LAZY_BEGIN_ADAPTERS
-    ):
+    if config_state.auto_begin_on_write:
         session._auto_begin_on_write = True
     set_state_value(request.state, session_instance_key, session)
     return session, True
@@ -258,12 +252,3 @@ def _state_dict(state: Any) -> dict[str, Any]:
         return cast("dict[str, Any]", object.__getattribute__(state, "_state"))
     except AttributeError:
         return cast("dict[str, Any]", state.__dict__)
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
-def get_or_create_session(request: "Request", config_state: "SQLSpecConfigState") -> Any:
-    """Return the request's database session.
-
-    Deprecated alias of :func:`get_or_create_db_session`.
-    """
-    return get_or_create_db_session(request, config_state)

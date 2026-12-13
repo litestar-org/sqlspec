@@ -11,7 +11,7 @@ from sqlspec.adapters.pg8000.core import build_postgres_storage_params_sql, extr
 from sqlspec.core.config_runtime import is_postgres_extension_active, resolve_postgres_extension_state
 from sqlspec.core.statement import StatementConfig
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.utils.serializers import from_json, to_json
+from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 
 if TYPE_CHECKING:

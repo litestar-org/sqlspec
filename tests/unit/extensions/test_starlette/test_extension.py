@@ -551,9 +551,13 @@ def test_starlette_deferred_tenant_session_async_and_multi_config() -> None:
             self.statement_config = statement_config
             self.driver_features = driver_features or {}
             self.observability = SimpleNamespace(is_idle=True)
+            self._observability: Any = None
+            self._observability_generation: int = -1
 
         def attach_observability(self, observability: Any) -> None:
             self.observability = observability
+            self._observability = observability
+            self._observability_generation = getattr(observability, "hook_generation", -1)
 
         async def commit(self) -> None:
             await self.connection.commit()
@@ -1102,3 +1106,210 @@ def test_deferred_session_streams_close_with_request_outcome(
     with TestClient(dispatch_while_handling_error, raise_server_exceptions=False) as client:
         client.get(path)
     assert recorded == [expected_error]
+
+
+@pytest.mark.parametrize(
+    (
+        "route_path",
+        "expected_status",
+        "expected_locks",
+        "expected_async_stacks",
+        "expected_sync_stacks",
+        "expected_commits",
+        "expected_rollbacks",
+    ),
+    [
+        ("/health", 200, 0, 0, 0, 0, 0),
+        ("/db-ok", 200, 1, 1, 0, 1, 0),
+        ("/db-503", 503, 1, 1, 0, 0, 1),
+        ("/db-error", 500, 1, 1, 0, 0, 1),
+    ],
+)
+def test_starlette_lazy_lock_and_exit_stack_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+    route_path: str,
+    expected_status: int,
+    expected_locks: int,
+    expected_async_stacks: int,
+    expected_sync_stacks: int,
+    expected_commits: int,
+    expected_rollbacks: int,
+) -> None:
+    """Non-DB routes allocate zero locks/exit stacks while DB routes commit or roll back cleanly."""
+    from contextlib import AsyncExitStack, ExitStack
+
+    from sqlspec.extensions.starlette import middleware as middleware_mod
+
+    lock_count = 0
+    async_stack_count = 0
+    sync_stack_count = 0
+    aclose_count = 0
+    sync_close_count = 0
+    orig_lock = asyncio.Lock
+
+    def counting_lock() -> asyncio.Lock:
+        nonlocal lock_count
+        lock_count += 1
+        return orig_lock()
+
+    class CountingAsyncExitStack(AsyncExitStack):
+        def __init__(self) -> None:
+            nonlocal async_stack_count
+            async_stack_count += 1
+            super().__init__()
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            nonlocal aclose_count
+            aclose_count += 1
+            return bool(await super().__aexit__(exc_type, exc, tb))
+
+    class CountingExitStack(ExitStack):
+        def __init__(self) -> None:
+            nonlocal sync_stack_count
+            sync_stack_count += 1
+            super().__init__()
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool | None:
+            nonlocal sync_close_count
+            sync_close_count += 1
+            return super().__exit__(exc_type, exc, tb)
+
+    monkeypatch.setattr(asyncio, "Lock", counting_lock)
+    monkeypatch.setattr(middleware_mod, "AsyncExitStack", CountingAsyncExitStack)
+    monkeypatch.setattr(middleware_mod, "ExitStack", CountingExitStack)
+
+    commits = 0
+    rollbacks = 0
+    releases = 0
+
+    class TrackingConfig(AiosqliteConfig):
+        @asynccontextmanager
+        async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+            nonlocal commits, rollbacks, releases
+
+            async def commit() -> None:
+                nonlocal commits
+                commits += 1
+
+            async def rollback() -> None:
+                nonlocal rollbacks
+                rollbacks += 1
+
+            try:
+                yield SimpleNamespace(commit=commit, rollback=rollback)
+            finally:
+                releases += 1
+
+    config = TrackingConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={
+            "starlette": {
+                "commit_mode": "autocommit",
+                "enable_correlation_middleware": False,
+                "enable_sqlcommenter_middleware": False,
+            }
+        },
+    )
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    async def db_ok(request: Request) -> JSONResponse:
+        await plugin.get_connection_async(request)
+        return JSONResponse({"ok": True})
+
+    async def db_503(request: Request) -> JSONResponse:
+        await plugin.get_connection_async(request)
+        return JSONResponse({"unavailable": True}, status_code=503)
+
+    async def db_error(request: Request) -> JSONResponse:
+        await plugin.get_connection_async(request)
+        raise RuntimeError("boom")
+
+    app = Starlette(
+        routes=[
+            Route("/health", health),
+            Route("/db-ok", db_ok),
+            Route("/db-503", db_503),
+            Route("/db-error", db_error),
+        ]
+    )
+    plugin = SQLSpecPlugin(config, app)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        lock_count = 0
+        async_stack_count = 0
+        sync_stack_count = 0
+        aclose_count = 0
+        sync_close_count = 0
+        response = client.get(route_path)
+        assert response.status_code == expected_status
+
+    assert lock_count == expected_locks
+    assert async_stack_count == expected_async_stacks
+    assert sync_stack_count == expected_sync_stacks
+    assert aclose_count == expected_async_stacks
+    assert sync_close_count == expected_sync_stacks
+    assert commits == expected_commits
+    assert rollbacks == expected_rollbacks
+    assert releases == expected_async_stacks
+
+
+@pytest.mark.anyio
+async def test_starlette_concurrent_checkouts_and_requests_release_connections() -> None:
+    """Concurrent tasks in one request share one lazy lock and concurrent requests isolate and release connections."""
+    active_connections = 0
+    total_checkouts = 0
+    total_releases = 0
+
+    class ConcurrentConfig(AiosqliteConfig):
+        @asynccontextmanager
+        async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+            nonlocal active_connections, total_checkouts, total_releases
+            active_connections += 1
+            total_checkouts += 1
+
+            async def commit() -> None:
+                return None
+
+            async def rollback() -> None:
+                return None
+
+            try:
+                await asyncio.sleep(0)
+                yield SimpleNamespace(commit=commit, rollback=rollback)
+            finally:
+                active_connections -= 1
+                total_releases += 1
+
+    config = ConcurrentConfig(
+        connection_config={"database": ":memory:"}, extension_config={"starlette": {"commit_mode": "autocommit"}}
+    )
+    state = _make_state(config, "autocommit")
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        request = Request(scope, receive=receive, send=send)
+        c1, c2 = await asyncio.gather(
+            ensure_request_connection_async(request, state), ensure_request_connection_async(request, state)
+        )
+        assert c1 is c2
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    middleware = SQLSpecTransactionMiddleware(app, [state])
+
+    async def run_one() -> None:
+        async def receive() -> "Message":
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(_message: "Message") -> None:
+            return None
+
+        await middleware(
+            {"type": "http", "app": SimpleNamespace(state=SimpleNamespace(db_pool=object()))}, receive, send
+        )
+
+    await asyncio.gather(run_one(), run_one(), run_one())
+    assert total_checkouts == 3
+    assert total_releases == 3
+    assert active_connections == 0

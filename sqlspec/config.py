@@ -34,11 +34,21 @@ from typing_extensions import TypedDict
 
 from sqlspec.core import StatementCacheHolder, TypeCoercionCapabilities, resolve_statement_cache_size
 from sqlspec.core.config_runtime import (
+    AsyncTenantSessionContext,
+    DriverFeatureHookWrapper,
+    PrimaryReadAsyncContext,
+    PrimaryReadSyncContext,
+    ReadAsyncContext,
+    ReadSelectionReceipt,
+    ReadSyncContext,
+    SyncTenantSessionContext,
     build_default_statement_config,
     close_async_pool,
     close_sync_pool,
     create_async_pool,
     create_sync_pool,
+    get_reusable_primary_session,
+    resolve_replica_group,
     seed_runtime_driver_features,
 )
 from sqlspec.core.routing import ReplicaHealthBreaker, ReplicaSelector, ReplicaSpec, SelectionStrategy, build_selector
@@ -48,18 +58,15 @@ from sqlspec.exceptions import (
     MissingDependencyError,
     OperationalError,
     ReplicaUnavailableError,
-    RoutingContextError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.loader import SQLFileLoader
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 from sqlspec.migrations.utils import ExtensionMigrationMode, resolve_extension_migration_mode
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 from sqlspec.typing import ConnectionT, PoolT
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_pyarrow
-from sqlspec.utils.routing import RoutingContext, RoutingEntry
-from sqlspec.utils.tenant import TenantContext, TenantContextPayload
+from sqlspec.utils.tenant import TenantContextPayload
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Generator, MutableMapping
@@ -69,8 +76,10 @@ if TYPE_CHECKING:
     from sqlspec.core.tenant import TenantStrategy
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
     from sqlspec.driver._routing import AsyncDriverT, AsyncRoutingSession, SyncDriverT, SyncRoutingSession
+    from sqlspec.loader import SQLFileLoader
     from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
     from sqlspec.storage import StorageCapabilities
+    from sqlspec.utils.routing import RoutingEntry
     from sqlspec.utils.tenant import TenantExtractorValue
 
 
@@ -133,6 +142,12 @@ DRIVER_FEATURE_LIFECYCLE_HOOKS: dict[str, str | None] = {
     "on_session_start": "session",
     "on_session_end": "session",
 }
+
+_ReadSelectionReceipt = ReadSelectionReceipt
+_ReadSyncContext = ReadSyncContext
+_ReadAsyncContext = ReadAsyncContext
+_DriverFeatureHookWrapper = DriverFeatureHookWrapper
+_get_reusable_primary_session = get_reusable_primary_session
 
 
 class LifecycleConfig(TypedDict):
@@ -1648,21 +1663,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
     def _resolve_replica_group(
         self, replica_group: str | None
     ) -> "tuple[ReplicaGroup[Any] | None, RoutingEntry | None]":
-        entry = RoutingContext.get_entry(self.bind_key)
-        if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
-            return None, entry
-        effective_group = (
-            replica_group if replica_group is not None else entry.replica_group if entry is not None else None
-        )
-        if not self._replica_groups and effective_group is None:
-            return None, entry
-        group_key = effective_group if effective_group is not None else "default"
-        if group_key in self._replica_groups:
-            return self._replica_groups[group_key], entry
-        if effective_group is None and (entry is None or entry.mode != "replica"):
-            return None, entry
-        msg = f"Unknown replica group {group_key!r}; available groups: {sorted(self._replica_groups)}"
-        raise RoutingContextError(msg)
+        return resolve_replica_group(self.bind_key, self._replica_groups, replica_group)
 
     def _provide_read(
         self, session: bool, args: tuple[Any, ...], kwargs: dict[str, Any], replica_group: str | None
@@ -1694,21 +1695,15 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             )
         return _ReadSyncContext(self._primary_read_sync(cast("AbstractContextManager[Any]", context), receipt), receipt)
 
-    @contextmanager
     def _primary_read_sync(
         self, context: "AbstractContextManager[Any]", receipt: "_ReadSelectionReceipt"
-    ) -> "Generator[Any]":
-        with context as value:
-            receipt.config = self
-            yield value
+    ) -> PrimaryReadSyncContext:
+        return PrimaryReadSyncContext(self, context, receipt)
 
-    @asynccontextmanager
-    async def _primary_read_async(
+    def _primary_read_async(
         self, context: "AbstractAsyncContextManager[Any]", receipt: "_ReadSelectionReceipt"
-    ) -> "AsyncGenerator[Any]":
-        async with context as value:
-            receipt.config = self
-            yield value
+    ) -> PrimaryReadAsyncContext:
+        return PrimaryReadAsyncContext(self, context, receipt)
 
     def _create_replica_pools_sync(self) -> None:
         for group in self._replica_groups.values():
@@ -1936,8 +1931,9 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
 
     def _prepare_driver(self, driver: DriverT) -> DriverT:
         """Attach observability runtime to driver instances before returning them."""
-
-        driver.attach_observability(self.get_observability_runtime())
+        runtime = self.get_observability_runtime()
+        if driver._observability is not runtime or driver._observability_generation != runtime.hook_generation:
+            driver.attach_observability(runtime)
         if (
             driver.statement_config is self.statement_config
             and self.driver_features.get("_statement_cache_holder") is not driver._cache_holder
@@ -1965,6 +1961,8 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         with self._migration_lock:
             loader = self._migration_loader
             if loader is None:
+                from sqlspec.loader import SQLFileLoader
+
                 loader = SQLFileLoader(runtime=self.get_observability_runtime())
             migration_path = Path(self.migration_config.get("script_location", "migrations"))
             if migration_path.exists() and not loader.list_files():
@@ -2058,39 +2056,25 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             )
             raise ImproperConfigurationError(msg)
 
-    @contextmanager
     def _provide_sync_tenant_session(
         self, tenant: "str | UUID | TenantContextPayload", *args: Any, **kwargs: Any
-    ) -> "Generator[DriverT]":
+    ) -> SyncTenantSessionContext:
         """Keep an explicit tenant bound until the session finishes cleanup.
 
-        Yields:
-            The driver session with the explicit tenant active.
+        Returns:
+            A sync context manager yielding the driver session with the explicit tenant active.
         """
-        if self.driver_features.get("tenant_strategy") is None:
-            msg = "provide_session(tenant=...) requires a configured tenant_strategy"
-            raise ImproperConfigurationError(msg)
-        with TenantContext.scope(tenant):
-            context = cast("AbstractContextManager[DriverT]", self.provide_session(*args, **kwargs))
-            with context as session:
-                yield session
+        return SyncTenantSessionContext(self, tenant, args, kwargs)
 
-    @asynccontextmanager
-    async def _provide_async_tenant_session(
+    def _provide_async_tenant_session(
         self, tenant: "str | UUID | TenantContextPayload", *args: Any, **kwargs: Any
-    ) -> "AsyncGenerator[DriverT]":
+    ) -> AsyncTenantSessionContext:
         """Keep an explicit tenant bound through asynchronous session cleanup.
 
-        Yields:
-            The driver session with the explicit tenant active.
+        Returns:
+            An async context manager yielding the driver session with the explicit tenant active.
         """
-        if self.driver_features.get("tenant_strategy") is None:
-            msg = "provide_session(tenant=...) requires a configured tenant_strategy"
-            raise ImproperConfigurationError(msg)
-        with TenantContext.scope(tenant):
-            context = cast("AbstractAsyncContextManager[DriverT]", self.provide_session(*args, **kwargs))
-            async with context as session:
-                yield session
+        return AsyncTenantSessionContext(self, tenant, args, kwargs)
 
     def _init_config_state(
         self,
@@ -2919,41 +2903,6 @@ _BASE_REPLICA_SESSION_PROVIDERS: "frozenset[Any]" = frozenset({
 })
 
 
-class _ReadSelectionReceipt:
-    __slots__ = ("config",)
-
-    def __init__(self) -> None:
-        self.config: DatabaseConfigProtocol[Any, Any, Any] | None = None
-
-
-class _ReadSyncContext(Generic[ConfigT]):
-    __slots__ = ("_context", "_selection_receipt")
-
-    def __init__(self, context: "AbstractContextManager[Any]", receipt: _ReadSelectionReceipt) -> None:
-        self._context = context
-        self._selection_receipt = receipt
-
-    def __enter__(self) -> Any:
-        return self._context.__enter__()
-
-    def __exit__(self, *args: Any) -> Any:
-        return self._context.__exit__(*args)
-
-
-class _ReadAsyncContext(Generic[ConfigT]):
-    __slots__ = ("_context", "_selection_receipt")
-
-    def __init__(self, context: "AbstractAsyncContextManager[Any]", receipt: _ReadSelectionReceipt) -> None:
-        self._context = context
-        self._selection_receipt = receipt
-
-    async def __aenter__(self) -> Any:
-        return await self._context.__aenter__()
-
-    async def __aexit__(self, *args: Any) -> Any:
-        return await self._context.__aexit__(*args)
-
-
 class ReplicaGroup(Generic[ConfigT]):
     """Managed homogeneous replica pools with checkout-only failover."""
 
@@ -3286,24 +3235,6 @@ class ReplicaGroup(Generic[ConfigT]):
         raise ReplicaUnavailableError(msg) from last_error
 
 
-class _DriverFeatureHookWrapper:
-    __slots__ = ("_callback", "_context_key", "_expects_argument")
-
-    def __init__(self, callback: "Callable[..., Any]", context_key: "str | None", expects_argument: bool) -> None:
-        self._callback = callback
-        self._context_key = context_key
-        self._expects_argument = expects_argument
-
-    def __call__(self, context: "dict[str, Any]") -> None:
-        if not self._expects_argument:
-            self._callback()
-            return
-        if self._context_key is None:
-            self._callback(context)
-            return
-        self._callback(context.get(self._context_key))
-
-
 def _report_unknown_keys(
     mapping: "Mapping[str, Any]", valid_keys: "frozenset[str]", prefix: str, scope: str
 ) -> "list[str]":
@@ -3354,17 +3285,3 @@ def _report_template_keys(templates: Any) -> "list[str]":
             continue
         lines.extend(_report_unknown_keys(overrides, fragment_keys, f"{path}.", f"'{path}' "))
     return lines
-
-
-def _get_reusable_primary_session(
-    primary: "DatabaseConfigProtocol[Any, Any, Any]", *, session: bool, kwargs: Mapping[str, Any]
-) -> Any:
-    if (
-        not session
-        or kwargs.get("read_only_session")
-        or kwargs.get("follower_reads")
-        or primary.driver_features.get("read_only_session")
-        or primary.driver_features.get("enable_follower_reads")
-    ):
-        return None
-    return RoutingContext._current_reusable_primary_session(primary)

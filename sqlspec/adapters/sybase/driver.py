@@ -107,7 +107,9 @@ class SybaseStreamSource:
             else:
                 self._driver._run_with_exception_handler(handler, cursor.execute, sql, exec_params)
             self._driver._check_pending_exception(handler)
-            self.column_types = resolve_column_types(cursor.description or None)
+            self.column_types = resolve_column_types(
+                cursor.description or None, lowercase=self._driver._lowercase_columns
+            )
         except BaseException:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
@@ -131,8 +133,13 @@ class SybaseStreamSource:
             return []
         column_names = self._column_names
         if column_names is None:
-            column_names = resolve_column_names(cursor.description or None, self._driver._column_name_cache)
+            column_names = resolve_column_names(
+                cursor.description or None, self._driver._column_name_cache, lowercase=self._driver._lowercase_columns
+            )
             self._column_names = column_names
+        if self._driver._lowercase_columns and isinstance(rows[0], dict):
+            normalized_rows, _, _ = collect_rows(rows, None, None, lowercase=True)
+            return cast("list[dict[str, Any]]", normalized_rows)
         return rows_to_dicts(rows, column_names)
 
     def close(self, error: bool = False) -> None:
@@ -148,7 +155,13 @@ class SybaseStreamSource:
 class SybaseDriver(SyncDriverAdapterBase):
     """Sybase Adaptive Server Enterprise database driver using pymssql over FreeTDS TDS 5.0."""
 
-    __slots__ = ("_column_name_cache", "_data_dictionary", "_explicit_transaction", "_transaction_active")
+    __slots__ = (
+        "_column_name_cache",
+        "_data_dictionary",
+        "_explicit_transaction",
+        "_lowercase_columns",
+        "_transaction_active",
+    )
     dialect: "DialectType | None" = "sybase"
 
     def __init__(
@@ -164,9 +177,10 @@ class SybaseDriver(SyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: SybaseSyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[int, bool], tuple[Any, list[str]]] = {}
+        self._lowercase_columns = bool(self.driver_features.get("enable_lowercase_column_names", False))
         self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), SybaseDriver) else None
-        self._cache_hit_state = self._column_name_cache
+        self._cache_hit_state = (self._column_name_cache, self._lowercase_columns)
         self._transaction_active = False
         self._explicit_transaction = False
 
@@ -189,8 +203,10 @@ class SybaseDriver(SyncDriverAdapterBase):
         if statement.returns_rows():
             fetched_data = cursor.fetchall()
             description = cursor.description or None
-            rows, column_names, row_format = collect_rows(fetched_data, description, self._column_name_cache)
-            column_types = resolve_column_types(description)
+            rows, column_names, row_format = collect_rows(
+                fetched_data, description, self._column_name_cache, lowercase=self._lowercase_columns
+            )
+            column_types = resolve_column_types(description, lowercase=self._lowercase_columns)
             return self.create_execution_result(
                 cursor,
                 selected_data=rows,
@@ -477,7 +493,9 @@ class SybaseDriver(SyncDriverAdapterBase):
         )
 
     def collect_rows(self, cursor: "SybaseRawCursor", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
-        rows, column_names, _row_format = collect_rows(fetched, cursor.description or None, self._column_name_cache)
+        rows, column_names, _row_format = collect_rows(
+            fetched, cursor.description or None, self._column_name_cache, lowercase=self._lowercase_columns
+        )
         return rows, column_names, len(rows)
 
     def resolve_rowcount(self, cursor: "SybaseRawCursor") -> int:

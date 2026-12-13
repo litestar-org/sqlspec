@@ -79,6 +79,7 @@ DEFAULT_SYBASE_TDS_VERSION: Final[str] = "5.0"
 logger = get_logger("sqlspec.adapters.sybase")
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
+_IMPLICIT_UPPER_COLUMN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A(?!\d)(?:[A-Z0-9_]+)\Z")
 _SYBASE_CONSTRAINT_547: Final[int] = 547
 _SYBASE_READ_ONLY: Final[int] = 3906
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
@@ -305,6 +306,7 @@ def apply_driver_features(
     features: dict[str, Any] = dict(driver_features) if driver_features else {}
     json_serializer = features.setdefault("json_serializer", to_json)
     json_deserializer = features.setdefault("json_deserializer", from_json)
+    features.setdefault("enable_lowercase_column_names", False)
 
     if json_serializer is not None and (
         json_serializer is not to_json
@@ -363,25 +365,28 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
 
 def resolve_column_names(
-    description: "Sequence[Any] | None", column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None
+    description: "Sequence[Any] | None",
+    column_name_cache: "dict[tuple[int, bool], tuple[Any, list[str]]] | None" = None,
+    *,
+    lowercase: bool = False,
 ) -> "list[str]":
     """Resolve ordered column names from cursor metadata."""
     if not description:
         return []
     if column_name_cache is None:
-        return [desc[0] for desc in description]
-    cache_key = id(description)
+        return _normalize_column_names([desc[0] for desc in description], lowercase)
+    cache_key = (id(description), lowercase)
     cached = column_name_cache.get(cache_key)
     if cached is not None and cached[0] is description:
         return cached[1]
-    column_names = [desc[0] for desc in description]
+    column_names = _normalize_column_names([desc[0] for desc in description], lowercase)
     if len(column_name_cache) >= _COLUMN_CACHE_MAX_SIZE:
         column_name_cache.pop(next(iter(column_name_cache)))
     column_name_cache[cache_key] = (description, column_names)
     return column_names
 
 
-def resolve_column_types(description: "Sequence[Any] | None") -> "dict[str, str] | None":
+def resolve_column_types(description: "Sequence[Any] | None", *, lowercase: bool = False) -> "dict[str, str] | None":
     """Map Sybase ``pymssql`` ``cursor.description`` entries to neutral Arrow type tokens.
 
     ``pymssql`` exposes unhashable ``DBAPIType`` values (``1=STRING``,
@@ -396,10 +401,11 @@ def resolve_column_types(description: "Sequence[Any] | None") -> "dict[str, str]
     for col in description:
         if len(col) < _MIN_DESCRIPTION_LEN:
             continue
-        name = col[0]
+        raw_name = col[0]
         type_code = col[1]
-        if not name or type_code is None or isinstance(type_code, bool):
+        if not raw_name or type_code is None or isinstance(type_code, bool):
             continue
+        name = _normalize_column_name(raw_name, lowercase)
         if type_code == _TYPE_CODE_STRING:
             column_types[name] = "string"
         elif type_code == _TYPE_CODE_DATETIME:
@@ -414,14 +420,18 @@ def resolve_column_types(description: "Sequence[Any] | None") -> "dict[str, str]
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
-    column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[tuple[int, bool], tuple[Any, list[str]]] | None" = None,
+    *,
+    lowercase: bool = False,
 ) -> "tuple[list[Any], list[str], Literal['dict', 'tuple', 'record']]":
     """Collect Sybase pymssql rows, preserving dictionary or tuple row shape."""
-    column_names = resolve_column_names(description, column_name_cache)
+    column_names = resolve_column_names(description, column_name_cache, lowercase=lowercase)
     if not fetched_data:
         return [], column_names, "tuple"
     rows = fetched_data if isinstance(fetched_data, list) else list(fetched_data)
     if isinstance(rows[0], dict):
+        if lowercase:
+            rows = _normalize_dict_rows(rows)
         return rows, column_names, "dict"
     return rows, column_names, "tuple"
 
@@ -442,7 +452,7 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    column_name_cache: "dict[int, tuple[Any, list[str]]]",
+    state: "tuple[dict[Any, Any], bool] | dict[Any, Any]",
 ) -> "SQLResult | None":
     """Execute a cached statement on a Sybase pymssql connection and build its result.
 
@@ -452,7 +462,7 @@ def execute_cache_hit(
         params: Parameters the caller passed, already valid for the compiled SQL.
         cached: Cached compilation of ``sql``.
         statement_config: Statement configuration the result uses to rebuild its statement.
-        column_name_cache: Session-local cache of resolved column names.
+        state: Session-local column name cache and lowercase flag, or a bare cache mapping.
 
     Returns:
         The statement result, or ``None`` when the statement has no parameters or the compiled SQL
@@ -467,6 +477,11 @@ def execute_cache_hit(
     compiled_sql = cached.compiled_sql
     if has_literal_percent(compiled_sql, parameters, statement_config.parameter_validator):
         return None
+    if isinstance(state, tuple):
+        column_name_cache, lowercase = state
+    else:
+        column_name_cache = state
+        lowercase = False
     try:
         cursor = connection.cursor()
         try:
@@ -475,7 +490,9 @@ def execute_cache_hit(
                 return DMLResult(cached.operation_type, resolve_rowcount(cursor))
             fetched_data = cursor.fetchall()
             description = cursor.description or None
-            rows, column_names, _row_format = collect_rows(fetched_data, description, column_name_cache)
+            rows, column_names, _row_format = collect_rows(
+                fetched_data, description, column_name_cache, lowercase=lowercase
+            )
             result = SQLResult.create_cached_select(
                 sql,
                 statement_config,
@@ -487,7 +504,7 @@ def execute_cache_hit(
                 len(rows),
                 resolve_row_format(rows),
             )
-            column_types = resolve_column_types(description)
+            column_types = resolve_column_types(description, lowercase=lowercase)
             if column_types:
                 result.set_metadata("column_types", column_types)
             return result
@@ -499,32 +516,6 @@ def execute_cache_hit(
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
-
-
-def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
-    prefix = "_sqlspec_p"
-    while f"%({prefix}" in sql:
-        prefix = f"_{prefix}"
-    segments: list[str] = []
-    keys: list[str] = []
-    copied = 0
-    for index, info in enumerate(placeholders):
-        key = f"{prefix}{index}"
-        keys.append(key)
-        pos = info.position
-        segments.append(sql[copied:pos])
-        segments.append(f"%({key})s")
-        copied = pos + len(info.placeholder_text)
-    segments.append(sql[copied:])
-    return "".join(segments), tuple(keys)
-
-
-def _close_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
 
 
 def resolve_many_rowcount(cursor: Any, parameters: Any, *, fallback_count: "int | None" = None) -> int:
@@ -670,6 +661,74 @@ def parse_sybase_replica_endpoint(endpoint: str) -> dict[str, Any]:
     if parsed.path.strip("/"):
         config["database"] = unquote(parsed.path.strip("/"))
     return config
+
+
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
+    prefix = "_sqlspec_p"
+    while f"%({prefix}" in sql:
+        prefix = f"_{prefix}"
+    segments: list[str] = []
+    keys: list[str] = []
+    copied = 0
+    for index, info in enumerate(placeholders):
+        key = f"{prefix}{index}"
+        keys.append(key)
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(f"%({key})s")
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), tuple(keys)
+
+
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
+
+
+def _normalize_column_name(name: str, lowercase: bool) -> str:
+    """Fold a single implicit-uppercase ASCII column name to lowercase when enabled."""
+    if lowercase and name and _IMPLICIT_UPPER_COLUMN_PATTERN.fullmatch(name):
+        return name.lower()
+    return name
+
+
+def _normalize_column_names(column_names: "list[str]", lowercase: bool) -> "list[str]":
+    """Lowercase all-uppercase ASCII column names when ``lowercase`` is enabled.
+
+    Identifiers consisting solely of ASCII uppercase letters, digits, and
+    underscores (not starting with a digit) are folded to lowercase. Mixed-case,
+    leading-digit, and special-character identifiers are preserved unchanged.
+
+    Args:
+        column_names: Column names as reported by the cursor description.
+        lowercase: Whether to lowercase implicit-uppercase column names.
+
+    Returns:
+        Normalized column names in their original order.
+    """
+    if not lowercase:
+        return column_names
+    return [name.lower() if name and _IMPLICIT_UPPER_COLUMN_PATTERN.fullmatch(name) else name for name in column_names]
+
+
+def _normalize_dict_rows(rows: "list[Any]") -> "list[Any]":
+    """Remap implicit-uppercase ASCII keys to lowercase across dictionary rows."""
+    if not rows:
+        return rows
+    raw_keys = list(rows[0].keys())
+    str_keys = [key for key in raw_keys if isinstance(key, str)]
+    if len(str_keys) == len(raw_keys):
+        normalized_keys: list[Any] = list(_normalize_column_names(str_keys, True))
+    else:
+        normalized_keys = [_normalize_column_name(key, True) if isinstance(key, str) else key for key in raw_keys]
+    if normalized_keys == raw_keys:
+        return rows
+    key_map = dict(zip(raw_keys, normalized_keys, strict=True))
+    return [{key_map.get(key, key): value for key, value in row.items()} for row in rows]
 
 
 def _decimal_token(col: "Sequence[Any]") -> str:

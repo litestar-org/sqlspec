@@ -5,13 +5,36 @@ from typing import Any, cast
 
 import pytest
 
-from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, ReplicaGroup, SyncDatabaseConfig
+from sqlspec.config import (
+    AsyncDatabaseConfig,
+    NoPoolAsyncConfig,
+    NoPoolSyncConfig,
+    ReplicaGroup,
+    SyncDatabaseConfig,
+    _DriverFeatureHookWrapper,
+    _get_reusable_primary_session,
+    _ReadAsyncContext,
+    _ReadSelectionReceipt,
+    _ReadSyncContext,
+)
+from sqlspec.core.config_runtime import (
+    DriverFeatureHookWrapper,
+    PrimaryReadAsyncContext,
+    PrimaryReadSyncContext,
+    ReadAsyncContext,
+    ReadSelectionReceipt,
+    ReadSyncContext,
+    get_reusable_primary_session,
+    resolve_replica_group,
+)
 from sqlspec.exceptions import (
     DatabaseConnectionError,
     ImproperConfigurationError,
     OperationalError,
     ReplicaUnavailableError,
+    RoutingContextError,
 )
+from sqlspec.utils.routing import RoutingContext
 
 
 class SyncEndpoint(NoPoolSyncConfig[Any, Any]):
@@ -534,3 +557,64 @@ async def test_unreachable_replica_during_primary_create_pool_is_isolated_and_re
 
     assert unreachable.connection_instance is not None
     assert group.breaker.is_available(0) is True
+
+
+def test_config_read_context_aliases_resolve_to_compiled_runtime() -> None:
+    assert _ReadSelectionReceipt is ReadSelectionReceipt
+    assert _ReadSyncContext is ReadSyncContext
+    assert _ReadAsyncContext is ReadAsyncContext
+    assert _DriverFeatureHookWrapper is DriverFeatureHookWrapper
+    assert _get_reusable_primary_session is get_reusable_primary_session
+
+
+@pytest.mark.parametrize(("asynchronous", "fail_enter"), [(False, False), (False, True), (True, False), (True, True)])
+async def test_primary_read_context_populates_receipt_only_after_enter(asynchronous: bool, fail_enter: bool) -> None:
+    endpoint_cls: Any = AsyncEndpoint if asynchronous else SyncEndpoint
+    primary = endpoint_cls(connection_config={"dsn": "primary", "fail": fail_enter})
+    context: Any = primary.provide_replica_session()
+
+    if asynchronous:
+        assert isinstance(context, ReadAsyncContext)
+        assert isinstance(context._context, PrimaryReadAsyncContext)
+        assert context._selection_receipt.config is None
+        if fail_enter:
+            with pytest.raises(OSError, match="endpoint unavailable"):
+                async with context:
+                    pytest.fail("failing primary context must not yield")
+            assert context._selection_receipt.config is None
+        else:
+            async with context as session:
+                assert session == "primary"
+                assert context._selection_receipt.config is primary
+            assert primary.events[-1] == "exit"
+    else:
+        assert isinstance(context, ReadSyncContext)
+        assert isinstance(context._context, PrimaryReadSyncContext)
+        assert context._selection_receipt.config is None
+        if fail_enter:
+            with pytest.raises(OSError, match="endpoint unavailable"):
+                with context:
+                    pytest.fail("failing primary context must not yield")
+            assert context._selection_receipt.config is None
+        else:
+            with context as session:
+                assert session == "primary"
+                assert context._selection_receipt.config is primary
+            assert primary.events[-1] == "exit"
+
+
+@pytest.mark.parametrize("mode", ["primary_pin", "unknown_group"])
+def test_resolve_replica_group_compiled_helper_handles_pin_and_unknown_group(mode: str) -> None:
+    replica = SyncEndpoint(connection_config={"dsn": "replica"})
+    group = ReplicaGroup([replica], name="analytics")
+    groups = {"analytics": group}
+
+    if mode == "primary_pin":
+        with RoutingContext.primary("main"):
+            resolved_group, entry = resolve_replica_group("main", groups, None)
+        assert resolved_group is None
+        assert entry is not None
+        assert entry.mode == "primary"
+    else:
+        with pytest.raises(RoutingContextError, match="Unknown replica group 'missing'"):
+            resolve_replica_group("main", groups, "missing")

@@ -220,20 +220,71 @@ def test_non_utf8_bytes() -> None:
         pass
 
 
-def test_msgspec_fallback() -> None:
-    """Test that orjson fallback works when msgspec fails."""
-    data = {"special": float("inf")}
+def test_msgspec_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that stdlib fallback works directly when msgspec encode fails without using orjson."""
+    from sqlspec.utils.serializers import _json as json_module
 
-    try:
-        result = encode_json(data, as_bytes=True)
-        assert isinstance(result, bytes)
-    except (ValueError, TypeError):
-        pass
+    inf_result = encode_json({"special": float("inf")}, as_bytes=True)
+    assert isinstance(inf_result, bytes)
+
+    if not MSGSPEC_INSTALLED:
+        return
+
+    class FailingEncoder:
+        def encode(self, data: Any) -> bytes:
+            msg = "msgspec encode failure"
+            raise ValueError(msg)
+
+    def fail_orjson(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("OrjsonSerializer must not be used for MsgspecSerializer fallback")
+
+    monkeypatch.setattr(json_module, "OrjsonSerializer", fail_orjson)
+    serializer = MsgspecSerializer()
+    object.__setattr__(serializer, "_encoder", FailingEncoder())
+
+    result = serializer.encode({"greeting": "café 🚀"}, as_bytes=True)
+    assert isinstance(result, bytes)
+    assert "café".encode() in result
+    assert decode_json(result) == {"greeting": "café 🚀"}
+
+
+def test_default_serializer_selects_stdlib_when_msgspec_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default serializer uses StandardLibSerializer when msgspec is unavailable even with orjson installed."""
+    import sqlspec.typing as typing_module
+    import sqlspec.utils.serializers._json as json_module
+
+    monkeypatch.setattr(json_module, "_default_serializer", None)
+    monkeypatch.setattr(json_module, "MSGSPEC_INSTALLED", False)
+    monkeypatch.setattr(typing_module, "ORJSON_INSTALLED", True)
+
+    serializer = json_module.get_default_serializer()
+    assert isinstance(serializer, json_module.StandardLibSerializer)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_fragment"),
+    [({"greeting": "café"}, "café"), ({"rocket": "launch 🚀"}, "🚀"), ({"label": "日本語"}, "日本語")],
+)
+def test_stdlib_serializer_preserves_utf8(payload: dict[str, str], expected_fragment: str) -> None:
+    """StandardLibSerializer preserves UTF-8 output with ensure_ascii=False."""
+    from sqlspec.utils.serializers._json import StandardLibSerializer
+
+    serializer = StandardLibSerializer()
+    encoded_str = serializer.encode(payload, as_bytes=False)
+    assert isinstance(encoded_str, str)
+    assert expected_fragment in encoded_str
+    assert "\\u" not in encoded_str
+    assert serializer.decode(encoded_str) == payload
+
+    encoded_bytes = serializer.encode(payload, as_bytes=True)
+    assert isinstance(encoded_bytes, bytes)
+    assert expected_fragment.encode("utf-8") in encoded_bytes
+    assert serializer.decode(encoded_bytes) == payload
 
 
 @pytest.mark.skipif(not MSGSPEC_INSTALLED, reason="msgspec not installed")
 def test_msgspec_encode_fallback_logs_original_failure(caplog: pytest.LogCaptureFixture) -> None:
-    """Msgspec fallback logs the original encode exception."""
+    """Msgspec fallback logs the original encode exception and uses standard library json."""
 
     class FailingEncoder:
         def encode(self, data: Any) -> bytes:
@@ -257,6 +308,7 @@ def test_msgspec_encode_fallback_logs_original_failure(caplog: pytest.LogCapture
     assert len(fallback_records) == 1
     assert "ValueError" in fallback_records[0].getMessage()
     assert "msgspec encode failure" in fallback_records[0].getMessage()
+    assert "standard library json" in fallback_records[0].getMessage()
 
 
 def test_numpy_array_serialization_1d() -> None:

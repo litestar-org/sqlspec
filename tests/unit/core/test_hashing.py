@@ -5,6 +5,7 @@ Tests for SQL statement and expression hashing utilities used for cache key gene
 Covers all hashing functions with edge cases, performance considerations, and circular reference handling.
 """
 
+import hashlib
 import math
 from typing import Any
 from unittest.mock import Mock
@@ -12,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 from sqlglot import exp, parse_one
 
+import sqlspec.core.hashing as hashing_module
 from sqlspec.core import (
     SQL,
     ParameterStyle,
@@ -26,7 +28,13 @@ from sqlspec.core import (
     hash_parameters,
     hash_sql_statement,
 )
-from sqlspec.core.hashing import _hash_value
+from sqlspec.core._ordering import ordered
+from sqlspec.core.hashing import (
+    _build_fingerprint_bytes_writer,
+    _build_fingerprint_chunks,
+    _expression_cache_fingerprint,
+    _hash_value,
+)
 from tests.conftest import requires_patchable_internals
 
 
@@ -658,3 +666,259 @@ def test_expression_fingerprint_depends_on_sql_text(monkeypatch: pytest.MonkeyPa
     second = hash_optimized_expression(parse_one("SELECT 2"), dialect="postgres")
 
     assert first != second
+
+
+class _CustomNonExpressionExpr(exp.Expr):
+    def __init__(self, rendered: str) -> None:
+        self._rendered = rendered
+
+    def sql(self, *_args: Any, **_kwargs: Any) -> str:
+        return self._rendered
+
+
+def _build_parity_case(case: str) -> tuple[exp.Expr, tuple[str, ...], Any, Any, Any]:
+    if case == "simple":
+        return parse_one("SELECT 1"), (), None, None, None
+    if case == "complex_ordered_comments":
+        expr = parse_one(
+            "SELECT /* hint */ u.id, u.name FROM users u WHERE u.active = TRUE "
+            "ORDER BY u.a ASC NULLS FIRST, u.b DESC NULLS LAST"
+        )
+        return (
+            expr,
+            ("tenant_id", "user_id"),
+            "postgres",
+            {"users": {"id": "INT", "tags": ["a", "b"], "flags": {"read", "write"}}},
+            {"enable_optimization": True, "max_depth": 4, "hints": (("USE_INDEX", "t"),)},
+        )
+    if case == "primitives_and_containers":
+        expr = parse_one("SELECT a FROM t")
+        expr.args["bool_true"] = True
+        expr.args["bool_false"] = False
+        expr.args["int_pos"] = 42
+        expr.args["int_zero"] = 0
+        expr.args["int_neg"] = -7
+        expr.args["float_val"] = 3.5
+        expr.args["long_str"] = "x" * 200
+        expr.args["meta_dict"] = {"b": 2, "a": 1}
+        expr.args["many_items"] = tuple(range(70))
+        return expr, tuple(f"p{i}" for i in range(35)), "sqlite", {"t": {"a": "INT"}}, {"flag": True}
+    if case == "cyclic_ast":
+        expr = parse_one("SELECT 1")
+        expr.args["self_ref"] = expr
+        return expr, ("id",), "duckdb", None, {"opt": False}
+    if case == "custom_non_expression_expr":
+        custom = _CustomNonExpressionExpr("RAW_EXPR_1")
+        expr = parse_one("SELECT 1")
+        expr.args["first"] = custom
+        expr.args["second"] = custom
+        return expr, (), "mysql", None, None
+    msg = f"Unknown parity case: {case}"
+    raise ValueError(msg)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["simple", "complex_ordered_comments", "primitives_and_containers", "cyclic_ast", "custom_non_expression_expr"],
+)
+def test_expression_cache_fingerprint_bytes_writer_matches_chunks(case: str) -> None:
+    """Single-pass BytesWriter and pure-Python list[bytes] paths emit identical payloads and digests."""
+    expr, param_sig, dialect, schema, settings = _build_parity_case(case)
+
+    chunks_payload = _build_fingerprint_chunks(expr, param_sig, dialect, schema, settings)
+    expected = hashlib.blake2b(chunks_payload, digest_size=16).hexdigest()
+
+    if hashing_module._HAS_LIBRT_STRINGS:
+        bw_payload = _build_fingerprint_bytes_writer(expr, param_sig, dialect, schema, settings)
+        assert bw_payload == chunks_payload
+
+    digest = _expression_cache_fingerprint(
+        expr, parameter_signature=param_sig, dialect=dialect, schema=schema, settings=settings
+    )
+    assert digest == expected
+    assert len(digest) == 32
+
+
+@requires_patchable_internals
+def test_expression_cache_fingerprint_fallback_flag_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disabling librt falls back to list[bytes] and produces the exact same fingerprint."""
+    expr, param_sig, dialect, schema, settings = _build_parity_case("complex_ordered_comments")
+    default_digest = _expression_cache_fingerprint(
+        expr, parameter_signature=param_sig, dialect=dialect, schema=schema, settings=settings
+    )
+
+    monkeypatch.setattr(hashing_module, "_HAS_LIBRT_STRINGS", False)
+    fallback_digest = _expression_cache_fingerprint(
+        expr, parameter_signature=param_sig, dialect=dialect, schema=schema, settings=settings
+    )
+
+    assert fallback_digest == default_digest
+
+
+@requires_patchable_internals
+def test_expression_cache_fingerprint_runs_single_blake2b_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_expression_cache_fingerprint performs a single blake2b digest over streamed AST and metadata bytes."""
+    real_blake2b = hashlib.blake2b
+    calls = 0
+
+    def counting_blake2b(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(hashing_module.hashlib, "blake2b", counting_blake2b)
+    expr = parse_one("SELECT id FROM users WHERE active = TRUE ORDER BY id DESC")
+
+    digest = _expression_cache_fingerprint(
+        expr,
+        parameter_signature=("id",),
+        dialect="postgres",
+        schema={"users": {"id": "INT"}},
+        settings={"enable_optimization": True},
+    )
+
+    assert len(digest) == 32
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("bool_val", "int_val", "bool_token", "int_token"),
+    [(True, 1, b"BT", b"I1;"), (False, 0, b"BF", b"I0;")],
+    ids=["true-vs-one", "false-vs-zero"],
+)
+def test_expression_cache_fingerprint_distinguishes_bool_and_int(
+    bool_val: bool, int_val: int, bool_token: bytes, int_token: bytes
+) -> None:
+    """Exact bool and exact int values encode directly with distinct markers without repr()."""
+    expr_bool = parse_one("SELECT 1")
+    expr_bool.args["flag"] = bool_val
+    expr_int = parse_one("SELECT 1")
+    expr_int.args["flag"] = int_val
+
+    chunks_bool = _build_fingerprint_chunks(expr_bool, (), None, None, None)
+    chunks_int = _build_fingerprint_chunks(expr_int, (), None, None, None)
+
+    assert bool_token in chunks_bool
+    assert int_token in chunks_int
+    assert chunks_bool != chunks_int
+    assert _expression_cache_fingerprint(expr_bool) != _expression_cache_fingerprint(expr_int)
+
+    if hashing_module._HAS_LIBRT_STRINGS:
+        assert _build_fingerprint_bytes_writer(expr_bool, (), None, None, None) == chunks_bool
+        assert _build_fingerprint_bytes_writer(expr_int, (), None, None, None) == chunks_int
+
+
+def test_expression_cache_fingerprint_handles_cyclic_ast_graphs() -> None:
+    """Cyclic AST graphs terminate via ordinal back-references without RecursionError."""
+    self_loop_one = parse_one("SELECT 1")
+    self_loop_one.args["cycle"] = self_loop_one
+
+    self_loop_two = parse_one("SELECT 2")
+    self_loop_two.args["cycle"] = self_loop_two
+
+    node_a = parse_one("SELECT 1")
+    node_b = parse_one("SELECT 2")
+    node_a.args["next"] = node_b
+    node_b.args["prev"] = node_a
+
+    payload_one = _build_fingerprint_chunks(self_loop_one, (), None, None, None)
+    assert b"R0;" in payload_one
+
+    fp_one = _expression_cache_fingerprint(self_loop_one)
+    fp_two = _expression_cache_fingerprint(self_loop_two)
+    fp_mutual = _expression_cache_fingerprint(node_a)
+
+    assert len(fp_one) == 32
+    assert len(fp_two) == 32
+    assert len(fp_mutual) == 32
+    assert len({fp_one, fp_two, fp_mutual}) == 3
+
+
+@pytest.mark.parametrize(
+    ("overrides"),
+    [
+        {"parameter_signature": ()},
+        {"parameter_signature": ("id", "name")},
+        {"parameter_signature": ("idname",)},
+        {"dialect": None},
+        {"dialect": "mysql"},
+        {"schema": None},
+        {"schema": {}},
+        {"schema": {"users": {"id": "TEXT"}}},
+        {"settings": None},
+        {"settings": {"enable_optimization": False}},
+        {"settings": {"enable_optimization": 1}},
+    ],
+    ids=[
+        "empty-params",
+        "two-params",
+        "concat-param",
+        "default-dialect",
+        "mysql-dialect",
+        "none-schema",
+        "empty-schema",
+        "different-schema-type",
+        "none-settings",
+        "false-setting",
+        "int-setting",
+    ],
+)
+def test_expression_cache_fingerprint_varies_with_metadata(overrides: dict[str, Any]) -> None:
+    """Changing parameter_signature, dialect, schema, or settings alters the fingerprint."""
+    expr = parse_one("SELECT id FROM users WHERE id = :id")
+    baseline_kwargs: dict[str, Any] = {
+        "parameter_signature": ("id",),
+        "dialect": "postgres",
+        "schema": {"users": {"id": "INT"}},
+        "settings": {"enable_optimization": True},
+    }
+    variant_kwargs = {**baseline_kwargs, **overrides}
+
+    baseline = _expression_cache_fingerprint(expr, **baseline_kwargs)
+    variant = _expression_cache_fingerprint(expr, **variant_kwargs)
+
+    assert variant != baseline
+    if hashing_module._HAS_LIBRT_STRINGS:
+        assert _build_fingerprint_bytes_writer(
+            expr,
+            variant_kwargs["parameter_signature"],
+            variant_kwargs["dialect"],
+            variant_kwargs["schema"],
+            variant_kwargs["settings"],
+        ) == _build_fingerprint_chunks(
+            expr,
+            variant_kwargs["parameter_signature"],
+            variant_kwargs["dialect"],
+            variant_kwargs["schema"],
+            variant_kwargs["settings"],
+        )
+
+
+def test_expression_cache_fingerprint_separates_custom_non_expression_exprs() -> None:
+    """Non-Expression exp.Expr subclasses are digested via sql() and back-referenced when repeated."""
+    left = _CustomNonExpressionExpr("CUSTOM_A")
+    right = _CustomNonExpressionExpr("CUSTOM_B")
+
+    assert _expression_cache_fingerprint(left) != _expression_cache_fingerprint(right)
+    if hashing_module._HAS_LIBRT_STRINGS:
+        assert _build_fingerprint_bytes_writer(left, (), None, None, None) == _build_fingerprint_chunks(
+            left, (), None, None, None
+        )
+
+
+def test_expression_cache_fingerprint_preserves_ordered_null_markers() -> None:
+    """exp.Ordered default_nulls and explicit_nulls markers produce distinct keys and identical payloads."""
+    default_order = exp.select("a").from_("t").order_by(ordered(exp.column("a"), desc=False))
+    explicit_order = exp.select("a").from_("t").order_by(ordered(exp.column("a"), desc=False, nulls="first"))
+    plain_order = exp.select("a").from_("t").order_by(exp.Ordered(this=exp.column("a"), desc=False, nulls_first=True))
+
+    fp_default = _expression_cache_fingerprint(default_order)
+    fp_explicit = _expression_cache_fingerprint(explicit_order)
+    fp_plain = _expression_cache_fingerprint(plain_order)
+
+    assert len({fp_default, fp_explicit, fp_plain}) == 3
+    if hashing_module._HAS_LIBRT_STRINGS:
+        for expr in (default_order, explicit_order, plain_order):
+            assert _build_fingerprint_bytes_writer(expr, (), None, None, None) == _build_fingerprint_chunks(
+                expr, (), None, None, None
+            )

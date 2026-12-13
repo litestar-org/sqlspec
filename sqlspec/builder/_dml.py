@@ -10,7 +10,10 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 
 from sqlspec.builder._base import QueryBuilder
+from sqlspec.builder._column import Column, ColumnExpression, FunctionColumn
+from sqlspec.builder._expression_wrappers import ExpressionWrapper
 from sqlspec.builder._parsing_utils import (
+    _BARE_KEYWORDS,
     _SIMPLE_IDENTIFIER_RE,
     _normalize_dialect,
     _parse_table_reference,
@@ -18,7 +21,8 @@ from sqlspec.builder._parsing_utils import (
     resolve_value_expression,
     unwrap_expression_source,
 )
-from sqlspec.core.query_modifiers import is_valid_parameter_name, parse_column_for_condition
+from sqlspec.core.query_modifiers import parse_column_for_condition
+from sqlspec.core.statement import SQL
 from sqlspec.exceptions import SQLBuilderError, SQLSpecError, with_cause
 from sqlspec.protocols import SQLBuilderProtocol
 from sqlspec.utils.serializers._schema import schema_dump
@@ -27,8 +31,6 @@ from sqlspec.utils.type_guards import is_dict
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
-    from sqlspec.builder._column import Column
-    from sqlspec.builder._expression_wrappers import ExpressionWrapper
     from sqlspec.builder._select import Case
 
 __all__ = (
@@ -46,6 +48,15 @@ ARG_PAIR_COUNT = 2
 SINGLE_VALUE_COUNT = 1
 _RETURNING_WORD_PART = r"[A-Za-z0-9_$]*[A-Za-z_$][A-Za-z0-9_$]*"
 _RETURNING_WORD_RE: Final["re.Pattern[str]"] = re.compile(rf"{_RETURNING_WORD_PART}(?:\.{_RETURNING_WORD_PART}){{0,2}}")
+_SQL_VALUE_CARRIER_TYPES: Final[tuple[type[Any], ...]] = (
+    exp.Expr,
+    QueryBuilder,
+    SQL,
+    Column,
+    FunctionColumn,
+    ColumnExpression,
+    ExpressionWrapper,
+)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -61,6 +72,16 @@ class DeleteFromClauseMixin:
     def set_expression(self, expression: exp.Expr) -> None: ...
 
     def from_(self, table: str) -> Self:
+        builder = cast("QueryBuilder", self)
+        if (
+            builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("delete",)
+            and _is_bare_table_identifier(table)
+        ):
+            builder._shape_ops.append(("delete_from", table))
+            return self
         current_expr = self.get_expression()
         if current_expr is None:
             self.set_expression(exp.Delete())
@@ -159,7 +180,7 @@ class InsertValuesMixin:
             msg = "The target table must be set using .into() before adding values."
             raise SQLBuilderError(msg)
 
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
 
         positional_values = list(values)
         if len(positional_values) == SINGLE_VALUE_COUNT and is_dict(positional_values[0]) and not kwargs:
@@ -271,28 +292,8 @@ class InsertFromSelectMixin:
             msg = "The target table must be set using .into() before adding values."
             raise SQLBuilderError(msg)
 
-        if isinstance(self, QueryBuilder):
-            select_expr: exp.Expr | None = self._embed_subquery(select_builder, alias_hint="insert_src")
-        else:
-            raw_expr = select_builder.get_expression()
-            select_expr = raw_expr.copy() if isinstance(raw_expr, exp.Expr) else None
-            subquery_parameters = select_builder.parameters
-            if subquery_parameters:
-                builder_with_params = cast("SQLBuilderProtocol", self)
-                param_mapping: dict[str, str] = {}
-                existing_params = getattr(builder_with_params, "parameters", {})
-                for param_name, param_value in subquery_parameters.items():
-                    target_name = (
-                        builder_with_params.generate_unique_parameter_name(param_name)
-                        if (param_name in existing_params or not is_valid_parameter_name(param_name))
-                        and hasattr(builder_with_params, "generate_unique_parameter_name")
-                        else param_name
-                    )
-                    _, actual_name = builder_with_params.add_parameter(param_value, name=target_name)
-                    if actual_name != param_name:
-                        param_mapping[param_name] = actual_name
-                if param_mapping and select_expr is not None and hasattr(builder_with_params, "_update_placeholders"):
-                    select_expr = cast("Any", builder_with_params)._update_placeholders(select_expr, param_mapping)
+        builder = cast("QueryBuilder", self)
+        select_expr: exp.Expr | None = builder._embed_subquery(select_builder, alias_hint="insert_src")
 
         if select_expr is not None and isinstance(select_expr, (exp.Select, exp.SetOperation)):
             select_with = select_expr.args.get("with_")
@@ -325,6 +326,17 @@ class UpdateTableClauseMixin:
     def set_expression(self, expression: exp.Expr) -> None: ...
 
     def table(self, table_name: str, alias: str | None = None) -> Self:
+        builder = cast("QueryBuilder", self)
+        if (
+            builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("update",)
+            and _is_bare_table_identifier(table_name)
+            and (alias is None or _is_bare_alias_identifier(alias))
+        ):
+            builder._shape_ops.append(("update_table", table_name, alias))
+            return self
         current_expr = self.get_expression()
         if current_expr is None or not isinstance(current_expr, exp.Update):
             self.set_expression(exp.Update(this=None, expressions=[]))
@@ -346,6 +358,37 @@ class UpdateSetClauseMixin:
     def set(self, *args: Any, **kwargs: Any) -> Self:
         if not args and not kwargs:
             return self
+        builder = cast("QueryBuilder", self)
+        if (
+            builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("update",)
+        ):
+            if not args and kwargs:
+                if all(
+                    col.isascii() and col.isidentifier() and _is_scalar_update_value(val) for col, val in kwargs.items()
+                ):
+                    pairs = tuple((col, builder._bind_unique_parameter(val, col)) for col, val in kwargs.items())
+                    builder._shape_ops.append(("update_set", pairs))
+                    return self
+            elif len(args) == ARG_PAIR_COUNT and not kwargs:
+                col, val = args
+                if type(col) is str and col.isascii() and col.isidentifier() and _is_scalar_update_value(val):
+                    param_name = builder._bind_unique_parameter(val, col)
+                    builder._shape_ops.append(("update_set", ((col, param_name),)))
+                    return self
+            elif len(args) == SINGLE_VALUE_COUNT and (type(args[0]) is dict or isinstance(args[0], Mapping)):
+                all_values = dict(args[0], **kwargs) if kwargs else args[0]
+                if not all_values:
+                    return self
+                if all(
+                    type(col) is str and col.isascii() and col.isidentifier() and _is_scalar_update_value(val)
+                    for col, val in all_values.items()
+                ):
+                    pairs = tuple((col, builder._bind_unique_parameter(val, col)) for col, val in all_values.items())
+                    builder._shape_ops.append(("update_set", pairs))
+                    return self
         current_expr = self.get_expression()
         if current_expr is None:
             self.set_expression(exp.Update())
@@ -412,9 +455,9 @@ class UpdateSetClauseMixin:
         resolved = resolve_value_expression(val, self, column_name or "set_src")
         if resolved is not None:
             return resolved
-        sql_builder = cast("SQLBuilderProtocol", self)
-        placeholder, _ = sql_builder.create_placeholder(val, column_name)
-        return placeholder
+        sql_builder = cast("QueryBuilder", self)
+        param_name = sql_builder._bind_unique_parameter(val, column_name)
+        return exp.Placeholder(this=param_name)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -445,14 +488,14 @@ class UpdateFromClauseMixin:
             msg = "Cannot add FROM clause to non-UPDATE expression. Set the main table first."
             raise SQLBuilderError(msg)
 
+        builder = cast("QueryBuilder", self)
         table_expr: exp.Expr
-        unwrapped_source = unwrap_expression_source(table, builder=cast("SQLBuilderProtocol", self))
+        unwrapped_source = unwrap_expression_source(table, builder=builder)
         if isinstance(table, str):
-            table_expr = _parse_table_reference(table, alias, cast("QueryBuilder", self).dialect)
+            table_expr = _parse_table_reference(table, alias, builder.dialect)
         elif unwrapped_source is not None:
             source_copy = unwrapped_source.copy() if isinstance(table, exp.Expr) else unwrapped_source
-            if isinstance(self, QueryBuilder):
-                source_copy = self._merge_subquery_fragments(source_copy)
+            source_copy = builder._merge_subquery_fragments(source_copy)
             if isinstance(source_copy, (exp.Select, exp.SetOperation)):
                 table_expr = exp.Subquery(this=source_copy)
                 if alias:
@@ -490,7 +533,6 @@ class UpdateFromClauseMixin:
                 if hasattr(raw_expression, "copy")
                 else raw_expression
             )
-            base_builder = cast("QueryBuilder", self)
             builder_alias = getattr(table, "alias_name", None) or getattr(table, "alias", None)
             if not isinstance(builder_alias, str):
                 builder_alias = None
@@ -500,9 +542,9 @@ class UpdateFromClauseMixin:
 
             subquery_params = getattr(table, "parameters", {})
             if subquery_params and isinstance(subquery_params, dict):
-                param_mapping = base_builder._merge_cte_parameters(effective_alias, subquery_params)
+                param_mapping = builder._merge_cte_parameters(effective_alias, subquery_params)
                 if param_mapping:
-                    subquery_copy = base_builder._update_placeholders(subquery_copy, param_mapping)
+                    subquery_copy = builder._update_placeholders(subquery_copy, param_mapping)
 
             if isinstance(subquery_copy, exp.Values):
                 if alias:
@@ -546,7 +588,6 @@ class ReturningClauseMixin:
 
     __slots__ = ()
 
-    _expression: exp.Expr | None
     dialect: "DialectType | None"
 
     def returning(self, *columns: "str | exp.Expr | Column | ExpressionWrapper | Case") -> Self:
@@ -566,20 +607,24 @@ class ReturningClauseMixin:
             SQLBuilderError: If expression not initialized or not DML, if no column is given, if a
                 string is not exactly one projection, or if an argument cannot render as SQL.
         """
-        if self._expression is None:
+        builder = cast("QueryBuilder", self)
+        current_expr = builder.get_expression()
+        if current_expr is None:
             msg = "Cannot add RETURNING: expression not initialized."
             raise SQLBuilderError(msg)
-        if not isinstance(self._expression, (exp.Insert, exp.Update, exp.Delete)):
+        if not isinstance(current_expr, (exp.Insert, exp.Update, exp.Delete)):
             msg = "RETURNING only supported for INSERT, UPDATE, DELETE statements."
             raise SQLBuilderError(msg)
         if not columns:
             msg = "RETURNING requires at least one column or expression."
             raise SQLBuilderError(msg)
         returning_exprs = [
-            _parse_returning_column(col, self.dialect) if isinstance(col, str) else _resolve_returning_value(col, self)
+            _parse_returning_column(col, builder.dialect)
+            if isinstance(col, str)
+            else _resolve_returning_value(col, builder)
             for col in columns
         ]
-        self._expression.set("returning", exp.Returning(expressions=returning_exprs))
+        current_expr.set("returning", exp.Returning(expressions=returning_exprs))
         return self
 
 
@@ -637,3 +682,30 @@ def _resolve_returning_value(value: Any, builder: Any) -> exp.Expr:
         msg = f"Unsupported RETURNING value of type {type(value).__name__}."
         raise SQLBuilderError(msg)
     return resolved
+
+
+def _is_bare_table_identifier(value: Any) -> bool:
+    if type(value) is not str:
+        return False
+    if not value.isascii() or not value.isidentifier():
+        return False
+    lowered = value.lower()
+    return lowered not in _BARE_KEYWORDS and lowered != "as"
+
+
+def _is_bare_alias_identifier(value: Any) -> bool:
+    return type(value) is str and value.isascii() and value.isidentifier() and value.lower() != "as"
+
+
+def _is_scalar_update_value(value: Any) -> bool:
+    if (
+        value is None
+        or type(value) is str
+        or type(value) is int
+        or type(value) is float
+        or type(value) is bool
+        or type(value) is bytes
+        or type(value) is bytearray
+    ):
+        return True
+    return not isinstance(value, _SQL_VALUE_CARRIER_TYPES)

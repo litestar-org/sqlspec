@@ -9,17 +9,21 @@ Tests the 2-Phase Parameter Conversion System:
 - Performance and edge cases
 """
 
+import copy
 import json
 import math
+import pickle
 import re
 import warnings
-from collections import defaultdict
+from collections import UserDict, UserList, defaultdict
 from collections.abc import Callable, Sequence
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from importlib import import_module
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 import sqlglot
@@ -46,12 +50,19 @@ from sqlspec.core import (
     wrap_with_type,
 )
 from sqlspec.core.cache import get_default_cache
+from sqlspec.core.parameters import (
+    ParameterProcessingResult,
+    collect_null_parameter_ordinals,
+    looks_like_execute_many,
+    unescape_qmark_operator,
+    validate_parameter_alignment,
+)
 from sqlspec.core.parameters import _alignment as _alignment_module
 from sqlspec.core.parameters import _converter as _converter_module
 from sqlspec.core.parameters import _processor as _processor_module
 from sqlspec.core.parameters import _validator as _validator_module
-from sqlspec.core.parameters import unescape_qmark_operator, validate_parameter_alignment
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
+from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.serializers import from_json, to_json
 from tests.conftest import requires_patchable_internals
 
@@ -4015,3 +4026,581 @@ def test_processor_mru_last_entry_and_clear_cache() -> None:
     processor.clear_cache()
     assert processor._last_entry is None
     assert processor.cache_stats()["hits"] == 0
+
+
+def test_parameter_style_config_coercion_cache_replace_and_pickle_roundtrip() -> None:
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK, ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map={Decimal: str},
+        strict_named_parameters=False,
+    )
+    assert config._coercion_dispatcher is None
+    assert config._coercion_fallbacks is None
+
+    dispatcher = TypeDispatcher[Callable[[Any], Any]]()
+    fallbacks: tuple[tuple[type, Callable[[Any], Any]], ...] = ((Decimal, str),)
+    dispatcher.register_all(fallbacks)
+    config._coercion_fallbacks = fallbacks
+    config._coercion_dispatcher = dispatcher
+
+    replaced = config.replace(preserve_parameter_format=False)
+    assert replaced.preserve_parameter_format is False
+    assert replaced.type_coercion_map == {Decimal: str}
+    assert replaced._coercion_dispatcher is None
+    assert replaced._coercion_fallbacks is None
+    assert config._coercion_dispatcher is dispatcher
+    assert config._coercion_fallbacks is fallbacks
+
+    deep = copy.deepcopy(config)
+    restored = pickle.loads(pickle.dumps(config))
+    for clone in (deep, restored):
+        assert clone.default_parameter_style is config.default_parameter_style
+        assert clone.supported_parameter_styles == config.supported_parameter_styles
+        assert clone.supported_execution_parameter_styles == config.supported_execution_parameter_styles
+        assert clone.default_execution_parameter_style is config.default_execution_parameter_style
+        assert clone.type_coercion_map == config.type_coercion_map
+        assert clone.strict_named_parameters is config.strict_named_parameters
+        assert clone._coercion_dispatcher is None
+        assert clone._coercion_fallbacks is None
+
+
+@pytest.mark.parametrize("needs_coercion", [True, False])
+def test_parameter_processing_result_needs_coercion_and_pickle_roundtrip(needs_coercion: bool) -> None:
+    profile = ParameterProfile([ParameterInfo(None, ParameterStyle.QMARK, 7, 0, "?")])
+    default_result = ParameterProcessingResult("SELECT ?", (1,), profile)
+    assert default_result.needs_coercion is True
+
+    positional_result = ParameterProcessingResult("SELECT ?", (1,), profile, "SELECT ?", None, (), False, False)
+    assert positional_result.needs_coercion is True
+
+    result = ParameterProcessingResult(
+        sql="SELECT ?",
+        parameters=(1,),
+        parameter_profile=profile,
+        sqlglot_sql="SELECT ?",
+        parsed_expression=None,
+        input_named_parameters=(),
+        applied_wrap_types=True,
+        placeholder_only=False,
+        needs_coercion=needs_coercion,
+    )
+    deep = copy.deepcopy(result)
+    restored = pickle.loads(pickle.dumps(result))
+    for clone in (deep, restored):
+        assert clone.sql == result.sql
+        assert clone.parameters == result.parameters
+        assert clone.applied_wrap_types is True
+        assert clone.placeholder_only is False
+        assert clone.needs_coercion is needs_coercion
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_type", "semantic_name"),
+    [
+        ("test-token-placeholder", None, "token"),
+        (42, None, "count"),
+        (3.14, None, "ratio"),
+        (None, None, "nullable"),
+        ([1, 2], None, "items"),
+        (True, bool, "flag"),
+        (False, bool, None),
+        (Decimal("9.99"), Decimal, "amount"),
+        (datetime(2026, 1, 2, 3, 4, 5), datetime, "created_at"),
+        (date(2026, 1, 2), date, "birth_date"),
+        (time(3, 4, 5), time, "alarm_time"),
+        (b"payload", bytes, "raw_bytes"),
+    ],
+)
+def test_wrap_with_type_passthrough_and_wrapping_matrix(
+    value: Any, expected_type: type | None, semantic_name: str | None
+) -> None:
+    result = wrap_with_type(value, semantic_name)
+    if expected_type is None:
+        assert result is value
+    else:
+        assert isinstance(result, TypedParameter)
+        assert result.value == value
+        assert result.original_type is expected_type
+        assert result.semantic_name == semantic_name
+
+
+@pytest.mark.parametrize(
+    ("styles", "expected_positional_only"),
+    [
+        ((ParameterStyle.QMARK, ParameterStyle.NUMERIC), True),
+        ((ParameterStyle.POSITIONAL_COLON, ParameterStyle.POSITIONAL_PYFORMAT), True),
+        ((ParameterStyle.QMARK, ParameterStyle.NAMED_COLON), False),
+    ],
+)
+def test_parameter_profile_mixed_styles_positional_only(
+    styles: tuple[ParameterStyle, ParameterStyle], expected_positional_only: bool
+) -> None:
+    params = [ParameterInfo(None, styles[0], 0, 0, "?"), ParameterInfo("p1", styles[1], 5, 1, ":p1")]
+    profile = ParameterProfile(params)
+    assert profile.is_positional_only is expected_positional_only
+
+
+@pytest.mark.parametrize(
+    ("sql", "payload", "is_many", "error_pattern"),
+    [
+        ("SELECT ?, ?", [1, 2], False, None),
+        ("SELECT ?, ?", (1, 2), False, None),
+        ("SELECT ?, ?", UserList([1, 2]), False, None),
+        ("SELECT ?, ?", UserList([1]), False, "1 parameters provided but 2 placeholders detected"),
+        ("SELECT :a, :b", {"a": 1, "b": 2}, False, None),
+        ("SELECT :a, :b", UserDict({"a": 1, "b": 2}), False, None),
+        ("SELECT :a, :b", MappingProxyType({"a": 1, "b": 2}), False, None),
+        ("SELECT :a, :b", UserDict({"a": 1, "c": 2}), False, "expected identifiers"),
+        ("SELECT ?, ?", UserList([UserList([1, 2]), (3, 4)]), True, None),
+        ("SELECT :a, :b", UserList([UserDict({"a": 1, "b": 2}), MappingProxyType({"a": 3, "b": 4})]), True, None),
+        ("SELECT ?, ?", "not-a-sequence", True, "expected sequence of parameter sets for execute_many"),
+    ],
+)
+def test_validate_parameter_alignment_container_parity(
+    sql: str, payload: Any, is_many: bool, error_pattern: str | None
+) -> None:
+    validator = ParameterValidator()
+    profile = ParameterProfile(validator.extract_parameters(sql))
+    if error_pattern is None:
+        validate_parameter_alignment(profile, payload, is_many=is_many)
+    else:
+        with pytest.raises(SQLSpecError, match=error_pattern):
+            validate_parameter_alignment(profile, payload, is_many=is_many)
+
+
+@pytest.mark.parametrize(
+    ("sql", "payload", "expected_nulls"),
+    [
+        ("SELECT ?, ?, ?", [1, None, None], {1, 2}),
+        ("SELECT ?, ?, ?", (1, None, None), {1, 2}),
+        ("SELECT ?, ?, ?", UserList([1, None, None]), {1, 2}),
+        ("SELECT :a, :b, :c", {"a": 1, "b": None, "c": None}, {1, 2}),
+        ("SELECT :a, :b, :c", UserDict({"a": 1, "b": None, "c": None}), {1, 2}),
+        ("SELECT :a, :b, :c", MappingProxyType({"a": 1, "b": None, "c": None}), {1, 2}),
+        ("SELECT ?, ?", None, set()),
+        ("SELECT ?, ?", "text", set()),
+        ("SELECT ?, ?", b"bytes", set()),
+    ],
+)
+def test_collect_null_parameter_ordinals_container_parity(sql: str, payload: Any, expected_nulls: set[int]) -> None:
+    validator = ParameterValidator()
+    profile = ParameterProfile(validator.extract_parameters(sql))
+    assert collect_null_parameter_ordinals(payload, profile) == expected_nulls
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ([(1, 2), (3, 4)], True),
+        (([1, 2], [3, 4]), True),
+        ([{"a": 1}, {"a": 2}], True),
+        (UserList([UserList([1, 2]), UserDict({"a": 3})]), True),
+        ([UserDict({"a": 1}), MappingProxyType({"a": 2})], True),
+        ([(1, 2)], False),
+        (["ab", "cd"], False),
+        ("abcd", False),
+        ({"a": 1, "b": 2}, False),
+    ],
+)
+def test_looks_like_execute_many_container_parity(payload: Any, expected: bool) -> None:
+    assert looks_like_execute_many(payload) is expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "first_payload", "second_payload", "is_many", "expected_second"),
+    [
+        ("SELECT 1", None, None, False, None),
+        (
+            "SELECT ?, ?",
+            (1, "test-token-placeholder"),
+            (2, "next-token-placeholder"),
+            False,
+            (2, "next-token-placeholder"),
+        ),
+        (
+            "SELECT ?, ?",
+            [1, "test-token-placeholder"],
+            [3, "other-token-placeholder"],
+            False,
+            [3, "other-token-placeholder"],
+        ),
+        (
+            "SELECT :a, :b",
+            {"a": 1, "b": "test-token-placeholder"},
+            {"a": 4, "b": "next-token-placeholder"},
+            False,
+            (4, "next-token-placeholder"),
+        ),
+        (
+            "INSERT INTO t VALUES (?, ?)",
+            [(1, "test-token-placeholder"), (2, "second-token-placeholder")],
+            [(3, "third-token-placeholder"), (4, "fourth-token-placeholder")],
+            True,
+            [(3, "third-token-placeholder"), (4, "fourth-token-placeholder")],
+        ),
+        (
+            "INSERT INTO t VALUES (:a, :b)",
+            [{"a": 1, "b": "test-token-placeholder"}, {"a": 2, "b": "second-token-placeholder"}],
+            [{"a": 5, "b": "fifth-token-placeholder"}, {"a": 6, "b": "sixth-token-placeholder"}],
+            True,
+            [(5, "fifth-token-placeholder"), (6, "sixth-token-placeholder")],
+        ),
+    ],
+    ids=["none", "tuple", "list", "dict", "many-seq", "many-dict"],
+)
+def test_processor_atomic_mru_hits_without_fingerprint_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+    sql: str,
+    first_payload: Any,
+    second_payload: Any,
+    is_many: bool,
+    expected_second: Any,
+) -> None:
+    processor = ParameterProcessor()
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK, ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    fingerprint_calls = 0
+    original_fingerprint = _processor_module.structural_fingerprint
+
+    def counting_fingerprint(parameters: Any, many: bool = False) -> Any:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fingerprint(parameters, many)
+
+    monkeypatch.setattr(_processor_module, "structural_fingerprint", counting_fingerprint)
+
+    first = processor.process(sql, first_payload, config, is_many=is_many)
+    second = processor.process(sql, second_payload, config, is_many=is_many)
+    third = processor.process(sql, second_payload, config, is_many=is_many)
+
+    assert second.sql == first.sql
+    assert second.parameters == expected_second
+    assert third.parameters == expected_second
+    assert processor.cache_stats()["hits"] == 2
+    assert processor.cache_stats()["misses"] == 1
+    if not (_processor_module.__file__ or "").endswith((".so", ".pyd")):
+        assert fingerprint_calls == 1
+
+
+def test_processor_atomic_mru_invalidates_on_config_swap_and_style_change() -> None:
+    processor = ParameterProcessor()
+    qmark_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK, ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    numeric_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NUMERIC,
+        supported_parameter_styles={ParameterStyle.NUMERIC, ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.NUMERIC,
+        supported_execution_parameter_styles={ParameterStyle.NUMERIC},
+    )
+    equal_qmark_config = qmark_config.replace()
+
+    sql = "SELECT * FROM items WHERE id = :id AND token = :token"
+    payload = {"id": 1, "token": "test-token-placeholder"}
+
+    res_qmark = processor.process(sql, payload, qmark_config)
+    assert res_qmark.sql == "SELECT * FROM items WHERE id = ? AND token = ?"
+    assert res_qmark.parameters == (1, "test-token-placeholder")
+
+    res_equal = processor.process(sql, {"id": 2, "token": "other-token-placeholder"}, equal_qmark_config)
+    assert res_equal.sql == "SELECT * FROM items WHERE id = ? AND token = ?"
+    assert res_equal.parameters == (2, "other-token-placeholder")
+    assert processor.cache_stats()["hits"] == 1
+    assert processor.cache_stats()["misses"] == 1
+
+    res_numeric = processor.process(sql, payload, numeric_config)
+    assert res_numeric.sql == "SELECT * FROM items WHERE id = $1 AND token = $2"
+    assert res_numeric.parameters == (1, "test-token-placeholder")
+    assert processor.cache_stats()["misses"] == 2
+
+
+def test_processor_static_script_with_parameters_bypasses_cache_and_mru() -> None:
+    processor = ParameterProcessor()
+    qmark_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    static_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_parameter_styles={ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.STATIC,
+        needs_static_script_compilation=True,
+    )
+    processor.process("SELECT ?", (1,), qmark_config)
+    mru_before = processor._last_entry
+    assert mru_before is not None
+
+    static_result = processor.process("SELECT :v", {"v": "test-token-placeholder"}, static_config, dialect="postgres")
+    assert static_result.sql == "SELECT 'test-token-placeholder'"
+    assert static_result.parameters is None
+    assert processor._last_entry is mru_before
+    assert processor.cache_stats()["size"] == 1
+
+
+def test_processor_native_dict_lru_promotes_hits_below_capacity() -> None:
+    processor = ParameterProcessor(cache_max_size=3)
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    sql_a = "SELECT 1 WHERE a = ?"
+    sql_b = "SELECT 2 WHERE b = ?"
+    sql_c = "SELECT 3 WHERE c = ?"
+    sql_d = "SELECT 4 WHERE d = ?"
+
+    processor.process(sql_a, (1,), config)
+    processor.process(sql_b, (1,), config)
+    assert processor.cache_stats()["size"] == 2
+
+    processor.process(sql_a, (2,), config)
+    assert processor.cache_stats()["hits"] == 1
+    assert processor.cache_stats()["misses"] == 2
+
+    processor.process(sql_c, (1,), config)
+    processor.process(sql_d, (1,), config)
+    assert processor.cache_stats()["size"] == 3
+    assert processor.cache_stats()["misses"] == 4
+
+    processor.process(sql_a, (3,), config)
+    processor.process(sql_c, (3,), config)
+    processor.process(sql_d, (3,), config)
+    assert processor.cache_stats()["hits"] == 4
+    assert processor.cache_stats()["misses"] == 4
+
+    processor.process(sql_b, (3,), config)
+    assert processor.cache_stats()["misses"] == 5
+
+
+@pytest.mark.parametrize("arity", [1, 2, 3, 4, 5, 6, 7, 10])
+def test_dict_to_tuple_extraction_arities_single_and_execute_many(arity: int) -> None:
+    processor = ParameterProcessor()
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_parameter_styles={ParameterStyle.NAMED_COLON, ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        strict_named_parameters=True,
+    )
+    keys = [f"k{idx}" for idx in range(arity)]
+    placeholders = ", ".join(f":{key}" for key in keys)
+    sql = f"INSERT INTO items VALUES ({placeholders})"
+
+    single_row = {key: (None if idx == 0 else f"val-{idx}") for idx, key in enumerate(keys)}
+    expected_single = tuple(single_row[key] for key in keys)
+    cold_single = processor.process(sql, single_row, config)
+    warm_single = processor.process(sql, single_row, config)
+    assert cold_single.parameters == expected_single
+    assert warm_single.parameters == expected_single
+
+    many_rows = [
+        {
+            key: (None if row_idx > 0 and (row_idx + col_idx) % 5 == 0 else row_idx * 100 + col_idx)
+            for col_idx, key in enumerate(keys)
+        }
+        for row_idx in range(100)
+    ]
+    expected_many = [tuple(row[key] for key in keys) for row in many_rows]
+    cold_many = processor.process(sql, many_rows, config, is_many=True)
+    warm_many = processor.process(sql, many_rows, config, is_many=True)
+    assert cold_many.parameters == expected_many
+    assert warm_many.parameters == expected_many
+
+    missing_row = {key: idx for idx, key in enumerate(keys[:-1])} if arity > 1 else {"other_key": 0}
+    bad_batch = [many_rows[0], missing_row]
+    with pytest.raises(SQLSpecError, match="Missing required parameters"):
+        processor.process(sql, bad_batch, config, is_many=True)
+
+    fresh_processor = ParameterProcessor()
+    with pytest.raises(SQLSpecError, match="Missing named parameter"):
+        fresh_processor.process(sql, bad_batch, config, is_many=True)
+
+
+def test_converter_execute_many_hoisted_sequence_plans_and_list_format() -> None:
+    converter = ParameterConverter()
+    named_sql, named_params = converter.convert_placeholder_style(
+        "SELECT ?, ?", [(1, "a"), (2, "b"), (3, "c")], ParameterStyle.NAMED_COLON, is_many=True
+    )
+    assert named_sql == "SELECT :param_0, :param_1"
+    assert named_params == [
+        {"param_0": 1, "param_1": "a"},
+        {"param_0": 2, "param_1": "b"},
+        {"param_0": 3, "param_1": "c"},
+    ]
+
+    pos_sql, pos_params = converter.convert_placeholder_style(
+        "SELECT $2, $1, $2", [(10, 20), (30, 40)], ParameterStyle.QMARK, is_many=True
+    )
+    assert pos_sql == "SELECT ?, ?, ?"
+    assert pos_params == [(20, 10, 20), (40, 30, 40)]
+
+    info = converter.validator.extract_parameters("SELECT :a, :b")
+    as_lists = converter._convert_parameter_format(
+        [{"a": 1, "b": 2}, {"a": 3, "b": 4}], info, ParameterStyle.QMARK, preserve_parameter_format=False, is_many=True
+    )
+    assert as_lists == [[1, 2], [3, 4]]
+
+
+def test_fused_wrap_and_coerce_parity_and_typed_parameter_handler() -> None:
+    uid = UUID("12345678-1234-5678-1234-567812345678")
+    naive_dt = datetime(2026, 6, 1, 12, 30, 0)
+    aware_dt = datetime(2026, 6, 1, 12, 30, 0, tzinfo=UTC)
+
+    def normalize_dt(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value
+
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map={UUID: str, datetime: normalize_dt, bool: lambda value: 1 if value else 0},
+    )
+    processor = ParameterProcessor()
+    sql = "SELECT ?, ?, ?"
+
+    cold = processor.process(sql, [uid, aware_dt, True], config, wrap_types=True)
+    assert cold.parameters == [str(uid), aware_dt, 1]
+    assert cold.applied_wrap_types is True
+    assert cold.needs_coercion is True
+
+    warm = processor.process(sql, [uid, naive_dt, False], config, wrap_types=True)
+    assert warm.parameters == [str(uid), aware_dt, 0]
+    assert processor.cache_stats()["hits"] == 1
+
+    seen_typed: list[tuple[type, Any]] = []
+
+    def handle_typed_param(tp: TypedParameter) -> str:
+        seen_typed.append((tp.original_type, tp.value))
+        return f"typed:{tp.original_type.__name__}:{tp.value}"
+
+    tp_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map={TypedParameter: handle_typed_param},
+    )
+    tp_processor = ParameterProcessor()
+    tp_cold = tp_processor.process("SELECT ?, ?", [True, "test-token-placeholder"], tp_config, wrap_types=True)
+    tp_warm = tp_processor.process("SELECT ?, ?", [False, "next-token-placeholder"], tp_config, wrap_types=True)
+    assert tp_cold.parameters == ["typed:bool:True", "test-token-placeholder"]
+    assert tp_warm.parameters == ["typed:bool:False", "next-token-placeholder"]
+    assert seen_typed == [(bool, True), (bool, False)]
+
+
+def test_needs_coercion_shortcut_and_in_place_coercion_map_mutation() -> None:
+    uid = UUID("12345678-1234-5678-1234-567812345678")
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map={UUID: str},
+    )
+    processor = ParameterProcessor()
+    sql = "SELECT ?, ?"
+
+    null_res = processor.process(sql, (None, 1), config, wrap_types=True)
+    assert null_res.parameters == [None, 1]
+    assert null_res.needs_coercion is False
+
+    uid_res = processor.process(sql, (uid, 2), config, wrap_types=True)
+    assert uid_res.parameters == [str(uid), 2]
+    assert uid_res.needs_coercion is True
+
+    plain_list = [10, "test-token-placeholder"]
+    plain_res = processor.process(sql, plain_list, config, wrap_types=True)
+    assert plain_res.needs_coercion is False
+    assert plain_res.parameters is plain_list
+
+    plain_warm = processor.process(sql, [11, "next-token-placeholder"], config, wrap_types=True)
+    assert plain_warm.parameters == [11, "next-token-placeholder"]
+    assert plain_warm.needs_coercion is False
+
+    config.type_coercion_map[int] = lambda v: v * 2
+    mutated_res = processor.process(sql, [10, "test-token-placeholder"], config, wrap_types=True)
+    assert mutated_res.parameters == [20, "test-token-placeholder"]
+
+    config.type_coercion_map[int] = lambda v: v + 5
+    mutated_again = processor.process(sql, [10, "test-token-placeholder"], config, wrap_types=True)
+    assert mutated_again.parameters == [15, "test-token-placeholder"]
+
+    many_first = processor.process(
+        "INSERT INTO t VALUES (?)", [(1,), (2,)], config.replace(type_coercion_map={Decimal: str}), is_many=True
+    )
+    assert many_first.needs_coercion is True
+    many_hetero = processor.process(
+        "INSERT INTO t VALUES (?)",
+        [(3,), (Decimal("4.50"),)],
+        config.replace(type_coercion_map={Decimal: str}),
+        is_many=True,
+    )
+    assert many_hetero.parameters == [(3,), ("4.50",)]
+
+
+@pytest.mark.parametrize(
+    "target_style",
+    [
+        ParameterStyle.QMARK,
+        ParameterStyle.NUMERIC,
+        ParameterStyle.POSITIONAL_COLON,
+        ParameterStyle.POSITIONAL_PYFORMAT,
+        ParameterStyle.NAMED_COLON,
+        ParameterStyle.NAMED_AT,
+        ParameterStyle.NAMED_DOLLAR,
+        ParameterStyle.NAMED_PYFORMAT,
+    ],
+)
+@pytest.mark.parametrize("collect_metadata", [False, True])
+def test_render_conversion_string_writer_and_fallback_parity(
+    monkeypatch: pytest.MonkeyPatch, target_style: ParameterStyle, collect_metadata: bool
+) -> None:
+    converter = ParameterConverter()
+    sql = (
+        "SELECT * FROM users WHERE tenant_id = :tenant AND token = :token AND active = :active AND tenant_dup = :tenant"
+    )
+    param_info = converter.validator.extract_parameters(sql)
+    has_librt = _converter_module._HAS_LIBRT_STRINGS
+
+    def _info_tuples(infos: "list[ParameterInfo]") -> "list[tuple[str | None, ParameterStyle, int, int, str]]":
+        return [(info.name, info.style, info.position, info.ordinal, info.placeholder_text) for info in infos]
+
+    fallback_sql, fallback_info = converter._render_conversion_segments(
+        sql, param_info, target_style, collect_metadata=collect_metadata
+    )
+
+    if not _CONVERTER_COMPILED:
+        monkeypatch.setattr(_converter_module, "_HAS_LIBRT_STRINGS", False)
+        routed_fallback_sql, routed_fallback_info = converter._render_conversion(
+            sql, param_info, target_style, collect_metadata=collect_metadata
+        )
+        assert routed_fallback_sql == fallback_sql
+        assert _info_tuples(routed_fallback_info) == _info_tuples(fallback_info)
+
+    if not has_librt:
+        pytest.skip("librt.strings not installed")
+
+    if not _CONVERTER_COMPILED:
+        monkeypatch.setattr(_converter_module, "_HAS_LIBRT_STRINGS", True)
+    writer_sql, writer_info = converter._render_conversion(
+        sql, param_info, target_style, collect_metadata=collect_metadata
+    )
+
+    assert writer_sql == fallback_sql
+    assert _info_tuples(writer_info) == _info_tuples(fallback_info)

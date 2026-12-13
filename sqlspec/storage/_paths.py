@@ -53,7 +53,7 @@ def reject_parent_traversal(path: "str | Path") -> None:
             raise StoragePathTraversalError(path_str)
 
 
-def ensure_path_within_root(path: "str | Path", root: "str | Path") -> str:
+def ensure_path_within_root(path: "str | Path", root: "str | Path", *, root_resolved: bool = False) -> str:
     """Return ``path`` as a ``root``-relative POSIX path, refusing anything outside ``root``.
 
     A relative path is joined to ``root``; an absolute path must already be inside
@@ -63,6 +63,8 @@ def ensure_path_within_root(path: "str | Path", root: "str | Path") -> str:
     Args:
         path: Caller-supplied storage path.
         root: Directory the path must stay within.
+        root_resolved: When ``True``, treat ``root`` as already resolved and skip
+            calling ``Path.resolve()`` on it.
 
     Returns:
         The path relative to ``root``, or ``""`` when it is ``root`` itself.
@@ -72,8 +74,11 @@ def ensure_path_within_root(path: "str | Path", root: "str | Path") -> str:
     """
     reject_parent_traversal(path)
 
-    root_obj = Path(str(root)).resolve()
-    path_obj = Path(str(path))
+    if root_resolved:
+        root_obj = root if isinstance(root, Path) else Path(str(root))
+    else:
+        root_obj = root.resolve() if isinstance(root, Path) else Path(str(root)).resolve()
+    path_obj = path if isinstance(path, Path) else Path(str(path))
     candidate = path_obj if path_obj.is_absolute() else root_obj / path_obj
     resolved = candidate.resolve()
 
@@ -88,20 +93,28 @@ def ensure_path_within_root(path: "str | Path", root: "str | Path") -> str:
 _GLOB_MAGIC: Final = re.compile(r"[*?\[]")
 
 
-def check_local_delete_target(target: "str | Path", root: "str | Path", *, recursive: bool) -> None:
+def check_local_delete_target(
+    target: "str | Path", root: "str | Path", *, recursive: bool, root_resolved: bool = False
+) -> None:
     """Refuse deleting a local store root or a directory without ``recursive``.
 
     Args:
         target: Resolved filesystem path about to be deleted.
         root: Filesystem root of the store.
         recursive: Whether the caller asked for recursive directory deletion.
+        root_resolved: When ``True``, treat ``root`` as already resolved and skip
+            calling ``Path.resolve()`` on it.
 
     Raises:
         StorageOperationFailedError: If ``target`` is the store root, or is a directory
             and ``recursive`` is False.
     """
-    target_path = Path(str(target))
-    if target_path.resolve() == Path(str(root)).resolve():
+    target_path = target if isinstance(target, Path) else Path(str(target))
+    if root_resolved:
+        root_path = root if isinstance(root, Path) else Path(str(root))
+    else:
+        root_path = root.resolve() if isinstance(root, Path) else Path(str(root)).resolve()
+    if target_path.resolve() == root_path:
         msg = "Refusing to delete the storage root"
         raise StorageOperationFailedError(msg)
     if target_path.is_dir() and not recursive:

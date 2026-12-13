@@ -3,8 +3,6 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from sqlspec import _COMPILED
-
 if TYPE_CHECKING:
     from sqlspec.extensions.events import primitives as primitives
     from sqlspec.extensions.events._channel import (
@@ -127,9 +125,3 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_EXPORTS))
-
-
-if _COMPILED:
-    for _name in __all__:
-        if _name not in globals():
-            __getattr__(_name)

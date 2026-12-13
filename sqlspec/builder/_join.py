@@ -4,12 +4,12 @@
 Provides mixins for JOIN operations in SELECT statements.
 """
 
-from typing import TYPE_CHECKING, Any, Self, Union, cast, final
+from typing import Any, Self, cast, final
 
 from mypy_extensions import mypyc_attr, trait
 from sqlglot import exp
 
-from sqlspec.builder._base import BuiltQuery, QueryBuilder, register_subquery_fragment
+from sqlspec.builder._base import QueryBuilder, register_subquery_fragment
 from sqlspec.builder._parsing_utils import (
     extract_sql_object_expression,
     parse_condition_expression,
@@ -19,21 +19,17 @@ from sqlspec.builder._parsing_utils import (
     unwrap_expression_source,
 )
 from sqlspec.builder._temporal import create_temporal_version, register_version_generators
-from sqlspec.core.query_modifiers import is_valid_parameter_name
 from sqlspec.core.statement import SQL
 from sqlspec.exceptions import SQLBuilderError
 from sqlspec.utils.type_guards import has_parameter_builder
-
-if TYPE_CHECKING:
-    from sqlspec.protocols import HasParameterBuilderProtocol, SQLBuilderProtocol
 
 __all__ = ("JoinBuilder", "JoinClauseMixin", "create_join_builder")
 
 
 def build_join_clause(
-    builder: "SQLBuilderProtocol",
+    builder: QueryBuilder,
     table: str | exp.Expr | Any,
-    on: Union[str, exp.Expr, "SQL"] | None,
+    on: str | exp.Expr | SQL | None,
     alias: str | None,
     join_type: str,
     *,
@@ -57,12 +53,10 @@ class JoinClauseMixin:
 
     __slots__ = ()
 
-    _expression: exp.Expr | None
-
     def join(
         self,
         table: str | exp.Expr | Any,
-        on: Union[str, exp.Expr, "SQL"] | None = None,
+        on: str | exp.Expr | SQL | None = None,
         alias: str | None = None,
         join_type: str = "INNER",
         lateral: bool = False,
@@ -78,7 +72,7 @@ class JoinClauseMixin:
         external sources. With ``lateral=True`` a string may also be one function call, which runs as named;
         its arguments cannot hold subqueries, statements, or comments.
         """
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         if builder._expression is None:
             builder._expression = exp.Select()
         if not isinstance(builder._expression, exp.Select):
@@ -86,57 +80,36 @@ class JoinClauseMixin:
             raise SQLBuilderError(msg)
 
         if isinstance(table, exp.Join):
-            merged_join = (
-                cast("exp.Join", builder._merge_subquery_fragments(table))
-                if isinstance(builder, QueryBuilder)
-                else table
-            )
+            merged_join = cast("exp.Join", builder._merge_subquery_fragments(table))
             builder._expression = builder._expression.join(merged_join, copy=False)
-            return cast("Self", builder)
+            return self
 
         join_expr = build_join_clause(builder, table, on, alias, join_type, lateral=lateral)
-        if isinstance(builder, QueryBuilder):
-            join_expr = cast("exp.Join", builder._merge_subquery_fragments(join_expr))
+        join_expr = cast("exp.Join", builder._merge_subquery_fragments(join_expr))
 
         if as_of is not None:
             join_expr.set("this", _attach_as_of_version(join_expr.this, alias, as_of, as_of_type))
 
         builder._expression = builder._expression.join(join_expr, copy=False)
-        return cast("Self", builder)
+        return self
 
     def inner_join(
-        self,
-        table: str | exp.Expr | Any,
-        on: Union[str, exp.Expr, "SQL"],
-        alias: str | None = None,
-        as_of: Any | None = None,
+        self, table: str | exp.Expr | Any, on: str | exp.Expr | SQL, alias: str | None = None, as_of: Any | None = None
     ) -> Self:
         return self.join(table, on, alias, "INNER", as_of=as_of)
 
     def left_join(
-        self,
-        table: str | exp.Expr | Any,
-        on: Union[str, exp.Expr, "SQL"],
-        alias: str | None = None,
-        as_of: Any | None = None,
+        self, table: str | exp.Expr | Any, on: str | exp.Expr | SQL, alias: str | None = None, as_of: Any | None = None
     ) -> Self:
         return self.join(table, on, alias, "LEFT", as_of=as_of)
 
     def right_join(
-        self,
-        table: str | exp.Expr | Any,
-        on: Union[str, exp.Expr, "SQL"],
-        alias: str | None = None,
-        as_of: Any | None = None,
+        self, table: str | exp.Expr | Any, on: str | exp.Expr | SQL, alias: str | None = None, as_of: Any | None = None
     ) -> Self:
         return self.join(table, on, alias, "RIGHT", as_of=as_of)
 
     def full_join(
-        self,
-        table: str | exp.Expr | Any,
-        on: Union[str, exp.Expr, "SQL"],
-        alias: str | None = None,
-        as_of: Any | None = None,
+        self, table: str | exp.Expr | Any, on: str | exp.Expr | SQL, alias: str | None = None, as_of: Any | None = None
     ) -> Self:
         return self.join(table, on, alias, "FULL", as_of=as_of)
 
@@ -147,7 +120,7 @@ class JoinClauseMixin:
         as_of: Any | None = None,
         as_of_type: str | None = None,
     ) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         if builder._expression is None:
             builder._expression = exp.Select()
         if not isinstance(builder._expression, exp.Select):
@@ -160,10 +133,10 @@ class JoinClauseMixin:
 
         join_expr = exp.Join(this=table_expr, kind="CROSS")
         builder._expression = builder._expression.join(join_expr, copy=False)
-        return cast("Self", builder)
+        return self
 
     def lateral_join(
-        self, table: str | exp.Expr | Any, on: Union[str, exp.Expr, "SQL"] | None = None, alias: str | None = None
+        self, table: str | exp.Expr | Any, on: str | exp.Expr | SQL | None = None, alias: str | None = None
     ) -> Self:
         """Create a LATERAL JOIN.
 
@@ -180,7 +153,7 @@ class JoinClauseMixin:
         return self.join(table, on=on, alias=alias, join_type="INNER", lateral=True)
 
     def left_lateral_join(
-        self, table: str | exp.Expr | Any, on: Union[str, exp.Expr, "SQL"] | None = None, alias: str | None = None
+        self, table: str | exp.Expr | Any, on: str | exp.Expr | SQL | None = None, alias: str | None = None
     ) -> Self:
         """Create a LEFT LATERAL JOIN.
 
@@ -335,7 +308,7 @@ def create_join_builder(join_type: str, lateral: bool = False) -> "JoinBuilder":
     return JoinBuilder(join_type, lateral=lateral)
 
 
-def _parse_join_condition(builder: "SQLBuilderProtocol", on: Union[str, exp.Expr, "SQL"] | None) -> exp.Expr | None:
+def _parse_join_condition(builder: QueryBuilder, on: str | exp.Expr | SQL | None) -> exp.Expr | None:
     if on is None:
         return None
     if isinstance(on, str):
@@ -355,37 +328,8 @@ def _parse_join_condition(builder: "SQLBuilderProtocol", on: Union[str, exp.Expr
     return parse_condition_expression(resolved, builder)
 
 
-def _table_from_builder(table: Any, alias: str | None, builder: "SQLBuilderProtocol") -> exp.Expr:
-    subquery_expression: exp.Expr
-    if isinstance(builder, QueryBuilder):
-        subquery_expression = builder._embed_subquery(table, alias_hint=alias or "join_src")
-    else:
-        builder_table = cast("HasParameterBuilderProtocol", table)
-        parameters = builder_table.parameters
-
-        if isinstance(table, QueryBuilder):
-            subquery_expression = table._build_final_expression(copy=True)
-        else:
-            subquery_result = builder_table.build()
-            sql_text = subquery_result.sql if isinstance(subquery_result, BuiltQuery) else str(subquery_result)
-            subquery_expression = exp.maybe_parse(sql_text, dialect=builder.dialect) or exp.convert(sql_text)
-
-        if parameters:
-            param_mapping: dict[str, str] = {}
-            existing_params = getattr(builder, "parameters", {})
-            for param_name, param_value in parameters.items():
-                target_name = (
-                    builder.generate_unique_parameter_name(param_name)
-                    if (param_name in existing_params or not is_valid_parameter_name(param_name))
-                    and hasattr(builder, "generate_unique_parameter_name")
-                    else param_name
-                )
-                _, actual_name = builder.add_parameter(param_value, name=target_name)
-                if actual_name != param_name:
-                    param_mapping[param_name] = actual_name
-            if param_mapping and hasattr(builder, "_update_placeholders"):
-                subquery_expression = cast("Any", builder)._update_placeholders(subquery_expression, param_mapping)
-
+def _table_from_builder(table: Any, alias: str | None, builder: QueryBuilder) -> exp.Expr:
+    subquery_expression = builder._embed_subquery(table, alias_hint=alias or "join_src")
     subquery_exp = exp.paren(subquery_expression, copy=False)
     return exp.alias_(subquery_exp, alias, copy=False) if alias else subquery_exp
 
@@ -397,7 +341,7 @@ def _parse_join_text(table: str, alias: str | None, dialect: Any, lateral: bool)
 
 
 def _parse_join_table(
-    builder: "SQLBuilderProtocol", table: str | exp.Expr | Any, alias: str | None, lateral: bool = False
+    builder: QueryBuilder, table: str | exp.Expr | Any, alias: str | None, lateral: bool = False
 ) -> exp.Expr:
     if isinstance(table, str):
         return _parse_join_text(table, alias, builder.dialect, lateral)

@@ -134,6 +134,8 @@ class DuckDBPoolParams(DuckDBConnectionParams):
     """Maximum connection lifetime in seconds before recycling (defaults to ``86400``; ``0`` disables)."""
     health_check_interval: NotRequired[float]
     """Idle seconds between lightweight connection health checks."""
+    max_idle_task_connections: NotRequired[int]
+    """Maximum idle asyncio task connections retained for reuse (defaults to ``8``; ``0`` disables)."""
 
 
 class DuckDBExtensionConfig(TypedDict):
@@ -231,6 +233,8 @@ class DuckDBDriverFeatures(TypedDict):
     """Event queue backend name (``'poll_queue'``)."""
     enable_statement_profiling: NotRequired[bool]
     """Capture per-statement DuckDB JSON operator profiles on ``StatementEvent.profile`` (defaults to ``False``)."""
+    enable_arrow_ingest: NotRequired[bool]
+    """Use Arrow bulk-ingest registration for plain multi-row INSERT batches at or above ``ARROW_MIN_ROWS`` rows (defaults to ``True``)."""
 
 
 class DuckDBConnectionContext(SyncPoolConnectionContext):
@@ -442,11 +446,14 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
 
         pool_recycle_seconds = self.connection_config.get("pool_recycle_seconds")
         health_check_interval = self.connection_config.get("health_check_interval")
+        max_idle_task_connections = self.connection_config.get("max_idle_task_connections")
         pool_kwargs: dict[str, Any] = {}
         if pool_recycle_seconds is not None:
             pool_kwargs["pool_recycle_seconds"] = pool_recycle_seconds
         if health_check_interval is not None:
             pool_kwargs["health_check_interval"] = health_check_interval
+        if max_idle_task_connections is not None:
+            pool_kwargs["max_idle_task_connections"] = max_idle_task_connections
 
         return DuckDBConnectionPool(
             connection_config=connection_config,
@@ -473,7 +480,11 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
     def _prepare_driver(self, driver: DuckDBDriver) -> DuckDBDriver:
         driver = super()._prepare_driver(driver)
         if self.connection_instance is not None:
-            driver.driver_features.update(self.connection_instance._storage_settings(driver.connection))
+            storage_settings = self.connection_instance._storage_settings(driver.connection)
+            if storage_settings:
+                driver.driver_features = {**driver.driver_features, **storage_settings}
+                if driver._cache_hit_state is not None:
+                    driver._cache_hit_state = (driver.driver_features, driver._cache_holder)
         return driver
 
 

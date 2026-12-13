@@ -12,13 +12,14 @@ from sqlspec.adapters.mssql_python.core import (
     quote_bracket_identifier,
     split_schema_and_table,
 )
-from sqlspec.builder import CreateTable, sql
+from sqlspec.builder._ddl import CreateTable
+from sqlspec.builder._factory import sql
 from sqlspec.migrations.tracker import SyncMigrationTracker
-from sqlspec.observability import resolve_db_system
+from sqlspec.observability._common import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
 
 if TYPE_CHECKING:
-    from sqlspec.driver import SyncDriverAdapterBase
+    from sqlspec.driver._sync import SyncDriverAdapterBase
 
 __all__ = ("MssqlPythonSyncMigrationTracker",)
 
@@ -95,15 +96,15 @@ class MssqlPythonMigrationTrackerMixin:
 class MssqlPythonSyncMigrationTracker(SyncMigrationTracker, MssqlPythonMigrationTrackerMixin):
     """T-SQL sync migration tracker."""
 
-    def _tracking_table_ddl(self) -> CreateTable:
-        """Delegate tracking-table DDL construction to the T-SQL trait."""
-        return MssqlPythonMigrationTrackerMixin._tracking_table_ddl(self)
-
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the migration tracking table if it does not exist."""
         driver.execute_script(self._idempotent_tracking_table_ddl_text())
         self._commit_if_needed(driver)
         self._migrate_schema_if_needed(driver)
+
+    def _tracking_table_ddl(self) -> CreateTable:
+        """Delegate tracking-table DDL construction to the T-SQL trait."""
+        return MssqlPythonMigrationTrackerMixin._tracking_table_ddl(self)
 
     def _commit_if_needed(self, driver: "SyncDriverAdapterBase") -> None:
         if hasattr(driver, "driver_features"):

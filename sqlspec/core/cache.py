@@ -10,8 +10,6 @@ Components:
 """
 
 import logging
-import threading
-import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Final, final
 
@@ -28,13 +26,22 @@ from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import has_field_name, has_filter_attributes
 
 if TYPE_CHECKING:
+    from _thread import LockType as _StdLockType
     from collections.abc import Iterator, Mapping
 
     import sqlglot.expressions as exp
+    from librt.threading import Lock as _LibrtLock
 
     from sqlspec.core.compiler import OperationProfile, OperationType
     from sqlspec.core.parameters._types import ParameterProfile
     from sqlspec.core.statement import SQL, ProcessedState, StatementConfig
+
+try:
+    from librt.threading import Lock as _Lock
+    from librt.time import time as _now
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+    from time import time as _now
 
 
 __all__ = (
@@ -84,8 +91,7 @@ _POSITIONAL_NUMBERED_STYLES: Final[frozenset[str]] = frozenset((
 _DEFAULT_PASSTHROUGH_TYPES: Final[tuple[type, ...]] = (str, int, float, bool, bytes, type(None))
 
 
-CACHE_NODE_SLOTS: Final = ("key", "value", "prev", "next", "timestamp")
-LRU_CACHE_SLOTS: Final = ("_cache", "_lock", "_max_size", "_ttl", "_head", "_tail", "_stats", "_namespace")
+LRU_CACHE_SLOTS: Final = ("_cache", "_lock", "_max_size", "_ttl", "_stats", "_namespace")
 CACHE_STATS_SLOTS: Final = ("hits", "misses", "evictions", "total_operations", "memory_usage")
 
 
@@ -194,28 +200,6 @@ class CacheStats:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class CacheNode:
-    """Internal cache node for LRU linked list implementation."""
-
-    __slots__ = CACHE_NODE_SLOTS
-
-    def __init__(self, key: CacheKey, value: Any, timestamp: float = 0.0) -> None:
-        """Initialize cache node.
-
-        Args:
-            key: Cache key for this node
-            value: Cached value
-            timestamp: Creation timestamp used when TTL eviction is configured
-        """
-        self.key = key
-        self.value = value
-        self.prev: CacheNode | None = None
-        self.next: CacheNode | None = None
-        self.timestamp = timestamp
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
 class LRUCache:
     """Cache with LRU eviction and TTL support.
 
@@ -239,17 +223,12 @@ class LRUCache:
             ttl_seconds: Time-to-live in seconds (None for no expiration)
             namespace: Optional namespace identifier for logging context
         """
-        self._cache: dict[CacheKey, CacheNode] = {}
-        self._lock = threading.Lock()
+        self._cache: OrderedDict[Any, tuple[Any, float]] = OrderedDict()
+        self._lock = _Lock()
         self._max_size = max_size
         self._ttl = ttl_seconds
         self._stats = CacheStats()
         self._namespace = namespace
-
-        self._head = CacheNode(CacheKey(()), None)
-        self._tail = CacheNode(CacheKey(()), None)
-        self._head.next = self._tail
-        self._tail.prev = self._head
 
     def __len__(self) -> int:
         """Get current cache size."""
@@ -258,12 +237,12 @@ class LRUCache:
     def __contains__(self, key: CacheKey) -> bool:
         """Check if key exists in cache."""
         with self._lock:
-            node = self._cache.get(key)
-            if node is None:
+            entry = self._cache.get(key)
+            if entry is None:
                 return False
 
             ttl = self._ttl
-            return not (ttl is not None and time.time() - node.timestamp > ttl)
+            return not (ttl is not None and (_now() - entry[1]) > ttl)
 
     def get(self, key: CacheKey) -> Any | None:
         """Get value from cache.
@@ -274,42 +253,51 @@ class LRUCache:
         Returns:
             Cached value or None if not found or expired
         """
+        return self.get_raw(key)
+
+    def get_raw(self, key: Any) -> Any | None:
+        """Get value from cache using a raw hashable key.
+
+        Args:
+            key: Hashable cache key to lookup
+
+        Returns:
+            Cached value or None if not found or expired
+        """
         log_event: str | None = None
         log_reason: str | None = None
         log_cache_size = 0
         result: Any | None = None
         debug_enabled = logger.isEnabledFor(logging.DEBUG)
         stats = self._stats
+        cache = self._cache
+        ttl = self._ttl
 
         with self._lock:
-            node = self._cache.get(key)
-            if node is None:
+            entry = cache.get(key)
+            if entry is None:
                 stats.misses += 1
                 stats.total_operations += 1
                 if debug_enabled:
                     log_event = "cache.miss"
-                    log_cache_size = len(self._cache)
+                    log_cache_size = len(cache)
+            elif ttl is not None and (_now() - entry[1]) > ttl:
+                del cache[key]
+                stats.misses += 1
+                stats.total_operations += 1
+                stats.evictions += 1
+                if debug_enabled:
+                    log_event = "cache.evict"
+                    log_reason = "expired"
+                    log_cache_size = len(cache)
             else:
-                ttl = self._ttl
-                if ttl is not None and (time.time() - node.timestamp) > ttl:
-                    self._remove_node(node)
-                    del self._cache[key]
-                    stats.misses += 1
-                    stats.total_operations += 1
-                    stats.evictions += 1
-                    if debug_enabled:
-                        log_event = "cache.evict"
-                        log_reason = "expired"
-                        log_cache_size = len(self._cache)
-                else:
-                    if node.prev is not self._head:
-                        self._move_to_head(node)
-                    stats.hits += 1
-                    stats.total_operations += 1
-                    if debug_enabled:
-                        log_event = "cache.hit"
-                        log_cache_size = len(self._cache)
-                    result = node.value
+                cache.move_to_end(key)
+                stats.hits += 1
+                stats.total_operations += 1
+                if debug_enabled:
+                    log_event = "cache.hit"
+                    log_cache_size = len(cache)
+                result = entry[0]
 
         if log_event is not None:
             if log_reason is not None:
@@ -334,35 +322,46 @@ class LRUCache:
             key: Cache key
             value: Value to cache
         """
+        self.put_raw(key, value)
+
+    def put_raw(self, key: Any, value: Any) -> None:
+        """Put value in cache using a raw hashable key.
+
+        Args:
+            key: Hashable cache key
+            value: Value to cache
+        """
+        max_size = self._max_size
+        if max_size <= 0:
+            return
+
+        evicted = False
+        log_cache_size = 0
+        now = _now() if self._ttl is not None else 0.0
+        cache = self._cache
+
         with self._lock:
-            existing_node = self._cache.get(key)
-            now = time.time() if self._ttl is not None else 0.0
-            if existing_node is not None:
-                existing_node.value = value
-                existing_node.timestamp = now
-                if existing_node.prev is not self._head:
-                    self._move_to_head(existing_node)
+            if key in cache:
+                cache[key] = (value, now)
+                cache.move_to_end(key)
                 return
 
-            new_node = CacheNode(key, value, now)
-            self._cache[key] = new_node
-            self._add_to_head(new_node)
+            cache[key] = (value, now)
+            if len(cache) > max_size:
+                cache.popitem(last=False)
+                self._stats.record_eviction()
+                evicted = True
+                log_cache_size = len(cache)
 
-            if len(self._cache) > self._max_size:
-                tail_node = self._tail.prev
-                if tail_node is not None and tail_node is not self._head:
-                    self._remove_node(tail_node)
-                    del self._cache[tail_node.key]
-                    self._stats.record_eviction()
-                    if logger.isEnabledFor(logging.DEBUG):
-                        log_with_context(
-                            logger,
-                            logging.DEBUG,
-                            "cache.evict",
-                            cache_namespace=self._namespace,
-                            cache_size=len(self._cache),
-                            reason="max_size",
-                        )
+        if evicted and logger.isEnabledFor(logging.DEBUG):
+            log_with_context(
+                logger,
+                logging.DEBUG,
+                "cache.evict",
+                cache_namespace=self._namespace,
+                cache_size=log_cache_size,
+                reason="max_size",
+            )
 
     def delete(self, key: CacheKey) -> bool:
         """Delete entry from cache.
@@ -373,21 +372,24 @@ class LRUCache:
         Returns:
             True if key was found and deleted, False otherwise
         """
-        with self._lock:
-            node: CacheNode | None = self._cache.get(key)
-            if node is None:
-                return False
+        return self.delete_raw(key)
 
-            self._remove_node(node)
-            del self._cache[key]
-            return True
+    def delete_raw(self, key: Any) -> bool:
+        """Delete entry from cache using a raw hashable key.
+
+        Args:
+            key: Hashable cache key to delete
+
+        Returns:
+            True if key was found and deleted, False otherwise
+        """
+        with self._lock:
+            return self._cache.pop(key, None) is not None
 
     def clear(self) -> None:
         """Clear all cache entries."""
         with self._lock:
             self._cache.clear()
-            self._head.next = self._tail
-            self._tail.prev = self._head
             self._stats.reset()
 
     def is_empty(self) -> bool:
@@ -398,34 +400,11 @@ class LRUCache:
         """Get cache statistics."""
         return self._stats
 
-    def _add_to_head(self, node: CacheNode) -> None:
-        """Add node to head of list."""
-        node.prev = self._head
-        head_next: CacheNode | None = self._head.next
-        node.next = head_next
-        if head_next is not None:
-            head_next.prev = node
-        self._head.next = node
-
-    def _remove_node(self, node: CacheNode) -> None:
-        """Remove node from linked list."""
-        node_prev: CacheNode | None = node.prev
-        node_next: CacheNode | None = node.next
-        if node_prev is not None:
-            node_prev.next = node_next
-        if node_next is not None:
-            node_next.prev = node_prev
-
-    def _move_to_head(self, node: CacheNode) -> None:
-        """Move node to head of list."""
-        self._remove_node(node)
-        self._add_to_head(node)
-
 
 _default_cache: LRUCache | None = None
-_cache_lock = threading.Lock()
+_cache_lock = _Lock()
 _statement_cache_holders: "OrderedDict[int, StatementCacheHolder]" = OrderedDict()
-_holders_lock = threading.Lock()
+_holders_lock = _Lock()
 
 
 def get_default_cache() -> LRUCache:
@@ -468,8 +447,8 @@ def clear_all_caches() -> None:
     """Clear all L1 driver statement caches and L2 global caches."""
     if _default_cache is not None:
         _default_cache.clear()
-    cache = get_cache()
-    cache.clear()
+    if _namespaced_cache is not None:
+        _namespaced_cache.clear()
     reset_statement_pipeline_cache()
     with _holders_lock:
         holders = list(_statement_cache_holders.values())
@@ -496,11 +475,10 @@ def get_cache_statistics() -> "dict[str, CacheStats]":
     Returns:
         Dictionary mapping cache type to statistics
     """
-    stats: dict[str, CacheStats] = {}
-    default_cache = get_default_cache()
-    stats["default"] = default_cache.get_stats()
-    cache = get_cache()
-    stats["namespaced"] = cache.get_stats()
+    stats: dict[str, CacheStats] = {
+        "default": _default_cache.get_stats() if _default_cache is not None else CacheStats(),
+        "namespaced": _namespaced_cache.get_stats() if _namespaced_cache is not None else CacheStats(),
+    }
     query_stats = CacheStats()
     with _holders_lock:
         holders = list(_statement_cache_holders.values())
@@ -726,7 +704,15 @@ class NamespacedCache:
     predictable while avoiding stringly-typed cache access.
     """
 
-    __slots__ = ("_caches", "_config", "_enabled_flags")
+    __slots__ = (
+        "_builder_cache",
+        "_caches",
+        "_config",
+        "_expression_cache",
+        "_file_cache",
+        "_optimized_cache",
+        "_statement_cache",
+    )
 
     def __init__(self, config: "CacheConfig | None" = None, ttl_seconds: int | None = DEFAULT_TTL_SECONDS) -> None:
         """Initialize namespaced cache.
@@ -737,21 +723,28 @@ class NamespacedCache:
         """
         cfg = config or get_cache_config()
         self._config = cfg
+        statement_cache = LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="statement")
+        builder_cache = LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="builder")
+        expression_cache = LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="expression")
+        file_cache = LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="file")
+        optimized_cache = LRUCache(cfg.optimized_cache_size, ttl_seconds, namespace="optimized")
         self._caches: dict[str, LRUCache] = {
-            "statement": LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="statement"),
-            "builder": LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="builder"),
-            "expression": LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="expression"),
-            "file": LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="file"),
-            "optimized": LRUCache(cfg.optimized_cache_size, ttl_seconds, namespace="optimized"),
+            "statement": statement_cache,
+            "builder": builder_cache,
+            "expression": expression_cache,
+            "file": file_cache,
+            "optimized": optimized_cache,
         }
         compiled_ok = bool(cfg.compiled_cache_enabled)
-        self._enabled_flags: dict[str, bool] = {
-            "statement": compiled_ok and bool(cfg.sql_cache_enabled),
-            "builder": compiled_ok and bool(cfg.sql_cache_enabled),
-            "expression": compiled_ok and bool(cfg.fragment_cache_enabled),
-            "file": compiled_ok and bool(cfg.fragment_cache_enabled),
-            "optimized": compiled_ok and bool(cfg.optimized_cache_enabled),
-        }
+        self._statement_cache: LRUCache | None = statement_cache if (compiled_ok and cfg.sql_cache_enabled) else None
+        self._builder_cache: LRUCache | None = builder_cache if (compiled_ok and cfg.sql_cache_enabled) else None
+        self._expression_cache: LRUCache | None = (
+            expression_cache if (compiled_ok and cfg.fragment_cache_enabled) else None
+        )
+        self._file_cache: LRUCache | None = file_cache if (compiled_ok and cfg.fragment_cache_enabled) else None
+        self._optimized_cache: LRUCache | None = (
+            optimized_cache if (compiled_ok and cfg.optimized_cache_enabled) else None
+        )
 
     def get_statement(self, key: str, dialect: str | None = None) -> Any | None:
         """Get cached statement data.
@@ -763,7 +756,10 @@ class NamespacedCache:
         Returns:
             Cached value or None if not found.
         """
-        return self._get("statement", key, dialect)
+        cache = self._statement_cache
+        if cache is None:
+            return None
+        return cache.get_raw(key if dialect is None else (dialect, key))
 
     def put_statement(self, key: str, value: Any, dialect: str | None = None) -> None:
         """Cache compiled statement data.
@@ -773,7 +769,10 @@ class NamespacedCache:
             value: Value to cache.
             dialect: Optional SQL dialect.
         """
-        self._put("statement", key, value, dialect)
+        cache = self._statement_cache
+        if cache is None:
+            return
+        cache.put_raw(key if dialect is None else (dialect, key), value)
 
     def delete_statement(self, key: str, dialect: str | None = None) -> bool:
         """Delete cached statement data.
@@ -787,7 +786,10 @@ class NamespacedCache:
         Returns:
             True when the key was found and deleted.
         """
-        return self._delete("statement", key, dialect)
+        cache = self._statement_cache
+        if cache is None:
+            return False
+        return cache.delete_raw(key if dialect is None else (dialect, key))
 
     def get_expression(self, key: str, dialect: str | None = None) -> Any | None:
         """Get cached expression data.
@@ -799,7 +801,10 @@ class NamespacedCache:
         Returns:
             Cached value or None if not found.
         """
-        return self._get("expression", key, dialect)
+        cache = self._expression_cache
+        if cache is None:
+            return None
+        return cache.get_raw(key if dialect is None else (dialect, key))
 
     def put_expression(self, key: str, value: Any, dialect: str | None = None) -> None:
         """Cache parsed expression data.
@@ -809,7 +814,10 @@ class NamespacedCache:
             value: Value to cache.
             dialect: Optional SQL dialect.
         """
-        self._put("expression", key, value, dialect)
+        cache = self._expression_cache
+        if cache is None:
+            return
+        cache.put_raw(key if dialect is None else (dialect, key), value)
 
     def delete_expression(self, key: str, dialect: str | None = None) -> bool:
         """Delete cached expression data.
@@ -823,7 +831,10 @@ class NamespacedCache:
         Returns:
             True when the key was found and deleted.
         """
-        return self._delete("expression", key, dialect)
+        cache = self._expression_cache
+        if cache is None:
+            return False
+        return cache.delete_raw(key if dialect is None else (dialect, key))
 
     def get_optimized(self, key: str, dialect: str | None = None) -> Any | None:
         """Get cached optimized expression data.
@@ -835,7 +846,10 @@ class NamespacedCache:
         Returns:
             Cached value or None if not found.
         """
-        return self._get("optimized", key, dialect)
+        cache = self._optimized_cache
+        if cache is None:
+            return None
+        return cache.get_raw(key if dialect is None else (dialect, key))
 
     def put_optimized(self, key: str, value: Any, dialect: str | None = None) -> None:
         """Cache optimized expression data.
@@ -845,7 +859,10 @@ class NamespacedCache:
             value: Value to cache.
             dialect: Optional SQL dialect.
         """
-        self._put("optimized", key, value, dialect)
+        cache = self._optimized_cache
+        if cache is None:
+            return
+        cache.put_raw(key if dialect is None else (dialect, key), value)
 
     def delete_optimized(self, key: str, dialect: str | None = None) -> bool:
         """Delete cached optimized expression data.
@@ -859,9 +876,12 @@ class NamespacedCache:
         Returns:
             True when the key was found and deleted.
         """
-        return self._delete("optimized", key, dialect)
+        cache = self._optimized_cache
+        if cache is None:
+            return False
+        return cache.delete_raw(key if dialect is None else (dialect, key))
 
-    def get_builder(self, key: str, dialect: str | None = None) -> Any | None:
+    def get_builder(self, key: str | tuple[Any, ...], dialect: str | None = None) -> Any | None:
         """Get cached builder statement data.
 
         Args:
@@ -871,9 +891,12 @@ class NamespacedCache:
         Returns:
             Cached value or None if not found.
         """
-        return self._get("builder", key, dialect)
+        cache = self._builder_cache
+        if cache is None:
+            return None
+        return cache.get_raw(key if dialect is None else (dialect, key))
 
-    def put_builder(self, key: str, value: Any, dialect: str | None = None) -> None:
+    def put_builder(self, key: str | tuple[Any, ...], value: Any, dialect: str | None = None) -> None:
         """Cache builder statement data.
 
         Args:
@@ -881,9 +904,12 @@ class NamespacedCache:
             value: Value to cache.
             dialect: Optional SQL dialect.
         """
-        self._put("builder", key, value, dialect)
+        cache = self._builder_cache
+        if cache is None:
+            return
+        cache.put_raw(key if dialect is None else (dialect, key), value)
 
-    def delete_builder(self, key: str, dialect: str | None = None) -> bool:
+    def delete_builder(self, key: str | tuple[Any, ...], dialect: str | None = None) -> bool:
         """Delete cached builder statement data.
 
         External/extension API: not called internally.
@@ -895,7 +921,10 @@ class NamespacedCache:
         Returns:
             True when the key was found and deleted.
         """
-        return self._delete("builder", key, dialect)
+        cache = self._builder_cache
+        if cache is None:
+            return False
+        return cache.delete_raw(key if dialect is None else (dialect, key))
 
     def get_file(self, key: str, dialect: str | None = None) -> Any | None:
         """Get cached SQL file data.
@@ -907,7 +936,10 @@ class NamespacedCache:
         Returns:
             Cached value or None if not found.
         """
-        return self._get("file", key, dialect)
+        cache = self._file_cache
+        if cache is None:
+            return None
+        return cache.get_raw(key if dialect is None else (dialect, key))
 
     def put_file(self, key: str, value: Any, dialect: str | None = None) -> None:
         """Cache SQL file data.
@@ -917,7 +949,10 @@ class NamespacedCache:
             value: Value to cache.
             dialect: Optional SQL dialect.
         """
-        self._put("file", key, value, dialect)
+        cache = self._file_cache
+        if cache is None:
+            return
+        cache.put_raw(key if dialect is None else (dialect, key), value)
 
     def delete_file(self, key: str, dialect: str | None = None) -> bool:
         """Delete cached SQL file data.
@@ -931,7 +966,10 @@ class NamespacedCache:
         Returns:
             True when the key was found and deleted.
         """
-        return self._delete("file", key, dialect)
+        cache = self._file_cache
+        if cache is None:
+            return False
+        return cache.delete_raw(key if dialect is None else (dialect, key))
 
     def clear(self) -> None:
         """Clear all cache entries."""
@@ -949,58 +987,6 @@ class NamespacedCache:
             aggregated.total_operations += stats.total_operations
             aggregated.memory_usage += stats.memory_usage
         return aggregated
-
-    def _get(self, namespace: str, key: str, dialect: str | None = None) -> Any | None:
-        """Get cached value by namespace.
-
-        Args:
-            namespace: Cache namespace.
-            key: Cache key.
-            dialect: Optional SQL dialect.
-
-        Returns:
-            Cached value or None if not found.
-        """
-        if not self._enabled_flags.get(namespace, False):
-            return None
-        cache = self._caches[namespace]
-        full_key = create_cache_key(namespace, key, dialect)
-        cache_key = CacheKey((full_key,))
-        return cache.get(cache_key)
-
-    def _put(self, namespace: str, key: str, value: Any, dialect: str | None = None) -> None:
-        """Put cached value by namespace.
-
-        Args:
-            namespace: Cache namespace.
-            key: Cache key.
-            value: Value to cache.
-            dialect: Optional SQL dialect.
-        """
-        if not self._enabled_flags.get(namespace, False):
-            return
-        cache = self._caches[namespace]
-        full_key = create_cache_key(namespace, key, dialect)
-        cache_key = CacheKey((full_key,))
-        cache.put(cache_key, value)
-
-    def _delete(self, namespace: str, key: str, dialect: str | None = None) -> bool:
-        """Delete cached value by namespace.
-
-        Args:
-            namespace: Cache namespace.
-            key: Cache key.
-            dialect: Optional SQL dialect.
-
-        Returns:
-            True when the key was found and deleted.
-        """
-        if not self._enabled_flags.get(namespace, False):
-            return False
-        cache = self._caches[namespace]
-        full_key = create_cache_key(namespace, key, dialect)
-        cache_key = CacheKey((full_key,))
-        return cache.delete(cache_key)
 
 
 _namespaced_cache: NamespacedCache | None = None
@@ -1123,7 +1109,11 @@ class FiltersView:
             elif has_filter_attributes(f):
                 filter_objects.add(Filter(f.field_name, f.operation, f.value))
 
-        return tuple(sorted(filter_objects, key=_filter_sort_key))
+        return tuple(sorted(filter_objects, key=FiltersView._filter_sort_key))
+
+    @staticmethod
+    def _filter_sort_key(filter_obj: "Filter") -> "tuple[str, str, str]":
+        return filter_obj.field_name, filter_obj.operation, str(filter_obj.value)
 
 
 def get_pipeline_metrics() -> "list[dict[str, Any]]":
@@ -1225,15 +1215,17 @@ class CachedQuery:
 class QueryCache:
     """LRU cache for compiled query metadata (L1 per-config fast-path cache)."""
 
-    __slots__ = ("_cache", "_evictions", "_hits", "_lock", "_max_size", "_misses")
+    __slots__ = ("_cache", "_evictions", "_generation", "_hits", "_last_item", "_lock", "_max_size", "_misses")
 
     def __init__(self, max_size: int = STMT_CACHE_MAX_SIZE) -> None:
         self._cache: OrderedDict[str, CachedQuery] = OrderedDict()
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._max_size = max_size
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._last_item: tuple[str, CachedQuery] | None = None
+        self._generation = 0
 
     def __len__(self) -> int:
         with self._lock:
@@ -1242,11 +1234,16 @@ class QueryCache:
     def get(self, sql: str) -> "CachedQuery | None":
         """Return the cached entry for ``sql`` and mark it most recently used.
 
-        Reads take no lock: the lookup and the recency update are each a single atomic
-        ``OrderedDict`` operation, and an entry evicted between the two is still returned.
-        Below capacity, LRU recency promotion is skipped because eviction cannot trigger.
+        Reads take no lock: the 1-entry MRU slot holds an atomic ``(sql, entry)`` tuple,
+        and a generation counter checked alongside cache membership prevents a racing
+        ``clear()`` from having cleared entries resurrected into ``_last_item``.
         """
+        last = self._last_item
+        if last is not None and last[0] == sql:
+            self._hits += 1
+            return last[1]
         cache = self._cache
+        gen = self._generation
         entry = cache.get(sql)
         if entry is None:
             self._misses += 1
@@ -1257,6 +1254,8 @@ class QueryCache:
                 cache.move_to_end(sql)
             except KeyError:
                 return entry
+        if self._generation == gen and sql in cache:
+            self._last_item = (sql, entry)
         return entry
 
     def set(self, sql: str, entry: "CachedQuery") -> None:
@@ -1269,6 +1268,7 @@ class QueryCache:
                 self._cache.popitem(last=False)
                 self._evictions += 1
             self._cache[sql] = entry
+            self._last_item = (sql, entry)
 
     def get_stats(self) -> CacheStats:
         """Return cache hit/miss/eviction statistics for this L1 query cache."""
@@ -1288,31 +1288,10 @@ class QueryCache:
     def clear(self) -> None:
         """Clear all cached entries and reset statistics."""
         with self._lock:
+            self._generation += 1
             self._cache.clear()
+            self._last_item = None
             self.reset_stats()
-
-
-def _seed_passthrough_types(type_coercion_map: "dict[type, Any] | None") -> "set[type]":
-    """Build the initial set of parameter types proven safe to pass without conversion."""
-    if not type_coercion_map:
-        return set(_DEFAULT_PASSTHROUGH_TYPES)
-    seeded: set[type] = set()
-    map_keys = tuple(type_coercion_map.keys())
-    for candidate in _DEFAULT_PASSTHROUGH_TYPES:
-        if candidate in type_coercion_map:
-            continue
-        overridden = False
-        for key in map_keys:
-            if isinstance(key, type):
-                try:
-                    if issubclass(candidate, key):
-                        overridden = True
-                        break
-                except TypeError:
-                    continue
-        if not overridden:
-            seeded.add(candidate)
-    return seeded
 
 
 @final
@@ -1328,7 +1307,7 @@ class StatementCacheHolder:
     _statement_cache: "OrderedDict[str, SQL]"
     _row_count_hints: "OrderedDict[str, int]"
     _bulk_insert_sql: "OrderedDict[str, tuple[str, str]]"
-    _lock: threading.Lock
+    _lock: "_LibrtLock | _StdLockType"
 
     __slots__ = (
         "_bulk_insert_sql",
@@ -1351,12 +1330,12 @@ class StatementCacheHolder:
             validator=statement_config.parameter_validator,
             cache_max_size=0,
         )
-        self.passthrough_types = _seed_passthrough_types(statement_config.parameter_config.type_coercion_map)
+        self.passthrough_types = self._seed_passthrough_types(statement_config.parameter_config.type_coercion_map)
         self._statement_cache = OrderedDict()
         self._row_count_hints = OrderedDict()
         self._bulk_insert_sql = OrderedDict()
-        self._lock = threading.Lock()
-        _register_statement_cache_holder(self)
+        self._lock = _Lock()
+        self._register_statement_cache_holder()
 
     def get_statement(self, sql: str) -> "SQL | None":
         """Retrieve a cached SQL object without locking, eliding LRU promotion below capacity."""
@@ -1440,6 +1419,40 @@ class StatementCacheHolder:
             self._row_count_hints.clear()
             self._bulk_insert_sql.clear()
 
+    def _register_statement_cache_holder(self) -> None:
+        """Register this StatementCacheHolder in the bounded process-wide L1 cache registry."""
+        holder_id = id(self)
+        with _holders_lock:
+            if holder_id in _statement_cache_holders:
+                _statement_cache_holders.move_to_end(holder_id)
+            else:
+                while len(_statement_cache_holders) >= _MAX_REGISTERED_HOLDERS:
+                    _statement_cache_holders.popitem(last=False)
+            _statement_cache_holders[holder_id] = self
+
+    @staticmethod
+    def _seed_passthrough_types(type_coercion_map: "dict[type, Any] | None") -> "set[type]":
+        """Build the initial set of parameter types proven safe to pass without conversion."""
+        if not type_coercion_map:
+            return set(_DEFAULT_PASSTHROUGH_TYPES)
+        seeded: set[type] = set()
+        map_keys = tuple(type_coercion_map.keys())
+        for candidate in _DEFAULT_PASSTHROUGH_TYPES:
+            if candidate in type_coercion_map:
+                continue
+            overridden = False
+            for key in map_keys:
+                if isinstance(key, type):
+                    try:
+                        if issubclass(candidate, key):
+                            overridden = True
+                            break
+                    except TypeError:
+                        continue
+            if not overridden:
+                seeded.add(candidate)
+        return seeded
+
 
 def resolve_statement_cache_size(driver_features: "Mapping[str, object] | None") -> int:
     """Resolve the statement cache capacity from driver_features."""
@@ -1456,18 +1469,6 @@ def resolve_statement_cache_size(driver_features: "Mapping[str, object] | None")
     return STMT_CACHE_MAX_SIZE
 
 
-def _register_statement_cache_holder(holder: "StatementCacheHolder") -> None:
-    """Register a StatementCacheHolder in the bounded process-wide L1 cache registry."""
-    holder_id = id(holder)
-    with _holders_lock:
-        if holder_id in _statement_cache_holders:
-            _statement_cache_holders.move_to_end(holder_id)
-        else:
-            while len(_statement_cache_holders) >= _MAX_REGISTERED_HOLDERS:
-                _statement_cache_holders.popitem(last=False)
-        _statement_cache_holders[holder_id] = holder
-
-
 def _configure_pipeline_cache(config: "CacheConfig") -> None:
     compiled_cache_enabled = config.compiled_cache_enabled and config.sql_cache_enabled
     fragment_cache_enabled = config.compiled_cache_enabled and config.fragment_cache_enabled
@@ -1476,7 +1477,3 @@ def _configure_pipeline_cache(config: "CacheConfig") -> None:
     configure_statement_pipeline_cache(
         cache_size=cache_size, parse_cache_size=parse_cache_size, cache_enabled=compiled_cache_enabled
     )
-
-
-def _filter_sort_key(filter_obj: "Filter") -> "tuple[str, str, str]":
-    return filter_obj.field_name, filter_obj.operation, str(filter_obj.value)

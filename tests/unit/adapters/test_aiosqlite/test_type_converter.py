@@ -1,9 +1,17 @@
 """Unit tests for the aiosqlite-local SQLite type converter copy."""
 
+import datetime as dt
 import json
+from decimal import Decimal
+from typing import Any
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import pytest
+
+from sqlspec.adapters.aiosqlite.type_converter import json_adapter, json_converter
+from sqlspec.adapters.sqlite.type_converter import json_adapter as sqlite_json_adapter
+from sqlspec.utils.serializers import to_json
 
 
 def test_import_is_from_aiosqlite_not_sqlite() -> None:
@@ -139,3 +147,166 @@ def test_aiosqlite_json_converter_fast_path_and_custom_deserializer() -> None:
     assert json_converter(raw, deserializer=from_json) == {"k": 1}
     assert json_converter(raw, deserializer=custom_deserializer) == {"k": 1}
     assert seen == [str]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param({1: "a"}, {"1": "a"}, id="int-key"),
+        pytest.param({True: 1, None: 2}, {"true": 1, "null": 2}, id="bool-and-none-keys"),
+        pytest.param({False: 0, None: "x"}, {"false": 0, "null": "x"}, id="false-and-none-keys"),
+        pytest.param({1.5: "f"}, {"1.5": "f"}, id="float-key"),
+        pytest.param({"outer": {1: "a", 2: {3: "b"}}}, {"outer": {"1": "a", "2": {"3": "b"}}}, id="nested-int-keys"),
+        pytest.param([{1: "a"}, {2.5: "b"}], [{"1": "a"}, {"2.5": "b"}], id="list-of-non-string-key-dicts"),
+    ],
+)
+def test_json_adapter_non_string_keys_fallback(payload: Any, expected: Any) -> None:
+    """Default aiosqlite json_adapter handles non-string dict keys via to_json fallback."""
+    result = json_adapter(payload)
+
+    assert isinstance(result, str)
+    assert result == to_json(payload)
+    assert json.loads(result) == expected
+    assert json_converter(result.encode("utf-8")) == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param(
+            {
+                "amount": Decimal("12.5"),
+                "id": UUID("12345678-1234-5678-1234-567812345678"),
+                "at": dt.datetime(2026, 1, 15, 10, 30, 0, tzinfo=dt.UTC),
+            },
+            {"amount": 12.5, "id": "12345678-1234-5678-1234-567812345678", "at": "2026-01-15T10:30:00Z"},
+            id="string-keys-custom-types",
+        ),
+        pytest.param({1: Decimal("12.5")}, {"1": 12.5}, id="int-key-decimal"),
+        pytest.param(
+            {True: UUID("12345678-1234-5678-1234-567812345678")},
+            {"true": "12345678-1234-5678-1234-567812345678"},
+            id="bool-key-uuid",
+        ),
+        pytest.param(
+            {None: dt.datetime(2026, 1, 15, 10, 30, 0, tzinfo=dt.UTC)},
+            {"null": "2026-01-15T10:30:00Z"},
+            id="none-key-datetime",
+        ),
+        pytest.param(
+            {
+                1.5: Decimal("3.25"),
+                2: UUID("12345678-1234-5678-1234-567812345678"),
+                None: dt.datetime(2026, 1, 15, 10, 30, 0, tzinfo=dt.UTC),
+            },
+            {"1.5": 3.25, "2": "12345678-1234-5678-1234-567812345678", "null": "2026-01-15T10:30:00Z"},
+            id="mixed-non-string-keys-custom-types",
+        ),
+        pytest.param(
+            {"nested": {1: Decimal("9.75"), None: dt.datetime(2026, 1, 15, 10, 30, 0, tzinfo=dt.UTC)}},
+            {"nested": {"1": 9.75, "null": "2026-01-15T10:30:00Z"}},
+            id="nested-non-string-keys-custom-types",
+        ),
+    ],
+)
+def test_json_adapter_default_type_encoders_with_non_string_keys(payload: Any, expected: Any) -> None:
+    """Default aiosqlite json_adapter preserves DEFAULT_TYPE_ENCODERS on fast and fallback paths."""
+    result = json_adapter(payload)
+
+    assert isinstance(result, str)
+    assert result == to_json(payload)
+    assert json.loads(result) == expected
+    assert json_converter(result.encode("utf-8")) == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected", "expected_literal"),
+    [
+        pytest.param({"drink": "cafe\u0301"}, {"drink": "cafe\u0301"}, "cafe\u0301", id="fast-path-combining-accent"),
+        pytest.param(
+            {"greeting": "日本語", "icon": "🚀"},
+            {"greeting": "日本語", "icon": "🚀"},
+            "日本語",
+            id="fast-path-japanese-and-emoji",
+        ),
+        pytest.param({1: "cafe\u0301"}, {"1": "cafe\u0301"}, "cafe\u0301", id="fallback-int-key-combining-accent"),
+        pytest.param(
+            {True: "日本語", None: "🚀"},
+            {"true": "日本語", "null": "🚀"},
+            "🚀",
+            id="fallback-bool-none-keys-japanese-and-emoji",
+        ),
+        pytest.param(
+            {"nested": {1: "cafe\u0301 日本語 🚀"}},
+            {"nested": {"1": "cafe\u0301 日本語 🚀"}},
+            "cafe\u0301 日本語 🚀",
+            id="fallback-nested-int-key-utf8",
+        ),
+    ],
+)
+def test_json_adapter_preserves_utf8_without_ascii_escaping(payload: Any, expected: Any, expected_literal: str) -> None:
+    """Default aiosqlite json_adapter keeps non-ASCII UTF-8 unescaped on both serialization paths."""
+    result = json_adapter(payload)
+
+    assert isinstance(result, str)
+    assert expected_literal in result
+    assert "\\u" not in result
+    assert result == to_json(payload)
+    assert json.loads(result) == expected
+    assert json_converter(result.encode("utf-8")) == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"key": "value"}, id="string-key-dict"),
+        pytest.param({1: "a"}, id="int-key-dict"),
+        pytest.param([1, "cafe\u0301"], id="list-payload"),
+    ],
+)
+def test_json_adapter_custom_serializer_authoritative(payload: Any) -> None:
+    """Explicit custom serializer is invoked directly and its output is returned verbatim."""
+    seen: list[Any] = []
+
+    def custom_serializer(value: Any) -> str:
+        seen.append(value)
+        return f"custom:{len(value)}"
+
+    result = json_adapter(payload, serializer=custom_serializer)
+
+    assert result == f"custom:{len(payload)}"
+    assert seen == [payload]
+
+
+def test_json_adapter_custom_serializer_propagates_error() -> None:
+    """Explicit custom serializer errors propagate without falling back."""
+
+    def strict_serializer(_value: Any) -> str:
+        msg = "custom serializer rejected payload"
+        raise TypeError(msg)
+
+    with pytest.raises(TypeError, match="custom serializer rejected payload"):
+        json_adapter({1: "a"}, serializer=strict_serializer)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"key": "value", "drink": "cafe\u0301"}, id="string-key-utf8"),
+        pytest.param({1: "a"}, id="int-key"),
+        pytest.param({True: 1, None: 2}, id="bool-and-none-keys"),
+        pytest.param({1.5: "f"}, id="float-key"),
+        pytest.param({"nested": {1: "日本語", 2: "🚀"}}, id="nested-int-key-utf8"),
+        pytest.param(
+            {
+                1: Decimal("12.5"),
+                2: UUID("12345678-1234-5678-1234-567812345678"),
+                None: dt.datetime(2026, 1, 15, 10, 30, 0, tzinfo=dt.UTC),
+            },
+            id="non-string-keys-default-type-encoders",
+        ),
+    ],
+)
+def test_json_adapter_matches_sqlite_parity(payload: Any) -> None:
+    """aiosqlite json_adapter produces identical JSON output to sqlite json_adapter."""
+    assert json_adapter(payload) == sqlite_json_adapter(payload)

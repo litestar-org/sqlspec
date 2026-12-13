@@ -129,7 +129,34 @@ async def test_close_open_streams_is_idempotent(mode: str, database: str) -> Non
         stream = session.select_stream(_QUERY, chunk_size=1)
         assert await next_row(stream) == {"x": "A0"}
         await resolve(session._close_open_streams())
+        assert session._open_streams is None
         await resolve(session._close_open_streams())
+        assert session._open_streams is None
+        with pytest.raises(ImproperConfigurationError):
+            await next_row(stream)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("initial_streams", [[], None], ids=["empty", "none"])
+async def test_close_open_streams_noop_when_empty_or_none(
+    mode: str, database: str, initial_streams: "list[Any] | None"
+) -> None:
+    """Closing open streams is a no-op when empty or None and resets active streams to None."""
+    async with open_session(mode, database) as session:
+        session._open_streams = initial_streams
+        await resolve(session._close_open_streams())
+        assert session._open_streams is initial_streams
+        await resolve(session._close_open_streams())
+        assert session._open_streams is initial_streams
+
+        session._open_streams = []
+        stream = session.select_stream(_QUERY, chunk_size=1)
+        assert await next_row(stream) == {"x": "A0"}
+        assert len(session._open_streams) == 1
+        await resolve(session._close_open_streams())
+        assert session._open_streams is None
+        await resolve(session._close_open_streams())
+        assert session._open_streams is None
         with pytest.raises(ImproperConfigurationError):
             await next_row(stream)
 

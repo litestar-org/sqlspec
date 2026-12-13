@@ -15,8 +15,12 @@ Test Coverage:
 """
 
 import logging
+import pickle
+import subprocess
+import sys
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, cast, get_args
 from unittest.mock import Mock, patch
@@ -26,8 +30,10 @@ import sqlglot
 from sqlglot import expressions as exp
 from sqlglot.errors import ParseError
 
+import sqlspec.core.compiler as compiler_module
 from sqlspec.core import (
     CompiledSQL,
+    OperationProfile,
     OperationType,
     ParameterProcessor,
     ParameterProfile,
@@ -40,8 +46,8 @@ from sqlspec.core import (
     is_copy_to_operation,
 )
 from sqlspec.core._pipeline import compile_with_pipeline, reset_statement_pipeline_cache
+from sqlspec.core.compiler import PROCESSED_STATE_SLOTS, ProcessedState
 from sqlspec.core.parameters import structural_fingerprint
-from sqlspec.core.parameters._processor import _make_cache_key_tuple
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.core.statement import SQL, get_default_config
 from sqlspec.exceptions import SQLBuilderError, SQLParsingError
@@ -356,9 +362,11 @@ def test_cache_key_generation(basic_statement_config: "StatementConfig") -> None
     assert key1 != key6
 
     assert isinstance(key1, tuple)
-    assert key1 == _make_cache_key_tuple(
-        "SELECT * FROM users", fp1, processor._input_style, processor._exec_style, processor._dialect_str, False
-    )
+    assert key1 == ("SELECT * FROM users", fp1, False)
+
+    expr_override = sqlglot.parse_one("SELECT * FROM users")
+    key_with_expr = processor._make_cache_key("SELECT * FROM users", fp1, expression=expr_override)
+    assert key_with_expr == ("SELECT * FROM users", fp1, False, hash(expr_override))
 
 
 def test_cache_eviction(basic_statement_config: "StatementConfig") -> None:
@@ -1407,3 +1415,356 @@ def test_statement_nesting_overflow_raises_parsing_error(basic_statement_config:
 
     with pytest.raises(SQLParsingError, match="nesting exceeds"):
         processor.compile("SELECT * FROM t WHERE a = ?", [1])
+
+
+def test_compiler_processed_state_contract_and_pickle() -> None:
+    assert "ProcessedState" in compiler_module.__all__
+    assert "PROCESSED_STATE_SLOTS" in compiler_module.__all__
+    assert ProcessedState.__slots__ == PROCESSED_STATE_SLOTS
+
+    shared_expr = sqlglot.parse_one("SELECT id FROM users WHERE id = 1")
+    state = ProcessedState(
+        "SELECT id FROM users WHERE id = ?",
+        [1],
+        shared_expr,
+        "SELECT",
+        ("id",),
+        True,
+        42,
+        ("seq", (int,)),
+        {1: "INT"},
+        [],
+        ParameterProfile.empty(),
+        OperationProfile(returns_rows=True, modifies_rows=False, is_read_only=True),
+        False,
+        True,
+    )
+    assert isinstance(hash(state), int)
+    assert state.expression_is_shared is True
+
+    owned = state.ensure_owned_expression()
+    assert owned is not None
+    assert owned is not shared_expr
+    assert state.expression_is_shared is False
+    assert state.ensure_owned_expression() is owned
+
+    restored = pickle.loads(pickle.dumps(state))
+    assert isinstance(restored, ProcessedState)
+    assert restored.compiled_sql == state.compiled_sql
+    assert restored.filter_hash == 42
+    assert restored.parameter_fingerprint == ("seq", (int,))
+
+    state.reset()
+    assert state.compiled_sql == ""
+    assert state.execution_parameters == []
+    assert state.parsed_expression is None
+    assert state.operation_type == "COMMAND"
+    assert state.expression_is_shared is False
+
+
+def test_compiler_reload_attaches_single_sqlglot_log_filter() -> None:
+    script = """
+import importlib
+import logging
+import sqlspec.core.compiler as compiler_module
+from sqlspec.utils.logging import SqlglotCommandFallbackFilter
+for logger_name in ("sqlglot", "sqlglot.scope", "sqlglot.generator"):
+    filters = logging.getLogger(logger_name).filters
+    assert sum(isinstance(f, SqlglotCommandFallbackFilter) for f in filters) == 1
+importlib.reload(compiler_module)
+for logger_name in ("sqlglot", "sqlglot.scope", "sqlglot.generator"):
+    filters = logging.getLogger(logger_name).filters
+    assert sum(isinstance(f, SqlglotCommandFallbackFilter) for f in filters) == 1
+"""
+    subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+
+
+def test_compile_to_state_miss_mru_hit_l2_hit_and_expression_override(
+    basic_statement_config: "StatementConfig",
+) -> None:
+    processor = SQLProcessor(basic_statement_config, max_cache_size=4)
+    sql_a = "SELECT id FROM users WHERE id = ?"
+    sql_b = "SELECT name FROM users WHERE id = ?"
+
+    state_miss = processor.compile_to_state(sql_a, [1], filter_hash=101)
+    assert isinstance(state_miss, ProcessedState)
+    assert state_miss.compiled_sql == sql_a
+    assert state_miss.execution_parameters == [1]
+    assert state_miss.filter_hash == 101
+    assert state_miss.parameter_fingerprint == structural_fingerprint([1])
+    assert state_miss.expression_is_shared is True
+    assert state_miss.parsed_expression is not None
+    assert processor.cache_stats["misses"] == 1
+    assert processor.cache_stats["hits"] == 0
+
+    state_mru = processor.compile_to_state(sql_a, [2], filter_hash=202)
+    assert isinstance(state_mru, ProcessedState)
+    assert state_mru.execution_parameters == [2]
+    assert state_mru.filter_hash == 202
+    assert state_mru.expression_is_shared is True
+    assert processor.cache_stats["hits"] == 1
+
+    processor.compile_to_state(sql_b, [3], filter_hash=303)
+    assert processor.cache_stats["misses"] == 2
+
+    state_l2 = processor.compile_to_state(sql_a, [4], filter_hash=404)
+    assert isinstance(state_l2, ProcessedState)
+    assert state_l2.execution_parameters == [4]
+    assert state_l2.filter_hash == 404
+    assert state_l2.expression_is_shared is True
+    assert processor.cache_stats["hits"] == 2
+
+    override_a = sqlglot.parse_one("DELETE FROM users WHERE id = ?")
+    override_b = sqlglot.parse_one("UPDATE users SET active = 0 WHERE id = ?")
+    state_override_a = processor.compile_to_state(sql_a, [5], expression=override_a)
+    state_override_b = processor.compile_to_state(sql_a, [6], expression=override_b)
+    assert state_override_a.operation_type == "DELETE"
+    assert state_override_b.operation_type == "UPDATE"
+
+    state_after_override = processor.compile_to_state(sql_a, [7])
+    assert state_after_override.operation_type == "SELECT"
+    assert state_after_override.execution_parameters == [7]
+
+
+def test_compile_to_state_preserves_state_param_fingerprint_on_static_script_and_bypass() -> None:
+    static_config = StatementConfig(
+        dialect="sqlite",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.QMARK,
+            supported_parameter_styles={ParameterStyle.QMARK},
+            supported_execution_parameter_styles={ParameterStyle.STATIC},
+            default_execution_parameter_style=ParameterStyle.STATIC,
+            needs_static_script_compilation=True,
+        ),
+    )
+    processor = SQLProcessor(static_config)
+    expected_fp = structural_fingerprint([42])
+
+    state = processor.compile_to_state(
+        "SELECT * FROM users WHERE id = ?", [42], param_fingerprint=None, state_param_fingerprint=expected_fp
+    )
+    assert state.parameter_fingerprint == expected_fp
+    assert state.expression_is_shared is True
+    assert processor.cache_stats["hits"] == 0
+    assert processor.cache_stats["misses"] == 0
+    assert processor._last_mru is None
+
+    no_parse_config = StatementConfig(dialect="sqlite", enable_parsing=False, enable_caching=False)
+    no_parse_processor = SQLProcessor(no_parse_config)
+    no_parse_state = no_parse_processor.compile_to_state(
+        "SELECT 1", None, filter_hash=7, state_param_fingerprint=("custom",)
+    )
+    assert no_parse_state.parsed_expression is None
+    assert no_parse_state.expression_is_shared is False
+    assert no_parse_state.filter_hash == 7
+    assert no_parse_state.parameter_fingerprint == ("custom",)
+
+
+def test_compile_to_state_dynamic_sqlcommenter_and_output_transformer() -> None:
+    def tag_output(sql: str, params: Any) -> "tuple[str, Any]":
+        return f"{sql} /* out */", params
+
+    config = StatementConfig(
+        dialect="sqlite", enable_sqlcommenter=True, sqlcommenter_enable_context=True, output_transformer=tag_output
+    )
+    processor = SQLProcessor(config)
+
+    with SQLCommenterContext.scope({"route": "/alpha"}):
+        first = processor.compile_to_state("SELECT ?", [1])
+    with SQLCommenterContext.scope({"route": "/beta"}):
+        second = processor.compile_to_state("SELECT ?", [2])
+
+    assert "/* out */" in first.compiled_sql
+    assert "route='%2Falpha'" in first.compiled_sql
+    assert "/* out */" in second.compiled_sql
+    assert "route='%2Fbeta'" in second.compiled_sql
+    assert "route='%2Falpha'" not in second.compiled_sql
+    assert second.execution_parameters == [2]
+    assert processor.cache_stats["hits"] == 1
+    assert processor._last_mru is not None
+    assert "route=" not in processor._last_mru[1].compiled_sql
+
+
+def test_exact_lru_eviction_order_in_compiled_and_parse_caches(basic_statement_config: "StatementConfig") -> None:
+    processor = SQLProcessor(basic_statement_config, max_cache_size=3, parse_cache_size=3)
+
+    processor.compile("SELECT 1", None)
+    processor.compile("SELECT 2", None)
+    processor.compile("SELECT 1", None)
+    processor.compile("SELECT 3", None)
+    processor.compile("SELECT 4", None)
+
+    assert processor._make_cache_key("SELECT 1", None) in processor._cache
+    assert processor._make_cache_key("SELECT 2", None) not in processor._cache
+    assert processor._make_cache_key("SELECT 3", None) in processor._cache
+    assert processor._make_cache_key("SELECT 4", None) in processor._cache
+
+    parse_processor = SQLProcessor(basic_statement_config, cache_enabled=False, parse_cache_size=3)
+    parse_processor.compile("SELECT 1", None)
+    parse_processor.compile("SELECT 2", None)
+    parse_processor.compile("SELECT 1", None)
+    parse_processor.compile("SELECT 3", None)
+    parse_processor.compile("SELECT 4", None)
+
+    parse_dialect = parse_processor._dialect_str
+    assert SQLProcessor._make_parse_cache_key("SELECT 1", parse_dialect) in parse_processor._parse_cache
+    assert SQLProcessor._make_parse_cache_key("SELECT 2", parse_dialect) not in parse_processor._parse_cache
+    assert SQLProcessor._make_parse_cache_key("SELECT 3", parse_dialect) in parse_processor._parse_cache
+    assert SQLProcessor._make_parse_cache_key("SELECT 4", parse_dialect) in parse_processor._parse_cache
+
+
+@requires_interpreted
+def test_compile_to_state_skips_compiled_sql_allocation_on_warm_hits(basic_statement_config: "StatementConfig") -> None:
+    processor = SQLProcessor(basic_statement_config, max_cache_size=4)
+    processor.compile_to_state("SELECT id FROM users WHERE id = ?", [1])
+    processor.compile_to_state("SELECT name FROM users WHERE id = ?", [2])
+
+    with patch.object(compiler_module, "CompiledSQL", side_effect=AssertionError("unexpected CompiledSQL allocation")):
+        mru_state = processor.compile_to_state("SELECT name FROM users WHERE id = ?", [3], filter_hash=11)
+        l2_state = processor.compile_to_state("SELECT id FROM users WHERE id = ?", [4], filter_hash=22)
+
+    assert mru_state.execution_parameters == [3]
+    assert mru_state.filter_hash == 11
+    assert l2_state.execution_parameters == [4]
+    assert l2_state.filter_hash == 22
+    assert processor.cache_stats["hits"] == 2
+
+
+def test_parse_cache_stores_interned_operation_profile_singleton(basic_statement_config: "StatementConfig") -> None:
+    processor = SQLProcessor(basic_statement_config)
+    result = processor.compile("SELECT id FROM users WHERE id = ?", [1])
+    entry = next(iter(processor._parse_cache.values()))
+    assert isinstance(entry[2], OperationProfile)
+    assert entry[2] is result.operation_profile
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "style", "params", "expected_casts", "expected_returns_rows", "expected_modifies_rows"),
+    [
+        (
+            "INSERT INTO users (id, payload) VALUES ($1, $2::jsonb)",
+            "postgres",
+            ParameterStyle.NUMERIC,
+            [1, "{}"],
+            {2: "JSONB"},
+            False,
+            True,
+        ),
+        (
+            "INSERT INTO users (id, payload) VALUES ($1, CAST($2 AS TEXT))",
+            "postgres",
+            ParameterStyle.NUMERIC,
+            [1, "v"],
+            {2: "TEXT"},
+            False,
+            True,
+        ),
+        (
+            "INSERT INTO users (id, payload) VALUES ($1, cast($2 as text))",
+            "postgres",
+            ParameterStyle.NUMERIC,
+            [1, "v"],
+            {2: "TEXT"},
+            False,
+            True,
+        ),
+        (
+            "UPDATE users SET name = CoNvErT(?, CHAR) WHERE id = ?",
+            "mysql",
+            ParameterStyle.QMARK,
+            ["alice", 1],
+            {1: "CHAR"},
+            False,
+            True,
+        ),
+        ("INSERT INTO users (id, name) VALUES ($1, $2)", "postgres", ParameterStyle.NUMERIC, [1, "a"], {}, False, True),
+        (
+            "INSERT INTO users (id, name) VALUES ($1, $2) RETURNING id",
+            "postgres",
+            ParameterStyle.NUMERIC,
+            [1, "a"],
+            {},
+            True,
+            True,
+        ),
+        ("UPDATE users SET name = $1 WHERE id = $2", "postgres", ParameterStyle.NUMERIC, ["a", 1], {}, False, True),
+        ("DELETE FROM users WHERE id = $1", "postgres", ParameterStyle.NUMERIC, [1], {}, False, True),
+        (
+            "SELECT $1, CAST($2 AS INT), $3::text FROM users",
+            "postgres",
+            ParameterStyle.NUMERIC,
+            [1, 2, "3"],
+            {2: "INT", 3: "TEXT"},
+            True,
+            False,
+        ),
+    ],
+)
+def test_cast_guard_and_operation_profile_flags(
+    sql: str,
+    dialect: str,
+    style: ParameterStyle,
+    params: "list[Any]",
+    expected_casts: "dict[int, str]",
+    expected_returns_rows: bool,
+    expected_modifies_rows: bool,
+) -> None:
+    param_config = ParameterStyleConfig(
+        default_parameter_style=style,
+        supported_parameter_styles={style},
+        supported_execution_parameter_styles={style},
+        default_execution_parameter_style=style,
+    )
+    config = StatementConfig(dialect=dialect, parameter_config=param_config, enable_validation=False)
+    processor = SQLProcessor(config)
+
+    result = processor.compile(sql, params)
+
+    assert result.parameter_casts == expected_casts
+    assert result.operation_profile.returns_rows is expected_returns_rows
+    assert result.operation_profile.modifies_rows is expected_modifies_rows
+
+
+@requires_interpreted
+def test_plain_dml_skips_ast_walk_for_casts(postgres_statement_config: "StatementConfig") -> None:
+    processor = SQLProcessor(postgres_statement_config)
+    with patch.object(SQLProcessor, "_parameter_casts", side_effect=AssertionError("unexpected cast walk")):
+        result = processor.compile("INSERT INTO users (id, name) VALUES ($1, $2)", [1, "alice"])
+        second_processor = SQLProcessor(postgres_statement_config, cache_enabled=False, parse_cache_size=8)
+        first_parse = second_processor.compile("UPDATE users SET name = $1 WHERE id = $2", ["bob", 1])
+        second_parse = second_processor.compile("UPDATE users SET name = $1 WHERE id = $2", ["carol", 2])
+
+    assert result.parameter_casts == {}
+    assert result.operation_profile.modifies_rows is True
+    assert result.operation_profile.returns_rows is False
+    assert first_parse.parameter_casts == {}
+    assert second_parse.parameter_casts == {}
+    assert second_processor.cache_stats["parse_hits"] == 1
+
+
+def test_concurrent_compile_and_compile_to_state_atomic_mru(basic_statement_config: "StatementConfig") -> None:
+    processor = SQLProcessor(basic_statement_config, max_cache_size=8)
+    queries = [(f"SELECT {idx} AS col, ? AS param", [idx]) for idx in range(4)]
+    barrier = threading.Barrier(8)
+
+    def worker(worker_id: int) -> None:
+        barrier.wait()
+        for step in range(40):
+            sql, params = queries[(worker_id + step) % len(queries)]
+            if (worker_id + step) % 2 == 0:
+                compiled = processor.compile(sql, params)
+                assert compiled.compiled_sql == sql
+                assert compiled.execution_parameters == params
+            else:
+                state = processor.compile_to_state(sql, params, filter_hash=worker_id)
+                assert state.compiled_sql == sql
+                assert state.execution_parameters == params
+                assert state.filter_hash == worker_id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, idx) for idx in range(8)]
+        for future in futures:
+            future.result()
+
+    assert processor._last_mru is not None
+    assert processor._last_mru[0][0] == processor._last_mru[1].compiled_sql

@@ -1,12 +1,27 @@
 """Tests for msgspec schema conversion."""
 
+import datetime as dt
+import sys
 from typing import Annotated, Any
+from uuid import UUID
 
 import msgspec
 import pytest
 
 import sqlspec.utils.schema as schema_utils
-from sqlspec.utils.schema import to_schema
+import sqlspec.utils.schema._msgspec as schema_msgspec
+import sqlspec.utils.schema._numpy as schema_numpy
+from sqlspec.core import SQL, SQLResult
+from sqlspec.utils.schema import (
+    _DEFAULT_TYPE_DECODERS,
+    _TUPLE_HYDRATE_FALLBACK,
+    _default_msgspec_deserializer,
+    to_schema,
+    try_hydrate_tuple_row_to_msgspec,
+    try_hydrate_tuple_rows_to_msgspec,
+)
+from sqlspec.utils.schema._msgspec import MSGSPEC_CODEC, MsgspecCodec
+from sqlspec.utils.schema._numpy import NumpyConverter
 
 
 def _upper_field(name: str) -> str:
@@ -162,7 +177,7 @@ def test_msgspec_unknown_fields_remain_validation_errors() -> None:
 def test_msgspec_ambiguous_union_is_not_normalized() -> None:
     payload = {"item_name": "a", "item_count": 1}
 
-    assert schema_utils._normalize_msgspec_input(payload, CamelChild | int) is payload
+    assert MSGSPEC_CODEC.normalize_input(payload, CamelChild | int) is payload
 
 
 def test_msgspec_field_plan_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,7 +250,7 @@ def test_top_level_python_names_still_normalize() -> None:
 )
 def test_field_type_may_need_nested_normalization_tightened(annotation: Any, expected: bool) -> None:
     """Scalar containers stay on the fast path while nested Struct or Any containers normalize."""
-    assert schema_utils._field_type_may_need_nested_normalization(annotation) is expected
+    assert MSGSPEC_CODEC.field_type_may_need_nested_normalization(annotation) is expected
 
 
 def test_convert_msgspec_skips_numpy_fallback_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,7 +262,7 @@ def test_convert_msgspec_skips_numpy_fallback_when_absent(monkeypatch: pytest.Mo
     def fail_numpy(_obj: Any) -> Any:
         pytest.fail("_convert_numpy_recursive should not run when no ndarray is present")
 
-    monkeypatch.setattr(schema_utils, "_convert_numpy_recursive", fail_numpy)
+    monkeypatch.setattr(schema_numpy, "_convert_numpy_recursive", fail_numpy)
     with pytest.raises(msgspec.ValidationError):
         to_schema({"count": "bad"}, schema_type=_Item)
 
@@ -267,3 +282,375 @@ def test_convert_msgspec_flat_primitive_dict_fast_path() -> None:
         _FlatRow(id=1, name="a", ratio=1.5, active=True),
         _FlatRow(id=2, name="b", ratio=2.5, active=False),
     ]
+
+
+class _ArrayLikeStruct(msgspec.Struct, array_like=True):
+    id: int
+    name: str
+
+
+class _TagBoolStruct(msgspec.Struct, tag=True):
+    id: int
+    name: str
+
+
+class _TagStringStruct(msgspec.Struct, tag="v1"):
+    id: int
+    name: str
+
+
+class _TagFieldStruct(msgspec.Struct, tag_field="kind"):
+    id: int
+    name: str
+
+
+class _PostInitStruct(msgspec.Struct):
+    id: int
+    name: str
+
+    def __post_init__(self) -> None:
+        if self.id < 0:
+            msg = "id must be non-negative"
+            raise ValueError(msg)
+
+
+@pytest.mark.parametrize(
+    "schema_type",
+    [
+        pytest.param(_ArrayLikeStruct, id="array_like"),
+        pytest.param(_TagBoolStruct, id="tag_bool"),
+        pytest.param(_TagStringStruct, id="tag_string"),
+        pytest.param(_TagFieldStruct, id="tag_field"),
+        pytest.param(_PostInitStruct, id="post_init"),
+    ],
+)
+def test_tuple_hydration_rejects_array_like_tag_and_post_init(schema_type: type[msgspec.Struct]) -> None:
+    """Structs with array_like, tag, tag_field, or __post_init__ must opt out of direct tuple hydration."""
+    assert MSGSPEC_CODEC.field_plan(schema_type)[8] is None
+    assert try_hydrate_tuple_row_to_msgspec((1, "a"), ["id", "name"], schema_type) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows_to_msgspec([(1, "a")], ["id", "name"], schema_type) is None
+
+
+def test_post_init_and_array_like_preserve_msgspec_validation_error() -> None:
+    """Fallback to msgspec.convert preserves ValidationError wrapping for __post_init__, array_like, and tag."""
+    post_init_result = SQLResult(
+        statement=SQL("SELECT id, name FROM items"),
+        data=[(-1, "bad")],
+        rows_affected=1,
+        column_names=["id", "name"],
+        row_format="tuple",
+    )
+    with pytest.raises(msgspec.ValidationError, match="id must be non-negative"):
+        post_init_result.all(schema_type=_PostInitStruct)
+    with pytest.raises(msgspec.ValidationError, match="id must be non-negative"):
+        post_init_result.one(schema_type=_PostInitStruct)
+
+    array_like_result = SQLResult(
+        statement=SQL("SELECT id, name FROM items"),
+        data=[(1, "a")],
+        rows_affected=1,
+        column_names=["id", "name"],
+        row_format="tuple",
+    )
+    with pytest.raises(msgspec.ValidationError):
+        array_like_result.all(schema_type=_ArrayLikeStruct)
+
+    tagged_bad_result = SQLResult(
+        statement=SQL("SELECT type, id, name FROM items"),
+        data=[("wrong", 1, "a")],
+        rows_affected=1,
+        column_names=["type", "id", "name"],
+        row_format="tuple",
+    )
+    with pytest.raises(msgspec.ValidationError):
+        tagged_bad_result.all(schema_type=_TagStringStruct)
+
+
+def test_msgspec_codec_partial_cache_eviction_and_reset() -> None:
+    """MsgspecCodec retains the newest half of cached plans on overflow and clears on reset_cache."""
+    codec = MsgspecCodec()
+    dynamic_types = [msgspec.defstruct(f"DynStruct{idx}", [("id", int)]) for idx in range(1025)]
+
+    for struct_type in dynamic_types[:1024]:
+        codec.field_plan(struct_type)
+    assert len(codec._field_cache) == 1024
+
+    codec.field_plan(dynamic_types[1024])
+    assert len(codec._field_cache) == 513
+    assert dynamic_types[0] not in codec._field_cache
+    assert dynamic_types[511] not in codec._field_cache
+    assert dynamic_types[512] in codec._field_cache
+    assert dynamic_types[1023] in codec._field_cache
+    assert dynamic_types[1024] in codec._field_cache
+
+    codec.reset_cache()
+    assert len(codec._field_cache) == 0
+
+
+class _Arity1(msgspec.Struct):
+    a: int
+
+
+class _Arity2(msgspec.Struct):
+    a: int
+    b: str
+
+
+class _Arity3(msgspec.Struct):
+    a: int
+    b: str
+    c: float
+
+
+class _Arity4(msgspec.Struct):
+    a: int
+    b: str
+    c: float
+    d: bool
+
+
+class _Arity5(msgspec.Struct):
+    a: int
+    b: str
+    c: float
+    d: bool
+    e: bytes
+
+
+class _Arity6(msgspec.Struct):
+    a: int
+    b: str
+    c: float
+    d: bool
+    e: bytes
+    f: dt.date
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "columns", "row", "expected"),
+    [
+        pytest.param(_Arity1, ["a"], (1,), _Arity1(1), id="arity_1"),
+        pytest.param(_Arity2, ["a", "b"], (1, "x"), _Arity2(1, "x"), id="arity_2"),
+        pytest.param(_Arity3, ["a", "b", "c"], (1, "x", 1.5), _Arity3(1, "x", 1.5), id="arity_3"),
+        pytest.param(_Arity4, ["a", "b", "c", "d"], (1, "x", 1.5, True), _Arity4(1, "x", 1.5, True), id="arity_4"),
+        pytest.param(
+            _Arity5,
+            ["a", "b", "c", "d", "e"],
+            (1, "x", 1.5, True, b"ok"),
+            _Arity5(1, "x", 1.5, True, b"ok"),
+            id="arity_5",
+        ),
+        pytest.param(
+            _Arity6,
+            ["a", "b", "c", "d", "e", "f"],
+            (1, "x", 1.5, True, b"ok", dt.date(2026, 5, 1)),
+            _Arity6(1, "x", 1.5, True, b"ok", dt.date(2026, 5, 1)),
+            id="arity_6",
+        ),
+    ],
+)
+def test_single_row_tuple_hydration_bypasses_batch_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    schema_type: type[msgspec.Struct],
+    columns: list[str],
+    row: tuple[Any, ...],
+    expected: msgspec.Struct,
+) -> None:
+    """Single-row tuple hydration calls hydrate_row directly without batch wrapper lists."""
+
+    def fail_batch(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("try_hydrate_tuple_row_to_msgspec should not delegate to try_hydrate_tuple_rows_to_msgspec")
+
+    monkeypatch.setattr(schema_utils, "try_hydrate_tuple_rows_to_msgspec", fail_batch)
+    assert try_hydrate_tuple_row_to_msgspec(row, columns, schema_type) == expected
+
+
+def test_single_row_tuple_hydration_mapped_and_fallbacks() -> None:
+    """Single-row hydration supports reordered columns with defaults and returns sentinel on mismatch."""
+
+    class _WithDefault(msgspec.Struct):
+        id: int
+        name: str
+        active: bool = True
+
+    class _Strict(msgspec.Struct, forbid_unknown_fields=True):
+        id: int
+        name: str
+
+    assert try_hydrate_tuple_row_to_msgspec(("Ada", 1), ["name", "id"], _WithDefault) == _WithDefault(1, "Ada", True)
+    assert (
+        try_hydrate_tuple_row_to_msgspec({"id": 1, "name": "Ada"}, ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    )
+    assert try_hydrate_tuple_row_to_msgspec((1,), ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row_to_msgspec((1, "Ada", 9), ["id", "name", "extra"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row_to_msgspec(("1", "Ada"), ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row_to_msgspec((1,), ["id"], _WithDefault) is _TUPLE_HYDRATE_FALLBACK
+
+
+@pytest.mark.parametrize(
+    ("columns", "rows"),
+    [
+        pytest.param(
+            ["id", "day"],
+            [(1, dt.date(2026, 5, 1)), (2, dt.date(2026, 5, 2)), (3, "2026-05-03"), (4, dt.date(2026, 5, 4))],
+            id="exact_column_order",
+        ),
+        pytest.param(
+            ["day", "id"],
+            [(dt.date(2026, 5, 1), 1), (dt.date(2026, 5, 2), 2), ("2026-05-03", 3), (dt.date(2026, 5, 4), 4)],
+            id="reordered_columns",
+        ),
+    ],
+)
+def test_batch_tuple_hydration_coerces_only_failing_rows(
+    monkeypatch: pytest.MonkeyPatch, columns: list[str], rows: list[tuple[Any, ...]]
+) -> None:
+    """Batch hydration coerces only rows failing exact leaf checks without discarding valid rows."""
+
+    class _DatedRow(msgspec.Struct):
+        id: int
+        day: dt.date
+
+    original_convert = schema_msgspec.convert
+    convert_calls = 0
+
+    def spy_convert(*args: Any, **kwargs: Any) -> Any:
+        nonlocal convert_calls
+        convert_calls += 1
+        return original_convert(*args, **kwargs)
+
+    monkeypatch.setattr(schema_msgspec, "convert", spy_convert)
+    hydrated = try_hydrate_tuple_rows_to_msgspec(rows, columns, _DatedRow)
+
+    assert hydrated == [
+        _DatedRow(1, dt.date(2026, 5, 1)),
+        _DatedRow(2, dt.date(2026, 5, 2)),
+        _DatedRow(3, dt.date(2026, 5, 3)),
+        _DatedRow(4, dt.date(2026, 5, 4)),
+    ]
+    assert convert_calls == 1
+
+
+class _Arity1Float(msgspec.Struct):
+    a: float
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "columns", "rows", "expected"),
+    [
+        pytest.param(_Arity1Float, ["a"], [(1.5,), (2,)], [_Arity1Float(1.5), _Arity1Float(2.0)], id="arity_1"),
+        pytest.param(
+            _Arity3,
+            ["a", "b", "c"],
+            [(1, "x", 1.5), (2, "y", 3)],
+            [_Arity3(1, "x", 1.5), _Arity3(2, "y", 3.0)],
+            id="arity_3",
+        ),
+        pytest.param(
+            _Arity4,
+            ["a", "b", "c", "d"],
+            [(1, "x", 1.5, True), (2, "y", 3, False)],
+            [_Arity4(1, "x", 1.5, True), _Arity4(2, "y", 3.0, False)],
+            id="arity_4",
+        ),
+        pytest.param(
+            _Arity5,
+            ["a", "b", "c", "d", "e"],
+            [(1, "x", 1.5, True, b"a"), (2, "y", 3, False, b"b")],
+            [_Arity5(1, "x", 1.5, True, b"a"), _Arity5(2, "y", 3.0, False, b"b")],
+            id="arity_5",
+        ),
+        pytest.param(
+            _Arity6,
+            ["a", "b", "c", "d", "e", "f"],
+            [(1, "x", 1.5, True, b"a", dt.date(2026, 5, 1)), (2, "y", 2.5, False, b"b", "2026-05-02")],
+            [
+                _Arity6(1, "x", 1.5, True, b"a", dt.date(2026, 5, 1)),
+                _Arity6(2, "y", 2.5, False, b"b", dt.date(2026, 5, 2)),
+            ],
+            id="arity_6",
+        ),
+    ],
+)
+def test_batch_tuple_hydration_mixed_coercion_across_arities(
+    monkeypatch: pytest.MonkeyPatch,
+    schema_type: type[msgspec.Struct],
+    columns: list[str],
+    rows: list[tuple[Any, ...]],
+    expected: list[msgspec.Struct],
+) -> None:
+    """Mixed exact and coerced rows succeed across unrolled and generic arity hydration paths."""
+    original_convert = schema_msgspec.convert
+    convert_calls = 0
+
+    def spy_convert(*args: Any, **kwargs: Any) -> Any:
+        nonlocal convert_calls
+        convert_calls += 1
+        return original_convert(*args, **kwargs)
+
+    monkeypatch.setattr(schema_msgspec, "convert", spy_convert)
+    assert try_hydrate_tuple_rows_to_msgspec(rows, columns, schema_type) == expected
+    assert convert_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("columns", "rows"),
+    [
+        pytest.param(["a", "b"], [(1, "ok"), (2,)], id="exact_short_row"),
+        pytest.param(["a", "b"], [(1, "ok"), {"a": 2, "b": "dict"}], id="exact_non_tuple_row"),
+        pytest.param(["b", "a"], [("ok", 1), ("short",)], id="mapped_short_row"),
+        pytest.param(["b", "a"], [("ok", 1), ["list", 2]], id="mapped_non_tuple_row"),
+    ],
+)
+def test_batch_tuple_hydration_returns_none_on_structural_failures(columns: list[str], rows: list[Any]) -> None:
+    """Batch hydration returns None only when structural preconditions fail."""
+    assert try_hydrate_tuple_rows_to_msgspec(rows, columns, _Arity2) is None
+
+
+def test_msgspec_field_plan_precomputes_only_nested_fields() -> None:
+    """Field plan nested_fields contains only fields requiring nested normalization."""
+    fields, nested_fields, _, _, has_renames, has_nested_struct, _, _, _ = MSGSPEC_CODEC.field_plan(PrefsUser)
+    assert len(fields) == 3
+    assert has_renames is True
+    assert has_nested_struct is True
+    assert tuple(field[0] for field in nested_fields) == ("prefs",)
+
+
+@pytest.mark.parametrize(
+    ("target_type", "raw_value", "custom_marker"),
+    [
+        pytest.param(UUID, "12345678-1234-5678-1234-567812345678", "custom-uuid", id="uuid"),
+        pytest.param(dt.datetime, "2026-05-01T10:20:30Z", "custom-datetime", id="datetime"),
+        pytest.param(dt.date, "2026-05-01", "custom-date", id="date"),
+        pytest.param(dt.time, "10:20:30", "custom-time", id="time"),
+    ],
+)
+def test_default_msgspec_deserializer_custom_type_decoders_override_shortcuts(
+    target_type: type[Any], raw_value: str, custom_marker: str
+) -> None:
+    """Custom type_decoders run before exact-type shortcuts for UUID, datetime, date, and time."""
+
+    def match_target(candidate: Any) -> bool:
+        return candidate is target_type
+
+    def decode_custom(_t: Any, _v: Any) -> str:
+        return custom_marker
+
+    assert _default_msgspec_deserializer(target_type, raw_value, type_decoders=[(match_target, decode_custom)]) == (
+        custom_marker
+    )
+    default_none = _default_msgspec_deserializer(target_type, raw_value, type_decoders=None)
+    default_list = _default_msgspec_deserializer(target_type, raw_value, type_decoders=_DEFAULT_TYPE_DECODERS)
+    assert isinstance(default_none, target_type)
+    assert default_none == default_list
+
+
+def test_numpy_converter_does_not_import_numpy_when_unloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NumpyConverter checks sys.modules lazily and never imports numpy on its own."""
+    monkeypatch.delitem(sys.modules, "numpy", raising=False)
+    converter = NumpyConverter()
+    payload = {"values": [1, 2, 3]}
+
+    assert converter.ndarray_type() is None
+    assert converter.convert_recursive(payload) is payload
+    assert "numpy" not in sys.modules

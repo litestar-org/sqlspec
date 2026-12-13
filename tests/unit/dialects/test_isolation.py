@@ -1,8 +1,13 @@
 """Regression test verifying that Spanner dialects do not mutate base dialect behavior."""
 
 import importlib
+import subprocess
+import sys
 
-from sqlglot import exp, parse_one
+import pytest
+from sqlglot import Dialect, exp, parse_one
+from sqlglot.generators.bigquery import BigQueryGenerator
+from sqlglot.generators.postgres import PostgresGenerator
 
 import sqlspec.dialects.postgres._generators as pg_gen
 import sqlspec.dialects.postgres._operators as pg_ops
@@ -91,3 +96,62 @@ def test_postgres_generators_and_operators_reload_idempotent() -> None:
     importlib.reload(pg_gen)
     assert parse_one("SELECT a <=> b FROM t", dialect="pgvector").sql(dialect="pgvector") == "SELECT a <=> b FROM t"
     assert parse_one("SELECT 1", dialect="postgres").sql(dialect="postgres") == "SELECT 1"
+
+
+@pytest.mark.parametrize(
+    ("base_generator_cls", "base_dialect", "overlay_dialect"),
+    [(BigQueryGenerator, "bigquery", "spanner"), (PostgresGenerator, "postgres", "spangres")],
+)
+def test_spanner_does_not_mutate_base_generator_transforms(
+    base_generator_cls: type[BigQueryGenerator] | type[PostgresGenerator], base_dialect: str, overlay_dialect: str
+) -> None:
+    """Verify importing spanner dialects leaves BigQuery/Postgres TRANSFORMS untouched and isolated."""
+    assert not hasattr(base_generator_cls, "_sqlspec_spanner_generator_transforms")
+    for transform in base_generator_cls.TRANSFORMS.values():
+        assert not getattr(transform, "__module__", "").startswith("sqlspec.dialects.spanner")
+
+    base_dispatch = getattr(Dialect.get_or_raise(base_dialect).generator(), "_dispatch")
+    overlay_dispatch = getattr(Dialect.get_or_raise(overlay_dialect).generator(), "_dispatch")
+    assert overlay_dispatch is not base_dispatch
+    assert (
+        parse_one("SELECT COSINE_DISTANCE(a, b) FROM t", dialect=overlay_dialect).sql(dialect=overlay_dialect)
+        == "SELECT COSINE_DISTANCE(a, b) FROM t"
+    )
+
+
+def test_spanner_fresh_import_and_reload_preserve_base_transform_identities() -> None:
+    """Verify fresh import and reload of sqlspec.dialects.spanner add zero entries to base TRANSFORMS."""
+    script = """
+import importlib
+from sqlglot import parse_one
+from sqlglot.dialects.bigquery import BigQuery
+from sqlglot.dialects.postgres import Postgres
+from sqlglot.generators.bigquery import BigQueryGenerator
+from sqlglot.generators.postgres import PostgresGenerator
+
+_ = (BigQuery, Postgres)
+bq_before = list(BigQueryGenerator.TRANSFORMS.items())
+pg_before = list(PostgresGenerator.TRANSFORMS.items())
+
+import sqlspec.dialects.spanner
+import sqlspec.dialects.spanner._generators as spanner_gen
+
+for cls, before in ((BigQueryGenerator, bq_before), (PostgresGenerator, pg_before)):
+    after = list(cls.TRANSFORMS.items())
+    assert len(before) == len(after)
+    for (k1, v1), (k2, v2) in zip(before, after, strict=True):
+        assert k1 is k2 and v1 is v2
+
+importlib.reload(spanner_gen)
+
+for cls, before in ((BigQueryGenerator, bq_before), (PostgresGenerator, pg_before)):
+    after = list(cls.TRANSFORMS.items())
+    assert len(before) == len(after)
+    for (k1, v1), (k2, v2) in zip(before, after, strict=True):
+        assert k1 is k2 and v1 is v2
+
+assert parse_one("SELECT COSINE_DISTANCE(a, b) FROM t", dialect="spanner").sql(dialect="spanner") == "SELECT COSINE_DISTANCE(a, b) FROM t"
+assert parse_one("SELECT COSINE_DISTANCE(a, b) FROM t", dialect="spangres").sql(dialect="spangres") == "SELECT COSINE_DISTANCE(a, b) FROM t"
+"""
+    completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr

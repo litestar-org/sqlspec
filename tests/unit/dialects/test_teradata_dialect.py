@@ -1,7 +1,11 @@
 """Teradata generation contracts."""
 
 import pytest
-from sqlglot import parse_one, transpile
+from sqlglot import exp, parse_one, transpile
+from sqlglot.generators.teradata import TeradataGenerator
+
+from sqlspec.dialects.teradata import Vantage
+from sqlspec.dialects.teradata._generators import teradata_dispatch
 
 
 @pytest.mark.parametrize(
@@ -165,3 +169,100 @@ def test_teradata_stock_dialect_isolation() -> None:
         == "SELECT id FROM users ORDER BY id NULLS FIRST LIMIT 10 OFFSET 20"
     )
     assert transpile("SELECT id FROM users LIMIT 5", write="tsql")[0] == "SELECT TOP 5 id FROM users"
+
+
+def test_teradata_dispatch_caches_overlay_by_base_identity() -> None:
+    """Verify teradata_dispatch caches its overlay dict per base dispatch identity."""
+    base_a = dict(getattr(TeradataGenerator(dialect="teradata"), "_dispatch"))
+    base_b = dict(base_a)
+
+    overlay_a = teradata_dispatch(base_a)
+    assert teradata_dispatch(base_a) is overlay_a
+    overlay_b = teradata_dispatch(base_b)
+    assert overlay_b is not overlay_a
+    assert teradata_dispatch(base_b) is overlay_b
+
+    first_gen = Vantage().generator()
+    second_gen = Vantage().generator()
+    assert getattr(first_gen, "_dispatch") is getattr(second_gen, "_dispatch")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("SELECT id FROM users", "SELECT id FROM users"),
+        ("SELECT id FROM users WHERE active = 1 ORDER BY id", "SELECT id FROM users WHERE active = 1 ORDER BY id"),
+        ("SELECT id FROM a UNION ALL SELECT id FROM b", "SELECT id FROM a UNION ALL SELECT id FROM b"),
+        ("SELECT id FROM a INTERSECT SELECT id FROM b", "SELECT id FROM a INTERSECT SELECT id FROM b"),
+        ("SELECT id FROM a EXCEPT SELECT id FROM b", "SELECT id FROM a EXCEPT SELECT id FROM b"),
+    ],
+)
+def test_teradata_plain_queries_skip_ast_copy(source: str, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify plain SELECT and set-operation queries render without copying or mutating the AST."""
+    node = parse_one(source)
+    snapshot = node.copy()
+    gen = Vantage().generator()
+    copy_calls = 0
+
+    if hasattr(node, "__dict__"):
+        orig_copy = node.copy
+
+        def _spy_copy() -> exp.Expr:
+            nonlocal copy_calls
+            copy_calls += 1
+            return orig_copy()
+
+        monkeypatch.setattr(node, "copy", _spy_copy)
+
+    assert gen.sql(node) == expected
+    assert node == snapshot
+    assert copy_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("SELECT id FROM users LIMIT 5", "SELECT TOP 5 id FROM users"),
+        ("SELECT id FROM a FETCH FIRST 2 ROWS ONLY", "SELECT TOP 2 id FROM a"),
+        (
+            "SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 20",
+            "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30",
+        ),
+        (
+            "SELECT id FROM a UNION ALL SELECT id FROM b LIMIT 2",
+            "SELECT TOP 2 * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) AS _sqlspec_paged",
+        ),
+        (
+            "SELECT id FROM a UNION ALL SELECT id FROM b LIMIT 2 OFFSET 3",
+            "SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY 1) BETWEEN 4 AND 5",
+        ),
+    ],
+)
+def test_teradata_rewritten_queries_clone_without_mutating_ast(
+    source: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify queries requiring TOP/LIMIT, FETCH, or OFFSET rewrites clone before mutating and leave input AST intact."""
+    node = parse_one(source)
+    snapshot = node.copy()
+    limit_before = node.args.get("limit")
+    count_before = limit_before.args.get("count") if isinstance(limit_before, exp.Fetch) else None
+    gen = Vantage().generator()
+    copy_calls = 0
+
+    if hasattr(node, "__dict__"):
+        orig_copy = node.copy
+
+        def _spy_copy() -> exp.Expr:
+            nonlocal copy_calls
+            copy_calls += 1
+            return orig_copy()
+
+        monkeypatch.setattr(node, "copy", _spy_copy)
+
+    assert gen.sql(node) == expected
+    assert node == snapshot
+    assert gen.sql(node) == expected
+    if hasattr(node, "__dict__"):
+        assert copy_calls == 2
+    if isinstance(limit_before, exp.Fetch) and count_before is not None:
+        assert count_before.parent is limit_before

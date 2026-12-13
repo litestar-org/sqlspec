@@ -10,6 +10,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import inspect
+import os
 import threading
 import time
 from collections.abc import Coroutine
@@ -410,12 +411,13 @@ def test_default_async_executor_pid_change_rebuilds_managed_and_clears_caller_ow
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PID changes rebuild managed pools and clear caller-owned defaults."""
+    base_pid = os.getpid()
     try:
         _sync_tools_module.enable_default_async_thread_pool(max_workers=1)
         managed_executor = _sync_tools_module.get_default_async_executor()
-        monkeypatch.setattr(_sync_tools_module, "_managed_async_executor_pid", -1)
-
-        rebuilt_executor = _sync_tools_module.get_default_async_executor()
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "getpid", lambda: base_pid + 1)
+            rebuilt_executor = _sync_tools_module.get_default_async_executor()
 
         assert rebuilt_executor is not managed_executor
     finally:
@@ -424,12 +426,69 @@ def test_default_async_executor_pid_change_rebuilds_managed_and_clears_caller_ow
     caller_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         _sync_tools_module.set_default_async_executor(caller_executor)
-        monkeypatch.setattr(_sync_tools_module, "_default_async_executor_pid", -1)
-
-        fallback_executor = _sync_tools_module.get_default_async_executor()
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "getpid", lambda: base_pid + 2)
+            fallback_executor = _sync_tools_module.get_default_async_executor()
 
         assert fallback_executor is not caller_executor
         assert isinstance(fallback_executor, concurrent.futures.ThreadPoolExecutor)
+    finally:
+        _sync_tools_module.shutdown_default_async_executor()
+        caller_executor.shutdown(wait=False)
+
+
+@pytest.mark.parametrize(("initial_limit", "updated_limit"), [("1", "3"), ("2", "4")])
+def test_default_async_executor_env_change_refreshes_cached_pool(
+    monkeypatch: pytest.MonkeyPatch, initial_limit: str, updated_limit: str
+) -> None:
+    """Changing SQLSPEC_ASYNC_THREAD_LIMIT refreshes the lock-free cached managed pool."""
+    try:
+        _sync_tools_module.shutdown_default_async_executor()
+        monkeypatch.setenv(_sync_tools_module.ASYNC_THREAD_LIMIT_ENV, initial_limit)
+        first = _sync_tools_module.get_default_async_executor()
+        second = _sync_tools_module.get_default_async_executor()
+
+        assert first is second
+        assert first._max_workers == int(initial_limit)
+
+        monkeypatch.setenv(_sync_tools_module.ASYNC_THREAD_LIMIT_ENV, updated_limit)
+        refreshed = _sync_tools_module.get_default_async_executor()
+
+        assert refreshed is not first
+        assert refreshed._max_workers == int(updated_limit)
+        assert _sync_tools_module.get_default_async_executor() is refreshed
+    finally:
+        _sync_tools_module.shutdown_default_async_executor()
+
+
+def test_default_async_executor_precedence_and_explicit_max_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Caller-owned default beats managed pool, and explicit max_workers beats env changes."""
+    caller_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        _sync_tools_module.shutdown_default_async_executor()
+        monkeypatch.setenv(_sync_tools_module.ASYNC_THREAD_LIMIT_ENV, "2")
+        _sync_tools_module.enable_default_async_thread_pool(max_workers=3)
+        explicit_pool = _sync_tools_module.get_default_async_executor()
+        assert explicit_pool._max_workers == 3
+
+        monkeypatch.setenv(_sync_tools_module.ASYNC_THREAD_LIMIT_ENV, "5")
+        assert _sync_tools_module.get_default_async_executor() is explicit_pool
+
+        _sync_tools_module.set_default_async_executor(caller_executor)
+        assert _sync_tools_module.get_default_async_executor() is caller_executor
+
+        _sync_tools_module.enable_default_async_thread_pool(max_workers=4)
+        assert _sync_tools_module.get_default_async_executor() is caller_executor
+
+        _sync_tools_module.set_default_async_executor(None)
+        restored_pool = _sync_tools_module.get_default_async_executor()
+        assert restored_pool is not caller_executor
+        assert restored_pool._max_workers == 4
+
+        _sync_tools_module.enable_default_async_thread_pool(max_workers=None)
+        env_pool = _sync_tools_module.get_default_async_executor()
+        assert env_pool._max_workers == 5
+        assert not hasattr(_sync_tools_module, "run_in_thread")
     finally:
         _sync_tools_module.shutdown_default_async_executor()
         caller_executor.shutdown(wait=False)
@@ -722,50 +781,53 @@ def test_await_portal_cleanup() -> None:
     assert not manager.is_running
 
 
-# ---------------------------------------------------------------------------
-# Regression tests for the await-bridge fix in _AwaitWrapper.__call__().
-#
-# These tests verify the behavior when asyncio.current_task() returns non-None
-# (i.e. we are inside an async task on the same event loop).  Because
-# asyncio.to_thread / run_in_executor spawn worker threads where current_task()
-# returns None, we must mock asyncio.current_task and asyncio.get_running_loop
-# to exercise the relevant branches.
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("timeout_value", [5, 0.001, "custom-timeout", None])
+def test_await_forwards_timeout_kwarg_to_wrapped_coroutine(timeout_value: Any) -> None:
+    """await_ forwards caller timeout= kwargs to the wrapped coroutine via Portal._call_with_args."""
+
+    async def capture_timeout(label: str, *, timeout: Any = "missing") -> tuple[str, Any]:
+        await asyncio.sleep(0.01)
+        return label, timeout
+
+    sync_capture = await_(capture_timeout)
+    assert sync_capture("job", timeout=timeout_value) == ("job", timeout_value)
+
+
+async def test_await_raise_sync_error_false_works_inside_running_loop() -> None:
+    """await_ with raise_sync_error=False bridges via portal without raising on a running loop."""
+
+    async def async_add(x: int, y: int) -> int:
+        return x + y
+
+    sync_add = await_(async_add, raise_sync_error=False)
+    assert sync_add(19, 23) == 42
 
 
 @pytest.mark.skipif(_SYNC_TOOLS_COMPILED, reason="patch.object cannot intercept mypyc-compiled methods")
 def test_await_portal_fallback_when_current_task_exists() -> None:
-    """When current_task is non-None and raise_sync_error=False, await_ should
-    fall back to get_global_portal() instead of raising RuntimeError."""
-    from unittest.mock import MagicMock, patch
+    """When raise_sync_error=False, await_ skips get_running_loop and calls portal._call_with_args."""
 
-    async def async_double(x: int) -> int:
-        return x * 2
-
-    mock_loop = MagicMock()
-    mock_loop.is_running.return_value = True
+    async def async_double(x: int, *, timeout: int = 0) -> int:
+        return x * 2 + timeout
 
     mock_portal = MagicMock()
-    mock_portal.call.return_value = 42
+    mock_portal._call_with_args.return_value = 42
 
     with (
-        patch("asyncio.get_running_loop", return_value=mock_loop),
-        patch("asyncio.current_task", return_value=MagicMock()),
+        patch("asyncio.get_running_loop", side_effect=AssertionError("should not probe loop")),
         patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal) as mock_get_portal,
     ):
         sync_double = await_(async_double, raise_sync_error=False)
-        result = sync_double(21)
+        result = sync_double(21, timeout=5)
 
     assert result == 42
-    mock_get_portal.assert_called()
-    mock_portal.call.assert_called_once()
+    mock_get_portal.assert_called_once()
+    mock_portal._call_with_args.assert_called_once_with(async_double, (21,), {"timeout": 5})
 
 
 @pytest.mark.skipif(_SYNC_TOOLS_COMPILED, reason="patch.object cannot intercept mypyc-compiled methods")
 def test_await_raises_when_current_task_exists_and_raise_sync_error_true() -> None:
-    """When current_task is non-None and raise_sync_error=True, await_ should
-    raise RuntimeError with the appropriate message."""
-    from unittest.mock import MagicMock, patch
+    """When a loop is running and raise_sync_error=True, await_ raises RuntimeError."""
 
     async def async_func() -> int:
         return 1
@@ -773,10 +835,7 @@ def test_await_raises_when_current_task_exists_and_raise_sync_error_true() -> No
     mock_loop = MagicMock()
     mock_loop.is_running.return_value = True
 
-    with (
-        patch("asyncio.get_running_loop", return_value=mock_loop),
-        patch("asyncio.current_task", return_value=MagicMock()),
-    ):
+    with patch("asyncio.get_running_loop", return_value=mock_loop):
         sync_func = await_(async_func, raise_sync_error=True)
         with pytest.raises(RuntimeError, match="await_ cannot be called from within an async task"):
             sync_func()
@@ -784,24 +843,15 @@ def test_await_raises_when_current_task_exists_and_raise_sync_error_true() -> No
 
 @pytest.mark.skipif(_SYNC_TOOLS_COMPILED, reason="patch.object cannot intercept mypyc-compiled methods")
 def test_await_portal_fallback_propagates_exceptions() -> None:
-    """When using portal fallback (current_task non-None, raise_sync_error=False),
-    exceptions from the coroutine should propagate through the portal."""
-    from unittest.mock import MagicMock, patch
+    """Exceptions raised through portal._call_with_args propagate unchanged."""
 
     async def async_explode() -> int:
         raise ValueError("test error from async")
 
-    mock_loop = MagicMock()
-    mock_loop.is_running.return_value = True
-
     mock_portal = MagicMock()
-    mock_portal.call.side_effect = ValueError("test error from async")
+    mock_portal._call_with_args.side_effect = ValueError("test error from async")
 
-    with (
-        patch("asyncio.get_running_loop", return_value=mock_loop),
-        patch("asyncio.current_task", return_value=MagicMock()),
-        patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal),
-    ):
+    with patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal):
         sync_explode = await_(async_explode, raise_sync_error=False)
         with pytest.raises(ValueError, match="test error from async"):
             sync_explode()
@@ -809,28 +859,17 @@ def test_await_portal_fallback_propagates_exceptions() -> None:
 
 @pytest.mark.skipif(_SYNC_TOOLS_COMPILED, reason="patch.object cannot intercept mypyc-compiled methods")
 def test_await_delegates_to_portal_when_no_current_task() -> None:
-    """When the loop is running on the current thread and current_task is None (e.g. loop callback),
-    await_ must delegate to the background portal instead of deadlocking via run_coroutine_threadsafe."""
+    """await_ delegates directly to portal._call_with_args without functools.partial."""
 
     async def async_add(a: int, b: int) -> int:
         return a + b
 
-    mock_loop = MagicMock()
-    mock_loop.is_running.return_value = True
-
     mock_portal = MagicMock()
-    mock_portal.call.return_value = 7
+    mock_portal._call_with_args.return_value = 7
 
-    with (
-        patch("asyncio.get_running_loop", return_value=mock_loop),
-        patch("asyncio.current_task", return_value=None),
-        patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal),
-    ):
+    with patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal):
         sync_add = await_(async_add, raise_sync_error=False)
         result = sync_add(3, 4)
 
     assert result == 7
-    mock_portal.call.assert_called_once()
-    called_arg = mock_portal.call.call_args.args[0]
-    assert called_arg.func is async_add
-    assert called_arg.args == (3, 4)
+    mock_portal._call_with_args.assert_called_once_with(async_add, (3, 4), {})

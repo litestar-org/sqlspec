@@ -9,9 +9,11 @@ node so generation always emits the valid PostgreSQL-dialect ``TTL`` form.
 
 from typing import TYPE_CHECKING, Any
 
+from sqlglot import generator
 from sqlglot.dialects.postgres import Postgres
+from sqlglot.generators.postgres import PostgresGenerator
 
-from sqlspec.dialects.spanner._generators import SpangresGenerator
+from sqlspec.dialects.spanner._generators import SpangresGenerator, spangres_dispatch
 from sqlspec.dialects.spanner._parsers import SpangresParser, attach_hints
 
 if TYPE_CHECKING:
@@ -19,12 +21,20 @@ if TYPE_CHECKING:
 
 __all__ = ("Spangres",)
 
+_DISPATCH_ATTR = "_dispatch"
+
 
 class Spangres(Postgres):
     """Spanner PostgreSQL-compatible dialect."""
 
     Parser = SpangresParser
     Generator = SpangresGenerator
+
+    def generator(self, **opts: Any) -> generator.Generator:
+        """Return a Postgres generator whose dispatch table carries the Spangres handlers."""
+        instance = PostgresGenerator(dialect=self, **opts)
+        setattr(instance, _DISPATCH_ATTR, spangres_dispatch(getattr(instance, _DISPATCH_ATTR)))
+        return instance
 
     def parse(self, sql: str, **opts: Any) -> "list[exp.Expr | None]":
         """Parse Spangres SQL statements and attach hints."""

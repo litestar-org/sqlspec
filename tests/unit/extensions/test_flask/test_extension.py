@@ -796,3 +796,94 @@ def test_flask_commit_mode_redirect_and_manual_rollback_behavior(
     finally:
         reader.close()
     assert rows == ([("written",)] if expect_persisted else [])
+
+
+def test_flask_non_db_route_skips_teardown_work_while_db_routes_preserve_transactions(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-DB routes skip commit/rollback/release work while DB routes preserve commit, rollback, and exception cleanup."""
+    database = str(tmp_path / "skip_teardown.db")
+    setup = sqlite3.connect(database)
+    setup.execute("CREATE TABLE items (value TEXT)")
+    setup.commit()
+    setup.close()
+
+    config = SqliteConfig(
+        connection_config={"database": database}, extension_config={"flask": {"commit_mode": "autocommit"}}
+    )
+    app = Flask(__name__)
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+    plugin = SQLSpecPlugin(config, app)
+
+    counts = {"commit": 0, "rollback": 0, "release": 0}
+    orig_commit = plugin._execute_commit
+    orig_rollback = plugin._execute_rollback
+    orig_release = plugin._release_request_connection
+
+    def tracked_commit(*args: Any, **kwargs: Any) -> None:
+        counts["commit"] += 1
+        orig_commit(*args, **kwargs)
+
+    def tracked_rollback(*args: Any, **kwargs: Any) -> None:
+        counts["rollback"] += 1
+        orig_rollback(*args, **kwargs)
+
+    def tracked_release(*args: Any, **kwargs: Any) -> None:
+        counts["release"] += 1
+        orig_release(*args, **kwargs)
+
+    monkeypatch.setattr(plugin, "_execute_commit", tracked_commit)
+    monkeypatch.setattr(plugin, "_execute_rollback", tracked_rollback)
+    monkeypatch.setattr(plugin, "_release_request_connection", tracked_release)
+
+    @app.get("/health")
+    def health() -> str:
+        return "ok"
+
+    @app.get("/stream-health")
+    def stream_health() -> Response:
+        return Response(iter([b"ok"]), status=200, mimetype="text/plain")
+
+    @app.post("/write/<int:status>")
+    def write(status: int) -> tuple[str, int]:
+        session = plugin.get_session()
+        session.execute("INSERT INTO items VALUES (?)", (f"status-{status}",))
+        return "done", status
+
+    @app.get("/boom")
+    def boom() -> str:
+        session = plugin.get_session()
+        session.execute("INSERT INTO items VALUES (?)", ("boom",))
+        raise RuntimeError("boom")
+
+    try:
+        client = app.test_client()
+        assert client.get("/health").status_code == 200
+        with client.get("/stream-health") as stream_resp:
+            assert stream_resp.status_code == 200
+        assert counts == {"commit": 0, "rollback": 0, "release": 0}
+
+        assert client.post("/write/201").status_code == 201
+        assert counts == {"commit": 1, "rollback": 0, "release": 1}
+
+        assert client.post("/write/400").status_code == 400
+        assert counts == {"commit": 1, "rollback": 1, "release": 2}
+
+        with client.get("/boom") as err_resp:
+            assert err_resp.status_code == 500
+        assert counts == {"commit": 1, "rollback": 2, "release": 3}
+
+        app.config["PROPAGATE_EXCEPTIONS"] = True
+        with pytest.raises(RuntimeError, match="boom"):
+            client.get("/boom")
+        assert counts == {"commit": 1, "rollback": 3, "release": 4}
+    finally:
+        plugin.shutdown()
+        config.close_pool()
+
+    reader = sqlite3.connect(database)
+    try:
+        rows = reader.execute("SELECT value FROM items").fetchall()
+    finally:
+        reader.close()
+    assert rows == [("status-201",)]

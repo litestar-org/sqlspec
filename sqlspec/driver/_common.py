@@ -234,6 +234,23 @@ _POSITIONAL_DRIVER_STYLES: Final[frozenset[ParameterStyle]] = frozenset((
     ParameterStyle.POSITIONAL_PYFORMAT,
 ))
 _TOP_LIMIT_DIALECTS: Final[frozenset[str]] = frozenset({"tsql", "mssql"})
+_LINE_COMMENT_MARKERS: Final[dict[str, str]] = {"snowflake": "//", "mysql": "#", "mariadb": "#"}
+_LOAD_FROM_STORAGE_KWARGS: Final[frozenset[str]] = frozenset({
+    "arrow_schema",
+    "checkpoint_phase",
+    "checkpoint_table",
+    "concurrent_indexes",
+    "conflict_keys",
+    "drop_indexes",
+    "drop_stage_table",
+    "exclude_update_columns",
+    "executor",
+    "max_workers",
+    "on_conflict",
+    "stage_table",
+    "storage_options",
+    "type_casts",
+})
 _DYNAMIC_CALLABLE_COUNTER: Final = _itertools_count(1)
 
 
@@ -1867,18 +1884,16 @@ class CommonDriverAttributesMixin:
         "_cache_hit_executor",
         "_cache_hit_state",
         "_cache_holder",
+        "_execute_many_hit_executor",
         "_has_active_observability",
         "_observability",
         "_observability_generation",
         "_open_streams",
         "_pending_statement_profile",
-        "_processed_state_pool",
-        "_statement_cache",
-        "_statement_pool",
+        "_raw_select_executor",
         "_stmt_cache",
         "_stmt_cache_enabled",
         "_stmt_cache_max_size",
-        "_stmt_cache_rebind_processor",
         "_transaction_depth",
         "connection",
         "driver_features",
@@ -1913,7 +1928,7 @@ class CommonDriverAttributesMixin:
         self._pending_statement_profile: dict[str, Any] | None = None
         self._auto_begin_on_write = False
         self._transaction_depth = 0
-        self._open_streams: list[Any] = []
+        self._open_streams: list[Any] | None = None
         self._stmt_cache_max_size = self._statement_cache_size()
         shared_holder = self.driver_features.get("_statement_cache_holder")
         if (
@@ -1924,19 +1939,28 @@ class CommonDriverAttributesMixin:
             self._cache_holder = shared_holder
         else:
             self._cache_holder = StatementCacheHolder(self.statement_config, self._stmt_cache_max_size)
-        self._statement_cache: OrderedDict[str, SQL] = self._cache_holder._statement_cache
         self._stmt_cache: QueryCache = self._cache_holder.query_cache
-        self._stmt_cache_rebind_processor: ParameterProcessor = self._cache_holder.rebind_processor
         self._stmt_cache_enabled = False
         self._cache_hit_executor: (
             Callable[[Any, str, Any, CachedQuery, StatementConfig, Any], SQLResult | Awaitable[SQLResult | None] | None]
             | None
         ) = None
         self._cache_hit_state: Any = None
+        self._execute_many_hit_executor: (
+            Callable[[Any, str, Any, CachedQuery, StatementConfig, Any], SQLResult | Awaitable[SQLResult | None] | None]
+            | None
+        ) = None
+        self._raw_select_executor: (
+            Callable[
+                [Any, str, Any, CachedQuery, StatementConfig, Any],
+                tuple[list[Any], list[str], RowFormat]
+                | Awaitable[tuple[list[Any], list[str], RowFormat] | None]
+                | None,
+            ]
+            | None
+        ) = None
         self._has_active_observability = False
         self._observability_generation = -1
-        self._statement_pool: ObjectPool[SQL] | None = None
-        self._processed_state_pool: ObjectPool[ProcessedState] | None = None
         self._refresh_statement_cache_state()
 
     @property
@@ -1965,6 +1989,14 @@ class CommonDriverAttributesMixin:
         """Return True when native stack execution is disabled for this driver."""
         return bool(self.driver_features.get("stack_native_disabled", False))
 
+    @property
+    def _statement_cache(self) -> "OrderedDict[str, SQL]":
+        return self._cache_holder._statement_cache
+
+    @property
+    def _stmt_cache_rebind_processor(self) -> ParameterProcessor:
+        return self._cache_holder.rebind_processor
+
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Resolve the last inserted row identifier for the direct execution path.
 
@@ -1991,7 +2023,8 @@ class CommonDriverAttributesMixin:
     def attach_observability(self, runtime: "ObservabilityRuntime") -> None:
         """Attach or replace the observability runtime."""
         self._observability = runtime
-        self._refresh_statement_cache_state()
+        self._has_active_observability = not runtime.is_idle
+        self._observability_generation = runtime.hook_generation
 
     def storage_capabilities(self) -> "StorageCapabilities":
         """Return cached storage capabilities for the active driver.
@@ -2029,7 +2062,7 @@ class CommonDriverAttributesMixin:
             if profile is not None and profile.is_positional_only
             else params
         )
-        return self._stmt_cache_rebind_processor.transform_cached_parameters(
+        return self._cache_holder.rebind_processor.transform_cached_parameters(
             rebound_input,
             profile,
             config,
@@ -2376,6 +2409,9 @@ class CommonDriverAttributesMixin:
             The same stream, unchanged.
         """
         open_streams = self._open_streams
+        if open_streams is None:
+            self._open_streams = [stream]
+            return stream
         open_streams[:] = [open_stream for open_stream in open_streams if not open_stream._closed]
         open_streams.append(stream)
         return stream
@@ -2388,12 +2424,13 @@ class CommonDriverAttributesMixin:
         """
         self.connection = _CLOSED_CONNECTION
         open_streams = self._open_streams
-        self._open_streams = []
-        for open_stream in open_streams:
-            if isinstance(open_stream, SyncRowStream):
-                open_stream._close_for_session_exit(error=True)
-            else:
-                open_stream._mark_session_closed()
+        if open_streams is not None:
+            self._open_streams = None
+            for open_stream in open_streams:
+                if isinstance(open_stream, SyncRowStream):
+                    open_stream._close_for_session_exit(error=True)
+                else:
+                    open_stream._mark_session_closed()
         self._auto_begin_on_write = False
         self._stmt_cache_enabled = False
         self._transaction_depth = 0
@@ -2456,22 +2493,14 @@ class CommonDriverAttributesMixin:
         raise StorageCapabilityError(msg, capability=capability, remediation=remediation)
 
     def _get_statement_pool(self) -> "ObjectPool[SQL]":
-        pool = self._statement_pool
-        if pool is None:
-            pool = get_sql_pool()
-            self._statement_pool = pool
-        return pool
+        return get_sql_pool()
 
     def _get_processed_state_pool(self) -> "ObjectPool[ProcessedState]":
-        pool = self._processed_state_pool
-        if pool is None:
-            pool = get_processed_state_pool()
-            self._processed_state_pool = pool
-        return pool
+        return get_processed_state_pool()
 
     def _release_pooled_statement(self, statement: "SQL") -> None:
         if statement._pooled:
-            self._get_statement_pool().release(statement)
+            get_sql_pool().release(statement)
 
     def _cached_statement(
         self,
@@ -2508,6 +2537,68 @@ class CommonDriverAttributesMixin:
             expression_is_shared=True,
         )
         return SQL._create_cached_direct(sql, self.statement_config, direct_state, pooled=False)
+
+    def _cached_many_statement(
+        self,
+        sql: str,
+        cached: "CachedQuery",
+        execution_parameters: "ConvertedParameters",
+        *,
+        compiled_sql: str | None = None,
+    ) -> "SQL":
+        effective_compiled_sql = cached.compiled_sql if compiled_sql is None else compiled_sql
+        cached_state = cached.processed_state
+        direct_state = ProcessedState(
+            compiled_sql=effective_compiled_sql,
+            execution_parameters=execution_parameters,
+            parsed_expression=cached_state.parsed_expression,
+            operation_type=cached_state.operation_type,
+            input_named_parameters=cached_state.input_named_parameters,
+            applied_wrap_types=cached_state.applied_wrap_types,
+            filter_hash=cached_state.filter_hash,
+            parameter_fingerprint=cached_state.parameter_fingerprint,
+            parameter_casts=cached_state.parameter_casts,
+            validation_errors=cached_state.validation_errors,
+            parameter_profile=cached_state.parameter_profile,
+            operation_profile=cached_state.operation_profile,
+            is_many=True,
+            expression_is_shared=True,
+        )
+        stmt = SQL._create_cached_direct(sql, self.statement_config, direct_state, pooled=False)
+        stmt._is_many = True
+        return stmt
+
+    @staticmethod
+    def _skip_leading_line_comments(sql: str, dialect: "str | None") -> str:
+        """Drop leading dialect-specific line comments that the keyword scanner does not recognize."""
+        marker = _LINE_COMMENT_MARKERS.get(dialect or "")
+        if marker is None:
+            return sql
+        text = sql.lstrip()
+        while text.startswith(marker):
+            newline = text.find("\n")
+            if newline < 0:
+                return ""
+            text = text[newline + 1 :].lstrip()
+        return text
+
+    @staticmethod
+    def _many_parameters_already_prepared(
+        parameters: "list[Any]", statement_config: "StatementConfig", applied_wrap_types: bool
+    ) -> bool:
+        """Return True when execute_many parameters were already coerced during compile()."""
+        if statement_config.parameter_config.type_coercion_map:
+            return True
+        if applied_wrap_types:
+            return False
+        if not parameters:
+            return True
+        first = parameters[0]
+        if isinstance(first, (tuple, list)):
+            return not any(type(v) is TypedParameter for v in first)
+        if isinstance(first, dict):
+            return not any(type(v) is TypedParameter for v in first.values())
+        return type(first) is not TypedParameter
 
     def _bound_script_statements(self, statement: "SQL") -> "list[SQL] | None":
         """Split a parameterized script into per-statement ``SQL`` objects.
@@ -2590,7 +2681,7 @@ class CommonDriverAttributesMixin:
                     sequential_cursor += 1
             for position, length, replacement in rewrites[::-1]:
                 piece = piece[:position] + replacement + piece[position + length :]
-            parsed_keyword = _split_leading_keyword(_skip_leading_line_comments(piece, dialect))
+            parsed_keyword = _split_leading_keyword(self._skip_leading_line_comments(piece, dialect))
             binds = parsed_keyword is not None and parsed_keyword[0] in bind_keywords
             piece_statement = SQL(
                 piece, *piece_positional, statement_config=config if binds else script_config, **piece_named
@@ -2651,6 +2742,11 @@ class CommonDriverAttributesMixin:
     def _execute_cached_statement(self, statement: "SQL") -> "SQLResult | Awaitable[SQLResult]":
         raise NotImplementedError
 
+    def _execute_cached_many(
+        self, sql: str, parameter_sets: Any, cached: "CachedQuery", compiled_sql: str
+    ) -> "SQLResult | Awaitable[SQLResult]":
+        raise NotImplementedError
+
     def _execute_cached_statement_observed(
         self, statement: "SQL", compiled_sql: str, execution_parameters: Any, operation: "OperationType"
     ) -> "SQLResult | Awaitable[SQLResult]":
@@ -2683,6 +2779,8 @@ class CommonDriverAttributesMixin:
         if executor is None:
             self._cache_hit_executor = None
             self._cache_hit_state = None
+            self._execute_many_hit_executor = None
+            self._raw_select_executor = None
             return True
         if not callable(executor):
             msg = "Cached statement executor must be callable"
@@ -2695,6 +2793,8 @@ class CommonDriverAttributesMixin:
                 return False
         self._cache_hit_executor = executor
         self._cache_hit_state = state
+        self._execute_many_hit_executor = None
+        self._raw_select_executor = None
         return True
 
     def _execute_cache_hit_observed(
@@ -2711,7 +2811,8 @@ class CommonDriverAttributesMixin:
 
         Ineligible queries:
             - QC disabled or config mismatch
-            - Scripts or execute-many (multiple statements/param sets)
+            - Scripts (multiple statements)
+            - Execute-many with preserve_original_params_for_many enabled
             - Raw expressions (dynamic SQL)
             - Static script compilation (parameters embedded in SQL)
             - Filtered statements (dynamic WHERE clauses)
@@ -2721,21 +2822,26 @@ class CommonDriverAttributesMixin:
             return
         if statement.statement_config is not self.statement_config:
             return
-        if statement.is_script or statement.is_many:
+        if statement.is_script:
             return
         if statement.raw_expression is not None:
             return
         if not statement.raw_sql:
             return
-        if statement.statement_config.parameter_config.needs_static_script_compilation:
+        param_config = statement.statement_config.parameter_config
+        if param_config.needs_static_script_compilation:
+            return
+        is_many = statement.is_many
+        if is_many and param_config.preserve_original_params_for_many:
             return
         if len(statement.get_filters_view()) > 0:
             return
         if not statement.is_processed:
             return
-        if statement.statement_config.parameter_config.ast_transformer is not None:
+        if param_config.ast_transformer is not None:
             return
-        if self._stmt_cache.get(statement.raw_sql) is not None:
+        cache_key = f"\x00many:{statement.raw_sql}" if is_many else statement.raw_sql
+        if self._stmt_cache.get(cache_key) is not None:
             return
 
         processed = cast("ProcessedState", statement.get_processed_state())
@@ -2768,7 +2874,7 @@ class CommonDriverAttributesMixin:
             processed_state=cached_state,
             simple_wire_fast_path=not stmt_config._has_output_transformer and not stmt_config.enable_sqlcommenter,
         )
-        self._stmt_cache.set(statement.raw_sql, cached)
+        self._stmt_cache.set(cache_key, cached)
 
     def _should_force_select(self, statement: "SQL", cursor: object) -> bool:
         """Determine if a statement with unknown type should be treated as SELECT.
@@ -3099,7 +3205,7 @@ class CommonDriverAttributesMixin:
                 statement.is_many
                 and isinstance(execution_parameters, list)
                 and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
-                and _many_parameters_already_prepared(
+                and self._many_parameters_already_prepared(
                     execution_parameters, statement_config, processed.applied_wrap_types
                 )
             ):
@@ -3169,7 +3275,7 @@ class CommonDriverAttributesMixin:
                         if parameter_profile.is_positional_only
                         else statement.parameters
                     )
-                    prepared_parameters = self._stmt_cache_rebind_processor.transform_cached_parameters(
+                    prepared_parameters = self._cache_holder.rebind_processor.transform_cached_parameters(
                         rebound_input,
                         parameter_profile,
                         statement_config.parameter_config,
@@ -3203,7 +3309,9 @@ class CommonDriverAttributesMixin:
             statement.is_many
             and isinstance(execution_parameters, list)
             and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
-            and _many_parameters_already_prepared(execution_parameters, statement_config, processed.applied_wrap_types)
+            and self._many_parameters_already_prepared(
+                execution_parameters, statement_config, processed.applied_wrap_types
+            )
         ):
             prepared_parameters = execution_parameters
         else:
@@ -3772,19 +3880,6 @@ def cache_hit_hooks_unchanged(driver_type: type, owner: type) -> bool:
     return all(getattr(driver_type, name, None) is getattr(owner, name, None) for name in _CACHE_HIT_HOOKS)
 
 
-def _has_active_observability(driver: "CommonDriverAttributesMixin") -> bool:
-    """Return whether the driver's runtime has hooks, observers, or spans to notify.
-
-    The driver caches the answer and recomputes it when a lifecycle hook is registered on the runtime.
-    """
-    runtime = driver._observability
-    if runtime is None:
-        return False
-    if runtime.hook_generation != driver._observability_generation:
-        driver._refresh_statement_cache_state()
-    return driver._has_active_observability
-
-
 def run_cached_execution(
     driver: "CommonDriverAttributesMixin", statement: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]"
 ) -> "SQLResult | Awaitable[SQLResult | None] | None":
@@ -3806,7 +3901,10 @@ def run_cached_execution(
     if not driver._stmt_cache_enabled:
         return None
     cached = driver._stmt_cache.get(statement)
-    if cached is None or cached.param_count != len(params):
+    if cached is None:
+        return None
+    param_count = len(params)
+    if cached.param_count != param_count:
         return None
 
     config = driver.statement_config
@@ -3817,16 +3915,21 @@ def run_cached_execution(
         is_mapping = False if is_seq_params else _is_mapping_parameters(params)
         if not is_mapping:
             needs_rebind = False
-            if params:
+            if param_count:
+                seq_params = cast("tuple[Any, ...] | list[Any]", params)
                 passthrough = driver._cache_holder.passthrough_types
-                needs_rebind = parameter_values_need_processing(
-                    cast("tuple[Any, ...] | list[Any]", params),
-                    param_config.type_coercion_map,
-                    passthrough_types=passthrough,
-                )
+                if param_count != 1 or type(seq_params[0]) not in passthrough:
+                    needs_rebind = parameter_values_need_processing(
+                        seq_params, param_config.type_coercion_map, passthrough_types=passthrough
+                    )
             if not needs_rebind:
-                if _has_active_observability(driver):
-                    return driver._execute_cache_hit_observed(statement, params, cached)
+                runtime = driver._observability
+                if runtime is not None:
+                    if runtime.hook_generation != driver._observability_generation:
+                        driver._has_active_observability = not runtime.is_idle
+                        driver._observability_generation = runtime.hook_generation
+                    if driver._has_active_observability:
+                        return driver._execute_cache_hit_observed(statement, params, cached)
                 executor = driver._cache_hit_executor
                 if executor is None:
                     return driver._execute_cache_hit(statement, params, cached)
@@ -3838,7 +3941,7 @@ def run_cached_execution(
         return None
 
     needs_rebind = (not cached.positional_passthrough) or (False if is_seq_params else _is_mapping_parameters(params))
-    if not needs_rebind and params:
+    if not needs_rebind and param_count:
         passthrough = driver._cache_holder.passthrough_types
         needs_rebind = parameter_values_need_processing(
             cast("tuple[Any, ...] | list[Any]", params), param_config.type_coercion_map, passthrough_types=passthrough
@@ -3894,6 +3997,107 @@ def run_cached_execution(
     return driver._execute_cached_statement(prepared)
 
 
+def run_cached_execute_many(
+    driver: "CommonDriverAttributesMixin", statement: str, parameter_sets: Any
+) -> "SQLResult | Awaitable[SQLResult | None] | None":
+    """Execute a raw ``execute_many`` batch through the driver's L1 statement cache.
+
+    Validates every row's shape and length in a single pass, normalizes outer tuple
+    batches to ``list`` before dispatch, and bypasses throwaway ``SQL`` allocations
+    when observability and custom parameter hooks are inactive.
+
+    Args:
+        driver: Driver owning the statement cache and connection.
+        statement: Raw SQL string.
+        parameter_sets: Sequence of positional or mapping parameter rows.
+
+    Returns:
+        SQLResult (sync) or Awaitable[SQLResult | None] (async) on cache hit, else None.
+    """
+    if not driver._stmt_cache_enabled or not parameter_sets:
+        return None
+    sets_type = type(parameter_sets)
+    if sets_type is not list and sets_type is not tuple:
+        return None
+    config = driver.statement_config
+    param_config = config.parameter_config
+    if (
+        param_config.ast_transformer is not None
+        or config._has_output_transformer
+        or type(driver).prepare_driver_parameters is not CommonDriverAttributesMixin.prepare_driver_parameters
+    ):
+        return None
+    runtime = driver._observability
+    if runtime is not None:
+        if runtime.hook_generation != driver._observability_generation:
+            driver._has_active_observability = not runtime.is_idle
+            driver._observability_generation = runtime.hook_generation
+        if driver._has_active_observability:
+            return None
+
+    cached = driver._stmt_cache.get(f"\x00many:{statement}")
+    if cached is None:
+        return None
+
+    first_row = parameter_sets[0]
+    first_type = type(first_row)
+    param_count = cached.param_count
+    coercion_map = param_config.type_coercion_map
+    can_positional = cached.positional_passthrough or (
+        cached.applied_wrap_types
+        and not cached.needs_style_remap
+        and not cached.input_named_parameters
+        and bool(coercion_map)
+    )
+    if can_positional and (first_type is tuple or first_type is list) and len(first_row) == param_count:
+        validation = _validate_many_positional_batch(
+            parameter_sets,
+            param_count,
+            coercion_map,
+            driver._cache_holder.passthrough_types,
+            force_rebind=not cached.positional_passthrough,
+        )
+        if validation < 0:
+            return None
+        if validation == 1:
+            prepared_sets: Any = driver._cache_holder.rebind_processor.transform_cached_parameters(
+                parameter_sets,
+                cached.parameter_profile,
+                param_config,
+                input_named_parameters=cached.input_named_parameters,
+                is_many=True,
+                apply_wrap_types=cached.applied_wrap_types,
+            )
+        else:
+            prepared_sets = parameter_sets
+    elif first_type is dict and cached.input_named_parameters:
+        input_names = cached.input_named_parameters
+        if not _validate_many_mapping_batch(parameter_sets, input_names, bool(coercion_map)):
+            return None
+        prepared_sets = driver._cache_holder.rebind_processor.transform_cached_parameters(
+            parameter_sets,
+            cached.parameter_profile,
+            param_config,
+            input_named_parameters=input_names,
+            is_many=True,
+            apply_wrap_types=cached.applied_wrap_types,
+        )
+    else:
+        return None
+
+    if type(prepared_sets) is tuple:
+        prepared_sets = list(prepared_sets)
+
+    many_executor = driver._execute_many_hit_executor
+    if many_executor is not None and not config.enable_sqlcommenter:
+        outcome = many_executor(driver.connection, statement, prepared_sets, cached, config, driver._cache_hit_state)
+        if outcome is not None:
+            return outcome
+
+    wire_sql = driver._format_wire_sql(cached.compiled_sql)
+    return driver._execute_cached_many(statement, prepared_sets, cached, wire_sql)
+
+
 def parameter_values_need_processing(
     values: "tuple[Any, ...] | list[Any]",
     type_coercion_map: "dict[type, Any] | None",
@@ -3929,23 +4133,6 @@ def parameter_values_need_processing(
     return False
 
 
-def _passthrough_types(type_coercion_map: "dict[type, Any]") -> "set[type]":
-    """Return the value types already proven to need no coercion under ``type_coercion_map``.
-
-    The set is remembered per map object and discarded when the map's size changes.
-    """
-    map_id = id(type_coercion_map)
-    map_len = len(type_coercion_map)
-    cached = _PASSTHROUGH_TYPES_CACHE.get(map_id)
-    if cached is not None and cached[0] is type_coercion_map and cached[1] == map_len:
-        return cached[2]
-    if len(_PASSTHROUGH_TYPES_CACHE) >= _PASSTHROUGH_TYPES_MAX_SIZE:
-        _PASSTHROUGH_TYPES_CACHE.clear()
-    passthrough_types: set[type] = set()
-    _PASSTHROUGH_TYPES_CACHE[map_id] = (type_coercion_map, map_len, passthrough_types)
-    return passthrough_types
-
-
 def parameter_value_needs_processing(
     value: object,
     type_coercion_map: "dict[type, Any] | None",
@@ -3962,6 +4149,118 @@ def parameter_value_needs_processing(
     if fallback_items is None:
         fallback_items = type_coercion_fallbacks(type_coercion_map)
     return type_coercion_dispatcher(fallback_items).resolve_type(value_type) is not None
+
+
+def validate_load_from_storage_kwargs(kwargs: "dict[str, Any]") -> None:
+    """Validate optional keyword arguments forwarded to ``load_from_storage``."""
+    if not kwargs:
+        return
+    unknown = sorted(set(kwargs) - _LOAD_FROM_STORAGE_KWARGS)
+    if unknown:
+        msg = f"load_from_storage() got unexpected keyword argument '{unknown[0]}'"
+        raise TypeError(msg)
+
+
+def _has_active_observability(driver: "CommonDriverAttributesMixin") -> bool:
+    """Return whether the driver's runtime has hooks, observers, or spans to notify.
+
+    The driver caches the answer and recomputes it when a lifecycle hook is registered on the runtime.
+    """
+    runtime = driver._observability
+    if runtime is None:
+        return False
+    if runtime.hook_generation != driver._observability_generation:
+        driver._has_active_observability = not runtime.is_idle
+        driver._observability_generation = runtime.hook_generation
+    return driver._has_active_observability
+
+
+def _validate_many_positional_batch(
+    parameter_sets: "list[Any] | tuple[Any, ...]",
+    param_count: int,
+    coercion_map: "dict[type, Any] | None",
+    passthrough: "set[type]",
+    *,
+    force_rebind: bool = False,
+) -> int:
+    """Validate positional execute_many rows in one pass.
+
+    Returns ``-1`` when any row has an unsupported type or wrong length (or requires
+    unwrapping ``TypedParameter`` without a coercion map), ``0`` when all rows pass
+    through without processing, and ``1`` when type coercion or rebinding is needed.
+    """
+    if force_rebind:
+        for row in parameter_sets:
+            row_type = type(row)
+            if (row_type is not tuple and row_type is not list) or len(row) != param_count:
+                return -1
+        return 1
+
+    if not coercion_map:
+        for row in parameter_sets:
+            row_type = type(row)
+            if (row_type is not tuple and row_type is not list) or len(row) != param_count:
+                return -1
+            for value in row:
+                if type(value) is TypedParameter:
+                    return -1
+        return 0
+
+    needs_processing = False
+    for row in parameter_sets:
+        row_type = type(row)
+        if (row_type is not tuple and row_type is not list) or len(row) != param_count:
+            return -1
+        if not needs_processing:
+            for value in row:
+                value_type = type(value)
+                if value_type not in passthrough:
+                    if value_type is TypedParameter or value_type in coercion_map:
+                        needs_processing = True
+                        break
+                    if (
+                        type_coercion_dispatcher(type_coercion_fallbacks(coercion_map)).resolve_type(value_type)
+                        is not None
+                    ):
+                        needs_processing = True
+                        break
+                    if len(passthrough) < _PASSTHROUGH_TYPES_MAX_SIZE:
+                        passthrough.add(value_type)
+    return 1 if needs_processing else 0
+
+
+def _validate_many_mapping_batch(
+    parameter_sets: "list[Any] | tuple[Any, ...]", input_names: "tuple[str, ...]", has_coercion_map: bool
+) -> bool:
+    """Return True when every execute_many row is a dict containing all expected named keys."""
+    for row in parameter_sets:
+        if type(row) is not dict:
+            return False
+        for name in input_names:
+            if name not in row:
+                return False
+        if not has_coercion_map:
+            for value in row.values():
+                if type(value) is TypedParameter:
+                    return False
+    return True
+
+
+def _passthrough_types(type_coercion_map: "dict[type, Any]") -> "set[type]":
+    """Return the value types already proven to need no coercion under ``type_coercion_map``.
+
+    The set is remembered per map object and discarded when the map's size changes.
+    """
+    map_id = id(type_coercion_map)
+    map_len = len(type_coercion_map)
+    cached = _PASSTHROUGH_TYPES_CACHE.get(map_id)
+    if cached is not None and cached[0] is type_coercion_map and cached[1] == map_len:
+        return cached[2]
+    if len(_PASSTHROUGH_TYPES_CACHE) >= _PASSTHROUGH_TYPES_MAX_SIZE:
+        _PASSTHROUGH_TYPES_CACHE.clear()
+    passthrough_types: set[type] = set()
+    _PASSTHROUGH_TYPES_CACHE[map_id] = (type_coercion_map, map_len, passthrough_types)
+    return passthrough_types
 
 
 def _resolve_fast_params(
@@ -3994,7 +4293,7 @@ def _raise_database_exception(
     """Raise any mapped database exception captured by a deferred exception handler."""
     pending_exception = exc_handler.pending_exception
     if pending_exception is not None:
-        if exc is not None:
+        if exc is not None and pending_exception is not exc:
             pending_exception.__cause__ = exc
             raise pending_exception from exc
         if pending_exception.__cause__ is not None:
@@ -4180,7 +4479,7 @@ def _clone_processed_state(
         validation_errors=processed.validation_errors.copy(),
         parameter_profile=processed.parameter_profile,
         operation_profile=operation_profile if operation_profile is not None else processed.operation_profile,
-        is_many=False,
+        is_many=processed.is_many,
     )
 
 
@@ -4378,23 +4677,6 @@ def _parameters_for_repeated_names(original_sql: "SQL", excluded_names: "set[str
     )
 
 
-_LINE_COMMENT_MARKERS: Final[dict[str, str]] = {"snowflake": "//", "mysql": "#", "mariadb": "#"}
-
-
-def _skip_leading_line_comments(sql: str, dialect: "str | None") -> str:
-    """Drop leading dialect-specific line comments that the keyword scanner does not recognize."""
-    marker = _LINE_COMMENT_MARKERS.get(dialect or "")
-    if marker is None:
-        return sql
-    text = sql.lstrip()
-    while text.startswith(marker):
-        newline = text.find("\n")
-        if newline < 0:
-            return ""
-        text = text[newline + 1 :].lstrip()
-    return text
-
-
 def _build_rewritten_sql(
     rewritten_expr: "exp.Expr",
     original_sql: "SQL",
@@ -4471,56 +4753,38 @@ def _callable_cache_key(func: Any) -> Any:
     return (module, qualname, hash(func))
 
 
-def _apply_declared_optional_defaults(declared: "tuple[ParameterDeclaration, ...]", supplied: "dict[str, Any]") -> None:
-    """Bind missing optional named params as SQL NULL."""
-    for declaration in declared:
-        if not declaration.required and declaration.name not in supplied:
-            supplied[declaration.name] = None
+def _validate_declared_row(
+    declared: "tuple[ParameterDeclaration, ...]", row: "dict[str, Any]"
+) -> "dict[str, Any] | None":
+    """Validate one named-parameter row and lazily copy only when binding optional defaults.
 
+    Required parameters must be present. Missing optional parameters trigger a single
+    shallow copy of ``row`` and are bound as ``None`` without mutating the caller dict.
+    Non-``None`` values whose declared type resolves via the registry must satisfy that
+    matcher; unresolved types are documentation-only and extra keys are ignored.
 
-def _check_declared_named_row(declared: "tuple[ParameterDeclaration, ...]", supplied: "dict[str, Any]") -> None:
-    """Validate a single named-parameter mapping against declared params.
-
-    Required params must be present. Missing optional params are bound as
-    ``None`` so SQL receives ``NULL``. A present non-``None`` value whose
-    declared type resolves via the registry must satisfy that matcher.
-    Unresolved types are documentation-only. Extra keys are ignored.
+    Returns:
+        A shallow copy with missing optional parameters bound to ``None``, or ``None``
+        when no defaults were missing and the original mapping can be kept directly.
     """
-    _apply_declared_optional_defaults(declared, supplied)
+    copied: dict[str, Any] | None = None
     for declaration in declared:
         name = declaration.name
-        if name not in supplied:
-            msg = f"Missing required parameter '{name}' for declared SQL statement."
-            raise SQLSpecError(msg)
-        value = supplied[name]
+        if name not in row:
+            if declaration.required:
+                msg = f"Missing required parameter '{name}' for declared SQL statement."
+                raise SQLSpecError(msg)
+            if copied is None:
+                copied = dict(row)
+            copied[name] = None
+            continue
+        value = row[name]
         if value is None:
             continue
         if not matches_param_type(declaration.type_str, value):
             msg = f"Parameter '{name}' expected type '{declaration.type_str}' but got {type(value).__name__}."
             raise SQLSpecError(msg)
-
-
-def _many_parameters_already_prepared(
-    parameters: "list[Any]", statement_config: "StatementConfig", applied_wrap_types: bool
-) -> bool:
-    """Return True when execute_many parameters were already coerced during compile()."""
-    if statement_config.parameter_config.type_coercion_map:
-        return True
-    if applied_wrap_types:
-        return False
-    if not parameters:
-        return True
-    first = parameters[0]
-    if isinstance(first, (tuple, list)):
-        return not any(type(v) is TypedParameter for v in first)
-    if isinstance(first, dict):
-        return not any(type(v) is TypedParameter for v in first.values())
-    return type(first) is not TypedParameter
-
-
-def _row_needs_declared_default(declared: "tuple[ParameterDeclaration, ...]", supplied: "dict[str, Any]") -> bool:
-    """Return True when any optional declared parameter is missing from supplied."""
-    return any(not declaration.required and declaration.name not in supplied for declaration in declared)
+    return copied
 
 
 def _check_declared_parameters(sql_statement: "SQL") -> None:
@@ -4531,37 +4795,31 @@ def _check_declared_parameters(sql_statement: "SQL") -> None:
     is validated for presence and type across all rows without mutating caller dicts;
     positional binding is skipped (arity is validated at load time).
     """
-    declared = sql_statement.declared_parameters
-    if not declared or sql_statement.is_script:
+    declared = sql_statement._declared_parameters
+    if not declared or sql_statement._is_script:
         return
-    if sql_statement.is_many:
-        rows = sql_statement.positional_parameters
+    if sql_statement._is_many:
+        rows = sql_statement._positional_parameters
         if rows and isinstance(rows[0], dict):
             copied_rows: list[Any] | None = None
             for idx, row in enumerate(rows):
                 if isinstance(row, dict):
-                    if _row_needs_declared_default(declared, row):
-                        row_copy = dict(row)
-                        _check_declared_named_row(declared, row_copy)
+                    row_copy = _validate_declared_row(declared, row)
+                    if row_copy is not None:
                         if copied_rows is None:
                             copied_rows = list(rows[:idx])
                         copied_rows.append(row_copy)
                         continue
-                    _check_declared_named_row(declared, row)
                 if copied_rows is not None:
                     copied_rows.append(row)
             if copied_rows is not None:
                 sql_statement._positional_parameters = copied_rows
         return
-    if sql_statement.positional_parameters:
+    if sql_statement._positional_parameters:
         return
-    named_params = sql_statement.named_parameters
-    if _row_needs_declared_default(declared, named_params):
-        named_copy = dict(named_params)
-        _check_declared_named_row(declared, named_copy)
+    named_copy = _validate_declared_row(declared, sql_statement._named_parameters)
+    if named_copy is not None:
         sql_statement._named_parameters = named_copy
-    else:
-        _check_declared_named_row(declared, named_params)
 
 
 _GENERIC_DDL_DIALECTS: Final = frozenset({"", "generic", "unknown"})
@@ -4763,34 +5021,6 @@ def _is_valid_profile_datetime(value: Any) -> bool:
     except ValueError:
         return False
     return True
-
-
-_LOAD_FROM_STORAGE_KWARGS: Final[frozenset[str]] = frozenset({
-    "arrow_schema",
-    "checkpoint_phase",
-    "checkpoint_table",
-    "concurrent_indexes",
-    "conflict_keys",
-    "drop_indexes",
-    "drop_stage_table",
-    "exclude_update_columns",
-    "executor",
-    "max_workers",
-    "on_conflict",
-    "stage_table",
-    "storage_options",
-    "type_casts",
-})
-
-
-def validate_load_from_storage_kwargs(kwargs: "dict[str, Any]") -> None:
-    """Validate optional keyword arguments forwarded to ``load_from_storage``."""
-    if not kwargs:
-        return
-    unknown = sorted(set(kwargs) - _LOAD_FROM_STORAGE_KWARGS)
-    if unknown:
-        msg = f"load_from_storage() got unexpected keyword argument '{unknown[0]}'"
-        raise TypeError(msg)
 
 
 def _is_valid_profile_json(value: Any) -> bool:

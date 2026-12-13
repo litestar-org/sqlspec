@@ -17,7 +17,7 @@ from sqlspec.adapters.duckdb.pool import (
     _secret_sql,
     _validate_sql_identifier,
 )
-from sqlspec.exceptions import DatabaseConnectionError, OperationalError
+from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
 
 pytest.importorskip("duckdb", reason="DuckDB adapter requires duckdb package")
 
@@ -780,3 +780,10 @@ def test_inner_release_keeps_outer_checkout_session_state(tmp_path: Path) -> Non
             assert temporary == []
     finally:
         pool.close()
+
+
+@pytest.mark.parametrize("invalid_limit", [-1, -10, True, False, 1.5, "2"])
+def test_duckdb_pool_rejects_invalid_max_idle_task_connections(invalid_limit: Any) -> None:
+    """DuckDBConnectionPool rejects negative, bool, or non-int max_idle_task_connections."""
+    with pytest.raises(ImproperConfigurationError, match="max_idle_task_connections"):
+        DuckDBConnectionPool(connection_config={"database": ":memory:"}, max_idle_task_connections=invalid_limit)

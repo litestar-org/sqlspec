@@ -35,8 +35,6 @@ from sqlspec.utils.serializers._json import to_json
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
-    from sqlspec.protocols import SQLBuilderProtocol
-
 __all__ = ("Merge",)
 
 
@@ -128,12 +126,13 @@ class MergeIntoClauseMixin:
     def set_expression(self, expression: exp.Expr) -> None: ...
 
     def into(self, table: str | exp.Expr, alias: str | None = None) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
+        builder = cast("QueryBuilder", self)
+        current_expr = _ensure_merge_expression(builder)
 
         table_expr: exp.Expr
         if isinstance(table, str):
-            table_expr = _parse_table_reference(table, alias, cast("QueryBuilder", self).dialect)
-            cast("QueryBuilder", self)._merge_target_quoted = any(  # pyright: ignore[reportPrivateUsage]
+            table_expr = _parse_table_reference(table, alias, builder.dialect)
+            builder._merge_target_quoted = any(  # pyright: ignore[reportPrivateUsage]
                 part.meta.get("sqlspec_explicit_table_quote") for part in table_expr.parts
             )
         elif alias is not None:
@@ -156,13 +155,13 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
     def get_expression(self) -> exp.Expr | None: ...
     def set_expression(self, expression: exp.Expr) -> None: ...
     def using(self, source: str | exp.Expr | Any, alias: str | None = None) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
         builder = cast("QueryBuilder", self)
+        current_expr = _ensure_merge_expression(builder)
         is_teradata = builder.dialect_name == "vantage"
         if alias is not None:
             _parse_alias_identifier(alias)
         source_expr: exp.Expr
-        unwrapped_source = unwrap_expression_source(source, builder=cast("SQLBuilderProtocol", self))
+        unwrapped_source = unwrap_expression_source(source, builder=builder)
         if isinstance(source, str):
             source_expr = _parse_table_reference(source, alias, builder.dialect)
         elif isinstance(source, (dict, list)):
@@ -189,8 +188,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         elif unwrapped_source is not None:
             effective_alias = alias or ("src" if is_teradata else None)
             source_copy = unwrapped_source.copy() if isinstance(source, exp.Expr) else unwrapped_source
-            if isinstance(builder, QueryBuilder):
-                source_copy = builder._merge_subquery_fragments(source_copy)
+            source_copy = builder._merge_subquery_fragments(source_copy)
             if isinstance(source_copy, (exp.Select, exp.SetOperation)):
                 source_expr = (
                     exp.Subquery(this=source_copy, alias=_parse_alias_identifier(effective_alias))
@@ -374,10 +372,10 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                 if existing is None:
                     sample_values[column] = value
                     if _ORACLE_TYPE_DISPATCHER.get(value) is None:
-                        sample_byte_lengths[column] = _oracle_utf8_byte_length(value)
+                        sample_byte_lengths[column] = self._oracle_utf8_byte_length(value)
                     continue
                 if _ORACLE_TYPE_DISPATCHER.get(existing) is None and _ORACLE_TYPE_DISPATCHER.get(value) is None:
-                    byte_len = _oracle_utf8_byte_length(value)
+                    byte_len = self._oracle_utf8_byte_length(value)
                     if byte_len > sample_byte_lengths.get(column, 0):
                         sample_values[column] = value
                         sample_byte_lengths[column] = byte_len
@@ -403,7 +401,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                             kind=exp.DataType.build(
                                 self._infer_oracle_type(sample_values.get(column)), dialect="oracle"
                             ),
-                            path=exp.Literal.string(_format_oracle_json_path(column)),
+                            path=exp.Literal.string(self._format_oracle_json_path(column)),
                         )
                         for column in columns
                     ]
@@ -436,7 +434,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         resolved_type = _ORACLE_TYPE_DISPATCHER.get(value)
         if resolved_type is not None:
             return resolved_type
-        if value is not None and _oracle_utf8_byte_length(value) > _ORACLE_VARCHAR2_MAX_BYTES:
+        if value is not None and self._oracle_utf8_byte_length(value) > _ORACLE_VARCHAR2_MAX_BYTES:
             return "CLOB"
         return f"VARCHAR2({_ORACLE_VARCHAR2_MAX_BYTES})"
 
@@ -542,7 +540,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                 projections.append(exp.alias_(resolved, column, copy=False))
             branch = exp.Select(expressions=projections)
             if len(rows) > 1:
-                branch.set("from_", exp.From(this=_teradata_single_row_table()))
+                branch.set("from_", exp.From(this=self._teradata_single_row_table()))
             query = branch if query is None else exp.Union(this=query, expression=branch, distinct=False)
         effective_alias = alias or "src"
         return exp.Subquery(
@@ -650,6 +648,30 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
             )
         return exp.paren(cast("exp.Expr", source_expr), copy=False)
 
+    @staticmethod
+    def _format_oracle_json_path(column: str) -> str:
+        """Format a column name as an Oracle JSON path step."""
+        if _SIMPLE_JSON_STEP_RE.fullmatch(column):
+            return f"$.{column}"
+        escaped = column.replace("\\", "\\\\").replace('"', '\\"')
+        return f'$."{escaped}"'
+
+    @staticmethod
+    def _oracle_utf8_byte_length(value: Any) -> int:
+        """Return UTF-8 encoded byte length for an Oracle VARCHAR2/CLOB candidate."""
+        text = value if isinstance(value, str) else str(value)
+        if text.isascii():
+            return len(text)
+        return len(text.encode("utf-8"))
+
+    @staticmethod
+    def _teradata_single_row_table() -> exp.Expr:
+        """Return a one-row derived table for Teradata set-operation branches."""
+        return exp.Subquery(
+            this=exp.Select(expressions=[exp.alias_(exp.Literal.number(1), "sqlspec_one", copy=False)]),
+            alias=exp.TableAlias(this=exp.to_identifier("sqlspec_row")),
+        )
+
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 @trait
@@ -662,8 +684,9 @@ class MergeOnClauseMixin:
     def set_expression(self, expression: exp.Expr) -> None: ...
 
     def on(self, condition: str | exp.Expr) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
-        condition_expr = _parse_merge_condition(cast("SQLBuilderProtocol", self), condition, "ON condition", "ON")
+        builder = cast("QueryBuilder", self)
+        current_expr = _ensure_merge_expression(builder)
+        condition_expr = _parse_merge_condition(builder, condition, "ON condition", "ON")
 
         current_expr.set("on", exp.paren(condition_expr, copy=isinstance(condition, exp.Expr)))
         return self
@@ -682,7 +705,8 @@ class MergeMatchedClauseMixin(_MergeAssignmentMixin):
     def when_matched_then_update(
         self, set_values: dict[str, Any] | None = None, condition: str | exp.Expr | None = None, **assignments: Any
     ) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
+        builder = cast("QueryBuilder", self)
+        current_expr = _ensure_merge_expression(builder)
         combined_assignments: dict[str, Any] = {}
         if set_values:
             combined_assignments.update(set_values)
@@ -698,20 +722,17 @@ class MergeMatchedClauseMixin(_MergeAssignmentMixin):
 
         when_kwargs: dict[str, Any] = {"matched": True, "then": update_expression}
         if condition is not None:
-            when_kwargs["condition"] = _parse_merge_condition(
-                cast("SQLBuilderProtocol", self), condition, "WHEN clause condition", "WHEN"
-            )
+            when_kwargs["condition"] = _parse_merge_condition(builder, condition, "WHEN clause condition", "WHEN")
 
         self._append_when(current_expr, exp.When(**when_kwargs))
         return self
 
     def when_matched_then_delete(self, condition: str | exp.Expr | None = None) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
+        builder = cast("QueryBuilder", self)
+        current_expr = _ensure_merge_expression(builder)
         when_kwargs: dict[str, Any] = {"matched": True, "then": exp.Var(this="DELETE")}
         if condition is not None:
-            when_kwargs["condition"] = _parse_merge_condition(
-                cast("SQLBuilderProtocol", self), condition, "WHEN clause condition", "WHEN"
-            )
+            when_kwargs["condition"] = _parse_merge_condition(builder, condition, "WHEN clause condition", "WHEN")
 
         self._append_when(current_expr, exp.When(**when_kwargs))
         return self
@@ -733,7 +754,8 @@ class MergeNotMatchedClauseMixin(_MergeAssignmentMixin):
         values: Sequence[Any] | None = None,
         **value_kwargs: Any,
     ) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
+        builder = cast("QueryBuilder", self)
+        current_expr = _ensure_merge_expression(builder)
         insert_expr = exp.Insert()
         column_names: list[str]
         column_values: list[Any]
@@ -780,7 +802,7 @@ class MergeNotMatchedClauseMixin(_MergeAssignmentMixin):
             if resolved is not None:
                 insert_values.append(resolved)
             else:
-                placeholder, _ = cast("QueryBuilder", self).create_placeholder(value, column_name.split(".")[-1])
+                placeholder, _ = builder.create_placeholder(value, column_name.split(".")[-1])
                 insert_values.append(placeholder)
 
         insert_expr.set("this", exp.Tuple(expressions=insert_columns))
@@ -802,7 +824,7 @@ class MergeNotMatchedBySourceClauseMixin(_MergeAssignmentMixin):
     def when_not_matched_by_source_then_update(
         self, set_values: dict[str, Any] | None = None, **assignments: Any
     ) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
+        current_expr = _ensure_merge_expression(cast("QueryBuilder", self))
         combined_assignments: dict[str, Any] = {}
         if set_values:
             combined_assignments.update(set_values)
@@ -819,7 +841,7 @@ class MergeNotMatchedBySourceClauseMixin(_MergeAssignmentMixin):
         return self
 
     def when_not_matched_by_source_then_delete(self) -> Self:
-        current_expr = _ensure_merge_expression(cast("SQLBuilderProtocol", self))
+        current_expr = _ensure_merge_expression(cast("QueryBuilder", self))
         self._append_when(current_expr, exp.When(matched=False, source=True, then=exp.Delete()))
         return self
 
@@ -842,35 +864,48 @@ class Merge(
     """
 
     __slots__ = ()
-    _expression: exp.Expr | None
     _merge_target_quoted: bool
 
-    def __init__(self, target_table: str | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        target_table: str | None = None,
+        dialect: "DialectType | None" = None,
+        *,
+        schema: dict[str, dict[str, str]] | None = None,
+        enable_optimization: bool = False,
+        optimize_joins: bool = True,
+        optimize_predicates: bool = True,
+        simplify_expressions: bool = False,
+    ) -> None:
         """Initialize MERGE with optional target table.
 
         Args:
-            target_table: Target table name
-            **kwargs: Additional QueryBuilder arguments
+            target_table: Target table name.
+            dialect: Target SQL dialect.
+            schema: Optional schema mapping for optimization.
+            enable_optimization: Enable SQLGlot query optimization.
+            optimize_joins: Enable join optimization when optimization is enabled.
+            optimize_predicates: Enable predicate pushdown when optimization is enabled.
+            simplify_expressions: Enable expression simplification when optimization is enabled.
         """
-        if "enable_optimization" not in kwargs:
-            kwargs["enable_optimization"] = False
-        self._init_query_builder(kwargs)
+        QueryBuilder.__init__(
+            self,
+            dialect=dialect,
+            schema=schema,
+            enable_optimization=enable_optimization,
+            optimize_joins=optimize_joins,
+            optimize_predicates=optimize_predicates,
+            simplify_expressions=simplify_expressions,
+        )
         self._merge_target_quoted = False
         self._initialize_expression()
 
         if target_table:
             self.into(target_table)
 
-    def build(self, dialect: "DialectType" = None) -> "Any":
-        """Build MERGE statement with dialect validation.
-
-        Args:
-            dialect: Optional dialect override for SQL generation.
-
-        Returns:
-            Built statement object.
-        """
-        return super().build(dialect=dialect)
+    def _extra_cache_key_state(self) -> Any:
+        """Include explicit target quoting state in builder cache keys."""
+        return ("merge_target_quoted", True) if self._merge_target_quoted else None
 
     def _prepare_expression_for_build(self, dialect: "DialectType" = None, *, copy: bool = True) -> exp.Expr:
         """Validate MERGE dialect support and apply dialect-specific expression lowering."""
@@ -953,7 +988,7 @@ class Merge(
                 when_expr.set("condition", None)
 
 
-def _ensure_merge_expression(builder: "SQLBuilderProtocol") -> exp.Merge:
+def _ensure_merge_expression(builder: QueryBuilder) -> exp.Merge:
     """Return the builder's MERGE expression, initializing it when absent.
 
     Raises:
@@ -969,16 +1004,8 @@ def _ensure_merge_expression(builder: "SQLBuilderProtocol") -> exp.Merge:
     return expression
 
 
-def _format_oracle_json_path(column: str) -> str:
-    """Format a column name as an Oracle JSON path step."""
-    if _SIMPLE_JSON_STEP_RE.fullmatch(column):
-        return f"$.{column}"
-    escaped = column.replace("\\", "\\\\").replace('"', '\\"')
-    return f'$."{escaped}"'
-
-
 def _parse_merge_condition(
-    builder: "SQLBuilderProtocol", condition: "str | exp.Expr", condition_label: str, clause_label: str
+    builder: QueryBuilder, condition: "str | exp.Expr", condition_label: str, clause_label: str
 ) -> exp.Expr:
     """Parse a MERGE condition into a SQLGlot expression.
 
@@ -1018,24 +1045,6 @@ def _parse_merge_condition(
         ):
             msg = f"Unsupported condition expression for {clause_label} clause: {type(condition)}"
             raise SQLBuilderError(msg)
-        if isinstance(builder, QueryBuilder):
-            return builder._merge_subquery_fragments(condition)
-        return condition
+        return builder._merge_subquery_fragments(condition)
     msg = f"Unsupported condition type for {clause_label} clause: {type(condition)}"
     raise SQLBuilderError(msg)
-
-
-def _oracle_utf8_byte_length(value: Any) -> int:
-    """Return UTF-8 encoded byte length for an Oracle VARCHAR2/CLOB candidate."""
-    text = value if isinstance(value, str) else str(value)
-    if text.isascii():
-        return len(text)
-    return len(text.encode("utf-8"))
-
-
-def _teradata_single_row_table() -> exp.Expr:
-    """Return a one-row derived table for Teradata set-operation branches."""
-    return exp.Subquery(
-        this=exp.Select(expressions=[exp.alias_(exp.Literal.number(1), "sqlspec_one", copy=False)]),
-        alias=exp.TableAlias(this=exp.to_identifier("sqlspec_row")),
-    )

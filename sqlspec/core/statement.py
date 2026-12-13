@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from functools import partial
 from types import BuiltinFunctionType, FunctionType, MethodType
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, final
+from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import sqlglot
 from mypy_extensions import mypyc_attr
@@ -27,7 +27,7 @@ from sqlspec.core._ordering import (
 )
 from sqlspec.core._pool import get_processed_state_pool, get_sql_pool
 from sqlspec.core.cache import FiltersView
-from sqlspec.core.compiler import OperationProfile, OperationType
+from sqlspec.core.compiler import PROCESSED_STATE_SLOTS, OperationProfile, OperationType, ProcessedState, SQLProcessor
 from sqlspec.core.explain import ExplainFormat, ExplainOptions
 from sqlspec.core.hashing import hash_filters
 from sqlspec.core.parameters._converter import ParameterConverter
@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 
 
 __all__ = (
+    "PROCESSED_STATE_SLOTS",
     "SQL",
     "ProcessedState",
     "Statement",
@@ -94,6 +95,8 @@ RETURNS_ROWS_OPERATIONS: Final[frozenset[str]] = frozenset({"SELECT", "PRAGMA"})
 MODIFYING_OPERATIONS: Final[frozenset[str]] = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT"})
 _ORDER_PARTS_COUNT: Final = 2
 _MAX_PARAM_COLLISION_ATTEMPTS: Final = 1000
+_DEFAULT_COMPILE_WITH_PIPELINE: Final = pipeline.compile_with_pipeline
+_EMPTY_FILTERS_LIST: Final[list[Any]] = []
 _STATEMENT_START_RE: Final = re.compile(
     r"^\s*(?:DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COMMIT|ROLLBACK|EXEC|EXECUTE|CALL|COPY|MERGE)\b",
     re.IGNORECASE,
@@ -128,23 +131,6 @@ SQL_CONFIG_SLOTS: Final = (
 
 _PUBLIC_CONFIG_FIELDS: Final = frozenset(slot for slot in SQL_CONFIG_SLOTS if not slot.startswith("_"))
 
-PROCESSED_STATE_SLOTS: Final = (
-    "compiled_sql",
-    "execution_parameters",
-    "expression_is_shared",
-    "parsed_expression",
-    "operation_type",
-    "input_named_parameters",
-    "applied_wrap_types",
-    "filter_hash",
-    "parameter_fingerprint",
-    "parameter_casts",
-    "parameter_profile",
-    "operation_profile",
-    "validation_errors",
-    "is_many",
-)
-
 SQL_SLOTS: Final = (
     "_compiled_from_cache",
     "_declared_parameters",
@@ -168,102 +154,6 @@ SQL_SLOTS: Final = (
 )
 
 
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class ProcessedState:
-    """Processing results for SQL statements.
-
-    Contains the compiled SQL, execution parameters, parsed expression,
-    operation type, and validation errors for a processed SQL statement.
-    """
-
-    __slots__ = PROCESSED_STATE_SLOTS
-    operation_type: "OperationType"
-
-    def __init__(
-        self,
-        compiled_sql: str,
-        execution_parameters: Any,
-        parsed_expression: "exp.Expr | None" = None,
-        operation_type: "OperationType" = "COMMAND",
-        input_named_parameters: "tuple[str, ...] | None" = None,
-        applied_wrap_types: bool = False,
-        filter_hash: int = 0,
-        parameter_fingerprint: Any | None = None,
-        parameter_casts: "dict[int, str] | None" = None,
-        validation_errors: "list[str] | None" = None,
-        parameter_profile: "ParameterProfile | None" = None,
-        operation_profile: "OperationProfile | None" = None,
-        is_many: bool = False,
-        expression_is_shared: bool = False,
-    ) -> None:
-        self.compiled_sql = compiled_sql
-        self.execution_parameters = execution_parameters
-        self.parsed_expression = parsed_expression
-        self.operation_type = operation_type
-        self.input_named_parameters = input_named_parameters or ()
-        self.applied_wrap_types = applied_wrap_types
-        self.filter_hash = filter_hash
-        self.parameter_fingerprint = parameter_fingerprint
-        self.parameter_casts = parameter_casts or {}
-        self.validation_errors = validation_errors or []
-        self.parameter_profile = parameter_profile or ParameterProfile.empty()
-        self.operation_profile = operation_profile or OperationProfile.empty()
-        self.is_many = is_many
-        self.expression_is_shared = expression_is_shared
-
-    def __hash__(self) -> int:
-        return hash((self.compiled_sql, str(self.execution_parameters), self.operation_type))
-
-    def __reduce__(self) -> "tuple[Any, ...]":
-        """Reconstruct via the public ctor so copy/pickle work on mypyc native classes."""
-        return (
-            ProcessedState,
-            (
-                self.compiled_sql,
-                self.execution_parameters,
-                self.parsed_expression,
-                self.operation_type,
-                self.input_named_parameters,
-                self.applied_wrap_types,
-                self.filter_hash,
-                self.parameter_fingerprint,
-                self.parameter_casts,
-                self.validation_errors,
-                self.parameter_profile,
-                self.operation_profile,
-                self.is_many,
-                self.expression_is_shared,
-            ),
-        )
-
-    def ensure_owned_expression(self) -> "exp.Expr | None":
-        """Return an owned SQLGlot expression, copying once if currently shared with a cache."""
-        expr = self.parsed_expression
-        if expr is not None and self.expression_is_shared:
-            expr = expr.copy()
-            self.parsed_expression = expr
-            self.expression_is_shared = False
-        return expr
-
-    def reset(self) -> None:
-        """Reset processing state for reuse."""
-        self.compiled_sql = ""
-        self.execution_parameters = []
-        self.parsed_expression = None
-        self.operation_type = "COMMAND"
-        self.input_named_parameters = ()
-        self.applied_wrap_types = False
-        self.filter_hash = 0
-        self.parameter_fingerprint = None
-        self.parameter_casts.clear()
-        self.validation_errors.clear()
-        self.parameter_profile = ParameterProfile.empty()
-        self.operation_profile = OperationProfile.empty()
-        self.is_many = False
-        self.expression_is_shared = False
-
-
 @mypyc_attr(allow_interpreted_subclasses=False)
 class SQL:
     """SQL statement with parameter and filter support.
@@ -275,7 +165,7 @@ class SQL:
 
     __slots__ = SQL_SLOTS
 
-    _sql_param_counters: "dict[str, int]"
+    _sql_param_counters: "dict[str, int] | None"
 
     def __init__(
         self,
@@ -296,23 +186,58 @@ class SQL:
             declared_parameters: Parameter declarations to validate against at execute time
             **kwargs: Additional parameters
         """
-        config = statement_config or get_default_config()
+        config = statement_config if statement_config is not None else get_default_config()
         self._statement_config = config
-        self._dialect = self._normalize_dialect(config.dialect)
+        self._dialect = config._normalized_dialect
         self._compiled_from_cache = False
         self._pooled = False
         self._is_cache_direct = False
         self._processed_state: EmptyEnum | ProcessedState = Empty
         self._hash: int | None = None
-        self._filters: list[StatementFilter] = []
-        self._named_parameters: dict[str, Any] = {}
-        self._positional_parameters: list[Any] = []
-        self._sql_param_counters = {}
+        self._filters: list[StatementFilter] | None = None
+        self._sql_param_counters = None
         self._is_script = False
         self._raw_expression: exp.Expr | None = None
         self._raw_expression_is_shared: bool = False
         self._rebind_processor: ParameterProcessor | None = None
         self._declared_parameters: tuple[ParameterDeclaration, ...] = declared_parameters
+
+        if type(statement) is str and not kwargs and is_many is not True:
+            param_count = len(parameters)
+            if param_count == 0:
+                self._raw_sql = statement
+                self._is_many = False
+                self._original_parameters: tuple[Any, ...] = ()
+                self._named_parameters: dict[str, Any] = {}
+                self._positional_parameters: list[Any] = []
+                return
+            if param_count == 1:
+                param: Any = parameters[0]
+                param_type: type[Any] = type(param)
+                if param_type is str or param_type is int or param_type is float or param_type is bool or param is None:
+                    self._raw_sql = statement
+                    self._is_many = False
+                    self._original_parameters = parameters
+                    self._named_parameters = {}
+                    self._positional_parameters = [param]
+                    return
+                if param_type is dict and isinstance(param, dict):
+                    self._raw_sql = statement
+                    self._is_many = False
+                    self._original_parameters = parameters
+                    self._named_parameters = param.copy()
+                    self._positional_parameters = []
+                    return
+                if param_type is tuple and isinstance(param, tuple):
+                    self._raw_sql = statement
+                    self._is_many = False
+                    self._original_parameters = parameters
+                    self._named_parameters = {}
+                    self._positional_parameters = list(param)
+                    return
+
+        self._named_parameters = {}
+        self._positional_parameters = []
 
         if isinstance(statement, SQL):
             self._init_from_sql_object(statement)
@@ -337,7 +262,7 @@ class SQL:
             (
                 self._materialized_raw_sql(),
                 self._original_parameters,
-                tuple(self._filters),
+                tuple(self._filters) if self._filters else (),
                 self._statement_config,
                 self._is_many,
                 self._is_script,
@@ -361,7 +286,7 @@ class SQL:
                 is_many,
                 is_script,
                 self._dialect,
-                hash_filters(self._filters),
+                hash_filters(self._filters) if self._filters else 0,
             ))
         return self._hash
 
@@ -376,7 +301,8 @@ class SQL:
             and self._is_many == other._is_many
             and self._is_script == other._is_script
             and self._dialect == other._dialect
-            and self._filters == other._filters
+            and (bool(self._filters) == bool(other._filters))
+            and (not self._filters or self._filters == other._filters)
         )
 
     def __repr__(self) -> str:
@@ -421,14 +347,16 @@ class SQL:
             return self._named_parameters
         if self._positional_parameters:
             return self._positional_parameters
-        if self._is_cache_direct and self._processed_state is not Empty:
-            exec_params = self._processed_state.execution_parameters
-            if isinstance(exec_params, dict):
-                return exec_params
-            if isinstance(exec_params, tuple):
-                return list(exec_params)
-            if isinstance(exec_params, list):
-                return exec_params
+        if self._is_cache_direct:
+            state = self._processed_state
+            if isinstance(state, ProcessedState):
+                exec_params = state.execution_parameters
+                if isinstance(exec_params, dict):
+                    return exec_params
+                if isinstance(exec_params, tuple):
+                    return list(exec_params)
+                if isinstance(exec_params, list):
+                    return exec_params
         return []
 
     @property
@@ -455,9 +383,9 @@ class SQL:
     def operation_type(self) -> "OperationType":
         """SQL operation type."""
         state = self._processed_state
-        if state is Empty:
-            return "COMMAND"
-        return state.operation_type
+        if isinstance(state, ProcessedState):
+            return state.operation_type
+        return "COMMAND"
 
     @property
     def statement_config(self) -> "StatementConfig":
@@ -471,7 +399,7 @@ class SQL:
         This intentionally mirrors statement_expression for compatibility.
         """
         state = self._processed_state
-        if state is not Empty:
+        if isinstance(state, ProcessedState):
             return state.ensure_owned_expression()
         return self._ensure_owned_raw_expression()
 
@@ -483,13 +411,12 @@ class SQL:
     @property
     def filters(self) -> "list[StatementFilter]":
         """Applied filters."""
-        return self._filters.copy()
+        return self._filters.copy() if self._filters else []
 
     @property
     def is_processed(self) -> bool:
         """Check if SQL has been processed (public API)."""
-        state = self._processed_state
-        return state is not Empty
+        return isinstance(self._processed_state, ProcessedState)
 
     @property
     def dialect(self) -> "str | None":
@@ -506,7 +433,7 @@ class SQL:
             Parsed SQLGlot expression or None if not parsed
         """
         state = self._processed_state
-        if state is not Empty:
+        if isinstance(state, ProcessedState):
             return state.ensure_owned_expression()
         return self._ensure_owned_raw_expression()
 
@@ -524,38 +451,42 @@ class SQL:
     def validation_errors(self) -> "list[str]":
         """Validation errors."""
         state = self._processed_state
-        if state is Empty:
-            return []
-        return state.validation_errors.copy()
+        if isinstance(state, ProcessedState):
+            return state.validation_errors.copy()
+        return []
 
     @property
     def has_errors(self) -> bool:
         """Check if there are validation errors."""
         state = self._processed_state
-        if state is Empty:
-            return False
-        return bool(state.validation_errors)
+        if isinstance(state, ProcessedState):
+            return bool(state.validation_errors)
+        return False
 
     def reset(self) -> None:
         """Reset SQL object for reuse in pooling scenarios."""
-        if self._pooled and not self._compiled_from_cache and self._processed_state is not Empty:
-            get_processed_state_pool().release(self._processed_state)
+        state = self._processed_state
+        if self._pooled and not self._compiled_from_cache and isinstance(state, ProcessedState):
+            get_processed_state_pool().release(state)
         self._compiled_from_cache = False
         self._is_cache_direct = False
         self._processed_state = Empty
         self._hash = None
-        self._filters.clear()
+        if self._filters is not None:
+            self._filters.clear()
         self._named_parameters.clear()
         self._positional_parameters.clear()
-        self._sql_param_counters.clear()
+        if self._sql_param_counters is not None:
+            self._sql_param_counters.clear()
         self._original_parameters = ()
         self._is_many = False
         self._is_script = False
         self._raw_expression = None
         self._raw_expression_is_shared = False
         self._raw_sql = ""
-        self._statement_config = get_default_config()
-        self._dialect = self._normalize_dialect(self._statement_config.dialect)
+        default_config = get_default_config()
+        self._statement_config = default_config
+        self._dialect = default_config._normalized_dialect
         self._rebind_processor = None
         self._declared_parameters = ()
 
@@ -565,7 +496,7 @@ class SQL:
         Returns:
             Read-only view of filters without copying
         """
-        return FiltersView(self._filters)
+        return FiltersView(self._filters if self._filters is not None else _EMPTY_FILTERS_LIST)
 
     def get_processed_state(self) -> Any:
         """Get processed state (public API)."""
@@ -578,10 +509,10 @@ class SQL:
             True if the SQL statement returns result rows
         """
         state = self._processed_state
-        if state is Empty:
+        if not isinstance(state, ProcessedState):
             self.compile()
             state = self._processed_state
-            if state is Empty:
+            if not isinstance(state, ProcessedState):
                 return False
 
         profile = state.operation_profile
@@ -604,10 +535,10 @@ class SQL:
         if self._is_many or self._is_script or not self._statement_config.enable_parsing:
             return False
         state = self._processed_state
-        if state is Empty:
+        if not isinstance(state, ProcessedState):
             self.compile()
             state = self._processed_state
-            if state is Empty:
+            if not isinstance(state, ProcessedState):
                 return False
         return state.operation_profile.is_read_only
 
@@ -618,12 +549,12 @@ class SQL:
             True if the operation modifies data (INSERT/UPDATE/DELETE)
         """
         state = self._processed_state
-        if state is Empty:
+        if not isinstance(state, ProcessedState):
             if not self._statement_config.enable_parsing:
                 return False
             self.compile()
             state = self._processed_state
-            if state is Empty:
+            if not isinstance(state, ProcessedState):
                 return False
 
         profile = state.operation_profile
@@ -646,7 +577,7 @@ class SQL:
             Tuple of compiled SQL string and execution parameters
         """
         state = self._processed_state
-        if state is not Empty:
+        if isinstance(state, ProcessedState):
             if not self._compiled_from_cache:
                 return state.compiled_sql, state.execution_parameters
             if state.execution_parameters is not None and (
@@ -667,31 +598,55 @@ class SQL:
             pipeline_fingerprint: Any | None = (
                 None if config.parameter_config.needs_static_script_compilation else param_fingerprint
             )
-            compiled_result = pipeline.compile_with_pipeline(
-                config,
-                raw_sql,
-                params,
-                is_many=is_many,
-                expression=None if mixed is not None else self._raw_expression,
-                param_fingerprint=pipeline_fingerprint,
-            )
+            filter_hash = hash_filters(self._filters) if self._filters else 0
+            raw_expression = None if mixed is not None else self._raw_expression
+            new_state: ProcessedState | None = None
+            if (
+                pipeline.compile_with_pipeline is _DEFAULT_COMPILE_WITH_PIPELINE
+                and not pipeline._RECORD_PIPELINE_METRICS
+            ):
+                cached_pipeline = config._cached_pipeline
+                if (
+                    config._cached_pipeline_epoch == pipeline._PIPELINE_REGISTRY._epoch
+                    and isinstance(cached_pipeline, pipeline._StatementPipeline)
+                    and not cached_pipeline._evicted
+                ):
+                    processor = config._cached_processor
+                else:
+                    processor = None
+                if processor is None:
+                    processor = pipeline.resolve_pipeline_processor(config)
+                    config._cached_processor = processor
+                if processor is not None:
+                    new_state = processor.compile_to_state(
+                        raw_sql, params, is_many, raw_expression, pipeline_fingerprint, filter_hash, param_fingerprint
+                    )
 
-            new_state = self._build_processed_state(
-                compiled_sql=compiled_result.compiled_sql,
-                execution_parameters=compiled_result.execution_parameters,
-                parsed_expression=compiled_result.expression,
-                operation_type=compiled_result.operation_type,
-                input_named_parameters=compiled_result.input_named_parameters,
-                applied_wrap_types=compiled_result.applied_wrap_types,
-                filter_hash=hash_filters(self._filters),
-                parameter_fingerprint=param_fingerprint,
-                parameter_casts=compiled_result.parameter_casts,
-                parameter_profile=compiled_result.parameter_profile,
-                operation_profile=compiled_result.operation_profile,
-                validation_errors=[],
-                is_many=self._is_many,
-                expression_is_shared=compiled_result.expression is not None,
-            )
+            if new_state is None:
+                compiled_result = pipeline.compile_with_pipeline(
+                    config,
+                    raw_sql,
+                    params,
+                    is_many=is_many,
+                    expression=raw_expression,
+                    param_fingerprint=pipeline_fingerprint,
+                )
+                new_state = self._build_processed_state(
+                    compiled_sql=compiled_result.compiled_sql,
+                    execution_parameters=compiled_result.execution_parameters,
+                    parsed_expression=compiled_result.expression,
+                    operation_type=compiled_result.operation_type,
+                    input_named_parameters=compiled_result.input_named_parameters,
+                    applied_wrap_types=compiled_result.applied_wrap_types,
+                    filter_hash=filter_hash,
+                    parameter_fingerprint=param_fingerprint,
+                    parameter_casts=compiled_result.parameter_casts,
+                    parameter_profile=compiled_result.parameter_profile,
+                    operation_profile=compiled_result.operation_profile,
+                    validation_errors=[],
+                    is_many=is_many,
+                    expression_is_shared=compiled_result.expression is not None,
+                )
         except sqlspec.exceptions.SQLSpecError:
             raise
         except RecursionError as e:
@@ -751,7 +706,7 @@ class SQL:
         if parameters is None:
             new_sql._named_parameters.update(self._named_parameters)
             new_sql._positional_parameters = self._positional_parameters.copy()
-        new_sql._filters = self._filters.copy()
+        new_sql._filters = self._filters.copy() if self._filters else None
         new_sql._declared_parameters = self._declared_parameters
         return new_sql
 
@@ -792,29 +747,15 @@ class SQL:
                 msg = "WHERE condition must be a single expression without NUL characters or statement separators"
                 raise sqlspec.exceptions.SQLParsingError(msg)
             if not self._statement_config.enable_parsing:
-                condition_expr = _raw_condition(condition, self._dialect)
+                condition_expr = SQL._raw_condition(condition, self._dialect)
             else:
                 try:
                     condition_expr = sqlglot.parse_one(condition, dialect=self._dialect)
                 except (ParseError, TokenError):
-                    condition_expr = _raw_condition(condition, self._dialect)
+                    condition_expr = SQL._raw_condition(condition, self._dialect)
         else:
             condition_expr = condition
-        if (
-            not isinstance(condition_expr, exp.Condition)
-            or condition_expr.find(exp.Command, exp.DDL, exp.DML, exp.Drop, exp.Alter, exp.TruncateTable) is not None
-        ):
-            msg = f"WHERE condition must be an expression, got {type(condition_expr).__name__}"
-            raise sqlspec.exceptions.SQLParsingError(msg)
-
-        if isinstance(current_expr, (exp.Select, exp.Update, exp.Delete)) or (
-            not isinstance(current_expr, (exp.Query, exp.Values)) and supports_where(current_expr)
-        ):
-            new_expr = current_expr.where(condition_expr, copy=False)
-        else:
-            new_expr = wrap_as_subquery(current_expr).where(condition_expr, copy=False)
-
-        return self._copy_with_expression(new_expr)
+        return self._copy_with_expression(SQL._apply_where_to_expression(current_expr, condition_expr))
 
     def where_eq(self, column: "str | exp.Column", value: Any) -> "SQL":
         """Add WHERE column = value condition.
@@ -1042,7 +983,7 @@ class SQL:
                         msg = f"Invalid ORDER BY modifier {item!r}: {exc}"
                         raise with_cause(sqlspec.exceptions.SQLParsingError(msg), exc) from exc
                 else:
-                    parsed_items.append(_parse_order_item(item, dialect, enable_parsing))
+                    parsed_items.append(SQL._parse_order_item(item, dialect, enable_parsing))
             elif isinstance(item, tuple):
                 if not item:
                     msg = "ORDER BY tuple must be (column, direction) or (column, direction, nulls)."
@@ -1053,7 +994,7 @@ class SQL:
                 except (TypeError, ValueError) as exc:
                     raise with_cause(sqlspec.exceptions.SQLParsingError(str(exc)), exc) from exc
                 if isinstance(target, str):
-                    target_expr = _parse_order_item(target, dialect, enable_parsing)
+                    target_expr = SQL._parse_order_item(target, dialect, enable_parsing)
                 elif isinstance(target, exp.Expr):
                     target_expr = target.copy()
                 else:
@@ -1124,7 +1065,9 @@ class SQL:
             msg = "paginate page_size must be >= 1"
             raise sqlspec.exceptions.SQLSpecError(msg)
         offset_value = (page - 1) * page_size
-        return self.limit(page_size).offset(offset_value)
+        expression = self._current_expression()
+        new_expr = safe_modify_with_cte(expression, lambda e: apply_offset(apply_limit(e, page_size), offset_value))
+        return self._copy_with_expression(new_expr)
 
     def select_only(self, *columns: "str | exp.Expr", prune_columns: bool | None = None) -> "SQL":
         """Replace SELECT columns with only the specified columns.
@@ -1233,7 +1176,7 @@ class SQL:
         ):
             expression = self._raw_expression.copy()
         elif (
-            state is not Empty
+            isinstance(state, ProcessedState)
             and state.parsed_expression is not None
             and converted_sql == raw_sql_for_builder
             and builder_dialect == self._dialect
@@ -1312,7 +1255,7 @@ class SQL:
         stmt = get_sql_pool().acquire()
         stmt._raw_sql = sql
         stmt._statement_config = config
-        stmt._dialect = stmt._normalize_dialect(config.dialect)
+        stmt._dialect = config._normalized_dialect
         stmt._processed_state = processed_state
         stmt._pooled = pooled
         stmt._is_cache_direct = True
@@ -1367,15 +1310,15 @@ class SQL:
             sql_obj._raw_expression_is_shared = True
             self._raw_expression_is_shared = True
         self._raw_expression = raw_expr
-        self._filters = sql_obj.filters.copy()
-        self._named_parameters = sql_obj.named_parameters.copy()
-        self._positional_parameters = sql_obj.positional_parameters.copy()
-        self._sql_param_counters = sql_obj._sql_param_counters.copy()
+        self._filters = sql_obj._filters.copy() if sql_obj._filters else None
+        self._named_parameters = sql_obj._named_parameters.copy()
+        self._positional_parameters = sql_obj._positional_parameters.copy()
+        self._sql_param_counters = sql_obj._sql_param_counters.copy() if sql_obj._sql_param_counters else None
         self._is_many = sql_obj.is_many
         self._is_script = sql_obj.is_script
         self._declared_parameters = sql_obj._declared_parameters
-        source_state = sql_obj.get_processed_state()
-        if source_state is not Empty:
+        source_state = sql_obj._processed_state
+        if isinstance(source_state, ProcessedState):
             self._processed_state = source_state
 
     @staticmethod
@@ -1413,7 +1356,10 @@ class SQL:
 
         filters = self._extract_filters(parameters)
         if filters:
-            self._filters.extend(filters)
+            if self._filters is None:
+                self._filters = filters
+            else:
+                self._filters.extend(filters)
         self._normalize_parameters(parameters, bool(filters))
         self._named_parameters.update(kwargs)
 
@@ -1523,7 +1469,7 @@ class SQL:
         mixed = self._resolve_mixed_parameter_inputs()
         params = mixed[1] if mixed is not None else self._named_parameters or self._positional_parameters
         if self._rebind_processor is None:
-            self._rebind_processor = _get_rebind_processor(self._statement_config)
+            self._rebind_processor = SQL._get_rebind_processor(self._statement_config)
         processor = self._rebind_processor
         rebound_params = processor.transform_cached_parameters(
             params,
@@ -1568,7 +1514,7 @@ class SQL:
             return False
         if state.is_many != self._is_many:
             return False
-        if state.filter_hash != hash_filters(self._filters):
+        if state.filter_hash != (hash_filters(self._filters) if self._filters else 0):
             return False
         mixed = self._mixed_parameter_inputs()
         params = mixed[1] if mixed is not None else self._named_parameters or self._positional_parameters
@@ -1592,7 +1538,7 @@ class SQL:
         new_sql._pooled = True
 
         source_state = self._processed_state
-        if source_state is not Empty:
+        if isinstance(source_state, ProcessedState):
             if source_state.parsed_expression is not None:
                 source_state.expression_is_shared = True
             new_sql._compiled_from_cache = True
@@ -1601,10 +1547,10 @@ class SQL:
             new_sql._compiled_from_cache = False
             new_sql._processed_state = Empty
         new_sql._hash = None
-        new_sql._filters = self._filters.copy()
+        new_sql._filters = self._filters.copy() if self._filters else None
         new_sql._named_parameters = {}
         new_sql._positional_parameters = []
-        new_sql._sql_param_counters = self._sql_param_counters.copy()
+        new_sql._sql_param_counters = self._sql_param_counters.copy() if self._sql_param_counters else None
         new_sql._declared_parameters = self._declared_parameters
         new_sql._rebind_processor = self._rebind_processor
 
@@ -1628,23 +1574,40 @@ class SQL:
         is_many: bool,
         expression_is_shared: bool = False,
     ) -> "ProcessedState":
+        if not self._pooled:
+            return ProcessedState(
+                compiled_sql,
+                execution_parameters,
+                parsed_expression,
+                operation_type,
+                input_named_parameters,
+                applied_wrap_types,
+                filter_hash,
+                parameter_fingerprint,
+                parameter_casts,
+                validation_errors,
+                parameter_profile,
+                operation_profile,
+                is_many,
+                expression_is_shared,
+            )
         state = get_processed_state_pool().acquire()
         ProcessedState.__init__(
             state,
-            compiled_sql=compiled_sql,
-            execution_parameters=execution_parameters,
-            parsed_expression=parsed_expression,
-            operation_type=operation_type,
-            input_named_parameters=input_named_parameters,
-            applied_wrap_types=applied_wrap_types,
-            filter_hash=filter_hash,
-            parameter_fingerprint=parameter_fingerprint,
-            parameter_casts=parameter_casts,
-            validation_errors=validation_errors,
-            parameter_profile=parameter_profile,
-            operation_profile=operation_profile,
-            is_many=is_many,
-            expression_is_shared=expression_is_shared,
+            compiled_sql,
+            execution_parameters,
+            parsed_expression,
+            operation_type,
+            input_named_parameters,
+            applied_wrap_types,
+            filter_hash,
+            parameter_fingerprint,
+            parameter_casts,
+            validation_errors,
+            parameter_profile,
+            operation_profile,
+            is_many,
+            expression_is_shared,
         )
         return state
 
@@ -1659,7 +1622,7 @@ class SQL:
             operation_type="COMMAND",
             input_named_parameters=(),
             applied_wrap_types=False,
-            filter_hash=hash_filters(self._filters),
+            filter_hash=hash_filters(self._filters) if self._filters else 0,
             parameter_fingerprint=structural_fingerprint(params, is_many=self._is_many),
             parameter_casts={},
             parameter_profile=ParameterProfile.empty(),
@@ -1681,10 +1644,14 @@ class SQL:
             A unique parameter name that doesn't exist in current parameters
         """
         prefixed_base = f"param_{sanitize_parameter_name(base_name)}"
-        current_index = self._sql_param_counters.get(prefixed_base, 0)
+        counters = self._sql_param_counters
+        if counters is None:
+            counters = {}
+            self._sql_param_counters = counters
+        current_index = counters.get(prefixed_base, 0)
 
         if prefixed_base not in self._named_parameters:
-            self._sql_param_counters[prefixed_base] = current_index
+            counters[prefixed_base] = current_index
             return prefixed_base
 
         next_index = current_index + 1
@@ -1696,13 +1663,13 @@ class SQL:
                 return f"{prefixed_base}_{uuid4().hex[:8]}"
             candidate = f"{prefixed_base}_{next_index}"
 
-        self._sql_param_counters[prefixed_base] = next_index
+        counters[prefixed_base] = next_index
         return candidate
 
     def _get_shared_expression(self) -> "exp.Expr | None":
         """Return the parsed or raw SQLGlot expression without copying; callers must not mutate it."""
         state = self._processed_state
-        if state is not Empty:
+        if isinstance(state, ProcessedState):
             return state.parsed_expression
         return self._raw_expression
 
@@ -1718,7 +1685,7 @@ class SQL:
         raw_sql = self._raw_sql
         state = self._processed_state
         if (
-            state is not Empty
+            isinstance(state, ProcessedState)
             and (
                 state.input_named_parameters
                 or self._positional_parameters
@@ -1737,7 +1704,7 @@ class SQL:
                     return parsed
             except ParseError:
                 pass
-        parsed_expression = state.parsed_expression if state is not Empty else None
+        parsed_expression = state.parsed_expression if isinstance(state, ProcessedState) else None
         if parsed_expression is not None:
             return parsed_expression.copy()
         raw_expression = self._raw_expression
@@ -1787,32 +1754,133 @@ class SQL:
         Returns:
             New SQL instance with the expression and copied state
         """
+        return self._copy_base(new_expr)
+
+    def _copy_with_expression_and_params(
+        self, new_expr: "exp.Expr", named_params: "Mapping[str, Any] | None" = None
+    ) -> "SQL":
+        """Create a new SQL instance with a modified expression and optional named parameters.
+
+        Args:
+            new_expr: The new SQLGlot expression
+            named_params: Optional named parameters to merge into the copy
+
+        Returns:
+            New SQL instance with the expression and named parameters applied
+        """
         new_sql = self._copy_base(new_expr)
-        new_sql._sql_param_counters = self._sql_param_counters.copy()
+        if named_params:
+            new_sql._named_parameters.update(named_params)
         return new_sql
 
     def _take_pending_filters(self) -> "tuple[SQL, list[StatementFilter]]":
         if not self._filters:
             return self, []
         copied = self._copy_base(self._raw_expression or self._raw_sql)
-        copied._filters = []
+        copied._filters = None
         return copied, self._filters.copy()
 
     def _copy_base(self, statement_seed: "str | exp.Expr") -> "SQL":
-        new_sql = SQL(
-            statement_seed,
-            *self._original_parameters,
-            statement_config=self._statement_config,
-            is_many=self._is_many,
-            declared_parameters=self._declared_parameters,
-        )
-        if self._raw_expression is not None and new_sql._raw_expression is self._raw_expression:
-            self._raw_expression_is_shared = True
-            new_sql._raw_expression_is_shared = True
-        new_sql._named_parameters.update(self._named_parameters)
-        new_sql._positional_parameters = self._positional_parameters.copy()
-        new_sql._filters = self._filters.copy()
+        if isinstance(statement_seed, str):
+            new_sql = SQL(
+                statement_seed, statement_config=self._statement_config, declared_parameters=self._declared_parameters
+            )
+        else:
+            new_sql = SQL("", statement_config=self._statement_config, declared_parameters=self._declared_parameters)
+            new_sql._raw_expression = statement_seed
+            if self._raw_expression is not None and statement_seed is self._raw_expression:
+                self._raw_expression_is_shared = True
+                new_sql._raw_expression_is_shared = True
+        new_sql._dialect = self._dialect
+        if self._filters:
+            new_sql._filters = self._filters.copy()
+        if self._named_parameters:
+            new_sql._named_parameters = self._named_parameters.copy()
+        if self._positional_parameters:
+            new_sql._positional_parameters = self._positional_parameters.copy()
+        if self._sql_param_counters:
+            new_sql._sql_param_counters = self._sql_param_counters.copy()
+        new_sql._original_parameters = self._original_parameters
+        new_sql._is_many = self._is_many
+        new_sql._is_script = self._is_script
         return new_sql
+
+    def _apply_where_expr(self, condition_expr: exp.Expr) -> exp.Expr:
+        current_expr = self._current_expression()
+        return SQL._apply_where_to_expression(current_expr, condition_expr)
+
+    @staticmethod
+    def _apply_where_to_expression(current_expr: exp.Expr, condition_expr: exp.Expr) -> exp.Expr:
+        if (
+            not isinstance(condition_expr, exp.Condition)
+            or condition_expr.find(exp.Command, exp.DDL, exp.DML, exp.Drop, exp.Alter, exp.TruncateTable) is not None
+        ):
+            msg = f"WHERE condition must be an expression, got {type(condition_expr).__name__}"
+            raise sqlspec.exceptions.SQLParsingError(msg)
+
+        if isinstance(current_expr, (exp.Select, exp.Update, exp.Delete)) or (
+            not isinstance(current_expr, (exp.Query, exp.Values)) and supports_where(current_expr)
+        ):
+            return current_expr.where(condition_expr, copy=False)
+        return wrap_as_subquery(current_expr).where(condition_expr, copy=False)
+
+    @staticmethod
+    def _get_rebind_processor(config: "StatementConfig") -> ParameterProcessor:
+        """Return a shared stateless ParameterProcessor for cached-statement rebinding."""
+        converter = config.parameter_converter
+        validator = config.parameter_validator
+        key = (id(converter), id(validator))
+        cached = _REBIND_PROCESSORS.get(key)
+        if cached is not None and cached[0] is converter and cached[1] is validator:
+            return cached[2]
+        if len(_REBIND_PROCESSORS) >= _REBIND_PROCESSOR_CACHE_MAX_SIZE:
+            _REBIND_PROCESSORS.clear()
+        processor = ParameterProcessor(converter=converter, validator=validator, cache_max_size=0)
+        _REBIND_PROCESSORS[key] = (converter, validator, processor)
+        return processor
+
+    @staticmethod
+    def _parse_order_item(order_item: str, dialect: "str | None", enable_parsing: bool) -> exp.Expr:
+        """Parse a single ORDER BY item string into a SQLGlot expression."""
+        if "\x00" in order_item or contains_statement_terminator(order_item, dialect):
+            msg = "ORDER BY item must not contain NUL characters or statement separators"
+            raise sqlspec.exceptions.SQLParsingError(msg)
+        normalized = order_item.strip()
+        if not normalized:
+            return exp.column(order_item, copy=False)
+        if parse_order_modifier(normalized) is not None:
+            msg = (
+                f"Invalid ORDER BY expression {order_item!r}: {normalized!r} specifies a sort direction without a column. "
+                "Pass a column before it (such as order_by('col', 'desc') or order_by('col DESC')), "
+                "or quote the identifier or pass an expression for a column literally named 'asc' or 'desc'."
+            )
+            raise sqlspec.exceptions.SQLParsingError(msg)
+
+        if enable_parsing:
+            try:
+                parsed = sqlglot.parse_one(normalized, dialect=dialect, into=exp.Ordered)
+            except (ParseError, TokenError):
+                parsed = None
+            if parsed is not None:
+                if parsed.find(exp.Command, exp.DDL, exp.DML, exp.Transaction) is not None:
+                    msg = "ORDER BY item must be an ordering expression"
+                    raise sqlspec.exceptions.SQLParsingError(msg)
+                return default_nulls(parsed, normalized, dialect)
+
+        parts = normalized.rsplit(None, 1)
+        if len(parts) == _ORDER_PARTS_COUNT and parts[1].lower() in {"asc", "desc"}:
+            base_expr = exp.column(parts[0], copy=False) if parts[0] else exp.column(normalized, copy=False)
+            return ordered(base_expr, desc=parts[1].lower() == "desc")
+
+        return exp.column(normalized, copy=False)
+
+    @staticmethod
+    def _raw_condition(condition: str, dialect: "str | None" = None) -> exp.Expr:
+        """Wrap an unparsed condition fragment, requiring it to be a single expression."""
+        if contains_statement_terminator(condition, dialect) or _STATEMENT_START_RE.match(condition) is not None:
+            msg = "WHERE condition must be a single expression without statement separators"
+            raise sqlspec.exceptions.SQLParsingError(msg)
+        return exp.Paren(this=exp.Var(this=condition))
 
     def _where_condition(self, condition: exp.Expr) -> "SQL":
         expression = self._current_expression()
@@ -1868,10 +1936,12 @@ class StatementConfig:
         *SQL_CONFIG_SLOTS,
         "_cached_pipeline",
         "_cached_pipeline_epoch",
+        "_cached_processor",
         "_dialect_variants",
         "_has_output_transformer",
         "_has_transformers",
         "_has_uncacheable_transformers",
+        "_normalized_dialect",
         "_script_variant",
         "_user_statement_transformers",
     )
@@ -1977,11 +2047,13 @@ class StatementConfig:
         self._is_frozen = False
         self._cached_pipeline: Any | None = None
         self._cached_pipeline_epoch: int = 0
+        self._cached_processor: SQLProcessor | None = None
         self._dialect_variants: dict[str, StatementConfig] | None = None
+        self._normalized_dialect: str | None = SQL._normalize_dialect(dialect)
         self._script_variant: StatementConfig | None = None
         self._has_transformers = bool(self._user_statement_transformers)
         self._has_output_transformer = self.output_transformer is not None
-        self._has_uncacheable_transformers = _config_has_uncacheable_transformers(
+        self._has_uncacheable_transformers = StatementConfig._config_has_uncacheable_transformers(
             self.parameter_config, self.output_transformer, self.statement_transformers
         )
 
@@ -2187,6 +2259,16 @@ class StatementConfig:
             and config1.strict_named_parameters == config2.strict_named_parameters
         )
 
+    @staticmethod
+    def _config_has_uncacheable_transformers(
+        param_config: "ParameterStyleConfig", output_transformer: Any, statement_transformers: "tuple[Any, ...]"
+    ) -> bool:
+        if param_config.ast_transformer is not None:
+            return True
+        if _is_uncacheable_callable(output_transformer) or _is_uncacheable_callable(param_config.output_transformer):
+            return True
+        return any(_is_uncacheable_callable(transformer) for transformer in statement_transformers)
+
 
 _DEFAULT_CONFIG: "StatementConfig | None" = None
 _REBIND_PROCESSORS: "dict[tuple[int, int], tuple[Any, Any, ParameterProcessor]]" = {}
@@ -2238,71 +2320,12 @@ def _rebuild_sql(
         is_many=is_many,
         declared_parameters=declared_parameters,
     )
-    if filters:
-        new_sql._filters.extend(filters)
+    new_sql._filters = list(filters) if filters else None
     if named_parameters:
         new_sql._named_parameters.update(named_parameters)
     if is_script:
         new_sql._is_script = True
     return new_sql
-
-
-def _get_rebind_processor(config: "StatementConfig") -> ParameterProcessor:
-    """Return a shared stateless ParameterProcessor for cached-statement rebinding."""
-    converter = config.parameter_converter
-    validator = config.parameter_validator
-    key = (id(converter), id(validator))
-    cached = _REBIND_PROCESSORS.get(key)
-    if cached is not None and cached[0] is converter and cached[1] is validator:
-        return cached[2]
-    if len(_REBIND_PROCESSORS) >= _REBIND_PROCESSOR_CACHE_MAX_SIZE:
-        _REBIND_PROCESSORS.clear()
-    processor = ParameterProcessor(converter=converter, validator=validator, cache_max_size=0)
-    _REBIND_PROCESSORS[key] = (converter, validator, processor)
-    return processor
-
-
-def _parse_order_item(order_item: str, dialect: "str | None", enable_parsing: bool) -> exp.Expr:
-    """Parse a single ORDER BY item string into a SQLGlot expression."""
-    if "\x00" in order_item or contains_statement_terminator(order_item, dialect):
-        msg = "ORDER BY item must not contain NUL characters or statement separators"
-        raise sqlspec.exceptions.SQLParsingError(msg)
-    normalized = order_item.strip()
-    if not normalized:
-        return exp.column(order_item, copy=False)
-    if parse_order_modifier(normalized) is not None:
-        msg = (
-            f"Invalid ORDER BY expression {order_item!r}: {normalized!r} specifies a sort direction without a column. "
-            "Pass a column before it (such as order_by('col', 'desc') or order_by('col DESC')), "
-            "or quote the identifier or pass an expression for a column literally named 'asc' or 'desc'."
-        )
-        raise sqlspec.exceptions.SQLParsingError(msg)
-
-    if enable_parsing:
-        try:
-            parsed = sqlglot.parse_one(normalized, dialect=dialect, into=exp.Ordered)
-        except (ParseError, TokenError):
-            parsed = None
-        if parsed is not None:
-            if parsed.find(exp.Command, exp.DDL, exp.DML, exp.Transaction) is not None:
-                msg = "ORDER BY item must be an ordering expression"
-                raise sqlspec.exceptions.SQLParsingError(msg)
-            return default_nulls(parsed, normalized, dialect)
-
-    parts = normalized.rsplit(None, 1)
-    if len(parts) == _ORDER_PARTS_COUNT and parts[1].lower() in {"asc", "desc"}:
-        base_expr = exp.column(parts[0], copy=False) if parts[0] else exp.column(normalized, copy=False)
-        return ordered(base_expr, desc=parts[1].lower() == "desc")
-
-    return exp.column(normalized, copy=False)
-
-
-def _raw_condition(condition: str, dialect: "str | None" = None) -> exp.Expr:
-    """Wrap an unparsed condition fragment, requiring it to be a single expression."""
-    if contains_statement_terminator(condition, dialect) or _STATEMENT_START_RE.match(condition) is not None:
-        msg = "WHERE condition must be a single expression without statement separators"
-        raise sqlspec.exceptions.SQLParsingError(msg)
-    return exp.Paren(this=exp.Var(this=condition))
 
 
 def _is_uncacheable_callable(func: Any) -> bool:
@@ -2334,13 +2357,3 @@ def _is_uncacheable_callable(func: Any) -> bool:
         ):
             return True
     return False
-
-
-def _config_has_uncacheable_transformers(
-    param_config: "ParameterStyleConfig", output_transformer: Any, statement_transformers: "tuple[Any, ...]"
-) -> bool:
-    if param_config.ast_transformer is not None:
-        return True
-    if _is_uncacheable_callable(output_transformer) or _is_uncacheable_callable(param_config.output_transformer):
-        return True
-    return any(_is_uncacheable_callable(transformer) for transformer in statement_transformers)

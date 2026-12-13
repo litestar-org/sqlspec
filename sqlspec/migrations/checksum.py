@@ -12,10 +12,20 @@ import io
 import re
 import tokenize
 from collections.abc import Callable
-from typing import Final, Literal, NamedTuple
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
-from sqlspec.core.splitter import TokenType, tokenize_sql_script
+from sqlspec.core.splitter import Token, TokenType, tokenize_sql_script
 from sqlspec.loader import INCLUDE_MARKER_PATTERN, SLOT_MARKER_PATTERN, _section_markers
+
+if TYPE_CHECKING:
+    from librt.strings import StringWriter
+
+try:
+    from librt.strings import StringWriter
+
+    _HAS_LIBRT_STRINGS = True
+except ImportError:
+    _HAS_LIBRT_STRINGS = False
 
 __all__ = (
     "AuditDirection",
@@ -53,6 +63,7 @@ _CHECKSUM_HEADER_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 _PUNCTUATION_NO_SPACE: Final[frozenset[str]] = frozenset({"(", ")", ","})
+_QUOTED_TOKEN_TYPES: Final[frozenset[TokenType]] = frozenset({TokenType.STRING_LITERAL, TokenType.QUOTED_IDENTIFIER})
 _DOWN_FUNCTION_NAMES: Final[frozenset[str]] = frozenset({"down", "migrate_down"})
 
 
@@ -128,7 +139,7 @@ def canonicalize_sql_sections(content: str, *, dialect: str | None = None) -> tu
         Tuple of ``(canonical_up, canonical_down)`` where ``canonical_down`` is ``None`` when
         no executable downgrade content is present.
     """
-    normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_content = content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in content else content
     markers = _section_markers(normalized_content)
     own_version = _detect_own_version(markers)
 
@@ -152,10 +163,12 @@ def canonicalize_sql_sections(content: str, *, dialect: str | None = None) -> tu
             else:
                 up_parts.append(normalized_content[marker.start() : next_start])
 
-    canonical_up = _canonicalize_sql_fragment("\n".join(up_parts), dialect=dialect)
+    up_text = up_parts[0] if len(up_parts) == 1 else "\n".join(up_parts)
+    canonical_up = _canonicalize_sql_fragment(up_text, dialect=dialect)
     canonical_down: str | None = None
     if down_parts:
-        rendered_down = _canonicalize_sql_fragment("\n".join(down_parts), dialect=dialect)
+        down_text = down_parts[0] if len(down_parts) == 1 else "\n".join(down_parts)
+        rendered_down = _canonicalize_sql_fragment(down_text, dialect=dialect)
         if rendered_down:
             canonical_down = rendered_down
     return canonical_up, canonical_down
@@ -177,7 +190,7 @@ def canonicalize_python_sections(content: str) -> tuple[str, str | None]:
         Tuple of ``(canonical_up, canonical_down)`` where ``canonical_down`` is ``None`` when no
         downgrade function is defined.
     """
-    normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_content = content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in content else content
     try:
         tree = ast.parse(normalized_content)
     except SyntaxError:
@@ -189,35 +202,19 @@ def canonicalize_python_sections(content: str) -> tuple[str, str | None]:
     replaces_directive = _extract_python_docstring_replaces(tree)
 
     comment_spans: dict[int, list[tuple[int, int]]] = {}
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(normalized_content).readline):
-            if tok.type == tokenize.COMMENT:
-                comment_spans.setdefault(tok.start[0], []).append((tok.start[1], tok.end[1]))
-    except (tokenize.TokenError, IndentationError):
-        return normalized_content, None
+    if "#" in normalized_content:
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(normalized_content).readline):
+                if tok.type == tokenize.COMMENT:
+                    comment_spans.setdefault(tok.start[0], []).append((tok.start[1], tok.end[1]))
+        except (tokenize.TokenError, IndentationError):
+            return normalized_content, None
 
-    up_lines: list[str] = []
-    if replaces_directive is not None:
-        up_lines.append(replaces_directive)
-    down_out: list[str] = []
-
-    for lineno, raw_line in enumerate(raw_lines, start=1):
-        if lineno in docstring_lines:
-            continue
-        cleaned = raw_line
-        spans = comment_spans.get(lineno)
-        if spans:
-            for start_col, end_col in reversed(spans):
-                cleaned = cleaned[:start_col] + cleaned[end_col:]
-        cleaned = cleaned.rstrip()
-        if not cleaned:
-            continue
-        if lineno in down_lines:
-            down_out.append(cleaned)
-        else:
-            up_lines.append(cleaned)
-
-    return "\n".join(up_lines), "\n".join(down_out) if down_out else None
+    if _HAS_LIBRT_STRINGS:
+        return _assemble_python_sections_writer(
+            raw_lines, docstring_lines, down_lines, replaces_directive, comment_spans
+        )
+    return _assemble_python_sections_list(raw_lines, docstring_lines, down_lines, replaces_directive, comment_spans)
 
 
 def match_migration_checksums(
@@ -301,9 +298,16 @@ def _canonicalize_sql_fragment(fragment: str, *, dialect: str | None) -> str:
         return ""
     resolved_dialect = None if dialect is None or dialect.lower() in _GENERIC_DIALECTS else dialect
     tokens = tokenize_sql_script(fragment, dialect=resolved_dialect)
+    if _HAS_LIBRT_STRINGS:
+        return _canonicalize_sql_tokens_writer(tokens)
+    return _canonicalize_sql_tokens_list(tokens)
 
-    statements: list[str] = []
-    parts: list[str] = []
+
+def _canonicalize_sql_tokens_writer(tokens: "list[Token]") -> str:
+    """Assemble canonical SQL output using ``librt.strings.StringWriter``."""
+    writer = StringWriter()
+    has_output = False
+    in_statement = False
     pending_space = False
     suppress_next_space = False
 
@@ -318,9 +322,14 @@ def _canonicalize_sql_fragment(fragment: str, *, dialect: str | None) -> str:
             if kept_line is None:
                 pending_space = True
                 continue
-            if parts and not suppress_next_space:
-                parts.append(" ")
-            parts.append(kept_line)
+            if not in_statement:
+                if has_output:
+                    writer.write("; ")
+                has_output = True
+                in_statement = True
+            elif not suppress_next_space:
+                writer.write(" ")
+            writer.write(kept_line)
             pending_space = True
             suppress_next_space = False
             continue
@@ -329,45 +338,218 @@ def _canonicalize_sql_fragment(fragment: str, *, dialect: str | None) -> str:
             if kept_block is None:
                 pending_space = True
                 continue
-            if parts and pending_space and not suppress_next_space:
-                parts.append(" ")
-            parts.append(kept_block)
+            if not in_statement:
+                if has_output:
+                    writer.write("; ")
+                has_output = True
+                in_statement = True
+            elif pending_space and not suppress_next_space:
+                writer.write(" ")
+            writer.write(kept_block)
             pending_space = False
             suppress_next_space = False
             continue
         if tok_type == TokenType.TERMINATOR:
-            if parts:
-                statements.append("".join(parts))
-                parts = []
+            in_statement = False
             pending_space = False
             suppress_next_space = False
             continue
         if tok_type == TokenType.BATCH_SEPARATOR:
             stripped_sep = val.strip()
             if stripped_sep:
-                if parts:
-                    statements.append("".join(parts))
-                    parts = []
-                statements.append(stripped_sep)
+                if has_output:
+                    writer.write("; ")
+                writer.write(stripped_sep)
+                has_output = True
+                in_statement = False
             pending_space = False
             suppress_next_space = False
             continue
-        if tok_type not in {TokenType.STRING_LITERAL, TokenType.QUOTED_IDENTIFIER} and val in _PUNCTUATION_NO_SPACE:
-            parts.append(val)
+        if tok_type not in _QUOTED_TOKEN_TYPES and val in _PUNCTUATION_NO_SPACE:
+            if not in_statement:
+                if has_output:
+                    writer.write("; ")
+                has_output = True
+                in_statement = True
+            writer.write(val)
             pending_space = False
             suppress_next_space = True
             continue
 
-        if parts and pending_space and not suppress_next_space:
-            parts.append(" ")
-        parts.append(val)
+        if not in_statement:
+            if has_output:
+                writer.write("; ")
+            has_output = True
+            in_statement = True
+        elif pending_space and not suppress_next_space:
+            writer.write(" ")
+        writer.write(val)
         pending_space = False
         suppress_next_space = False
 
-    if parts:
-        statements.append("".join(parts))
+    return writer.getvalue()
 
-    return "; ".join(statements)
+
+def _canonicalize_sql_tokens_list(tokens: "list[Token]") -> str:
+    """Assemble canonical SQL output using ``list[str]`` fallback."""
+    chunks: list[str] = []
+    has_output = False
+    in_statement = False
+    pending_space = False
+    suppress_next_space = False
+
+    for token in tokens:
+        tok_type = token.type
+        val = token.value
+        if tok_type == TokenType.WHITESPACE:
+            pending_space = True
+            continue
+        if tok_type == TokenType.COMMENT_LINE:
+            kept_line = _normalize_kept_line_comment(val)
+            if kept_line is None:
+                pending_space = True
+                continue
+            if not in_statement:
+                if has_output:
+                    chunks.append("; ")
+                has_output = True
+                in_statement = True
+            elif not suppress_next_space:
+                chunks.append(" ")
+            chunks.append(kept_line)
+            pending_space = True
+            suppress_next_space = False
+            continue
+        if tok_type == TokenType.COMMENT_BLOCK:
+            kept_block = _normalize_kept_block_comment(val)
+            if kept_block is None:
+                pending_space = True
+                continue
+            if not in_statement:
+                if has_output:
+                    chunks.append("; ")
+                has_output = True
+                in_statement = True
+            elif pending_space and not suppress_next_space:
+                chunks.append(" ")
+            chunks.append(kept_block)
+            pending_space = False
+            suppress_next_space = False
+            continue
+        if tok_type == TokenType.TERMINATOR:
+            in_statement = False
+            pending_space = False
+            suppress_next_space = False
+            continue
+        if tok_type == TokenType.BATCH_SEPARATOR:
+            stripped_sep = val.strip()
+            if stripped_sep:
+                if has_output:
+                    chunks.append("; ")
+                chunks.append(stripped_sep)
+                has_output = True
+                in_statement = False
+            pending_space = False
+            suppress_next_space = False
+            continue
+        if tok_type not in _QUOTED_TOKEN_TYPES and val in _PUNCTUATION_NO_SPACE:
+            if not in_statement:
+                if has_output:
+                    chunks.append("; ")
+                has_output = True
+                in_statement = True
+            chunks.append(val)
+            pending_space = False
+            suppress_next_space = True
+            continue
+
+        if not in_statement:
+            if has_output:
+                chunks.append("; ")
+            has_output = True
+            in_statement = True
+        elif pending_space and not suppress_next_space:
+            chunks.append(" ")
+        chunks.append(val)
+        pending_space = False
+        suppress_next_space = False
+
+    return "".join(chunks)
+
+
+def _assemble_python_sections_writer(
+    raw_lines: list[str],
+    docstring_lines: set[int],
+    down_lines: set[int],
+    replaces_directive: str | None,
+    comment_spans: dict[int, list[tuple[int, int]]],
+) -> tuple[str, str | None]:
+    """Assemble canonical Python migration sections using ``librt.strings.StringWriter``."""
+    up_writer = StringWriter()
+    down_writer = StringWriter()
+    has_up = False
+    has_down = False
+    if replaces_directive is not None:
+        up_writer.write(replaces_directive)
+        has_up = True
+
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        if lineno in docstring_lines:
+            continue
+        cleaned = raw_line
+        if comment_spans:
+            spans = comment_spans.get(lineno)
+            if spans:
+                for start_col, end_col in reversed(spans):
+                    cleaned = cleaned[:start_col] + cleaned[end_col:]
+        cleaned = cleaned.rstrip()
+        if not cleaned:
+            continue
+        if lineno in down_lines:
+            if has_down:
+                down_writer.write("\n")
+            down_writer.write(cleaned)
+            has_down = True
+        else:
+            if has_up:
+                up_writer.write("\n")
+            up_writer.write(cleaned)
+            has_up = True
+
+    return up_writer.getvalue(), down_writer.getvalue() if has_down else None
+
+
+def _assemble_python_sections_list(
+    raw_lines: list[str],
+    docstring_lines: set[int],
+    down_lines: set[int],
+    replaces_directive: str | None,
+    comment_spans: dict[int, list[tuple[int, int]]],
+) -> tuple[str, str | None]:
+    """Assemble canonical Python migration sections using ``list[str]`` fallback."""
+    up_lines: list[str] = []
+    if replaces_directive is not None:
+        up_lines.append(replaces_directive)
+    down_out: list[str] = []
+
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        if lineno in docstring_lines:
+            continue
+        cleaned = raw_line
+        if comment_spans:
+            spans = comment_spans.get(lineno)
+            if spans:
+                for start_col, end_col in reversed(spans):
+                    cleaned = cleaned[:start_col] + cleaned[end_col:]
+        cleaned = cleaned.rstrip()
+        if not cleaned:
+            continue
+        if lineno in down_lines:
+            down_out.append(cleaned)
+        else:
+            up_lines.append(cleaned)
+
+    return "\n".join(up_lines), "\n".join(down_out) if down_out else None
 
 
 def _normalize_kept_line_comment(value: str) -> str | None:

@@ -5,15 +5,23 @@ format, handling empty results, NULL values, and type inference.
 """
 
 import contextlib
+import importlib
+import json
 import logging
 import re
-import struct
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlspec.exceptions import ImproperConfigurationError, SQLBuilderError
+from sqlspec.utils._pgcopy_binary import (
+    PgCopyColumn,
+    PgCopyFallbackColumn,
+    PgCopyFixedColumn,
+    PgCopyVarlenColumn,
+    encode_pg_binary_rows,
+)
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import (
     ensure_pandas,
@@ -72,7 +80,6 @@ PG_BINARY_COPY_HEADER: Final[bytes] = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00
 PG_BINARY_COPY_TRAILER: Final[bytes] = b"\xff\xff"
 _PG_DATE_EPOCH_DAYS: Final[int] = 10957
 _PG_EPOCH_OFFSET_US: Final[int] = 946_684_800_000_000
-_PG_NULL_MARKER: Final[bytes] = b"\xff\xff\xff\xff"
 _DEFERRED_CLOSE_READER_CLS: "type[Any] | None" = None
 _ARROW_SCHEMA_DECISION_CACHE_SIZE = 512
 _CONFIG_CATEGORY_DEFAULTS: "dict[str, str]" = {
@@ -1077,6 +1084,71 @@ def iter_pgcopy_binary_chunks_async(
     )
 
 
+def oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
+    """Convert an Oracle DataFrame to a PyArrow Table using the zero-copy Arrow C Stream interface when supported."""
+    if pa_module is None:
+        ensure_pyarrow()
+        pa_module = import_optional("pyarrow")
+
+    if hasattr(oracle_df, "__arrow_c_stream__"):
+        reader = (
+            pa_module.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
+            if arrow_schema is not None
+            else pa_module.RecordBatchReader.from_stream(oracle_df)
+        )
+        return cast("ArrowTable", reader.read_all())
+    table = pa_module.table(oracle_df)
+    if arrow_schema is not None:
+        table = table.cast(arrow_schema)
+    return cast("ArrowTable", table)
+
+
+def coerce_oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
+    """Alias for :func:`oracle_df_to_arrow_table`."""
+    return oracle_df_to_arrow_table(oracle_df, pa_module=pa_module, arrow_schema=arrow_schema)
+
+
+def coerce_oracle_df_to_arrow_batches(
+    oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None
+) -> "list[ArrowRecordBatch]":
+    """Convert an Oracle DataFrame batch into PyArrow RecordBatches via the Arrow C Stream interface when supported."""
+    if pa_module is None:
+        ensure_pyarrow()
+        pa_module = import_optional("pyarrow")
+
+    if hasattr(oracle_df, "__arrow_c_stream__"):
+        reader = (
+            pa_module.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
+            if arrow_schema is not None
+            else pa_module.RecordBatchReader.from_stream(oracle_df)
+        )
+        return cast("list[ArrowRecordBatch]", list(reader))
+    table = pa_module.table(oracle_df)
+    if arrow_schema is not None:
+        table = table.cast(arrow_schema)
+    return cast("list[ArrowRecordBatch]", table.to_batches())
+
+
+def oracle_df_batches_to_arrow_reader(
+    batches: "Iterable[Any]", schema: Any = None, pa_module: Any = None
+) -> "ArrowRecordBatchReader":
+    """Convert an iterable of Oracle DataFrame batches into a PyArrow RecordBatchReader."""
+    if pa_module is None:
+        ensure_pyarrow()
+        pa_module = import_optional("pyarrow")
+
+    collected_batches: list[Any] = []
+    for df_batch in batches:
+        collected_batches.extend(coerce_oracle_df_to_arrow_batches(df_batch, pa_module=pa_module, arrow_schema=schema))
+    if collected_batches:
+        resolved_schema = schema if schema is not None else collected_batches[0].schema
+        return cast(
+            "ArrowRecordBatchReader", pa_module.RecordBatchReader.from_batches(resolved_schema, collected_batches)
+        )
+    resolved_schema = schema if schema is not None else pa_module.schema([])
+    return cast("ArrowRecordBatchReader", pa_module.RecordBatchReader.from_batches(resolved_schema, []))
+
+
 def _extract_pg_fixed_column_array(col: Any, dtype: Any, num_rows: int) -> "tuple[int, str, Any] | None":
     """Return ``(byte_width, numpy_dtype_str, numpy_array)`` for fixed-width scalar columns."""
     import numpy as np
@@ -1198,10 +1270,10 @@ def _encode_pg_binary_fast_path_1(
     return out.tobytes()
 
 
-def _create_pg_fixed_column_encoder(
-    col: Any, field_type: Any, num_rows: int, null_mask: Any
-) -> "Callable[[int, bytearray], None] | None":
-    """Create an encoder for fixed-width columns or fixed-size list vectors."""
+def _build_pg_fixed_column_spec(
+    col: Any, field_type: Any, num_rows: int, null_mask: "bytes | None"
+) -> "PgCopyFixedColumn | None":
+    """Build a compiled fixed-stride PGCOPY column descriptor for scalar or FixedSizeList vector columns."""
     import numpy as np
     import pyarrow as pa
 
@@ -1229,24 +1301,43 @@ def _create_pg_fixed_column_encoder(
         stride = 8 + elem_size * dim
     else:
         return None
-    packed_mv = memoryview(packed.tobytes())
-
-    def _emit_fixed(
-        row_idx: int, out_buf: bytearray, _mv: memoryview = packed_mv, _stride: int = stride, _nulls: Any = null_mask
-    ) -> None:
-        if _nulls is not None and _nulls[row_idx]:
-            out_buf.extend(_PG_NULL_MARKER)
-        else:
-            start = row_idx * _stride
-            out_buf.extend(_mv[start : start + _stride])
-
-    return _emit_fixed
+    return PgCopyFixedColumn(packed.tobytes(), stride, null_mask)
 
 
-def _create_pg_column_encoder(
-    col: Any, col_name: str, num_rows: int, vector_columns: frozenset[str], jsonb_columns: frozenset[str]
-) -> Callable[[int, bytearray], None]:
-    """Create an encoder function for a single column."""
+def _resolve_json_bytes_encoder() -> "Callable[[Any], bytes]":
+    """Resolve the active JSON-to-bytes encoder once outside row loops without pinning stale caches."""
+    try:
+        serializer_mod = importlib.import_module("sqlspec.utils.serializers._json")
+    except ImportError:
+        serializer_mod = None
+    encoder = getattr(serializer_mod, "to_json", None) if serializer_mod is not None else None
+    if callable(encoder):
+
+        def _encode_with_serializer(value: Any, _encoder: "Callable[..., Any]" = encoder) -> bytes:
+            encoded = _encoder(value, as_bytes=True)
+            if isinstance(encoded, bytes) and type(encoded) is bytes:
+                return encoded
+            if isinstance(encoded, (bytes, bytearray, memoryview)):
+                return bytes(encoded)
+            return str(encoded).encode("utf-8")
+
+        return _encode_with_serializer
+
+    def _encode_with_stdlib(value: Any, _dumps: "Callable[..., str]" = json.dumps) -> bytes:
+        return _dumps(value, ensure_ascii=False).encode("utf-8")
+
+    return _encode_with_stdlib
+
+
+def _build_pg_column_spec(
+    col: Any,
+    col_name: str,
+    num_rows: int,
+    vector_columns: frozenset[str],
+    jsonb_columns: frozenset[str],
+    json_encoder: "Callable[[Any], bytes] | None",
+) -> "tuple[PgCopyColumn, Callable[[Any], bytes] | None]":
+    """Build a compiled PGCOPY column descriptor for a single Arrow column."""
     import numpy as np
     import pyarrow as pa
 
@@ -1254,12 +1345,12 @@ def _create_pg_column_encoder(
         col = col.combine_chunks()
     field_type = col.type
     has_nulls = col.null_count > 0
-    null_mask = col.is_null().to_numpy(zero_copy_only=False) if has_nulls else None
+    null_mask = col.is_null().to_numpy(zero_copy_only=False).tobytes() if has_nulls else None
 
     if col_name not in jsonb_columns:
-        fixed_encoder = _create_pg_fixed_column_encoder(col, field_type, num_rows, null_mask)
-        if fixed_encoder is not None:
-            return fixed_encoder
+        fixed_spec = _build_pg_fixed_column_spec(col, field_type, num_rows, null_mask)
+        if fixed_spec is not None:
+            return fixed_spec, json_encoder
 
     if (
         pa.types.is_string(field_type)
@@ -1272,32 +1363,21 @@ def _create_pg_column_encoder(
         )
         offsets = np.frombuffer(col.buffers()[1], dtype=offset_dtype, count=col.offset + num_rows + 1)[col.offset :]
         data_buf = col.buffers()[2]
-        data_mv = memoryview(data_buf) if data_buf is not None else memoryview(b"")
+        data_bytes = bytes(data_buf) if data_buf is not None else b""
         is_jsonb = col_name in jsonb_columns
         diffs = np.diff(offsets)
-        lengths_mv = memoryview((diffs + (1 if is_jsonb else 0)).astype(">i4").tobytes())
-
-        def _emit_varlen(
-            row_idx: int,
-            out_buf: bytearray,
-            _offsets: Any = offsets,
-            _data_mv: memoryview = data_mv,
-            _len_mv: memoryview = lengths_mv,
-            _nulls: Any = null_mask,
-            _is_jsonb: bool = is_jsonb,
-        ) -> None:
-            if _nulls is not None and _nulls[row_idx]:
-                out_buf.extend(_PG_NULL_MARKER)
-                return
-            out_buf.extend(_len_mv[row_idx * 4 : (row_idx + 1) * 4])
-            if _is_jsonb:
-                out_buf.append(1)
-            start = int(_offsets[row_idx])
-            end = int(_offsets[row_idx + 1])
-            if end > start:
-                out_buf.extend(_data_mv[start:end])
-
-        return _emit_varlen
+        lengths_bytes = (diffs + (1 if is_jsonb else 0)).astype(">i4").tobytes()
+        return (
+            PgCopyVarlenColumn(
+                headers=lengths_bytes,
+                header_stride=4,
+                offsets=offsets.tolist(),
+                data=data_bytes,
+                null_mask=null_mask,
+                is_jsonb=is_jsonb,
+            ),
+            json_encoder,
+        )
 
     if (pa.types.is_list(field_type) or pa.types.is_large_list(field_type)) and (
         col_name in vector_columns or pa.types.is_floating(field_type.value_type)
@@ -1309,93 +1389,49 @@ def _create_pg_column_encoder(
         elem_size = 2 if is_f16 else 4
         values_attr = "values"
         flat_bytes = getattr(col, values_attr).to_numpy(zero_copy_only=False).astype(elem_dtype, copy=False).tobytes()
-        flat_mv = memoryview(flat_bytes)
         dims = np.diff(offsets)
         headers = np.empty(num_rows, dtype=np.dtype([("len", ">i4"), ("dim", ">u2"), ("unused", ">u2")]))
         headers["len"] = 4 + elem_size * dims
         headers["dim"] = dims
         headers["unused"] = 0
-        headers_mv = memoryview(headers.tobytes())
+        byte_offsets = (offsets.astype(np.int64, copy=False) * elem_size).tolist()
+        return (
+            PgCopyVarlenColumn(
+                headers=headers.tobytes(),
+                header_stride=8,
+                offsets=byte_offsets,
+                data=flat_bytes,
+                null_mask=null_mask,
+                is_jsonb=False,
+            ),
+            json_encoder,
+        )
 
-        def _emit_var_vec(
-            row_idx: int,
-            out_buf: bytearray,
-            _offsets: Any = offsets,
-            _flat_mv: memoryview = flat_mv,
-            _hdr_mv: memoryview = headers_mv,
-            _elem_size: int = elem_size,
-            _nulls: Any = null_mask,
-        ) -> None:
-            if _nulls is not None and _nulls[row_idx]:
-                out_buf.extend(_PG_NULL_MARKER)
-                return
-            out_buf.extend(_hdr_mv[row_idx * 8 : (row_idx + 1) * 8])
-            start = int(_offsets[row_idx]) * _elem_size
-            end = int(_offsets[row_idx + 1]) * _elem_size
-            if end > start:
-                out_buf.extend(_flat_mv[start:end])
-
-        return _emit_var_vec
-
+    if json_encoder is None:
+        json_encoder = _resolve_json_bytes_encoder()
     py_values = col.to_pylist()
     is_jsonb = col_name in jsonb_columns
-
-    def _emit_fallback(
-        row_idx: int, out_buf: bytearray, _vals: list[Any] = py_values, _is_jsonb: bool = is_jsonb
-    ) -> None:
-        val = _vals[row_idx]
-        if val is None:
-            out_buf.extend(_PG_NULL_MARKER)
-            return
-        if isinstance(val, (bytes, bytearray, memoryview)):
-            raw = bytes(val)
-        elif isinstance(val, str):
-            raw = val.encode("utf-8")
-        elif isinstance(val, (dict, list, tuple)):
-            raw = _encode_json_bytes(val)
-        else:
-            raw = str(val).encode("utf-8")
-        if _is_jsonb:
-            out_buf.extend(struct.pack(">iB", len(raw) + 1, 1))
-        else:
-            out_buf.extend(struct.pack(">i", len(raw)))
-        out_buf.extend(raw)
-
-    return _emit_fallback
-
-
-@lru_cache(maxsize=1)
-def _get_to_json() -> "Callable[..., Any] | None":
-    return cast("Callable[..., Any] | None", import_optional_attr("sqlspec.utils.serializers._json", "to_json"))
-
-
-def _encode_json_bytes(val: Any) -> bytes:
-    """Encode value to JSON bytes using msgspec or stdlib json without circular imports."""
-    encoder = _get_to_json()
-    if encoder is not None:
-        return cast("bytes", encoder(val, as_bytes=True))
-    import json
-
-    return json.dumps(val).encode("utf-8")
+    return PgCopyFallbackColumn(py_values, json_encoder=json_encoder, is_jsonb=is_jsonb), json_encoder
 
 
 def _encode_pg_binary_fast_path_2(
-    batch: "ArrowRecordBatch", columns: "list[str]", vector_columns: frozenset[str], jsonb_columns: frozenset[str]
+    batch: "ArrowRecordBatch",
+    columns: "list[str]",
+    vector_columns: frozenset[str],
+    jsonb_columns: frozenset[str],
+    *,
+    _use_librt: bool = True,
 ) -> bytes:
-    """Encode variable-width and nullable columns by slicing Arrow buffers directly."""
+    """Encode variable-width and nullable columns by delegating row interleaving to ``_pgcopy_binary``."""
     num_rows = int(batch.num_rows)
-    row_header = struct.pack(">h", len(columns))
-    col_encoders = [
-        _create_pg_column_encoder(batch.column(col_name), col_name, num_rows, vector_columns, jsonb_columns)
-        for col_name in columns
-    ]
-
-    out_buf = bytearray()
-    for row_idx in range(num_rows):
-        out_buf.extend(row_header)
-        for encoder in col_encoders:
-            encoder(row_idx, out_buf)
-    return bytes(out_buf)
+    col_specs: list[PgCopyColumn] = []
+    json_encoder: Callable[[Any], bytes] | None = None
+    for col_name in columns:
+        spec, json_encoder = _build_pg_column_spec(
+            batch.column(col_name), col_name, num_rows, vector_columns, jsonb_columns, json_encoder
+        )
+        col_specs.append(spec)
+    return encode_pg_binary_rows(num_rows, col_specs, _use_librt=_use_librt)
 
 
 @lru_cache(maxsize=_ARROW_SCHEMA_DECISION_CACHE_SIZE)
@@ -1930,9 +1966,6 @@ def _get_deferred_close_reader_cls() -> "type[Any]":
                 finally:
                     self.close()
 
-            def _export_to_c(self, out_ptr: int) -> None:
-                self._reader._export_to_c(out_ptr)
-
             def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
                 return self._reader.__arrow_c_stream__(requested_schema=requested_schema)
 
@@ -1959,6 +1992,9 @@ def _get_deferred_close_reader_cls() -> "type[Any]":
 
             __del__ = close
 
+            def _export_to_c(self, out_ptr: int) -> None:
+                self._reader._export_to_c(out_ptr)
+
         _DEFERRED_CLOSE_READER_CLS = _DeferredCloseReader
     return _DEFERRED_CLOSE_READER_CLS
 
@@ -1979,68 +2015,3 @@ class _AsyncBytesIterator:
             return next(self._iterator)
         except StopIteration as exc:
             raise StopAsyncIteration from exc
-
-
-def oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
-    """Convert an Oracle DataFrame to a PyArrow Table using the zero-copy Arrow C Stream interface when supported."""
-    if pa_module is None:
-        ensure_pyarrow()
-        pa_module = import_optional("pyarrow")
-
-    if hasattr(oracle_df, "__arrow_c_stream__"):
-        reader = (
-            pa_module.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
-            if arrow_schema is not None
-            else pa_module.RecordBatchReader.from_stream(oracle_df)
-        )
-        return cast("ArrowTable", reader.read_all())
-    table = pa_module.table(oracle_df)
-    if arrow_schema is not None:
-        table = table.cast(arrow_schema)
-    return cast("ArrowTable", table)
-
-
-def coerce_oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
-    """Alias for :func:`oracle_df_to_arrow_table`."""
-    return oracle_df_to_arrow_table(oracle_df, pa_module=pa_module, arrow_schema=arrow_schema)
-
-
-def coerce_oracle_df_to_arrow_batches(
-    oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None
-) -> "list[ArrowRecordBatch]":
-    """Convert an Oracle DataFrame batch into PyArrow RecordBatches via the Arrow C Stream interface when supported."""
-    if pa_module is None:
-        ensure_pyarrow()
-        pa_module = import_optional("pyarrow")
-
-    if hasattr(oracle_df, "__arrow_c_stream__"):
-        reader = (
-            pa_module.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
-            if arrow_schema is not None
-            else pa_module.RecordBatchReader.from_stream(oracle_df)
-        )
-        return cast("list[ArrowRecordBatch]", list(reader))
-    table = pa_module.table(oracle_df)
-    if arrow_schema is not None:
-        table = table.cast(arrow_schema)
-    return cast("list[ArrowRecordBatch]", table.to_batches())
-
-
-def oracle_df_batches_to_arrow_reader(
-    batches: "Iterable[Any]", schema: Any = None, pa_module: Any = None
-) -> "ArrowRecordBatchReader":
-    """Convert an iterable of Oracle DataFrame batches into a PyArrow RecordBatchReader."""
-    if pa_module is None:
-        ensure_pyarrow()
-        pa_module = import_optional("pyarrow")
-
-    collected_batches: list[Any] = []
-    for df_batch in batches:
-        collected_batches.extend(coerce_oracle_df_to_arrow_batches(df_batch, pa_module=pa_module, arrow_schema=schema))
-    if collected_batches:
-        resolved_schema = schema if schema is not None else collected_batches[0].schema
-        return cast(
-            "ArrowRecordBatchReader", pa_module.RecordBatchReader.from_batches(resolved_schema, collected_batches)
-        )
-    resolved_schema = schema if schema is not None else pa_module.schema([])
-    return cast("ArrowRecordBatchReader", pa_module.RecordBatchReader.from_batches(resolved_schema, []))

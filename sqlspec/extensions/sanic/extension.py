@@ -2,8 +2,8 @@
 
 import asyncio
 import contextlib
+import inspect
 import logging
-from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast, overload
@@ -14,6 +14,7 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions._web_common import has_tenant_strategy
 from sqlspec.extensions.sanic._state import CommitMode, SanicConfigState
 from sqlspec.extensions.sanic._utils import (
     get_context_value,
@@ -28,19 +29,12 @@ from sqlspec.extensions.sanic._utils import (
 from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.logging import get_logger, log_with_context
-from sqlspec.utils.routing import (
-    RoutingContext,
-    RoutingContextPayload,
-    RoutingEntry,
-    apply_request_routing_hints,
-    validate_routing_middleware_settings,
-)
-from sqlspec.utils.sync_tools import ensure_async_, with_ensure_async_
+from sqlspec.utils.routing import RoutingContext, RoutingContextPayload, RoutingEntry, apply_request_routing_hints
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload, TenantRequestBinding, is_tenant_bypass_route
 from sqlspec.utils.type_guards import has_name
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from uuid import UUID
 
     from sanic import Sanic
@@ -81,11 +75,14 @@ class SQLSpecPlugin:
 
     __slots__ = (
         "_config_states",
+        "_di_states",
         "_extractor",
         "_lifecycle_listeners_added",
         "_request_middleware_added",
         "_routing_states",
+        "_sqlcommenter_state",
         "_sqlspec",
+        "_tenant_configs",
         "_tenant_states",
     )
 
@@ -116,7 +113,16 @@ class SQLSpecPlugin:
             self._config_states.append(state)
 
         self._routing_states: tuple[SanicConfigState, ...] = tuple(
-            state for state in self._config_states if _uses_request_routing(state)
+            state for state in self._config_states if state.uses_request_routing
+        )
+        self._di_states: tuple[SanicConfigState, ...] = tuple(
+            state for state in self._config_states if not state.disable_di
+        )
+        self._tenant_configs: tuple[DatabaseConfigProtocol[Any, Any, Any], ...] = tuple(
+            state.config for state in self._config_states if state.has_tenant_strategy
+        )
+        self._sqlcommenter_state: SanicConfigState | None = next(
+            (state for state in self._config_states if state.enables_sqlcommenter), None
         )
 
         correlation_state = next((state for state in self._config_states if state.enable_correlation_middleware), None)
@@ -252,14 +258,12 @@ class SQLSpecPlugin:
             Database session driver instance.
         """
         config_state = self._config_states[0] if key is None else self._config_state_by_key(key)
-        session_key = self._deferred_session_key(config_state)
+        session_key = config_state.deferred_session_key
         deferred = get_context_value(request.ctx, session_key, None)
         if deferred is not None:
             return deferred
-        if not has_context_value(request.ctx, config_state.connection_key) and has_context_value(
-            request.ctx, self._deferred_key(config_state)
-        ):
-            if config_state.config.is_async:
+        if not config_state.disable_di and not has_context_value(request.ctx, config_state.connection_key):
+            if config_state.is_async:
                 deferred = self._create_deferred_session(request, config_state)
                 set_context_value(request.ctx, session_key, deferred)
                 return deferred
@@ -287,9 +291,7 @@ class SQLSpecPlugin:
                 not open yet; use ``await plugin.get_connection_async(request)``.
         """
         config_state = self._config_states[0] if key is None else self._config_state_by_key(key)
-        if not has_context_value(request.ctx, config_state.connection_key) and has_context_value(
-            request.ctx, self._deferred_key(config_state)
-        ):
+        if not config_state.disable_di and not has_context_value(request.ctx, config_state.connection_key):
             return self._acquire_deferred_connection_sync(request, config_state)
         return get_context_value(request.ctx, config_state.connection_key)
 
@@ -297,14 +299,19 @@ class SQLSpecPlugin:
         """Get the request connection asynchronously, checking it out on first access."""
         config_state = self._config_states[0] if key is None else self._config_state_by_key(key)
         if not has_context_value(request.ctx, config_state.connection_key):
-            lock = get_context_value(request.ctx, self._deferred_key(config_state), None)
-            if isinstance(lock, asyncio.Lock):
-                async with lock:
-                    if not has_context_value(request.ctx, config_state.connection_key):
-                        tenant = _has_tenant_strategy(config_state.config)
-                        payload = await TenantContext.require_async(config_state.config) if tenant else None
-                        await self._acquire_request_connection(request, config_state, payload, bind_payload=tenant)
-                        pop_context_value(request.ctx, self._deferred_key(config_state))
+            if config_state.disable_di:
+                return get_context_value(request.ctx, config_state.connection_key)
+            lock_key = config_state.deferred_key
+            lock = get_context_value(request.ctx, lock_key, None)
+            if not isinstance(lock, asyncio.Lock):
+                lock = asyncio.Lock()
+                set_context_value(request.ctx, lock_key, lock)
+            async with lock:
+                if not has_context_value(request.ctx, config_state.connection_key):
+                    tenant = config_state.has_tenant_strategy
+                    payload = await TenantContext.require_async(config_state.config) if tenant else None
+                    await self._acquire_request_connection(request, config_state, payload, bind_payload=tenant)
+                    pop_context_value(request.ctx, lock_key)
         return get_context_value(request.ctx, config_state.connection_key)
 
     def get_db_replica_session(self, request: Any, key: Any = None) -> Any:
@@ -365,7 +372,7 @@ class SQLSpecPlugin:
         current = get_context_value(request.ctx, resource_key, None)
         if current is not None:
             return current
-        if state.config.is_async:
+        if state.is_async:
             if kind == "connection":
                 raise_async_connection_required("await plugin.get_replica_connection_async(request)")
             deferred_key = f"{resource_key}_deferred"
@@ -385,7 +392,7 @@ class SQLSpecPlugin:
                 )
                 set_context_value(request.ctx, deferred_key, current)
             return current
-        captured = TenantContext.require(state.config) if _has_tenant_strategy(state.config) else None
+        captured = TenantContext.require(state.config) if state.has_tenant_strategy else None
         context = self._new_read_routing_context(state, kind)
         with TenantContext.bind(captured):
             current = context.__enter__()
@@ -429,12 +436,13 @@ class SQLSpecPlugin:
         async with lock:
             current = get_context_value(request.ctx, resource_key, None)
             if current is None:
-                captured = (
-                    await TenantContext.require_async(state.config) if _has_tenant_strategy(state.config) else None
-                )
+                captured = await TenantContext.require_async(state.config) if state.has_tenant_strategy else None
                 with TenantContext.bind(captured):
-                    context = with_ensure_async_(self._new_read_routing_context(state, kind))
-                    current = await context.__aenter__()
+                    context = self._new_read_routing_context(state, kind)
+                    if self._is_sync_context_manager(context, is_async=state.is_async):
+                        current = context.__enter__()
+                    else:
+                        current = await context.__aenter__()
                 self._publish_read_routing_resource(request, state, resource_key, context, current, captured)
             return current
 
@@ -449,23 +457,32 @@ class SQLSpecPlugin:
                 if key == state.routing_session_key and resource.pinned_to_primary:
                     if error is None and state.should_commit(self._response_status_code(response)):
                         try:
-                            await ensure_async_(resource.commit)()
+                            commit_result = resource.commit()
+                            if inspect.isawaitable(commit_result):
+                                await commit_result
                         except BaseException:
                             with contextlib.suppress(Exception):
-                                await ensure_async_(resource.rollback)()
+                                rollback_result = resource.rollback()
+                                if inspect.isawaitable(rollback_result):
+                                    await rollback_result
                             raise
                     else:
-                        await ensure_async_(resource.rollback)()
+                        rollback_result = resource.rollback()
+                        if inspect.isawaitable(rollback_result):
+                            await rollback_result
             except BaseException as finalization_error:
                 error = finalization_error
-                primary_error = _select_teardown_exception(primary_error, finalization_error)
+                primary_error = self._select_teardown_exception(primary_error, finalization_error)
             finally:
                 try:
                     exit_args = (type(error), error, error.__traceback__) if error is not None else (None, None, None)
                     with TenantContext.bind(captured):
-                        await with_ensure_async_(context).__aexit__(*exit_args)
+                        if self._is_sync_context_manager(context, is_async=state.is_async):
+                            context.__exit__(*exit_args)
+                        else:
+                            await context.__aexit__(*exit_args)
                 except BaseException as cleanup_error:
-                    primary_error = _select_teardown_exception(primary_error, cleanup_error)
+                    primary_error = self._select_teardown_exception(primary_error, cleanup_error)
                 finally:
                     pop_context_value(request.ctx, key)
                     deferred: DeferredAsyncSession | None = pop_context_value(request.ctx, f"{key}_deferred")
@@ -549,15 +566,9 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: A tenant extractor is configured without a tenant strategy.
         """
-        if settings["tenant_extractor"] is not None and not _has_tenant_strategy(config):
+        if settings["tenant_extractor"] is not None and not has_tenant_strategy(config):
             msg = "tenant_extractor requires driver_features['tenant_strategy'] on the same configuration"
             raise ImproperConfigurationError(msg)
-        enable_routing, routing_header, primary_pin_cookie, primary_pin_secret = validate_routing_middleware_settings(
-            enable_routing_middleware=settings["enable_routing_middleware"],
-            routing_header=settings["routing_header"],
-            primary_pin_cookie=settings["primary_pin_cookie"],
-            primary_pin_secret=settings["primary_pin_secret"],
-        )
         return SanicConfigState(
             config=config,
             connection_key=settings["connection_key"],
@@ -579,17 +590,17 @@ class SQLSpecPlugin:
             replica_pool_key=settings["replica_pool_key"],
             routing_session_key=settings["routing_session_key"],
             default_routing_mode=settings["default_routing_mode"],
-            enable_routing_middleware=enable_routing,
-            routing_header=routing_header,
-            primary_pin_cookie=primary_pin_cookie,
-            primary_pin_secret=primary_pin_secret,
+            enable_routing_middleware=settings["enable_routing_middleware"],
+            routing_header=settings["routing_header"],
+            primary_pin_cookie=settings["primary_pin_cookie"],
+            primary_pin_secret=settings["primary_pin_secret"],
         )
 
     def _tenant_state_for(self, key: Any) -> Any:
         """Return the tenant-enabled state for a configuration key, built once per plugin."""
         states = self._tenant_states
         if states is None:
-            tenant_states = [state for state in self._config_states if _has_tenant_strategy(state.config)]
+            tenant_states = [state for state in self._config_states if state.has_tenant_strategy]
             states = {id(state.config): state for state in tenant_states}
             states[0] = tenant_states[0]
             self._tenant_states = states
@@ -610,11 +621,11 @@ class SQLSpecPlugin:
 
     def _acquire_deferred_connection_sync(self, request: Any, config_state: SanicConfigState) -> Any:
         config = config_state.config
-        if config.is_async:
+        if config_state.is_async:
             raise_async_connection_required("await plugin.get_connection_async(request)")
-        tenant = _has_tenant_strategy(config)
+        tenant = config_state.has_tenant_strategy
         payload = TenantContext.require(config) if tenant else None
-        payload_key = self._tenant_payload_key(config_state)
+        payload_key = config_state.tenant_payload_key
         if tenant:
             set_context_value(request.ctx, payload_key, payload)
         try:
@@ -623,17 +634,17 @@ class SQLSpecPlugin:
                     pool = get_context_value(request.app.ctx, config_state.pool_key)
                     cm = cast("AbstractContextManager[Any]", config.provide_connection(pool))
                     connection = cm.__enter__()
-                    set_context_value(request.ctx, self._connection_manager_key(config_state), with_ensure_async_(cm))
-                elif _has_tenant_strategy(config):
+                    set_context_value(request.ctx, config_state.connection_manager_key, cm)
+                elif tenant:
                     cm = cast("AbstractContextManager[Any]", config.provide_connection())
                     connection = cm.__enter__()
-                    set_context_value(request.ctx, self._connection_manager_key(config_state), with_ensure_async_(cm))
+                    set_context_value(request.ctx, config_state.connection_manager_key, cm)
                 else:
                     connection = config.create_connection()
         except BaseException:
             pop_context_value(request.ctx, payload_key)
             raise
-        pop_context_value(request.ctx, self._deferred_key(config_state))
+        pop_context_value(request.ctx, config_state.deferred_key)
         set_context_value(request.ctx, config_state.connection_key, connection)
         return connection
 
@@ -753,21 +764,16 @@ class SQLSpecPlugin:
 
         self._unbind_active_request(target_request)
         has_residual = any(
-            not state.disable_di
-            and (
-                has_context_value(target_request.ctx, state.connection_key)
-                or has_context_value(target_request.ctx, self._connection_manager_key(state))
-            )
-            for state in self._config_states
+            has_context_value(target_request.ctx, state.connection_key)
+            or has_context_value(target_request.ctx, state.connection_manager_key)
+            for state in self._di_states
         )
         primary_exc: BaseException | None = None
         try:
             if has_residual:
                 if get_context_value(target_request.ctx, _REQUEST_EXCEPTION_KEY, None) is None:
                     set_context_value(target_request.ctx, _REQUEST_EXCEPTION_KEY, asyncio.CancelledError())
-                for config_state in self._config_states[::-1]:
-                    if config_state.disable_di:
-                        continue
+                for config_state in self._di_states[::-1]:
                     try:
                         exc_override: BaseException | None = None
                         try:
@@ -783,20 +789,19 @@ class SQLSpecPlugin:
                                 target_request, config_state, exc_override=exc_override
                             )
                     except BaseException as exc:
-                        primary_exc = _select_teardown_exception(primary_exc, exc)
+                        primary_exc = self._select_teardown_exception(primary_exc, exc)
             else:
-                for config_state in self._config_states:
-                    if not config_state.disable_di:
-                        pop_context_value(target_request.ctx, self._deferred_key(config_state))
-                        deferred: DeferredAsyncSession | None = pop_context_value(
-                            target_request.ctx, self._deferred_session_key(config_state)
-                        )
-                        if deferred is not None:
-                            deferred._mark_closed()
+                for config_state in self._di_states:
+                    pop_context_value(target_request.ctx, config_state.deferred_key)
+                    deferred: DeferredAsyncSession | None = pop_context_value(
+                        target_request.ctx, config_state.deferred_session_key
+                    )
+                    if deferred is not None:
+                        deferred._mark_closed()
             try:
                 await self._close_read_routing_resources(target_request, None, cancelled=True)
             except BaseException as error:
-                primary_exc = _select_teardown_exception(primary_exc, error)
+                primary_exc = self._select_teardown_exception(primary_exc, error)
             if primary_exc is not None:
                 raise primary_exc
         finally:
@@ -833,18 +838,14 @@ class SQLSpecPlugin:
         self._set_correlation_context(request)
         self._set_sqlcommenter_context(request)
         try:
-            tenant_keys = tuple(state.config for state in self._config_states if _has_tenant_strategy(state.config))
-            if tenant_keys and not has_context_value(request.ctx, _TENANT_SCOPE_KEY):
+            if self._tenant_configs and not has_context_value(request.ctx, _TENANT_SCOPE_KEY):
                 binding = TenantRequestBinding(
                     lambda key: self._resolve_route_tenant(request, key),
-                    keys=tenant_keys,
+                    keys=self._tenant_configs,
                     ambient=TenantContext.current_binding(),
-                    missing=lambda _key: _reject_missing_tenant(request),
+                    missing=lambda _key: self._reject_missing_tenant(request),
                 )
                 set_context_value(request.ctx, _TENANT_SCOPE_KEY, TenantContext.bind_request(binding))
-            for config_state in self._config_states:
-                if not config_state.disable_di:
-                    set_context_value(request.ctx, self._deferred_key(config_state), asyncio.Lock())
         except BaseException as exc:
             try:
                 if request is not None and hasattr(request, "ctx"):
@@ -878,17 +879,15 @@ class SQLSpecPlugin:
         """Finalize and release all request-scoped database connections."""
         primary_exc: BaseException | None = None
         try:
-            for config_state in self._config_states[::-1]:
-                if config_state.disable_di:
-                    continue
+            for config_state in self._di_states[::-1]:
                 try:
                     await self._finalize_request_connection(request, response, config_state)
                 except BaseException as exc:
-                    primary_exc = _select_teardown_exception(primary_exc, exc)
+                    primary_exc = self._select_teardown_exception(primary_exc, exc)
             try:
                 await self._close_read_routing_resources(request, response)
             except BaseException as error:
-                primary_exc = _select_teardown_exception(primary_exc, error)
+                primary_exc = self._select_teardown_exception(primary_exc, error)
             if primary_exc is not None:
                 raise primary_exc
         finally:
@@ -902,12 +901,12 @@ class SQLSpecPlugin:
         Returns:
             ``True`` when connection management or observability middleware is enabled.
         """
-        return bool(self._routing_states) or any(
-            not state.disable_di
-            or _has_tenant_strategy(state.config)
-            or state.enable_correlation_middleware
-            or self._state_enables_sqlcommenter(state)
-            for state in self._config_states
+        return bool(
+            self._routing_states
+            or self._di_states
+            or self._tenant_configs
+            or self._extractor is not None
+            or self._sqlcommenter_state is not None
         )
 
     def _restore_observability_contexts(self, request: Any, response: Any | None) -> None:
@@ -959,7 +958,7 @@ class SQLSpecPlugin:
         Args:
             request: Sanic request instance.
         """
-        config_state = next((state for state in self._config_states if self._state_enables_sqlcommenter(state)), None)
+        config_state = self._sqlcommenter_state
         if config_state is None:
             return
 
@@ -984,20 +983,6 @@ class SQLSpecPlugin:
             return
         previous = pop_context_value(request.ctx, "_sqlspec_previous_sqlcommenter")
         SQLCommenterContext.set(previous)
-
-    def _state_enables_sqlcommenter(self, config_state: SanicConfigState) -> bool:
-        """Return whether one config state enables SQLCommenter middleware.
-
-        Args:
-            config_state: Configuration state.
-
-        Returns:
-            ``True`` when SQLCommenter middleware should run.
-        """
-        statement_config = config_state.config.statement_config
-        return bool(
-            config_state.enable_sqlcommenter_middleware and getattr(statement_config, "enable_sqlcommenter", False)
-        )
 
     def _request_action(self, request: Any) -> str | None:
         """Return the best available Sanic handler action.
@@ -1041,24 +1026,28 @@ class SQLSpecPlugin:
             bind_payload: Whether ``payload`` was explicitly resolved for this connection.
         """
         config = config_state.config
-        payload_key = self._tenant_payload_key(config_state)
+        payload_key = config_state.tenant_payload_key
         if bind_payload:
             set_context_value(request.ctx, payload_key, payload)
         try:
-            if config.supports_connection_pooling:
-                pool = get_context_value(request.app.ctx, config_state.pool_key)
-                with TenantContext.bind(payload) if bind_payload else contextlib.nullcontext():
-                    connection_manager = with_ensure_async_(config.provide_connection(pool))
-                    connection = await connection_manager.__aenter__()
-                set_context_value(request.ctx, self._connection_manager_key(config_state), connection_manager)
-            elif _has_tenant_strategy(config):
-                with TenantContext.bind(payload) if bind_payload else contextlib.nullcontext():
-                    connection_manager = with_ensure_async_(config.provide_connection())
-                    connection = await connection_manager.__aenter__()
-                set_context_value(request.ctx, self._connection_manager_key(config_state), connection_manager)
-            else:
-                with TenantContext.bind(payload) if bind_payload else contextlib.nullcontext():
-                    connection = await ensure_async_(config.create_connection)()
+            with TenantContext.bind(payload) if bind_payload else contextlib.nullcontext():
+                if config.supports_connection_pooling:
+                    pool = get_context_value(request.app.ctx, config_state.pool_key)
+                    connection_manager = config.provide_connection(pool)
+                elif config_state.has_tenant_strategy:
+                    connection_manager = config.provide_connection()
+                else:
+                    connection_manager = None
+                if connection_manager is not None:
+                    cm = cast("Any", connection_manager)
+                    if self._is_sync_context_manager(cm, is_async=config_state.is_async):
+                        connection = cm.__enter__()
+                    else:
+                        connection = await cm.__aenter__()
+                    set_context_value(request.ctx, config_state.connection_manager_key, cm)
+                else:
+                    created = config.create_connection()
+                    connection = await created if inspect.isawaitable(created) else created
         except BaseException:
             pop_context_value(request.ctx, payload_key)
             raise
@@ -1073,7 +1062,7 @@ class SQLSpecPlugin:
             response: Sanic response instance.
             config_state: Configuration state.
         """
-        pop_context_value(request.ctx, self._deferred_key(config_state))
+        pop_context_value(request.ctx, config_state.deferred_key)
         connection = get_context_value(request.ctx, config_state.connection_key, None)
         if connection is None:
             await self._release_request_connection(request, config_state)
@@ -1103,7 +1092,7 @@ class SQLSpecPlugin:
 
     async def _commit_target(self, request: Any, connection: Any, config_state: SanicConfigState) -> None:
         """Commit transaction using active session or connection."""
-        session = get_context_value(request.ctx, f"{config_state.session_key}_instance", None)
+        session = get_context_value(request.ctx, config_state.session_instance_key, None)
         if (
             session is not None
             and getattr(session, "_auto_begin_on_write", False) is True
@@ -1112,11 +1101,13 @@ class SQLSpecPlugin:
             return
         target = session if session is not None and hasattr(session, "commit") else connection
         if hasattr(target, "commit"):
-            await ensure_async_(target.commit)()
+            result = target.commit()
+            if inspect.isawaitable(result):
+                await result
 
     async def _rollback_target(self, request: Any, connection: Any, config_state: SanicConfigState) -> None:
         """Roll back transaction using active session or connection."""
-        session = get_context_value(request.ctx, f"{config_state.session_key}_instance", None)
+        session = get_context_value(request.ctx, config_state.session_instance_key, None)
         if (
             session is not None
             and getattr(session, "_auto_begin_on_write", False) is True
@@ -1125,7 +1116,9 @@ class SQLSpecPlugin:
             return
         target = session if session is not None and hasattr(session, "rollback") else connection
         if hasattr(target, "rollback"):
-            await ensure_async_(target.rollback)()
+            result = target.rollback()
+            if inspect.isawaitable(result):
+                await result
 
     async def _release_request_connection(
         self, request: Any, config_state: SanicConfigState, exc_override: BaseException | None = None
@@ -1137,12 +1130,12 @@ class SQLSpecPlugin:
             config_state: Configuration state.
             exc_override: Optional exception overriding any request-recorded exception.
         """
-        pop_context_value(request.ctx, self._deferred_key(config_state))
+        pop_context_value(request.ctx, config_state.deferred_key)
         connection = pop_context_value(request.ctx, config_state.connection_key)
-        session = pop_context_value(request.ctx, f"{config_state.session_key}_instance")
-        deferred: DeferredAsyncSession | None = pop_context_value(request.ctx, self._deferred_session_key(config_state))
-        connection_manager = pop_context_value(request.ctx, self._connection_manager_key(config_state))
-        payload_key = self._tenant_payload_key(config_state)
+        session = pop_context_value(request.ctx, config_state.session_instance_key)
+        deferred: DeferredAsyncSession | None = pop_context_value(request.ctx, config_state.deferred_session_key)
+        connection_manager = pop_context_value(request.ctx, config_state.connection_manager_key)
+        payload_key = config_state.tenant_payload_key
         has_payload = has_context_value(request.ctx, payload_key)
         captured_payload = pop_context_value(request.ctx, payload_key)
 
@@ -1152,7 +1145,9 @@ class SQLSpecPlugin:
         stream_owner = session if session is not None else deferred
         try:
             if stream_owner is not None:
-                await ensure_async_(stream_owner._close_open_streams)(error=request_exc is not None)
+                close_result = stream_owner._close_open_streams(error=request_exc is not None)
+                if inspect.isawaitable(close_result):
+                    await close_result
         finally:
             if deferred is not None:
                 deferred._mark_closed()
@@ -1179,9 +1174,14 @@ class SQLSpecPlugin:
 
                 with TenantContext.bind(captured_payload) if has_payload else contextlib.nullcontext():
                     if connection_manager is not None:
-                        await connection_manager.__aexit__(*exit_args)
+                        if self._is_sync_context_manager(connection_manager, is_async=config_state.is_async):
+                            connection_manager.__exit__(*exit_args)
+                        else:
+                            await connection_manager.__aexit__(*exit_args)
                     elif connection is not None:
-                        await ensure_async_(connection.close)()
+                        close_result = connection.close()
+                        if inspect.isawaitable(close_result):
+                            await close_result
 
     def _response_status_code(self, response: Any) -> int:
         """Return a Sanic response status code.
@@ -1203,16 +1203,7 @@ class SQLSpecPlugin:
         Returns:
             Request context key.
         """
-        return f"{config_state.connection_key}_context_manager"
-
-    def _tenant_payload_key(self, config_state: SanicConfigState) -> str:
-        return f"{config_state.connection_key}_tenant_payload"
-
-    def _deferred_session_key(self, config_state: SanicConfigState) -> str:
-        return f"{config_state.session_key}_deferred"
-
-    def _deferred_key(self, config_state: SanicConfigState) -> str:
-        return f"{config_state.connection_key}_deferred_tenant"
+        return config_state.connection_manager_key
 
     async def _before_server_start(self, app: Any, *_: Any) -> None:
         """Create configured connection pools before the worker starts.
@@ -1228,7 +1219,9 @@ class SQLSpecPlugin:
                 continue
 
             try:
-                pool = await ensure_async_(config_state.config.create_pool)()
+                pool = config_state.config.create_pool()
+                if inspect.isawaitable(pool):
+                    pool = await pool
                 set_context_value(app.ctx, config_state.pool_key, pool)
                 if config_state.config.has_replicas:
                     set_context_value(
@@ -1269,7 +1262,9 @@ class SQLSpecPlugin:
                 continue
 
             try:
-                await ensure_async_(config_state.config.close_pool)()
+                closed = config_state.config.close_pool()
+                if inspect.isawaitable(closed):
+                    await closed
             except Exception as exc:
                 log_with_context(
                     logger,
@@ -1364,41 +1359,25 @@ class SQLSpecPlugin:
         msg = f"No configuration found for: {key!r}"
         raise ValueError(msg)
 
+    @staticmethod
+    def _is_sync_context_manager(manager: Any, *, is_async: bool) -> bool:
+        return isinstance(manager, AbstractContextManager) and (not is_async or not hasattr(manager, "__aenter__"))
 
-def _reject_missing_tenant(request: Any) -> NoReturn:
-    """Raise the Sanic response for a request without an authorized tenant."""
-    from sanic.exceptions import Forbidden, Unauthorized
+    @staticmethod
+    def _reject_missing_tenant(request: Any) -> NoReturn:
+        from sanic.exceptions import Forbidden, Unauthorized
 
-    user = getattr(getattr(request, "ctx", None), "user", None)
-    if user is None or not bool(getattr(user, "is_authenticated", True)):
-        msg = "Authentication required"
-        raise Unauthorized(msg)
-    msg = "An authorized tenant is required"
-    raise Forbidden(msg)
+        user = getattr(getattr(request, "ctx", None), "user", None)
+        if user is None or not bool(getattr(user, "is_authenticated", True)):
+            msg = "Authentication required"
+            raise Unauthorized(msg)
+        msg = "An authorized tenant is required"
+        raise Forbidden(msg)
 
-
-def _has_tenant_strategy(config: Any) -> bool:
-    features = getattr(config, "driver_features", None)
-    return isinstance(features, Mapping) and features.get("tenant_strategy") not in (None, False)
-
-
-def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
-    """Select the primary teardown exception to re-raise after completing all targets."""
-    if current is None:
-        return candidate
-    if isinstance(current, Exception) and not isinstance(candidate, Exception):
-        return candidate
-    return current
-
-
-def _uses_request_routing(state: SanicConfigState) -> bool:
-    return bool(
-        state.enable_routing_middleware
-        and (
-            getattr(state.config, "has_replicas", False)
-            or getattr(state.config, "supports_read_routing", False)
-            or state.routing_header is not None
-            or state.primary_pin_cookie is not None
-            or state.default_routing_mode != "auto"
-        )
-    )
+    @staticmethod
+    def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
+        if current is None:
+            return candidate
+        if isinstance(current, Exception) and not isinstance(candidate, Exception):
+            return candidate
+        return current

@@ -20,7 +20,13 @@ from sqlspec.dialects.spanner import (
     score_ngrams,
     snippet,
 )
-from sqlspec.dialects.spanner._generators import _bq_create_transform, _is_post_schema_spanner_property
+from sqlspec.dialects.spanner._generators import (
+    SPANGRES_TRANSFORMS,
+    SPANNER_TRANSFORMS,
+    _is_post_schema_spanner_property,
+    spangres_dispatch,
+    spanner_dispatch,
+)
 
 OFFICIAL_INTERLEAVE_DDL = """
 CREATE TABLE Albums (
@@ -191,9 +197,35 @@ def test_spanner_property_moves_after_non_spanner_property() -> None:
     assert not _is_post_schema_spanner_property(non_spanner_property)
     properties.set("expressions", [spanner_property, non_spanner_property])
     generator = Dialect.get_or_raise("spanner").generator()
-    rendered = _bq_create_transform(generator, parsed)
+    rendered = generator.sql(parsed)
     assert properties.expressions == [spanner_property, non_spanner_property]
     assert rendered.index("enable_change_stream_capture") < rendered.index("INTERLEAVE IN PARENT")
+
+
+@pytest.mark.parametrize(
+    ("dialect_name", "dispatch_fn", "transforms", "expected_count"),
+    [("spanner", spanner_dispatch, SPANNER_TRANSFORMS, 19), ("spangres", spangres_dispatch, SPANGRES_TRANSFORMS, 15)],
+)
+def test_spanner_and_spangres_dispatch_overlays_cached(
+    dialect_name: str, dispatch_fn: object, transforms: dict[object, object], expected_count: int
+) -> None:
+    """Verify Spanner and Spangres overlays expose expected sizes and cache per base dispatch identity."""
+    assert len(transforms) == expected_count
+    dialect = Dialect.get_or_raise(dialect_name)
+    first_gen = dialect.generator()
+    second_gen = dialect.generator()
+    first_dispatch = getattr(first_gen, "_dispatch")
+    second_dispatch = getattr(second_gen, "_dispatch")
+    assert first_dispatch is second_dispatch
+
+    base_a: dict[object, object] = {}
+    base_b: dict[object, object] = {}
+    assert callable(dispatch_fn)
+    overlay_a = dispatch_fn(base_a)
+    assert dispatch_fn(base_a) is overlay_a
+    overlay_b = dispatch_fn(base_b)
+    assert overlay_b is not overlay_a
+    assert dispatch_fn(base_b) is overlay_b
 
 
 def test_dedup_parsers_import_canonical_helpers() -> None:

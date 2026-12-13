@@ -3,28 +3,24 @@
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, final
+from typing import Any, Literal, final
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.config import DatabaseConfigProtocol
 from sqlspec.exceptions import ImproperConfigurationError, with_cause
+from sqlspec.extensions._web_common import (
+    build_tenant_receipt_keys,
+    has_tenant_strategy,
+    should_auto_begin_on_write,
+    should_commit_status,
+    uses_request_routing,
+    validate_commit_rollback_overlap,
+)
 from sqlspec.utils.routing import validate_routing_middleware_settings
 from sqlspec.utils.tenant._context import TenantExtractorValue
 
 __all__ = ("FlaskConfigState",)
-
-HTTP_200_OK = 200
-HTTP_300_MULTIPLE_CHOICES = 300
-HTTP_400_BAD_REQUEST = 400
-
-
-TENANT_RECEIPT_KEY: Final = "_sqlspec_tenant_context"
-
-
-def tenant_receipt_key(key: str | None) -> str:
-    """Return the request state key holding a tenant receipt for ``key``, or the shared receipt."""
-    return TENANT_RECEIPT_KEY if key is None else f"{TENANT_RECEIPT_KEY}_{key}"
 
 
 @final
@@ -60,9 +56,16 @@ class FlaskConfigState:
     routing_header: str | None = None
     primary_pin_cookie: str | None = None
     primary_pin_secret: str | bytes | None = None
+    auto_begin_on_write: bool = field(default=False, init=False, repr=False, compare=False)
+    has_tenant_strategy: bool = field(default=False, init=False, repr=False, compare=False)
+    uses_request_routing: bool = field(default=False, init=False, repr=False, compare=False)
+    session_cache_key: str = field(default="", init=False, repr=False, compare=False)
+    portal_session_key: str = field(default="", init=False, repr=False, compare=False)
+    connection_ctx_key: str = field(default="", init=False, repr=False, compare=False)
+    tenant_payload_key: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate status configuration and synchronous tenant extractor signature."""
+        """Validate status configuration and precompute derived request state."""
         enable_routing, normalized_header, normalized_cookie, normalized_secret = validate_routing_middleware_settings(
             enable_routing_middleware=self.enable_routing_middleware,
             routing_header=self.routing_header,
@@ -74,34 +77,21 @@ class FlaskConfigState:
         self.primary_pin_cookie = normalized_cookie
         self.primary_pin_secret = normalized_secret
         bind_key = getattr(self.config, "bind_key", None)
-        keys = [tenant_receipt_key(self.session_key), tenant_receipt_key(self.connection_key)]
-        if isinstance(bind_key, str) and bind_key:
-            keys.append(tenant_receipt_key(bind_key))
-        keys.append(TENANT_RECEIPT_KEY)
-        self.tenant_receipt_keys = tuple(keys)
-        if (self.extra_commit_statuses or set()) & (self.extra_rollback_statuses or set()):
-            msg = "Extra rollback statuses and commit statuses must not share any status codes"
-            raise ImproperConfigurationError(msg)
-        if self.tenant_extractor is not None:
-            if not callable(self.tenant_extractor):
-                msg = "Flask tenant_extractor must be callable"
-                raise ImproperConfigurationError(msg)
-            if inspect.iscoroutinefunction(self.tenant_extractor) or (
-                not inspect.isroutine(self.tenant_extractor)
-                and inspect.iscoroutinefunction(type(self.tenant_extractor).__call__)
-            ):
-                msg = "Flask tenant_extractor must be a synchronous callable"
-                raise ImproperConfigurationError(msg)
-            extractor_signature = inspect.signature(self.tenant_extractor)
-            try:
-                extractor_signature.bind()
-            except TypeError:
-                try:
-                    extractor_signature.bind(object())
-                except TypeError as exc:
-                    msg = "Flask tenant_extractor must accept zero arguments or one request"
-                    raise with_cause(ImproperConfigurationError(msg), exc) from exc
-                self.extractor_takes_request = True
+        receipt_inputs = (
+            (self.session_key, self.connection_key, bind_key)
+            if isinstance(bind_key, str) and bind_key
+            else (self.session_key, self.connection_key)
+        )
+        self.tenant_receipt_keys = build_tenant_receipt_keys(receipt_inputs)
+        self.auto_begin_on_write = should_auto_begin_on_write(self.config, self.commit_mode)
+        self.has_tenant_strategy = has_tenant_strategy(self.config)
+        self.uses_request_routing = uses_request_routing(self)
+        self.session_cache_key = f"sqlspec_session_cache_{self.session_key}"
+        self.portal_session_key = f"sqlspec_portal_session_{self.session_key}"
+        self.connection_ctx_key = f"{self.connection_key}_ctx"
+        self.tenant_payload_key = f"{self.connection_key}_tenant_payload"
+        validate_commit_rollback_overlap(self.extra_commit_statuses, self.extra_rollback_statuses)
+        self._validate_tenant_extractor()
 
     def should_commit(self, status_code: int) -> bool:
         """Determine if HTTP status code should trigger commit.
@@ -112,17 +102,9 @@ class FlaskConfigState:
         Returns:
             True if status should trigger commit, False otherwise.
         """
-        if self.commit_mode == "manual":
-            return False
-        if self.extra_commit_statuses and status_code in self.extra_commit_statuses:
-            return True
-        if self.extra_rollback_statuses and status_code in self.extra_rollback_statuses:
-            return False
-        if self.commit_mode == "autocommit":
-            return HTTP_200_OK <= status_code < HTTP_300_MULTIPLE_CHOICES
-        if self.commit_mode == "autocommit_include_redirect":
-            return HTTP_200_OK <= status_code < HTTP_400_BAD_REQUEST
-        return False
+        return should_commit_status(
+            status_code, self.commit_mode, self.extra_commit_statuses, self.extra_rollback_statuses
+        )
 
     def should_rollback(self, status_code: int) -> bool:
         """Determine if HTTP status code should trigger rollback.
@@ -137,3 +119,26 @@ class FlaskConfigState:
             True if status should trigger rollback, False otherwise.
         """
         return not self.should_commit(status_code)
+
+    def _validate_tenant_extractor(self) -> None:
+        if self.tenant_extractor is None:
+            return
+        if not callable(self.tenant_extractor):
+            msg = "Flask tenant_extractor must be callable"
+            raise ImproperConfigurationError(msg)
+        if inspect.iscoroutinefunction(self.tenant_extractor) or (
+            not inspect.isroutine(self.tenant_extractor)
+            and inspect.iscoroutinefunction(type(self.tenant_extractor).__call__)
+        ):
+            msg = "Flask tenant_extractor must be a synchronous callable"
+            raise ImproperConfigurationError(msg)
+        extractor_signature = inspect.signature(self.tenant_extractor)
+        try:
+            extractor_signature.bind()
+        except TypeError:
+            try:
+                extractor_signature.bind(object())
+            except TypeError as exc:
+                msg = "Flask tenant_extractor must accept zero arguments or one request"
+                raise with_cause(ImproperConfigurationError(msg), exc) from exc
+            self.extractor_takes_request = True

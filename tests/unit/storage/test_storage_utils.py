@@ -1,7 +1,9 @@
 """Unit tests for storage utilities."""
 
 import asyncio
+import importlib
 import io
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, get_args
@@ -10,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 import sqlspec.storage as storage_pkg
+import sqlspec.storage._utils as storage_utils
 import sqlspec.storage.backends as storage_backends_pkg
 from sqlspec.exceptions import (
     FileNotFoundInStorageError,
@@ -44,8 +47,8 @@ from sqlspec.storage.pipeline import (
 )
 from sqlspec.storage.pipeline import StorageFormat as PipelineStorageFormat
 from sqlspec.storage.registry import StorageRegistry
-from sqlspec.typing import OBSTORE_INSTALLED, PYARROW_INSTALLED
-from sqlspec.utils.module_loader import ensure_pyarrow
+from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED, PYARROW_INSTALLED
+from sqlspec.utils.module_loader import ensure_pyarrow, reset_dependency_cache
 from sqlspec.utils.sync_tools import set_default_async_executor
 
 
@@ -516,3 +519,144 @@ def test_log_storage_event_strips_credentials(caplog: pytest.LogCaptureFixture) 
     assert "s3://bucket/key" in rendered
     assert "user:secret@" not in rendered
     assert "sig=abc" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("helper_name", "expected_module_name", "ensure_attr", "installed"),
+    [
+        ("import_fsspec", "fsspec", "ensure_fsspec", FSSPEC_INSTALLED),
+        ("import_obstore", "obstore", "ensure_obstore", OBSTORE_INSTALLED),
+        ("import_obstore_store", "obstore.store", "ensure_obstore", OBSTORE_INSTALLED),
+        ("import_pyarrow", "pyarrow", "ensure_pyarrow", PYARROW_INSTALLED),
+        ("import_pyarrow_csv", "pyarrow.csv", "ensure_pyarrow", PYARROW_INSTALLED),
+        ("import_pyarrow_json", "pyarrow.json", "ensure_pyarrow", PYARROW_INSTALLED),
+        ("import_pyarrow_parquet", "pyarrow.parquet", "ensure_pyarrow", PYARROW_INSTALLED),
+    ],
+)
+def test_optional_storage_imports_cache_by_dependency_generation(
+    monkeypatch: pytest.MonkeyPatch, helper_name: str, expected_module_name: str, ensure_attr: str, installed: bool
+) -> None:
+    """All seven storage importers cache by dependency generation and invalidate on reset."""
+    if not installed:
+        pytest.skip(f"{expected_module_name} not installed")
+
+    real_ensure = getattr(storage_utils, ensure_attr)
+    real_import_module = importlib.import_module
+    ensure_calls = 0
+    import_calls = 0
+
+    def _counting_ensure() -> None:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        real_ensure()
+
+    def _counting_import_module(name: str, package: str | None = None) -> Any:
+        nonlocal import_calls
+        import_calls += 1
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(storage_utils, ensure_attr, _counting_ensure)
+    monkeypatch.setattr(storage_utils.importlib, "import_module", _counting_import_module)
+    helper = getattr(storage_utils, helper_name)
+
+    reset_dependency_cache()
+    try:
+        first = helper()
+        second = helper()
+        assert first.__name__ == expected_module_name
+        assert second is first
+        assert ensure_calls == 1
+        assert import_calls == 1
+
+        reset_dependency_cache()
+        third = helper()
+        fourth = helper()
+        assert third.__name__ == expected_module_name
+        assert fourth is third
+        assert ensure_calls == 2
+        assert import_calls == 2
+    finally:
+        reset_dependency_cache()
+
+
+def test_optional_storage_import_does_not_cache_missing_dependency_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing optional dependency errors are never cached across calls."""
+    calls = 0
+
+    def _raise_missing() -> None:
+        nonlocal calls
+        calls += 1
+        raise MissingDependencyError(package="pyarrow")
+
+    monkeypatch.setattr(storage_utils, "ensure_pyarrow", _raise_missing)
+    reset_dependency_cache()
+    try:
+        with pytest.raises(MissingDependencyError, match="pyarrow"):
+            storage_utils.import_pyarrow()
+        with pytest.raises(MissingDependencyError, match="pyarrow"):
+            storage_utils.import_pyarrow()
+        assert calls == 2
+    finally:
+        reset_dependency_cache()
+
+
+def test_log_storage_event_short_circuits_when_debug_disabled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """log_storage_event exits before sanitizing URIs or building extra fields when DEBUG is off."""
+    previous_level = storage_utils.logger.level
+    storage_utils.logger.setLevel(logging.INFO)
+    sanitize_calls = 0
+    log_calls = 0
+    real_sanitize = storage_utils.sanitize_uri_for_log
+    real_log_with_context = storage_utils.log_with_context
+
+    def _tracking_sanitize(uri: str) -> str:
+        nonlocal sanitize_calls
+        sanitize_calls += 1
+        return real_sanitize(uri)
+
+    def _tracking_log_with_context(*args: Any, **kwargs: Any) -> None:
+        nonlocal log_calls
+        log_calls += 1
+        real_log_with_context(*args, **kwargs)
+
+    monkeypatch.setattr(storage_utils, "sanitize_uri_for_log", _tracking_sanitize)
+    monkeypatch.setattr(storage_utils, "log_with_context", _tracking_log_with_context)
+
+    try:
+        storage_utils.log_storage_event(
+            "storage.read",
+            backend_type="obstore",
+            protocol="s3",
+            operation="read_bytes",
+            mode="sync",
+            path="s3://user:test-token-placeholder@bucket/key?sig=1",
+            source_path="s3://user:test-token-placeholder@bucket/src?sig=2",
+            destination_path="s3://user:test-token-placeholder@bucket/dst?sig=3",
+            count=4,
+            exists=True,
+        )
+        assert sanitize_calls == 0
+        assert log_calls == 0
+
+        with caplog.at_level(logging.DEBUG, logger=storage_utils.logger.name):
+            storage_utils.logger.setLevel(logging.DEBUG)
+            storage_utils.log_storage_event(
+                "storage.read",
+                backend_type="obstore",
+                protocol="s3",
+                operation="read_bytes",
+                mode="sync",
+                path="s3://user:test-token-placeholder@bucket/key?sig=1",
+            )
+        assert sanitize_calls == 1
+        assert log_calls == 1
+        rendered = " ".join(
+            f"{record.getMessage()} {getattr(record, 'extra_fields', '')} {record.__dict__}"
+            for record in caplog.records
+        )
+        assert "s3://bucket/key" in rendered
+        assert "test-token-placeholder" not in rendered
+    finally:
+        storage_utils.logger.setLevel(previous_level)

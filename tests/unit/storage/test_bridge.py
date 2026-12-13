@@ -4,15 +4,19 @@
 import contextlib
 import sqlite3
 from collections.abc import AsyncGenerator, Generator
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import aiosqlite
 import duckdb
+import msgspec
 import pyarrow as pa
 import pytest
+from pydantic import BaseModel
 
+import sqlspec.storage.pipeline as storage_pipeline
 import sqlspec.utils.arrow_helpers as arrow_helpers
 from sqlspec.adapters.aiomysql import AiomysqlDriver
 from sqlspec.adapters.aiomysql import default_statement_config as aiomysql_statement_config
@@ -32,12 +36,17 @@ from sqlspec.adapters.pymysql import PyMysqlDriver
 from sqlspec.adapters.pymysql import default_statement_config as pymysql_statement_config
 from sqlspec.adapters.sqlite import SqliteDriver
 from sqlspec.adapters.sqlite import default_statement_config as sqlite_statement_config
-from sqlspec.exceptions import StoragePathTraversalError
+from sqlspec.exceptions import (
+    FileExistsInStorageError,
+    FileNotFoundInStorageError,
+    StorageOperationFailedError,
+    StoragePathTraversalError,
+)
 from sqlspec.protocols import AsyncWritableBytesSink, DirectStreamWriteProtocol, ObjectStoreProtocol, WritableBytesSink
 from sqlspec.storage import SyncStoragePipeline, get_storage_bridge_diagnostics, reset_storage_bridge_metrics
-from sqlspec.storage.pipeline import AsyncStoragePipeline, StorageDestination, _encode_row_payload
+from sqlspec.storage.pipeline import AsyncStoragePipeline, StorageDestination
 from sqlspec.storage.registry import StorageBackendFactory, StorageRegistry, storage_registry
-from sqlspec.utils.serializers import reset_serializer_cache, serialize_collection
+from sqlspec.utils.serializers import from_json, reset_serializer_cache, serialize_collection
 from sqlspec.utils.type_guards import supports_direct_stream_write
 
 CAPABILITIES = {
@@ -50,21 +59,21 @@ CAPABILITIES = {
 
 
 def test_encode_row_payload_json_returns_bytes() -> None:
-    payload = _encode_row_payload([{"k": "v"}], "json")
+    payload = SyncStoragePipeline._encode_row_payload([{"k": "v"}], "json")
 
     assert isinstance(payload, bytes)
     assert payload == b'[{"k":"v"}]'
 
 
 def test_encode_row_payload_empty_json_returns_bytes() -> None:
-    payload = _encode_row_payload([], "json")
+    payload = SyncStoragePipeline._encode_row_payload([], "json")
 
     assert isinstance(payload, bytes)
     assert payload == b"[]"
 
 
 def test_encode_row_payload_jsonl_returns_line_delimited_bytes() -> None:
-    payload = _encode_row_payload([{"k": "v"}, {"n": 2}], "jsonl")
+    payload = SyncStoragePipeline._encode_row_payload([{"k": "v"}, {"n": 2}], "jsonl")
 
     assert payload == b'{"k":"v"}\n{"n":2}\n'
 
@@ -1059,3 +1068,242 @@ def test_storage_lazy_direct_stream_exports() -> None:
     assert storage_encode_arrow_to_sink is payload_encode_arrow_to_sink
     assert storage_encode_arrow_to_async_sink is payload_encode_arrow_to_async_sink
     assert storage_supports_direct_stream_write is guard_supports_direct_stream_write
+
+
+@dataclass
+class _RowDataclass:
+    id: int
+    label: str
+
+
+class _RowStruct(msgspec.Struct):
+    id: int
+    label: str
+
+
+class _RowPydantic(BaseModel):
+    id: int
+    label: str
+
+
+class _RowDictSubclass(dict[str, Any]):
+    pass
+
+
+class _RecordingRowBackend:
+    backend_type = "recording"
+
+    def __init__(self) -> None:
+        self.writes: list[tuple[str, bytes, bool]] = []
+
+    def write_bytes_sync(self, path: str, payload: bytes, *, overwrite: bool = True) -> None:
+        self.writes.append((path, payload, overwrite))
+
+    async def write_bytes_async(self, path: str, payload: bytes, *, overwrite: bool = True) -> None:
+        self.writes.append((path, payload, overwrite))
+
+
+def _decode_written_rows(payload: bytes, format_hint: str) -> list[dict[str, Any]]:
+    if format_hint == "json":
+        return cast("list[dict[str, Any]]", from_json(payload))
+    if not payload:
+        return []
+    return [cast("dict[str, Any]", from_json(line)) for line in payload.splitlines() if line]
+
+
+def _build_write_rows_case(case_name: str) -> tuple[Any, list[dict[str, Any]], int]:
+    if case_name == "plain_dicts":
+        rows = [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
+        return rows, rows, 0
+    if case_name == "empty_list":
+        return [], [], 0
+    if case_name == "mixed_dict_and_models":
+        rows_mixed: list[Any] = [
+            {"id": 1, "label": "dict"},
+            _RowDataclass(id=2, label="dc"),
+            _RowStruct(id=3, label="ms"),
+            _RowPydantic(id=4, label="pd"),
+        ]
+        expected = [
+            {"id": 1, "label": "dict"},
+            {"id": 2, "label": "dc"},
+            {"id": 3, "label": "ms"},
+            {"id": 4, "label": "pd"},
+        ]
+        return rows_mixed, expected, 1
+    if case_name == "dataclass_rows":
+        return (
+            [_RowDataclass(id=1, label="a"), _RowDataclass(id=2, label="b")],
+            [{"id": 1, "label": "a"}, {"id": 2, "label": "b"}],
+            1,
+        )
+    if case_name == "msgspec_rows":
+        return (
+            [_RowStruct(id=1, label="a"), _RowStruct(id=2, label="b")],
+            [{"id": 1, "label": "a"}, {"id": 2, "label": "b"}],
+            1,
+        )
+    if case_name == "pydantic_rows":
+        return (
+            [_RowPydantic(id=1, label="a"), _RowPydantic(id=2, label="b")],
+            [{"id": 1, "label": "a"}, {"id": 2, "label": "b"}],
+            1,
+        )
+    if case_name == "dict_subclass":
+        return ([_RowDictSubclass(id=1, label="sub")], [{"id": 1, "label": "sub"}], 1)
+    if case_name == "tuple_of_dicts":
+        return (({"id": 1, "label": "tup"},), [{"id": 1, "label": "tup"}], 1)
+    raise ValueError(case_name)
+
+
+@pytest.mark.parametrize("format_hint", ["jsonl", "json"])
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "plain_dicts",
+        "empty_list",
+        "mixed_dict_and_models",
+        "dataclass_rows",
+        "msgspec_rows",
+        "pydantic_rows",
+        "dict_subclass",
+        "tuple_of_dicts",
+    ],
+)
+def test_sync_pipeline_write_rows_plain_dict_fast_path_and_schema_parity(
+    monkeypatch: pytest.MonkeyPatch, format_hint: Any, case_name: str
+) -> None:
+    backend = _RecordingRowBackend()
+    pipeline = SyncStoragePipeline()
+    monkeypatch.setattr(
+        SyncStoragePipeline, "_backend", lambda *_args, **_kwargs: (backend, "out.dat", backend.backend_type)
+    )
+
+    serialize_calls = 0
+    real_serialize = storage_pipeline.serialize_collection
+
+    def _counting_serialize(items: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal serialize_calls
+        serialize_calls += 1
+        return real_serialize(items, *args, **kwargs)
+
+    monkeypatch.setattr(storage_pipeline, "serialize_collection", _counting_serialize)
+
+    rows, expected, expected_serialize_calls = _build_write_rows_case(case_name)
+    telemetry = pipeline.write_rows(cast("Any", rows), "out.dat", format_hint=format_hint)
+
+    assert serialize_calls == expected_serialize_calls
+    assert telemetry["rows_processed"] == len(expected)
+    assert len(backend.writes) == 1
+    assert _decode_written_rows(backend.writes[0][1], format_hint) == expected
+
+
+@pytest.mark.parametrize("format_hint", ["jsonl", "json"])
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "plain_dicts",
+        "empty_list",
+        "mixed_dict_and_models",
+        "dataclass_rows",
+        "msgspec_rows",
+        "pydantic_rows",
+        "dict_subclass",
+        "tuple_of_dicts",
+    ],
+)
+async def test_async_pipeline_write_rows_plain_dict_fast_path_and_schema_parity(
+    monkeypatch: pytest.MonkeyPatch, format_hint: Any, case_name: str
+) -> None:
+    backend = _RecordingRowBackend()
+    pipeline = AsyncStoragePipeline()
+    monkeypatch.setattr(
+        AsyncStoragePipeline, "_backend", lambda *_args, **_kwargs: (backend, "out.dat", backend.backend_type)
+    )
+
+    serialize_calls = 0
+    real_serialize = storage_pipeline.serialize_collection
+
+    def _counting_serialize(items: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal serialize_calls
+        serialize_calls += 1
+        return real_serialize(items, *args, **kwargs)
+
+    monkeypatch.setattr(storage_pipeline, "serialize_collection", _counting_serialize)
+
+    rows, expected, expected_serialize_calls = _build_write_rows_case(case_name)
+    telemetry = await pipeline.write_rows(cast("Any", rows), "out.dat", format_hint=format_hint)
+
+    assert serialize_calls == expected_serialize_calls
+    assert telemetry["rows_processed"] == len(expected)
+    assert len(backend.writes) == 1
+    assert _decode_written_rows(backend.writes[0][1], format_hint) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected_error"),
+    [
+        (FileExistsError("exists"), FileExistsInStorageError),
+        (FileNotFoundError("missing"), FileNotFoundInStorageError),
+        (RuntimeError("boom"), StorageOperationFailedError),
+    ],
+)
+async def test_pipeline_direct_backend_dispatch_normalizes_errors_and_overwrite(
+    monkeypatch: pytest.MonkeyPatch, raw_error: Exception, expected_error: type[Exception]
+) -> None:
+    class _FailingSyncOnlyBackend:
+        backend_type = "sync-only"
+
+        def __init__(self) -> None:
+            self.overwrite_flags: list[bool] = []
+
+        def write_bytes_sync(self, path: str, payload: bytes, *, overwrite: bool = True) -> None:
+            self.overwrite_flags.append(overwrite)
+            raise raw_error
+
+        def read_bytes_sync(self, path: str) -> bytes:
+            raise raw_error
+
+    class _FailingAsyncBackend:
+        backend_type = "async-cap"
+
+        def __init__(self) -> None:
+            self.overwrite_flags: list[bool] = []
+
+        async def write_bytes_async(self, path: str, payload: bytes, *, overwrite: bool = True) -> None:
+            self.overwrite_flags.append(overwrite)
+            raise raw_error
+
+        async def read_bytes_async(self, path: str) -> bytes:
+            raise raw_error
+
+    sync_backend = _FailingSyncOnlyBackend()
+    sync_pipeline = SyncStoragePipeline()
+    monkeypatch.setattr(
+        SyncStoragePipeline, "_backend", lambda *_args, **_kwargs: (sync_backend, "item.jsonl", "sync-only")
+    )
+    with pytest.raises(expected_error):
+        sync_pipeline.write_rows([{"id": 1}], "item.jsonl", overwrite=False)
+    assert sync_backend.overwrite_flags == [False]
+    with pytest.raises(expected_error):
+        sync_pipeline.read_bytes_sync("item.jsonl")
+
+    async_pipeline = AsyncStoragePipeline()
+    monkeypatch.setattr(
+        AsyncStoragePipeline, "_backend", lambda *_args, **_kwargs: (sync_backend, "item.jsonl", "sync-only")
+    )
+    with pytest.raises(expected_error):
+        await async_pipeline.write_rows([{"id": 1}], "item.jsonl", overwrite=False)
+    assert sync_backend.overwrite_flags == [False, False]
+    with pytest.raises(expected_error):
+        await async_pipeline.read_arrow_async("item.jsonl", file_format="jsonl")
+
+    async_backend = _FailingAsyncBackend()
+    monkeypatch.setattr(
+        AsyncStoragePipeline, "_backend", lambda *_args, **_kwargs: (async_backend, "item.jsonl", "async-cap")
+    )
+    with pytest.raises(expected_error):
+        await async_pipeline.write_rows([{"id": 1}], "item.jsonl", overwrite=False)
+    assert async_backend.overwrite_flags == [False]
+    with pytest.raises(expected_error):
+        await async_pipeline.read_arrow_async("item.jsonl", file_format="jsonl")

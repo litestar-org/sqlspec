@@ -1,11 +1,16 @@
 """Shared optional-dependency utilities for storage backends."""
 
+import importlib
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
 
+from sqlspec.utils import module_loader
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_fsspec, ensure_obstore, ensure_pyarrow
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = (
     "import_fsspec",
@@ -20,6 +25,7 @@ __all__ = (
 )
 
 logger = get_logger(__name__)
+_MODULE_CACHE: "dict[str, tuple[int, Any]]" = {}
 
 
 def import_fsspec() -> "Any":
@@ -28,10 +34,7 @@ def import_fsspec() -> "Any":
     Returns:
         fsspec module.
     """
-    ensure_fsspec()
-    import fsspec
-
-    return fsspec
+    return _import_cached_module("fsspec", ensure_fsspec)
 
 
 def import_obstore() -> "Any":
@@ -40,10 +43,7 @@ def import_obstore() -> "Any":
     Returns:
         obstore module.
     """
-    ensure_obstore()
-    import obstore
-
-    return obstore
+    return _import_cached_module("obstore", ensure_obstore)
 
 
 def import_obstore_store() -> "Any":
@@ -52,10 +52,7 @@ def import_obstore_store() -> "Any":
     Returns:
         obstore.store module.
     """
-    ensure_obstore()
-    import obstore.store as obstore_store
-
-    return obstore_store
+    return _import_cached_module("obstore.store", ensure_obstore)
 
 
 def import_pyarrow() -> "Any":
@@ -64,11 +61,7 @@ def import_pyarrow() -> "Any":
     Returns:
         PyArrow module.
     """
-
-    ensure_pyarrow()
-    import pyarrow as pa
-
-    return pa
+    return _import_cached_module("pyarrow", ensure_pyarrow)
 
 
 def import_pyarrow_parquet() -> "Any":
@@ -77,11 +70,7 @@ def import_pyarrow_parquet() -> "Any":
     Returns:
         PyArrow parquet module.
     """
-
-    ensure_pyarrow()
-    import pyarrow.parquet as pq
-
-    return pq
+    return _import_cached_module("pyarrow.parquet", ensure_pyarrow)
 
 
 def import_pyarrow_csv() -> "Any":
@@ -90,11 +79,7 @@ def import_pyarrow_csv() -> "Any":
     Returns:
         PyArrow CSV module.
     """
-
-    ensure_pyarrow()
-    import pyarrow.csv as pa_csv
-
-    return pa_csv
+    return _import_cached_module("pyarrow.csv", ensure_pyarrow)
 
 
 def import_pyarrow_json() -> "Any":
@@ -103,11 +88,7 @@ def import_pyarrow_json() -> "Any":
     Returns:
         PyArrow JSON module.
     """
-
-    ensure_pyarrow()
-    import pyarrow.json as pa_json
-
-    return pa_json
+    return _import_cached_module("pyarrow.json", ensure_pyarrow)
 
 
 def sanitize_uri_for_log(uri: str) -> str:
@@ -152,6 +133,8 @@ def log_storage_event(
     exists: bool | None = None,
 ) -> None:
     """Emit a structured debug log event for a storage backend operation."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
     fields: dict[str, Any] = {"backend_type": backend_type, "protocol": protocol}
     if operation is not None:
         fields["operation"] = operation
@@ -168,3 +151,15 @@ def log_storage_event(
     if exists is not None:
         fields["exists"] = exists
     log_with_context(logger, logging.DEBUG, event, **fields)
+
+
+def _import_cached_module(module_name: str, ensure_fn: "Callable[[], None]") -> Any:
+    generation = module_loader._dependency_cache_generation
+    cached = _MODULE_CACHE.get(module_name)
+    if cached is not None and cached[0] == generation:
+        return cached[1]
+    ensure_fn()
+    module = importlib.import_module(module_name)
+    if module_loader._dependency_cache_generation == generation:
+        _MODULE_CACHE[module_name] = (generation, module)
+    return module

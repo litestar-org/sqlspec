@@ -5,6 +5,7 @@ Tests numpy array handling, msgspec deserialization, and type conversion functio
 Uses function-based pytest approach as per AGENTS.md requirements.
 """
 
+import functools
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -12,7 +13,6 @@ import msgspec
 import pytest
 from typing_extensions import TypedDict
 
-import sqlspec.utils.schema as schema_utils
 from sqlspec.driver import CommonDriverAttributesMixin
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils.schema import (
@@ -294,7 +294,7 @@ def test_to_schema_msgspec_reuses_module_scope_helpers() -> None:
     """Msgspec schema conversion should not rebuild helper partials per call."""
     test_data = {"name": "test", "embedding": [1.0, 2.0], "metadata": None}
 
-    with patch.object(schema_utils, "partial", wraps=schema_utils.partial) as mock_partial:
+    with patch.object(functools, "partial", wraps=functools.partial) as mock_partial:
         result = CommonDriverAttributesMixin.to_schema(test_data, schema_type=SampleMsgspecStruct)
 
     assert isinstance(result, SampleMsgspecStruct)

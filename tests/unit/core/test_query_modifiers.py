@@ -37,6 +37,7 @@ from sqlspec.core.query_modifiers import (
     expr_neq,
     expr_not_like,
     extract_column_name,
+    is_valid_parameter_name,
     parse_column_for_condition,
     safe_modify_with_cte,
     sanitize_parameter_name,
@@ -754,3 +755,42 @@ def test_parse_column_for_condition_rejects_injection_tokens(column: str) -> Non
     """Column names containing SQL operators, whitespace, quotes, or comments raise SQLSpecError."""
     with pytest.raises(SQLSpecError):
         parse_column_for_condition(column)
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        pytest.param("a", True, id="single-ascii-letter"),
+        pytest.param("_x", True, id="leading-underscore"),
+        pytest.param("user_id", True, id="snake-case-identifier"),
+        pytest.param("Col_123", True, id="alphanumeric-identifier"),
+        pytest.param("class", True, id="python-keyword-ascii-identifier"),
+        pytest.param("0", True, id="single-digit"),
+        pytest.param("1", True, id="positional-digit-one"),
+        pytest.param("42", True, id="multi-digit"),
+        pytest.param("", False, id="empty-string"),
+        pytest.param(" ", False, id="whitespace"),
+        pytest.param("1abc", False, id="leading-digit-mixed"),
+        pytest.param("1_2", False, id="leading-digit-underscore"),
+        pytest.param("first-name", False, id="hyphen"),
+        pytest.param("a$b", False, id="dollar"),
+        pytest.param("a.b", False, id="dot"),
+        pytest.param("a b", False, id="embedded-space"),
+        pytest.param("name\n", False, id="trailing-newline"),
+        pytest.param("name\x00", False, id="nul-byte"),
+        pytest.param("\u00b2", False, id="unicode-superscript-digit"),
+        pytest.param("\u0663", False, id="arabic-indic-digit"),
+        pytest.param("café", False, id="unicode-identifier"),
+        pytest.param("\u03b1\u03b2", False, id="greek-identifier"),
+        pytest.param(None, False, id="none"),
+        pytest.param(123, False, id="int"),
+        pytest.param(1.5, False, id="float"),
+        pytest.param(b"param", False, id="bytes"),
+        pytest.param(["a"], False, id="list"),
+        pytest.param({"a": 1}, False, id="dict"),
+        pytest.param(True, False, id="bool"),
+    ],
+)
+def test_is_valid_parameter_name_matches_ascii_identifiers_and_digits(candidate: object, expected: bool) -> None:
+    """is_valid_parameter_name accepts only ASCII identifiers and ASCII digit strings."""
+    assert is_valid_parameter_name(candidate) is expected

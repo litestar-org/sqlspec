@@ -12,14 +12,9 @@ _warnings.filterwarnings(
 del _warnings
 
 from importlib import import_module
-from importlib.machinery import EXTENSION_SUFFIXES
 from typing import TYPE_CHECKING, Any
 
 from sqlspec.__metadata__ import __version__
-from sqlspec.utils import logging as _logging
-from sqlspec.utils.logging import suppress_erroneous_sqlglot_log_messages
-
-_COMPILED = (_logging.__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
 
 if TYPE_CHECKING:
     from sqlspec import (
@@ -246,8 +241,6 @@ __all__ = (
     "verify_primary_pin",
 )
 
-suppress_erroneous_sqlglot_log_messages()
-
 
 _EXPORTS: dict[str, tuple[str, str | None]] = {
     "ReplicaGroup": ("sqlspec.config", "ReplicaGroup"),
@@ -373,9 +366,3 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | _EXPORTS.keys())
-
-
-if _COMPILED:
-    for _name in __all__:
-        if _name not in globals():
-            __getattr__(_name)

@@ -3,7 +3,6 @@
 import asyncio
 from collections import deque
 from collections.abc import Sequence
-from functools import partial
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, NotRequired, TypeAlias, cast, final
@@ -24,7 +23,7 @@ from sqlspec.storage._arrow_stream import iter_streamed_arrow_batches
 from sqlspec.storage._paths import FILE_PROTOCOL, FILE_SCHEME_PREFIX, parse_file_uri_path
 from sqlspec.storage._utils import import_pyarrow
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator
-from sqlspec.storage.errors import execute_async_storage_operation, execute_sync_storage_operation
+from sqlspec.storage.errors import raise_storage_error
 from sqlspec.storage.registry import _CLOUD_OBJECT_STORE_SCHEMES, StorageRegistry, storage_registry
 from sqlspec.utils.serializers._json import to_json, to_jsonl
 from sqlspec.utils.serializers._schema import get_serializer_metrics, serialize_collection
@@ -214,16 +213,6 @@ _ARROW_WRITE_FORMATS = frozenset({"parquet", "arrow-ipc", "csv"})
 _ROW_WRITE_FORMATS = frozenset({"json", "jsonl"})
 
 
-def _strip_write_options(options: "dict[str, Any] | None") -> "dict[str, Any]":
-    """Strip write_options from storage options before forwarding to backend factories."""
-    if not options:
-        return _EMPTY_STORAGE_OPTIONS
-    if "write_options" not in options:
-        return options
-    stripped = {k: v for k, v in options.items() if k != "write_options"}
-    return stripped or _EMPTY_STORAGE_OPTIONS
-
-
 def get_storage_bridge_metrics() -> "dict[str, int]":
     """Return aggregated storage bridge metrics."""
 
@@ -390,6 +379,40 @@ def get_storage_bridge_diagnostics() -> "StorageDiagnostics":
     return diagnostics
 
 
+def close_sync_arrow_source(source: Any) -> None:
+    """Close a synchronous Arrow batch source while suppressing cleanup errors."""
+    close_fn = getattr(source, "close", None)
+    if callable(close_fn):
+        _invoke_sync_close(close_fn)
+
+
+async def close_async_arrow_result_resources(
+    data: Any, *, batch_iter: Any = None, stream_aclose: Any = None, stream_close: Any = None
+) -> None:
+    """Close async and sync resources owned by an ArrowResult under cancellation shield."""
+    cancel_exc: asyncio.CancelledError | None = None
+    if batch_iter is not None and batch_iter is not data:
+        try:
+            await _close_async_batch_iterator(batch_iter)
+        except asyncio.CancelledError as caught_cancel:
+            cancel_exc = caught_cancel
+    try:
+        await _close_async_batch_iterator(data)
+    except asyncio.CancelledError as caught_cancel:
+        if cancel_exc is None:
+            cancel_exc = caught_cancel
+    if callable(stream_aclose):
+        try:
+            await _await_aclose_shielded(cast("Callable[[], Awaitable[Any]]", stream_aclose))
+        except asyncio.CancelledError as caught_cancel:
+            if cancel_exc is None:
+                cancel_exc = caught_cancel
+    if callable(stream_close):
+        _invoke_sync_close(cast("Callable[[], Any]", stream_close))
+    if cancel_exc is not None:
+        raise cancel_exc
+
+
 @mypyc_attr(allow_interpreted_subclasses=True)
 class _StoragePipelineBase:
     """Shared registry and backend-resolution state for storage pipelines."""
@@ -402,8 +425,8 @@ class _StoragePipelineBase:
         self.registry = storage_registry if registry is None else registry
         self._resolved_backend_cache: dict[str, tuple[ObjectStoreProtocol, str, str]] = {}
         raw_options = _EMPTY_STORAGE_OPTIONS if storage_options is None else storage_options
-        self._csv_write_options = _csv_write_options_from_kwargs(raw_options)
-        self._storage_options = _strip_write_options(raw_options)
+        self._csv_write_options = cast("dict[str, Any] | None", raw_options.get("write_options"))
+        self._storage_options = self._strip_write_options(raw_options)
 
     def clear_cache(self) -> None:
         """Clear cached storage backend resolutions for this pipeline instance."""
@@ -430,7 +453,7 @@ class _StoragePipelineBase:
             ImproperConfigurationError: If the destination or alias is invalid.
             StoragePathTraversalError: If the backend rejects the local path.
         """
-        backend_opts = _strip_write_options(storage_options) if storage_options is not None else None
+        backend_opts = self._strip_write_options(storage_options) if storage_options is not None else None
         backend, path, _backend_name = self._backend(destination, backend_opts)
         destination_str = str(destination)
         if destination_str.startswith("alias://"):
@@ -447,15 +470,213 @@ class _StoragePipelineBase:
         self, destination: StorageDestination, backend_options: "dict[str, Any] | None"
     ) -> "tuple[ObjectStoreProtocol, str, str]":
         """Resolve storage backend and normalized path for a destination."""
-        cache_key = _backend_cache_key(destination, backend_options)
+        cache_key = self._backend_cache_key(destination, backend_options)
         if cache_key is None:
-            return _storage_backend(self.registry, destination, backend_options)
+            return self._resolve_storage_backend(destination, backend_options)
         cached = self._resolved_backend_cache.get(cache_key)
         if cached is not None:
             return cached
-        resolved = _storage_backend(self.registry, destination, backend_options)
+        resolved = self._resolve_storage_backend(destination, backend_options)
         self._resolved_backend_cache[cache_key] = resolved
         return resolved
+
+    def _resolve_backend_options(self, storage_options: "dict[str, Any] | None") -> "dict[str, Any]":
+        if storage_options is None:
+            return self._storage_options
+        return self._strip_write_options(storage_options)
+
+    def _resolve_arrow_write_options(
+        self,
+        format_choice: StorageFormat,
+        explicit_write_options: "dict[str, Any] | None",
+        call_storage_options: "dict[str, Any] | None",
+    ) -> "dict[str, Any] | None":
+        if explicit_write_options is not None:
+            return explicit_write_options
+        if call_storage_options is not None and "write_options" in call_storage_options:
+            return cast("dict[str, Any] | None", call_storage_options["write_options"])
+        if format_choice == "csv":
+            return self._csv_write_options
+        return None
+
+    def _resolve_storage_backend(
+        self, destination: StorageDestination, backend_options: "dict[str, Any] | None"
+    ) -> "tuple[ObjectStoreProtocol, str, str]":
+        destination_str = destination.as_posix() if isinstance(destination, Path) else str(destination)
+        options = _EMPTY_STORAGE_OPTIONS if backend_options is None else backend_options
+        alias_resolution = self._resolve_alias_destination(self.registry, destination_str, options)
+        if alias_resolution is not None:
+            return alias_resolution
+        backend = self.registry.get(destination_str, **options)
+        normalized_path = self._backend_path(destination_str)
+        if getattr(backend, "protocol", None) == FILE_PROTOCOL:
+            normalized_path = Path(normalized_path).expanduser().resolve().as_posix()
+        return backend, normalized_path, backend.backend_type
+
+    def _read_arrow_batches_sync(
+        self,
+        source: StorageDestination,
+        *,
+        file_format: str = "parquet",
+        batch_size: int = 65_536,
+        arrow_schema: Any = None,
+        storage_options: "dict[str, Any] | None" = None,
+    ) -> "Iterator[ArrowRecordBatch]":
+        normalized_format = file_format.lower().strip()
+        backend, path, _backend_name = self._backend(source, storage_options)
+        if normalized_format == "parquet":
+            return backend.stream_arrow_sync(
+                path, file_format="parquet", batch_size=batch_size, arrow_schema=arrow_schema
+            )
+        return iter_streamed_arrow_batches(
+            backend.stream_read_sync(path),
+            file_format=normalized_format,
+            batch_size=batch_size,
+            arrow_schema=arrow_schema,
+        )
+
+    def _resolve_storage_sources_sync(
+        self,
+        source: StorageDestination,
+        *,
+        file_format: str | None = None,
+        storage_options: "dict[str, Any] | None" = None,
+    ) -> "list[str]":
+        source_str = source.as_posix() if isinstance(source, Path) else str(source)
+        backend, path, _backend_name = self._backend(source, storage_options)
+        has_glob = any(ch in path for ch in ("*", "?", "["))
+        if has_glob:
+            matched = backend.glob_sync(path)
+        elif source_str.endswith("/") or backend.is_path_sync(path):
+            matched = backend.list_objects_sync(prefix=path, recursive=True)
+            if file_format:
+                suffix = f".{file_format.lower().lstrip('.')}"
+                matched = [item for item in matched if item.lower().endswith(suffix)]
+        else:
+            return [source_str]
+        sorted_matches = sorted(matched)
+        if source_str.startswith("alias://"):
+            alias_name = source_str.removeprefix("alias://").partition("/")[0]
+            return [f"alias://{alias_name}/{item.lstrip('/')}" for item in sorted_matches]
+        return [backend.resolve_uri(item) for item in sorted_matches]
+
+    @classmethod
+    def _serialize_and_encode_rows(
+        cls, rows: "list[dict[str, Any]]", format_hint: StorageFormat
+    ) -> "tuple[bytes, int]":
+        prepared = cls._prepare_rows(rows)
+        return cls._encode_row_payload(prepared, format_hint), len(prepared)
+
+    @staticmethod
+    def _strip_write_options(options: "dict[str, Any] | None") -> "dict[str, Any]":
+        if not options:
+            return _EMPTY_STORAGE_OPTIONS
+        if "write_options" not in options:
+            return options
+        stripped = {k: v for k, v in options.items() if k != "write_options"}
+        return stripped or _EMPTY_STORAGE_OPTIONS
+
+    @staticmethod
+    def _prepare_rows(rows: "list[dict[str, Any]]") -> "list[Any]":
+        if type(rows) is list:
+            for row in rows:
+                if type(row) is not dict:
+                    return serialize_collection(rows)
+            return rows
+        return serialize_collection(rows)
+
+    @staticmethod
+    def _encode_row_payload(rows: "list[Any]", format_hint: StorageFormat) -> bytes:
+        if format_hint == "json":
+            return to_json(rows, as_bytes=True)
+        return to_jsonl(rows)
+
+    @staticmethod
+    def _validate_arrow_write_format(format_choice: StorageFormat) -> None:
+        if format_choice not in _ARROW_WRITE_FORMATS:
+            msg = "Arrow storage writes support only Parquet, Arrow IPC, and CSV formats"
+            raise StorageCapabilityError(
+                msg, capability="arrow_write", remediation="Write row payloads with the row storage APIs instead."
+            )
+
+    @staticmethod
+    def _validate_row_write_format(format_choice: StorageFormat) -> None:
+        if format_choice not in _ROW_WRITE_FORMATS:
+            msg = "Row storage writes support only JSON and JSONL formats"
+            raise StorageCapabilityError(
+                msg, capability="row_write", remediation="Write Arrow tables with the Arrow storage APIs instead."
+            )
+
+    @staticmethod
+    def _encode_arrow_source_to_bytes(
+        source: Any,
+        format_choice: StorageFormat,
+        *,
+        compression: str | None = None,
+        write_options: "dict[str, Any] | None" = None,
+    ) -> "tuple[bytes, int]":
+        buffer = import_pyarrow().BufferOutputStream()
+        _bytes_written, rows_written = encode_arrow_to_sink(
+            source, buffer, format_hint=format_choice, compression=compression, write_options=write_options
+        )
+        return buffer.getvalue().to_pybytes(), rows_written
+
+    @staticmethod
+    def _write_backend_sync(
+        backend: "ObjectStoreProtocol", path: str, payload: bytes, *, backend_name: str, overwrite: bool = True
+    ) -> None:
+        try:
+            if overwrite:
+                backend.write_bytes_sync(path, payload)
+            else:
+                backend.write_bytes_sync(path, payload, overwrite=False)
+        except Exception as error:
+            raise_storage_error(error, backend=backend_name, operation="write_bytes", path=path)
+
+    @staticmethod
+    def _read_backend_sync(backend: "ObjectStoreProtocol", path: str, *, backend_name: str) -> bytes:
+        try:
+            return backend.read_bytes_sync(path)
+        except Exception as error:
+            raise_storage_error(error, backend=backend_name, operation="read_bytes", path=path)
+
+    @staticmethod
+    def _resolve_alias_destination(
+        registry: StorageRegistry, destination: str, backend_options: "dict[str, Any]"
+    ) -> "tuple[ObjectStoreProtocol, str, str] | None":
+        if not destination.startswith("alias://"):
+            return None
+        payload = destination.removeprefix("alias://")
+        alias_name, _, relative_path = payload.partition("/")
+        alias = alias_name.strip()
+        if not alias:
+            msg = "Alias destinations must include a registry alias before the path component"
+            raise ImproperConfigurationError(msg)
+        path_segment = relative_path.strip()
+        if not path_segment:
+            msg = "Alias destinations must include an object path after the alias name"
+            raise ImproperConfigurationError(msg)
+        backend = registry.get(alias, **backend_options)
+        return backend, path_segment.lstrip("/"), backend.backend_type
+
+    @staticmethod
+    def _backend_path(destination: str) -> str:
+        if destination.startswith("file://"):
+            return parse_file_uri_path(destination)
+        if "://" in destination:
+            scheme, remainder = destination.split("://", 1)
+            if scheme.lower() in _CLOUD_OBJECT_STORE_SCHEMES:
+                parsed = urlparse(destination)
+                if parsed.netloc:
+                    return parsed.path.lstrip("/")
+            return remainder.lstrip("/")
+        return destination
+
+    @staticmethod
+    def _backend_cache_key(destination: StorageDestination, backend_options: "dict[str, Any] | None") -> "str | None":
+        if backend_options:
+            return None
+        return destination.as_posix() if isinstance(destination, Path) else str(destination)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -476,14 +697,13 @@ class SyncStoragePipeline(_StoragePipelineBase):
         """Write dictionary rows to storage using cached serializers."""
 
         format_choice = format_hint or "jsonl"
-        _validate_row_write_format(format_choice)
-        serialized = serialize_collection(rows)
-        payload = _encode_row_payload(serialized, format_choice)
-        resolved_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
+        self._validate_row_write_format(format_choice)
+        payload, row_count = self._serialize_and_encode_rows(rows, format_choice)
+        resolved_options = self._resolve_backend_options(storage_options)
         return self._write_bytes(
             payload,
             destination,
-            rows=len(serialized),
+            rows=row_count,
             format_label=format_choice,
             storage_options=resolved_options,
             overwrite=overwrite,
@@ -518,8 +738,8 @@ class SyncStoragePipeline(_StoragePipelineBase):
         """Read an artifact from storage and decode it into an Arrow table."""
 
         backend, path, backend_name = self._backend(source, storage_options)
-        payload = _read_backend_sync(backend, path, backend_name=backend_name)
-        table = _decode_arrow_payload(payload, file_format)
+        payload = self._read_backend_sync(backend, path, backend_name=backend_name)
+        table = decode_arrow_payload(payload, file_format)
         rows_processed = int(table.num_rows)
         telemetry: StorageTelemetry = {
             "destination": path,
@@ -541,7 +761,7 @@ class SyncStoragePipeline(_StoragePipelineBase):
             Raw object payload bytes.
         """
         backend, path, backend_name = self._backend(source, storage_options)
-        return _read_backend_sync(backend, path, backend_name=backend_name)
+        return self._read_backend_sync(backend, path, backend_name=backend_name)
 
     def stream_read(
         self,
@@ -564,8 +784,7 @@ class SyncStoragePipeline(_StoragePipelineBase):
         storage_options: "dict[str, Any] | None" = None,
     ) -> "Iterator[ArrowRecordBatch]":
         """Stream Arrow record batches from storage synchronously."""
-        return _read_arrow_batches_sync(
-            self,
+        return self._read_arrow_batches_sync(
             source,
             file_format=file_format,
             batch_size=batch_size,
@@ -606,7 +825,7 @@ class SyncStoragePipeline(_StoragePipelineBase):
         storage_options: "dict[str, Any] | None" = None,
     ) -> "list[str]":
         """Expand a single URI, directory prefix, or glob pattern into sorted source URIs."""
-        return _resolve_storage_sources_sync(self, source, file_format=file_format, storage_options=storage_options)
+        return self._resolve_storage_sources_sync(source, file_format=file_format, storage_options=storage_options)
 
     def _write_arrow_source(
         self,
@@ -619,11 +838,9 @@ class SyncStoragePipeline(_StoragePipelineBase):
         write_options: "dict[str, Any] | None",
         overwrite: bool,
     ) -> StorageTelemetry:
-        _validate_arrow_write_format(format_choice)
-        resolved_write_options = _resolve_arrow_write_options(
-            format_choice, write_options, storage_options, self._csv_write_options
-        )
-        backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
+        self._validate_arrow_write_format(format_choice)
+        resolved_write_options = self._resolve_arrow_write_options(format_choice, write_options, storage_options)
+        backend_options = self._resolve_backend_options(storage_options)
         target = self._backend(destination, backend_options)
         backend, path, backend_name = target
         if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
@@ -650,7 +867,7 @@ class SyncStoragePipeline(_StoragePipelineBase):
             }
             return telemetry
 
-        payload, rows_written = _encode_arrow_source_to_bytes(
+        payload, rows_written = self._encode_arrow_source_to_bytes(
             source, format_choice, compression=compression, write_options=resolved_write_options
         )
         return self._write_bytes(
@@ -679,7 +896,7 @@ class SyncStoragePipeline(_StoragePipelineBase):
         else:
             backend, path, backend_name = self._backend(destination, storage_options)
         start = perf_counter()
-        _write_backend_sync(backend, path, payload, backend_name=backend_name, overwrite=overwrite)
+        self._write_backend_sync(backend, path, payload, backend_name=backend_name, overwrite=overwrite)
         elapsed = perf_counter() - start
         bytes_written = len(payload)
         _METRICS.record_bytes(bytes_written)
@@ -710,9 +927,9 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         overwrite: bool = True,
     ) -> StorageTelemetry:
         format_choice = format_hint or "jsonl"
-        _validate_row_write_format(format_choice)
-        payload, row_count = await async_(_serialize_and_encode_row_payload)(rows, format_choice)
-        resolved_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
+        self._validate_row_write_format(format_choice)
+        payload, row_count = await async_(self._serialize_and_encode_rows)(rows, format_choice)
+        resolved_options = self._resolve_backend_options(storage_options)
         return await self._write_bytes_async(
             payload,
             destination,
@@ -749,13 +966,14 @@ class AsyncStoragePipeline(_StoragePipelineBase):
     ) -> "tuple[ArrowTable, StorageTelemetry]":
         backend, path, backend_name = self._backend(source, storage_options)
         if supports_async_read_bytes(backend):
-            payload = await execute_async_storage_operation(
-                partial(backend.read_bytes_async, path), backend=backend_name, operation="read_bytes", path=path
-            )
+            try:
+                payload = await backend.read_bytes_async(path)
+            except Exception as error:
+                raise_storage_error(error, backend=backend_name, operation="read_bytes", path=path)
         else:
-            payload = await async_(_read_backend_sync)(backend=backend, path=path, backend_name=backend_name)
+            payload = await async_(self._read_backend_sync)(backend, path, backend_name=backend_name)
 
-        table = await async_(_decode_arrow_payload)(payload, file_format)
+        table = await async_(decode_arrow_payload)(payload, file_format)
         rows_processed = int(table.num_rows)
         telemetry: StorageTelemetry = {
             "destination": path,
@@ -788,8 +1006,7 @@ class AsyncStoragePipeline(_StoragePipelineBase):
     ) -> "AsyncIterator[ArrowRecordBatch]":
         """Stream Arrow record batches from storage asynchronously."""
         return AsyncArrowBatchIterator(
-            _read_arrow_batches_sync(
-                self,
+            self._read_arrow_batches_sync(
                 source,
                 file_format=file_format,
                 batch_size=batch_size,
@@ -847,8 +1064,8 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         storage_options: "dict[str, Any] | None" = None,
     ) -> "list[str]":
         """Expand a single URI, directory prefix, or glob pattern into sorted source URIs asynchronously."""
-        return await async_(_resolve_storage_sources_sync)(
-            self, source, file_format=file_format, storage_options=storage_options
+        return await async_(self._resolve_storage_sources_sync)(
+            source, file_format=file_format, storage_options=storage_options
         )
 
     async def _write_arrow_source_async(
@@ -863,11 +1080,9 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         overwrite: bool,
         collect_async_source: bool,
     ) -> StorageTelemetry:
-        _validate_arrow_write_format(format_choice)
-        resolved_write_options = _resolve_arrow_write_options(
-            format_choice, write_options, storage_options, self._csv_write_options
-        )
-        backend_options = _strip_write_options(_storage_options(self._storage_options, storage_options))
+        self._validate_arrow_write_format(format_choice)
+        resolved_write_options = self._resolve_arrow_write_options(format_choice, write_options, storage_options)
+        backend_options = self._resolve_backend_options(storage_options)
         target = self._backend(destination, backend_options)
         backend, path, backend_name = target
         if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
@@ -903,8 +1118,8 @@ class AsyncStoragePipeline(_StoragePipelineBase):
             return telemetry
 
         if collect_async_source and hasattr(source, "__aiter__"):
-            source = await _collect_async_batches(source)
-        payload, rows_written = await async_(_encode_arrow_source_to_bytes)(
+            source = await self._collect_async_batches(source)
+        payload, rows_written = await async_(self._encode_arrow_source_to_bytes)(
             source, format_choice, compression=compression, write_options=resolved_write_options
         )
         return await self._write_bytes_async(
@@ -934,15 +1149,16 @@ class AsyncStoragePipeline(_StoragePipelineBase):
             backend, path, backend_name = self._backend(destination, storage_options)
         start = perf_counter()
         if supports_async_write_bytes(backend):
-            operation = (
-                partial(backend.write_bytes_async, path, payload, overwrite=False)
-                if not overwrite
-                else partial(backend.write_bytes_async, path, payload)
-            )
-            await execute_async_storage_operation(operation, backend=backend_name, operation="write_bytes", path=path)
+            try:
+                if overwrite:
+                    await backend.write_bytes_async(path, payload)
+                else:
+                    await backend.write_bytes_async(path, payload, overwrite=False)
+            except Exception as error:
+                raise_storage_error(error, backend=backend_name, operation="write_bytes", path=path)
         else:
-            await async_(_write_backend_sync)(
-                backend=backend, path=path, payload=payload, backend_name=backend_name, overwrite=overwrite
+            await async_(self._write_backend_sync)(
+                backend, path, payload, backend_name=backend_name, overwrite=overwrite
             )
 
         elapsed = perf_counter() - start
@@ -958,85 +1174,24 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         }
         return telemetry
 
-
-def _storage_options(default_options: "dict[str, Any]", storage_options: "dict[str, Any] | None") -> "dict[str, Any]":
-    return default_options if storage_options is None else storage_options
-
-
-def _csv_write_options_from_kwargs(storage_options: "dict[str, Any]") -> "dict[str, Any] | None":
-    return cast("dict[str, Any] | None", storage_options.get("write_options"))
-
-
-def _encode_row_payload(rows: "list[Any]", format_hint: StorageFormat) -> bytes:
-    if format_hint == "json":
-        return to_json(rows, as_bytes=True)
-    return to_jsonl(rows)
-
-
-def _serialize_and_encode_row_payload(rows: "list[dict[str, Any]]", format_hint: StorageFormat) -> "tuple[bytes, int]":
-    serialized = serialize_collection(rows)
-    return _encode_row_payload(serialized, format_hint), len(serialized)
-
-
-def _validate_arrow_write_format(format_choice: StorageFormat) -> None:
-    """Reject Arrow-table writes for formats that cannot carry an Arrow payload.
-
-    Args:
-        format_choice: Requested storage format.
-
-    Raises:
-        StorageCapabilityError: If the format is not an Arrow write format.
-    """
-    if format_choice not in _ARROW_WRITE_FORMATS:
-        msg = "Arrow storage writes support only Parquet, Arrow IPC, and CSV formats"
-        raise StorageCapabilityError(
-            msg, capability="arrow_write", remediation="Write row payloads with the row storage APIs instead."
-        )
-
-
-def _validate_row_write_format(format_choice: StorageFormat) -> None:
-    """Reject row writes for formats that cannot carry a row payload.
-
-    Args:
-        format_choice: Requested storage format.
-
-    Raises:
-        StorageCapabilityError: If the format is not a row write format.
-    """
-    if format_choice not in _ROW_WRITE_FORMATS:
-        msg = "Row storage writes support only JSON and JSONL formats"
-        raise StorageCapabilityError(
-            msg, capability="row_write", remediation="Write Arrow tables with the Arrow storage APIs instead."
-        )
-
-
-def _resolve_arrow_write_options(
-    format_choice: StorageFormat,
-    explicit_write_options: "dict[str, Any] | None",
-    call_storage_options: "dict[str, Any] | None",
-    default_write_options: "dict[str, Any] | None",
-) -> "dict[str, Any] | None":
-    if explicit_write_options is not None:
-        return explicit_write_options
-    if call_storage_options is not None and "write_options" in call_storage_options:
-        return cast("dict[str, Any] | None", call_storage_options["write_options"])
-    if format_choice == "csv":
-        return default_write_options
-    return None
-
-
-def _encode_arrow_source_to_bytes(
-    source: Any,
-    format_choice: StorageFormat,
-    *,
-    compression: str | None = None,
-    write_options: "dict[str, Any] | None" = None,
-) -> "tuple[bytes, int]":
-    buffer = import_pyarrow().BufferOutputStream()
-    _bytes_written, rows_written = encode_arrow_to_sink(
-        source, buffer, format_hint=format_choice, compression=compression, write_options=write_options
-    )
-    return buffer.getvalue().to_pybytes(), rows_written
+    @staticmethod
+    async def _collect_async_batches(source: Any) -> "list[ArrowRecordBatch]":
+        iterator = source.__aiter__()
+        batches: list[ArrowRecordBatch] = []
+        pending_exc: BaseException | None = None
+        try:
+            while True:
+                try:
+                    batch = await iterator.__anext__()
+                except StopAsyncIteration:
+                    break
+                batches.append(batch)
+        except BaseException as stream_exc:
+            pending_exc = stream_exc
+        await _close_async_batch_iterator(iterator)
+        if pending_exc is not None:
+            raise pending_exc
+        return batches
 
 
 def _invoke_sync_close(close_fn: "Callable[[], Any]") -> None:
@@ -1044,13 +1199,6 @@ def _invoke_sync_close(close_fn: "Callable[[], Any]") -> None:
         close_fn()
     except Exception:
         return
-
-
-def close_sync_arrow_source(source: Any) -> None:
-    """Close a synchronous Arrow batch source while suppressing cleanup errors."""
-    close_fn = getattr(source, "close", None)
-    if callable(close_fn):
-        _invoke_sync_close(close_fn)
 
 
 async def _await_aclose_shielded(aclose_fn: "Callable[[], Awaitable[Any]]") -> None:
@@ -1071,167 +1219,3 @@ async def _close_async_batch_iterator(iterator: Any) -> None:
     close_sync_arrow_source(iterator)
     if cancel_exc is not None:
         raise cancel_exc
-
-
-async def close_async_arrow_result_resources(
-    data: Any, *, batch_iter: Any = None, stream_aclose: Any = None, stream_close: Any = None
-) -> None:
-    """Close async and sync resources owned by an ArrowResult under cancellation shield."""
-    cancel_exc: asyncio.CancelledError | None = None
-    if batch_iter is not None and batch_iter is not data:
-        try:
-            await _close_async_batch_iterator(batch_iter)
-        except asyncio.CancelledError as caught_cancel:
-            cancel_exc = caught_cancel
-    try:
-        await _close_async_batch_iterator(data)
-    except asyncio.CancelledError as caught_cancel:
-        if cancel_exc is None:
-            cancel_exc = caught_cancel
-    if callable(stream_aclose):
-        try:
-            await _await_aclose_shielded(cast("Callable[[], Awaitable[Any]]", stream_aclose))
-        except asyncio.CancelledError as caught_cancel:
-            if cancel_exc is None:
-                cancel_exc = caught_cancel
-    if callable(stream_close):
-        _invoke_sync_close(cast("Callable[[], Any]", stream_close))
-    if cancel_exc is not None:
-        raise cancel_exc
-
-
-async def _collect_async_batches(source: Any) -> "list[ArrowRecordBatch]":
-    iterator = source.__aiter__()
-    batches: list[ArrowRecordBatch] = []
-    pending_exc: BaseException | None = None
-    try:
-        while True:
-            try:
-                batch = await iterator.__anext__()
-            except StopAsyncIteration:
-                break
-            batches.append(batch)
-    except BaseException as stream_exc:
-        pending_exc = stream_exc
-    await _close_async_batch_iterator(iterator)
-    if pending_exc is not None:
-        raise pending_exc
-    return batches
-
-
-def _write_backend_sync(
-    backend: "ObjectStoreProtocol", path: str, payload: bytes, *, backend_name: str, overwrite: bool = True
-) -> None:
-    operation = (
-        partial(backend.write_bytes_sync, path, payload, overwrite=False)
-        if not overwrite
-        else partial(backend.write_bytes_sync, path, payload)
-    )
-    execute_sync_storage_operation(operation, backend=backend_name, operation="write_bytes", path=path)
-
-
-def _read_backend_sync(backend: "ObjectStoreProtocol", path: str, *, backend_name: str) -> bytes:
-    return execute_sync_storage_operation(
-        partial(backend.read_bytes_sync, path), backend=backend_name, operation="read_bytes", path=path
-    )
-
-
-def _decode_arrow_payload(payload: bytes, format_choice: StorageFormat) -> "ArrowTable":
-    return decode_arrow_payload(payload, format_choice)
-
-
-def _resolve_alias_destination(
-    registry: StorageRegistry, destination: str, backend_options: "dict[str, Any]"
-) -> "tuple[ObjectStoreProtocol, str, str] | None":
-    if not destination.startswith("alias://"):
-        return None
-    payload = destination.removeprefix("alias://")
-    alias_name, _, relative_path = payload.partition("/")
-    alias = alias_name.strip()
-    if not alias:
-        msg = "Alias destinations must include a registry alias before the path component"
-        raise ImproperConfigurationError(msg)
-    path_segment = relative_path.strip()
-    if not path_segment:
-        msg = "Alias destinations must include an object path after the alias name"
-        raise ImproperConfigurationError(msg)
-    backend = registry.get(alias, **backend_options)
-    return backend, path_segment.lstrip("/"), backend.backend_type
-
-
-def _backend_path(destination: str) -> str:
-    if destination.startswith("file://"):
-        return parse_file_uri_path(destination)
-    if "://" in destination:
-        scheme, remainder = destination.split("://", 1)
-        if scheme.lower() in _CLOUD_OBJECT_STORE_SCHEMES:
-            parsed = urlparse(destination)
-            if parsed.netloc:
-                return parsed.path.lstrip("/")
-        return remainder.lstrip("/")
-    return destination
-
-
-def _storage_backend(
-    registry: StorageRegistry, destination: StorageDestination, backend_options: "dict[str, Any] | None"
-) -> "tuple[ObjectStoreProtocol, str, str]":
-    destination_str = destination.as_posix() if isinstance(destination, Path) else str(destination)
-    options = _EMPTY_STORAGE_OPTIONS if backend_options is None else backend_options
-    alias_resolution = _resolve_alias_destination(registry, destination_str, options)
-    if alias_resolution is not None:
-        return alias_resolution
-    backend = registry.get(destination_str, **options)
-    normalized_path = _backend_path(destination_str)
-    if getattr(backend, "protocol", None) == FILE_PROTOCOL:
-        normalized_path = Path(normalized_path).expanduser().resolve().as_posix()
-    return backend, normalized_path, backend.backend_type
-
-
-def _backend_cache_key(destination: StorageDestination, backend_options: "dict[str, Any] | None") -> "str | None":
-    if backend_options:
-        return None
-    return destination.as_posix() if isinstance(destination, Path) else str(destination)
-
-
-def _read_arrow_batches_sync(
-    pipeline: _StoragePipelineBase,
-    source: StorageDestination,
-    *,
-    file_format: str = "parquet",
-    batch_size: int = 65_536,
-    arrow_schema: Any = None,
-    storage_options: "dict[str, Any] | None" = None,
-) -> "Iterator[ArrowRecordBatch]":
-    normalized_format = file_format.lower().strip()
-    backend, path, _backend_name = pipeline._backend(source, storage_options)
-    if normalized_format == "parquet":
-        return backend.stream_arrow_sync(path, file_format="parquet", batch_size=batch_size, arrow_schema=arrow_schema)
-    return iter_streamed_arrow_batches(
-        backend.stream_read_sync(path), file_format=normalized_format, batch_size=batch_size, arrow_schema=arrow_schema
-    )
-
-
-def _resolve_storage_sources_sync(
-    pipeline: _StoragePipelineBase,
-    source: StorageDestination,
-    *,
-    file_format: str | None = None,
-    storage_options: "dict[str, Any] | None" = None,
-) -> "list[str]":
-    source_str = source.as_posix() if isinstance(source, Path) else str(source)
-    backend, path, _backend_name = pipeline._backend(source, storage_options)
-    has_glob = any(ch in path for ch in ("*", "?", "["))
-    if has_glob:
-        matched = backend.glob_sync(path)
-    elif source_str.endswith("/") or backend.is_path_sync(path):
-        matched = backend.list_objects_sync(prefix=path, recursive=True)
-        if file_format:
-            suffix = f".{file_format.lower().lstrip('.')}"
-            matched = [item for item in matched if item.lower().endswith(suffix)]
-    else:
-        return [source_str]
-    sorted_matches = sorted(matched)
-    if source_str.startswith("alias://"):
-        alias_name = source_str.removeprefix("alias://").partition("/")[0]
-        return [f"alias://{alias_name}/{item.lstrip('/')}" for item in sorted_matches]
-    return [backend.resolve_uri(item) for item in sorted_matches]

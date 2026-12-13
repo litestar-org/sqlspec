@@ -3,32 +3,294 @@
 import asyncio
 import inspect
 import threading
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.core.cache import StatementCacheHolder, resolve_statement_cache_size
 from sqlspec.core.parameters._types import ParameterStyle, ParameterStyleConfig
 from sqlspec.core.statement import StatementConfig
+from sqlspec.exceptions import ImproperConfigurationError, RoutingContextError
+from sqlspec.utils.routing import RoutingContext, RoutingEntry
+from sqlspec.utils.tenant._context import TenantContext, TenantScope
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+    from types import TracebackType
+    from uuid import UUID
 
     from sqlspec.storage.pipeline import StorageCapabilities
+    from sqlspec.utils.tenant._context import TenantContextPayload
 
 
 __all__ = (
+    "AsyncTenantSessionContext",
+    "DriverFeatureHookWrapper",
+    "PrimaryReadAsyncContext",
+    "PrimaryReadSyncContext",
+    "ReadAsyncContext",
+    "ReadSelectionReceipt",
+    "ReadSyncContext",
+    "SyncTenantSessionContext",
     "build_default_statement_config",
     "build_postgres_extension_probe_names",
     "close_async_pool",
     "close_sync_pool",
     "create_async_pool",
     "create_sync_pool",
+    "get_reusable_primary_session",
     "is_postgres_extension_active",
     "resolve_postgres_extension_state",
+    "resolve_replica_group",
     "resolve_runtime_statement_config",
     "seed_runtime_driver_features",
 )
 
 PoolT = TypeVar("PoolT")
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class ReadSelectionReceipt:
+    """Mutable receipt capturing which configuration served a read checkout."""
+
+    __slots__ = ("config",)
+
+    def __init__(self) -> None:
+        self.config: Any = None
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class ReadSyncContext:
+    """Compiled sync context wrapper pairing a read checkout with its selection receipt."""
+
+    __slots__ = ("_context", "_selection_receipt")
+
+    def __init__(self, context: "AbstractContextManager[Any]", receipt: ReadSelectionReceipt) -> None:
+        self._context = context
+        self._selection_receipt = receipt
+
+    def __enter__(self) -> Any:
+        return self._context.__enter__()
+
+    def __exit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> Any:
+        return self._context.__exit__(exc_type, exc_val, exc_tb)
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class ReadAsyncContext:
+    """Compiled async context wrapper pairing a read checkout with its selection receipt."""
+
+    __slots__ = ("_context", "_selection_receipt")
+
+    def __init__(self, context: "AbstractAsyncContextManager[Any]", receipt: ReadSelectionReceipt) -> None:
+        self._context = context
+        self._selection_receipt = receipt
+
+    async def __aenter__(self) -> Any:
+        return await self._context.__aenter__()
+
+    async def __aexit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> Any:
+        return await self._context.__aexit__(exc_type, exc_val, exc_tb)
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class PrimaryReadSyncContext:
+    """Compiled sync context manager recording primary config selection on enter."""
+
+    __slots__ = ("_config", "_context", "_receipt")
+
+    def __init__(self, config: Any, context: "AbstractContextManager[Any]", receipt: ReadSelectionReceipt) -> None:
+        self._config = config
+        self._context = context
+        self._receipt = receipt
+
+    def __enter__(self) -> Any:
+        value = self._context.__enter__()
+        self._receipt.config = self._config
+        return value
+
+    def __exit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> Any:
+        return self._context.__exit__(exc_type, exc_val, exc_tb)
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class PrimaryReadAsyncContext:
+    """Compiled async context manager recording primary config selection on enter."""
+
+    __slots__ = ("_config", "_context", "_receipt")
+
+    def __init__(self, config: Any, context: "AbstractAsyncContextManager[Any]", receipt: ReadSelectionReceipt) -> None:
+        self._config = config
+        self._context = context
+        self._receipt = receipt
+
+    async def __aenter__(self) -> Any:
+        value = await self._context.__aenter__()
+        self._receipt.config = self._config
+        return value
+
+    async def __aexit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> Any:
+        return await self._context.__aexit__(exc_type, exc_val, exc_tb)
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class SyncTenantSessionContext:
+    """Compiled sync context manager keeping an explicit tenant bound through session cleanup."""
+
+    __slots__ = ("_args", "_config", "_kwargs", "_scope", "_session_ctx", "_tenant")
+
+    def __init__(
+        self,
+        config: Any,
+        tenant: "str | UUID | TenantContextPayload",
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+    ) -> None:
+        self._config = config
+        self._tenant = tenant
+        self._args = args
+        self._kwargs = kwargs
+        self._scope: TenantScope | None = None
+        self._session_ctx: Any = None
+
+    def __enter__(self) -> Any:
+        if self._config.driver_features.get("tenant_strategy") is None:
+            msg = "provide_session(tenant=...) requires a configured tenant_strategy"
+            raise ImproperConfigurationError(msg)
+        scope = TenantContext.scope(self._tenant)
+        scope.__enter__()
+        self._scope = scope
+        try:
+            session_ctx = self._config.provide_session(*self._args, **self._kwargs)
+            session = session_ctx.__enter__()
+        except BaseException as exc:
+            self._scope = None
+            self._session_ctx = None
+            scope.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        self._session_ctx = session_ctx
+        return session
+
+    def __exit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> Any:
+        session_ctx = self._session_ctx
+        scope = self._scope
+        self._session_ctx = None
+        self._scope = None
+        suppress: Any = False
+        try:
+            if session_ctx is not None:
+                suppress = session_ctx.__exit__(exc_type, exc_val, exc_tb)
+        except BaseException as exit_exc:
+            if scope is not None:
+                scope.__exit__(type(exit_exc), exit_exc, exit_exc.__traceback__)
+            raise
+        if scope is not None:
+            if suppress:
+                scope.__exit__(None, None, None)
+            else:
+                scope.__exit__(exc_type, exc_val, exc_tb)
+        return suppress
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class AsyncTenantSessionContext:
+    """Compiled async context manager keeping an explicit tenant bound through session cleanup."""
+
+    __slots__ = ("_args", "_config", "_kwargs", "_scope", "_session_ctx", "_tenant")
+
+    def __init__(
+        self,
+        config: Any,
+        tenant: "str | UUID | TenantContextPayload",
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+    ) -> None:
+        self._config = config
+        self._tenant = tenant
+        self._args = args
+        self._kwargs = kwargs
+        self._scope: TenantScope | None = None
+        self._session_ctx: Any = None
+
+    async def __aenter__(self) -> Any:
+        if self._config.driver_features.get("tenant_strategy") is None:
+            msg = "provide_session(tenant=...) requires a configured tenant_strategy"
+            raise ImproperConfigurationError(msg)
+        scope = TenantContext.scope(self._tenant)
+        scope.__enter__()
+        self._scope = scope
+        try:
+            session_ctx = self._config.provide_session(*self._args, **self._kwargs)
+            session = await session_ctx.__aenter__()
+        except BaseException as exc:
+            self._scope = None
+            self._session_ctx = None
+            scope.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        self._session_ctx = session_ctx
+        return session
+
+    async def __aexit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> Any:
+        session_ctx = self._session_ctx
+        scope = self._scope
+        self._session_ctx = None
+        self._scope = None
+        suppress: Any = False
+        try:
+            if session_ctx is not None:
+                suppress = await session_ctx.__aexit__(exc_type, exc_val, exc_tb)
+        except BaseException as exit_exc:
+            if scope is not None:
+                scope.__exit__(type(exit_exc), exit_exc, exit_exc.__traceback__)
+            raise
+        if scope is not None:
+            if suppress:
+                scope.__exit__(None, None, None)
+            else:
+                scope.__exit__(exc_type, exc_val, exc_tb)
+        return suppress
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class DriverFeatureHookWrapper:
+    """Compiled wrapper adapting driver_features lifecycle callbacks."""
+
+    __slots__ = ("_callback", "_context_key", "_expects_argument")
+
+    def __init__(self, callback: "Callable[..., Any]", context_key: "str | None", expects_argument: bool) -> None:
+        self._callback = callback
+        self._context_key = context_key
+        self._expects_argument = expects_argument
+
+    def __call__(self, context: "dict[str, Any]") -> None:
+        if not self._expects_argument:
+            self._callback()
+            return
+        if self._context_key is None:
+            self._callback(context)
+            return
+        self._callback(context.get(self._context_key))
 
 
 def build_default_statement_config(default_dialect: str) -> StatementConfig:
@@ -204,3 +466,35 @@ async def close_async_pool(
         result = emit_pool_destroy_async(connection_instance)
         if inspect.isawaitable(result):
             await result
+
+
+def get_reusable_primary_session(primary: Any, *, session: bool, kwargs: "Mapping[str, Any]") -> Any:
+    """Return an active reusable primary session when the read call can share it."""
+    if (
+        not session
+        or kwargs.get("read_only_session")
+        or kwargs.get("follower_reads")
+        or primary.driver_features.get("read_only_session")
+        or primary.driver_features.get("enable_follower_reads")
+    ):
+        return None
+    return RoutingContext._current_reusable_primary_session(primary)
+
+
+def resolve_replica_group(
+    bind_key: "str | None", replica_groups: "Mapping[str, Any]", replica_group: "str | None"
+) -> "tuple[Any | None, RoutingEntry | None]":
+    """Resolve the active replica group and routing entry for a read checkout."""
+    entry = RoutingContext.get_entry(bind_key)
+    if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
+        return None, entry
+    effective_group = replica_group if replica_group is not None else entry.replica_group if entry is not None else None
+    if not replica_groups and effective_group is None:
+        return None, entry
+    group_key = effective_group if effective_group is not None else "default"
+    if group_key in replica_groups:
+        return replica_groups[group_key], entry
+    if effective_group is None and (entry is None or entry.mode != "replica"):
+        return None, entry
+    msg = f"Unknown replica group {group_key!r}; available groups: {sorted(replica_groups)}"
+    raise RoutingContextError(msg)

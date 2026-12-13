@@ -605,3 +605,103 @@ def test_or_where_followed_by_where_preserves_parenthesized_precedence() -> None
     stmt = query.build()
     rendered = " ".join(stmt.sql.split()).replace('"', "").replace("( ", "(").replace(" )", ")")
     assert rendered.endswith("WHERE (a = :a OR b = :b) AND c = :c")
+
+
+@pytest.mark.parametrize(
+    ("method_name", "expected_sql_fragment"),
+    [
+        pytest.param("where_eq", '"users"."deleted_at" IS NULL', id="where-eq-none"),
+        pytest.param("where_neq", 'NOT "users"."deleted_at" IS NULL', id="where-neq-none"),
+    ],
+)
+def test_lazy_where_equality_with_none_emits_null_predicate_without_parameters(
+    method_name: str, expected_sql_fragment: str
+) -> None:
+    """where_eq(col, None) and where_neq(col, None) stay lazy and bind zero parameters."""
+    builder = sql.select("id").from_("users")
+    getattr(builder, method_name)("deleted_at", None)
+
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+    assert builder.parameters == {}
+
+    built = builder.build(dialect="postgres")
+    assert (
+        " ".join(built.sql.split())
+        == f'SELECT "users"."id" AS "id" FROM "users" AS "users" WHERE {expected_sql_fragment}'
+    )
+    assert built.parameters == {}
+
+
+@pytest.mark.parametrize(
+    ("pattern", "escape", "expected_lazy", "expected_escape_sql"),
+    [
+        pytest.param("foo%", None, True, None, id="no-escape-lazy"),
+        pytest.param("foo%", "/", False, "ESCAPE '/'", id="slash-escape-materialized"),
+        pytest.param("a%_", "\\", False, "ESCAPE '\\'", id="backslash-escape-materialized"),
+    ],
+)
+def test_where_like_lazy_without_escape_and_renders_escape_when_supplied(
+    pattern: str, escape: str | None, expected_lazy: bool, expected_escape_sql: str | None
+) -> None:
+    """where_like stays lazy only when escape is None and renders ESCAPE faithfully when provided."""
+    builder = sql.select("id").from_("users").where_like("name", pattern, escape=escape)
+
+    if expected_lazy:
+        assert builder._raw_expr is None
+        assert builder._shape_valid is True
+    else:
+        assert builder._raw_expr is not None
+        assert builder._shape_valid is False
+        assert builder._shape_ops is None
+
+    built = builder.build(dialect="postgres")
+    normalized = " ".join(built.sql.split())
+    assert '"users"."name" LIKE %(name)s' in normalized
+    assert built.parameters == {"name": pattern}
+    if expected_escape_sql is not None:
+        assert expected_escape_sql in normalized
+    else:
+        assert "ESCAPE" not in normalized
+
+
+@pytest.mark.parametrize(
+    ("method_name", "args", "expected_fragment", "expected_params"),
+    [
+        pytest.param("where_eq", ("status", "active"), '"users"."status" = %(status)s', {"status": "active"}, id="eq"),
+        pytest.param(
+            "where_neq", ("status", "banned"), '"users"."status" <> %(status)s', {"status": "banned"}, id="neq"
+        ),
+        pytest.param("where_lt", ("age", 30), '"users"."age" < %(age)s', {"age": 30}, id="lt"),
+        pytest.param("where_lte", ("age", 30), '"users"."age" <= %(age)s', {"age": 30}, id="lte"),
+        pytest.param("where_gt", ("age", 18), '"users"."age" > %(age)s', {"age": 18}, id="gt"),
+        pytest.param("where_gte", ("age", 18), '"users"."age" >= %(age)s', {"age": 18}, id="gte"),
+        pytest.param("where_like", ("name", "a%"), '"users"."name" LIKE %(name)s', {"name": "a%"}, id="like"),
+        pytest.param("where_is_null", ("deleted_at",), '"users"."deleted_at" IS NULL', {}, id="is-null"),
+        pytest.param("where_is_not_null", ("verified_at",), 'NOT "users"."verified_at" IS NULL', {}, id="is-not-null"),
+    ],
+)
+def test_lazy_where_operators_record_shape_ops_and_match_materialized_sql(
+    method_name: str, args: tuple[object, ...], expected_fragment: str, expected_params: dict[str, object]
+) -> None:
+    """Eligible simple where_* calls stay lazy with _raw_expr is None and materialize identical SQL."""
+    lazy_builder = sql.select("id").from_("users")
+    getattr(lazy_builder, method_name)(*args)
+    assert lazy_builder._raw_expr is None
+    assert lazy_builder._shape_valid is True
+
+    lazy_built = lazy_builder.build(dialect="postgres")
+    assert lazy_builder._raw_expr is None
+    assert (
+        " ".join(lazy_built.sql.split())
+        == f'SELECT "users"."id" AS "id" FROM "users" AS "users" WHERE {expected_fragment}'
+    )
+    assert lazy_built.parameters == expected_params
+
+    eager_builder = sql.select("id").from_("users")
+    eager_builder.get_expression()
+    getattr(eager_builder, method_name)(*args)
+    assert eager_builder._shape_valid is False
+    eager_built = eager_builder.build(dialect="postgres")
+    assert lazy_built.sql == eager_built.sql
+    assert lazy_built.parameters == eager_built.parameters

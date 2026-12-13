@@ -1,6 +1,10 @@
 """Unit tests for execute_script behavior in driver base classes."""
 
+import asyncio
 import inspect
+import sqlite3
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
@@ -16,7 +20,8 @@ from sqlspec.adapters.sqlite.core import default_statement_config
 from sqlspec.config import LifecycleConfig
 from sqlspec.core import SQL
 from sqlspec.driver import SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError
+from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyncExceptionHandler
+from sqlspec.exceptions import IntegrityError, SQLSpecError
 from sqlspec.observability import (
     ObservabilityConfig,
     ObservabilityRuntime,
@@ -24,7 +29,7 @@ from sqlspec.observability import (
     SamplingConfig,
     StatementEvent,
 )
-from tests.conftest import requires_interpreted
+from tests.conftest import requires_interpreted, requires_patchable_internals
 
 
 def test_as_script_embeds_parameters_statically() -> None:
@@ -478,3 +483,413 @@ def test_script_dml_events_carry_bound_parameters(tmp_path: Path) -> None:
     assert len(insert_events) == 1
     assert "needle" not in insert_events[0].sql
     assert insert_events[0].parameters == {"v": "needle"}
+
+
+@asynccontextmanager
+async def _open_driver_session(
+    mode: str, database: str, *, observability_config: ObservabilityConfig | None = None
+) -> "AsyncGenerator[Any, None]":
+    if mode == "sync":
+        config = SqliteConfig(connection_config={"database": database}, observability_config=observability_config)
+        try:
+            with config.provide_session() as session:
+                yield session
+        finally:
+            config.close_pool()
+    else:
+        async_config = AiosqliteConfig(
+            connection_config={"database": database}, observability_config=observability_config
+        )
+        try:
+            async with async_config.provide_session() as session:
+                yield session
+        finally:
+            await async_config.close_pool()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
+async def test_script_bound_and_unbound_emit_ordinals_and_counts(tmp_path: Path, mode: str, bound: bool) -> None:
+    """Bound and unbound multi-statement scripts execute through the unified helper and emit ordinals."""
+    events: list[StatementEvent] = []
+    db_path = str(tmp_path / f"script_unified_{mode}_{bound}.sqlite")
+    obs = ObservabilityConfig(statement_observers=(events.append,))
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        await _run(session.execute("CREATE TABLE items (name TEXT)"))
+        events.clear()
+        if bound:
+            result = await _run(
+                session.execute_script(
+                    "INSERT INTO items (name) VALUES (:a); "
+                    "INSERT INTO items (name) VALUES (:b); "
+                    "UPDATE items SET name = :c WHERE name = :a",
+                    a="alpha",
+                    b="beta",
+                    c="gamma",
+                )
+            )
+        else:
+            result = await _run(
+                session.execute_script(
+                    "INSERT INTO items (name) VALUES ('alpha'); "
+                    "INSERT INTO items (name) VALUES ('beta'); "
+                    "UPDATE items SET name = 'gamma' WHERE name = 'alpha'"
+                )
+            )
+        rows = await _rows(session, "SELECT name FROM items ORDER BY rowid")
+
+    assert result.total_statements == 3
+    assert result.successful_statements == 3
+    assert rows == [{"name": "gamma"}, {"name": "beta"}]
+    sub_events = [event for event in events if event.script_ordinal is not None]
+    assert [(event.script_ordinal, event.script_statement_count) for event in sub_events] == [(0, 3), (1, 3), (2, 3)]
+    if bound:
+        assert sub_events[0].parameters == {"a": "alpha"}
+        assert "alpha" not in sub_events[0].sql
+        assert sub_events[1].parameters == {"b": "beta"}
+        assert sub_events[2].parameters == {"c": "gamma", "a": "alpha"}
+    else:
+        assert all(not event.parameters for event in sub_events)
+        assert "alpha" in sub_events[0].sql
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+async def test_driver_happy_path_skips_exception_handler_allocation(
+    tmp_path: Path, mode: str, observed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Happy-path uncached and cached execution avoids handle_database_exceptions allocation."""
+    events: list[StatementEvent] = []
+    obs = ObservabilityConfig(statement_observers=(events.append,)) if observed else None
+    db_path = str(tmp_path / f"zero_alloc_happy_{mode}_{observed}.sqlite")
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        handler_calls = 0
+        driver_cls = type(session)
+        original_handler = driver_cls.handle_database_exceptions
+
+        def counting_handler(self: Any) -> Any:
+            nonlocal handler_calls
+            handler_calls += 1
+            return original_handler(self)
+
+        monkeypatch.setattr(driver_cls, "handle_database_exceptions", counting_handler)
+        first = await _run(session.execute("SELECT 1"))
+        second = await _run(session.execute("SELECT 1"))
+        third = await _run(session.execute("SELECT ?", (42,)))
+        fourth = await _run(session.execute("SELECT ?", (43,)))
+        fifth = await _run(session.execute("SELECT :v", v=99))
+        sixth = await _run(session.execute("SELECT :v", v=100))
+
+    assert first.scalar() == 1
+    assert second.scalar() == 1
+    assert third.scalar() == 42
+    assert fourth.scalar() == 43
+    assert fifth.scalar() == 99
+    assert sixth.scalar() == 100
+    assert handler_calls == 0
+    if observed:
+        assert len(events) == 6
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+async def test_driver_failure_maps_dbapi_exception_and_chains_cause(
+    tmp_path: Path, mode: str, observed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failing queries allocate the exception handler on demand and chain the DBAPI cause."""
+    events: list[StatementEvent] = []
+    obs = ObservabilityConfig(statement_observers=(events.append,)) if observed else None
+    db_path = str(tmp_path / f"err_map_{mode}_{observed}.sqlite")
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        await _run(session.execute("CREATE TABLE uniq_items (id INT PRIMARY KEY)"))
+        await _run(session.execute("INSERT INTO uniq_items (id) VALUES (:id)", id=1))
+        handler_calls = 0
+        driver_cls = type(session)
+        original_handler = driver_cls.handle_database_exceptions
+
+        def counting_handler(self: Any) -> Any:
+            nonlocal handler_calls
+            handler_calls += 1
+            return original_handler(self)
+
+        monkeypatch.setattr(driver_cls, "handle_database_exceptions", counting_handler)
+        with pytest.raises(SQLSpecError) as missing_exc:
+            await _run(session.execute("SELECT * FROM missing_table_for_handler_test"))
+        assert isinstance(missing_exc.value.__cause__, sqlite3.OperationalError)
+        assert handler_calls == 1
+
+        with pytest.raises(IntegrityError) as dup_exc:
+            await _run(session.execute("INSERT INTO uniq_items (id) VALUES (:id)", id=1))
+        assert isinstance(dup_exc.value.__cause__, sqlite3.IntegrityError)
+        assert handler_calls == 2
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_cache_hit_zero_alloc_and_error_mapping(
+    tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base _execute_cache_hit skips handler allocation on success and maps errors on failure."""
+    if mode == "sync":
+        config = DuckDBConfig(connection_config={"database": ":memory:"})
+        try:
+            with config.provide_session() as session:
+                session._cache_hit_executor = None
+                session.execute("CREATE TABLE uniq_cache_items (id INT PRIMARY KEY)")
+                session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
+                handler_calls = 0
+                driver_cls = type(session)
+                original_handler = driver_cls.handle_database_exceptions
+
+                def counting_sync_handler(self: Any) -> Any:
+                    nonlocal handler_calls
+                    handler_calls += 1
+                    return original_handler(self)
+
+                monkeypatch.setattr(driver_cls, "handle_database_exceptions", counting_sync_handler)
+                session.execute("INSERT INTO uniq_cache_items VALUES (?)", (2,))
+                assert handler_calls == 0
+
+                with pytest.raises(IntegrityError):
+                    session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
+                assert handler_calls == 1
+        finally:
+            config.close_pool()
+    else:
+        db_path = str(tmp_path / "cache_hit_async.sqlite")
+        async_config = AiosqliteConfig(connection_config={"database": db_path})
+        try:
+            async with async_config.provide_session() as session:
+                session._cache_hit_executor = None
+                await session.execute("CREATE TABLE uniq_cache_items (id INT PRIMARY KEY)")
+                await session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
+                handler_calls = 0
+                driver_cls = type(session)
+                original_handler = driver_cls.handle_database_exceptions
+
+                def counting_async_handler(self: Any) -> Any:
+                    nonlocal handler_calls
+                    handler_calls += 1
+                    return original_handler(self)
+
+                monkeypatch.setattr(driver_cls, "handle_database_exceptions", counting_async_handler)
+                await session.execute("INSERT INTO uniq_cache_items VALUES (?)", (2,))
+                assert handler_calls == 0
+
+                with pytest.raises(IntegrityError) as dup_exc:
+                    await session.execute("INSERT INTO uniq_cache_items VALUES (?)", (1,))
+                assert isinstance(dup_exc.value.__cause__, sqlite3.IntegrityError)
+                assert handler_calls == 1
+        finally:
+            await async_config.close_pool()
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+async def test_driver_ambient_exception_isolates_handler_inside_except_block(
+    tmp_path: Path, mode: str, observed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Driver execution inside an active except block routes through the isolated exception runner."""
+    events: list[StatementEvent] = []
+    obs = ObservabilityConfig(statement_observers=(events.append,)) if observed else None
+    db_path = str(tmp_path / f"ambient_{mode}_{observed}.sqlite")
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        isolated_calls = 0
+        driver_cls = type(session)
+        original_runner = driver_cls._run_with_exception_handler
+
+        def tracking_runner(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal isolated_calls
+            isolated_calls += 1
+            return original_runner(self, *args, **kwargs)
+
+        monkeypatch.setattr(driver_cls, "_run_with_exception_handler", tracking_runner)
+
+        try:
+            msg = "ambient caller failure"
+            raise RuntimeError(msg)
+        except RuntimeError:
+            ok_result = await _run(session.execute("SELECT 7"))
+            assert ok_result.scalar() == 7
+            assert isolated_calls >= 1
+            with pytest.raises(SQLSpecError) as mapped_exc:
+                await _run(session.execute("SELECT * FROM missing_ambient_table"))
+            assert isinstance(mapped_exc.value.__cause__, sqlite3.OperationalError)
+            assert isolated_calls >= 2
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+@pytest.mark.parametrize("error_kind", ["sqlspec", "unmapped", "cancelled", "keyboard_interrupt"])
+async def test_driver_passthrough_for_sqlspec_unmapped_and_base_exceptions(
+    tmp_path: Path, mode: str, observed: bool, error_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLSpecError, unmapped exceptions, CancelledError, and KeyboardInterrupt propagate unchanged."""
+    events: list[StatementEvent] = []
+    obs = ObservabilityConfig(statement_observers=(events.append,)) if observed else None
+    db_path = str(tmp_path / f"passthrough_{mode}_{observed}_{error_kind}.sqlite")
+    original_cause = RuntimeError("inner cause")
+    expected_error: BaseException
+    if error_kind == "sqlspec":
+        expected_error = SQLSpecError("already mapped")
+        expected_error.__cause__ = original_cause
+    elif error_kind == "unmapped":
+        expected_error = ValueError("unmapped driver error")
+    elif error_kind == "cancelled":
+        expected_error = asyncio.CancelledError("cancelled")
+    else:
+        expected_error = KeyboardInterrupt("interrupted")
+
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        driver_cls = type(session)
+        if mode == "sync":
+
+            def failing_sync(self: Any, cursor: Any, statement: SQL) -> Any:
+                raise expected_error
+
+            monkeypatch.setattr(driver_cls, "dispatch_execute", failing_sync)
+        else:
+
+            async def failing_async(self: Any, cursor: Any, statement: SQL) -> Any:
+                raise expected_error
+
+            monkeypatch.setattr(driver_cls, "dispatch_execute", failing_async)
+
+        with pytest.raises(type(expected_error)) as exc_info:
+            await _run(session.execute("SELECT 1"))
+
+    assert exc_info.value is expected_error
+    if error_kind == "sqlspec":
+        assert exc_info.value.__cause__ is original_cause
+
+
+class _SuppressWithoutPendingSyncHandler(BaseSyncExceptionHandler):
+    def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: BaseException) -> bool:
+        return True
+
+
+class _SuppressWithoutPendingAsyncHandler(BaseAsyncExceptionHandler):
+    def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: BaseException) -> bool:
+        return True
+
+
+class _SelfCycleSyncHandler(BaseSyncExceptionHandler):
+    def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: BaseException) -> bool:
+        if isinstance(exc_val, Exception):
+            self.pending_exception = exc_val
+        return False
+
+
+class _SelfCycleAsyncHandler(BaseAsyncExceptionHandler):
+    def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: BaseException) -> bool:
+        if isinstance(exc_val, Exception):
+            self.pending_exception = exc_val
+        return False
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+@pytest.mark.parametrize("handler_kind", ["suppress_empty", "self_cycle"])
+async def test_driver_custom_handler_edge_cases_never_return_or_self_cycle(
+    tmp_path: Path, mode: str, observed: bool, handler_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custom handlers that suppress without pending_exception or return self still raise safely."""
+    events: list[StatementEvent] = []
+    obs = ObservabilityConfig(statement_observers=(events.append,)) if observed else None
+    db_path = str(tmp_path / f"custom_handler_{mode}_{observed}_{handler_kind}.sqlite")
+    injected = RuntimeError("custom handler failure")
+
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        driver_cls = type(session)
+        if mode == "sync":
+            handler_cls: type[Any] = (
+                _SuppressWithoutPendingSyncHandler if handler_kind == "suppress_empty" else _SelfCycleSyncHandler
+            )
+
+            def failing_sync(self: Any, cursor: Any, statement: SQL) -> Any:
+                raise injected
+
+            monkeypatch.setattr(driver_cls, "dispatch_execute", failing_sync)
+        else:
+            handler_cls = (
+                _SuppressWithoutPendingAsyncHandler if handler_kind == "suppress_empty" else _SelfCycleAsyncHandler
+            )
+
+            async def failing_async(self: Any, cursor: Any, statement: SQL) -> Any:
+                raise injected
+
+            monkeypatch.setattr(driver_cls, "dispatch_execute", failing_async)
+
+        monkeypatch.setattr(driver_cls, "handle_database_exceptions", lambda self: handler_cls())
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await _run(session.execute("SELECT 1"))
+
+    assert exc_info.value is injected
+    assert exc_info.value.__cause__ is not injected
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("with_lifecycle", [False, True], ids=["no_lifecycle", "with_lifecycle"])
+async def test_observability_guards_lifecycle_context_and_preserves_error_metrics(
+    tmp_path: Path, mode: str, with_lifecycle: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Observability skips lifecycle hooks when disabled while preserving error metric increments."""
+    events: list[StatementEvent] = []
+    starts: list[dict[str, Any]] = []
+    completes: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    lifecycle_config = (
+        LifecycleConfig(on_query_start=[starts.append], on_query_complete=[completes.append], on_error=[errors.append])
+        if with_lifecycle
+        else None
+    )
+    obs = ObservabilityConfig(statement_observers=(events.append,), lifecycle=lifecycle_config)
+    db_path = str(tmp_path / f"obs_lifecycle_{mode}_{with_lifecycle}.sqlite")
+    start_emit_calls = 0
+    complete_emit_calls = 0
+
+    start_attr = "emit_query_start_sync" if mode == "sync" else "emit_query_start_async"
+    complete_attr = "emit_query_complete_sync" if mode == "sync" else "emit_query_complete_async"
+    orig_start = getattr(ObservabilityRuntime, start_attr)
+    orig_complete = getattr(ObservabilityRuntime, complete_attr)
+
+    def spy_start(self: ObservabilityRuntime, **kwargs: Any) -> Any:
+        nonlocal start_emit_calls
+        start_emit_calls += 1
+        return orig_start(self, **kwargs)
+
+    def spy_complete(self: ObservabilityRuntime, **kwargs: Any) -> Any:
+        nonlocal complete_emit_calls
+        complete_emit_calls += 1
+        return orig_complete(self, **kwargs)
+
+    monkeypatch.setattr(ObservabilityRuntime, start_attr, spy_start)
+    monkeypatch.setattr(ObservabilityRuntime, complete_attr, spy_complete)
+
+    async with _open_driver_session(mode, db_path, observability_config=obs) as session:
+        await _run(session.execute("SELECT 1"))
+        with pytest.raises(SQLSpecError):
+            await _run(session.execute("SELECT * FROM missing_obs_lifecycle_table"))
+        runtime = session._observability
+        assert runtime is not None
+        metrics = runtime.metrics_snapshot()
+
+    assert len(events) == 2
+    assert any(key.endswith(".errors") and value == 1.0 for key, value in metrics.items())
+    if with_lifecycle:
+        assert start_emit_calls == 2
+        assert complete_emit_calls == 1
+        assert len(starts) == 2
+        assert len(completes) == 1
+        assert "rows_affected" in completes[0]
+        assert len(errors) == 1
+    else:
+        assert start_emit_calls == 0
+        assert complete_emit_calls == 0

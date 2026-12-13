@@ -9,7 +9,7 @@ from sqlglot import exp
 
 from sqlspec import sql
 from sqlspec.builder import Column
-from sqlspec.core import SQL, StatementConfig
+from sqlspec.core import SQL, CacheConfig, NamespacedCache, StatementConfig
 from sqlspec.exceptions import SQLBuilderError
 
 
@@ -443,3 +443,47 @@ def test_raw_sql_compile_keeps_tsql_output_as_written() -> None:
 def test_raw_sql_builder_renders_tsql_output(raw: str, source_dialect: str, expected: str) -> None:
     builder = SQL(raw, statement_config=StatementConfig(dialect=source_dialect)).builder()
     assert builder.build(dialect="tsql").sql == expected
+
+
+@pytest.mark.parametrize(
+    ("first_dialect", "second_dialect", "first_marker", "second_marker"),
+    [
+        pytest.param("postgres", "mysql", '"products"', "`products`", id="postgres-vs-mysql"),
+        pytest.param("oracle", "postgres", "FROM products", 'FROM "products"', id="oracle-vs-postgres"),
+    ],
+)
+def test_build_dialect_override_produces_distinct_cache_keys_and_sql(
+    monkeypatch: pytest.MonkeyPatch, first_dialect: str, second_dialect: str, first_marker: str, second_marker: str
+) -> None:
+    cache = NamespacedCache(CacheConfig(sql_cache_size=32), ttl_seconds=None)
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+    query = sql.select("id", "name").from_("products").where_eq("id", 1)
+
+    assert query._cache_key(dialect_override=first_dialect) != query._cache_key(dialect_override=second_dialect)
+    first_result = query.build(dialect=first_dialect)
+    second_result = query.build(dialect=second_dialect)
+    first_cached = query.build(dialect=first_dialect)
+    second_cached = query.build(dialect=second_dialect)
+
+    assert first_marker in first_result.sql
+    assert second_marker in second_result.sql
+    assert first_result.sql != second_result.sql
+    assert first_cached == first_result
+    assert second_cached == second_result
+    assert first_result.dialect == first_dialect
+    assert second_result.dialect == second_dialect
+    stats = cache._caches["builder"].get_stats()
+    assert (stats.misses, stats.hits) == (2, 2)
+
+
+def test_build_cache_isolates_mysql_and_mariadb_shared_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = NamespacedCache(CacheConfig(sql_cache_size=32), ttl_seconds=None)
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+    query = sql.select("id").from_("job").for_share(skip_locked=True)
+
+    mysql_result = query.build(dialect="mysql")
+    mariadb_result = query.build(dialect="mariadb")
+
+    assert "FOR SHARE SKIP LOCKED" in mysql_result.sql
+    assert "LOCK IN SHARE MODE SKIP LOCKED" in mariadb_result.sql
+    assert mysql_result.sql != mariadb_result.sql

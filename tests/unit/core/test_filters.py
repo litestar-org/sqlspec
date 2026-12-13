@@ -9,6 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, assert_type, cast
+from unittest.mock import patch
 
 import duckdb
 import pytest
@@ -25,6 +26,7 @@ from sqlspec.core import (
     BeforeAfterFilter,
     BooleanFilter,
     ChoicesFilter,
+    CursorFilter,
     CursorPagination,
     InCollectionFilter,
     LimitOffsetFilter,
@@ -50,6 +52,7 @@ from sqlspec.core.parameters import TypedParameter
 from sqlspec.driver import AsyncDriverAdapterBase, CommonDriverAttributesMixin, SyncDriverAdapterBase
 from sqlspec.exceptions import NotFoundError
 from sqlspec.service import SQLSpecAsyncService, SQLSpecSyncService
+from tests.conftest import requires_interpreted
 
 if TYPE_CHECKING:
     from sqlspec.builder import QueryBuilder
@@ -1709,3 +1712,69 @@ def test_search_filter_cache_key_distinguishes_escape_wildcards() -> None:
     f1 = SearchFilter("v", "100%", escape_wildcards=False)
     f2 = SearchFilter("v", "100%", escape_wildcards=True)
     assert f1.get_cache_key() != f2.get_cache_key()
+
+
+def _make_cursor_filter_with_token() -> CursorFilter:
+    seed = CursorFilter(keys=[("created_at", "desc"), ("id", "asc")], limit=15, secret="test-token-placeholder")
+    token = seed.encode({"created_at": "2026-01-15", "id": 100}, backward=False)
+    return CursorFilter(
+        keys=[("created_at", "desc"), ("id", "asc")], limit=15, cursor=token, secret="test-token-placeholder"
+    )
+
+
+@pytest.mark.parametrize(
+    ("filter_obj", "expected_named_count", "expected_compiled_count", "expected_sql_fragment"),
+    [
+        pytest.param(InCollectionFilter("id", list(range(100))), 100, 100, "IN (", id="in-collection-100"),
+        pytest.param(
+            BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+            2,
+            2,
+            "created_at <",
+            id="before-after-both-bounds",
+        ),
+        pytest.param(LimitOffsetFilter(25, 50), 2, 2, "LIMIT", id="limit-offset"),
+        pytest.param(_make_cursor_filter_with_token(), 3, 4, "ORDER BY", id="cursor-with-token"),
+        pytest.param(SearchFilter("name", "alice"), 1, 1, "LIKE", id="search-single"),
+        pytest.param(SearchFilter({"first_name", "last_name"}, "alice"), 1, 2, "LIKE", id="search-multi-field"),
+        pytest.param(BooleanFilter("is_active", True), 1, 1, "is_active =", id="boolean"),
+    ],
+)
+def test_filters_bind_expected_sql_and_parameters_single_pass(
+    filter_obj: StatementFilter, expected_named_count: int, expected_compiled_count: int, expected_sql_fragment: str
+) -> None:
+    """Collection, range, pagination, cursor, search, and boolean filters produce exact SQL and bound params."""
+    base = SQL("SELECT id, created_at, name, first_name, last_name, is_active FROM users")
+    result = filter_obj.append_to_statement(base)
+    assert len(result.named_parameters) == expected_named_count
+    compiled_sql, compiled_params = result.compile()
+    assert expected_sql_fragment.upper() in compiled_sql.upper()
+    assert len(compiled_params) == expected_compiled_count
+    if isinstance(filter_obj, InCollectionFilter):
+        assert list(result.named_parameters.values()) == list(range(100))
+
+
+@requires_interpreted
+@pytest.mark.parametrize(
+    "filter_obj",
+    [
+        pytest.param(InCollectionFilter("id", list(range(100))), id="in-collection-100"),
+        pytest.param(
+            BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+            id="before-after-both-bounds",
+        ),
+        pytest.param(LimitOffsetFilter(25, 50), id="limit-offset"),
+        pytest.param(_make_cursor_filter_with_token(), id="cursor-with-token"),
+        pytest.param(SearchFilter("name", "alice"), id="search-single"),
+        pytest.param(SearchFilter({"first_name", "last_name"}, "alice"), id="search-multi-field"),
+        pytest.param(BooleanFilter("is_active", True), id="boolean"),
+        pytest.param(OrderByFilter("created_at", "desc"), id="order-by"),
+    ],
+)
+def test_filters_allocate_single_sql_copy(filter_obj: StatementFilter) -> None:
+    """Each filter applies expression and parameters in exactly one SQL._copy_base call."""
+    base = SQL("SELECT id, created_at, name, first_name, last_name, is_active FROM users")
+    with patch.object(SQL, "_copy_base", autospec=True, side_effect=SQL._copy_base) as copy_spy:
+        result = filter_obj.append_to_statement(base)
+    assert result is not base
+    assert copy_spy.call_count == 1

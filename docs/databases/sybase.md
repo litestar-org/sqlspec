@@ -134,6 +134,7 @@ Pass `SybaseDriverFeatures` keys inside `driver_features={...}` on `SybaseConfig
 | `on_connection_create` | `Callable[[SybaseConnection], None]` | - | Callback invoked immediately when a new connection is established. |
 | `enable_events` | `bool` | - | Enable database event listening. |
 | `events_backend` | `Literal['poll_queue']` | - | Backend mechanism used for dispatching events. |
+| `enable_lowercase_column_names` | `bool` | `False` | Normalize all-uppercase ASCII column names to lowercase (defaults to `False`). |
 <!-- GENERATED:END config-table:sqlspec.adapters.sybase.config.SybaseDriverFeatures -->
 
 ## Type Mappings & Dialect Notes

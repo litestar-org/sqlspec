@@ -1,7 +1,7 @@
 """Optional OpenTelemetry span helpers."""
 
 from importlib import import_module
-from typing import Any
+from typing import Any, final
 
 from sqlspec.exceptions import MissingDependencyError
 from sqlspec.observability._common import redact_sql_literals, resolve_db_system, resolve_effective_db_system
@@ -16,12 +16,14 @@ __all__ = ("SpanManager", "resolve_db_system")
 logger = get_logger("sqlspec.observability.spans")
 
 
+@final
 class SpanManager:
     """Lazy OpenTelemetry span manager with graceful degradation."""
 
     __slots__ = (
         "_context_api",
         "_enabled",
+        "_is_enabled",
         "_provider_factory",
         "_resource_attributes",
         "_span_db_systems",
@@ -36,6 +38,7 @@ class SpanManager:
     def __init__(self, telemetry: TelemetryConfig | None = None) -> None:
         telemetry = telemetry or TelemetryConfig()
         self._enabled = bool(telemetry.enable_spans)
+        self._is_enabled: bool = False
         self._provider_factory = telemetry.provider_factory
         self._resource_attributes = dict(telemetry.resource_attributes or {})
         self._context_api: Any | None = None
@@ -53,7 +56,7 @@ class SpanManager:
     def is_enabled(self) -> bool:
         """Return True once OpenTelemetry spans are available."""
 
-        return bool(self._enabled and self._tracer)
+        return self._is_enabled
 
     def start_query_span(
         self,
@@ -70,7 +73,7 @@ class SpanManager:
     ) -> Any:
         """Start a query span with SQLSpec semantic attributes."""
 
-        if not self._enabled:
+        if not self._is_enabled:
             return None
         resolved_db_system = resolve_effective_db_system(adapter, driver, db_system)
         attributes: dict[str, Any] = {
@@ -94,7 +97,7 @@ class SpanManager:
     def start_span(self, name: str, attributes: dict[str, Any] | None = None) -> Any:
         """Start a generic span when instrumentation needs a custom name."""
 
-        if not self._enabled:
+        if not self._is_enabled:
             return None
         merged = dict(self._resource_attributes)
         if attributes:
@@ -116,7 +119,7 @@ class SpanManager:
         try:
             if error and self._status_cls and self._status_code_cls:
                 sanitized_message = redact_sql_literals(str(error), dialect=db_system)
-                sanitized_error, err_type_name = _sanitize_span_error(error, sanitized_message)
+                sanitized_error, err_type_name = self._sanitize_span_error(error, sanitized_message)
                 try:
                     span.record_exception(sanitized_error, attributes={"exception.type": err_type_name})
                 except TypeError:
@@ -164,6 +167,7 @@ class SpanManager:
             logger.debug("OpenTelemetry dependency missing - disabling spans")
             self._enabled = False
             self._tracer = None
+            self._is_enabled = False
             return
 
         try:
@@ -173,6 +177,7 @@ class SpanManager:
             logger.debug("OpenTelemetry import failed - disabling spans")
             self._enabled = False
             self._tracer = None
+            self._is_enabled = False
             return
 
         try:
@@ -198,15 +203,18 @@ class SpanManager:
         self._status_cls = status_cls
         self._status_code_cls = status_code_cls
         self._span_kind = span_kind_cls.CLIENT
+        self._is_enabled = bool(self._enabled and self._tracer)
 
-
-def _sanitize_span_error(error: Exception, message: str) -> tuple[Exception, str]:
-    """Return a cause-free exception holding only redacted message text and its original type name."""
-    err_type = type(error)
-    type_name = (
-        err_type.__qualname__ if err_type.__module__ == "builtins" else f"{err_type.__module__}.{err_type.__qualname__}"
-    )
-    sanitized = Exception(message).with_traceback(error.__traceback__)
-    sanitized.__cause__ = None
-    sanitized.__suppress_context__ = True
-    return sanitized, type_name
+    @staticmethod
+    def _sanitize_span_error(error: Exception, message: str) -> tuple[Exception, str]:
+        """Return a cause-free exception holding only redacted message text and its original type name."""
+        err_type = type(error)
+        type_name = (
+            err_type.__qualname__
+            if err_type.__module__ == "builtins"
+            else f"{err_type.__module__}.{err_type.__qualname__}"
+        )
+        sanitized = Exception(message).with_traceback(error.__traceback__)
+        sanitized.__cause__ = None
+        sanitized.__suppress_context__ = True
+        return sanitized, type_name

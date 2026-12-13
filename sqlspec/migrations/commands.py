@@ -1684,14 +1684,12 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             if len(raw) > _MAX_DATA_FILE_BYTES:
                 msg = f"Compressed data file '{data_path}' exceeds maximum allowed size ({_MAX_DATA_FILE_BYTES} bytes)"
                 raise MigrationError(msg)
-            content = raw.decode("utf-8")
         else:
             if data_path.stat().st_size > _MAX_DATA_FILE_BYTES:
                 msg = f"Data file '{data_path}' exceeds maximum allowed size ({_MAX_DATA_FILE_BYTES} bytes)"
                 raise MigrationError(msg)
-            content = data_path.read_text(encoding="utf-8")
-        decoded: Any
-        decoded = from_jsonl(content) if suffix in _LINE_DELIMITED_SUFFIXES else from_json(content)
+            raw = data_path.read_bytes()
+        decoded: Any = from_jsonl(raw) if suffix in _LINE_DELIMITED_SUFFIXES else from_json(raw)
         if not isinstance(decoded, list) or not all(isinstance(row, dict) for row in decoded):
             msg = f"Data file '{data_path}' must contain a list of JSON objects"
             raise MigrationError(msg)

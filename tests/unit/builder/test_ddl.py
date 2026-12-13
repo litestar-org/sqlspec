@@ -5,7 +5,7 @@ import sqlglot
 from sqlglot import exp
 
 from sqlspec import sql
-from sqlspec.builder import ColumnDefinition, CreateIndex, CreateSequence, CreateTable, DropSequence
+from sqlspec.builder import AlterTable, ColumnDefinition, CreateIndex, CreateSequence, CreateTable, DropSequence
 from sqlspec.builder._ddl import build_column_expression
 from sqlspec.exceptions import SQLBuilderError
 
@@ -175,3 +175,71 @@ def test_sequence_builders_fluent_api_and_sql_factory() -> None:
 
     with pytest.raises(SQLBuilderError):
         DropSequence("").build()
+
+
+@pytest.mark.parametrize(
+    ("dialect_name", "dtype"),
+    [
+        pytest.param("sqlite", "NUMERIC(12,2)", id="sqlite-numeric-affinity"),
+        pytest.param("sqlite", "INTEGER", id="sqlite-integer"),
+        pytest.param("sqlite", "VARCHAR(255)", id="sqlite-varchar"),
+        pytest.param("tsql", "TIMESTAMP", id="tsql-timestamp"),
+        pytest.param("tsql", "NVARCHAR(100)", id="tsql-nvarchar"),
+        pytest.param("oracle", "RAW(16)", id="oracle-verbatim-raw"),
+        pytest.param("oracle", "VARCHAR2(100)", id="oracle-varchar2"),
+        pytest.param("postgres", "TIMESTAMPTZ", id="postgres-timestamptz"),
+        pytest.param("postgres", "JSONB", id="postgres-jsonb"),
+        pytest.param("postgres", "my_schema.custom_enum", id="postgres-qualified-type"),
+    ],
+)
+def test_create_and_alter_table_column_type_parity_cached_vs_uncached_dialects(dialect_name: str, dtype: str) -> None:
+    """Column type parsing matches identically for string (cached) and Dialect class/instance (uncached)."""
+    dialect_instance = sqlglot.Dialect.get_or_raise(dialect_name)
+    dialect_class = type(dialect_instance)
+
+    create_str_sql = CreateTable("items", dialect=dialect_name).column("val", dtype).build().sql
+    create_cls_sql = CreateTable("items", dialect=dialect_class).column("val", dtype).build().sql
+    create_inst_sql = CreateTable("items", dialect=dialect_instance).column("val", dtype).build().sql
+    assert create_cls_sql == create_str_sql
+    assert create_inst_sql == create_str_sql
+
+    alter_str_sql = AlterTable("items", dialect=dialect_name).alter_column_type("val", dtype).build().sql
+    alter_cls_sql = AlterTable("items", dialect=dialect_class).alter_column_type("val", dtype).build().sql
+    alter_inst_sql = AlterTable("items", dialect=dialect_instance).alter_column_type("val", dtype).build().sql
+    assert alter_cls_sql == alter_str_sql
+    assert alter_inst_sql == alter_str_sql
+
+
+@pytest.mark.parametrize("dtype", ["INTEGER", "VARCHAR(64)", "NUMERIC(10, 2)"])
+def test_create_and_alter_table_column_type_with_none_dialect(dtype: str) -> None:
+    """Column type parsing supports dialect=None through the cached parsing path."""
+    create_sql = CreateTable("items").column("val", dtype).build().sql
+    alter_sql = AlterTable("items").alter_column_type("val", dtype).build().sql
+    assert "items" in create_sql
+    assert "items" in alter_sql
+
+
+@pytest.mark.parametrize(
+    "dialect",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("postgres", id="postgres-str"),
+        pytest.param(type(sqlglot.Dialect.get_or_raise("postgres")), id="postgres-class"),
+        pytest.param(sqlglot.Dialect.get_or_raise("postgres"), id="postgres-instance"),
+    ],
+)
+def test_column_type_invalid_type_raises_consistently_for_cached_and_uncached(dialect: object) -> None:
+    """Invalid column type strings raise SQLBuilderError across both cached and uncached dialect paths."""
+    with pytest.raises(SQLBuilderError, match="cannot parse type"):
+        CreateTable("items", dialect=dialect).column("val", "INVALID(((").build()  # type: ignore[arg-type]
+
+    with pytest.raises(SQLBuilderError, match="cannot parse type"):
+        AlterTable("items", dialect=dialect).alter_column_type("val", "INVALID(((").build()  # type: ignore[arg-type]
+
+
+def test_column_type_cache_returns_isolated_ast_copies() -> None:
+    """Cached column type templates are copied so AST mutation on one column cannot corrupt subsequent builds."""
+    first = build_column_expression(ColumnDefinition("amount", "NUMERIC(12,2)"), dialect="sqlite")
+    first.args["kind"].set("expressions", [])
+    second = build_column_expression(ColumnDefinition("amount", "NUMERIC(12,2)"), dialect="sqlite")
+    assert second.sql(dialect="sqlite") == "amount NUMERIC(12,2)"

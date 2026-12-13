@@ -228,9 +228,13 @@ class _TenantDriver:
         self.statement_config = statement_config
         self.driver_features = driver_features or {}
         self.observability = _IdleObservability()
+        self._observability: Any = None
+        self._observability_generation: int = -1
 
     def attach_observability(self, observability: Any) -> None:
         self.observability = observability
+        self._observability = observability
+        self._observability_generation = getattr(observability, "hook_generation", -1)
 
     async def commit(self) -> None:
         await self.connection.commit()

@@ -57,7 +57,7 @@ fsspec = ["fsspec>=2024.2.0"]
 litestar = ["litestar>=2.23.0"]
 msgspec = ["msgspec>=0.18.6"]
 mssql-python = ["mssql-python>=1.13"]
-mypyc = ["sqlglot[c]>=30.38.0"]
+mypyc = ["librt>=0.17.0", "sqlglot[c]>=30.38.0"]
 mysql-connector = [
   "mysql-connector-python>=9.0.0; python_version < '3.12'",
   "mysql-connector-python>=9.0.0,<9.7.0; python_version >= '3.12'",
@@ -68,7 +68,7 @@ opentelemetry = ["opentelemetry-api>=1.45.2", "opentelemetry-instrumentation>=0.
 oracledb = ["oracledb>=3.4"]
 orjson = ["orjson>=3.10.0"]
 pandas = ["pandas>=2.0.0", "pyarrow>=14.0.1"]
-performance = ["librt>=0.10.0", "msgspec>=0.18.6"]
+performance = ["librt>=0.17.0", "msgspec>=0.18.6"]
 pg8000 = ["pg8000>=1.31.5"]
 polars = ["polars>=1.0.0", "pyarrow>=14.0.1"]
 prometheus = ["prometheus-client>=0.20.0"]
@@ -223,6 +223,10 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["sqlspec"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+enable-by-default = false
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.wheel.hooks.mypyc]
 dependencies = ["hatch-mypyc", "mypy>=2.0.0"]
 enable-by-default = false
@@ -287,6 +291,7 @@ include = [
   "sqlspec/service/_core.py",                       # Compiled query and transaction helpers for Python service bases
   "sqlspec/data_dictionary/**/*.py",               # Data dictionary registry, loader, and dialect helpers
   "sqlspec/extensions/prometheus/_observer.py",    # Prometheus statement observer
+  "sqlspec/extensions/_filter_providers.py",        # Shared filter provider helpers for FastAPI and Litestar
   "sqlspec/extensions/fastapi/providers.py",       # FastAPI filter provider helpers
   "sqlspec/extensions/litestar/providers.py",      # Litestar filter provider helpers
   "sqlspec/extensions/litestar/_tenant_resolution.py", # Litestar tenant resolution over verified auth values
@@ -308,6 +313,7 @@ include = [
   "sqlspec/extensions/adk/migrations/reconcile.py", # ADK extension migration reconciliation
   "sqlspec/extensions/adk/memory/_types.py",       # ADK memory record types
   "sqlspec/extensions/adk/artifact/_types.py",     # ADK artifact record types
+  "sqlspec/extensions/_web_common.py",              # Framework-free shared extension state and tenant helpers
   "sqlspec/extensions/starlette/_state.py",        # Starlette extension config state model
   "sqlspec/extensions/starlette/_utils.py",        # Starlette per-request session and tenant state helpers
   "sqlspec/extensions/flask/_state.py",            # Flask extension config state model
@@ -332,6 +338,7 @@ include = [
   "sqlspec/adapters/oracledb/_uuid_handlers.py",   # UUID ↔ RAW(16) inputtypehandler / outputtypehandler chain
   "sqlspec/adapters/oracledb/_vector_handlers.py", # DB_TYPE_VECTOR inputtypehandler / outputtypehandler dispatch
   "sqlspec/adapters/oracledb/_storage.py",         # Pure extension-table storage capability and DDL gates
+  "sqlspec/utils/_pgcopy_binary.py",               # Compiled PostgreSQL COPY binary encoder
   "sqlspec/utils/text.py",                         # Text utilities
   "sqlspec/utils/adapters.py",                     # Adapter and extension store resolution helpers
   "sqlspec/utils/sync_tools.py",                   # Synchronous utility functions
@@ -349,7 +356,7 @@ include = [
   "sqlspec/utils/tenant/**/*.py",                  # Tenant context, scopes, and shared session-setting helpers
   "sqlspec/utils/portal.py",                       # Thread portal utilities
   "sqlspec/utils/routing.py",                      # Request routing directives and HMAC pin helpers
-  "sqlspec/utils/schema.py",                       # Schema transformation (refactored for mypyc)
+  "sqlspec/utils/schema/**/*.py",                  # Schema transformation package
   "sqlspec/utils/uuids.py",                        # UUID utilities
 ]
 mypy-args = [
@@ -360,7 +367,7 @@ mypy-args = [
   "--no-warn-redundant-casts",
   "--no-warn-unused-ignores",
   "--disable-error-code=overload-cannot-match",
-  "--follow-imports=skip",
+  "--follow-imports=silent",
 ]
 require-runtime-dependencies = true
 require-runtime-features = ["mypyc"]
@@ -369,6 +376,7 @@ require-runtime-features = ["mypyc"]
 debug_level = "0" # No debug info in production (0-2)
 multi_file = true # One C file per module to bound compile memory; Stage-3 LTO (-flto=auto) inlines across TUs
 opt_level = "3"   # Maximum optimization (0-3)
+strip_asserts = true # Strip debug-only asserts in compiled wheels while keeping explicit raise AssertionError checks
 
 
 [tool.bumpversion]
@@ -415,6 +423,11 @@ search = """
 name = "sqlspec"
 version = "{current_version}"
 """
+
+[[tool.bumpversion.files]]
+filename = "sqlspec/__metadata__.py"
+replace = '__version__ = "{new_version}"'
+search = '__version__ = "{current_version}"'
 
 [tool.codespell]
 ignore-words-list = "te,ECT,SELCT,froms,ccompiler,BRIN,ageIn,notin,DOUB,checkin"

@@ -1,6 +1,7 @@
 """Staged and upsert bulk loads through the ADBC sqlite and duckdb drivers."""
 
 import importlib.util
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -154,3 +155,78 @@ def test_qualified_plain_load_reaches_target(adbc_session: "tuple[Any, str]") ->
 
     assert _rows(session) == [(1, "a"), (2, "b")]
     assert _table_names(session, dialect) == ["t"]
+
+
+@pytest.fixture
+def duckdb_adbc_session(tmp_path: Path) -> "Iterator[Any]":
+    if importlib.util.find_spec("adbc_driver_duckdb") is None:
+        pytest.skip("adbc_driver_duckdb is not installed")
+    config = AdbcConfig(
+        connection_config={"driver_name": "adbc_driver_duckdb", "uri": str(tmp_path / "duckdb_chunk.db")}
+    )
+    try:
+        with config.provide_session() as session:
+            yield session
+    finally:
+        config.close_pool()
+
+
+def _large_typed_arrow_source(*, row_count: int, as_reader: bool) -> "tuple[Any, pa.Table]":
+    uids = [str(uuid.UUID(int=idx + 1)) for idx in range(row_count)]
+    payloads = [f'{{"idx": {idx}}}' for idx in range(row_count)]
+    table = pa.table({"id": list(range(row_count)), "uid": uids, "payload": payloads})
+    if as_reader:
+        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches()), table
+    return table, table
+
+
+@pytest.mark.parametrize("as_reader", [False, True], ids=["table", "reader"])
+@pytest.mark.parametrize(
+    ("load_options", "prepopulate"),
+    [
+        ({}, False),
+        ({"stage_table": True, "type_casts": {"uid": "UUID", "payload": "JSON"}}, False),
+        ({"stage_table": True, "overwrite": True, "type_casts": {"uid": "UUID", "payload": "JSON"}}, True),
+    ],
+    ids=["plain", "staged", "staged_overwrite"],
+)
+def test_duckdb_large_arrow_ingest_with_type_casting(
+    duckdb_adbc_session: Any, as_reader: bool, load_options: "dict[str, Any]", prepopulate: bool
+) -> None:
+    """Real DuckDB ADBC ingests > 2,048 rows with VARCHAR -> UUID/JSON casting across plain and staged loads."""
+    row_count = 3000
+    duckdb_adbc_session.execute("CREATE TABLE typed_items (id INTEGER, uid UUID, payload JSON)")
+    if prepopulate:
+        duckdb_adbc_session.execute(
+            "INSERT INTO typed_items (id, uid, payload) VALUES (-1, '00000000-0000-0000-0000-000000000000', '{}')"
+        )
+    source, table = _large_typed_arrow_source(row_count=row_count, as_reader=as_reader)
+
+    job = duckdb_adbc_session.load_from_arrow("typed_items", source, **load_options)
+
+    assert duckdb_adbc_session.select_value("SELECT COUNT(*) FROM typed_items") == row_count
+    assert duckdb_adbc_session.select_value("SELECT MIN(id) FROM typed_items") == 0
+    last_row = duckdb_adbc_session.select_one(
+        "SELECT CAST(uid AS VARCHAR) AS uid_text, json_extract_string(payload, '$.idx') AS idx_val "
+        "FROM typed_items WHERE id = 2999"
+    )
+    assert last_row == {"uid_text": str(uuid.UUID(int=row_count)), "idx_val": "2999"}
+    assert _table_names(duckdb_adbc_session, "duckdb") == ["typed_items"]
+    if not as_reader and not load_options:
+        assert job.telemetry["rows_processed"] == row_count
+        assert job.telemetry["bytes_processed"] == table.nbytes
+
+
+@pytest.mark.parametrize("as_reader", [False, True], ids=["table", "reader"])
+def test_duckdb_large_arrow_plain_overwrite_preserves_all_chunks(duckdb_adbc_session: Any, as_reader: bool) -> None:
+    """Plain overwrite=True on DuckDB replaces the target in one adbc_ingest call and retains all > 2,048 rows."""
+    row_count = 3000
+    duckdb_adbc_session.execute("CREATE TABLE overwrite_items (id INTEGER, uid VARCHAR, payload VARCHAR)")
+    duckdb_adbc_session.execute("INSERT INTO overwrite_items (id, uid, payload) VALUES (-1, 'stale', 'stale')")
+    source, _table = _large_typed_arrow_source(row_count=row_count, as_reader=as_reader)
+
+    duckdb_adbc_session.load_from_arrow("overwrite_items", source, overwrite=True)
+
+    assert duckdb_adbc_session.select_value("SELECT COUNT(*) FROM overwrite_items") == row_count
+    assert duckdb_adbc_session.select_value("SELECT MIN(id) FROM overwrite_items") == 0
+    assert duckdb_adbc_session.select_value("SELECT MAX(id) FROM overwrite_items") == row_count - 1

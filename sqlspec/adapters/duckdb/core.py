@@ -98,6 +98,8 @@ __all__ = (
     "duckdb_copy_filename_follows_query",
     "duckdb_version_tuple",
     "execute_cache_hit",
+    "execute_many_cache_hit",
+    "execute_raw_select_hit",
     "format_identifier",
     "normalize_execute_parameters",
     "read_duckdb_profile_json",
@@ -112,6 +114,7 @@ logger = get_logger("sqlspec.adapters.duckdb.core")
 ARROW_MIN_ROWS: Final[int] = 64
 _VERSION_COMPONENTS: Final[int] = 3
 _CGROUP_UNBOUNDED_THRESHOLD: Final[int] = 1 << 60
+_DUCKDB_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 _MEMORY_LIMIT_RE: Final[re.Pattern[str]] = re.compile(r"\A[ \t]*(\d+(?:\.\d+)?)[ \t]*([A-Za-z]*)[ \t]*\Z")
 _MEMORY_UNIT_MULTIPLIERS: Final[dict[str, int]] = {
     "": 1,
@@ -336,6 +339,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         "pool_timeout",
         "pool_recycle_seconds",
         "health_check_interval",
+        "max_idle_task_connections",
         "memory_ceiling_fraction",
         "reject_tmpfs_temp_directory",
     }
@@ -433,9 +437,10 @@ def execute_cache_hit(
 ) -> "SQLResult | None":
     """Execute a cached statement on a DuckDB connection and build its result.
 
-    Row-returning statements materialize through Arrow when PyArrow is installed and the
-    statement's last observed row count is unknown or at least ``ARROW_MIN_ROWS``; otherwise
-    rows come from ``fetchall``. The observed row count is recorded on the cache holder.
+    Row-returning statements materialize through Arrow when the connection exposes
+    ``sql``, PyArrow is installed, and the statement's last observed row count is
+    unknown or at least ``ARROW_MIN_ROWS``; otherwise rows come from ``fetchall``.
+    The observed row count is recorded on the cache holder.
 
     Args:
         connection: DuckDB connection to execute on.
@@ -446,8 +451,7 @@ def execute_cache_hit(
         state: The session's driver features and statement cache holder.
 
     Returns:
-        The statement result, or ``None`` when statement profiling is enabled or the
-        connection exposes no ``sql`` method.
+        The statement result, or ``None`` when statement profiling is enabled.
 
     Raises:
         SQLSpecError: Mapped from any ``duckdb.Error`` the statement raises.
@@ -455,46 +459,11 @@ def execute_cache_hit(
     if state[0].get("enable_statement_profiling", False):
         return None
     wire_sql = cached.compiled_sql
-    data: list[Any]
-    column_names: list[str]
-    row_format: RowFormat
     try:
         if not cached.operation_profile.returns_rows:
             connection.execute(wire_sql, params or ())
             return DMLResult(cached.operation_type, resolve_rowcount(connection))
-        sql_method = getattr(connection, "sql", None)
-        if not callable(sql_method):
-            return None
-        cache_holder = state[1]
-        hint = cache_holder.get_row_count_hint(wire_sql)
-        if PYARROW_INSTALLED and (hint is None or hint >= ARROW_MIN_ROWS):
-            relation: Any = sql_method(wire_sql, params=params or None)
-            if relation is None:
-                data = []
-                column_names = []
-                row_format = "tuple"
-            else:
-                try:
-                    description = relation.description
-                    if description_has_arrow_divergent_types(description):
-                        data, column_names = collect_rows(relation.fetchall(), description)
-                        row_format = "tuple"
-                    else:
-                        arrow_table = relation.to_arrow_table()
-                        data = arrow_table.to_pylist()
-                        _restore_uuid_columns(data, description)
-                        column_names = list(arrow_table.column_names)
-                        row_format = "dict"
-                finally:
-                    _close_relation(relation)
-        else:
-            connection.execute(wire_sql, params or ())
-            description = connection.description
-            data, column_names = collect_rows(connection.fetchall(), description)
-            row_format = "tuple"
-        row_count = len(data)
-        if hint != row_count:
-            cache_holder.set_row_count_hint(wire_sql, row_count)
+        data, column_names, row_format = _execute_duckdb_select_hit(connection, wire_sql, params, state[1])
         return SQLResult.create_cached_select(
             sql,
             statement_config,
@@ -503,7 +472,7 @@ def execute_cache_hit(
             params,
             data,
             column_names,
-            row_count,
+            len(data),
             row_format,
             None,
         )
@@ -513,14 +482,90 @@ def execute_cache_hit(
         raise mapped_error from exc
 
 
-def _close_relation(relation: Any) -> None:
-    """Close a DuckDB relation, ignoring one that cannot be closed."""
-    close_method = getattr(relation, "close", None)
-    if callable(close_method):
-        try:
-            close_method()
-        except Exception:
-            return
+def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[dict[str, Any], StatementCacheHolder]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on DuckDB and return raw rows.
+
+    Args:
+        connection: DuckDB connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: The session's driver features and statement cache holder.
+
+    Returns:
+        Tuple of ``(data, column_names, row_format)``, or ``None`` when statement
+        profiling is enabled or the statement does not return rows.
+
+    Raises:
+        SQLSpecError: Mapped from any ``duckdb.Error`` the statement raises.
+    """
+    if state[0].get("enable_statement_profiling", False) or not cached.operation_profile.returns_rows:
+        return None
+    try:
+        return _execute_duckdb_select_hit(connection, cached.compiled_sql, params, state[1])
+    except duckdb_module.Error as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[dict[str, Any], StatementCacheHolder]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via ``connection.executemany``.
+
+    Declines and returns ``None`` for row-returning batch statements (such as
+    ``INSERT ... RETURNING``), when statement profiling is enabled, when
+    ``parameter_sets`` is empty, or when Arrow bulk-ingest registration applies.
+
+    Args:
+        connection: DuckDB connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: The session's driver features and statement cache holder.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any ``duckdb.Error`` the statement raises.
+    """
+    if cached.operation_profile.returns_rows or state[0].get("enable_statement_profiling", False) or not parameter_sets:
+        return None
+    param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
+    if not param_list:
+        return None
+    parsed_expression = cached.processed_state.parsed_expression
+    if (
+        state[0].get("enable_arrow_ingest", True)
+        and len(param_list) >= ARROW_MIN_ROWS
+        and isinstance(parsed_expression, exp.Insert)
+        and not parsed_expression.args.get("returning")
+    ):
+        return None
+    try:
+        connection.executemany(cached.compiled_sql, param_list)
+        row_count = len(param_list) if cached.operation_profile.modifies_rows else resolve_rowcount(connection)
+        return DMLResult(cached.operation_type, row_count)
+    except duckdb_module.Error as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
 
 
 def build_profile() -> "DriverParameterProfile":
@@ -759,7 +804,65 @@ def build_statement_config(*, json_serializer: "Callable[[Any], str] | None" = N
     )
 
 
-_DUCKDB_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+def duckdb_version_tuple() -> "tuple[int, int, int]":
+    """Return the installed DuckDB version as a 3-tuple of integers."""
+    return _INSTALLED_DUCKDB_VERSION
+
+
+def duckdb_copy_filename_follows_query() -> bool:
+    """Return whether DuckDB COPY TO parameter binding follows query bindings."""
+    return _DUCKDB_COPY_FILENAME_FOLLOWS_QUERY
+
+
+def _execute_duckdb_select_hit(
+    connection: Any, wire_sql: str, params: Any, cache_holder: "StatementCacheHolder"
+) -> "tuple[list[Any], list[str], RowFormat]":
+    """Execute a cached DuckDB row-returning query via Arrow or fetchall."""
+    hint = cache_holder.get_row_count_hint(wire_sql)
+    sql_method = getattr(connection, "sql", None)
+    data: list[Any]
+    column_names: list[str]
+    row_format: RowFormat
+    if callable(sql_method) and PYARROW_INSTALLED and (hint is None or hint >= ARROW_MIN_ROWS):
+        relation: Any = sql_method(wire_sql, params=params or None)
+        if relation is None:
+            data = []
+            column_names = []
+            row_format = "tuple"
+        else:
+            try:
+                description = relation.description
+                if description_has_arrow_divergent_types(description):
+                    data, column_names = collect_rows(relation.fetchall(), description)
+                    row_format = "tuple"
+                else:
+                    arrow_table = relation.to_arrow_table()
+                    column_names = list(arrow_table.column_names)
+                    data = arrow_table.to_pylist()
+                    del arrow_table
+                    _restore_uuid_columns(data, description)
+                    row_format = "dict"
+            finally:
+                _close_relation(relation)
+    else:
+        connection.execute(wire_sql, params or ())
+        description = connection.description
+        data, column_names = collect_rows(connection.fetchall(), description)
+        row_format = "tuple"
+    row_count = len(data)
+    if hint != row_count:
+        cache_holder.set_row_count_hint(wire_sql, row_count)
+    return data, column_names, row_format
+
+
+def _close_relation(relation: Any) -> None:
+    """Close a DuckDB relation, ignoring one that cannot be closed."""
+    close_method = getattr(relation, "close", None)
+    if callable(close_method):
+        try:
+            close_method()
+        except Exception:
+            return
 
 
 def _parse_duckdb_version(raw_version: str) -> tuple[int, int, int]:
@@ -777,18 +880,7 @@ _INSTALLED_DUCKDB_VERSION: Final[tuple[int, int, int]] = _parse_duckdb_version(
     str(getattr(duckdb_module, "__version__", ""))
 )
 
-
-def duckdb_version_tuple() -> "tuple[int, int, int]":
-    """Return the installed DuckDB version as a 3-tuple of integers."""
-    return _INSTALLED_DUCKDB_VERSION
-
-
-_DUCKDB_COPY_FILENAME_FOLLOWS_QUERY: Final[bool] = duckdb_version_tuple() >= (2, 0, 0)
-
-
-def duckdb_copy_filename_follows_query() -> bool:
-    """Return whether DuckDB COPY TO parameter binding follows query bindings."""
-    return _DUCKDB_COPY_FILENAME_FOLLOWS_QUERY
+_DUCKDB_COPY_FILENAME_FOLLOWS_QUERY: Final[bool] = _INSTALLED_DUCKDB_VERSION >= (2, 0, 0)
 
 
 def _parse_memory_size_bytes(memory_limit: str) -> "int | None":

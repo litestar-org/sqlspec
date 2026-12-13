@@ -15,6 +15,8 @@ from sqlspec.adapters.adbc.driver import AdbcDriver, AdbcSelectStreamSource
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from sqlspec.adapters.adbc._typing import AdbcConnection
     from sqlspec.driver import SyncRowStream
 
@@ -526,3 +528,154 @@ def test_snowflake_load_rejects_ambiguous_case_insensitive_columns(monkeypatch: 
     with pytest.raises(AmbiguousIdentifierError, match="note"):
         driver.load_from_arrow("orders", pa.table({"note": ["x"]}))
     assert connection.cursor_obj.ingest_calls == []
+
+
+class _DuckDBIngestConnection(_AdbcStreamingConnection):
+    def adbc_get_info(self) -> dict[str, str]:
+        return {"vendor_name": "DuckDB", "driver_name": "ADBC DuckDB Driver"}
+
+
+class _PostgresIngestConnection(_AdbcStreamingConnection):
+    def adbc_get_info(self) -> dict[str, str]:
+        return {"vendor_name": "PostgreSQL", "driver_name": "adbc_driver_postgresql"}
+
+
+def _build_chunked_batches(chunk_sizes: list[int]) -> tuple[pa.Schema, list[pa.RecordBatch]]:
+    schema = pa.schema([("id", pa.int64())])
+    batches: list[pa.RecordBatch] = []
+    offset = 0
+    for size in chunk_sizes:
+        batches.append(pa.record_batch([pa.array(range(offset, offset + size), type=pa.int64())], schema=schema))
+        offset += size
+    return schema, batches
+
+
+@pytest.mark.parametrize(
+    ("chunk_sizes", "expect_reader", "expected_batch_sizes"),
+    [
+        ([0], False, []),
+        ([2048], False, [2048]),
+        ([1000, 1500], False, [1000, 1500]),
+        ([2049], True, [2048, 1]),
+        ([5000], True, [2048, 2048, 904]),
+        ([1000, 3000], True, [1000, 2048, 952]),
+    ],
+    ids=["0_rows", "2048_rows", "1000_1500_within_limit", "2049_rows", "5000_rows", "1000_3000_multichunk"],
+)
+def test_duckdb_load_from_arrow_table_chunks_at_2048(
+    chunk_sizes: list[int], expect_reader: bool, expected_batch_sizes: list[int]
+) -> None:
+    """DuckDB converts oversized Arrow tables into a 2,048-row RecordBatchReader in a single adbc_ingest call."""
+    connection = _DuckDBIngestConnection()
+    driver = AdbcDriver(
+        cast("AdbcConnection", connection),
+        dialect="duckdb",
+        driver_features={"storage_capabilities": _STORAGE_CAPABILITIES},
+    )
+    schema, batches = _build_chunked_batches(chunk_sizes)
+    table = pa.Table.from_batches(batches, schema=schema)
+    total_rows = sum(chunk_sizes)
+
+    job = driver.load_from_arrow("target_table", table)
+
+    assert len(connection.cursor_obj.ingest_calls) == 1
+    target, ingested_source, mode, kwargs = connection.cursor_obj.ingest_calls[0]
+    assert target == "target_table"
+    assert mode == "create_append"
+    assert kwargs == {}
+    if expect_reader:
+        assert isinstance(ingested_source, pa.RecordBatchReader)
+        read_batches = list(ingested_source)
+        assert [batch.num_rows for batch in read_batches] == expected_batch_sizes
+        reconstructed = pa.Table.from_batches(read_batches, schema=schema)
+        assert reconstructed.column("id").to_pylist() == list(range(total_rows))
+    else:
+        assert ingested_source is table
+    assert job.telemetry["rows_processed"] == total_rows
+    assert job.telemetry["bytes_processed"] == table.nbytes
+    assert job.telemetry["destination"] == "target_table"
+
+
+@pytest.mark.parametrize(
+    ("chunk_sizes", "expected_batch_sizes"),
+    [
+        ([], []),
+        ([0], [0]),
+        ([2048], [2048]),
+        ([2049], [2048, 1]),
+        ([5000], [2048, 2048, 904]),
+        ([1000, 3000], [1000, 2048, 952]),
+    ],
+    ids=["empty_stream", "0_rows", "2048_rows", "2049_rows", "5000_rows", "1000_3000_multichunk"],
+)
+def test_duckdb_load_from_arrow_reader_chunks_lazily_at_2048(
+    chunk_sizes: list[int], expected_batch_sizes: list[int]
+) -> None:
+    """DuckDB wraps RecordBatchReader streams lazily, slicing only batches exceeding 2,048 rows."""
+    connection = _DuckDBIngestConnection()
+    driver = AdbcDriver(
+        cast("AdbcConnection", connection),
+        dialect="duckdb",
+        driver_features={"storage_capabilities": _STORAGE_CAPABILITIES},
+    )
+    schema, source_batches = _build_chunked_batches(chunk_sizes)
+    pulled_count = 0
+
+    def _stream() -> "Iterator[pa.RecordBatch]":
+        nonlocal pulled_count
+        for batch in source_batches:
+            pulled_count += 1
+            yield batch
+
+    reader = pa.RecordBatchReader.from_batches(schema, _stream())
+
+    driver.load_from_arrow("target_table", reader)
+
+    assert len(connection.cursor_obj.ingest_calls) == 1
+    assert pulled_count == 0
+    _target, ingested_source, _mode, _kwargs = connection.cursor_obj.ingest_calls[0]
+    assert isinstance(ingested_source, pa.RecordBatchReader)
+    assert ingested_source is not reader
+    assert ingested_source.schema == schema
+
+    ingested_batches = list(ingested_source)
+    assert pulled_count == len(source_batches)
+    assert [batch.num_rows for batch in ingested_batches] == expected_batch_sizes
+    source_buffer_addresses = {
+        buf.address
+        for batch in source_batches
+        if batch.num_rows > 0 and (buf := batch.column(0).buffers()[1]) is not None
+    }
+    for batch in ingested_batches:
+        if batch.num_rows > 0:
+            data_buffer = batch.column(0).buffers()[1]
+            assert data_buffer is not None
+            assert data_buffer.address in source_buffer_addresses
+    reconstructed = pa.Table.from_batches(ingested_batches, schema=schema)
+    assert reconstructed.column("id").to_pylist() == list(range(sum(chunk_sizes)))
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres", "snowflake"])
+@pytest.mark.parametrize("as_reader", [False, True], ids=["table", "reader"])
+def test_non_duckdb_load_from_arrow_preserves_large_sources(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, as_reader: bool
+) -> None:
+    """Non-DuckDB ADBC dialects pass large Arrow tables and readers directly without chunk wrapping."""
+    connection: _AdbcStreamingConnection
+    if dialect == "snowflake":
+        driver, connection = _snowflake_load_driver(monkeypatch, [])
+    else:
+        connection = _PostgresIngestConnection() if dialect == "postgres" else _AdbcStreamingConnection()
+        driver = AdbcDriver(
+            cast("AdbcConnection", connection),
+            dialect=dialect,
+            driver_features={"storage_capabilities": _STORAGE_CAPABILITIES},
+        )
+    schema, batches = _build_chunked_batches([5000])
+    source: Any = pa.RecordBatchReader.from_batches(schema, batches) if as_reader else pa.Table.from_batches(batches)
+
+    driver.load_from_arrow("target_table", source)
+
+    assert len(connection.cursor_obj.ingest_calls) == 1
+    _target, ingested_source, _mode, _kwargs = connection.cursor_obj.ingest_calls[0]
+    assert ingested_source is source

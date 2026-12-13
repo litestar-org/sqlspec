@@ -454,7 +454,7 @@ bench-analyze:                                      ## Analyze saved profile dat
 
 PGO_DIR := /tmp/sqlspec-pgo
 PGO_BUILD_DIR := /tmp/sqlspec-mypyc-build
-PGO_BASE_CFLAGS := -DNDEBUG -fno-strict-overflow -fno-semantic-interposition
+PGO_BASE_CFLAGS := -DNDEBUG -fno-strict-overflow -fno-semantic-interposition -fvisibility=hidden -fno-plt
 PGO_BASE_LDFLAGS := -Wl,-Bsymbolic-functions
 
 .PHONY: pgo-verify
@@ -488,7 +488,7 @@ pgo-local:                                          ## Run full three-stage PGO 
 	@echo "${OK} Training complete"
 	@rm -rf dist/ $(PGO_BUILD_DIR)/build $(PGO_BUILD_DIR)/tmp
 	@echo "${INFO} Stage 3: Building PGO-optimized wheel..."
-	@CFLAGS="$(PGO_BASE_CFLAGS) -flto=auto -fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch" \
+	@CFLAGS="$(PGO_BASE_CFLAGS) -flto=auto -fprofile-use=$(PGO_DIR) -fprofile-partial-training -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch" \
 		LDFLAGS="$(PGO_BASE_LDFLAGS) -flto=auto" \
 		HATCH_MYPYC_BUILD_DIR=$(PGO_BUILD_DIR) \
 		HATCH_BUILD_HOOKS_ENABLE=1 uv build --wheel >/dev/null 2>&1

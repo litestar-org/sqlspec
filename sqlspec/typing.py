@@ -14,29 +14,7 @@ from typing_extensions import TypeVar
 
 from sqlspec import _typing
 from sqlspec._typing import (
-    ALLOYDB_CONNECTOR_INSTALLED,
-    ATTRS_INSTALLED,
-    CATTRS_INSTALLED,
-    CLOUD_SQL_CONNECTOR_INSTALLED,
-    FSSPEC_INSTALLED,
-    IBM_DB_INSTALLED,
-    LITESTAR_INSTALLED,
-    MSGSPEC_INSTALLED,
-    NANOID_INSTALLED,
-    NUMPY_INSTALLED,
-    OBSTORE_INSTALLED,
-    OPENTELEMETRY_INSTALLED,
-    ORJSON_INSTALLED,
-    PANDAS_INSTALLED,
-    PG8000_INSTALLED,
-    PGVECTOR_INSTALLED,
-    POLARS_INSTALLED,
-    PROMETHEUS_INSTALLED,
-    PYARROW_INSTALLED,
-    PYDANTIC_INSTALLED,
-    PYDRDA_INSTALLED,
     UNSET,
-    UUID_UTILS_INSTALLED,
     AttrsInstanceStub,
     BaseModelStub,
     DataclassProtocol,
@@ -54,6 +32,28 @@ from sqlspec.utils.module_loader import import_optional, import_optional_attr, m
 
 if TYPE_CHECKING:
     from sqlspec._typing import (
+        ALLOYDB_CONNECTOR_INSTALLED,
+        ATTRS_INSTALLED,
+        CATTRS_INSTALLED,
+        CLOUD_SQL_CONNECTOR_INSTALLED,
+        FSSPEC_INSTALLED,
+        IBM_DB_INSTALLED,
+        LITESTAR_INSTALLED,
+        MSGSPEC_INSTALLED,
+        NANOID_INSTALLED,
+        NUMPY_INSTALLED,
+        OBSTORE_INSTALLED,
+        OPENTELEMETRY_INSTALLED,
+        ORJSON_INSTALLED,
+        PANDAS_INSTALLED,
+        PG8000_INSTALLED,
+        PGVECTOR_INSTALLED,
+        POLARS_INSTALLED,
+        PROMETHEUS_INSTALLED,
+        PYARROW_INSTALLED,
+        PYDANTIC_INSTALLED,
+        PYDRDA_INSTALLED,
+        UUID_UTILS_INSTALLED,
         ArrowException,
         ArrowRecordBatch,
         ArrowRecordBatchReader,
@@ -247,7 +247,7 @@ Represents:
 """
 
 
-@lru_cache(typed=True)
+@lru_cache(maxsize=1024, typed=True)
 def get_type_adapter(f: "type[T]") -> Any:
     """Caches and returns a pydantic type adapter.
 

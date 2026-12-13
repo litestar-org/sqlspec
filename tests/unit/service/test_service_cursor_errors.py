@@ -8,7 +8,7 @@ from sqlspec import SQL
 from sqlspec.adapters.duckdb import DuckDBConfig
 from sqlspec.core import CursorFilter, CursorKey
 from sqlspec.core._cursor import encode_cursor
-from sqlspec.exceptions import InvalidCursorError
+from sqlspec.exceptions import DataError, InvalidCursorError
 from sqlspec.service import SQLSpecSyncService
 
 
@@ -28,11 +28,31 @@ def _forged_filter(value: object) -> CursorFilter:
     return CursorFilter((CursorKey("id"),), 2, token)
 
 
-def test_forged_string_cursor_value_raises_invalid_cursor_error(duckdb_config: DuckDBConfig) -> None:
-    with duckdb_config.provide_session() as session:
-        service = SQLSpecSyncService(session)
-        with pytest.raises(InvalidCursorError):
-            service.paginate(SQL("select id, t from d"), _forged_filter("x' or 1=1"))
+@pytest.mark.parametrize("borrowed", [True, False])
+def test_forged_string_cursor_value_raises_invalid_cursor_error(duckdb_config: DuckDBConfig, borrowed: bool) -> None:
+    if borrowed:
+        with duckdb_config.provide_session() as session:
+            service = SQLSpecSyncService(session)
+            with pytest.raises(InvalidCursorError):
+                service.paginate(SQL("select id, t from d"), _forged_filter("x' or 1=1"))
+        return
+    service = SQLSpecSyncService(config=duckdb_config)
+    with pytest.raises(InvalidCursorError):
+        service.paginate(SQL("select id, t from d"), _forged_filter("x' or 1=1"))
+
+
+@pytest.mark.parametrize("borrowed", [True, False])
+def test_first_page_data_error_propagates_without_cursor_wrapping(duckdb_config: DuckDBConfig, borrowed: bool) -> None:
+    cursor_filter = CursorFilter((CursorKey("id"),), 2)
+    if borrowed:
+        with duckdb_config.provide_session() as session:
+            service = SQLSpecSyncService(session)
+            with pytest.raises(DataError):
+                service.paginate_cursor(SQL("select id, cast(t as int) as bad from d"), cursor_filter)
+        return
+    service = SQLSpecSyncService(config=duckdb_config)
+    with pytest.raises(DataError):
+        service.paginate_cursor(SQL("select id, cast(t as int) as bad from d"), cursor_filter)
 
 
 def test_oversized_integer_cursor_value_returns_empty_page(duckdb_config: DuckDBConfig) -> None:

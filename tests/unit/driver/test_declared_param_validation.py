@@ -14,6 +14,7 @@ from sqlspec.core import ParameterDeclaration, StatementConfig
 from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.core.statement import SQL
 from sqlspec.driver import SyncDriverAdapterBase
+from sqlspec.driver._common import _check_declared_parameters
 from sqlspec.exceptions import SQLSpecError
 from tests.conftest import requires_interpreted
 
@@ -245,3 +246,102 @@ def test_prepare_from_sql_does_not_mutate_caller_statement(driver: _MockDriver) 
     prepared = driver.prepare_statement(original, (LimitOffsetFilter(limit=10, offset=5),))
     assert prepared is not original
     assert "LIMIT" not in original.raw_sql.upper()
+
+
+@pytest.mark.parametrize(
+    ("is_many", "params"),
+    [
+        (False, {"a": 1, "b": "present"}),
+        (False, {"a": None, "b": "present"}),
+        (True, [{"a": 1, "b": "first"}, {"a": 2, "b": "second"}]),
+        (True, [{"a": None, "b": "first"}, {"a": 3, "b": "second"}]),
+    ],
+    ids=["single-present", "single-explicit-none", "many-all-present", "many-explicit-none"],
+)
+def test_declared_validation_preserves_identity_when_optional_present(is_many: bool, params: Any) -> None:
+    declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
+    sql = SQL("select :a, :b", params, is_many=is_many, declared_parameters=declarations)
+    if is_many:
+        original_rows = sql._positional_parameters
+        original_row_refs = list(original_rows)
+        _check_declared_parameters(sql)
+        assert sql._positional_parameters is original_rows
+        for actual, expected in zip(sql._positional_parameters, original_row_refs, strict=True):
+            assert actual is expected
+    else:
+        original_named = sql._named_parameters
+        _check_declared_parameters(sql)
+        assert sql._named_parameters is original_named
+
+
+@pytest.mark.parametrize(
+    ("rows", "copied_indices"),
+    [
+        ([{"b": "first"}, {"a": 2, "b": "second"}], {0}),
+        ([{"a": 1, "b": "first"}, {"b": "second"}], {1}),
+        ([{"a": 1, "b": "first"}, {"b": "second"}, {"a": 3, "b": "third"}], {1}),
+        ([{"b": "first"}, {"b": "second"}], {0, 1}),
+    ],
+    ids=["missing-first", "missing-second", "missing-middle", "missing-all"],
+)
+def test_declared_validation_copies_only_rows_missing_optional_default(
+    driver: _MockDriver, rows: list[dict[str, Any]], copied_indices: set[int]
+) -> None:
+    declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
+    snapshots = [dict(row) for row in rows]
+    sql = SQL("select :a, :b", rows, is_many=True, declared_parameters=declarations, statement_config=StatementConfig())
+    prepared = driver.prepare_statement(sql, ())
+    prepared_rows = prepared.positional_parameters
+    for idx, (orig, snapshot, out) in enumerate(zip(rows, snapshots, prepared_rows, strict=True)):
+        assert orig == snapshot
+        if idx in copied_indices:
+            assert out is not orig
+            assert out == {**snapshot, "a": None}
+        else:
+            assert out is orig
+
+
+def test_single_row_missing_optional_copies_without_mutating_caller_dict(driver: _MockDriver) -> None:
+    declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
+    caller_dict = {"b": "kept"}
+    sql = SQL("select :a, :b", declared_parameters=declarations)
+    prepared = driver.prepare_statement(sql, (caller_dict,))
+    assert caller_dict == {"b": "kept"}
+    assert prepared.named_parameters == {"b": "kept", "a": None}
+    assert prepared.named_parameters is not caller_dict
+
+
+@pytest.mark.parametrize(
+    ("is_many", "params", "expected_match"),
+    [
+        (False, {}, "Missing required parameter 'b'"),
+        (False, {"b": 123}, "Parameter 'b' expected type 'str' but got int"),
+        (True, [{"a": 1, "b": "ok"}, {}], "Missing required parameter 'b'"),
+        (True, [{"b": "ok"}, {"b": 42}], "Parameter 'b' expected type 'str' but got int"),
+    ],
+    ids=[
+        "single-missing-after-optional",
+        "single-type-mismatch-after-optional",
+        "many-missing-after-optional",
+        "many-type-mismatch-after-optional",
+    ],
+)
+def test_declared_validation_errors_after_optional_default_preserve_caller_dicts(
+    driver: _MockDriver, is_many: bool, params: Any, expected_match: str
+) -> None:
+    declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
+    if is_many:
+        snapshots = [dict(row) for row in params]
+        sql = SQL(
+            "select :a, :b", params, is_many=True, declared_parameters=declarations, statement_config=StatementConfig()
+        )
+        with pytest.raises(SQLSpecError, match=expected_match):
+            driver.prepare_statement(sql, ())
+        for row, snapshot in zip(params, snapshots, strict=True):
+            assert row == snapshot
+    else:
+        snapshot = dict(params)
+        sql = SQL("select :a, :b", declared_parameters=declarations)
+        with pytest.raises(SQLSpecError, match=expected_match):
+            driver.prepare_statement(sql, (params,))
+        assert params == snapshot

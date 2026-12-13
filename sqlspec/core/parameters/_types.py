@@ -5,9 +5,12 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypeAlias, final
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
+
+if TYPE_CHECKING:
+    from sqlspec.utils.dispatch import TypeDispatcher
 
 __all__ = (
     "_EXPANDING_POSITIONAL_STYLES",
@@ -78,6 +81,8 @@ This is narrower than :data:`ConvertedParameters` and excludes ``list``, ``tuple
 TYPED_PARAMETER_SLOTS: Final[tuple[str, ...]] = ("_hash", "original_type", "semantic_name", "value")
 PARAMETER_INFO_SLOTS: Final[tuple[str, ...]] = ("name", "ordinal", "placeholder_text", "position", "style")
 PARAMETER_STYLE_CONFIG_SLOTS: Final[tuple[str, ...]] = (
+    "_coercion_dispatcher",
+    "_coercion_fallbacks",
     "_default_execution_style_value",
     "_default_style_value",
     "_hash_cache",
@@ -135,6 +140,7 @@ PARAMETER_PROFILE_SLOTS: Final[tuple[str, ...]] = (
 PARAMETER_PROCESSING_RESULT_SLOTS: Final[tuple[str, ...]] = (
     "applied_wrap_types",
     "input_named_parameters",
+    "needs_coercion",
     "parameter_profile",
     "parameters",
     "parsed_expression",
@@ -174,7 +180,6 @@ _POSITIONAL_STYLES: Final[frozenset["ParameterStyle"]] = frozenset({
 })
 _NAMED_STYLE_VALUES: Final[frozenset[str]] = frozenset(style.value for style in _NAMED_STYLES)
 _POSITIONAL_STYLE_VALUES: Final[frozenset[str]] = frozenset(style.value for style in _POSITIONAL_STYLES)
-_CACHED_POSITIONAL_STYLE_VALUES: Final[frozenset[str]] = _POSITIONAL_STYLE_VALUES
 _EXPANDING_POSITIONAL_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
     ParameterStyle.QMARK,
     ParameterStyle.POSITIONAL_PYFORMAT,
@@ -291,6 +296,8 @@ class ParameterStyleConfig:
         self.json_serializer = json_serializer
         self.json_deserializer = json_deserializer
         self._hash_cache: int | None = None
+        self._coercion_dispatcher: TypeDispatcher[Callable[[Any], Any]] | None = None
+        self._coercion_fallbacks: tuple[tuple[type, Callable[[Any], Any]], ...] | None = None
         self._default_style_value: str = default_parameter_style.value
         self._default_execution_style_value: str = self.default_execution_parameter_style.value
         self._positional_default_execution: bool = self.default_execution_parameter_style in _POSITIONAL_STYLES
@@ -596,7 +603,7 @@ class ParameterProfile:
             self.is_positional_only = has_positional
         else:
             self.styles = tuple(sorted(unique_styles))
-            self.is_positional_only = all(style in _CACHED_POSITIONAL_STYLE_VALUES for style in self.styles)
+            self.is_positional_only = all(style in _POSITIONAL_STYLE_VALUES for style in self.styles)
 
         self._placeholder_counts = placeholder_counts
         self.reused_ordinals = tuple(reused_ordinals)
@@ -664,6 +671,7 @@ class ParameterProcessingResult:
         input_named_parameters: "tuple[str, ...] | None" = None,
         applied_wrap_types: bool = False,
         placeholder_only: bool = False,
+        needs_coercion: bool = True,
     ) -> None:
         self.sql = sql
         self.parameters = parameters
@@ -673,6 +681,7 @@ class ParameterProcessingResult:
         self.input_named_parameters = input_named_parameters or ()
         self.applied_wrap_types = applied_wrap_types
         self.placeholder_only = placeholder_only
+        self.needs_coercion = needs_coercion
 
     def __iter__(self) -> "Generator[str | Any, Any, None]":
         yield self.sql
@@ -702,6 +711,7 @@ class ParameterProcessingResult:
                 self.input_named_parameters,
                 self.applied_wrap_types,
                 self.placeholder_only,
+                self.needs_coercion,
             ),
         )
 
@@ -718,7 +728,22 @@ def wrap_with_type(value: Any, semantic_name: "str | None" = None) -> Any:
     """Wrap value with :class:`TypedParameter` if it benefits downstream processing."""
     if value is None:
         return None
-    return _wrap_parameter_by_type(value, semantic_name)
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is float:
+        return value
+    if isinstance(value, bool):
+        return TypedParameter(value, bool, semantic_name)
+    if isinstance(value, Decimal):
+        return TypedParameter(value, Decimal, semantic_name)
+    if isinstance(value, datetime):
+        return TypedParameter(value, datetime, semantic_name)
+    if isinstance(value, date):
+        return TypedParameter(value, date, semantic_name)
+    if isinstance(value, time):
+        return TypedParameter(value, time, semantic_name)
+    if isinstance(value, bytes):
+        return TypedParameter(value, bytes, semantic_name)
+    return value
 
 
 class _TupleAdapter:
@@ -736,22 +761,3 @@ class _TupleAdapter:
 
 def _coercion_item_sort_key(item: "tuple[type, Callable[[Any], Any]]") -> str:
     return str(item[0])
-
-
-def _wrap_parameter_by_type(value: Any, semantic_name: "str | None" = None) -> Any:
-    value_type = type(value)
-    if value_type is str or value_type is int or value_type is float:
-        return value
-    if isinstance(value, bool):
-        return TypedParameter(value, bool, semantic_name)
-    if isinstance(value, Decimal):
-        return TypedParameter(value, Decimal, semantic_name)
-    if isinstance(value, datetime):
-        return TypedParameter(value, datetime, semantic_name)
-    if isinstance(value, date):
-        return TypedParameter(value, date, semantic_name)
-    if isinstance(value, time):
-        return TypedParameter(value, time, semantic_name)
-    if isinstance(value, bytes):
-        return TypedParameter(value, bytes, semantic_name)
-    return value

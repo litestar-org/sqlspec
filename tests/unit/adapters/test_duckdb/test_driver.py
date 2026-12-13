@@ -8,6 +8,7 @@ import pytest
 from sqlglot import exp
 
 from sqlspec.adapters.duckdb import DuckDBConfig
+from sqlspec.adapters.duckdb.core import ARROW_MIN_ROWS
 from sqlspec.adapters.duckdb.driver import DuckDBDriver
 from sqlspec.core import SQL
 from sqlspec.core.result import SQLResult
@@ -149,8 +150,10 @@ def test_duckdb_execute_many_caches_bulk_insert_sql_fragments(tmp_path: Path, mo
         with config.provide_session() as session:
             session.execute("CREATE TABLE bulk_items (id INTEGER, name VARCHAR)")
             insert_sql = "INSERT INTO bulk_items (id, name) VALUES (?, ?)"
-            res1 = session.execute_many(insert_sql, [(1, "a"), (2, "b")])
-            assert res1.rows_affected == 2
+            batch_1 = [(i, f"a{i}") for i in range(ARROW_MIN_ROWS)]
+            batch_2 = [(i + ARROW_MIN_ROWS, f"b{i}") for i in range(ARROW_MIN_ROWS)]
+            res1 = session.execute_many(insert_sql, batch_1)
+            assert res1.rows_affected == ARROW_MIN_ROWS
             cached_pair = session._cache_holder.get_bulk_insert_sql(insert_sql)
             assert cached_pair == ("bulk_items", "id, name")
 
@@ -159,10 +162,10 @@ def test_duckdb_execute_many_caches_bulk_insert_sql_fragments(tmp_path: Path, mo
                 raise AssertionError(msg)
 
             monkeypatch.setattr(exp.Expr, "sql", fail_sql)
-            res2 = session.execute_many(insert_sql, [(3, "c"), (4, "d")])
-            assert res2.rows_affected == 2
+            res2 = session.execute_many(insert_sql, batch_2)
+            assert res2.rows_affected == ARROW_MIN_ROWS
             count = session.select_value("SELECT COUNT(*) FROM bulk_items")
-            assert count == 4
+            assert count == 2 * ARROW_MIN_ROWS
     finally:
         config.close_pool()
 

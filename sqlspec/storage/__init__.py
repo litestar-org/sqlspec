@@ -11,8 +11,6 @@ Provides a storage system with:
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from sqlspec import _COMPILED
-
 if TYPE_CHECKING:
     from sqlspec.protocols import AsyncWritableBytesSink, DirectStreamWriteProtocol, WritableBytesSink
     from sqlspec.storage._arrow_payload import encode_arrow_to_async_sink, encode_arrow_to_sink
@@ -106,8 +104,3 @@ def __getattr__(name: str) -> Any:
 def __dir__() -> list[str]:
     """Return sorted module attributes including lazy exports."""
     return sorted({*globals(), *__all__})
-
-
-if _COMPILED:
-    for _export_name in __all__:
-        __getattr__(_export_name)

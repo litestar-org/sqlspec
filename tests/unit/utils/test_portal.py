@@ -1,8 +1,8 @@
 """Unit tests for portal provider and portal manager."""
 
 import asyncio
+import concurrent.futures
 import contextvars
-import queue
 import threading
 from collections.abc import Callable, Coroutine, Generator
 from typing import Any
@@ -153,23 +153,53 @@ def test_portal_provider_call_not_started() -> None:
         provider.call(dummy)
 
 
-def test_process_request_returns_cleanly_when_queue_empty() -> None:
-    class RaceEmptyQueue:
-        def empty(self) -> bool:
-            return False
-
-        def get(self) -> object:
-            msg = "queue.get() should not be used after an empty() pre-check"
-            raise AssertionError(msg)
-
-        def get_nowait(self) -> object:
-            raise queue.Empty
-
+def test_portal_direct_future_dispatch_handles_cancelled_and_shutdown() -> None:
+    """Single-Future call_soon_threadsafe dispatch handles pre-cancelled futures and in-flight stop."""
     provider = PortalProvider()
-    provider._loop = object()  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]
-    provider._request_queue = RaceEmptyQueue()  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage]
+    assert not hasattr(provider, "_request_queue")
 
-    provider._process_request()  # pyright: ignore[reportPrivateUsage]
+    entered = threading.Event()
+
+    async def wait_until_stopped() -> int:
+        entered.set()
+        await asyncio.sleep(10)
+        return 1
+
+    provider.start()
+    try:
+        cancelled_future: concurrent.futures.Future[int] = concurrent.futures.Future()
+        cancelled_future.cancel()
+        ran = False
+
+        async def should_not_run() -> int:
+            nonlocal ran
+            ran = True
+            return 1
+
+        provider.loop.call_soon_threadsafe(provider._dispatch_call, cancelled_future, should_not_run, (), {})
+        assert provider.call(lambda: asyncio.sleep(0, result="ok")) == "ok"
+        assert ran is False
+
+        errors: list[BaseException] = []
+
+        def caller() -> None:
+            try:
+                provider.call(wait_until_stopped)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=caller)
+        thread.start()
+        assert entered.wait(timeout=5.0)
+        provider.stop()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], ImproperConfigurationError)
+        assert "Portal provider stopped" in str(errors[0])
+    finally:
+        if provider.is_running:
+            provider.stop()
 
 
 def test_portal_provider_call_exception() -> None:
@@ -526,15 +556,15 @@ def test_portal_call_isolates_contextvars_across_concurrent_threads() -> None:
         assert results[idx] == (f"tenant-{idx}", f"route-{idx}", f"mutated-{idx}", f"route-{idx}")
 
 
-def test_portal_queued_requests_use_own_caller_context_under_mismatched_wakeup() -> None:
-    """Queued portal requests run in their captured caller context regardless of wakeup context."""
+def test_portal_dispatched_futures_use_own_caller_context() -> None:
+    """Direct call_soon_threadsafe dispatches run each Future in its own captured caller context."""
     correlation_var: contextvars.ContextVar[str] = contextvars.ContextVar("portal_correlation", default="none")
     provider = PortalProvider()
     provider.start()
     try:
         loop = provider.loop
-        result_a: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue()
-        result_b: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue()
+        future_a: concurrent.futures.Future[str] = concurrent.futures.Future()
+        future_b: concurrent.futures.Future[str] = concurrent.futures.Future()
 
         async def read_correlation() -> str:
             return correlation_var.get()
@@ -548,15 +578,93 @@ def test_portal_queued_requests_use_own_caller_context_under_mismatched_wakeup()
 
         ctx_a = capture("corr-alpha")
         ctx_b = capture("corr-beta")
-        ctx_other = capture("corr-other")
 
-        provider._request_queue.put((read_correlation, (), {}, result_a, [], ctx_a))  # pyright: ignore[reportPrivateUsage]
-        provider._request_queue.put((read_correlation, (), {}, result_b, [], ctx_b))  # pyright: ignore[reportPrivateUsage]
+        loop.call_soon_threadsafe(provider._dispatch_call, future_a, read_correlation, (), {}, context=ctx_a)
+        loop.call_soon_threadsafe(provider._dispatch_call, future_b, read_correlation, (), {}, context=ctx_b)
 
-        loop.call_soon_threadsafe(provider._process_request, context=ctx_other)  # pyright: ignore[reportPrivateUsage]
-        loop.call_soon_threadsafe(provider._process_request, context=ctx_other)  # pyright: ignore[reportPrivateUsage]
-
-        assert result_a.get(timeout=5.0) == ("corr-alpha", None)
-        assert result_b.get(timeout=5.0) == ("corr-beta", None)
+        assert future_a.result(timeout=5.0) == "corr-alpha"
+        assert future_b.result(timeout=5.0) == "corr-beta"
     finally:
         provider.stop()
+
+
+@pytest.mark.parametrize("via_portal", [False, True])
+@pytest.mark.parametrize("caller_timeout", [5, 0.001, "custom-timeout", None])
+def test_portal_call_with_args_preserves_caller_timeout_kwarg(via_portal: bool, caller_timeout: Any) -> None:
+    """_call_with_args on PortalProvider and Portal passes caller timeout= kwargs intact."""
+
+    async def echo_timeout(tag: str, *, timeout: Any = "unset") -> tuple[str, Any]:
+        await asyncio.sleep(0.01)
+        return tag, timeout
+
+    provider = PortalProvider()
+    provider.start()
+    target: PortalProvider | Portal = Portal(provider) if via_portal else provider
+    try:
+        assert target._call_with_args(echo_timeout, ("req",), {"timeout": caller_timeout}) == ("req", caller_timeout)
+    finally:
+        provider.stop()
+
+
+@pytest.mark.parametrize("via_portal", [False, True])
+def test_portal_timeout_raises_improper_configuration_error_not_timeout_error(via_portal: bool) -> None:
+    """Portal timeout raises ImproperConfigurationError rather than TimeoutError."""
+    cancelled = False
+
+    async def slow_task() -> int:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return 1
+
+    provider = PortalProvider()
+    provider.start()
+    target: PortalProvider | Portal = Portal(provider) if via_portal else provider
+    try:
+        with pytest.raises(ImproperConfigurationError, match="Portal call timed out after") as exc_info:
+            target._call_with_args(slow_task, (), {}, timeout=0.05)
+        assert not isinstance(exc_info.value, TimeoutError)
+    finally:
+        provider.stop()
+    assert cancelled is True
+
+
+def test_portal_provider_concurrent_calls_mix_results_and_exceptions() -> None:
+    """Concurrent PortalProvider.call invocations isolate results and exceptions across threads."""
+    provider = PortalProvider()
+    provider.start()
+    thread_count = 12
+    barrier = threading.Barrier(thread_count)
+    outcomes: dict[int, int | str] = {}
+
+    async def compute(idx: int) -> int:
+        await asyncio.sleep(0.005)
+        if idx % 3 == 0:
+            msg = f"boom-{idx}"
+            raise ValueError(msg)
+        return idx * 10
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            outcomes[idx] = provider.call(compute, idx)
+        except ValueError as exc:
+            outcomes[idx] = str(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(thread_count)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+    finally:
+        provider.stop()
+
+    for i in range(thread_count):
+        if i % 3 == 0:
+            assert outcomes[i] == f"boom-{i}"
+        else:
+            assert outcomes[i] == i * 10

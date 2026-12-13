@@ -3,6 +3,7 @@
 from collections.abc import ItemsView, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
@@ -955,3 +956,75 @@ def test_exception_handler_catches_google_api_error() -> None:
     with handler:
         raise err
     assert isinstance(handler.pending_exception, QueryTimeoutError)
+
+
+@pytest.mark.parametrize("json_serializer", [None, to_json], ids=["none", "default-to-json"])
+@pytest.mark.parametrize(
+    ("raw_value", "expected_value"),
+    [
+        pytest.param(Decimal("12.34"), 12.34, id="decimal"),
+        pytest.param(Decimal("NaN"), None, id="decimal-nan"),
+        pytest.param(Decimal("Infinity"), None, id="decimal-inf"),
+        pytest.param(Decimal("-Infinity"), None, id="decimal-neg-inf"),
+        pytest.param(float("nan"), None, id="float-nan"),
+        pytest.param(float("inf"), None, id="float-inf"),
+        pytest.param(float("-inf"), None, id="float-neg-inf"),
+    ],
+)
+def test_bigquery_create_parameters_normalizes_json_decimal_and_non_finite_floats(
+    json_serializer: "Callable[[Any], str] | None", raw_value: Any, expected_value: Any
+) -> None:
+    """Default BigQuery JSON normalization converts Decimal to float and non-finite values to None."""
+    payload = {"value": raw_value, "nested": {"items": [raw_value, {"leaf": Decimal("12.34")}]}}
+    params = create_parameters({"payload": payload}, json_serializer=json_serializer)
+
+    param = cast("Any", params[0])
+    assert param.type_ == "JSON"
+    assert param.value == {"value": expected_value, "nested": {"items": [expected_value, {"leaf": 12.34}]}}
+    if expected_value is not None:
+        assert type(param.value["value"]) is float
+    assert type(param.value["nested"]["items"][1]["leaf"]) is float
+    api_repr = param.to_api_repr()
+    assert api_repr["parameterType"] == {"type": "JSON"}
+
+
+@pytest.mark.parametrize("json_serializer", [None, to_json], ids=["none", "default-to-json"])
+def test_bigquery_create_parameters_normalizes_json_array_elements(
+    json_serializer: "Callable[[Any], str] | None",
+) -> None:
+    """ARRAY<JSON> parameters normalize Decimal and non-finite floats across default serializers."""
+    items = [
+        {"amount": Decimal("12.34"), "bad": float("nan")},
+        {"nested": [Decimal("NaN"), float("inf"), float("-inf")]},
+    ]
+    params = create_parameters({"items": items}, json_serializer=json_serializer)
+
+    param = cast("Any", params[0])
+    assert isinstance(param, bigquery.ArrayQueryParameter)
+    assert param.array_type == "JSON"
+    assert param.values == [{"amount": 12.34, "bad": None}, {"nested": [None, None, None]}]
+    assert type(param.values[0]["amount"]) is float
+    api_repr = param.to_api_repr()
+    assert api_repr["parameterType"] == {"type": "ARRAY", "arrayType": {"type": "JSON"}}
+
+
+def test_bigquery_create_parameters_preserves_custom_json_serializer_override() -> None:
+    """Custom json_serializer remains authoritative for BigQuery JSON and ARRAY<JSON> parameters."""
+    seen: list[Any] = []
+
+    def custom_serializer(value: Any) -> str:
+        seen.append(value)
+        return '{"custom":"encoded","amount":"12.34"}'
+
+    scalar_param = cast(
+        "Any", create_parameters({"payload": {"amount": Decimal("12.34")}}, json_serializer=custom_serializer)[0]
+    )
+    array_param = cast(
+        "Any", create_parameters({"items": [{"amount": Decimal("12.34")}]}, json_serializer=custom_serializer)[0]
+    )
+
+    assert scalar_param.type_ == "JSON"
+    assert scalar_param.value == {"custom": "encoded", "amount": "12.34"}
+    assert array_param.array_type == "JSON"
+    assert array_param.values == [{"custom": "encoded", "amount": "12.34"}]
+    assert seen == [{"amount": Decimal("12.34")}, {"amount": Decimal("12.34")}]

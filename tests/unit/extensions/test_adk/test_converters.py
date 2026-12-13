@@ -528,3 +528,91 @@ def test_record_to_session_empty_events() -> None:
     )
     session = record_to_session(session_record, [])
     assert session.events == []
+
+
+@pytest.mark.parametrize(
+    ("text", "branch", "custom_metadata"),
+    [("hello", None, None), ("with-branch", "main", {"source": "unit"}), (None, "sub", {"flag": True})],
+    ids=["plain-text", "branch-and-metadata", "no-content"],
+)
+def test_event_to_record_uses_snake_case_keys_without_by_alias(
+    text: str | None, branch: str | None, custom_metadata: dict | None
+) -> None:
+    """event_to_record matches model_dump(exclude_none=True, mode='json') without by_alias=True."""
+    event = _make_event(text=text, branch=branch, custom_metadata=custom_metadata)
+    record = event_to_record(event, "app", "u1", "s1")
+    expected = event.model_dump(exclude_none=True, mode="json")
+
+    assert record["event_data"] == expected
+    assert "invocation_id" in record["event_data"]
+    assert "invocationId" not in record["event_data"]
+    assert "nodeInfo" not in record["event_data"]
+
+
+@pytest.mark.parametrize(
+    ("actions_state", "expect_same_object", "expect_actions_key"),
+    [("none_value", False, False), ("present", True, True), ("absent", True, False)],
+    ids=["actions-none-copies-and-strips", "actions-present-zero-copy", "actions-absent-zero-copy"],
+)
+def test_event_to_record_skips_redundant_copy_for_actions(
+    monkeypatch: pytest.MonkeyPatch, actions_state: str, expect_same_object: bool, expect_actions_key: bool
+) -> None:
+    """event_to_record copies event_data only when 'actions' is present and None."""
+    event = _make_event(text="copy-check")
+    payload: dict[str, object] = {
+        "id": event.id,
+        "invocation_id": event.invocation_id,
+        "author": event.author,
+        "timestamp": event.timestamp,
+    }
+    if actions_state == "none_value":
+        payload["actions"] = None
+    elif actions_state == "present":
+        payload["actions"] = {"state_delta": {"k": "v"}}
+
+    monkeypatch.setattr(Event, "model_dump", lambda _self, **_kwargs: payload)
+
+    record = event_to_record(event, "app", "u1", "s1")
+
+    assert (record["event_data"] is payload) is expect_same_object
+    assert ("actions" in record["event_data"]) is expect_actions_key
+
+
+def test_record_to_session_batch_event_deserialization_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """record_to_session batch deserializes via TypeAdapter and falls back cleanly on overrides."""
+    from sqlspec.extensions.adk._types import StoredSession
+
+    session_record = StoredSession(
+        id="s-batch",
+        app_name="app",
+        user_id="u1",
+        state={},
+        create_time=datetime.now(UTC),
+        update_time=datetime.now(UTC),
+    )
+    events = [
+        _make_event(event_id="evt-1", text="one", state_delta={"a": 1}),
+        _make_event(event_id="evt-2", text="two", branch="b1"),
+        _make_event(event_id="evt-3", text="three", custom_metadata={"m": 3}),
+    ]
+    records = [event_to_record(evt, "app", "u1", "s-batch") for evt in events]
+    records[1]["event_data"]["actions"] = None
+
+    restored = record_to_session(session_record, records)
+    assert [evt.id for evt in restored.events] == ["evt-1", "evt-2", "evt-3"]
+    assert restored.events[0].actions.state_delta == {"a": 1}
+    assert restored.events[1].actions.state_delta == {}
+    assert restored.events[2].custom_metadata == {"m": 3}
+
+    fallback_calls: list[str] = []
+    original_validate = Event.model_validate.__func__  # type: ignore[attr-defined]
+
+    @classmethod  # type: ignore[misc]
+    def tracking_validate(cls: type[Event], data: dict, **kwargs: object) -> Event:
+        fallback_calls.append(str(data.get("id", "")))
+        return original_validate(cls, data, **kwargs)
+
+    monkeypatch.setattr(Event, "model_validate", tracking_validate)
+    restored_fallback = record_to_session(session_record, records)
+    assert [evt.id for evt in restored_fallback.events] == ["evt-1", "evt-2", "evt-3"]
+    assert fallback_calls == ["evt-1", "evt-2", "evt-3"]

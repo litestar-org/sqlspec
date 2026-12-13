@@ -927,3 +927,84 @@ def test_parse_order_expression_explains_predicate_rejection() -> None:
     assert "Invalid ORDER BY expression" in message
     assert "sql.raw('u.login_count > 0')" in message
     assert "CASE WHEN" in message
+
+
+@pytest.mark.parametrize(
+    ("column_text", "dialect", "allow_alias"),
+    [
+        pytest.param("COUNT(*) AS total", None, True, id="count-alias"),
+        pytest.param("MAX(price)", None, True, id="max-func"),
+        pytest.param("price * 2", "postgres", False, id="binary-postgres"),
+        pytest.param("COALESCE(a, b)", "mysql", True, id="coalesce-mysql"),
+    ],
+)
+def test_parse_column_expression_caches_and_isolates_template_copies(
+    column_text: str, dialect: str | None, allow_alias: bool
+) -> None:
+    """Repeated non-identifier column templates reuse cached ASTs as independent copies."""
+    parsing_utils._parse_column_expression_cached.cache_clear()
+    warm = parse_column_expression(column_text, dialect=dialect, allow_alias=allow_alias)
+    expected_sql = warm.sql(dialect=dialect)
+
+    with patch.object(exp, "maybe_parse", side_effect=AssertionError("unexpected re-parse")):
+        first = parse_column_expression(column_text, dialect=dialect, allow_alias=allow_alias)
+        second = parse_column_expression(column_text, dialect=dialect, allow_alias=allow_alias)
+
+        assert first is not second
+        assert first.sql(dialect=dialect) == expected_sql
+        assert second.sql(dialect=dialect) == expected_sql
+
+        first.set("this", exp.column("mutated_col"))
+        if isinstance(first, exp.Alias):
+            first.set("alias", exp.to_identifier("mutated_alias"))
+
+        third = parse_column_expression(column_text, dialect=dialect, allow_alias=allow_alias)
+        assert third is not first
+        assert third is not second
+        assert third.sql(dialect=dialect) == expected_sql
+        assert "mutated" not in third.sql(dialect=dialect)
+
+
+def test_parse_column_expression_cache_separates_allow_alias_flag() -> None:
+    """Cached column template entries keep allow_alias=True and allow_alias=False distinct."""
+    parsing_utils._parse_column_expression_cached.cache_clear()
+    aliased = parse_column_expression("name AS user_name", allow_alias=True)
+    assert isinstance(aliased, exp.Alias)
+    assert aliased.sql() == "name AS user_name"
+
+    with pytest.raises(SQLBuilderError, match="Invalid column expression"):
+        parse_column_expression("name AS user_name", allow_alias=False)
+
+
+@pytest.mark.parametrize(
+    ("condition_text", "dialect"),
+    [
+        pytest.param("age > 18 AND status = 'active'", None, id="compound-default"),
+        pytest.param("category = $1", "postgres", id="dollar-param-postgres"),
+        pytest.param("LENGTH(name) > 5", "sqlite", id="func-sqlite"),
+    ],
+)
+def test_parse_condition_expression_caches_and_isolates_template_copies(
+    condition_text: str, dialect: str | None
+) -> None:
+    """Repeated string condition templates reuse cached ASTs as independent copies."""
+    parsing_utils._parse_condition_expression_cached.cache_clear()
+    builder = sql.select(dialect=dialect) if dialect is not None else None
+    warm = parse_condition_expression(condition_text, builder=builder)
+    expected_sql = warm.sql(dialect=dialect)
+
+    with patch.object(exp, "maybe_parse", side_effect=AssertionError("unexpected re-parse")):
+        first = parse_condition_expression(condition_text, builder=builder)
+        second = parse_condition_expression(condition_text, builder=builder)
+
+        assert first is not second
+        assert first.sql(dialect=dialect) == expected_sql
+        assert second.sql(dialect=dialect) == expected_sql
+
+        first.set("this", exp.column("corrupted_col"))
+
+        third = parse_condition_expression(condition_text, builder=builder)
+        assert third is not first
+        assert third is not second
+        assert third.sql(dialect=dialect) == expected_sql
+        assert "corrupted_col" not in third.sql(dialect=dialect)

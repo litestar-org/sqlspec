@@ -271,7 +271,7 @@ async def test_async_driver_releases_pooled_statement(aiosqlite_async_driver: Ai
 
     assert failing_pooled._raw_sql == ""
     assert failing_pooled._processed_state is Empty
-    assert failing_pooled._filters == []
+    assert failing_pooled.filters == []
     assert failing_pooled._statement_config is get_default_config()
 
 

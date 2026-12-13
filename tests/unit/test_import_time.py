@@ -2,6 +2,7 @@
 
 import ast
 import importlib
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -100,6 +101,24 @@ def test_import_sqlspec_does_not_import_heavy_optional_deps_in_process() -> None
 
     leaked = [name for name in FORBIDDEN if name in sys.modules]
     assert not leaked, f"import sqlspec eagerly imported: {leaked}"
+
+
+def test_bare_import_sqlspec_skips_logging_and_compiler() -> None:
+    """Bare ``import sqlspec`` does not load logging, compiler, or importlib.metadata."""
+    script = """
+import sys
+import sqlspec
+
+version = sqlspec.__version__
+loaded = [
+    name
+    for name in ("sqlspec.utils.logging", "sqlspec.core.compiler", "importlib.metadata")
+    if name in sys.modules
+]
+assert version, "missing __version__"
+assert loaded == [], f"bare import loaded unexpected modules: {loaded}"
+"""
+    subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
 
 
 def test_unit_pytest_session_does_not_load_docker_or_integration_plugins() -> None:
@@ -317,6 +336,36 @@ DIALECT_DICTIONARY_LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
 
 DIALECT_DICTIONARY_PACKAGES: tuple[str, ...] = tuple(DIALECT_DICTIONARY_LAZY_EXPORTS)
 """Shared data-dictionary dialect packages exposing PEP 562 lazy dictionary exports."""
+
+COMPILED_BARREL_FREE_MODULES: tuple[str, ...] = (
+    "sqlspec/adapters/db2/migrations.py",
+    "sqlspec/adapters/mssql_python/migrations.py",
+    "sqlspec/adapters/oracledb/migrations.py",
+    "sqlspec/adapters/pg8000/adk/_sql.py",
+    "sqlspec/adapters/pg8000/type_converter.py",
+    "sqlspec/adapters/pydrda/adk/_sql.py",
+    "sqlspec/adapters/pydrda/migrations.py",
+    "sqlspec/adapters/pymssql/migrations.py",
+    "sqlspec/adapters/sqlanywhere/migrations.py",
+    "sqlspec/adapters/sybase/migrations.py",
+    "sqlspec/extensions/adk/maintenance.py",
+    "sqlspec/extensions/adk/migrations/reconcile.py",
+    "sqlspec/extensions/events/migrations/reconcile.py",
+    "sqlspec/extensions/litestar/tenant.py",
+)
+"""Compiled modules that must import directly from compiled submodules rather than excluded package barrels."""
+
+EXCLUDED_PACKAGE_BARRELS: frozenset[str] = frozenset({
+    "sqlspec.builder",
+    "sqlspec.driver",
+    "sqlspec.observability",
+    "sqlspec.utils.serializers",
+    "sqlspec.utils.tenant",
+    "sqlspec.extensions.events",
+    "sqlspec.extensions.adk",
+    "sqlspec.extensions.adk.memory",
+})
+"""Excluded package ``__init__.py`` barrels that compiled modules must not import from."""
 
 
 def test_every_adapter_package_is_registered() -> None:
@@ -581,6 +630,71 @@ loaded_blocked = [
 ]
 assert not loaded_blocked, f"loaded blocked drivers: {{loaded_blocked}}"
 """
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("module_path", COMPILED_BARREL_FREE_MODULES)
+def test_compiled_modules_avoid_excluded_package_barrels(module_path: str) -> None:
+    """Compiled modules import directly from compiled submodules rather than excluded package barrels."""
+    source_path = Path(module_path)
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=module_path)
+    pkg_parts = list(source_path.parent.parts)
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.level > 0:
+            base_parts = pkg_parts[: -(node.level - 1)] if node.level > 1 else pkg_parts
+            target_parts = [*base_parts, *node.module.split(".")] if node.module else base_parts
+            target_module = ".".join(target_parts)
+        else:
+            target_module = node.module or ""
+        if target_module in EXCLUDED_PACKAGE_BARRELS:
+            names = ", ".join(alias.name for alias in node.names)
+            violations.append(f"{module_path}:{node.lineno}: from {target_module} import {names}")
+
+    assert not violations, "Found excluded package barrel imports:\n" + "\n".join(violations)
+
+
+@pytest.mark.parametrize(
+    ("module_name", "class_name", "driver_dep", "version_table", "expected"),
+    [
+        ("sqlspec.adapters.db2.migrations", "Db2SyncMigrationTracker", "ibm_db", "APP.VERSIONS", "APP"),
+        ("sqlspec.adapters.db2.migrations", "Db2SyncMigrationTracker", "ibm_db", '"app".VERSIONS', '"app"'),
+        ("sqlspec.adapters.db2.migrations", "Db2SyncMigrationTracker", "ibm_db", "VERSIONS", None),
+        ("sqlspec.adapters.pydrda.migrations", "PydrdaSyncMigrationTracker", "drda", "APP.VERSIONS", "APP"),
+        ("sqlspec.adapters.pydrda.migrations", "PydrdaSyncMigrationTracker", "drda", '"app".VERSIONS', '"app"'),
+        ("sqlspec.adapters.pydrda.migrations", "PydrdaSyncMigrationTracker", "drda", "VERSIONS", None),
+    ],
+)
+def test_migration_tracker_catalog_schema_name(
+    module_name: str, class_name: str, driver_dep: str, version_table: str, expected: "str | None"
+) -> None:
+    """Db2 and PyDRDA migration trackers preserve exact catalog schema normalization outputs."""
+    if importlib.util.find_spec(driver_dep) is None:
+        pytest.skip(f"{driver_dep} is not installed")
+    script = (
+        f"import importlib; "
+        f"tracker_cls = getattr(importlib.import_module({module_name!r}), {class_name!r}); "
+        f"assert tracker_cls({version_table!r}).catalog_schema_name() == {expected!r}"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"), [(None, "_sqlspec_tenant_context"), ("primary", "_sqlspec_tenant_context_primary")]
+)
+def test_litestar_tenant_receipt_key(key: "str | None", expected: str) -> None:
+    """Litestar tenant_receipt_key preserves exact shared and keyed scope receipt names."""
+    if importlib.util.find_spec("litestar") is None:
+        pytest.skip("litestar is not installed")
+    script = (
+        "from sqlspec.extensions.litestar.tenant import tenant_receipt_key; "
+        f"assert tenant_receipt_key({key!r}) == {expected!r}"
+    )
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
 

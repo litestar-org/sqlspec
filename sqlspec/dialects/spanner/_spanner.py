@@ -9,10 +9,12 @@ generation always emits valid GoogleSQL.
 
 from typing import TYPE_CHECKING, Any
 
+from sqlglot import generator
 from sqlglot.dialects.bigquery import BigQuery
+from sqlglot.generators.bigquery import BigQueryGenerator
 from sqlglot.tokenizer_core import TokenType
 
-from sqlspec.dialects.spanner._generators import SpannerGenerator
+from sqlspec.dialects.spanner._generators import SpannerGenerator, spanner_dispatch
 from sqlspec.dialects.spanner._parsers import SpannerParser, attach_hints, normalize_spanner_tokens
 
 if TYPE_CHECKING:
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
     from sqlglot.tokenizer_core import Token
 
 __all__ = ("Spanner",)
+
+_DISPATCH_ATTR = "_dispatch"
 
 
 class SpannerTokenizer(BigQuery.Tokenizer):
@@ -39,6 +43,12 @@ class Spanner(BigQuery):
     Tokenizer = SpannerTokenizer
     Parser = SpannerParser
     Generator = SpannerGenerator
+
+    def generator(self, **opts: Any) -> generator.Generator:
+        """Return a BigQuery generator whose dispatch table carries the Spanner handlers."""
+        instance = BigQueryGenerator(dialect=self, **opts)
+        setattr(instance, _DISPATCH_ATTR, spanner_dispatch(getattr(instance, _DISPATCH_ATTR)))
+        return instance
 
     def parse(self, sql: str, **opts: Any) -> "list[exp.Expr | None]":
         """Parse Spanner SQL statements and attach hints."""

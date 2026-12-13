@@ -49,7 +49,7 @@ from sqlspec.core._pool import get_processed_state_pool
 from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.core.hashing import hash_filters
 from sqlspec.core.metrics import StackExecutionMetrics
-from sqlspec.core.parameters import ParameterProcessor
+from sqlspec.core.parameters import ParameterDeclaration, ParameterProcessor
 from sqlspec.core.parameters._processor import structural_fingerprint, value_fingerprint
 from sqlspec.core.result._base import SQLResult, StackResult
 from sqlspec.core.splitter import (
@@ -61,7 +61,6 @@ from sqlspec.core.splitter import (
     split_sql_script,
 )
 from sqlspec.core.stack import StackOperation, StatementStack
-from sqlspec.core.statement import _parse_order_item
 from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, TableMetadata, VersionInfo
 from sqlspec.exceptions import SQLParsingError, SQLSpecError
 from sqlspec.typing import Empty
@@ -129,9 +128,9 @@ def test_rebind_processor_is_cleared_on_reset() -> None:
     assert statement._rebind_processor is None
 
 
-def test_parse_order_item_is_module_level_and_order_by_still_compiles() -> None:
+def test_parse_order_item_is_owned_by_sql_and_order_by_still_compiles() -> None:
     """ORDER BY string parsing should work through the extracted helper."""
-    order_expr = _parse_order_item("name DESC", None, True)
+    order_expr = SQL._parse_order_item("name DESC", None, True)
     assert isinstance(order_expr, exp.Ordered)
     statement = SQL("SELECT id, name FROM users").order_by("name", "id DESC")
     (compiled_sql, _) = statement.compile()
@@ -304,7 +303,7 @@ def test_sql_reset_clears_state() -> None:
     stmt = SQL(expression, LimitOffsetFilter(1, 0), statement_config=config, is_many=True, is_script=True, user_id=1)
     stmt._compiled_from_cache = True
     stmt._hash = 123
-    stmt._sql_param_counters["user_id"] = 1
+    stmt._next_parameter_name("user_id")
     stmt._processed_state = ProcessedState("SELECT 1", [1], operation_type="SELECT")
     filters_ref = stmt._filters
     named_ref = stmt._named_parameters
@@ -892,8 +891,7 @@ def test_sql_copy_recompiles_on_structure_change() -> None:
 @requires_interpreted
 def test_sql_copy_recompiles_on_filter_change() -> None:
     """Cached state should be discarded when filters change."""
-    original = SQL("SELECT * FROM users WHERE id = ?", 1)
-    original._filters.append(LimitOffsetFilter(10, 0))
+    original = SQL("SELECT * FROM users WHERE id = ?", 1, LimitOffsetFilter(10, 0))
     state = ProcessedState(
         compiled_sql="SELECT * FROM users WHERE id = ?",
         execution_parameters=[1],
@@ -2185,3 +2183,208 @@ def test_sql_order_by_rejects_invalid_modifiers(
 @pytest.mark.parametrize("dialect", ["postgres", Postgres, Postgres()], ids=["name", "class", "instance"])
 def test_sql_dialect_keyword_accepts_sqlglot_dialects(dialect: Any) -> None:
     assert SQL("SELECT 1", dialect=dialect).dialect == "postgres"
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_positional", "expected_named", "expected_is_many"),
+    [
+        pytest.param((), [], {}, False, id="zero-args"),
+        pytest.param(("alice",), ["alice"], {}, False, id="single-str"),
+        pytest.param((42,), [42], {}, False, id="single-int"),
+        pytest.param((3.5,), [3.5], {}, False, id="single-float"),
+        pytest.param((True,), [True], {}, False, id="single-bool"),
+        pytest.param((None,), [None], {}, False, id="single-none"),
+        pytest.param(({"id": 7},), [], {"id": 7}, False, id="single-dict"),
+        pytest.param(((1, 2, 3),), [1, 2, 3], {}, False, id="single-tuple"),
+        pytest.param(([1, 2],), [1, 2], {}, False, id="single-list-scalar"),
+        pytest.param(([(1,), (2,)],), [(1,), (2,)], {}, True, id="auto-detect-many"),
+    ],
+)
+def test_sql_init_fast_path_and_deferred_containers(
+    raw_args: tuple[Any, ...], expected_positional: list[Any], expected_named: dict[str, Any], expected_is_many: bool
+) -> None:
+    """SQL.__init__ fast path preserves parameters while deferring _filters and _sql_param_counters."""
+    stmt = SQL("SELECT ?", *raw_args)
+    assert stmt.positional_parameters == expected_positional
+    assert stmt.named_parameters == expected_named
+    assert stmt.is_many is expected_is_many
+    assert stmt._filters is None
+    assert stmt._sql_param_counters is None
+    assert stmt.filters == []
+
+
+def test_sql_init_single_dict_fast_path_copies_mapping() -> None:
+    """Mutating the input dict after SQL(sql, mapping) does not mutate statement named parameters."""
+    payload = {"id": 1}
+    stmt = SQL("SELECT :id", payload)
+    payload["id"] = 999
+    assert stmt.named_parameters == {"id": 1}
+
+
+def test_sql_nullable_filters_equality_hash_views_and_lifecycle() -> None:
+    """Nullable _filters behaves identically across None, empty list, and populated states."""
+    none_stmt = SQL("SELECT * FROM users")
+    empty_list_stmt = SQL("SELECT * FROM users")
+    empty_list_stmt._filters = []
+    filtered_stmt = SQL("SELECT * FROM users", LimitOffsetFilter(10, 0))
+
+    assert none_stmt._filters is None
+    assert none_stmt == empty_list_stmt
+    assert hash(none_stmt) == hash(empty_list_stmt)
+    assert none_stmt != filtered_stmt
+    assert empty_list_stmt != filtered_stmt
+
+    assert len(none_stmt.get_filters_view()) == 0
+    assert list(none_stmt.get_filters_view()) == []
+    assert len(empty_list_stmt.get_filters_view()) == 0
+    assert len(filtered_stmt.get_filters_view()) == 1
+
+    assert none_stmt.copy()._filters is None
+    assert empty_list_stmt.copy()._filters is None
+    assert filtered_stmt.copy().filters == [LimitOffsetFilter(10, 0)]
+
+    unchanged, pending_none = none_stmt._take_pending_filters()
+    assert unchanged is none_stmt
+    assert pending_none == []
+
+    unchanged_empty, pending_empty = empty_list_stmt._take_pending_filters()
+    assert unchanged_empty is empty_list_stmt
+    assert pending_empty == []
+
+    stripped, pending_filters = filtered_stmt._take_pending_filters()
+    assert stripped is not filtered_stmt
+    assert stripped._filters is None
+    assert pending_filters == [LimitOffsetFilter(10, 0)]
+
+    none_stmt.compile()
+    empty_list_stmt.compile()
+    none_state = none_stmt.get_processed_state()
+    assert isinstance(none_state, ProcessedState)
+    assert none_stmt._can_reuse_cached_state(none_state) is True
+    assert empty_list_stmt._can_reuse_cached_state(none_state) is True
+    assert filtered_stmt._can_reuse_cached_state(none_state) is False
+
+
+def test_sql_compile_direct_fast_path_matches_pipeline_and_invalidates_on_reset() -> None:
+    """Direct compile_to_state() matches pipeline.compile_with_pipeline and honors cache resets."""
+    reset_statement_pipeline_cache()
+    config = StatementConfig(
+        dialect="postgres",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.NUMERIC,
+            supported_parameter_styles={ParameterStyle.NAMED_COLON, ParameterStyle.NUMERIC},
+        ),
+    )
+    stmt = SQL(
+        "SELECT CAST(:id AS INTEGER), :name FROM users WHERE id = :id",
+        {"id": 42, "name": "alice"},
+        statement_config=config,
+    )
+    compiled_sql, compiled_params = stmt.compile()
+    state = stmt.get_processed_state()
+    assert isinstance(state, ProcessedState)
+    first_processor = config._cached_processor
+    assert first_processor is not None
+
+    expected = pipeline_module.compile_with_pipeline(
+        config,
+        "SELECT CAST(:id AS INTEGER), :name FROM users WHERE id = :id",
+        {"id": 42, "name": "alice"},
+        is_many=False,
+    )
+    assert compiled_sql == expected.compiled_sql
+    assert compiled_params == expected.execution_parameters
+    assert state.operation_type == expected.operation_type
+    assert state.operation_profile == expected.operation_profile
+    assert state.parameter_profile == expected.parameter_profile
+    assert state.parameter_casts == expected.parameter_casts
+
+    reset_statement_pipeline_cache()
+    stmt_after_reset = SQL("SELECT :id", {"id": 7}, statement_config=config)
+    stmt_after_reset.compile()
+    assert config._cached_processor is not None
+    assert config._cached_processor is not first_processor
+
+
+@requires_interpreted
+def test_sql_compile_non_pooled_skips_processed_state_pool() -> None:
+    """Non-pooled SQL.compile() constructs ProcessedState directly without touching the state pool."""
+    reset_statement_pipeline_cache()
+    stmt = SQL("SELECT ?", 1)
+    with patch("sqlspec.core.statement.get_processed_state_pool") as mock_pool:
+        compiled_sql, params = stmt.compile()
+    assert compiled_sql == "SELECT ?"
+    assert params == [1]
+    mock_pool.assert_not_called()
+
+
+def test_sql_compile_static_script_mode_never_serves_stale_cached_sql() -> None:
+    """needs_static_script_compilation produces distinct SQL per parameter value while recording fingerprint."""
+    reset_statement_pipeline_cache()
+    config = StatementConfig(
+        dialect="sqlite",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.QMARK,
+            supported_parameter_styles={ParameterStyle.QMARK},
+            needs_static_script_compilation=True,
+        ),
+    )
+    stmt_one = SQL("SELECT ?", 1, statement_config=config)
+    stmt_two = SQL("SELECT ?", 2, statement_config=config)
+
+    sql_one, params_one = stmt_one.compile()
+    sql_two, params_two = stmt_two.compile()
+
+    assert sql_one != sql_two
+    assert "1" in sql_one
+    assert "2" in sql_two
+    assert params_one is None
+    assert params_two is None
+    state_one = stmt_one.get_processed_state()
+    state_two = stmt_two.get_processed_state()
+    assert isinstance(state_one, ProcessedState)
+    assert isinstance(state_two, ProcessedState)
+    assert state_one.parameter_fingerprint == structural_fingerprint([1], is_many=False)
+    assert state_two.parameter_fingerprint == structural_fingerprint([2], is_many=False)
+
+
+@pytest.mark.parametrize(
+    ("is_many", "is_script", "with_filter"),
+    [
+        pytest.param(False, False, False, id="plain"),
+        pytest.param(False, True, True, id="script-with-filter"),
+        pytest.param(True, False, False, id="execute-many"),
+    ],
+)
+def test_sql_pickle_and_deepcopy_preserve_filters_params_and_flags(
+    is_many: bool, is_script: bool, with_filter: bool
+) -> None:
+    """pickle and deepcopy preserve filters, parameters, declared_parameters, is_many, and is_script."""
+    decl = (ParameterDeclaration(name="id", type_str="int", description="user id", required=True),)
+    args: tuple[Any, ...] = ([(1,), (2,)],) if is_many else ({"id": 42},)
+    if with_filter:
+        args = (*args, LimitOffsetFilter(10, 5))
+    stmt = SQL("SELECT * FROM users WHERE id = :id", *args, is_many=is_many, declared_parameters=decl)
+    if is_script:
+        stmt = stmt.as_script()
+
+    for restored in (pickle.loads(pickle.dumps(stmt)), copy.deepcopy(stmt)):
+        assert restored == stmt
+        assert restored.filters == stmt.filters
+        assert restored.named_parameters == stmt.named_parameters
+        assert restored.positional_parameters == stmt.positional_parameters
+        assert restored.declared_parameters == decl
+        assert restored.is_many is is_many
+        assert restored.is_script is is_script
+
+
+@requires_interpreted
+def test_sql_paginate_allocates_single_copy() -> None:
+    """SQL.paginate applies LIMIT and OFFSET in one _copy_base allocation."""
+    stmt = SQL("SELECT id FROM users")
+    with patch.object(SQL, "_copy_base", autospec=True, side_effect=SQL._copy_base) as copy_spy:
+        paginated = stmt.paginate(page=3, page_size=25)
+    assert copy_spy.call_count == 1
+    compiled_sql, _ = paginated.compile()
+    assert "LIMIT 25" in compiled_sql.upper()
+    assert "OFFSET 50" in compiled_sql.upper()

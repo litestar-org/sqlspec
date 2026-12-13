@@ -1,12 +1,13 @@
 """Unit tests for observability logging helpers."""
 
 import logging
+from typing import Any
 
 import pytest
 
 from sqlspec import create_event, default_statement_observer
 from sqlspec.observability import LoggingConfig, OTelConsoleFormatter, OTelJSONFormatter
-from sqlspec.observability._observer import SQL_LOGGER_NAME
+from sqlspec.observability._observer import SQL_LOGGER_NAME, create_statement_observer
 
 
 def test_logging_config_defaults() -> None:
@@ -304,8 +305,6 @@ def test_sql_log_driver_excluded_by_default(caplog) -> None:
 
 def test_sql_log_driver_included_when_enabled(caplog) -> None:
     """Test that driver IS in logs when include_driver_name=True."""
-    from sqlspec.observability._observer import create_statement_observer
-
     caplog.set_level(logging.INFO, logger="sqlspec.sql")
 
     config = LoggingConfig(include_driver_name=True)
@@ -434,3 +433,64 @@ def test_otel_console_formatter_escapes_control_characters() -> None:
     assert r"correlation_id=cid-1\nforged=true" in output
     assert r"sqlspec.bind_key=bind\tkey\x00\x7f\x85\x9b" in output
     assert r"db.statement=SELECT 'a\nb'" in output
+
+
+class _TrackingCloudFormatter:
+    """Minimal CloudLogFormatter spy that records formatting invocations."""
+
+    __slots__ = ("calls",)
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def format(
+        self,
+        level: str,
+        message: str,
+        *,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
+        span_id: str | None = None,
+        duration_ms: float | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _ = (correlation_id, trace_id, span_id, duration_ms, extra)
+        self.calls.append((level, message))
+        return {"severity": level, "sqlspec.tracked": True}
+
+
+@pytest.mark.parametrize(("level", "expected_calls"), [(logging.WARNING, 0), (logging.ERROR, 0), (logging.INFO, 1)])
+def test_statement_observer_guards_info_level_before_cloud_formatting(
+    caplog: pytest.LogCaptureFixture, level: int, expected_calls: int
+) -> None:
+    """Statement observer exits early before cloud formatting when sqlspec.sql disables INFO."""
+    sql_logger = logging.getLogger(SQL_LOGGER_NAME)
+    original_level = sql_logger.level
+    tracker = _TrackingCloudFormatter()
+    observer = create_statement_observer(LoggingConfig(), cloud_formatter=tracker)
+    event = create_event(
+        sql="SELECT 1",
+        parameters={"a": 1},
+        driver="SqliteDriver",
+        adapter="SqliteConfig",
+        bind_key="primary",
+        operation="SELECT",
+        execution_mode="single",
+        is_many=False,
+        is_script=False,
+        rows_affected=1,
+        duration_s=0.001,
+        correlation_id="test-token-placeholder",
+        storage_backend=None,
+        started_at=0.0,
+    )
+    try:
+        sql_logger.setLevel(level)
+        caplog.clear()
+        with caplog.at_level(level, logger=SQL_LOGGER_NAME):
+            observer(event)
+        sql_records = [record for record in caplog.records if record.name == SQL_LOGGER_NAME]
+        assert len(tracker.calls) == expected_calls
+        assert len(sql_records) == expected_calls
+    finally:
+        sql_logger.setLevel(original_level)

@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from sqlspec import config as config_module
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig, AiosqliteConnectionContext
 from sqlspec.adapters.aiosqlite.driver import AiosqliteSessionContext
 from sqlspec.adapters.asyncmy.config import AsyncmyConfig
@@ -26,6 +27,8 @@ from sqlspec.driver import (
     SyncDataDictionaryBase,
     SyncDriverAdapterBase,
 )
+from sqlspec.loader import SQLFileLoader
+from sqlspec.observability import ObservabilityConfig
 from tests.conftest import requires_interpreted
 
 if TYPE_CHECKING:
@@ -378,3 +381,53 @@ def test_specialized_adapters_keep_provide_session_override(config_type: type[An
         else AsyncDatabaseConfig.provide_session
     )
     assert config_type.provide_session is not base_method
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_prepare_driver_skips_redundant_attach_observability_until_generation_advances(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config: Any = AiosqliteConfig() if asynchronous else SqliteConfig()
+    driver: Any = (
+        _DummyAsyncDriver(connection=object(), statement_config=config.statement_config)
+        if asynchronous
+        else _DummySyncDriver(connection=object(), statement_config=config.statement_config)
+    )
+    attach_calls = 0
+    original_attach = type(driver).attach_observability
+
+    def tracked_attach(driver_self: Any, runtime: Any) -> None:
+        nonlocal attach_calls
+        if driver_self is driver:
+            attach_calls += 1
+        original_attach(driver_self, runtime)
+
+    monkeypatch.setattr(type(driver), "attach_observability", tracked_attach)
+
+    runtime = config.get_observability_runtime()
+    config._prepare_driver(driver)
+    assert attach_calls == 1
+    assert driver._observability is runtime
+    assert driver._observability_generation == runtime.hook_generation
+
+    config._prepare_driver(driver)
+    assert attach_calls == 1
+
+    runtime.register_lifecycle_hook("on_query_start", lambda _ctx: None)
+    config._prepare_driver(driver)
+    assert attach_calls == 2
+    assert driver._observability_generation == runtime.hook_generation
+
+    config.attach_observability(ObservabilityConfig())
+    new_runtime = config.get_observability_runtime()
+    assert new_runtime is not runtime
+    config._prepare_driver(driver)
+    assert attach_calls == 3
+    assert driver._observability is new_runtime
+
+
+def test_config_defers_sql_file_loader_import_until_migration_loader_is_requested() -> None:
+    assert "SQLFileLoader" not in vars(config_module)
+    config = SqliteConfig()
+    loader = config.get_migration_loader()
+    assert isinstance(loader, SQLFileLoader)

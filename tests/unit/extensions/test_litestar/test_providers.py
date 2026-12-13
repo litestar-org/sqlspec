@@ -1040,3 +1040,82 @@ def test_search_provider_escape_opt_out() -> None:
     compiled_sql, params = _search_compiled(provider, "50%_off")
     assert "ESCAPE" not in compiled_sql
     assert list(params) == ["%50%_off%"]
+
+
+@pytest.mark.parametrize(
+    ("config", "dep_key", "call_kwargs", "expected"),
+    [
+        (
+            {"pagination_type": "limit_offset", "pagination_size": 15},
+            "limit_offset_filter",
+            {"current_page": 3, "page_size": 10},
+            LimitOffsetFilter(limit=10, offset=20),
+        ),
+        (
+            {"sort_field": ["created_at", "name"], "sort_order": "asc"},
+            "order_by_filter",
+            {"field_name": "name", "sort_order": "desc"},
+            OrderByFilter(field_name="name", sort_order="desc"),
+        ),
+        (
+            {"search": "name,email", "search_ignore_case": True},
+            "search_filter",
+            {"search_string": "alice", "ignore_case": False},
+            SearchFilter(field_name={"name", "email"}, value="alice", ignore_case=False, escape_wildcards=True),
+        ),
+        (
+            {"in_fields": [FieldNameType("status", str)]},
+            "status_in_filter",
+            {"status_values": ["active"]},
+            InCollectionFilter(field_name="status", values=["active"]),
+        ),
+        (
+            {"not_in_fields": [FieldNameType("role", str)]},
+            "role_not_in_filter",
+            {"role_values": ["guest"]},
+            NotInCollectionFilter(field_name="role", values=["guest"]),
+        ),
+        (
+            {"null_fields": "deleted_at"},
+            "deleted_at_null_filter",
+            {"deleted_at_is_null": True},
+            NullFilter(field_name="deleted_at"),
+        ),
+        (
+            {"not_null_fields": "verified_at"},
+            "verified_at_not_null_filter",
+            {"verified_at_is_not_null": True},
+            NotNullFilter(field_name="verified_at"),
+        ),
+        (
+            {"created_at": True},
+            "created_filter",
+            {"created_at_before": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)},
+            BeforeAfterFilter(field_name="created_at", before=dt.datetime(2026, 1, 1, tzinfo=dt.UTC), after=None),
+        ),
+    ],
+    ids=[
+        "limit_offset",
+        "order_by",
+        "search",
+        "in_fields",
+        "not_in_fields",
+        "null_fields",
+        "not_null_fields",
+        "created_at",
+    ],
+)
+def test_litestar_provider_parametrized_filter_seams(
+    config: FilterConfig, dep_key: str, call_kwargs: dict[str, Any], expected: Any
+) -> None:
+    """Litestar provider dependencies build expected filter objects across all filter families."""
+    provider = create_filter_dependencies(config)[dep_key].dependency
+    result = provider(**call_kwargs)
+    assert result == expected
+
+
+def test_litestar_provider_rejects_unknown_order_by_field() -> None:
+    """Litestar order_by_filter dependency raises ValidationException for unknown fields."""
+    provider = create_filter_dependencies({"sort_field": ["id"]})["order_by_filter"].dependency
+    with pytest.raises(ValidationException, match="Invalid orderBy field"):
+        provider(field_name="unknown_field")

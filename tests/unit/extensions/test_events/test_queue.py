@@ -106,15 +106,28 @@ async def test_async_table_queue_empty_poll_backoff_is_bounded_and_resets(
     assert sleeps == [0.08, 0.08, 0.01, 0.08]
 
 
-def test_table_queue_empty_poll_backoff_state_is_bounded(tmp_path: Any) -> None:
+@pytest.mark.parametrize(
+    ("poll_interval", "expected_delay", "records_metric"),
+    [(None, 0.0, False), (0.0, 0.0, False), (-0.5, 0.0, False), (0.25, 0.25, True)],
+)
+def test_table_queue_empty_poll_delay_records_metric_and_reset_is_noop(
+    tmp_path: Any, poll_interval: float | None, expected_delay: float, records_metric: bool
+) -> None:
     config = SqliteConfig(connection_config={"database": str(tmp_path / "bounded-backoff.db")})
     queue = SyncTableEventQueue(config)
 
-    for index in range(1_025):
-        queue._next_empty_poll_delay(f"channel-{index}", 0.1)
+    assert not hasattr(queue, "_empty_poll_delays")
+    assert not hasattr(queue, "_empty_poll_lock")
+    assert queue._next_empty_poll_delay("alerts", poll_interval) == expected_delay
 
-    assert len(queue._empty_poll_delays) == 1_024
-    assert "channel-0" not in queue._empty_poll_delays
+    metric_key = f"{queue._runtime.diagnostics_key}.events.poll.backoff"
+    snapshot = queue._runtime.metrics_snapshot()
+    if records_metric:
+        assert snapshot[metric_key] == expected_delay
+    else:
+        assert metric_key not in snapshot
+
+    queue._reset_empty_poll_delay("alerts")
 
 
 def test_table_queue_batch_records_have_deterministic_created_order() -> None:

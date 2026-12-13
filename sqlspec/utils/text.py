@@ -15,7 +15,13 @@ from sqlspec.exceptions import AmbiguousIdentifierError
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from librt.strings import BytesWriter as _LibrtBytesWriter
     from mypy_extensions import i64
+
+try:
+    from librt.strings import BytesWriter
+except ImportError:
+    BytesWriter = None  # type: ignore[assignment,misc]
 
 __all__ = (
     "camelize",
@@ -80,80 +86,6 @@ _LOWER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"postgres", "postgre
 _UPPER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"snowflake", "sf"})
 _UPPER_IF_LOWER_DIALECTS: Final[frozenset[str]] = frozenset({"oracle", "db2"})
 _USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
-
-
-@lru_cache(maxsize=64)
-def _slugify_separator_patterns(separator: str) -> "tuple[re.Pattern[str], re.Pattern[str]]":
-    """Return cached strip and collapse regexes for a custom slugify separator."""
-    escaped_separator = re.escape(separator)
-    return (re.compile(rf"^{escaped_separator}+|{escaped_separator}+$"), re.compile(rf"{escaped_separator}+"))
-
-
-def _snake_case_ascii_native(string: str) -> str:
-    """Convert an ASCII string to snake_case using an unboxed index loop."""
-    length: i64 = len(string)
-    cleaned: list[int] = []
-    idx: i64 = 0
-    while idx < length:
-        code: i64 = ord(string[idx])
-        if (
-            (_ORD_A_UPPER <= code <= _ORD_Z_UPPER)
-            or (_ORD_A_LOWER <= code <= _ORD_Z_LOWER)
-            or (_ORD_ZERO <= code <= _ORD_NINE)
-            or code == _ORD_UNDERSCORE
-        ):
-            cleaned.append(code)
-        elif code == _ORD_AT or (code < _ASCII_LOW_MASK_LIMIT and ((_ASCII_SEP_LOW_MASK >> code) & 1) != 0):
-            cleaned.append(_ORD_UNDERSCORE)
-        idx += 1
-
-    cleaned_len: i64 = len(cleaned)
-    if cleaned_len == 0:
-        return ""
-
-    out = bytearray()
-    prev_was_underscore = True
-    idx = 0
-    while idx < cleaned_len:
-        code = cleaned[idx]
-        if code == _ORD_UNDERSCORE:
-            if not prev_was_underscore:
-                out.append(_ORD_UNDERSCORE)
-                prev_was_underscore = True
-            idx += 1
-            continue
-        if _ORD_A_UPPER <= code <= _ORD_Z_UPPER:
-            if idx > 0 and not prev_was_underscore:
-                prev_code: i64 = cleaned[idx - 1]
-                if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
-                    out.append(_ORD_UNDERSCORE)
-                elif (_ORD_A_UPPER <= prev_code <= _ORD_Z_UPPER) and idx + 1 < cleaned_len:
-                    next_code: i64 = cleaned[idx + 1]
-                    if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
-                        out.append(_ORD_UNDERSCORE)
-            out.append(code + _ASCII_CASE_OFFSET)
-            prev_was_underscore = False
-        else:
-            out.append(code)
-            prev_was_underscore = False
-        idx += 1
-
-    if out and out[-1] == _ORD_UNDERSCORE:
-        out.pop()
-    return out.decode("ascii")
-
-
-def _snake_case_ascii_regex(string: str) -> str:
-    """Convert an ASCII string to snake_case using translation and ASCII regexes."""
-    cleaned = string.translate(_SNAKE_CASE_ASCII_CLEAN_TRANS)
-    if not cleaned:
-        return ""
-    if not cleaned.islower():
-        cleaned = _SNAKE_CASE_ASCII_LOWER_OR_DIGIT_TO_UPPER.sub("_", cleaned)
-        cleaned = _SNAKE_CASE_ASCII_UPPER_TO_UPPER_LOWER.sub("_", cleaned)
-        cleaned = cleaned.lower()
-    cleaned = cleaned.strip("_")
-    return _SNAKE_CASE_MULTIPLE_UNDERSCORES.sub("_", cleaned) if "__" in cleaned else cleaned
 
 
 def sanitize_single_line(value: str, *, max_length: int, pattern: "re.Pattern[str]") -> str:
@@ -461,3 +393,117 @@ def resolve_catalog_identifier(requested: str, candidates: "Iterable[str]") -> "
         "use the exact quoted name"
     )
     raise AmbiguousIdentifierError(msg)
+
+
+@lru_cache(maxsize=64)
+def _slugify_separator_patterns(separator: str) -> "tuple[re.Pattern[str], re.Pattern[str]]":
+    """Return cached strip and collapse regexes for a custom slugify separator."""
+    escaped_separator = re.escape(separator)
+    return (re.compile(rf"^{escaped_separator}+|{escaped_separator}+$"), re.compile(rf"{escaped_separator}+"))
+
+
+def _snake_case_ascii_native(string: str) -> str:
+    """Convert an ASCII string to snake_case using an unboxed index loop."""
+    length: i64 = len(string)
+    cleaned: list[int] = []
+    idx: i64 = 0
+    while idx < length:
+        code: i64 = ord(string[idx])
+        if (
+            (_ORD_A_UPPER <= code <= _ORD_Z_UPPER)
+            or (_ORD_A_LOWER <= code <= _ORD_Z_LOWER)
+            or (_ORD_ZERO <= code <= _ORD_NINE)
+            or code == _ORD_UNDERSCORE
+        ):
+            cleaned.append(code)
+        elif code == _ORD_AT or (code < _ASCII_LOW_MASK_LIMIT and ((_ASCII_SEP_LOW_MASK >> code) & 1) != 0):
+            cleaned.append(_ORD_UNDERSCORE)
+        idx += 1
+
+    cleaned_len: i64 = len(cleaned)
+    if cleaned_len == 0:
+        return ""
+    if BytesWriter is not None:
+        return _encode_snake_case_librt(BytesWriter(), cleaned, cleaned_len)
+    return _encode_snake_case_bytearray(cleaned, cleaned_len)
+
+
+def _encode_snake_case_librt(writer: "_LibrtBytesWriter", cleaned: "list[int]", cleaned_len: "i64") -> str:
+    """Encode cleaned ASCII code points into snake_case using ``librt.strings.BytesWriter``."""
+    prev_was_underscore = True
+    idx: i64 = 0
+    while idx < cleaned_len:
+        code: i64 = cleaned[idx]
+        if code == _ORD_UNDERSCORE:
+            if not prev_was_underscore:
+                writer.append(_ORD_UNDERSCORE)
+                prev_was_underscore = True
+            idx += 1
+            continue
+        if _ORD_A_UPPER <= code <= _ORD_Z_UPPER:
+            if idx > 0 and not prev_was_underscore:
+                prev_code: i64 = cleaned[idx - 1]
+                if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
+                    writer.append(_ORD_UNDERSCORE)
+                elif (_ORD_A_UPPER <= prev_code <= _ORD_Z_UPPER) and idx + 1 < cleaned_len:
+                    next_code: i64 = cleaned[idx + 1]
+                    if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
+                        writer.append(_ORD_UNDERSCORE)
+            writer.append(code + _ASCII_CASE_OFFSET)
+            prev_was_underscore = False
+        else:
+            writer.append(code)
+            prev_was_underscore = False
+        idx += 1
+
+    raw = writer.getvalue()
+    if raw.endswith(b"_"):
+        raw = raw[:-1]
+    return raw.decode("ascii")
+
+
+def _encode_snake_case_bytearray(cleaned: "list[int]", cleaned_len: "i64") -> str:
+    """Encode cleaned ASCII code points into snake_case using a pure-Python ``bytearray``."""
+    out = bytearray()
+    prev_was_underscore = True
+    idx: i64 = 0
+    while idx < cleaned_len:
+        code: i64 = cleaned[idx]
+        if code == _ORD_UNDERSCORE:
+            if not prev_was_underscore:
+                out.append(_ORD_UNDERSCORE)
+                prev_was_underscore = True
+            idx += 1
+            continue
+        if _ORD_A_UPPER <= code <= _ORD_Z_UPPER:
+            if idx > 0 and not prev_was_underscore:
+                prev_code: i64 = cleaned[idx - 1]
+                if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
+                    out.append(_ORD_UNDERSCORE)
+                elif (_ORD_A_UPPER <= prev_code <= _ORD_Z_UPPER) and idx + 1 < cleaned_len:
+                    next_code: i64 = cleaned[idx + 1]
+                    if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
+                        out.append(_ORD_UNDERSCORE)
+            out.append(code + _ASCII_CASE_OFFSET)
+            prev_was_underscore = False
+        else:
+            out.append(code)
+            prev_was_underscore = False
+        idx += 1
+
+    if out and out[-1] == _ORD_UNDERSCORE:
+        out.pop()
+    return out.decode("ascii")
+
+
+def _snake_case_ascii_regex(string: str) -> str:
+    """Convert an ASCII string to snake_case using translation and ASCII regexes."""
+    cleaned = string.translate(_SNAKE_CASE_ASCII_CLEAN_TRANS)
+    if not cleaned:
+        return ""
+    if not cleaned.islower():
+        cleaned = _SNAKE_CASE_ASCII_LOWER_OR_DIGIT_TO_UPPER.sub("_", cleaned)
+        cleaned = _SNAKE_CASE_ASCII_UPPER_TO_UPPER_LOWER.sub("_", cleaned)
+        cleaned = cleaned.lower()
+    cleaned = cleaned.strip("_")
+    return _SNAKE_CASE_MULTIPLE_UNDERSCORES.sub("_", cleaned) if "__" in cleaned else cleaned

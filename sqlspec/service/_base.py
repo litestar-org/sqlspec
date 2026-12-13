@@ -13,7 +13,8 @@ from sqlspec.service._core import (
     _async_get_one,
     _async_paginate,
     _AsyncBeginTransactionContext,
-    _connection_in_transaction,
+    _session_bind_key,
+    _session_in_transaction,
     _sync_exists,
     _sync_get_one,
     _sync_paginate,
@@ -168,15 +169,13 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
             return nullcontext(cast("AsyncDriverT", active))
         if self._session is not None and self._config is None and self._read_config is None:
             return nullcontext(self._session)
-        if self._session is not None and (
-            self._session._transaction_depth > 0 or _connection_in_transaction(self._session)
-        ):
+        if self._session is not None and _session_in_transaction(self._session):
             return nullcontext(self._session)
         group = replica_group if replica_group is not None else self._default_replica_group
         writer_bind = (
             self._config.bind_key
             if self._config is not None
-            else (self._session.observability.bind_key if self._session is not None else None)
+            else (_session_bind_key(self._session) if self._session is not None else None)
         )
         entry = RoutingContext.get_entry(writer_bind)
         if group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
@@ -288,8 +287,15 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         Returns:
             An OffsetPagination with a total, or CursorPagination with page tokens.
         """
+        borrowed = self._borrowed_read_session(session)
         return await _async_paginate(
-            self.provide_session(session, read_only=True), statement, parameters, schema_type, count_with_window, kwargs
+            None if borrowed is not None else self.provide_session(session, read_only=True),
+            statement,
+            parameters,
+            schema_type,
+            count_with_window,
+            kwargs,
+            driver=borrowed,
         )
 
     @overload
@@ -342,16 +348,18 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         Raises:
             ImproperConfigurationError: Filters conflict with the requested pagination mode.
         """
+        borrowed = self._borrowed_read_session(session)
         return cast(
             "OffsetPagination[SchemaT] | OffsetPagination[dict[str, Any]]",
             await _async_paginate(
-                self.provide_session(session, read_only=True),
+                None if borrowed is not None else self.provide_session(session, read_only=True),
                 statement,
                 parameters,
                 schema_type,
                 count_with_window,
                 kwargs,
                 mode="limit_offset",
+                driver=borrowed,
             ),
         )
 
@@ -404,16 +412,18 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         if "count_with_window" in kwargs:
             msg = "count_with_window is incompatible with cursor pagination"
             raise ImproperConfigurationError(msg)
+        borrowed = self._borrowed_read_session(session)
         return cast(
             "CursorPagination[SchemaT] | CursorPagination[dict[str, Any]]",
             await _async_paginate(
-                self.provide_session(session, read_only=True),
+                None if borrowed is not None else self.provide_session(session, read_only=True),
                 statement,
                 parameters,
                 schema_type,
                 False,
                 kwargs,
                 mode="cursor",
+                driver=borrowed,
             ),
         )
 
@@ -484,8 +494,15 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         Raises:
             NotFoundError: If the query returns zero rows.
         """
+        borrowed = self._borrowed_read_session(session)
         return await _async_get_one(
-            self.provide_session(session, read_only=True), statement, parameters, schema_type, error_message, kwargs
+            None if borrowed is not None else self.provide_session(session, read_only=True),
+            statement,
+            parameters,
+            schema_type,
+            error_message,
+            kwargs,
+            driver=borrowed,
         )
 
     async def exists(
@@ -507,7 +524,14 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         Returns:
             True if at least one row exists, False otherwise.
         """
-        return await _async_exists(self.provide_session(session, read_only=True), statement, parameters, kwargs)
+        borrowed = self._borrowed_read_session(session)
+        return await _async_exists(
+            None if borrowed is not None else self.provide_session(session, read_only=True),
+            statement,
+            parameters,
+            kwargs,
+            driver=borrowed,
+        )
 
     async def begin(self, *, session: AsyncDriverT | None = None) -> None:
         """Begin a database transaction on the underlying session.
@@ -542,6 +566,25 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
             The underlying driver session bound to the active transaction.
         """
         return _AsyncBeginTransactionContext(self)
+
+    def _borrowed_read_session(self, session: AsyncDriverT | None) -> AsyncDriverT | None:
+        service_type = type(self)
+        if (
+            service_type.provide_session is not SQLSpecAsyncService.provide_session
+            or service_type.provide_replica_session is not SQLSpecAsyncService.provide_replica_session
+        ):
+            return None
+        if session is not None:
+            return session
+        active = _transaction_session(self._transaction_key)
+        if active is not None:
+            return cast("AsyncDriverT", active)
+        if self._session is not None:
+            if self._config is None and self._read_config is None:
+                return self._session
+            if _session_in_transaction(self._session):
+                return self._session
+        return None
 
 
 class SQLSpecSyncService(Generic[SyncDriverT]):
@@ -671,15 +714,13 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
             return nullcontext(cast("SyncDriverT", active))
         if self._session is not None and self._config is None and self._read_config is None:
             return nullcontext(self._session)
-        if self._session is not None and (
-            self._session._transaction_depth > 0 or _connection_in_transaction(self._session)
-        ):
+        if self._session is not None and _session_in_transaction(self._session):
             return nullcontext(self._session)
         group = replica_group if replica_group is not None else self._default_replica_group
         writer_bind = (
             self._config.bind_key
             if self._config is not None
-            else (self._session.observability.bind_key if self._session is not None else None)
+            else (_session_bind_key(self._session) if self._session is not None else None)
         )
         entry = RoutingContext.get_entry(writer_bind)
         if group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
@@ -791,8 +832,15 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         Returns:
             An OffsetPagination with a total, or CursorPagination with page tokens.
         """
+        borrowed = self._borrowed_read_session(session)
         return _sync_paginate(
-            self.provide_session(session, read_only=True), statement, parameters, schema_type, count_with_window, kwargs
+            None if borrowed is not None else self.provide_session(session, read_only=True),
+            statement,
+            parameters,
+            schema_type,
+            count_with_window,
+            kwargs,
+            driver=borrowed,
         )
 
     @overload
@@ -845,16 +893,18 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         Raises:
             ImproperConfigurationError: Filters conflict with the requested pagination mode.
         """
+        borrowed = self._borrowed_read_session(session)
         return cast(
             "OffsetPagination[SchemaT] | OffsetPagination[dict[str, Any]]",
             _sync_paginate(
-                self.provide_session(session, read_only=True),
+                None if borrowed is not None else self.provide_session(session, read_only=True),
                 statement,
                 parameters,
                 schema_type,
                 count_with_window,
                 kwargs,
                 mode="limit_offset",
+                driver=borrowed,
             ),
         )
 
@@ -907,16 +957,18 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         if "count_with_window" in kwargs:
             msg = "count_with_window is incompatible with cursor pagination"
             raise ImproperConfigurationError(msg)
+        borrowed = self._borrowed_read_session(session)
         return cast(
             "CursorPagination[SchemaT] | CursorPagination[dict[str, Any]]",
             _sync_paginate(
-                self.provide_session(session, read_only=True),
+                None if borrowed is not None else self.provide_session(session, read_only=True),
                 statement,
                 parameters,
                 schema_type,
                 False,
                 kwargs,
                 mode="cursor",
+                driver=borrowed,
             ),
         )
 
@@ -987,8 +1039,15 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         Raises:
             NotFoundError: If the query returns zero rows.
         """
+        borrowed = self._borrowed_read_session(session)
         return _sync_get_one(
-            self.provide_session(session, read_only=True), statement, parameters, schema_type, error_message, kwargs
+            None if borrowed is not None else self.provide_session(session, read_only=True),
+            statement,
+            parameters,
+            schema_type,
+            error_message,
+            kwargs,
+            driver=borrowed,
         )
 
     def exists(
@@ -1010,7 +1069,14 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         Returns:
             True if at least one row exists, False otherwise.
         """
-        return _sync_exists(self.provide_session(session, read_only=True), statement, parameters, kwargs)
+        borrowed = self._borrowed_read_session(session)
+        return _sync_exists(
+            None if borrowed is not None else self.provide_session(session, read_only=True),
+            statement,
+            parameters,
+            kwargs,
+            driver=borrowed,
+        )
 
     def begin(self, *, session: SyncDriverT | None = None) -> None:
         """Begin a database transaction on the underlying session.
@@ -1045,3 +1111,22 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
             The underlying driver session bound to the active transaction.
         """
         return _SyncBeginTransactionContext(self)
+
+    def _borrowed_read_session(self, session: SyncDriverT | None) -> SyncDriverT | None:
+        service_type = type(self)
+        if (
+            service_type.provide_session is not SQLSpecSyncService.provide_session
+            or service_type.provide_replica_session is not SQLSpecSyncService.provide_replica_session
+        ):
+            return None
+        if session is not None:
+            return session
+        active = _transaction_session(self._transaction_key)
+        if active is not None:
+            return cast("SyncDriverT", active)
+        if self._session is not None:
+            if self._config is None and self._read_config is None:
+                return self._session
+            if _session_in_transaction(self._session):
+                return self._session
+        return None

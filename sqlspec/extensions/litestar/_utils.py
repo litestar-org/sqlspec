@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -24,6 +24,27 @@ __all__ = (
 _SCOPE_NAMESPACE = "_sqlspec"
 
 
+class StoreLease(NamedTuple):
+    """How a session store operation reaches the database for the calling task.
+
+    Attributes:
+        session: Open request session to borrow, or ``None`` when the store opens its own session.
+        manual: Whether the borrowed request session runs in ``manual`` commit mode.
+        discard: Whether the store must roll back its own session because the request failed.
+    """
+
+    session: Any
+    manual: bool
+    discard: bool
+
+
+_OWN_SESSION_LEASE: Final = StoreLease(None, False, False)
+_DISCARD_LEASE: Final = StoreLease(None, False, True)
+_REQUEST_HOLDER: "ContextVar[_RequestSessionHolder | None]" = ContextVar(
+    "sqlspec_litestar_request_session_holder", default=None
+)
+
+
 def get_sqlspec_scope_state(scope: "Scope", key: str, default: Any = None, pop: bool = False) -> Any:
     """Get an internal value from connection scope state.
 
@@ -36,8 +57,10 @@ def get_sqlspec_scope_state(scope: "Scope", key: str, default: Any = None, pop: 
     Returns:
         Value mapped to ``key`` in internal connection scope namespace.
     """
-    namespace = scope.setdefault(_SCOPE_NAMESPACE, {})  # type: ignore[misc]
-    return namespace.pop(key, default) if pop else namespace.get(key, default)  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+    namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+    if namespace is None:
+        return default
+    return namespace.pop(key, default) if pop else namespace.get(key, default)
 
 
 def set_sqlspec_scope_state(scope: "Scope", key: str, value: Any) -> None:
@@ -58,25 +81,65 @@ def delete_sqlspec_scope_state(scope: "Scope", key: str) -> None:
         scope: The connection scope.
         key: Key to remove under internal namespace in scope state.
     """
-    scope.setdefault(_SCOPE_NAMESPACE, {}).pop(key, None)  # type: ignore[misc]
+    namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+    if namespace is not None:
+        namespace.pop(key, None)
 
 
-class StoreLease(NamedTuple):
-    """How a session store operation reaches the database for the calling task.
+@contextmanager
+def request_session_scope() -> "Generator[_RequestSessionHolder, None, None]":
+    """Install a request session holder owned by the current task for the enclosed request.
 
-    Attributes:
-        session: Open request session to borrow, or ``None`` when the store opens its own session.
-        manual: Whether the borrowed request session runs in ``manual`` commit mode.
-        discard: Whether the store must roll back its own session because the request failed.
+    Yields:
+        The installed holder.
     """
+    holder = _RequestSessionHolder(_current_task())
+    token = _REQUEST_HOLDER.set(holder)
+    try:
+        yield holder
+    finally:
+        _REQUEST_HOLDER.reset(token)
 
-    session: Any
-    manual: bool
-    discard: bool
+
+def publish_request_session(config: Any, session: Any, *, manual: bool = False) -> None:
+    """Fill the current request's holder with the open session for a database configuration.
+
+    Args:
+        config: Database configuration that owns the session.
+        session: Open database session holding the request connection.
+        manual: Whether the request session uses ``manual`` commit mode.
+    """
+    holder = _REQUEST_HOLDER.get()
+    if holder is not None:
+        holder.fill(config, session, manual=manual)
 
 
-_OWN_SESSION_LEASE: Final = StoreLease(None, False, False)
-_DISCARD_LEASE: Final = StoreLease(None, False, True)
+def clear_request_session(session: Any, *, failed: bool = False) -> None:
+    """Mark a request session closed in the current request's holder.
+
+    Args:
+        session: The published session object.
+        failed: Whether the request ended with an error. Later store operations in the
+            owning request task then discard their writes instead of committing them.
+    """
+    holder = _REQUEST_HOLDER.get()
+    if holder is not None:
+        holder.release(session, failed=failed)
+
+
+def resolve_store_lease(config: Any) -> StoreLease:
+    """Return how a store operation in the current task reaches the database for ``config``.
+
+    Args:
+        config: Database configuration to match by identity.
+
+    Returns:
+        The lease for the current task, or an own-session lease outside a request.
+    """
+    holder = _REQUEST_HOLDER.get()
+    if holder is None:
+        return _OWN_SESSION_LEASE
+    return holder.lease(config, _current_task())
 
 
 class _HeldSession:
@@ -154,69 +217,8 @@ class _RequestSessionHolder:
         return _OWN_SESSION_LEASE
 
 
-_REQUEST_HOLDER: "ContextVar[_RequestSessionHolder | None]" = ContextVar(
-    "sqlspec_litestar_request_session_holder", default=None
-)
-
-
 def _current_task() -> "asyncio.Task[Any] | None":
     try:
         return asyncio.current_task()
     except RuntimeError:
         return None
-
-
-@contextmanager
-def request_session_scope() -> "Generator[_RequestSessionHolder, None, None]":
-    """Install a request session holder owned by the current task for the enclosed request.
-
-    Yields:
-        The installed holder.
-    """
-    holder = _RequestSessionHolder(_current_task())
-    token = _REQUEST_HOLDER.set(holder)
-    try:
-        yield holder
-    finally:
-        _REQUEST_HOLDER.reset(token)
-
-
-def publish_request_session(config: Any, session: Any, *, manual: bool = False) -> None:
-    """Fill the current request's holder with the open session for a database configuration.
-
-    Args:
-        config: Database configuration that owns the session.
-        session: Open database session holding the request connection.
-        manual: Whether the request session uses ``manual`` commit mode.
-    """
-    holder = _REQUEST_HOLDER.get()
-    if holder is not None:
-        holder.fill(config, session, manual=manual)
-
-
-def clear_request_session(session: Any, *, failed: bool = False) -> None:
-    """Mark a request session closed in the current request's holder.
-
-    Args:
-        session: The published session object.
-        failed: Whether the request ended with an error. Later store operations in the
-            owning request task then discard their writes instead of committing them.
-    """
-    holder = _REQUEST_HOLDER.get()
-    if holder is not None:
-        holder.release(session, failed=failed)
-
-
-def resolve_store_lease(config: Any) -> StoreLease:
-    """Return how a store operation in the current task reaches the database for ``config``.
-
-    Args:
-        config: Database configuration to match by identity.
-
-    Returns:
-        The lease for the current task, or an own-session lease outside a request.
-    """
-    holder = _REQUEST_HOLDER.get()
-    if holder is None:
-        return _OWN_SESSION_LEASE
-    return holder.lease(config, _current_task())

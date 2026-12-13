@@ -1,9 +1,13 @@
 """Cursor wire format and validation contracts."""
 
 import base64
+import hashlib
+import hmac
 import json
 import math
 import re
+import subprocess
+import sys
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -371,3 +375,140 @@ def test_cursor_codec_stdlib_fallback_parity(monkeypatch: pytest.MonkeyPatch) ->
     decoded = decode_cursor(token, "ord-1", 3, secret=b"secret", encrypted=True)
     assert decoded.values == (42, "alice", None)
     assert decoded.backward is False
+
+
+@pytest.mark.parametrize(
+    "unicode_value", ["café", "東京", "🚀", "héllo~|:世界"], ids=["latin-accent", "cjk", "emoji", "mixed"]
+)
+def test_cursor_unicode_and_hmac_parity_between_msgspec_and_stdlib(
+    monkeypatch: pytest.MonkeyPatch, unicode_value: str
+) -> None:
+    """Non-ASCII unicode values produce byte-identical signed and unsigned tokens under msgspec and stdlib fallback."""
+    from sqlspec.core import _cursor as cursor_module
+
+    secret = b"test-token-placeholder"
+    msgspec_unsigned = encode_cursor([42, unicode_value], "ord-u")
+    msgspec_signed = encode_cursor([42, unicode_value], "ord-u", secret=secret)
+
+    monkeypatch.setattr(cursor_module, "msgspec_cursor_encode", cursor_module._stdlib_cursor_encode)
+    monkeypatch.setattr(cursor_module, "msgspec_cursor_decode", cursor_module._stdlib_cursor_decode)
+
+    stdlib_unsigned = encode_cursor([42, unicode_value], "ord-u")
+    stdlib_signed = encode_cursor([42, unicode_value], "ord-u", secret=secret)
+
+    assert stdlib_unsigned == msgspec_unsigned
+    assert stdlib_signed == msgspec_signed
+    assert decode_cursor(msgspec_unsigned, "ord-u", 2).values == (42, unicode_value)
+    assert decode_cursor(msgspec_signed, "ord-u", 2, secret=secret).values == (42, unicode_value)
+
+
+def test_cursor_payload_deterministic_key_order_and_nan_rejection() -> None:
+    """Both msgspec and stdlib codecs emit canonical key order and reject NaN/Infinity."""
+    from sqlspec.core import _cursor as cursor_module
+
+    payload_a: dict[str, Any] = {"v": 1, "d": "f", "o": "ord-1", "k": [["s", "café"]]}
+    payload_b: dict[str, Any] = {"k": [["s", "café"]], "o": "ord-1", "d": "f", "v": 1}
+
+    encoded_a = cursor_module._encode_cursor_payload(payload_a)
+    encoded_b = cursor_module._encode_cursor_payload(payload_b)
+    stdlib_a = cursor_module._stdlib_cursor_encode(payload_a)
+    stdlib_b = cursor_module._stdlib_cursor_encode(payload_b)
+
+    assert encoded_a == encoded_b == stdlib_a == stdlib_b
+    assert b"\\u" not in stdlib_a
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            cursor_module._stdlib_cursor_encode({"v": non_finite})
+        with pytest.raises(ValueError):
+            encode_cursor([non_finite], "ord-1")
+
+
+@pytest.mark.parametrize("use_stdlib_b64", [False, True], ids=["default-b64", "stdlib-b64"])
+@pytest.mark.parametrize("mode", ["unsigned", "signed", "encrypted"])
+def test_cursor_malformed_base64_padding_raises_invalid_cursor(
+    monkeypatch: pytest.MonkeyPatch, use_stdlib_b64: bool, mode: str
+) -> None:
+    """Invalid base64 padding raises InvalidCursorError across unsigned, signed, and encrypted tokens."""
+    from sqlspec.core import _cursor as cursor_module
+
+    if use_stdlib_b64:
+        monkeypatch.setattr(cursor_module, "_urlsafe_b64decode", base64.urlsafe_b64decode)
+
+    secret = b"test-token-placeholder"
+    bad_body = "a"
+    if mode == "unsigned":
+        with pytest.raises(InvalidCursorError, match="malformed token"):
+            decode_cursor(bad_body, "ord-1", 1)
+    elif mode == "signed":
+        sig = cursor_module._b64(hmac.new(secret, bad_body.encode("ascii"), hashlib.sha256).digest())
+        with pytest.raises(InvalidCursorError, match="malformed token"):
+            decode_cursor(f"{bad_body}.{sig}", "ord-1", 1, secret=secret)
+    else:
+        _enc_key, mac_key = cursor_module._derive_encryption_keys(secret)
+        mac = cursor_module._b64(hmac.new(mac_key, f"e1.{bad_body}".encode("ascii"), hashlib.sha256).digest())
+        with pytest.raises(InvalidCursorError, match="malformed token"):
+            decode_cursor(f"e1.{bad_body}.{mac}", "ord-1", 1, secret=secret, encrypted=True)
+
+
+@pytest.mark.parametrize("use_stdlib_json", [False, True], ids=["msgspec-json", "stdlib-json"])
+@pytest.mark.parametrize(
+    "raw_payload",
+    [b"{bad json", b"", b"\xff\xfe", b"[" * 1500 + b"]" * 1500],
+    ids=["invalid-json", "empty", "invalid-utf8", "deep-nesting"],
+)
+def test_cursor_malformed_json_payload_raises_invalid_cursor(
+    monkeypatch: pytest.MonkeyPatch, use_stdlib_json: bool, raw_payload: bytes
+) -> None:
+    """Malformed JSON/UTF-8 payloads raise InvalidCursorError under both msgspec and stdlib decoders."""
+    from sqlspec.core import _cursor as cursor_module
+
+    if use_stdlib_json:
+        monkeypatch.setattr(cursor_module, "msgspec_cursor_decode", cursor_module._stdlib_cursor_decode)
+
+    token = base64.urlsafe_b64encode(raw_payload).rstrip(b"=").decode("ascii")
+    with pytest.raises(InvalidCursorError, match="malformed token"):
+        decode_cursor(token, "ord-1", 1)
+
+
+@pytest.mark.parametrize(
+    "blocked_prefixes",
+    [("msgspec",), ("librt",), ("msgspec", "librt")],
+    ids=["no-msgspec", "no-librt", "no-msgspec-no-librt"],
+)
+def test_cursor_module_fallback_without_optional_codecs_and_no_typing_pull(blocked_prefixes: tuple[str, ...]) -> None:
+    """Importing sqlspec.core._cursor avoids pulling codecs from _typing and falls back cleanly."""
+    script = f"""
+import importlib.abc
+import sys
+
+blocked = {blocked_prefixes!r}
+
+class _Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if any(fullname == p or fullname.startswith(p + ".") for p in blocked):
+            raise ModuleNotFoundError(fullname, name=fullname)
+        return None
+
+sys.meta_path.insert(0, _Blocker())
+import sqlspec._typing as pt
+import sqlspec.core._cursor as cursor_mod
+
+assert "msgspec_cursor_encode" not in vars(pt)
+assert "msgspec_cursor_decode" not in vars(pt)
+if "msgspec" in blocked:
+    assert "json" not in sys.modules
+    assert cursor_mod.msgspec_cursor_encode is cursor_mod._stdlib_cursor_encode
+    assert cursor_mod.msgspec_cursor_decode is cursor_mod._stdlib_cursor_decode
+
+secret = b"test-token-placeholder"
+token = cursor_mod.encode_cursor([7, "café", b"\\x01\\x02"], "ord-x", secret=secret)
+decoded = cursor_mod.decode_cursor(token, "ord-x", 3, secret=secret)
+assert decoded.values == (7, "café", b"\\x01\\x02")
+
+enc = cursor_mod.encode_cursor([7, "東京"], "ord-x", secret=secret, encrypted=True)
+dec_enc = cursor_mod.decode_cursor(enc, "ord-x", 2, secret=secret, encrypted=True)
+assert dec_enc.values == (7, "東京")
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr or result.stdout

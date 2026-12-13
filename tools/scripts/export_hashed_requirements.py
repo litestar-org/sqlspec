@@ -32,8 +32,9 @@ _HEADER_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)==([^;\s]+?)(?:\s*;\s*
 REQUIREMENT_PROFILES: dict[str, tuple[str, ...]] = {
     "cli": ("cibuildwheel",),
     "runtime": ("typing-extensions", "sqlglot", "mypy-extensions", "rich-click"),
+    "runtime-mypyc": ("librt",),
     "build": ("hatch-mypyc", "hatchling", "typing-extensions", "sqlglot", "mypy-extensions", "rich-click"),
-    "pgo": ("anyio", "pyarrow", "aiosqlite", "duckdb", "adbc-driver-sqlite", "adbc-driver-manager"),
+    "pgo": ("anyio", "pyarrow", "aiosqlite", "duckdb", "adbc-driver-sqlite", "adbc-driver-manager", "msgspec", "librt"),
     "test": ("aiosqlite", "pymssql", "cloud-sql-python-connector", "google-cloud-alloydb-connector"),
     "smoke": ("obstore", "pyarrow"),
     "drivers": (

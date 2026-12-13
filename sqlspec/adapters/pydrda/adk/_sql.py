@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from sqlspec.adapters.pydrda.core import INDEX_EXISTS_SQL, TABLE_EXISTS_SQL, extract_sqlstate, split_db2_table_name
 from sqlspec.adapters.pydrda.type_converter import to_db_timestamp, utc_now
-from sqlspec.extensions.adk import StoredEvent, StoredSession
-from sqlspec.extensions.adk.memory import StoredMemory
+from sqlspec.extensions.adk._types import StoredEvent, StoredSession
+from sqlspec.extensions.adk.memory._types import StoredMemory
 from sqlspec.migrations.schema import SchemaTarget, metadata_has_index
-from sqlspec.utils.serializers import from_json, to_json
+from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier
 
 if TYPE_CHECKING:

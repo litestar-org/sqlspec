@@ -161,7 +161,7 @@ def _run_with_sync_exception_handler(
 ) -> "_SyncResultT | None":
     """Run a sync operation without inheriting an active exception state."""
     exc_handler.__enter__()
-    if sys.exc_info()[1] is not None:
+    if sys.exception() is not None:
         isolated_result, isolated_error, isolated_tb = next(
             _iter_sync_exception_handler(exc_handler, operation, *args, **kwargs)
         )
@@ -199,7 +199,7 @@ async def _run_with_async_exception_handler(
     result: _AsyncResultT | None = None
     error: BaseException | None = None
     traceback: TracebackType | None = None
-    ambient_exception = sys.exc_info()[1]
+    ambient_exception = sys.exception()
     try:
         operation_awaitable = operation(*args, **kwargs)
         if ambient_exception is None:

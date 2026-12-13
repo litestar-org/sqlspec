@@ -361,7 +361,12 @@ def test_sanitize_single_line_rejects_values_outside_pattern() -> None:
         "A",
         "foo",
         "fooBar",
+        "fooBar_",
+        "__hello__",
+        "a---",
         "FooBar",
+        "camelCase",
+        "userID",
         "HTTPResponse",
         "getHTTPResponseCode",
         "user2FAEnabled",
@@ -372,8 +377,10 @@ def test_sanitize_single_line_rejects_values_outside_pattern() -> None:
         "  --foo__bar--  ",
         "XML2JSONParser",
         "v2Beta1API",
+        "already_snake",
         "already_snake_case",
         "123ABCdef",
+        "12345",
         "foo\tbar\nbaz\x1cqux",
         "O'Brien",
         "can'tStopWon'tStop",
@@ -381,10 +388,24 @@ def test_sanitize_single_line_rejects_values_outside_pattern() -> None:
         "!@#$%^&*()",
     ],
 )
-def test_snake_case_dual_mode_parity(sample: str) -> None:
-    """Native ASCII scanner and ASCII regex path match the full regex pipeline."""
+def test_snake_case_dual_mode_parity(monkeypatch: pytest.MonkeyPatch, sample: str) -> None:
+    """Native ASCII scanner (BytesWriter and bytearray fallback) matches the regex pipeline."""
     native = text_utils._snake_case_ascii_native(sample)  # pyright: ignore[reportPrivateUsage]
     regex = text_utils._snake_case_ascii_regex(sample)  # pyright: ignore[reportPrivateUsage]
     assert native == regex
+    monkeypatch.setattr(text_utils, "BytesWriter", None)
+    fallback = text_utils._snake_case_ascii_native(sample)  # pyright: ignore[reportPrivateUsage]
+    assert fallback == native
+    monkeypatch.undo()
     snake_case.cache_clear()
     assert snake_case(sample) == native
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [("helloMörld", "hello_mörld"), ("caféBar", "cafébar"), ("naïveApproach_", "naïve_approach")],
+)
+def test_snake_case_non_ascii_parity(sample: str, expected: str) -> None:
+    """Non-ASCII inputs route through the Unicode regex path cleanly."""
+    snake_case.cache_clear()
+    assert snake_case(sample) == expected

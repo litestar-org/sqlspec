@@ -23,6 +23,7 @@ from sqlspec.adapters.duckdb.core import (
     apply_driver_features,
     build_connection_config,
     build_statement_config,
+    cleanup_duckdb_profile_path,
     default_statement_config,
     resolve_rowcount,
 )
@@ -163,8 +164,18 @@ def test_driver_init_does_not_apply_driver_features_when_statement_config_is_non
     driver_features: dict[str, Any] = {"json_serializer": lambda value: "[]"}
     driver = DuckDBDriver(connection=connection, statement_config=None, driver_features=driver_features)
 
-    assert driver.driver_features is not driver_features
-    assert driver.driver_features == driver_features
+    assert driver.driver_features is driver_features
+
+    driver._ensure_statement_profiling(connection)
+    try:
+        assert driver.driver_features is not driver_features
+        assert "_duckdb_profile_path" in driver.driver_features
+        assert "_duckdb_profile_path" not in driver_features
+    finally:
+        driver._profile_guard = None
+        driver._profile_finalizer = None
+        if driver._created_profile_path is not None:
+            cleanup_duckdb_profile_path(driver._created_profile_path)
 
 
 def test_driver_init_apply_driver_features_not_called_when_statement_config_provided() -> None:
@@ -175,8 +186,7 @@ def test_driver_init_apply_driver_features_not_called_when_statement_config_prov
     )
 
     assert driver.statement_config is default_statement_config
-    assert driver.driver_features is not driver_features
-    assert driver.driver_features == driver_features
+    assert driver.driver_features is driver_features
 
 
 def test_driver_init_custom_json_serializer_identity_preserved_through_session() -> None:
@@ -551,3 +561,39 @@ def test_duckdb_config_reuses_idle_task_connections_sequentially_and_isolates_co
 
     assert pool._idle_task_holders == []
     assert pool.size() == 0
+
+
+def test_build_connection_config_excludes_max_idle_task_connections() -> None:
+    """build_connection_config strips pool-only max_idle_task_connections from DuckDB connect kwargs."""
+    built = build_connection_config({"database": ":memory:", "max_idle_task_connections": 2})
+    assert built == {"database": ":memory:"}
+
+
+@pytest.mark.parametrize("limit", [0, 2, 16])
+def test_duckdb_config_forwards_max_idle_task_connections(limit: int) -> None:
+    """DuckDBConfig forwards max_idle_task_connections to DuckDBConnectionPool and caps idle task reuse."""
+    config = DuckDBConfig(connection_config={"database": ":memory:", "max_idle_task_connections": limit})
+    pool = config.provide_pool()
+    assert pool._max_idle_task_connections == limit
+
+    async def _run() -> None:
+        all_entered = asyncio.Event()
+        entered = 0
+
+        async def worker(idx: int) -> None:
+            nonlocal entered
+            with config.provide_session() as session:
+                assert session.select_value("SELECT ?", idx) == idx
+                entered += 1
+                if entered == 5:
+                    all_entered.set()
+                await all_entered.wait()
+
+        await asyncio.gather(*(asyncio.create_task(worker(idx)) for idx in range(5)))
+        await asyncio.sleep(0)
+        assert len(pool._idle_task_holders) == min(limit, 5)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        config.close_pool()

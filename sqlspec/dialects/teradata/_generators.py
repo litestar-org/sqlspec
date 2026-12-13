@@ -52,11 +52,15 @@ def teradata_datatype_sql(gen: generator.Generator, expression: exp.DataType) ->
 
 def teradata_select_sql(gen: generator.Generator, expression: exp.Select) -> str:
     """Render TOP limits or QUALIFY offset pagination without mutating input."""
+    limit = expression.args.get("limit")
+    has_offset = expression.args.get("offset") is not None
+    if limit is None and not has_offset:
+        return _BASE_SELECT_TRANSFORM(gen, expression)
     working = expression.copy()
-    limit = working.args.get("limit")
-    if isinstance(limit, exp.Fetch):
-        working.set("limit", _fetch_to_limit(limit))
-    if working.args.get("offset") is not None:
+    working_limit = working.args.get("limit")
+    if isinstance(working_limit, exp.Fetch):
+        working.set("limit", _fetch_to_limit(working_limit))
+    if has_offset:
         return _BASE_SELECT_TRANSFORM(gen, _page_query(working, copy=False))
     return _BASE_SELECT_TRANSFORM(gen, working)
 
@@ -68,6 +72,8 @@ def teradata_set_operation_sql(gen: generator.Generator, expression: exp.SetOper
     if expression.args.get("limit") is not None:
         query = expression.copy()
         limit = query.args.pop("limit")
+        if isinstance(limit, exp.Fetch):
+            limit = _fetch_to_limit(limit)
         order = query.args.pop("order", None)
         cte = query.args.pop("with_", None)
         _strip_order_table_qualifiers(query, order)
@@ -77,8 +83,8 @@ def teradata_set_operation_sql(gen: generator.Generator, expression: exp.SetOper
         result.set("limit", limit)
         result.set("order", order)
         result.set("with_", cte)
-        return teradata_select_sql(gen, result)
-    return gen.set_operations(expression.copy())
+        return _BASE_SELECT_TRANSFORM(gen, result)
+    return gen.set_operations(expression)
 
 
 TERADATA_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
@@ -89,12 +95,22 @@ TERADATA_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
     exp.Except: teradata_set_operation_sql,
 }
 
+_teradata_overlay_cache: (
+    tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None
+) = None
+
 
 def teradata_dispatch(
     base_dispatch: dict[type[exp.Expr], Callable[..., str]],
 ) -> dict[type[exp.Expr], Callable[..., str]]:
     """Overlay Vantage handlers without changing shared SQLGlot tables."""
-    return {**base_dispatch, **TERADATA_TRANSFORMS}
+    global _teradata_overlay_cache
+    cache = _teradata_overlay_cache
+    if cache is not None and cache[0] is base_dispatch:
+        return cache[1]
+    overlay = {**base_dispatch, **TERADATA_TRANSFORMS}
+    _teradata_overlay_cache = (base_dispatch, overlay)
+    return overlay
 
 
 def _strip_order_table_qualifiers(query: exp.Query, order: exp.Expr | None) -> None:

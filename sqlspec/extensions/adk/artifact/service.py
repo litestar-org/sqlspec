@@ -14,15 +14,17 @@ import inspect
 import logging
 import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import urlsplit
 
 from google.adk.artifacts import artifact_util
 from google.adk.artifacts.base_artifact_service import ArtifactVersion, BaseArtifactService, ensure_part
 from google.adk.errors.input_validation_error import InputValidationError
 from google.genai import types
+from pydantic import BaseModel
 
 from sqlspec.extensions.adk.artifact._types import StoredArtifact
+from sqlspec.extensions.adk.converters import _PydanticModelCodec
 from sqlspec.storage.registry import StorageRegistry, storage_registry
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.serializers import from_json, to_json
@@ -565,12 +567,48 @@ def _extract_mime_type(artifact: "types.Part") -> "str | None":
     return None
 
 
+@final
+class _PartCodec:
+    """Guarded JSON codec for ADK ``types.Part`` artifact payloads."""
+
+    __slots__ = ("_codec",)
+
+    def __init__(self) -> None:
+        self._codec = _PydanticModelCodec(types.Part)
+
+    def serialize(self, artifact: "types.Part") -> bytes:
+        """Serialize an artifact Part to JSON bytes, omitting ``None`` fields."""
+        if type(artifact) is types.Part:
+            serializer = self._codec.resolve_serializer()
+            if serializer is not None and types.Part.model_dump_json is BaseModel.model_dump_json:
+                return cast("bytes", serializer.to_json(artifact, exclude_none=True))
+            if types.Part.model_dump is not BaseModel.model_dump:
+                return to_json(artifact.model_dump(exclude_none=True, mode="json"), as_bytes=True)
+            return artifact.model_dump_json(exclude_none=True).encode("utf-8")
+        if hasattr(artifact, "model_dump"):
+            data = artifact.model_dump(exclude_none=True, mode="json")
+            return to_json(data, as_bytes=True)
+        return to_json({"text": str(artifact)}, as_bytes=True)
+
+    def deserialize(self, data: bytes) -> "types.Part":
+        """Deserialize JSON bytes back into an ADK ``types.Part``."""
+        validator = self._codec.resolve_validator(require_json_method=True)
+        if validator is not None:
+            return cast("types.Part", validator.validate_json(data))
+        if not self._codec.uses_default_classmethod("model_validate"):
+            return types.Part.model_validate(from_json(data))
+        return types.Part.model_validate_json(data)
+
+
+_PART_CODEC: Final[_PartCodec] = _PartCodec()
+
+
 def _serialize_artifact(artifact: "types.Part") -> bytes:
     """Serialize an artifact Part to bytes for content storage.
 
-    The artifact is serialized as JSON via ``model_dump(exclude_none=True, mode='json')``.
-    This preserves the full Part structure including binary ``inline_data.data``,
-    text, file_data, and any future Part fields.
+    Uses ``SchemaSerializer.to_json(part, exclude_none=True)`` once ``types.Part``
+    passes the deferred-build completeness guard, falling back to
+    ``model_dump_json`` or ``model_dump`` when incomplete or customized.
 
     Args:
         artifact: ADK Part.
@@ -578,11 +616,7 @@ def _serialize_artifact(artifact: "types.Part") -> bytes:
     Returns:
         JSON-encoded bytes.
     """
-    if hasattr(artifact, "model_dump"):
-        data = artifact.model_dump(exclude_none=True, mode="json")
-        return to_json(data, as_bytes=True)
-
-    return to_json({"text": str(artifact)}, as_bytes=True)
+    return _PART_CODEC.serialize(artifact)
 
 
 def _deserialize_artifact(data: bytes) -> "types.Part":
@@ -594,8 +628,7 @@ def _deserialize_artifact(data: bytes) -> "types.Part":
     Returns:
         Reconstructed Part object.
     """
-    parsed = from_json(data)
-    return types.Part.model_validate(parsed)
+    return _PART_CODEC.deserialize(data)
 
 
 def _record_to_artifact_version(record: "StoredArtifact") -> "ArtifactVersion":

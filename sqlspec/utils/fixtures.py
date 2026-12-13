@@ -18,30 +18,24 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, final
 
-from sqlglot import Dialect, exp
-
-from sqlspec import dialects as _dialects
 from sqlspec.core.parameters._types import TypedParameter
-from sqlspec.core.query_modifiers import sanitize_parameter_name
 from sqlspec.core.type_converter import convert_iso_date, convert_iso_datetime, convert_uuid
 from sqlspec.exceptions import with_cause
-from sqlspec.storage.registry import storage_registry
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, from_jsonl, to_json, to_jsonl
 from sqlspec.utils.serializers._schema import schema_dump
 from sqlspec.utils.sync_tools import async_
 
 if TYPE_CHECKING:
+    from sqlglot import exp
     from sqlglot.dialects.dialect import DialectType
 
     from sqlspec.data_dictionary._types import VersionInfo
     from sqlspec.driver._async import AsyncDriverAdapterBase
     from sqlspec.driver._sync import SyncDriverAdapterBase
     from sqlspec.typing import SupportedSchemaModel
-
-_ = _dialects
 
 __all__ = (
     "export_table_fixtures_async",
@@ -153,6 +147,7 @@ _FLOAT32_BYTES: Final[int] = 4
 _PG_VECTOR_HEADER_BYTES: Final[int] = 4
 
 logger = get_logger("sqlspec.utils.fixtures")
+storage_registry: Any = None
 
 
 def open_fixture_sync(fixtures_path: Any, fixture_name: str) -> Any:
@@ -170,10 +165,10 @@ def open_fixture_sync(fixtures_path: Any, fixture_name: str) -> Any:
     Returns:
         The parsed JSON data
     """
-    fixture_path = _find_fixture_file(fixtures_path, fixture_name)
+    fixture_path = _FixtureFileReader(fixtures_path).find_fixture_file(fixture_name)
 
     if fixture_path.suffix in {".gz", ".zip"}:
-        f_data = _read_compressed_file(fixture_path)
+        f_data = _FixtureFileReader.read_compressed_file(fixture_path)
     else:
         with fixture_path.open(mode="r", encoding="utf-8") as f:
             f_data = f.read()
@@ -199,7 +194,7 @@ async def open_fixture_async(fixtures_path: Any, fixture_name: str) -> Any:
     Returns:
         The parsed JSON data
     """
-    fixture_path = _find_fixture_file(fixtures_path, fixture_name)
+    fixture_path = _FixtureFileReader(fixtures_path).find_fixture_file(fixture_name)
 
     if fixture_path.suffix in {".gz", ".zip"}:
         f_data = await _async_read_compressed(fixture_path)
@@ -238,7 +233,7 @@ def write_fixture_sync(
         uri = storage_backend
 
     try:
-        storage = storage_registry.get(uri, **storage_kwargs)
+        storage = _get_storage_registry().get(uri, **storage_kwargs)
     except Exception as exc:
         msg = f"Failed to get storage backend for '{storage_backend}': {exc}"
         raise with_cause(ValueError(msg), exc) from exc
@@ -283,7 +278,7 @@ async def write_fixture_async(
         uri = storage_backend
 
     try:
-        storage = storage_registry.get(uri, **storage_kwargs)
+        storage = _get_storage_registry().get(uri, **storage_kwargs)
     except Exception as exc:
         msg = f"Failed to get storage backend for '{storage_backend}': {exc}"
         raise with_cause(ValueError(msg), exc) from exc
@@ -394,7 +389,7 @@ def load_table_fixtures_sync(
     normalized_conflict_keys = _validate_load_arguments(
         conflict_keys, batch_size, dialect_name, family, exclude_update_columns
     )
-    table_files = _ordered_table_files(fixtures_path, tables, table_order)
+    table_files = _FixtureFileReader(fixtures_path).ordered_table_files(tables, table_order)
     if family in _MULTI_KEY_MIN_VERSIONS and any(
         len(normalized_conflict_keys.get(table, ())) > 1 for table, _ in table_files
     ):
@@ -405,7 +400,9 @@ def load_table_fixtures_sync(
         columns: list[_TableColumn] | None = _table_columns_sync(driver, family, table) if resync else None
         total_loaded = 0
         for file_path in file_paths:
-            rows = _table_fixture_rows(file_path, _read_table_fixture_text(file_path))
+            rows = _FixtureFileReader.table_fixture_rows(
+                file_path, _FixtureFileReader.read_table_fixture_text(file_path)
+            )
             if columns is None and rows:
                 columns = _table_columns_sync(driver, family, table)
             loaded_count = _insert_table_rows_sync(
@@ -533,7 +530,7 @@ async def load_table_fixtures_async(
         columns: list[_TableColumn] | None = await _table_columns_async(driver, family, table) if resync else None
         total_loaded = 0
         for file_path in file_paths:
-            rows = _table_fixture_rows(file_path, await _async_read_table_fixture_text(file_path))
+            rows = _FixtureFileReader.table_fixture_rows(file_path, await _async_read_table_fixture_text(file_path))
             if columns is None and rows:
                 columns = await _table_columns_async(driver, family, table)
             loaded_count = await _insert_table_rows_async(
@@ -609,12 +606,11 @@ def export_table_fixtures_sync(
     table_names = [_validated_table_name(table) for table in tables]
     dialect = driver.statement_config.dialect
     family = _dialect_family(_dialect_name(dialect))
+    statement_builder = _FixtureStatementBuilder(dialect, family)
     counts: dict[str, int] = {}
     for table in table_names:
         columns = _table_columns_sync(driver, family, table)
-        rows = _without_generated_values(
-            driver.select(_table_export_query(dialect, family, table, columns)), columns, family
-        )
+        rows = _without_generated_values(driver.select(statement_builder.export_query(table, columns)), columns, family)
         _write_table_fixture(
             Path(fixtures_path),
             table,
@@ -682,11 +678,12 @@ async def export_table_fixtures_async(
     table_names = [_validated_table_name(table) for table in tables]
     dialect = driver.statement_config.dialect
     family = _dialect_family(_dialect_name(dialect))
+    statement_builder = _FixtureStatementBuilder(dialect, family)
     counts: dict[str, int] = {}
     for table in table_names:
         columns = await _table_columns_async(driver, family, table)
         rows = _without_generated_values(
-            await driver.select(_table_export_query(dialect, family, table, columns)), columns, family
+            await driver.select(statement_builder.export_query(table, columns)), columns, family
         )
         await _async_write_table_fixture(
             Path(fixtures_path), table, rows, compress, jsonl, max_shard_bytes, max_rows_per_shard
@@ -745,21 +742,622 @@ class _ResyncStep(NamedTuple):
     ignore_missing_sqlite_sequence: bool = False
 
 
-def _sqlglot_dialect(dialect: "DialectType", family: str) -> "DialectType":
-    """Return a SQLGlot-compatible dialect string or object for the driver family.
+@final
+class _FixtureFileReader:
+    """Reads, decompresses, discovers, and parses fixture files."""
 
-    SQLGlot does not recognize dialect aliases such as cockroach, cockroachdb,
-    postgresql, mariadb, or mssql, so dialect families are mapped to standard
-    SQLGlot identifiers.
-    """
-    if family == "teradata":
-        importlib.import_module("sqlspec.dialects.teradata")
-        return "vantage"
-    if family in {"postgres", "mysql", "tsql"}:
-        return family
-    if family in {"sybase", "sqlanywhere"} and family not in Dialect.classes:
-        importlib.import_module("sqlspec.dialects.sybase")
-    return dialect
+    __slots__ = ("base_path",)
+
+    def __init__(self, fixtures_path: Any) -> None:
+        self.base_path = Path(fixtures_path)
+
+    @classmethod
+    def ordered_table_files_for(
+        cls, fixtures_path: "str | Path", tables: "Sequence[str] | None", table_order: "Sequence[str] | None"
+    ) -> "list[tuple[str, tuple[Path, ...]]]":
+        """Resolve ordered table fixture files for ``fixtures_path``."""
+        return cls(fixtures_path).ordered_table_files(tables, table_order)
+
+    @staticmethod
+    def parse_table_fixture_filename(file_name: str) -> "tuple[str, int | None, str] | None":
+        """Parse a table fixture file name into (table, shard_index, extension).
+
+        Returns ``None`` if the file does not have a recognized table fixture extension.
+        For sharded files like ``users.001.jsonl.gz``, returns ``("users", 1, ".jsonl.gz")``.
+        For unsharded files like ``users.jsonl.gz``, returns ``("users", None, ".jsonl.gz")``.
+        """
+        for extension in _TABLE_FIXTURE_EXTENSIONS:
+            if file_name.endswith(extension):
+                stem = file_name[: -len(extension)]
+                match = _SHARD_STEM_PATTERN.fullmatch(stem)
+                if match is not None:
+                    table, digits = match.groups()
+                    return table, int(digits), extension
+                return stem, None, extension
+        return None
+
+    @staticmethod
+    def read_compressed_file(file_path: Path) -> str:
+        """Read and decompress a file based on its extension.
+
+        Args:
+            file_path: Path to the file to read
+
+        Returns:
+            The decompressed file content as a string
+
+        Raises:
+            ValueError: If the file format is not supported
+        """
+        if file_path.suffix == ".gz":
+            with gzip.open(file_path, mode="rb") as f:
+                data = f.read(_MAX_ZIP_FIXTURE_BYTES + 1)
+            if len(data) > _MAX_ZIP_FIXTURE_BYTES:
+                msg = f"Gzip fixture {file_path.name!r} exceeds maximum allowed size ({_MAX_ZIP_FIXTURE_BYTES} bytes)"
+                raise ValueError(msg)
+            return data.decode("utf-8")
+        if file_path.suffix == ".zip":
+            with zipfile.ZipFile(file_path, "r") as zf:
+                json_name = file_path.stem + ".json"
+                if json_name in zf.namelist():
+                    return _FixtureFileReader._read_zip_member(zf, json_name)
+                json_files = [name for name in zf.namelist() if name.endswith(".json")]
+                if json_files:
+                    return _FixtureFileReader._read_zip_member(zf, json_files[0])
+                msg = f"No JSON file found in ZIP archive: {file_path}"
+                raise ValueError(msg)
+        msg = f"Unsupported compression format: {file_path.suffix}"
+        raise ValueError(msg)
+
+    @staticmethod
+    def read_table_fixture_text(file_path: Path) -> str:
+        """Read a table fixture file, decompressing gzipped files."""
+        if file_path.suffix == ".gz":
+            return _FixtureFileReader.read_compressed_file(file_path)
+        return file_path.read_text(encoding="utf-8")
+
+    @staticmethod
+    def table_fixture_rows(file_path: Path, content: str) -> "list[dict[str, Any]]":
+        """Decode the row objects of a table fixture file and normalize sparse columns.
+
+        Raises:
+            TypeError: If the content is not a list of row objects.
+            ValueError: If any row is empty or has an unsafe column name.
+        """
+        decoded: Any
+        if file_path.name.endswith((".jsonl", ".jsonl.gz")):
+            decoded = from_jsonl(content)
+        else:
+            decoded = from_json(content)
+            if not isinstance(decoded, list):
+                msg = f"Table fixture {file_path} must contain a JSON array of row objects"
+                raise TypeError(msg)
+        raw_rows: list[dict[str, Any]] = []
+        ordered_columns: list[str] = []
+        seen_columns: set[str] = set()
+        for index, row in enumerate(decoded):
+            if not isinstance(row, dict):
+                msg = f"Row {index} in table fixture {file_path} must be an object"
+                raise TypeError(msg)
+            if not row:
+                msg = f"Row {index} in table fixture {file_path} must have at least one column"
+                raise ValueError(msg)
+            for column in row:
+                if column not in seen_columns:
+                    _validated_column_name(column)
+                    seen_columns.add(column)
+                    ordered_columns.append(column)
+            raw_rows.append(row)
+        return [{column: raw_row.get(column) for column in ordered_columns} for raw_row in raw_rows]
+
+    def find_fixture_file(self, fixture_name: str) -> Path:
+        """Find a fixture file with various extensions.
+
+        Args:
+            fixture_name: The fixture name to load
+
+        Returns:
+            Path to the found fixture file
+
+        Raises:
+            FileNotFoundError: If no fixture file is found
+            ValueError: If fixture_name contains path traversal segments
+        """
+        validated_name = _validated_fixture_name(fixture_name)
+        resolved_base = self.base_path.resolve()
+
+        for extension in [".json", ".json.gz", ".json.zip"]:
+            fixture_path = (resolved_base / f"{validated_name}{extension}").resolve()
+            if not fixture_path.is_relative_to(resolved_base):
+                msg = f"Invalid fixture name: {fixture_name!r}"
+                raise ValueError(msg)
+            if fixture_path.exists():
+                return fixture_path
+
+        msg = f"Could not find the {fixture_name} fixture"
+        raise FileNotFoundError(msg)
+
+    def ordered_table_files(
+        self, tables: "Sequence[str] | None", table_order: "Sequence[str] | None"
+    ) -> "list[tuple[str, tuple[Path, ...]]]":
+        """Resolve the tables to load and their fixture files in load order.
+
+        Raises:
+            ValueError: If a table name is not a safe identifier or a table has invalid fixture files.
+            FileNotFoundError: If a requested table has no fixture file.
+        """
+        if tables is None:
+            table_files = self._discover_table_files()
+        else:
+            for table in tables:
+                _validated_table_name(table)
+            all_files = self._discover_table_files()
+            table_files = {}
+            for table in tables:
+                if table not in all_files:
+                    msg = f"Could not find the {table} fixture"
+                    raise FileNotFoundError(msg)
+                table_files[table] = all_files[table]
+        ordered = [table for table in dict.fromkeys(table_order or ()) if table in table_files]
+        listed = set(ordered)
+        ordered.extend(sorted(table for table in table_files if table not in listed))
+        return [(table, table_files[table]) for table in ordered]
+
+    @staticmethod
+    def _read_zip_member(zf: zipfile.ZipFile, member_name: str) -> str:
+        """Read and decode a single JSON member from a ZIP archive with size bounds checking."""
+        info = zf.getinfo(member_name)
+        if info.file_size > _MAX_ZIP_FIXTURE_BYTES:
+            msg = f"ZIP fixture member {member_name!r} exceeds maximum allowed size ({_MAX_ZIP_FIXTURE_BYTES} bytes)"
+            raise ValueError(msg)
+        with zf.open(member_name) as member_file:
+            data = member_file.read(_MAX_ZIP_FIXTURE_BYTES + 1)
+        if len(data) > _MAX_ZIP_FIXTURE_BYTES:
+            msg = f"ZIP fixture member {member_name!r} exceeds maximum allowed size ({_MAX_ZIP_FIXTURE_BYTES} bytes)"
+            raise ValueError(msg)
+        return data.decode("utf-8")
+
+    @staticmethod
+    def _resolve_table_fixture_paths(table: str, entries: "list[tuple[int | None, str, Path]]") -> "tuple[Path, ...]":
+        """Validate and return ordered fixture file paths for a table.
+
+        Raises:
+            FileNotFoundError: If no fixture files exist for the table.
+            ValueError: If unsharded and sharded files are mixed, multiple unsharded files exist,
+                extensions differ across shards, or duplicate shard indices are present.
+        """
+        if not entries:
+            msg = f"Could not find the {table} fixture"
+            raise FileNotFoundError(msg)
+        unsharded = [entry for entry in entries if entry[0] is None]
+        sharded = [entry for entry in entries if entry[0] is not None]
+        if unsharded and sharded:
+            names = ", ".join(path.name for _, _, path in entries)
+            msg = f"Table {table!r} has both unsharded and sharded fixture files: {names}"
+            raise ValueError(msg)
+        if unsharded:
+            if len(unsharded) > 1:
+                names = ", ".join(path.name for _, _, path in unsharded)
+                msg = f"Table {table!r} has more than one fixture file: {names}"
+                raise ValueError(msg)
+            return (unsharded[0][2],)
+        extensions = {ext for _, ext, _ in sharded}
+        if len(extensions) > 1:
+            names = ", ".join(path.name for _, _, path in sharded)
+            msg = f"Table {table!r} has mixed fixture extensions across shards: {names}"
+            raise ValueError(msg)
+        seen_indices: set[int] = set()
+        for idx, _, _path in sharded:
+            if idx is not None and idx in seen_indices:
+                names = ", ".join(p.name for _, _, p in sharded)
+                msg = f"Table {table!r} has duplicate shard index {idx}: {names}"
+                raise ValueError(msg)
+            if idx is not None:
+                seen_indices.add(idx)
+        sorted_shards = sorted(sharded, key=lambda item: item[0] or 0)
+        return tuple(path for _, _, path in sorted_shards)
+
+    def _discover_table_files(self) -> "dict[str, tuple[Path, ...]]":
+        """Map each table with fixture files in the directory to its ordered file paths.
+
+        Raises:
+            ValueError: If a table has both unsharded and sharded fixture files, mixed
+                extensions across shards, or duplicate shard indices.
+        """
+        table_entries: dict[str, list[tuple[int | None, str, Path]]] = {}
+        for entry in sorted(self.base_path.iterdir()):
+            if not entry.is_file():
+                continue
+            parsed = self.parse_table_fixture_filename(entry.name)
+            if parsed is None:
+                continue
+            table, shard_idx, ext = parsed
+            if not _TABLE_NAME_PATTERN.fullmatch(table):
+                logger.debug("Skipping table fixture file %s: %r is not a table identifier", entry.name, table)
+                continue
+            if "." in table:
+                logger.debug("Table fixture file %s names schema-qualified table %r", entry.name, table)
+            table_entries.setdefault(table, []).append((shard_idx, ext, entry))
+        return {table: self._resolve_table_fixture_paths(table, entries) for table, entries in table_entries.items()}
+
+
+@final
+class _FixtureStatementBuilder:
+    """Constructs dialect-native fixture SQL statements using lazily imported SQLGlot helpers."""
+
+    __slots__ = ("_sqlglot_dialect", "dialect", "family")
+
+    def __init__(self, dialect: "DialectType", family: str) -> None:
+        from sqlglot import Dialect
+
+        self.dialect = dialect
+        self.family = family
+        if family == "teradata":
+            importlib.import_module("sqlspec.dialects.teradata")
+            self._sqlglot_dialect: DialectType = "vantage"
+        elif family in {"postgres", "mysql", "tsql"}:
+            self._sqlglot_dialect = family
+        elif family in {"sybase", "sqlanywhere"} and family not in Dialect.classes:
+            importlib.import_module("sqlspec.dialects.sybase")
+            self._sqlglot_dialect = dialect
+        else:
+            self._sqlglot_dialect = dialect
+
+    def placeholder_map(self, columns: "Sequence[str]") -> "dict[str, str]":
+        """Return a collision-free mapping from fixture column names to safe placeholder names."""
+        from sqlspec.core.query_modifiers import sanitize_parameter_name
+
+        mapping: dict[str, str] = {}
+        used: set[str] = set()
+        for column in columns:
+            base = sanitize_parameter_name(column)
+            candidate = base
+            suffix = 2
+            while candidate in used:
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            used.add(candidate)
+            mapping[column] = candidate
+        return mapping
+
+    def insert_statement(
+        self,
+        table: str,
+        columns: "list[str]",
+        conflict_keys: "tuple[tuple[str, ...], ...]",
+        table_columns: "list[_TableColumn]",
+        excluded_updates: "set[str] | None" = None,
+        placeholder_names: "Mapping[str, str] | None" = None,
+    ) -> str:
+        """Return INSERT or MERGE SQL text with a named placeholder per quoted column.
+
+        The statement is rendered directly from the expression in the target dialect so
+        quoted catalog names keep their exact spelling. On PostgreSQL, an insert into
+        ``GENERATED ALWAYS`` identity columns carries ``OVERRIDING SYSTEM VALUE``.
+        """
+        from sqlglot import exp
+
+        param_map = placeholder_names if placeholder_names is not None else self.placeholder_map(columns)
+        if conflict_keys and (
+            self.family in _MERGE_FAMILIES or (len(conflict_keys) > 1 and self.family in {"postgres", "duckdb"})
+        ):
+            return self._merge_statement(
+                table,
+                columns,
+                conflict_keys,
+                table_columns,
+                excluded_updates=excluded_updates,
+                placeholder_names=param_map,
+            )
+
+        col_map = {col.name: col for col in table_columns}
+        value_expressions = [self._column_value_expression(column, col_map, param_map) for column in columns]
+
+        insert_expression = exp.Insert(
+            this=exp.Schema(
+                this=self._quoted_table(table), expressions=[self._quoted_identifier(column) for column in columns]
+            ),
+            expression=exp.Values(expressions=[exp.Tuple(expressions=value_expressions)]),
+        )
+        if self.family == "snowflake" and any(
+            column.data_type in {"variant", "object", "array"} for column in table_columns if column.name in columns
+        ):
+            insert_expression.set("expression", exp.Select(expressions=value_expressions))
+        always_identity = {column.name for column in table_columns if column.identity_always}
+
+        chained_sqlite_clauses: list[exp.OnConflict] = []
+        if conflict_keys:
+            if self.family == "sqlite" and len(conflict_keys) > 1:
+                chained_sqlite_clauses = [
+                    self._conflict_clause(columns, conflict_keys, table_columns, excluded_updates, key_set=key_set)
+                    for key_set in conflict_keys
+                ]
+            else:
+                insert_expression.set(
+                    "conflict", self._conflict_clause(columns, conflict_keys, table_columns, excluded_updates)
+                )
+
+        rendered_sql = insert_expression.sql(dialect=self._sqlglot_dialect, copy=False)
+        if chained_sqlite_clauses:
+            clauses_sql = " ".join(
+                clause.sql(dialect=self._sqlglot_dialect, copy=False) for clause in chained_sqlite_clauses
+            )
+            rendered_sql = f"{rendered_sql} {clauses_sql}"
+        if self.family != "postgres" or always_identity.isdisjoint(columns):
+            return rendered_sql
+        return _INSERT_VALUES_CLAUSE_PATTERN.sub(") OVERRIDING SYSTEM VALUE VALUES (", rendered_sql, count=1)
+
+    def identity_insert_statements(
+        self, table: str, columns: "list[str]", table_columns: "list[_TableColumn]"
+    ) -> "tuple[str, str] | None":
+        """Return the SQL Server and Sybase ASE statements that allow and then disallow explicit identity values.
+
+        SQL Server and Sybase ASE reject values for identity columns unless ``IDENTITY_INSERT`` is on for
+        the table, so inserts that include an identity column run between these statements.
+        Other dialects return ``None``.
+        """
+        inserted = set(columns)
+        if self.family not in {"tsql", "sybase"} or not any(
+            column.is_identity and column.name in inserted for column in table_columns
+        ):
+            return None
+        table_sql = self.quoted_table_sql(table)
+        return f"SET IDENTITY_INSERT {table_sql} ON", f"SET IDENTITY_INSERT {table_sql} OFF"
+
+    def export_query(self, table: str, table_columns: "list[_TableColumn]") -> str:
+        """Return SELECT SQL text for every row ordered by the primary key, every orderable column, or position 1.
+
+        The statement is rendered directly from the expression in the target dialect so
+        quoted catalog names keep their exact spelling.
+        """
+        from sqlglot import exp
+
+        order_columns = [column.name for column in table_columns if column.is_primary] or [
+            column.name for column in table_columns if self._is_orderable_type(self.family, column.data_type)
+        ]
+        order_by: list[exp.Expr] = [exp.Column(this=self._quoted_identifier(name)) for name in order_columns]
+        if not order_by and not table_columns:
+            order_by = [exp.Literal.number(1)]
+        projections: list[exp.Expr] = []
+        if self.family in _JSON_VALUE_FAMILIES and any(
+            column.data_type in _JSON_TYPE_NAMES for column in table_columns
+        ):
+            for column in table_columns:
+                expression = exp.Column(this=self._quoted_identifier(column.name))
+                if column.data_type in _JSON_TYPE_NAMES:
+                    projections.append(
+                        exp.Alias(
+                            this=exp.Cast(this=expression, to=exp.DataType(this=exp.DataType.Type.TEXT)),
+                            alias=self._quoted_identifier(column.name),
+                        )
+                    )
+                else:
+                    projections.append(expression)
+        query = (
+            exp.Select().select(*(projections or [exp.Star()]), copy=False).from_(self._quoted_table(table), copy=False)
+        )
+        if order_by:
+            query = query.order_by(*order_by, copy=False)
+        return query.sql(dialect=self._sqlglot_dialect, copy=False)
+
+    def quoted_table_sql(self, table: str) -> str:
+        """Return a quoted table SQL fragment rendered in the target SQLGlot dialect."""
+        return self._quoted_table(table).sql(dialect=self._sqlglot_dialect, copy=False)
+
+    def quoted_column_sql(self, column: str) -> str:
+        """Return a quoted column SQL fragment rendered in the target SQLGlot dialect."""
+        from sqlglot import exp
+
+        return exp.column(self._quoted_identifier(column), copy=False).sql(dialect=self._sqlglot_dialect, copy=False)
+
+    @staticmethod
+    def _updatable_columns(
+        columns: "list[str]",
+        conflict_key_sets: "tuple[tuple[str, ...], ...]",
+        table_columns: "list[_TableColumn]",
+        excluded_updates: "set[str] | None" = None,
+        *,
+        skip_key_set: "tuple[str, ...] | None" = None,
+    ) -> "list[str]":
+        """Return loaded columns eligible for UPDATE SET on an upsert match."""
+        excluded = excluded_updates or set()
+        primary_columns = (
+            {column.name for column in table_columns if column.is_primary}
+            if table_columns
+            else set(conflict_key_sets[0])
+        )
+        identity_columns = {column.name for column in table_columns if column.is_identity}
+        skip = primary_columns | identity_columns | excluded
+        if skip_key_set is not None:
+            skip |= set(skip_key_set)
+        elif len(conflict_key_sets) == 1:
+            skip |= set(conflict_key_sets[0])
+        return [column for column in columns if column not in skip]
+
+    @staticmethod
+    def _is_orderable_type(family: str, data_type: str) -> bool:
+        """Return whether a column type can be used in ORDER BY."""
+        base_type = data_type.partition("[")[0].partition("(")[0].strip().lower()
+        if base_type in _UNORDERABLE_POSTGRES_TYPES:
+            return False
+        if base_type.startswith(("array<", "struct<")):
+            return False
+        family_types = _UNORDERABLE_FAMILY_TYPES.get(family)
+        return family_types is None or base_type not in family_types
+
+    def _quoted_identifier(self, name: str) -> "exp.Identifier":
+        """Return a quoted identifier expression for a name."""
+        from sqlglot import exp
+
+        return exp.to_identifier(name, quoted=True)
+
+    def _quoted_table(self, table: str) -> "exp.Table":
+        """Return a table expression with each part of a plain or schema-qualified name quoted."""
+        from sqlglot import exp
+
+        schema_name, _, table_name = table.rpartition(".")
+        return exp.Table(
+            this=self._quoted_identifier(table_name), db=self._quoted_identifier(schema_name) if schema_name else None
+        )
+
+    def _column_value_expression(
+        self, column: str, col_map: "Mapping[str, _TableColumn]", param_map: "Mapping[str, str]"
+    ) -> "exp.Expr":
+        """Return the dialect-adjusted placeholder expression for a loaded column."""
+        from sqlglot import exp
+
+        col = col_map.get(column)
+        ph = exp.Placeholder(this=param_map[column])
+        if col is not None and self.family == "snowflake" and col.data_type in {"variant", "object", "array"}:
+            return exp.Anonymous(this="PARSE_JSON", expressions=[ph])
+        if col is not None and self.family == "postgres" and _postgres_vector_kind(col.data_type):
+            target_type = exp.DataType.build(col.data_type, dialect="postgres", udt=True)
+            cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
+            return exp.Cast(this=cast_text, to=target_type)
+        if col is not None and self.family == "postgres" and col.data_type in _JSON_TYPE_NAMES:
+            target_type = exp.DataType.build(col.data_type, dialect="postgres")
+            cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
+            return exp.Cast(this=cast_text, to=target_type)
+        if col is not None and self.family == "mysql" and _mysql_vector_kind(col.data_type):
+            dialect_str = _dialect_name(self.dialect)
+            if dialect_str == "mariadb":
+                return exp.Anonymous(this="VEC_FromText", expressions=[ph])
+            return exp.Anonymous(this="STRING_TO_VECTOR", expressions=[ph])
+        return ph
+
+    def _conflict_clause(
+        self,
+        columns: "list[str]",
+        conflict_key_sets: "tuple[tuple[str, ...], ...]",
+        table_columns: "list[_TableColumn]",
+        excluded_updates: "set[str] | None" = None,
+        *,
+        key_set: "tuple[str, ...] | None" = None,
+    ) -> "exp.OnConflict":
+        """Return an ``ON CONFLICT`` or ``ON DUPLICATE KEY UPDATE`` clause for a table upsert."""
+        from sqlglot import exp
+
+        active_key_set = key_set if key_set is not None else conflict_key_sets[0]
+        updates = self._updatable_columns(
+            columns,
+            conflict_key_sets,
+            table_columns,
+            excluded_updates,
+            skip_key_set=active_key_set if self.family != "mysql" else None,
+        )
+        if self.family == "mysql":
+            if updates:
+                assignments = [
+                    exp.EQ(
+                        this=exp.column(self._quoted_identifier(column), copy=False),
+                        expression=exp.Anonymous(
+                            this="VALUES", expressions=[exp.column(self._quoted_identifier(column), copy=False)]
+                        ),
+                    )
+                    for column in updates
+                ]
+            else:
+                assignments = [
+                    exp.EQ(
+                        this=exp.column(self._quoted_identifier(column), copy=False),
+                        expression=exp.column(self._quoted_identifier(column), copy=False),
+                    )
+                    for column in active_key_set
+                ]
+            return exp.OnConflict(duplicate=True, action=exp.var("UPDATE"), expressions=assignments)
+        keys = [self._quoted_identifier(key) for key in active_key_set]
+        if not updates:
+            return exp.OnConflict(conflict_keys=keys, action=exp.var("DO NOTHING"))
+        assignments = [
+            exp.EQ(
+                this=exp.column(self._quoted_identifier(column), copy=False),
+                expression=exp.column(
+                    self._quoted_identifier(column), table=self._quoted_identifier("excluded"), copy=False
+                ),
+            )
+            for column in updates
+        ]
+        return exp.OnConflict(conflict_keys=keys, action=exp.var("DO UPDATE"), expressions=assignments)
+
+    def _merge_statement(
+        self,
+        table: str,
+        columns: "list[str]",
+        conflict_key_sets: "tuple[tuple[str, ...], ...]",
+        table_columns: "list[_TableColumn]",
+        excluded_updates: "set[str] | None" = None,
+        placeholder_names: "Mapping[str, str] | None" = None,
+    ) -> str:
+        """Return a dialect-native ``MERGE`` statement supporting one or more conflict key sets."""
+        col_map = {col.name: col for col in table_columns}
+        param_map = placeholder_names if placeholder_names is not None else self.placeholder_map(columns)
+
+        for key_set in conflict_key_sets:
+            for key in key_set:
+                if key not in param_map:
+                    msg = f"conflict_keys column {key!r} is not present in fixture rows for table {table!r}"
+                    raise ValueError(msg)
+
+        def _q(name: str) -> str:
+            return self._quoted_identifier(name).sql(dialect=self._sqlglot_dialect, copy=False)
+
+        def _expr(col: str) -> str:
+            return self._column_value_expression(col, col_map, param_map).sql(dialect=self._sqlglot_dialect, copy=False)
+
+        def _match_predicate(alias_sql: str) -> str:
+            clauses = [
+                "(" + " AND ".join(f"{alias_sql}.{_q(key)} = {_expr(key)}" for key in key_set) + ")"
+                for key_set in conflict_key_sets
+            ]
+            return " OR ".join(clauses)
+
+        table_sql = self.quoted_table_sql(table)
+        target_alias = _q("target")
+        src_alias = _q("src")
+
+        if self.family == "oracle":
+            match_alias = _q("match")
+            rowid_alias = _q("__sqlspec_rowid")
+            on_match = _match_predicate(match_alias)
+            head = (
+                f"MERGE INTO {table_sql} {target_alias} "
+                f"USING (SELECT {match_alias}.ROWID AS {rowid_alias} "
+                f"FROM DUAL LEFT JOIN {table_sql} {match_alias} ON {on_match}) {src_alias} "
+                f"ON ({target_alias}.ROWID = {src_alias}.{rowid_alias})"
+            )
+        else:
+            one_alias = _q("one")
+            from_dummy = " FROM SYSIBM.SYSDUMMY1" if self.family == "db2" else ""
+            on_match = _match_predicate(target_alias)
+            head = (
+                f"MERGE INTO {table_sql} AS {target_alias} "
+                f"USING (SELECT 1 AS {one_alias}{from_dummy}) AS {src_alias} "
+                f"ON {on_match}"
+            )
+
+        updates = self._updatable_columns(columns, conflict_key_sets, table_columns, excluded_updates)
+        matched = ""
+        if updates:
+            set_clause = ", ".join(f"{_q(col)} = {_expr(col)}" for col in updates)
+            matched = f" WHEN MATCHED THEN UPDATE SET {set_clause}"
+
+        insert_cols = ", ".join(_q(col) for col in columns)
+        insert_vals = ", ".join(_expr(col) for col in columns)
+        always_identity = {column.name for column in table_columns if column.identity_always}
+        overriding = (
+            " OVERRIDING SYSTEM VALUE" if self.family == "postgres" and not always_identity.isdisjoint(columns) else ""
+        )
+        not_matched = f" WHEN NOT MATCHED THEN INSERT ({insert_cols}){overriding} VALUES ({insert_vals})"
+        terminator = ";" if self.family == "tsql" else ""
+        return f"{head}{matched}{not_matched}{terminator}"
+
+
+def _get_storage_registry() -> Any:
+    if storage_registry is not None:
+        return storage_registry
+    from sqlspec.storage.registry import storage_registry as _storage_registry
+
+    return _storage_registry
 
 
 def _postgres_vector_kind(data_type: str) -> "str | None":
@@ -810,82 +1408,6 @@ def _resolve_path_str(path: str) -> str:
 
 def _compress_text(content: str) -> bytes:
     return gzip.compress(content.encode("utf-8"))
-
-
-def _read_zip_member(zf: zipfile.ZipFile, member_name: str) -> str:
-    """Read and decode a single JSON member from a ZIP archive with size bounds checking."""
-    info = zf.getinfo(member_name)
-    if info.file_size > _MAX_ZIP_FIXTURE_BYTES:
-        msg = f"ZIP fixture member {member_name!r} exceeds maximum allowed size ({_MAX_ZIP_FIXTURE_BYTES} bytes)"
-        raise ValueError(msg)
-    with zf.open(member_name) as member_file:
-        data = member_file.read(_MAX_ZIP_FIXTURE_BYTES + 1)
-    if len(data) > _MAX_ZIP_FIXTURE_BYTES:
-        msg = f"ZIP fixture member {member_name!r} exceeds maximum allowed size ({_MAX_ZIP_FIXTURE_BYTES} bytes)"
-        raise ValueError(msg)
-    return data.decode("utf-8")
-
-
-def _read_compressed_file(file_path: Path) -> str:
-    """Read and decompress a file based on its extension.
-
-    Args:
-        file_path: Path to the file to read
-
-    Returns:
-        The decompressed file content as a string
-
-    Raises:
-        ValueError: If the file format is not supported
-    """
-    if file_path.suffix == ".gz":
-        with gzip.open(file_path, mode="rb") as f:
-            data = f.read(_MAX_ZIP_FIXTURE_BYTES + 1)
-        if len(data) > _MAX_ZIP_FIXTURE_BYTES:
-            msg = f"Gzip fixture {file_path.name!r} exceeds maximum allowed size ({_MAX_ZIP_FIXTURE_BYTES} bytes)"
-            raise ValueError(msg)
-        return data.decode("utf-8")
-    if file_path.suffix == ".zip":
-        with zipfile.ZipFile(file_path, "r") as zf:
-            json_name = file_path.stem + ".json"
-            if json_name in zf.namelist():
-                return _read_zip_member(zf, json_name)
-            json_files = [name for name in zf.namelist() if name.endswith(".json")]
-            if json_files:
-                return _read_zip_member(zf, json_files[0])
-            msg = f"No JSON file found in ZIP archive: {file_path}"
-            raise ValueError(msg)
-    msg = f"Unsupported compression format: {file_path.suffix}"
-    raise ValueError(msg)
-
-
-def _find_fixture_file(fixtures_path: Any, fixture_name: str) -> Path:
-    """Find a fixture file with various extensions.
-
-    Args:
-        fixtures_path: The path to look for fixtures
-        fixture_name: The fixture name to load
-
-    Returns:
-        Path to the found fixture file
-
-    Raises:
-        FileNotFoundError: If no fixture file is found
-        ValueError: If fixture_name contains path traversal segments
-    """
-    validated_name = _validated_fixture_name(fixture_name)
-    base_path = Path(fixtures_path).resolve()
-
-    for extension in [".json", ".json.gz", ".json.zip"]:
-        fixture_path = (base_path / f"{validated_name}{extension}").resolve()
-        if not fixture_path.is_relative_to(base_path):
-            msg = f"Invalid fixture name: {fixture_name!r}"
-            raise ValueError(msg)
-        if fixture_path.exists():
-            return fixture_path
-
-    msg = f"Could not find the {fixture_name} fixture"
-    raise FileNotFoundError(msg)
 
 
 def _serialize_data(data: Any) -> str:
@@ -1138,161 +1660,6 @@ def _excluded_update_columns_for(
     return set(exclude_update_columns)
 
 
-def _parse_table_fixture_filename(file_name: str) -> "tuple[str, int | None, str] | None":
-    """Parse a table fixture file name into (table, shard_index, extension).
-
-    Returns ``None`` if the file does not have a recognized table fixture extension.
-    For sharded files like ``users.001.jsonl.gz``, returns ``("users", 1, ".jsonl.gz")``.
-    For unsharded files like ``users.jsonl.gz``, returns ``("users", None, ".jsonl.gz")``.
-    """
-    for extension in _TABLE_FIXTURE_EXTENSIONS:
-        if file_name.endswith(extension):
-            stem = file_name[: -len(extension)]
-            match = _SHARD_STEM_PATTERN.fullmatch(stem)
-            if match is not None:
-                table, digits = match.groups()
-                return table, int(digits), extension
-            return stem, None, extension
-    return None
-
-
-def _resolve_table_fixture_paths(table: str, entries: "list[tuple[int | None, str, Path]]") -> "tuple[Path, ...]":
-    """Validate and return ordered fixture file paths for a table.
-
-    Raises:
-        FileNotFoundError: If no fixture files exist for the table.
-        ValueError: If unsharded and sharded files are mixed, multiple unsharded files exist,
-            extensions differ across shards, or duplicate shard indices are present.
-    """
-    if not entries:
-        msg = f"Could not find the {table} fixture"
-        raise FileNotFoundError(msg)
-    unsharded = [entry for entry in entries if entry[0] is None]
-    sharded = [entry for entry in entries if entry[0] is not None]
-    if unsharded and sharded:
-        names = ", ".join(path.name for _, _, path in entries)
-        msg = f"Table {table!r} has both unsharded and sharded fixture files: {names}"
-        raise ValueError(msg)
-    if unsharded:
-        if len(unsharded) > 1:
-            names = ", ".join(path.name for _, _, path in unsharded)
-            msg = f"Table {table!r} has more than one fixture file: {names}"
-            raise ValueError(msg)
-        return (unsharded[0][2],)
-    extensions = {ext for _, ext, _ in sharded}
-    if len(extensions) > 1:
-        names = ", ".join(path.name for _, _, path in sharded)
-        msg = f"Table {table!r} has mixed fixture extensions across shards: {names}"
-        raise ValueError(msg)
-    seen_indices: set[int] = set()
-    for idx, _, _path in sharded:
-        if idx is not None and idx in seen_indices:
-            names = ", ".join(p.name for _, _, p in sharded)
-            msg = f"Table {table!r} has duplicate shard index {idx}: {names}"
-            raise ValueError(msg)
-        if idx is not None:
-            seen_indices.add(idx)
-    sorted_shards = sorted(sharded, key=lambda item: item[0] or 0)
-    return tuple(path for _, _, path in sorted_shards)
-
-
-def _discover_table_files(fixtures_path: "str | Path") -> "dict[str, tuple[Path, ...]]":
-    """Map each table with fixture files in the directory to its ordered file paths.
-
-    Raises:
-        ValueError: If a table has both unsharded and sharded fixture files, mixed
-            extensions across shards, or duplicate shard indices.
-    """
-    table_entries: dict[str, list[tuple[int | None, str, Path]]] = {}
-    for entry in sorted(Path(fixtures_path).iterdir()):
-        if not entry.is_file():
-            continue
-        parsed = _parse_table_fixture_filename(entry.name)
-        if parsed is None:
-            continue
-        table, shard_idx, ext = parsed
-        if not _TABLE_NAME_PATTERN.fullmatch(table):
-            logger.debug("Skipping table fixture file %s: %r is not a table identifier", entry.name, table)
-            continue
-        if "." in table:
-            logger.debug("Table fixture file %s names schema-qualified table %r", entry.name, table)
-        table_entries.setdefault(table, []).append((shard_idx, ext, entry))
-    return {table: _resolve_table_fixture_paths(table, entries) for table, entries in table_entries.items()}
-
-
-def _ordered_table_files(
-    fixtures_path: "str | Path", tables: "Sequence[str] | None", table_order: "Sequence[str] | None"
-) -> "list[tuple[str, tuple[Path, ...]]]":
-    """Resolve the tables to load and their fixture files in load order.
-
-    Raises:
-        ValueError: If a table name is not a safe identifier or a table has invalid fixture files.
-        FileNotFoundError: If a requested table has no fixture file.
-    """
-    if tables is None:
-        table_files = _discover_table_files(fixtures_path)
-    else:
-        for table in tables:
-            _validated_table_name(table)
-        all_files = _discover_table_files(fixtures_path)
-        table_files = {}
-        for table in tables:
-            if table not in all_files:
-                msg = f"Could not find the {table} fixture"
-                raise FileNotFoundError(msg)
-            table_files[table] = all_files[table]
-    ordered = [table for table in dict.fromkeys(table_order or ()) if table in table_files]
-    listed = set(ordered)
-    ordered.extend(sorted(table for table in table_files if table not in listed))
-    return [(table, table_files[table]) for table in ordered]
-
-
-def _read_table_fixture_text(file_path: Path) -> str:
-    """Read a table fixture file, decompressing gzipped files."""
-    if file_path.suffix == ".gz":
-        return _read_compressed_file(file_path)
-    return file_path.read_text(encoding="utf-8")
-
-
-def _table_fixture_rows(file_path: Path, content: str) -> "list[dict[str, Any]]":
-    """Decode the row objects of a table fixture file and normalize sparse columns.
-
-    Raises:
-        TypeError: If the content is not a list of row objects.
-        ValueError: If any row is empty or has an unsafe column name.
-    """
-    decoded: Any
-    if file_path.name.endswith((".jsonl", ".jsonl.gz")):
-        decoded = from_jsonl(content)
-    else:
-        decoded = from_json(content)
-        if not isinstance(decoded, list):
-            msg = f"Table fixture {file_path} must contain a JSON array of row objects"
-            raise TypeError(msg)
-    raw_rows: list[dict[str, Any]] = []
-    ordered_columns: list[str] = []
-    seen_columns: set[str] = set()
-    for index, row in enumerate(decoded):
-        if not isinstance(row, dict):
-            msg = f"Row {index} in table fixture {file_path} must be an object"
-            raise TypeError(msg)
-        if not row:
-            msg = f"Row {index} in table fixture {file_path} must have at least one column"
-            raise ValueError(msg)
-        for column in row:
-            if column not in seen_columns:
-                _validated_column_name(column)
-                seen_columns.add(column)
-                ordered_columns.append(column)
-        raw_rows.append(row)
-    return [{column: raw_row.get(column) for column in ordered_columns} for raw_row in raw_rows]
-
-
-def _quoted_identifier(name: str) -> exp.Identifier:
-    """Return a quoted identifier expression for a name."""
-    return exp.to_identifier(name, quoted=True)
-
-
 def _quoted_identifier_sql(name: str) -> str:
     """Return the name as double-quoted SQL identifier text."""
     escaped = name.replace('"', '""')
@@ -1302,12 +1669,6 @@ def _quoted_identifier_sql(name: str) -> str:
 def _quoted_table_name(table: str) -> str:
     """Return a validated plain or schema-qualified table name with each part double-quoted."""
     return ".".join(_quoted_identifier_sql(part) for part in table.split("."))
-
-
-def _quoted_table(table: str) -> exp.Table:
-    """Return a table expression with each part of a plain or schema-qualified name quoted."""
-    schema_name, _, table_name = table.rpartition(".")
-    return exp.Table(this=_quoted_identifier(table_name), db=_quoted_identifier(schema_name) if schema_name else None)
 
 
 def _validated_sequence_identifier(name: str) -> str:
@@ -1824,289 +2185,36 @@ def _decode_row_values(rows: "list[dict[str, Any]]", family: str, columns: "list
                 row[name] = decoder(value)
 
 
-def _updatable_columns(
-    columns: "list[str]",
-    conflict_key_sets: "tuple[tuple[str, ...], ...]",
-    table_columns: "list[_TableColumn]",
-    excluded_updates: "set[str] | None" = None,
-    *,
-    skip_key_set: "tuple[str, ...] | None" = None,
-) -> "list[str]":
-    """Return loaded columns eligible for UPDATE SET on an upsert match.
-
-    Primary-key columns, identity columns, and ``excluded_updates`` are always omitted.
-    When column metadata is unavailable, the first conflict key set is treated as the
-    primary key. Single-key upserts also omit the key columns themselves; multi-key
-    upserts allow non-primary key columns to be updated unless omitted by ``skip_key_set``.
-    """
-    excluded = excluded_updates or set()
-    primary_columns = (
-        {column.name for column in table_columns if column.is_primary} if table_columns else set(conflict_key_sets[0])
-    )
-    identity_columns = {column.name for column in table_columns if column.is_identity}
-    skip = primary_columns | identity_columns | excluded
-    if skip_key_set is not None:
-        skip |= set(skip_key_set)
-    elif len(conflict_key_sets) == 1:
-        skip |= set(conflict_key_sets[0])
-    return [column for column in columns if column not in skip]
-
-
-def _column_value_expression(
-    dialect: "DialectType",
-    family: str,
-    column: str,
-    col_map: "Mapping[str, _TableColumn]",
-    param_map: "Mapping[str, str]",
-) -> exp.Expr:
-    """Return the dialect-adjusted placeholder expression for a loaded column."""
-    col = col_map.get(column)
-    ph = exp.Placeholder(this=param_map[column])
-    if col is not None and family == "snowflake" and col.data_type in {"variant", "object", "array"}:
-        return exp.Anonymous(this="PARSE_JSON", expressions=[ph])
-    if col is not None and family == "postgres" and _postgres_vector_kind(col.data_type):
-        target_type = exp.DataType.build(col.data_type, dialect="postgres", udt=True)
-        cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
-        return exp.Cast(this=cast_text, to=target_type)
-    if col is not None and family == "postgres" and col.data_type in _JSON_TYPE_NAMES:
-        target_type = exp.DataType.build(col.data_type, dialect="postgres")
-        cast_text = exp.Cast(this=ph, to=exp.DataType(this=exp.DataType.Type.TEXT))
-        return exp.Cast(this=cast_text, to=target_type)
-    if col is not None and family == "mysql" and _mysql_vector_kind(col.data_type):
-        dialect_str = _dialect_name(dialect)
-        if dialect_str == "mariadb":
-            return exp.Anonymous(this="VEC_FromText", expressions=[ph])
-        return exp.Anonymous(this="STRING_TO_VECTOR", expressions=[ph])
-    return ph
-
-
-def _conflict_clause(
-    family: str,
-    columns: "list[str]",
-    conflict_key_sets: "tuple[tuple[str, ...], ...]",
-    table_columns: "list[_TableColumn]",
-    excluded_updates: "set[str] | None" = None,
-    *,
-    key_set: "tuple[str, ...] | None" = None,
-) -> exp.OnConflict:
-    """Return an ``ON CONFLICT`` or ``ON DUPLICATE KEY UPDATE`` clause for a table upsert."""
-    active_key_set = key_set if key_set is not None else conflict_key_sets[0]
-    updates = _updatable_columns(
-        columns,
-        conflict_key_sets,
-        table_columns,
-        excluded_updates,
-        skip_key_set=active_key_set if family != "mysql" else None,
-    )
-    if family == "mysql":
-        if updates:
-            assignments = [
-                exp.EQ(
-                    this=exp.column(_quoted_identifier(column), copy=False),
-                    expression=exp.Anonymous(
-                        this="VALUES", expressions=[exp.column(_quoted_identifier(column), copy=False)]
-                    ),
-                )
-                for column in updates
-            ]
-        else:
-            assignments = [
-                exp.EQ(
-                    this=exp.column(_quoted_identifier(column), copy=False),
-                    expression=exp.column(_quoted_identifier(column), copy=False),
-                )
-                for column in active_key_set
-            ]
-        return exp.OnConflict(duplicate=True, action=exp.var("UPDATE"), expressions=assignments)
-    keys = [_quoted_identifier(key) for key in active_key_set]
-    if not updates:
-        return exp.OnConflict(conflict_keys=keys, action=exp.var("DO NOTHING"))
-    assignments = [
-        exp.EQ(
-            this=exp.column(_quoted_identifier(column), copy=False),
-            expression=exp.column(_quoted_identifier(column), table=_quoted_identifier("excluded"), copy=False),
-        )
-        for column in updates
-    ]
-    return exp.OnConflict(conflict_keys=keys, action=exp.var("DO UPDATE"), expressions=assignments)
-
-
-def _merge_statement(
+def _prepare_table_insert(
     dialect: "DialectType",
     family: str,
     table: str,
-    columns: "list[str]",
-    conflict_key_sets: "tuple[tuple[str, ...], ...]",
-    table_columns: "list[_TableColumn]",
-    excluded_updates: "set[str] | None" = None,
-    placeholder_names: "Mapping[str, str] | None" = None,
-) -> str:
-    """Return a dialect-native ``MERGE`` statement supporting one or more conflict key sets.
-
-    Parameters sit next to the columns they compare or assign so each database infers
-    column types as on a plain insert. Oracle matches via a ``DUAL LEFT JOIN`` subquery
-    and joins ``ON`` by ``ROWID`` so key columns can be updated without hitting ``ORA-38104``.
-    """
-    sqlglot_dialect = _sqlglot_dialect(dialect, family)
-    col_map = {col.name: col for col in table_columns}
-    param_map = placeholder_names if placeholder_names is not None else _fixture_placeholder_map(columns)
-
-    for key_set in conflict_key_sets:
-        for key in key_set:
-            if key not in param_map:
-                msg = f"conflict_keys column {key!r} is not present in fixture rows for table {table!r}"
-                raise ValueError(msg)
-
-    def _q(name: str) -> str:
-        return _quoted_identifier(name).sql(dialect=sqlglot_dialect, copy=False)
-
-    def _expr(col: str) -> str:
-        return _column_value_expression(dialect, family, col, col_map, param_map).sql(
-            dialect=sqlglot_dialect, copy=False
-        )
-
-    def _match_predicate(alias_sql: str) -> str:
-        clauses = [
-            "(" + " AND ".join(f"{alias_sql}.{_q(key)} = {_expr(key)}" for key in key_set) + ")"
-            for key_set in conflict_key_sets
-        ]
-        return " OR ".join(clauses)
-
-    table_sql = _quoted_table(table).sql(dialect=sqlglot_dialect, copy=False)
-    target_alias = _q("target")
-    src_alias = _q("src")
-
-    if family == "oracle":
-        match_alias = _q("match")
-        rowid_alias = _q("__sqlspec_rowid")
-        on_match = _match_predicate(match_alias)
-        head = (
-            f"MERGE INTO {table_sql} {target_alias} "
-            f"USING (SELECT {match_alias}.ROWID AS {rowid_alias} "
-            f"FROM DUAL LEFT JOIN {table_sql} {match_alias} ON {on_match}) {src_alias} "
-            f"ON ({target_alias}.ROWID = {src_alias}.{rowid_alias})"
-        )
-    else:
-        one_alias = _q("one")
-        from_dummy = " FROM SYSIBM.SYSDUMMY1" if family == "db2" else ""
-        on_match = _match_predicate(target_alias)
-        head = (
-            f"MERGE INTO {table_sql} AS {target_alias} "
-            f"USING (SELECT 1 AS {one_alias}{from_dummy}) AS {src_alias} "
-            f"ON {on_match}"
-        )
-
-    updates = _updatable_columns(columns, conflict_key_sets, table_columns, excluded_updates)
-    matched = ""
-    if updates:
-        set_clause = ", ".join(f"{_q(col)} = {_expr(col)}" for col in updates)
-        matched = f" WHEN MATCHED THEN UPDATE SET {set_clause}"
-
-    insert_cols = ", ".join(_q(col) for col in columns)
-    insert_vals = ", ".join(_expr(col) for col in columns)
-    always_identity = {column.name for column in table_columns if column.identity_always}
-    overriding = " OVERRIDING SYSTEM VALUE" if family == "postgres" and not always_identity.isdisjoint(columns) else ""
-    not_matched = f" WHEN NOT MATCHED THEN INSERT ({insert_cols}){overriding} VALUES ({insert_vals})"
-    terminator = ";" if family == "tsql" else ""
-    return f"{head}{matched}{not_matched}{terminator}"
-
-
-def _fixture_placeholder_map(columns: "Sequence[str]") -> "dict[str, str]":
-    """Return a collision-free mapping from fixture column names to safe placeholder names."""
-    mapping: dict[str, str] = {}
-    used: set[str] = set()
-    for column in columns:
-        base = sanitize_parameter_name(column)
-        candidate = base
-        suffix = 2
-        while candidate in used:
-            candidate = f"{base}_{suffix}"
-            suffix += 1
-        used.add(candidate)
-        mapping[column] = candidate
-    return mapping
-
-
-def _table_insert_statement(
-    dialect: "DialectType",
-    family: str,
-    table: str,
-    columns: "list[str]",
+    rows: "list[dict[str, Any]]",
+    columns: "list[_TableColumn]",
     conflict_keys: "tuple[tuple[str, ...], ...]",
-    table_columns: "list[_TableColumn]",
-    excluded_updates: "set[str] | None" = None,
-    placeholder_names: "Mapping[str, str] | None" = None,
-) -> str:
-    """Return INSERT or MERGE SQL text with a named placeholder per quoted column.
-
-    The statement is rendered directly from the expression in the target dialect so
-    quoted catalog names keep their exact spelling. On PostgreSQL, an insert into
-    ``GENERATED ALWAYS`` identity columns carries ``OVERRIDING SYSTEM VALUE``.
-    """
-    param_map = placeholder_names if placeholder_names is not None else _fixture_placeholder_map(columns)
-    if conflict_keys and (family in _MERGE_FAMILIES or (len(conflict_keys) > 1 and family in {"postgres", "duckdb"})):
-        return _merge_statement(
-            dialect,
-            family,
-            table,
-            columns,
-            conflict_keys,
-            table_columns,
-            excluded_updates=excluded_updates,
-            placeholder_names=param_map,
-        )
-
-    sqlglot_dialect = _sqlglot_dialect(dialect, family)
-    col_map = {col.name: col for col in table_columns}
-    value_expressions = [_column_value_expression(dialect, family, column, col_map, param_map) for column in columns]
-
-    insert_expression = exp.Insert(
-        this=exp.Schema(this=_quoted_table(table), expressions=[_quoted_identifier(column) for column in columns]),
-        expression=exp.Values(expressions=[exp.Tuple(expressions=value_expressions)]),
-    )
-    if family == "snowflake" and any(
-        column.data_type in {"variant", "object", "array"} for column in table_columns if column.name in columns
-    ):
-        insert_expression.set("expression", exp.Select(expressions=value_expressions))
-    always_identity = {column.name for column in table_columns if column.identity_always}
-
-    chained_sqlite_clauses: list[exp.OnConflict] = []
-    if conflict_keys:
-        if family == "sqlite" and len(conflict_keys) > 1:
-            chained_sqlite_clauses = [
-                _conflict_clause(family, columns, conflict_keys, table_columns, excluded_updates, key_set=key_set)
-                for key_set in conflict_keys
-            ]
-        else:
-            insert_expression.set(
-                "conflict", _conflict_clause(family, columns, conflict_keys, table_columns, excluded_updates)
-            )
-
-    rendered_sql = insert_expression.sql(dialect=sqlglot_dialect, copy=False)
-    if chained_sqlite_clauses:
-        clauses_sql = " ".join(clause.sql(dialect=sqlglot_dialect, copy=False) for clause in chained_sqlite_clauses)
-        rendered_sql = f"{rendered_sql} {clauses_sql}"
-    if family != "postgres" or always_identity.isdisjoint(columns):
-        return rendered_sql
-    return _INSERT_VALUES_CLAUSE_PATTERN.sub(") OVERRIDING SYSTEM VALUE VALUES (", rendered_sql, count=1)
-
-
-def _identity_insert_statements(
-    dialect: "DialectType", family: str, table: str, columns: "list[str]", table_columns: "list[_TableColumn]"
-) -> "tuple[str, str] | None":
-    """Return the SQL Server and Sybase ASE statements that allow and then disallow explicit identity values.
-
-    SQL Server and Sybase ASE reject values for identity columns unless ``IDENTITY_INSERT`` is on for
-    the table, so inserts that include an identity column run between these statements.
-    Other dialects return ``None``.
-    """
-    inserted = set(columns)
-    if family not in {"tsql", "sybase"} or not any(
-        column.is_identity and column.name in inserted for column in table_columns
-    ):
+    excluded_updates: "set[str]",
+    *,
+    ignore_unknown_columns: bool = False,
+) -> "tuple[str, list[dict[str, Any]], tuple[str, str] | None] | None":
+    if not rows:
         return None
-    table_sql = _quoted_table(table).sql(dialect=_sqlglot_dialect(dialect, family), copy=False)
-    return f"SET IDENTITY_INSERT {table_sql} ON", f"SET IDENTITY_INSERT {table_sql} OFF"
+    _drop_generated_values(rows, columns, ignore_unknown_columns=ignore_unknown_columns)
+    if not rows:
+        return None
+    _decode_row_values(rows, family, columns)
+    inserted_columns = list(rows[0])
+    builder = _FixtureStatementBuilder(dialect, family)
+    param_map = builder.placeholder_map(inserted_columns)
+    statement = builder.insert_statement(
+        table, inserted_columns, conflict_keys, columns, excluded_updates, placeholder_names=param_map
+    )
+    bound_rows = (
+        [{param_map.get(key, key): value for key, value in row.items()} for row in rows]
+        if any(key != value for key, value in param_map.items())
+        else rows
+    )
+    identity_insert = builder.identity_insert_statements(table, inserted_columns, columns)
+    return statement, bound_rows, identity_insert
 
 
 def _insert_table_rows_sync(
@@ -2123,23 +2231,19 @@ def _insert_table_rows_sync(
     ignore_unknown_columns: bool = False,
 ) -> int:
     """Prepare and insert fixture rows for a single table synchronously, returning the loaded row count."""
-    if not rows:
-        return 0
-    _drop_generated_values(rows, columns, ignore_unknown_columns=ignore_unknown_columns)
-    if not rows:
-        return 0
-    _decode_row_values(rows, family, columns)
-    inserted_columns = list(rows[0])
-    param_map = _fixture_placeholder_map(inserted_columns)
-    statement = _table_insert_statement(
-        dialect, family, table, inserted_columns, conflict_keys, columns, excluded_updates, placeholder_names=param_map
+    prepared = _prepare_table_insert(
+        dialect,
+        family,
+        table,
+        rows,
+        columns,
+        conflict_keys,
+        excluded_updates,
+        ignore_unknown_columns=ignore_unknown_columns,
     )
-    bound_rows = (
-        [{param_map.get(key, key): value for key, value in row.items()} for row in rows]
-        if any(key != value for key, value in param_map.items())
-        else rows
-    )
-    identity_insert = _identity_insert_statements(dialect, family, table, inserted_columns, columns)
+    if prepared is None:
+        return 0
+    statement, bound_rows, identity_insert = prepared
     if identity_insert is not None:
         driver.execute(identity_insert[0])
     try:
@@ -2165,23 +2269,19 @@ async def _insert_table_rows_async(
     ignore_unknown_columns: bool = False,
 ) -> int:
     """Prepare and insert fixture rows for a single table asynchronously, returning the loaded row count."""
-    if not rows:
-        return 0
-    _drop_generated_values(rows, columns, ignore_unknown_columns=ignore_unknown_columns)
-    if not rows:
-        return 0
-    _decode_row_values(rows, family, columns)
-    inserted_columns = list(rows[0])
-    param_map = _fixture_placeholder_map(inserted_columns)
-    statement = _table_insert_statement(
-        dialect, family, table, inserted_columns, conflict_keys, columns, excluded_updates, placeholder_names=param_map
+    prepared = _prepare_table_insert(
+        dialect,
+        family,
+        table,
+        rows,
+        columns,
+        conflict_keys,
+        excluded_updates,
+        ignore_unknown_columns=ignore_unknown_columns,
     )
-    bound_rows = (
-        [{param_map.get(key, key): value for key, value in row.items()} for row in rows]
-        if any(key != value for key, value in param_map.items())
-        else rows
-    )
-    identity_insert = _identity_insert_statements(dialect, family, table, inserted_columns, columns)
+    if prepared is None:
+        return 0
+    statement, bound_rows, identity_insert = prepared
     if identity_insert is not None:
         await driver.execute(identity_insert[0])
     insert_error: BaseException | None = None
@@ -2195,53 +2295,6 @@ async def _insert_table_rows_async(
     if insert_error is not None:
         raise insert_error
     return len(bound_rows)
-
-
-def _is_orderable_type(family: str, data_type: str) -> bool:
-    """Return whether a column type, or the element type of an array type, can be used in ORDER BY.
-
-    PostgreSQL types without a default sort order are skipped on every dialect, and
-    large object, XML, and spatial types are skipped on Oracle, Db2, and SQL Server,
-    which reject them in ORDER BY.
-    """
-    base_type = data_type.partition("[")[0].partition("(")[0].strip().lower()
-    if base_type in _UNORDERABLE_POSTGRES_TYPES:
-        return False
-    if base_type.startswith(("array<", "struct<")):
-        return False
-    family_types = _UNORDERABLE_FAMILY_TYPES.get(family)
-    return family_types is None or base_type not in family_types
-
-
-def _table_export_query(dialect: "DialectType", family: str, table: str, table_columns: "list[_TableColumn]") -> str:
-    """Return SELECT SQL text for every row ordered by the primary key, every orderable column, or position 1.
-
-    The statement is rendered directly from the expression in the target dialect so
-    quoted catalog names keep their exact spelling.
-    """
-    order_columns = [column.name for column in table_columns if column.is_primary] or [
-        column.name for column in table_columns if _is_orderable_type(family, column.data_type)
-    ]
-    order_by: list[exp.Expr] = [exp.Column(this=_quoted_identifier(name)) for name in order_columns]
-    if not order_by and not table_columns:
-        order_by = [exp.Literal.number(1)]
-    projections: list[exp.Expr] = []
-    if family in _JSON_VALUE_FAMILIES and any(column.data_type in _JSON_TYPE_NAMES for column in table_columns):
-        for column in table_columns:
-            expression = exp.Column(this=_quoted_identifier(column.name))
-            if column.data_type in _JSON_TYPE_NAMES:
-                projections.append(
-                    exp.Alias(
-                        this=exp.Cast(this=expression, to=exp.DataType(this=exp.DataType.Type.TEXT)),
-                        alias=_quoted_identifier(column.name),
-                    )
-                )
-            else:
-                projections.append(expression)
-    query = exp.Select().select(*(projections or [exp.Star()]), copy=False).from_(_quoted_table(table), copy=False)
-    if order_by:
-        query = query.order_by(*order_by, copy=False)
-    return query.sql(dialect=_sqlglot_dialect(dialect, family), copy=False)
 
 
 def _sequence_resync_enabled(resync_sequences: bool, dialect_name: str, family: str) -> bool:
@@ -2360,7 +2413,7 @@ def _sequence_resync_statements(
 
     if family == "tsql":
         if any(column.is_identity for column in table_columns):
-            table_sql = _quoted_table(table).sql(dialect="tsql", copy=False)
+            table_sql = _FixtureStatementBuilder(family, family).quoted_table_sql(table)
             statement = f"DBCC CHECKIDENT ('{table_sql}', RESEED)"
             statements.append((statement, {}))
         return statements
@@ -2470,13 +2523,12 @@ def _plan_sequence_resync_steps(
             _ResyncStep(statement=stmt, parameters=params)
             for stmt, params in _sequence_resync_statements(table, columns, dialect_name=dialect_name, family=family)
         ]
-        quoted_table = _quoted_table(table).sql(dialect="tsql", copy=False)
+        builder = _FixtureStatementBuilder(family, family)
+        quoted_table = builder.quoted_table_sql(table)
         for column in columns:
             if not column.is_identity and column.sequence_name is not None:
-                quoted_col = exp.column(_quoted_identifier(column.name), copy=False).sql(dialect="tsql", copy=False)
-                quoted_seq = _quoted_table(_validated_sequence_identifier(column.sequence_name)).sql(
-                    dialect="tsql", copy=False
-                )
+                quoted_col = builder.quoted_column_sql(column.name)
+                quoted_seq = builder.quoted_table_sql(_validated_sequence_identifier(column.sequence_name))
                 steps.append(
                     _ResyncStep(
                         statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {{next_val}}",
@@ -2487,14 +2539,13 @@ def _plan_sequence_resync_steps(
         return steps
 
     if family == "mysql":
-        quoted_table = _quoted_table(table).sql(dialect="mysql", copy=False)
+        builder = _FixtureStatementBuilder(family, family)
+        quoted_table = builder.quoted_table_sql(table)
         steps = []
         for column in columns:
             if not column.is_identity and column.sequence_name is not None:
-                quoted_col = exp.column(_quoted_identifier(column.name), copy=False).sql(dialect="mysql", copy=False)
-                quoted_seq = _quoted_table(_validated_sequence_identifier(column.sequence_name)).sql(
-                    dialect="mysql", copy=False
-                )
+                quoted_col = builder.quoted_column_sql(column.name)
+                quoted_seq = builder.quoted_table_sql(_validated_sequence_identifier(column.sequence_name))
                 steps.append(
                     _ResyncStep(
                         statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {{next_val}}",
@@ -2510,7 +2561,7 @@ def _plan_sequence_resync_steps(
         ]
         if auto_columns:
             column = auto_columns[0]
-            quoted_col = exp.column(_quoted_identifier(column.name), copy=False).sql(dialect="mysql", copy=False)
+            quoted_col = builder.quoted_column_sql(column.name)
             steps.append(
                 _ResyncStep(
                     statement=f"ALTER TABLE {quoted_table} AUTO_INCREMENT = {{next_val}}",
@@ -2677,7 +2728,7 @@ def _write_table_fixture(
         for entry in base_path.iterdir():
             if not entry.is_file():
                 continue
-            parsed = _parse_table_fixture_filename(entry.name)
+            parsed = _FixtureFileReader.parse_table_fixture_filename(entry.name)
             if (
                 parsed is not None
                 and parsed[0] == table
@@ -2696,15 +2747,15 @@ def _write_table_fixture(
     for entry in base_path.iterdir():
         if not entry.is_file():
             continue
-        parsed = _parse_table_fixture_filename(entry.name)
+        parsed = _FixtureFileReader.parse_table_fixture_filename(entry.name)
         if parsed is not None and parsed[0] == table and entry not in written_paths:
             entry.unlink(missing_ok=True)
 
 
 _async_read_text = async_(_read_text_sync)
-_async_read_compressed = async_(_read_compressed_file)
+_async_read_compressed = async_(_FixtureFileReader.read_compressed_file)
 _async_serialize = async_(_serialize_data)
 _async_compress = async_(_compress_text)
-_async_ordered_table_files = async_(_ordered_table_files)
-_async_read_table_fixture_text = async_(_read_table_fixture_text)
+_async_ordered_table_files = async_(_FixtureFileReader.ordered_table_files_for)
+_async_read_table_fixture_text = async_(_FixtureFileReader.read_table_fixture_text)
 _async_write_table_fixture = async_(_write_table_fixture)

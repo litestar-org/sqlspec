@@ -50,6 +50,12 @@ _NO_HARD_LINK_ERRNOS: Final[frozenset[int]] = frozenset({
     getattr(errno, "ENOTSUP", errno.EPERM),
     errno.ENOSYS,
 })
+_O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+_USE_POSIX_FAST_PATH: Final[bool] = os.name == "posix" and _O_NOFOLLOW != 0
+_FAST_READ_FLAGS: Final[int] = os.O_RDONLY | _O_NOFOLLOW
+_FAST_WRITE_OVERWRITE_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW
+_FAST_WRITE_EXCL_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW
+_FAST_READ_FALLBACK_ERRNOS: Final[frozenset[int]] = frozenset({errno.ELOOP, errno.ENOENT, errno.EISDIR, errno.ENOTDIR})
 
 __all__ = ("LocalStore",)
 
@@ -64,7 +70,7 @@ class LocalStore:
     All synchronous methods use the *_sync suffix for consistency with async methods.
     """
 
-    __slots__ = ("base_path", "protocol")
+    __slots__ = ("_base_path", "_base_path_str", "protocol")
 
     backend_type: ClassVar[str] = "local"
 
@@ -84,21 +90,34 @@ class LocalStore:
         """
         if uri.startswith(FILE_SCHEME_PREFIX):
             path = parse_file_uri_path(uri)
-            self.base_path = Path(path).resolve() if path else Path.cwd().resolve()
+            resolved_base = Path(path).resolve() if path else Path.cwd().resolve()
         elif uri:
-            self.base_path = Path(uri).resolve()
+            resolved_base = Path(uri).resolve()
         else:
-            self.base_path = Path.cwd().resolve()
+            resolved_base = Path.cwd().resolve()
 
         if "base_path" in kwargs:
-            self.base_path = (self.base_path / kwargs["base_path"]).resolve()
+            resolved_base = (resolved_base / kwargs["base_path"]).resolve()
 
-        if not self.base_path.exists():
-            self.base_path.mkdir(parents=True, exist_ok=True)
-        elif self.base_path.is_file():
-            self.base_path = self.base_path.parent.resolve()
+        if not resolved_base.exists():
+            resolved_base.mkdir(parents=True, exist_ok=True)
+        elif resolved_base.is_file():
+            resolved_base = resolved_base.parent.resolve()
 
+        self._base_path: Path = resolved_base
+        self._base_path_str: str = str(resolved_base)
         self.protocol = "file"
+
+    @property
+    def base_path(self) -> Path:
+        """Resolved base directory path for local storage operations."""
+        return self._base_path
+
+    @base_path.setter
+    def base_path(self, value: "str | Path") -> None:
+        resolved = value.resolve() if isinstance(value, Path) else Path(value).resolve()
+        self._base_path = resolved
+        self._base_path_str = str(resolved)
 
     @property
     def supports_signing(self) -> bool:
@@ -138,7 +157,7 @@ class LocalStore:
         Returns:
             Context manager yielding a writable byte sink.
         """
-        _reject_unsupported_local_write_kwargs(kwargs)
+        self._reject_unsupported_write_kwargs(kwargs)
         destination = self._resolve_path(path)
         return _LocalWriteStream(
             destination,
@@ -160,7 +179,7 @@ class LocalStore:
         Returns:
             Async context manager yielding an async writable byte sink.
         """
-        _reject_unsupported_local_write_kwargs(kwargs)
+        self._reject_unsupported_write_kwargs(kwargs)
         destination = self._resolve_path(path)
         return _AsyncLocalWriteStream(
             destination,
@@ -182,25 +201,50 @@ class LocalStore:
 
     def read_bytes_sync(self, path: "str | Path", **kwargs: Any) -> bytes:
         """Read bytes from file synchronously."""
-        resolved = self._resolve_path(path)
-        try:
-            return execute_sync_storage_operation(
-                resolved.read_bytes, backend=self.backend_type, operation="read_bytes", path=str(resolved)
-            )
-        except FileNotFoundInStorageError as error:
-            raise with_cause(FileNotFoundError(str(resolved)), error) from error
+        target = self._fast_single_segment_path(path)
+        if target is not None:
+            try:
+                fd = os.open(target, _FAST_READ_FLAGS)
+                try:
+                    file_obj = os.fdopen(fd, "rb")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    raise
+                with file_obj:
+                    return file_obj.read()
+            except OSError as error:
+                if error.errno not in _FAST_READ_FALLBACK_ERRNOS:
+                    raise_storage_error(error, backend=self.backend_type, operation="read_bytes", path=target)
+        return self._read_bytes_resolved(path)
 
     def write_bytes_sync(self, path: "str | Path", data: bytes, *, overwrite: bool = True, **kwargs: Any) -> None:
         """Write bytes to file synchronously."""
-        _reject_unsupported_local_write_kwargs(kwargs)
-        resolved = self._resolve_path(path)
+        self._reject_unsupported_write_kwargs(kwargs)
+        target = self._fast_single_segment_path(path)
+        if target is not None:
+            flags = _FAST_WRITE_OVERWRITE_FLAGS if overwrite else _FAST_WRITE_EXCL_FLAGS
+            try:
+                fd = os.open(target, flags, 0o666)
+            except OSError as error:
+                if error.errno == errno.ENOENT:
+                    try:
+                        self._base_path.mkdir(parents=True, exist_ok=True)
+                        fd = os.open(target, flags, 0o666)
+                    except OSError as retry_error:
+                        if self._fallback_fast_write_error(path, target, data, overwrite, retry_error):
+                            return
+                        raise_storage_error(
+                            retry_error, backend=self.backend_type, operation="write_bytes", path=target
+                        )
+                else:
+                    if self._fallback_fast_write_error(path, target, data, overwrite, error):
+                        return
+                    raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=target)
+            self._write_fd(fd, data, target)
+            return
 
-        execute_sync_storage_operation(
-            partial(_write_local_bytes, resolved, data, overwrite),
-            backend=self.backend_type,
-            operation="write_bytes",
-            path=str(resolved),
-        )
+        self._write_bytes_resolved(path, data, overwrite)
 
     def read_text_sync(self, path: "str | Path", encoding: str = "utf-8", **kwargs: Any) -> str:
         """Read text from file synchronously."""
@@ -242,6 +286,7 @@ class LocalStore:
             When the prefix resembles a directory (contains a slash or ends with '/'), we treat it as a path; otherwise we filter filenames within the base path.
         """
         rel_prefix = prefix
+        base_path = self._base_path
         if prefix:
             reject_parent_traversal(prefix)
             if prefix.endswith("/") or "/" in prefix:
@@ -249,13 +294,13 @@ class LocalStore:
                 if not search_path.exists():
                     return []
                 if search_path.is_file():
-                    return [str(search_path.relative_to(self.base_path))]
-                rel_path = search_path.relative_to(self.base_path)
+                    return [str(search_path.relative_to(base_path))]
+                rel_path = search_path.relative_to(base_path)
                 rel_prefix = "" if str(rel_path) == "." else str(rel_path)
             else:
-                search_path = self.base_path
+                search_path = base_path
         else:
-            search_path = self.base_path
+            search_path = base_path
 
         pattern = "**/*" if recursive else "*"
         files = []
@@ -263,8 +308,8 @@ class LocalStore:
             if path.is_file():
                 try:
                     resolved_file = path.resolve()
-                    resolved_file.relative_to(self.base_path)
-                    relative = path.relative_to(self.base_path)
+                    resolved_file.relative_to(base_path)
+                    relative = path.relative_to(base_path)
                 except (ValueError, OSError):
                     continue
                 relative_str = str(relative)
@@ -289,30 +334,31 @@ class LocalStore:
             StorageOperationFailedError: If ``path`` is the store root, or a directory and ``recursive`` is False.
         """
         resolved = self._resolve_path(path)
-        check_local_delete_target(resolved, self.base_path, recursive=recursive)
-
-        execute_sync_storage_operation(
-            partial(_delete_local_path, resolved), backend=self.backend_type, operation="delete", path=str(resolved)
-        )
+        check_local_delete_target(resolved, self._base_path, recursive=recursive, root_resolved=True)
+        try:
+            self._delete_path(resolved)
+        except Exception as error:
+            raise_storage_error(error, backend=self.backend_type, operation="delete", path=str(resolved))
 
     def copy_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Copy file or directory synchronously."""
         src = self._resolve_path(source)
         dst = self._resolve_path(destination)
         dst.parent.mkdir(parents=True, exist_ok=True)
-
-        execute_sync_storage_operation(
-            partial(_copy_local_path, src, dst), backend=self.backend_type, operation="copy", path=f"{src}->{dst}"
-        )
+        try:
+            self._copy_path(src, dst)
+        except Exception as error:
+            raise_storage_error(error, backend=self.backend_type, operation="copy", path=f"{src}->{dst}")
 
     def move_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Move file or directory synchronously."""
         src = self._resolve_path(source)
         dst = self._resolve_path(destination)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        execute_sync_storage_operation(
-            partial(shutil.move, str(src), str(dst)), backend=self.backend_type, operation="move", path=f"{src}->{dst}"
-        )
+        try:
+            shutil.move(str(src), str(dst))
+        except Exception as error:
+            raise_storage_error(error, backend=self.backend_type, operation="move", path=f"{src}->{dst}")
 
     def glob_sync(self, pattern: str, **kwargs: Any) -> "list[str]":
         """Find files matching pattern synchronously.
@@ -322,30 +368,31 @@ class LocalStore:
         if not pattern:
             return []
         reject_parent_traversal(pattern)
+        base_path = self._base_path
         normalized_pattern = parse_file_uri_path(pattern) if pattern.startswith(FILE_SCHEME_PREFIX) else pattern
         pattern_path = Path(normalized_pattern)
         if pattern_path.is_absolute():
             try:
-                rel_pattern_path = pattern_path.relative_to(self.base_path)
+                rel_pattern_path = pattern_path.relative_to(base_path)
             except ValueError as exc:
-                msg = f"Glob pattern resolves outside base_path '{self.base_path}': {pattern!r}"
+                msg = f"Glob pattern resolves outside base_path '{base_path}': {pattern!r}"
                 raise with_cause(StoragePathTraversalError(msg), exc) from exc
             rel_pattern = str(rel_pattern_path)
         else:
             rel_pattern = normalized_pattern
 
         matches = (
-            self.base_path.rglob(rel_pattern)
+            base_path.rglob(rel_pattern)
             if "**" in rel_pattern and not rel_pattern.startswith("**/")
-            else self.base_path.glob(rel_pattern)
+            else base_path.glob(rel_pattern)
         )
 
         results = []
         for match in matches:
             if match.is_file():
                 try:
-                    match.resolve().relative_to(self.base_path)
-                    relative = match.relative_to(self.base_path)
+                    match.resolve().relative_to(base_path)
+                    relative = match.relative_to(base_path)
                 except (ValueError, OSError):
                     continue
                 results.append(str(relative))
@@ -355,12 +402,10 @@ class LocalStore:
     def get_metadata_sync(self, path: "str | Path", **kwargs: Any) -> "dict[str, object]":
         """Get file metadata synchronously."""
         resolved = self._resolve_path(path)
-        return execute_sync_storage_operation(
-            partial(self._collect_metadata, resolved),
-            backend=self.backend_type,
-            operation="get_metadata",
-            path=str(resolved),
-        )
+        try:
+            return self._collect_metadata(resolved)
+        except Exception as error:
+            raise_storage_error(error, backend=self.backend_type, operation="get_metadata", path=str(resolved))
 
     def is_object_sync(self, path: "str | Path") -> bool:
         """Check if path points to a file synchronously."""
@@ -490,7 +535,7 @@ class LocalStore:
         resolved = self._resolve_path(path)
         chunk_size = chunk_size or 65536
         file_obj = await execute_async_storage_operation(
-            partial(async_(_open_file_for_read), resolved),
+            partial(async_(self._open_file_for_read), resolved),
             backend=self.backend_type,
             operation="stream_read",
             path=str(resolved),
@@ -589,6 +634,83 @@ class LocalStore:
         """Generate signed URL(s) asynchronously."""
         return await async_(self.sign_sync)(paths, expires_in, for_upload)  # type: ignore[arg-type]
 
+    def _fast_single_segment_path(self, path: "str | Path") -> "str | None":
+        """Return an absolute single-segment POSIX path eligible for ``O_NOFOLLOW`` I/O, or ``None``."""
+        if (
+            not _USE_POSIX_FAST_PATH
+            or not isinstance(path, str)
+            or not self._base_path_str
+            or not path
+            or path in (".", "..")
+            or "/" in path
+            or "\\" in path
+            or "%" in path
+            or "\x00" in path
+            or ":" in path
+        ):
+            return None
+        if self._base_path_str == "/":
+            return f"/{path}"
+        return f"{self._base_path_str}/{path}"
+
+    def _read_bytes_resolved(self, path: "str | Path") -> bytes:
+        resolved = self._resolve_path(path)
+        try:
+            return resolved.read_bytes()
+        except Exception as error:
+            try:
+                raise_storage_error(error, backend=self.backend_type, operation="read_bytes", path=str(resolved))
+            except FileNotFoundInStorageError as storage_error:
+                raise with_cause(FileNotFoundError(str(resolved)), storage_error) from storage_error
+
+    def _fallback_fast_write_error(
+        self, path: "str | Path", target: str, data: bytes, overwrite: bool, error: OSError
+    ) -> bool:
+        if error.errno == errno.ELOOP:
+            self._write_bytes_resolved(path, data, overwrite)
+            return True
+        if error.errno == errno.EEXIST and os.path.islink(target):  # noqa: PTH114
+            resolved = self._resolve_path(path)
+            raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=str(resolved))
+        return False
+
+    def _write_fd(self, fd: int, data: bytes, target: str) -> None:
+        closed = False
+        try:
+            total = len(data)
+            if total:
+                written = os.write(fd, data)
+                if written < total:
+                    view = memoryview(data)
+                    while written < total:
+                        written += os.write(fd, view[written:])
+            closed = True
+            os.close(fd)
+        except Exception as error:
+            if not closed:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=target)
+        except BaseException:
+            if not closed:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+
+    def _write_bytes_resolved(self, path: "str | Path", data: bytes, overwrite: bool) -> None:
+        resolved = self._resolve_path(path)
+        mode = "wb" if overwrite else "xb"
+        try:
+            try:
+                with resolved.open(mode) as file_obj:
+                    file_obj.write(data)
+            except FileNotFoundError:
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                with resolved.open(mode) as file_obj:
+                    file_obj.write(data)
+        except Exception as error:
+            raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=str(resolved))
+
     def _resolve_path(self, path: "str | Path") -> Path:
         """Resolve path relative to base_path, refusing anything outside it.
 
@@ -602,11 +724,11 @@ class LocalStore:
             StoragePathTraversalError: If the path resolves outside ``base_path``.
         """
         target: str | Path = path
-        target_str = str(path)
+        target_str = path if isinstance(path, str) else str(path)
         if target_str.startswith(FILE_SCHEME_PREFIX):
             target = parse_file_uri_path(target_str)
-        relative = ensure_path_within_root(target, self.base_path)
-        return self.base_path if not relative else self.base_path / relative
+        relative = ensure_path_within_root(target, self._base_path, root_resolved=True)
+        return self._base_path if not relative else self._base_path / relative
 
     def _collect_metadata(self, resolved: "Path") -> "dict[str, object]":
         if not resolved.exists():
@@ -622,39 +744,30 @@ class LocalStore:
             "path": str(resolved),
         }
 
+    @staticmethod
+    def _reject_unsupported_write_kwargs(kwargs: "dict[str, Any]") -> None:
+        if kwargs:
+            names = ", ".join(sorted(kwargs))
+            msg = f"Unsupported write keyword argument(s) for LocalStore: {names}"
+            raise TypeError(msg)
 
-def _reject_unsupported_local_write_kwargs(kwargs: "dict[str, Any]") -> None:
-    """Raise TypeError when unsupported keyword arguments are passed to LocalStore writes."""
-    if kwargs:
-        names = ", ".join(sorted(kwargs))
-        msg = f"Unsupported write keyword argument(s) for LocalStore: {names}"
-        raise TypeError(msg)
+    @staticmethod
+    def _delete_path(resolved: "Path") -> None:
+        if resolved.is_dir():
+            shutil.rmtree(resolved)
+        elif resolved.exists():
+            resolved.unlink()
 
+    @staticmethod
+    def _copy_path(src: "Path", dst: "Path") -> None:
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
 
-def _write_local_bytes(resolved: "Path", data: bytes, overwrite: bool) -> None:
-    """Write bytes to a local file, ensuring parent directories exist."""
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    if overwrite:
-        resolved.write_bytes(data)
-        return
-    with resolved.open("xb") as file_obj:
-        file_obj.write(data)
-
-
-def _delete_local_path(resolved: "Path") -> None:
-    """Delete a local file or directory."""
-    if resolved.is_dir():
-        shutil.rmtree(resolved)
-    elif resolved.exists():
-        resolved.unlink()
-
-
-def _copy_local_path(src: "Path", dst: "Path") -> None:
-    """Copy a local file or directory."""
-    if src.is_dir():
-        shutil.copytree(src, dst, dirs_exist_ok=True)
-    else:
-        shutil.copy2(src, dst)
+    @staticmethod
+    def _open_file_for_read(path: Path) -> Any:
+        return path.open("rb")
 
 
 def _prepare_local_arrow_write(kwargs: "dict[str, Any]") -> "tuple[StorageFormat, str | None, dict[str, Any]]":
@@ -686,11 +799,6 @@ def _prepare_local_arrow_write(kwargs: "dict[str, Any]") -> "tuple[StorageFormat
 
     validate_arrow_write_options(format_hint, merged_write_options)
     return format_hint, compression, merged_write_options
-
-
-def _open_file_for_read(path: Path) -> Any:
-    """Open a file for binary reading."""
-    return path.open("rb")
 
 
 def _open_local_stage(destination: "Path") -> "tuple[Path, BinaryIO]":

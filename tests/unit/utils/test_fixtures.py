@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import struct
+import subprocess
 import sys
 import zipfile
 from datetime import UTC, datetime, time, timedelta, timezone
@@ -39,8 +40,8 @@ from sqlspec.utils.fixtures import (
     _async_read_compressed,
     _async_read_text,
     _async_serialize,
-    _find_fixture_file,
-    _read_compressed_file,
+    _FixtureFileReader,
+    _FixtureStatementBuilder,
     _serialize_data,
     export_table_fixtures_async,
     export_table_fixtures_sync,
@@ -81,13 +82,31 @@ def test_fixture_helpers_use_explicit_sync_and_async_names() -> None:
     )
 
 
+def test_importing_fixtures_defers_sqlglot_dialects_and_query_modifiers(tmp_path: Path) -> None:
+    """Importing sqlspec.utils.fixtures in a clean process defers sqlglot, dialects, and query_modifiers."""
+    fixture_file = tmp_path / "sample.json"
+    fixture_file.write_text('{"ok": true}', encoding="utf-8")
+    code = (
+        "import sys; "
+        "import sqlspec.utils.fixtures as fx; "
+        "assert 'sqlglot' not in sys.modules; "
+        "assert 'sqlspec.dialects' not in sys.modules; "
+        "assert 'sqlspec.core.query_modifiers' not in sys.modules; "
+        f"assert fx.open_fixture_sync({str(tmp_path)!r}, 'sample') == {{'ok': True}}; "
+        "assert 'sqlglot' not in sys.modules; "
+        "assert 'sqlspec.dialects' not in sys.modules; "
+        "assert 'sqlspec.core.query_modifiers' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 def test_find_fixture_file_json(tmp_path: Path) -> None:
     """Test finding regular .json fixture file."""
     fixtures_path = tmp_path
     fixture_file = fixtures_path / "test.json"
     fixture_file.write_text('{"test": "data"}')
 
-    result = _find_fixture_file(fixtures_path, "test")
+    result = _FixtureFileReader(fixtures_path).find_fixture_file("test")
     assert result == fixture_file
 
 
@@ -101,7 +120,7 @@ def test_find_fixture_file_gz_priority(tmp_path: Path) -> None:
     with gzip.open(gz_file, "wt") as f:
         json.dump({"test": "gz"}, f)
 
-    result = _find_fixture_file(fixtures_path, "test")
+    result = _FixtureFileReader(fixtures_path).find_fixture_file("test")
     assert result == json_file  # .json has highest priority
 
 
@@ -113,7 +132,7 @@ def test_find_fixture_file_zip_fallback(tmp_path: Path) -> None:
     with zipfile.ZipFile(zip_file, "w") as zf:
         zf.writestr("test.json", '{"test": "zip"}')
 
-    result = _find_fixture_file(fixtures_path, "test")
+    result = _FixtureFileReader(fixtures_path).find_fixture_file("test")
     assert result == zip_file
 
 
@@ -122,7 +141,7 @@ def test_find_fixture_file_not_found(tmp_path: Path) -> None:
     fixtures_path = tmp_path
 
     with pytest.raises(FileNotFoundError, match="Could not find the missing fixture"):
-        _find_fixture_file(fixtures_path, "missing")
+        _FixtureFileReader(fixtures_path).find_fixture_file("missing")
 
 
 def test_read_gzip_file(tmp_path: Path) -> None:
@@ -133,7 +152,7 @@ def test_read_gzip_file(tmp_path: Path) -> None:
     with gzip.open(gz_file, "wt", encoding="utf-8") as f:
         json.dump(test_data, f)
 
-    result = _read_compressed_file(gz_file)
+    result = _FixtureFileReader.read_compressed_file(gz_file)
     assert json.loads(result) == test_data
 
 
@@ -145,7 +164,7 @@ def test_read_zip_file_with_matching_name(tmp_path: Path) -> None:
     with zipfile.ZipFile(zip_file, "w") as zf:
         zf.writestr("test.json", json.dumps(test_data))
 
-    result = _read_compressed_file(zip_file)
+    result = _FixtureFileReader.read_compressed_file(zip_file)
     assert json.loads(result) == test_data
 
 
@@ -158,7 +177,7 @@ def test_read_zip_file_first_json(tmp_path: Path) -> None:
         zf.writestr("data.json", json.dumps(test_data))
         zf.writestr("other.txt", "not json")
 
-    result = _read_compressed_file(zip_file)
+    result = _FixtureFileReader.read_compressed_file(zip_file)
     assert json.loads(result) == test_data
 
 
@@ -170,7 +189,7 @@ def test_read_zip_file_no_json(tmp_path: Path) -> None:
         zf.writestr("data.txt", "not json")
 
     with pytest.raises(ValueError, match="No JSON file found in ZIP archive"):
-        _read_compressed_file(zip_file)
+        _FixtureFileReader.read_compressed_file(zip_file)
 
 
 def test_read_unsupported_format(tmp_path: Path) -> None:
@@ -180,7 +199,7 @@ def test_read_unsupported_format(tmp_path: Path) -> None:
 
     # gzip module attempts to read .tar.gz files and raises BadGzipFile
     with pytest.raises(gzip.BadGzipFile):
-        _read_compressed_file(unsupported_file)
+        _FixtureFileReader.read_compressed_file(unsupported_file)
 
 
 def test_async_fixture_wrappers_are_hoisted() -> None:
@@ -1817,7 +1836,7 @@ def test_read_compressed_file_rejects_oversized_zip_member(tmp_path: Path, monke
 
     monkeypatch.setattr(fixture_module, "_MAX_ZIP_FIXTURE_BYTES", 50)
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-        _read_compressed_file(zip_file)
+        _FixtureFileReader.read_compressed_file(zip_file)
 
 
 def test_postgres_table_columns_falls_back_to_current_schema() -> None:
@@ -1859,13 +1878,8 @@ def test_table_insert_statement_overriding_system_value_does_not_corrupt_conflic
             is_generated=False,
         ),
     ]
-    stmt = fixture_module._table_insert_statement(
-        dialect="postgres",
-        family="postgres",
-        table="users",
-        columns=["id", "note"],
-        conflict_keys=(("id",),),
-        table_columns=cols,
+    stmt = _FixtureStatementBuilder("postgres", "postgres").insert_statement(
+        table="users", columns=["id", "note"], conflict_keys=(("id",),), table_columns=cols
     )
     assert isinstance(stmt, str)
     assert stmt.count("OVERRIDING SYSTEM VALUE") == 1
@@ -2536,13 +2550,8 @@ def test_postgres_vector_column_insert_wrapping() -> None:
             is_generated=False,
         ),
     ]
-    stmt = fixture_module._table_insert_statement(
-        dialect="postgres",
-        family="postgres",
-        table="items",
-        columns=["id", "embedding", "half", "sparse"],
-        conflict_keys=(),
-        table_columns=cols,
+    stmt = _FixtureStatementBuilder("postgres", "postgres").insert_statement(
+        table="items", columns=["id", "embedding", "half", "sparse"], conflict_keys=(), table_columns=cols
     )
     assert "CAST(CAST(%(embedding)s AS TEXT) AS VECTOR(3))" in stmt
     assert "CAST(CAST(%(half)s AS TEXT) AS halfvec(1536))" in stmt
@@ -2571,14 +2580,10 @@ def test_mysql_vector_column_insert_wrapping() -> None:
             is_generated=False,
         ),
     ]
-    stmt_mysql = fixture_module._table_insert_statement(
-        dialect="mysql", family="mysql", table="items", columns=["id", "vec"], conflict_keys=(), table_columns=cols
-    )
+    stmt_mysql = _FixtureStatementBuilder("mysql", "mysql").insert_statement("items", ["id", "vec"], (), cols)
     assert "STRING_TO_VECTOR(:vec)" in stmt_mysql
 
-    stmt_mariadb = fixture_module._table_insert_statement(
-        dialect="mariadb", family="mysql", table="items", columns=["id", "vec"], conflict_keys=(), table_columns=cols
-    )
+    stmt_mariadb = _FixtureStatementBuilder("mariadb", "mysql").insert_statement("items", ["id", "vec"], (), cols)
     assert "VEC_FROMTEXT(:vec)" in stmt_mariadb
 
 
@@ -2703,7 +2708,7 @@ def test_export_order_by_skips_vector_and_unorderable_columns() -> None:
             is_generated=False,
         ),
     ]
-    query = fixture_module._table_export_query("postgres", "postgres", "items", cols)
+    query = _FixtureStatementBuilder("postgres", "postgres").export_query("items", cols)
     assert query == 'SELECT * FROM "items" ORDER BY "id"'
 
     cols_vector_only = [
@@ -2717,7 +2722,7 @@ def test_export_order_by_skips_vector_and_unorderable_columns() -> None:
             is_generated=False,
         )
     ]
-    query_no_order = fixture_module._table_export_query("postgres", "postgres", "embeddings", cols_vector_only)
+    query_no_order = _FixtureStatementBuilder("postgres", "postgres").export_query("embeddings", cols_vector_only)
     assert "ORDER BY" not in query_no_order
 
 
@@ -3434,7 +3439,7 @@ def test_read_compressed_file_enforces_gzip_size_limit(tmp_path: Path, monkeypat
         handle.write(b"x" * 128)
 
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-        _read_compressed_file(gz_file)
+        _FixtureFileReader.read_compressed_file(gz_file)
 
 
 @pytest.mark.parametrize(
@@ -3475,7 +3480,9 @@ def test_postgres_fixture_insert_statement_casts_json_placeholders_via_text(json
             is_generated=False,
         ),
     ]
-    sql_text = fixture_module._table_insert_statement("postgres", "postgres", "events", ["id", "payload"], (), columns)
+    sql_text = _FixtureStatementBuilder("postgres", "postgres").insert_statement(
+        "events", ["id", "payload"], (), columns
+    )
     assert sql_text == (
         f'INSERT INTO "events" ("id", "payload") VALUES (%(id)s, CAST(CAST(%(payload)s AS TEXT) AS {expected_cast}))'
     )
@@ -3503,8 +3510,8 @@ def test_fixture_insert_sanitizes_placeholder_names_for_special_columns() -> Non
             is_generated=False,
         ),
     ]
-    sql_text = fixture_module._table_insert_statement(
-        "sqlite", "sqlite", "users", ["first name", "first-name"], (), columns
+    sql_text = _FixtureStatementBuilder("sqlite", "sqlite").insert_statement(
+        "users", ["first name", "first-name"], (), columns
     )
     assert ":first_name" in sql_text
     assert ":first_name_2" in sql_text
@@ -3732,13 +3739,8 @@ def _app_rule_columns() -> "list[fixture_module._TableColumn]":
 )
 def test_multi_key_conflict_statement_sql_per_dialect(dialect: str, family: str, expected_sql: str) -> None:
     """Multi-key conflict_keys render the expected dialect-native MERGE or upsert statement."""
-    rendered = fixture_module._table_insert_statement(
-        dialect,
-        family,
-        "app_rules",
-        ["id", "scope_id", "rule_key", "enabled"],
-        (("id",), ("scope_id", "rule_key")),
-        _app_rule_columns(),
+    rendered = _FixtureStatementBuilder(dialect, family).insert_statement(
+        "app_rules", ["id", "scope_id", "rule_key", "enabled"], (("id",), ("scope_id", "rule_key")), _app_rule_columns()
     )
     assert rendered == expected_sql
 
@@ -3746,8 +3748,8 @@ def test_multi_key_conflict_statement_sql_per_dialect(dialect: str, family: str,
 @pytest.mark.parametrize("dialect", ["oracle", "tsql", "db2", "bigquery", "snowflake"])
 def test_single_key_merge_dialects_render_merge_and_skip_key_in_update(dialect: str) -> None:
     """MERGE-only dialects support single-key conflict_keys and omit the key column from UPDATE SET."""
-    rendered = fixture_module._table_insert_statement(
-        dialect, dialect, "app_rules", ["id", "scope_id", "rule_key", "enabled"], (("id",),), _app_rule_columns()
+    rendered = _FixtureStatementBuilder(dialect, dialect).insert_statement(
+        "app_rules", ["id", "scope_id", "rule_key", "enabled"], (("id",),), _app_rule_columns()
     )
     assert rendered.startswith("MERGE INTO ")
     assert "WHEN MATCHED THEN UPDATE SET" in rendered
@@ -3796,8 +3798,8 @@ def test_postgres_multi_key_merge_applies_jsonb_vector_casts_and_overriding_syst
             is_generated=False,
         ),
     ]
-    rendered = fixture_module._table_insert_statement(
-        "postgres", "postgres", "docs", ["id", "slug", "meta", "embedding"], (("id",), ("slug",)), columns
+    rendered = _FixtureStatementBuilder("postgres", "postgres").insert_statement(
+        "docs", ["id", "slug", "meta", "embedding"], (("id",), ("slug",)), columns
     )
     assert "OVERRIDING SYSTEM VALUE VALUES" in rendered
     assert "CAST(CAST(%(meta)s AS TEXT) AS JSONB)" in rendered
@@ -3812,8 +3814,8 @@ def test_snowflake_merge_uses_parse_json_for_variant_columns() -> None:
         fixture_module._TableColumn("slug", "varchar", False, False, False, None, False),
         fixture_module._TableColumn("payload", "variant", False, False, False, None, False),
     ]
-    rendered = fixture_module._table_insert_statement(
-        "snowflake", "snowflake", "events", ["id", "slug", "payload"], (("id",), ("slug",)), columns
+    rendered = _FixtureStatementBuilder("snowflake", "snowflake").insert_statement(
+        "events", ["id", "slug", "payload"], (("id",), ("slug",)), columns
     )
     assert '"payload" = PARSE_JSON(:payload)' in rendered
     assert "VALUES (:id, :slug, PARSE_JSON(:payload))" in rendered
@@ -3825,8 +3827,8 @@ def test_mysql_multi_key_empty_update_uses_noop_self_assignment() -> None:
         fixture_module._TableColumn("id", "int", True, False, False, None, False),
         fixture_module._TableColumn("slug", "varchar", False, False, False, None, False),
     ]
-    rendered = fixture_module._table_insert_statement(
-        "mysql", "mysql", "tags", ["id", "slug"], (("id",), ("slug",)), columns, excluded_updates={"slug"}
+    rendered = _FixtureStatementBuilder("mysql", "mysql").insert_statement(
+        "tags", ["id", "slug"], (("id",), ("slug",)), columns, excluded_updates={"slug"}
     )
     assert rendered == "INSERT INTO `tags` (`id`, `slug`) VALUES (:id, :slug) ON DUPLICATE KEY UPDATE `id` = `id`"
 
@@ -3887,13 +3889,8 @@ def test_tsql_merge_brackets_identity_insert_and_omits_identity_from_update(tmp_
 
 def test_multi_key_without_metadata_treats_first_key_set_as_primary_key() -> None:
     """When table column metadata is absent, the first key set is protected as the primary key."""
-    rendered = fixture_module._table_insert_statement(
-        "postgres",
-        "postgres",
-        "app_rules",
-        ["id", "scope_id", "rule_key", "enabled"],
-        (("id",), ("scope_id", "rule_key")),
-        [],
+    rendered = _FixtureStatementBuilder("postgres", "postgres").insert_statement(
+        "app_rules", ["id", "scope_id", "rule_key", "enabled"], (("id",), ("scope_id", "rule_key")), []
     )
     update_segment = rendered.split("WHEN MATCHED THEN UPDATE SET", 1)[1].split("WHEN NOT MATCHED", 1)[0]
     assert '"id"' not in update_segment
@@ -3904,8 +3901,8 @@ def test_multi_key_without_metadata_treats_first_key_set_as_primary_key() -> Non
 def test_merge_raises_when_conflict_key_column_missing_from_fixture_rows() -> None:
     """MERGE raises a clear ValueError when a conflict_keys column is not present in loaded rows."""
     with pytest.raises(ValueError, match="conflict_keys column 'rule_key' is not present in fixture rows"):
-        fixture_module._table_insert_statement(
-            "oracle", "oracle", "app_rules", ["id", "enabled"], (("id",), ("rule_key",)), _app_rule_columns()
+        _FixtureStatementBuilder("oracle", "oracle").insert_statement(
+            "app_rules", ["id", "enabled"], (("id",), ("rule_key",)), _app_rule_columns()
         )
 
 

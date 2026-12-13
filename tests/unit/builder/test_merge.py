@@ -1313,3 +1313,85 @@ def test_merge_oracle_json_table_promotes_multibyte_clob_over_longer_ascii_row_a
     assert '"active":1' in stmt.parameters["json_payload"]
     assert '"nested":true' in stmt.parameters["json_payload"]
     assert '"nested":false' in stmt.parameters["json_payload"]
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "expected"),
+    [
+        pytest.param(
+            (),
+            {},
+            {
+                "dialect": None,
+                "schema": None,
+                "enable_optimization": False,
+                "optimize_joins": True,
+                "optimize_predicates": True,
+                "simplify_expressions": False,
+            },
+            id="defaults",
+        ),
+        pytest.param(
+            ("products", "postgres"),
+            {
+                "schema": {"products": {"id": "INT"}},
+                "enable_optimization": True,
+                "optimize_joins": False,
+                "optimize_predicates": False,
+                "simplify_expressions": True,
+            },
+            {
+                "dialect": "postgres",
+                "schema": {"products": {"id": "INT"}},
+                "enable_optimization": True,
+                "optimize_joins": False,
+                "optimize_predicates": False,
+                "simplify_expressions": True,
+            },
+            id="explicit-options-and-positional-dialect",
+        ),
+    ],
+)
+def test_merge_explicit_init_parameters_and_defaults(
+    args: tuple[Any, ...], kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """Merge.__init__ accepts explicit builder options while defaulting enable_optimization=False."""
+    builder = Merge(*args, **kwargs)
+    assert builder.dialect == expected["dialect"]
+    assert builder.schema == expected["schema"]
+    assert builder.enable_optimization is expected["enable_optimization"]
+    assert builder.optimize_joins is expected["optimize_joins"]
+    assert builder.optimize_predicates is expected["optimize_predicates"]
+    assert builder.simplify_expressions is expected["simplify_expressions"]
+
+    with pytest.raises(TypeError):
+        Merge(**cast("Any", {"unknown_flag": True}))
+
+
+@pytest.mark.parametrize(
+    ("target_table", "via_into", "expected_state"),
+    [
+        pytest.param("products", False, None, id="init-unquoted"),
+        pytest.param('"Products"', False, ("merge_target_quoted", True), id="init-quoted"),
+        pytest.param("products", True, None, id="into-unquoted"),
+        pytest.param('"Products"', True, ("merge_target_quoted", True), id="into-quoted"),
+    ],
+)
+def test_merge_extra_cache_key_state_distinguishes_quoted_target(
+    target_table: str, via_into: bool, expected_state: tuple[str, bool] | None
+) -> None:
+    """Merge._extra_cache_key_state reports explicit target quoting without colliding unquoted targets."""
+    builder = Merge(dialect="postgres").into(target_table) if via_into else Merge(target_table, dialect="postgres")
+    assert builder._extra_cache_key_state() == expected_state
+
+    stmt = (
+        builder
+        .using("staging", alias="s")
+        .on("products.id = s.id")
+        .when_matched_then_update(name=sql.raw("s.name"))
+        .build()
+    )
+    if expected_state is not None:
+        assert 'MERGE INTO "Products"' in stmt.sql
+    else:
+        assert "MERGE INTO products" in stmt.sql

@@ -1,11 +1,13 @@
 """Unit tests for INSERT builder functionality including ON CONFLICT operations."""
 
+import inspect
 from typing import Any, cast
 
 import pytest
 from sqlglot import exp
 
 from sqlspec import sql
+from sqlspec.builder import Insert
 from sqlspec.exceptions import SQLBuilderError
 
 
@@ -704,3 +706,61 @@ def test_conflict_builder_splits_table_qualified_columns() -> None:
     )
     assert 'ON CONFLICT("users"."id") DO UPDATE SET "users"."name" = %(name_1)s' in _normalized_sql(stmt)
     assert stmt.parameters["name_1"] == "Bob"
+
+
+@pytest.mark.parametrize("dialect_mode", ["positional", "keyword"])
+def test_insert_constructor_explicit_signature_and_options(dialect_mode: str) -> None:
+    """Insert accepts positional or keyword dialect, preserves QueryBuilder options, and drops dead slots."""
+    schema = {"users": {"name": "TEXT"}}
+    if dialect_mode == "positional":
+        builder = Insert(
+            "users",
+            "postgres",
+            schema=schema,
+            enable_optimization=False,
+            optimize_joins=False,
+            optimize_predicates=False,
+            simplify_expressions=True,
+        )
+    else:
+        builder = Insert(
+            "users",
+            dialect="postgres",
+            schema=schema,
+            enable_optimization=False,
+            optimize_joins=False,
+            optimize_predicates=False,
+            simplify_expressions=True,
+        )
+
+    assert builder.dialect == "postgres"
+    assert builder.schema == schema
+    assert builder.enable_optimization is False
+    assert builder.optimize_joins is False
+    assert builder.optimize_predicates is False
+    assert builder.simplify_expressions is True
+    assert "_values_added_count" not in Insert.__slots__
+    assert not hasattr(builder, "_values_added_count")
+
+    stmt = builder.values(name="Alice").build()
+    assert stmt.dialect == "postgres"
+    assert 'INSERT INTO "users" ( "name" ) VALUES (%(name)s)' == _normalized_sql(stmt)
+    assert stmt.parameters == {"name": "Alice"}
+
+    params = inspect.signature(Insert.__init__).parameters
+    assert all(param.kind is not inspect.Parameter.VAR_KEYWORD for param in params.values())
+    assert params["table"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert params["dialect"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    for option_name in (
+        "schema",
+        "enable_optimization",
+        "optimize_joins",
+        "optimize_predicates",
+        "simplify_expressions",
+    ):
+        assert params[option_name].kind is inspect.Parameter.KEYWORD_ONLY
+
+    with pytest.raises(TypeError):
+        cast("Any", Insert)("users", "postgres", schema)
+    with pytest.raises(TypeError):
+        cast("Any", Insert)("users", unknown_option=True)

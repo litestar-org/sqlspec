@@ -9,7 +9,7 @@ __signature__/__annotations__ at runtime for dependency injection.
 import asyncio
 import contextlib
 import inspect
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -20,7 +20,15 @@ from litestar.params import SkipValidation
 from litestar.types import Scope
 from litestar.utils.scope.state import ScopeState
 
+from sqlspec.driver import DeferredAsyncSession
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions._web_common import (
+    LAZY_BEGIN_ADAPTERS,
+    has_tenant_strategy,
+    should_auto_begin_on_write,
+    should_commit_status,
+    validate_commit_rollback_overlap,
+)
 from sqlspec.extensions.litestar._utils import (
     clear_request_session,
     delete_sqlspec_scope_state,
@@ -28,7 +36,6 @@ from sqlspec.extensions.litestar._utils import (
     publish_request_session,
     set_sqlspec_scope_state,
 )
-from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.sync_tools import ensure_async_, with_ensure_async_
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
@@ -41,7 +48,6 @@ if TYPE_CHECKING:
     from litestar.types import Message
 
     from sqlspec.config import DatabaseConfigProtocol, DriverT
-    from sqlspec.driver import DeferredAsyncSession
     from sqlspec.extensions.litestar.plugin import CommitMode
     from sqlspec.typing import ConnectionT, PoolT
 
@@ -64,21 +70,7 @@ __all__ = (
 
 _REQUEST_EXCEPTION_KEY: Final = "request_exception"
 SESSION_TERMINUS_ASGI_EVENTS = {HTTP_RESPONSE_START, WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}
-_REQUEST_SCOPE_TYPES: Final = {ScopeType.HTTP, ScopeType.WEBSOCKET, "http", "websocket"}
-_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = frozenset({
-    "adbc",
-    "arrow_odbc",
-    "asyncpg",
-    "cockroach_asyncpg",
-    "db2",
-    "duckdb",
-    "pg8000",
-    "psqlpy",
-    "pydrda",
-    "snowflake",
-    "sybase",
-    "teradata",
-})
+_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
 
 
 async def record_request_exception(exc: BaseException, scope: "Scope") -> None:
@@ -97,7 +89,11 @@ def tenant_payload_key(connection_key: str) -> str:
 
 
 def build_db_session(
-    config: "DatabaseConfigProtocol[Any, Any, Any]", connection: Any, commit_mode: "CommitMode"
+    config: "DatabaseConfigProtocol[Any, Any, Any]",
+    connection: Any,
+    commit_mode: "CommitMode",
+    *,
+    auto_begin_on_write: bool | None = None,
 ) -> Any:
     """Construct and arm a request-scoped database session for a Litestar connection.
 
@@ -105,6 +101,7 @@ def build_db_session(
         config: Database configuration supplying the driver class and runtime settings.
         connection: Active request database connection.
         commit_mode: Configured Litestar transaction commit mode.
+        auto_begin_on_write: Optional precomputed lazy-begin flag.
 
     Returns:
         Prepared database session bound to ``connection``.
@@ -114,10 +111,9 @@ def build_db_session(
             connection=connection, statement_config=config.statement_config, driver_features=config.driver_features
         )
     )
-    if (
-        commit_mode in {"manual", "autocommit", "autocommit_include_redirect"}
-        and resolve_adapter_name(config) in _LAZY_BEGIN_ADAPTERS
-    ):
+    if auto_begin_on_write is None:
+        auto_begin_on_write = should_auto_begin_on_write(config, commit_mode)
+    if auto_begin_on_write:
         driver._auto_begin_on_write = True
     return driver
 
@@ -136,6 +132,14 @@ def manual_handler_maker(
     """
     provider_owned_key = f"{connection_scope_key}_provider_owned"
     stream_deferred_key = f"{connection_scope_key}_stream_deferred"
+    connection_session_key = f"{connection_scope_key}_session"
+    ctx_scope_key = f"{connection_scope_key}_ctx"
+    deferred_scope_key = (
+        f"{session_scope_key.removesuffix('_instance')}_deferred"
+        if session_scope_key is not None and session_scope_key.endswith("_instance")
+        else None
+    )
+    tenant_key = tenant_payload_key(connection_scope_key)
 
     async def handler(message: "Message", scope: "Scope") -> None:
         """Roll back uncommitted work on response start and clean up on completion.
@@ -151,7 +155,7 @@ def manual_handler_maker(
         if message_type == HTTP_RESPONSE_START:
             session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
             if session is None:
-                session = get_sqlspec_scope_state(scope, f"{connection_scope_key}_session")
+                session = get_sqlspec_scope_state(scope, connection_session_key)
             transaction_target = session or connection
             if getattr(transaction_target, "pinned_to_primary", True):
                 finalization_error: BaseException | None = None
@@ -163,7 +167,17 @@ def manual_handler_maker(
                 finally:
                     if finalization_error is not None:
                         await _release_request_connection(
-                            scope, connection_scope_key, session_scope_key, connection, exc_override=finalization_error
+                            scope,
+                            connection_scope_key,
+                            session_scope_key,
+                            connection,
+                            exc_override=finalization_error,
+                            ctx_scope_key=ctx_scope_key,
+                            connection_session_key=connection_session_key,
+                            deferred_scope_key=deferred_scope_key,
+                            provider_owned_key=provider_owned_key,
+                            stream_deferred_key=stream_deferred_key,
+                            tenant_key=tenant_key,
                         )
             return
         if message_type == "http.response.body":
@@ -172,11 +186,22 @@ def manual_handler_maker(
             if message.get("more_body", False):
                 set_sqlspec_scope_state(scope, stream_deferred_key, True)
                 return
-            await _release_request_connection(scope, connection_scope_key, session_scope_key, connection)
+            await _release_request_connection(
+                scope,
+                connection_scope_key,
+                session_scope_key,
+                connection,
+                ctx_scope_key=ctx_scope_key,
+                connection_session_key=connection_session_key,
+                deferred_scope_key=deferred_scope_key,
+                provider_owned_key=provider_owned_key,
+                stream_deferred_key=stream_deferred_key,
+                tenant_key=tenant_key,
+            )
         elif message_type in {WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}:
             session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
             if session is None:
-                session = get_sqlspec_scope_state(scope, f"{connection_scope_key}_session")
+                session = get_sqlspec_scope_state(scope, connection_session_key)
             transaction_target = session or connection
             finalization_error = None
             try:
@@ -187,7 +212,17 @@ def manual_handler_maker(
                 raise
             finally:
                 await _release_request_connection(
-                    scope, connection_scope_key, session_scope_key, connection, exc_override=finalization_error
+                    scope,
+                    connection_scope_key,
+                    session_scope_key,
+                    connection,
+                    exc_override=finalization_error,
+                    ctx_scope_key=ctx_scope_key,
+                    connection_session_key=connection_session_key,
+                    deferred_scope_key=deferred_scope_key,
+                    provider_owned_key=provider_owned_key,
+                    stream_deferred_key=stream_deferred_key,
+                    tenant_key=tenant_key,
                 )
 
     return handler
@@ -216,19 +251,19 @@ def autocommit_handler_maker(
     Returns:
         The handler callable.
     """
-    if extra_commit_statuses is None:
-        extra_commit_statuses = set()
+    validate_commit_rollback_overlap(extra_commit_statuses, extra_rollback_statuses)
 
-    if extra_rollback_statuses is None:
-        extra_rollback_statuses = set()
-
-    if len(extra_commit_statuses & extra_rollback_statuses) > 0:
-        msg = "Extra rollback statuses and commit statuses must not share any status codes"
-        raise ImproperConfigurationError(msg)
-
-    commit_range = range(200, 400 if commit_on_redirect else 300)
+    commit_mode: CommitMode = "autocommit_include_redirect" if commit_on_redirect else "autocommit"
     provider_owned_key = f"{connection_scope_key}_provider_owned"
     stream_deferred_key = f"{connection_scope_key}_stream_deferred"
+    connection_session_key = f"{connection_scope_key}_session"
+    ctx_scope_key = f"{connection_scope_key}_ctx"
+    deferred_scope_key = (
+        f"{session_scope_key.removesuffix('_instance')}_deferred"
+        if session_scope_key is not None and session_scope_key.endswith("_instance")
+        else None
+    )
+    tenant_key = tenant_payload_key(connection_scope_key)
 
     async def handler(message: "Message", scope: "Scope") -> None:
         """Handle commit/rollback on response start and release on body completion.
@@ -243,14 +278,12 @@ def autocommit_handler_maker(
         if message["type"] == HTTP_RESPONSE_START:
             session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
             if session is None:
-                session = get_sqlspec_scope_state(scope, f"{connection_scope_key}_session")
+                session = get_sqlspec_scope_state(scope, connection_session_key)
             transaction_target = session or connection
             if getattr(transaction_target, "pinned_to_primary", True):
                 has_exception = get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY) is not None
-                should_commit = (
-                    not has_exception
-                    and (message["status"] in commit_range or message["status"] in extra_commit_statuses)
-                    and message["status"] not in extra_rollback_statuses
+                should_commit = not has_exception and should_commit_status(
+                    message["status"], commit_mode, extra_commit_statuses, extra_rollback_statuses
                 )
                 finalization_error: BaseException | None = None
                 try:
@@ -261,7 +294,17 @@ def autocommit_handler_maker(
                 finally:
                     if finalization_error is not None:
                         await _release_request_connection(
-                            scope, connection_scope_key, session_scope_key, connection, exc_override=finalization_error
+                            scope,
+                            connection_scope_key,
+                            session_scope_key,
+                            connection,
+                            exc_override=finalization_error,
+                            ctx_scope_key=ctx_scope_key,
+                            connection_session_key=connection_session_key,
+                            deferred_scope_key=deferred_scope_key,
+                            provider_owned_key=provider_owned_key,
+                            stream_deferred_key=stream_deferred_key,
+                            tenant_key=tenant_key,
                         )
             return
         if message["type"] == "http.response.body":
@@ -270,9 +313,31 @@ def autocommit_handler_maker(
             if message.get("more_body", False):
                 set_sqlspec_scope_state(scope, stream_deferred_key, True)
                 return
-            await _release_request_connection(scope, connection_scope_key, session_scope_key, connection)
+            await _release_request_connection(
+                scope,
+                connection_scope_key,
+                session_scope_key,
+                connection,
+                ctx_scope_key=ctx_scope_key,
+                connection_session_key=connection_session_key,
+                deferred_scope_key=deferred_scope_key,
+                provider_owned_key=provider_owned_key,
+                stream_deferred_key=stream_deferred_key,
+                tenant_key=tenant_key,
+            )
         elif message["type"] in {WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}:
-            await _release_request_connection(scope, connection_scope_key, session_scope_key, connection)
+            await _release_request_connection(
+                scope,
+                connection_scope_key,
+                session_scope_key,
+                connection,
+                ctx_scope_key=ctx_scope_key,
+                connection_session_key=connection_session_key,
+                deferred_scope_key=deferred_scope_key,
+                provider_owned_key=provider_owned_key,
+                stream_deferred_key=stream_deferred_key,
+                tenant_key=tenant_key,
+            )
 
     return handler
 
@@ -290,6 +355,7 @@ def lifespan_handler_maker(
     Returns:
         The lifespan handler function.
     """
+    config_is_async = getattr(config, "is_async", None) is True
 
     @contextlib.asynccontextmanager
     async def lifespan_handler(app: "Litestar") -> "AsyncGenerator[None, None]":
@@ -301,7 +367,11 @@ def lifespan_handler_maker(
         Yields:
             Control to application during pool lifetime.
         """
-        db_pool: Any = await ensure_async_(config.create_pool)()
+        db_pool: Any = (
+            await cast("Awaitable[Any]", config.create_pool())
+            if config_is_async
+            else await ensure_async_(config.create_pool)()
+        )
         app.state.update({pool_key: db_pool})
         if replica_pool_key is not None and config.has_replicas:
             app.state.update({replica_pool_key: config.replica_groups.get("default", config.replica_groups)})
@@ -312,7 +382,10 @@ def lifespan_handler_maker(
             if replica_pool_key is not None:
                 app.state.pop(replica_pool_key, None)
             try:
-                await ensure_async_(config.close_pool)()
+                if config_is_async:
+                    await cast("Awaitable[None]", config.close_pool())
+                else:
+                    await ensure_async_(config.close_pool)()
             except Exception as e:
                 if app.logger:
                     app.logger.warning("Error closing database pool for %s. Error: %s", pool_key, e)
@@ -371,13 +444,19 @@ def db_connection_provider_maker(
         The connection provider function.
     """
     provider_owned_key = f"{connection_key}_provider_owned"
+    ctx_scope_key = f"{connection_key}_ctx"
+    connection_session_key = f"{connection_key}_session"
+    tenant_key = tenant_payload_key(connection_key)
+    tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
     async def provide_connection(state: "State", scope: "Scope") -> "AsyncGenerator[ConnectionT, None]":
         if (db_pool := state.get(pool_key)) is None:
             msg = f"Database pool with key '{pool_key}' not found. Cannot create a connection."
             raise ImproperConfigurationError(msg)
 
-        payload = await _resolve_connection_tenant_async(config, scope, connection_key)
+        payload = await _resolve_connection_tenant_async(
+            config, scope, connection_key, cache_key=tenant_cache_key, payload_key=tenant_key
+        )
         try:
             context_manager: AbstractAsyncContextManager[ConnectionT] | None = None
             with TenantContext.bind(payload):
@@ -401,12 +480,17 @@ def db_connection_provider_maker(
                 except BaseException as exc:
                     delete_sqlspec_scope_state(scope, connection_key)
                     await _release_connection(
-                        None, conn_instance, scope, exc_override=exc, connection_key=connection_key
+                        None,
+                        conn_instance,
+                        scope,
+                        exc_override=exc,
+                        connection_key=connection_key,
+                        payload_key=tenant_key,
+                        connection_session_key=connection_session_key,
                     )
                     raise
                 return
 
-            ctx_scope_key = f"{connection_key}_ctx"
             try:
                 set_sqlspec_scope_state(scope, provider_owned_key, True)
                 yield conn_instance
@@ -414,7 +498,13 @@ def db_connection_provider_maker(
                 delete_sqlspec_scope_state(scope, provider_owned_key)
                 delete_sqlspec_scope_state(scope, connection_key)
                 await _release_connection(
-                    context_manager, conn_instance, scope, exc_override=exc, connection_key=connection_key
+                    context_manager,
+                    conn_instance,
+                    scope,
+                    exc_override=exc,
+                    connection_key=connection_key,
+                    payload_key=tenant_key,
+                    connection_session_key=connection_session_key,
                 )
                 raise
             delete_sqlspec_scope_state(scope, provider_owned_key)
@@ -422,9 +512,16 @@ def db_connection_provider_maker(
                 set_sqlspec_scope_state(scope, ctx_scope_key, context_manager)
                 return
             delete_sqlspec_scope_state(scope, connection_key)
-            await _release_connection(context_manager, conn_instance, scope, connection_key=connection_key)
+            await _release_connection(
+                context_manager,
+                conn_instance,
+                scope,
+                connection_key=connection_key,
+                payload_key=tenant_key,
+                connection_session_key=connection_session_key,
+            )
         except BaseException:
-            delete_sqlspec_scope_state(scope, tenant_payload_key(connection_key))
+            delete_sqlspec_scope_state(scope, tenant_key)
             raise
 
     return provide_connection
@@ -448,6 +545,9 @@ def db_session_provider_maker(
     Returns:
         Async generator dependency yielding a driver session bound to the request connection.
     """
+    connection_session_key = f"{connection_dependency_key}_session"
+    auto_begin = should_auto_begin_on_write(config, commit_mode)
+    is_manual = commit_mode == "manual"
 
     async def provide_session(*args: Any, **kwargs: Any) -> "AsyncGenerator[DriverT, None]":
         connection_obj = args[0] if args else kwargs.get(connection_dependency_key)
@@ -455,16 +555,16 @@ def db_session_provider_maker(
         if scope is not None and session_scope_key is not None:
             existing = get_sqlspec_scope_state(scope, session_scope_key)
             if existing is not None and getattr(existing, "connection", None) is connection_obj:
-                set_sqlspec_scope_state(scope, f"{connection_dependency_key}_session", existing)
-                publish_request_session(config, existing, manual=commit_mode == "manual")
+                set_sqlspec_scope_state(scope, connection_session_key, existing)
+                publish_request_session(config, existing, manual=is_manual)
                 yield cast("DriverT", existing)  # pyright: ignore
                 return
-        session = build_db_session(config, connection_obj, commit_mode)
+        session = build_db_session(config, connection_obj, commit_mode, auto_begin_on_write=auto_begin)
         if scope is not None:
             if session_scope_key is not None:
                 set_sqlspec_scope_state(scope, session_scope_key, session)
-            set_sqlspec_scope_state(scope, f"{connection_dependency_key}_session", session)
-        publish_request_session(config, session, manual=commit_mode == "manual")
+            set_sqlspec_scope_state(scope, connection_session_key, session)
+        publish_request_session(config, session, manual=is_manual)
         runtime = session.observability
         if not runtime.is_idle:
             await runtime.emit_session_start_async(session)
@@ -494,12 +594,6 @@ def db_session_provider_maker(
     return provide_session
 
 
-def has_tenant_strategy(config: Any) -> bool:
-    """Return whether a database configuration enables an active tenant strategy."""
-    features = getattr(config, "driver_features", None)
-    return isinstance(features, Mapping) and features.get("tenant_strategy") not in (None, False)
-
-
 def db_replica_pool_provider_maker(pool_key: str, replica_pool_key: str) -> "Callable[[State, Scope], Awaitable[Any]]":
     """Build an explicitly typed DI provider for replica groups or the primary pool."""
 
@@ -513,9 +607,22 @@ def db_replica_connection_provider_maker(
     config: Any, replica_connection_key: str
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
     """Build a request-owned replica connection provider with manual finalization."""
+    lock_key = f"{replica_connection_key}_lock"
+    ctx_key = f"{replica_connection_key}_ctx"
+    tenant_key = tenant_payload_key(replica_connection_key)
+    tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
     async def provide_replica_connection(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
-        yield await _open_request_resource_async(config, scope, replica_connection_key, "connection")
+        yield await _open_request_resource_async(
+            config,
+            scope,
+            replica_connection_key,
+            "connection",
+            lock_key=lock_key,
+            ctx_key=ctx_key,
+            tenant_key=tenant_key,
+            tenant_cache_key=tenant_cache_key,
+        )
 
     return provide_replica_connection
 
@@ -524,9 +631,22 @@ def db_replica_session_provider_maker(
     config: Any, replica_session_key: str
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
     """Build a request-owned replica session provider using the adapter's read seam."""
+    lock_key = f"{replica_session_key}_lock"
+    ctx_key = f"{replica_session_key}_ctx"
+    tenant_key = tenant_payload_key(replica_session_key)
+    tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
     async def provide_replica_session(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
-        yield await _open_request_resource_async(config, scope, replica_session_key, "session")
+        yield await _open_request_resource_async(
+            config,
+            scope,
+            replica_session_key,
+            "session",
+            lock_key=lock_key,
+            ctx_key=ctx_key,
+            tenant_key=tenant_key,
+            tenant_cache_key=tenant_cache_key,
+        )
 
     return provide_replica_session
 
@@ -535,217 +655,24 @@ def db_routing_session_provider_maker(
     config: Any, routing_session_key: str
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
     """Build an opt-in lazy routing facade provider with explicit DI parameters."""
+    lock_key = f"{routing_session_key}_lock"
+    ctx_key = f"{routing_session_key}_ctx"
+    tenant_key = tenant_payload_key(routing_session_key)
+    tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
     async def provide_routing_session(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
-        yield await _open_request_resource_async(config, scope, routing_session_key, "routing")
+        yield await _open_request_resource_async(
+            config,
+            scope,
+            routing_session_key,
+            "routing",
+            lock_key=lock_key,
+            ctx_key=ctx_key,
+            tenant_key=tenant_key,
+            tenant_cache_key=tenant_cache_key,
+        )
 
     return provide_routing_session
-
-
-async def _finalize_request_transaction(session: Any, connection: Any, *, commit: bool) -> None:
-    """Finalize a request transaction through the database session or raw connection."""
-    if (
-        session is not None
-        and getattr(session, "_auto_begin_on_write", False) is True
-        and not session._connection_in_transaction()
-    ):
-        return
-    if commit:
-        commit_target = session if session is not None and hasattr(session, "commit") else connection
-        if not hasattr(commit_target, "commit"):
-            return
-        try:
-            await ensure_async_(commit_target.commit)()
-        except BaseException:
-            rollback_target = session if session is not None and hasattr(session, "rollback") else connection
-            if hasattr(rollback_target, "rollback"):
-                with contextlib.suppress(Exception):
-                    await ensure_async_(rollback_target.rollback)()
-            raise
-        return
-    rollback_target = session if session is not None and hasattr(session, "rollback") else connection
-    if hasattr(rollback_target, "rollback"):
-        await ensure_async_(rollback_target.rollback)()
-
-
-async def _release_request_connection(
-    scope: "Scope",
-    connection_scope_key: str,
-    session_scope_key: str | None,
-    connection: Any,
-    exc_override: BaseException | None = None,
-) -> None:
-    """Emit session end, close the session, exit the connection context, and clear scope state."""
-    connection_cm = get_sqlspec_scope_state(scope, f"{connection_scope_key}_ctx", pop=True)
-    session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
-    if session is None:
-        session = get_sqlspec_scope_state(scope, f"{connection_scope_key}_session")
-    delete_sqlspec_scope_state(scope, f"{connection_scope_key}_session")
-    deferred_scope_key = (
-        f"{session_scope_key.removesuffix('_instance')}_deferred"
-        if session_scope_key is not None and session_scope_key.endswith("_instance")
-        else None
-    )
-    request_exc = exc_override if exc_override is not None else get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY)
-    try:
-        try:
-            if session is not None:
-                runtime = getattr(session, "observability", None)
-                if runtime is not None and not runtime.is_idle:
-                    await runtime.emit_session_end_async(session)
-        finally:
-            if session is not None:
-                clear_request_session(session, failed=request_exc is not None)
-            stream_owner = session
-            if stream_owner is None and deferred_scope_key is not None:
-                stream_owner = get_sqlspec_scope_state(scope, deferred_scope_key)
-            try:
-                if stream_owner is not None:
-                    await ensure_async_(stream_owner._close_open_streams)(error=request_exc is not None)
-            finally:
-                if session is not None:
-                    session._mark_closed()
-    finally:
-        try:
-            await _release_connection(
-                connection_cm, connection, scope, exc_override=exc_override, connection_key=connection_scope_key
-            )
-        finally:
-            delete_sqlspec_scope_state(scope, connection_scope_key)
-            delete_sqlspec_scope_state(scope, f"{connection_scope_key}_provider_owned")
-            delete_sqlspec_scope_state(scope, f"{connection_scope_key}_stream_deferred")
-            if session_scope_key is not None:
-                delete_sqlspec_scope_state(scope, session_scope_key)
-                if deferred_scope_key is not None:
-                    deferred: DeferredAsyncSession | None = get_sqlspec_scope_state(scope, deferred_scope_key, pop=True)
-                    if deferred is not None:
-                        deferred._mark_closed()
-
-
-async def _resolve_connection_tenant_async(
-    config: "DatabaseConfigProtocol[Any, Any, Any]", scope: "Scope", connection_key: str
-) -> TenantContextPayload | None:
-    """Resolve and record the tenant for one request connection.
-
-    Returns:
-        The request tenant for a tenant-enabled configuration, otherwise None.
-    """
-    cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
-    cached = get_sqlspec_scope_state(scope, cache_key)
-    if cached is None:
-        payload = await TenantContext.require_async(config) if has_tenant_strategy(config) else None
-        set_sqlspec_scope_state(scope, cache_key, (payload,))
-    else:
-        payload = cached[0]
-    set_sqlspec_scope_state(scope, tenant_payload_key(connection_key), payload)
-    return payload
-
-
-async def _release_connection(
-    connection_cm: Any,
-    connection: Any,
-    scope: "Scope",
-    exc_override: BaseException | None = None,
-    *,
-    connection_key: str | None = None,
-) -> None:
-    """Exit connection context manager forwarding recorded or override exception if any.
-
-    Args:
-        connection_cm: The context manager or None.
-        connection: The database connection instance.
-        scope: The ASGI connection scope.
-        exc_override: Optional exception overriding any scope-recorded exception.
-        connection_key: Connection scope key holding its captured immutable tenant payload.
-    """
-    exc = exc_override if exc_override is not None else get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY)
-    exit_args = (type(exc), exc, exc.__traceback__) if exc is not None else (None, None, None)
-    payload = (
-        get_sqlspec_scope_state(scope, tenant_payload_key(connection_key), pop=True)
-        if connection_key is not None
-        else None
-    )
-    session = (
-        get_sqlspec_scope_state(scope, f"{connection_key}_session", pop=True) if connection_key is not None else None
-    )
-    if session is not None:
-        try:
-            runtime = getattr(session, "observability", None)
-            if runtime is not None and not runtime.is_idle:
-                await runtime.emit_session_end_async(session)
-        finally:
-            clear_request_session(session, failed=exc is not None)
-            try:
-                await ensure_async_(session._close_open_streams)(error=exc is not None)
-            finally:
-                session._mark_closed()
-    with TenantContext.bind(payload):
-        if isinstance(connection_cm, AbstractAsyncContextManager):
-            await connection_cm.__aexit__(*exit_args)
-        elif isinstance(connection_cm, AbstractContextManager):
-            await with_ensure_async_(connection_cm).__aexit__(*exit_args)
-        else:
-            await ensure_async_(connection.close)()
-
-
-def _resolve_connection_tenant_sync(config: Any, scope: "Scope", connection_key: str) -> TenantContextPayload | None:
-    cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
-    cached = get_sqlspec_scope_state(scope, cache_key)
-    if cached is None:
-        payload = TenantContext.require(config) if has_tenant_strategy(config) else None
-        set_sqlspec_scope_state(scope, cache_key, (payload,))
-    else:
-        payload = cached[0]
-    set_sqlspec_scope_state(scope, tenant_payload_key(connection_key), payload)
-    return payload
-
-
-def _open_request_resource_sync(config: Any, scope: "Scope", resource_key: str, kind: str) -> Any:
-    current = get_sqlspec_scope_state(scope, resource_key)
-    if current is not None:
-        return current
-    payload = _resolve_connection_tenant_sync(config, scope, resource_key)
-    with TenantContext.bind(payload):
-        if kind == "routing":
-            context = config.provide_routing_session()
-        elif kind == "session":
-            context = config.provide_replica_session()
-        else:
-            context = config.provide_replica_connection()
-        value = context.__enter__()
-    set_sqlspec_scope_state(scope, f"{resource_key}_ctx", context)
-    set_sqlspec_scope_state(scope, resource_key, value)
-    return value
-
-
-async def _open_request_resource_async(config: Any, scope: "Scope", resource_key: str, kind: str) -> Any:
-    current = get_sqlspec_scope_state(scope, resource_key)
-    if current is not None:
-        return current
-    lock_key = f"{resource_key}_lock"
-    lock = get_sqlspec_scope_state(scope, lock_key)
-    if lock is None:
-        lock = asyncio.Lock()
-        set_sqlspec_scope_state(scope, lock_key, lock)
-    async with lock:
-        current = get_sqlspec_scope_state(scope, resource_key)
-        if current is not None:
-            return current
-        payload = await _resolve_connection_tenant_async(config, scope, resource_key)
-        with TenantContext.bind(payload):
-            if kind == "routing":
-                context = config.provide_routing_session()
-            elif kind == "session":
-                context = config.provide_replica_session()
-            else:
-                context = config.provide_replica_connection()
-            if isinstance(context, AbstractAsyncContextManager):
-                value = await context.__aenter__()
-            else:
-                value = context.__enter__()
-        set_sqlspec_scope_state(scope, f"{resource_key}_ctx", context)
-        set_sqlspec_scope_state(scope, resource_key, value)
-        return value
 
 
 @deprecated("0.72.0", removal_in="0.74.0", alternative="db_pool_provider_maker")
@@ -785,3 +712,294 @@ def session_provider_maker(
     return db_session_provider_maker(
         config, connection_dependency_key, session_scope_key=session_scope_key, commit_mode=commit_mode
     )
+
+
+async def _finalize_request_transaction(session: Any, connection: Any, *, commit: bool) -> None:
+    """Finalize a request transaction through the database session or raw connection."""
+    if (
+        session is not None
+        and getattr(session, "_auto_begin_on_write", False) is True
+        and not session._connection_in_transaction()
+    ):
+        return
+    session_is_async = getattr(session, "is_async", None) is True if session is not None else False
+    if commit:
+        commit_target = session if session is not None and hasattr(session, "commit") else connection
+        if not hasattr(commit_target, "commit"):
+            return
+        try:
+            if commit_target is session and session_is_async:
+                await commit_target.commit()
+            else:
+                await ensure_async_(commit_target.commit)()
+        except BaseException:
+            rollback_target = session if session is not None and hasattr(session, "rollback") else connection
+            if hasattr(rollback_target, "rollback"):
+                with contextlib.suppress(Exception):
+                    if rollback_target is session and session_is_async:
+                        await rollback_target.rollback()
+                    else:
+                        await ensure_async_(rollback_target.rollback)()
+            raise
+        return
+    rollback_target = session if session is not None and hasattr(session, "rollback") else connection
+    if hasattr(rollback_target, "rollback"):
+        if rollback_target is session and session_is_async:
+            await rollback_target.rollback()
+        else:
+            await ensure_async_(rollback_target.rollback)()
+
+
+async def _release_request_connection(
+    scope: "Scope",
+    connection_scope_key: str,
+    session_scope_key: str | None,
+    connection: Any,
+    exc_override: BaseException | None = None,
+    *,
+    ctx_scope_key: str | None = None,
+    connection_session_key: str | None = None,
+    deferred_scope_key: str | None = None,
+    provider_owned_key: str | None = None,
+    stream_deferred_key: str | None = None,
+    tenant_key: str | None = None,
+) -> None:
+    """Emit session end, close the session, exit the connection context, and clear scope state."""
+    resolved_ctx_key = ctx_scope_key or f"{connection_scope_key}_ctx"
+    resolved_session_key = connection_session_key or f"{connection_scope_key}_session"
+    resolved_provider_owned_key = provider_owned_key or f"{connection_scope_key}_provider_owned"
+    resolved_stream_deferred_key = stream_deferred_key or f"{connection_scope_key}_stream_deferred"
+    resolved_tenant_key = tenant_key or tenant_payload_key(connection_scope_key)
+    resolved_deferred_key = (
+        deferred_scope_key
+        if deferred_scope_key is not None
+        else (
+            f"{session_scope_key.removesuffix('_instance')}_deferred"
+            if session_scope_key is not None and session_scope_key.endswith("_instance")
+            else None
+        )
+    )
+    connection_cm = get_sqlspec_scope_state(scope, resolved_ctx_key, pop=True)
+    session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
+    if session is None:
+        session = get_sqlspec_scope_state(scope, resolved_session_key)
+    delete_sqlspec_scope_state(scope, resolved_session_key)
+    request_exc = exc_override if exc_override is not None else get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY)
+    try:
+        try:
+            if session is not None:
+                runtime = getattr(session, "observability", None)
+                if runtime is not None and not runtime.is_idle:
+                    await runtime.emit_session_end_async(session)
+        finally:
+            if session is not None:
+                clear_request_session(session, failed=request_exc is not None)
+            stream_owner = session
+            if stream_owner is None and resolved_deferred_key is not None:
+                stream_owner = get_sqlspec_scope_state(scope, resolved_deferred_key)
+            try:
+                if stream_owner is not None:
+                    if (
+                        isinstance(stream_owner, DeferredAsyncSession)
+                        or getattr(stream_owner, "is_async", None) is True
+                    ):
+                        await stream_owner._close_open_streams(error=request_exc is not None)
+                    else:
+                        await ensure_async_(stream_owner._close_open_streams)(error=request_exc is not None)
+            finally:
+                if session is not None:
+                    session._mark_closed()
+    finally:
+        try:
+            await _release_connection(
+                connection_cm,
+                connection,
+                scope,
+                exc_override=exc_override,
+                connection_key=connection_scope_key,
+                payload_key=resolved_tenant_key,
+                connection_session_key=resolved_session_key,
+            )
+        finally:
+            delete_sqlspec_scope_state(scope, connection_scope_key)
+            delete_sqlspec_scope_state(scope, resolved_provider_owned_key)
+            delete_sqlspec_scope_state(scope, resolved_stream_deferred_key)
+            if session_scope_key is not None:
+                delete_sqlspec_scope_state(scope, session_scope_key)
+                if resolved_deferred_key is not None:
+                    deferred: DeferredAsyncSession | None = get_sqlspec_scope_state(
+                        scope, resolved_deferred_key, pop=True
+                    )
+                    if deferred is not None:
+                        deferred._mark_closed()
+
+
+async def _resolve_connection_tenant_async(
+    config: "DatabaseConfigProtocol[Any, Any, Any]",
+    scope: "Scope",
+    connection_key: str,
+    *,
+    cache_key: str | None = None,
+    payload_key: str | None = None,
+) -> TenantContextPayload | None:
+    """Resolve and record the tenant for one request connection.
+
+    Returns:
+        The request tenant for a tenant-enabled configuration, otherwise None.
+    """
+    resolved_cache_key = cache_key or f"_sqlspec_resolved_tenant_{id(config)}"
+    cached = get_sqlspec_scope_state(scope, resolved_cache_key)
+    if cached is None:
+        payload = await TenantContext.require_async(config) if has_tenant_strategy(config) else None
+        set_sqlspec_scope_state(scope, resolved_cache_key, (payload,))
+    else:
+        payload = cached[0]
+    set_sqlspec_scope_state(scope, payload_key or tenant_payload_key(connection_key), payload)
+    return payload
+
+
+async def _release_connection(
+    connection_cm: Any,
+    connection: Any,
+    scope: "Scope",
+    exc_override: BaseException | None = None,
+    *,
+    connection_key: str | None = None,
+    payload_key: str | None = None,
+    connection_session_key: str | None = None,
+) -> None:
+    """Exit connection context manager forwarding recorded or override exception if any.
+
+    Args:
+        connection_cm: The context manager or None.
+        connection: The database connection instance.
+        scope: The ASGI connection scope.
+        exc_override: Optional exception overriding any scope-recorded exception.
+        connection_key: Connection scope key holding its captured immutable tenant payload.
+        payload_key: Optional precomputed scope key for the captured tenant payload.
+        connection_session_key: Optional precomputed scope key for the bound session.
+    """
+    exc = exc_override if exc_override is not None else get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY)
+    exit_args = (type(exc), exc, exc.__traceback__) if exc is not None else (None, None, None)
+    resolved_payload_key = (
+        payload_key
+        if payload_key is not None
+        else (tenant_payload_key(connection_key) if connection_key is not None else None)
+    )
+    resolved_session_key = (
+        connection_session_key
+        if connection_session_key is not None
+        else (f"{connection_key}_session" if connection_key is not None else None)
+    )
+    payload = (
+        get_sqlspec_scope_state(scope, resolved_payload_key, pop=True) if resolved_payload_key is not None else None
+    )
+    session = (
+        get_sqlspec_scope_state(scope, resolved_session_key, pop=True) if resolved_session_key is not None else None
+    )
+    if session is not None:
+        try:
+            runtime = getattr(session, "observability", None)
+            if runtime is not None and not runtime.is_idle:
+                await runtime.emit_session_end_async(session)
+        finally:
+            clear_request_session(session, failed=exc is not None)
+            try:
+                if getattr(session, "is_async", None) is True:
+                    await session._close_open_streams(error=exc is not None)
+                else:
+                    await ensure_async_(session._close_open_streams)(error=exc is not None)
+            finally:
+                session._mark_closed()
+    with TenantContext.bind(payload):
+        if isinstance(connection_cm, AbstractAsyncContextManager):
+            await connection_cm.__aexit__(*exit_args)
+        elif isinstance(connection_cm, AbstractContextManager):
+            await with_ensure_async_(connection_cm).__aexit__(*exit_args)
+        else:
+            await ensure_async_(connection.close)()
+
+
+def _resolve_connection_tenant_sync(
+    config: Any, scope: "Scope", connection_key: str, *, cache_key: str | None = None, payload_key: str | None = None
+) -> TenantContextPayload | None:
+    resolved_cache_key = cache_key or f"_sqlspec_resolved_tenant_{id(config)}"
+    cached = get_sqlspec_scope_state(scope, resolved_cache_key)
+    if cached is None:
+        payload = TenantContext.require(config) if has_tenant_strategy(config) else None
+        set_sqlspec_scope_state(scope, resolved_cache_key, (payload,))
+    else:
+        payload = cached[0]
+    set_sqlspec_scope_state(scope, payload_key or tenant_payload_key(connection_key), payload)
+    return payload
+
+
+def _open_request_resource_sync(
+    config: Any,
+    scope: "Scope",
+    resource_key: str,
+    kind: str,
+    *,
+    ctx_key: str | None = None,
+    tenant_key: str | None = None,
+    tenant_cache_key: str | None = None,
+) -> Any:
+    current = get_sqlspec_scope_state(scope, resource_key)
+    if current is not None:
+        return current
+    payload = _resolve_connection_tenant_sync(
+        config, scope, resource_key, cache_key=tenant_cache_key, payload_key=tenant_key
+    )
+    with TenantContext.bind(payload):
+        if kind == "routing":
+            context = config.provide_routing_session()
+        elif kind == "session":
+            context = config.provide_replica_session()
+        else:
+            context = config.provide_replica_connection()
+        value = context.__enter__()
+    set_sqlspec_scope_state(scope, ctx_key or f"{resource_key}_ctx", context)
+    set_sqlspec_scope_state(scope, resource_key, value)
+    return value
+
+
+async def _open_request_resource_async(
+    config: Any,
+    scope: "Scope",
+    resource_key: str,
+    kind: str,
+    *,
+    lock_key: str | None = None,
+    ctx_key: str | None = None,
+    tenant_key: str | None = None,
+    tenant_cache_key: str | None = None,
+) -> Any:
+    current = get_sqlspec_scope_state(scope, resource_key)
+    if current is not None:
+        return current
+    resolved_lock_key = lock_key or f"{resource_key}_lock"
+    lock = get_sqlspec_scope_state(scope, resolved_lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        set_sqlspec_scope_state(scope, resolved_lock_key, lock)
+    async with lock:
+        current = get_sqlspec_scope_state(scope, resource_key)
+        if current is not None:
+            return current
+        payload = await _resolve_connection_tenant_async(
+            config, scope, resource_key, cache_key=tenant_cache_key, payload_key=tenant_key
+        )
+        with TenantContext.bind(payload):
+            if kind == "routing":
+                context = config.provide_routing_session()
+            elif kind == "session":
+                context = config.provide_replica_session()
+            else:
+                context = config.provide_replica_connection()
+            if isinstance(context, AbstractAsyncContextManager):
+                value = await context.__aenter__()
+            else:
+                value = context.__enter__()
+        set_sqlspec_scope_state(scope, ctx_key or f"{resource_key}_ctx", context)
+        set_sqlspec_scope_state(scope, resource_key, value)
+        return value

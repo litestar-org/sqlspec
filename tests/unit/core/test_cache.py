@@ -19,6 +19,7 @@ across the entire SQLSpec system.
 import logging
 import threading
 import time
+from collections import OrderedDict
 from unittest.mock import MagicMock
 
 import pytest
@@ -201,10 +202,19 @@ def test_lru_cache_initialization() -> None:
 
 
 def test_lru_cache_uses_non_reentrant_lock() -> None:
-    """LRUCache methods should not depend on re-entrant locking."""
+    """LRUCache, QueryCache, StatementCacheHolder, and module locks are non-reentrant _Lock instances."""
     cache = LRUCache()
+    query_cache = cache_module.QueryCache()
+    holder = cache_module.StatementCacheHolder(StatementConfig())
+    expected_lock_type = type(cache_module._Lock())
 
-    assert isinstance(cache._lock, type(threading.Lock()))
+    for lock in (cache._lock, query_cache._lock, holder._lock, cache_module._cache_lock, cache_module._holders_lock):
+        assert isinstance(lock, expected_lock_type)
+        assert lock.acquire(blocking=False) is True
+        try:
+            assert lock.acquire(blocking=False) is False
+        finally:
+            lock.release()
 
 
 def test_lru_cache_basic_operations() -> None:
@@ -1102,3 +1112,381 @@ def test_statement_pipeline_epoch_invalidates_frozen_config_cache_on_reset() -> 
     assert cfg._cached_pipeline is not None
     assert cfg._cached_pipeline is not first_pipeline
     assert cfg._cached_pipeline_epoch > first_epoch
+
+
+def test_cache_node_removed_and_lru_backed_by_ordered_dict() -> None:
+    """CacheNode is removed and LRUCache uses OrderedDict entries."""
+    assert not hasattr(cache_module, "CacheNode")
+    assert not hasattr(cache_module, "CACHE_NODE_SLOTS")
+
+    cache = LRUCache(max_size=4)
+    assert isinstance(cache._cache, OrderedDict)
+
+
+@pytest.mark.parametrize("promote_via", ["get", "get_raw", "put", "put_raw"])
+def test_lru_cache_promotes_recency_below_capacity(promote_via: str) -> None:
+    """Hits and updates promote recency unconditionally even when len(cache) < max_size."""
+    cache = LRUCache(max_size=3, ttl_seconds=None)
+    use_raw = promote_via.endswith("_raw")
+    k1: object = "k1" if use_raw else CacheKey(("k1",))
+    k2: object = "k2" if use_raw else CacheKey(("k2",))
+    k3: object = "k3" if use_raw else CacheKey(("k3",))
+    k4: object = "k4" if use_raw else CacheKey(("k4",))
+
+    if use_raw:
+        cache.put_raw(k1, "v1")
+        cache.put_raw(k2, "v2")
+    else:
+        assert isinstance(k1, CacheKey)
+        assert isinstance(k2, CacheKey)
+        cache.put(k1, "v1")
+        cache.put(k2, "v2")
+
+    assert len(cache) == 2
+
+    if promote_via == "get":
+        assert isinstance(k1, CacheKey)
+        assert cache.get(k1) == "v1"
+    elif promote_via == "get_raw":
+        assert cache.get_raw(k1) == "v1"
+    elif promote_via == "put":
+        assert isinstance(k1, CacheKey)
+        cache.put(k1, "v1_updated")
+    else:
+        cache.put_raw(k1, "v1_updated")
+
+    if use_raw:
+        cache.put_raw(k3, "v3")
+        cache.put_raw(k4, "v4")
+        assert cache.get_raw(k2) is None
+        assert cache.get_raw(k1) in {"v1", "v1_updated"}
+        assert cache.get_raw(k3) == "v3"
+        assert cache.get_raw(k4) == "v4"
+    else:
+        assert isinstance(k1, CacheKey)
+        assert isinstance(k2, CacheKey)
+        assert isinstance(k3, CacheKey)
+        assert isinstance(k4, CacheKey)
+        cache.put(k3, "v3")
+        cache.put(k4, "v4")
+        assert cache.get(k2) is None
+        assert cache.get(k1) in {"v1", "v1_updated"}
+        assert cache.get(k3) == "v3"
+        assert cache.get(k4) == "v4"
+
+
+def test_lru_cache_ttl_expiry_updates_stats_and_removes_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Expired entries return None, increment misses and evictions, and are removed from storage."""
+    now = [100.0]
+    monkeypatch.setattr(cache_module, "_now", lambda: now[0])
+    caplog.set_level(logging.DEBUG, logger="sqlspec.cache")
+
+    cache = LRUCache(max_size=4, ttl_seconds=5, namespace="statement")
+    key = CacheKey(("expiring",))
+    cache.put(key, "payload")
+
+    assert key in cache
+    assert cache.get(key) == "payload"
+    stats = cache.get_stats()
+    assert stats.hits == 1
+    assert stats.misses == 0
+    assert stats.evictions == 0
+
+    now[0] = 106.0
+    assert key not in cache
+    assert cache.get(key) is None
+    assert len(cache) == 0
+    assert stats.hits == 1
+    assert stats.misses == 1
+    assert stats.evictions == 1
+    assert stats.total_operations == 2
+
+    assert cache.get(key) is None
+    assert stats.misses == 2
+    assert stats.evictions == 1
+
+    evict_records = [r for r in caplog.records if r.getMessage() == "cache.evict"]
+    assert len(evict_records) >= 1
+    assert evict_records[-1].__dict__["extra_fields"]["reason"] == "expired"
+
+
+def test_lru_cache_ttl_none_skips_clock_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LRUCache with ttl_seconds=None performs put, get, and contains without invoking _now."""
+
+    def fail_clock() -> float:
+        msg = "_now must not be called when ttl_seconds is None"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(cache_module, "_now", fail_clock)
+
+    cache = LRUCache(max_size=4, ttl_seconds=None)
+    key = CacheKey(("no_ttl",))
+    cache.put(key, "value")
+    assert key in cache
+    assert cache.get(key) == "value"
+    assert cache.delete(key) is True
+
+
+@pytest.mark.parametrize("namespace", ["statement", "builder", "expression", "file", "optimized"])
+def test_namespaced_cache_dialect_isolation_and_direct_storage(namespace: str) -> None:
+    """NamespacedCache isolates dialects without _enabled_flags or CacheKey wrapper allocation."""
+    cache = NamespacedCache(CacheConfig())
+    assert not hasattr(cache, "_enabled_flags")
+    assert "_enabled_flags" not in NamespacedCache.__slots__
+
+    put = getattr(cache, f"put_{namespace}")
+    get = getattr(cache, f"get_{namespace}")
+    delete = getattr(cache, f"delete_{namespace}")
+
+    put("same_key", "default_val")
+    put("same_key", "pg_val", dialect="postgres")
+    put("same_key", "sqlite_val", dialect="sqlite")
+
+    assert get("same_key") == "default_val"
+    assert get("same_key", dialect="postgres") == "pg_val"
+    assert get("same_key", dialect="sqlite") == "sqlite_val"
+
+    raw_keys = set(cache._caches[namespace]._cache.keys())
+    assert raw_keys == {"same_key", ("postgres", "same_key"), ("sqlite", "same_key")}
+
+    assert delete("same_key", dialect="postgres") is True
+    assert get("same_key", dialect="postgres") is None
+    assert get("same_key") == "default_val"
+    assert get("same_key", dialect="sqlite") == "sqlite_val"
+
+
+@pytest.mark.parametrize("dialect", [None, "postgres", "sqlite"])
+def test_namespaced_cache_builder_accepts_tuple_and_str_keys(dialect: str | None) -> None:
+    """Builder cache supports hashable structural tuple keys alongside string keys."""
+    cache = NamespacedCache(CacheConfig())
+    tuple_key = ("select", ("users",), ("id", "name"), (("active", True),))
+    str_key = "SELECT id, name FROM users"
+
+    cache.put_builder(tuple_key, "tuple_payload", dialect=dialect)
+    cache.put_builder(str_key, "str_payload", dialect=dialect)
+
+    assert cache.get_builder(tuple_key, dialect=dialect) == "tuple_payload"
+    assert cache.get_builder(str_key, dialect=dialect) == "str_payload"
+    assert cache.get_builder(tuple_key, dialect="duckdb") is None
+
+    assert cache.delete_builder(tuple_key, dialect=dialect) is True
+    assert cache.get_builder(tuple_key, dialect=dialect) is None
+    assert cache.get_builder(str_key, dialect=dialect) == "str_payload"
+    assert cache.delete_builder(str_key, dialect=dialect) is True
+    assert cache.get_builder(str_key, dialect=dialect) is None
+
+
+@pytest.mark.parametrize(
+    ("config", "disabled_attrs", "enabled_attrs"),
+    [
+        (
+            CacheConfig(sql_cache_enabled=False),
+            ("_statement_cache", "_builder_cache"),
+            ("_expression_cache", "_file_cache", "_optimized_cache"),
+        ),
+        (
+            CacheConfig(compiled_cache_enabled=False),
+            ("_statement_cache", "_builder_cache", "_expression_cache", "_file_cache", "_optimized_cache"),
+            (),
+        ),
+        (
+            CacheConfig(fragment_cache_enabled=False, optimized_cache_enabled=False),
+            ("_expression_cache", "_file_cache", "_optimized_cache"),
+            ("_statement_cache", "_builder_cache"),
+        ),
+    ],
+)
+def test_namespaced_cache_disabled_flags_set_direct_fields_none(
+    config: CacheConfig, disabled_attrs: tuple[str, ...], enabled_attrs: tuple[str, ...]
+) -> None:
+    """Disabled namespaces set their direct cache slots to None while keeping _caches operational."""
+    cache = NamespacedCache(config)
+    assert not hasattr(cache, "_enabled_flags")
+
+    for attr in disabled_attrs:
+        assert getattr(cache, attr) is None
+    for attr in enabled_attrs:
+        assert isinstance(getattr(cache, attr), LRUCache)
+
+    cache.put_statement("s", "v")
+    cache.put_builder(("b",), "v")
+    cache.put_expression("e", "v")
+    cache.put_file("f", "v")
+    cache.put_optimized("o", "v")
+
+    if "_statement_cache" in disabled_attrs:
+        assert cache.get_statement("s") is None
+        assert cache.delete_statement("s") is False
+        assert cache.get_builder(("b",)) is None
+        assert cache.delete_builder(("b",)) is False
+    else:
+        assert cache.get_statement("s") == "v"
+        assert cache.get_builder(("b",)) == "v"
+
+    assert isinstance(cache.get_stats(), CacheStats)
+    cache.clear()
+
+
+def test_get_cache_statistics_does_not_instantiate_singletons() -> None:
+    """get_cache_statistics returns default, namespaced, and query keys without creating singletons."""
+    orig_default, orig_namespaced = cache_module.get_cache_instances()
+    cache_module.set_cache_instances(None, None)
+
+    try:
+        stats = get_cache_statistics()
+        assert set(stats.keys()) == {"default", "namespaced", "query"}
+        for stat in stats.values():
+            assert isinstance(stat, CacheStats)
+        assert stats["default"].total_operations == 0
+        assert stats["namespaced"].total_operations == 0
+        assert cache_module.get_cache_instances() == (None, None)
+    finally:
+        cache_module.set_cache_instances(orig_default, orig_namespaced)
+
+
+def test_query_cache_mru_stats_and_clear_semantics() -> None:
+    """QueryCache tracks MRU hits, misses, evictions, and clears _last_item with generation bump."""
+    qcache = cache_module.QueryCache(max_size=2)
+    e1 = _make_cached_query("SELECT 1")
+    e2 = _make_cached_query("SELECT 2")
+    e3 = _make_cached_query("SELECT 3")
+
+    assert qcache.get("SELECT 1") is None
+    qcache.set("SELECT 1", e1)
+    assert qcache._last_item == ("SELECT 1", e1)
+    assert qcache.get("SELECT 1") is e1
+
+    qcache.set("SELECT 2", e2)
+    assert qcache._last_item == ("SELECT 2", e2)
+    assert qcache.get("SELECT 1") is e1
+    assert qcache._last_item == ("SELECT 1", e1)
+
+    qcache.set("SELECT 3", e3)
+    assert qcache.get("SELECT 2") is None
+
+    stats = qcache.get_stats()
+    assert stats.hits == 2
+    assert stats.misses == 2
+    assert stats.evictions == 1
+    assert stats.total_operations == 4
+
+    gen_before = qcache._generation
+    qcache.clear()
+    assert qcache._generation == gen_before + 1
+    assert qcache._last_item is None
+    assert len(qcache) == 0
+    assert qcache.get("SELECT 1") is None
+    assert qcache.get("SELECT 3") is None
+
+
+def test_query_cache_concurrent_get_set_clear_no_torn_reads_or_resurrection() -> None:
+    """Concurrent get, set, and clear threads see zero torn reads and zero stale resurrection."""
+    qcache = cache_module.QueryCache(max_size=8)
+    entries = {f"SELECT {i}": _make_cached_query(f"SELECT {i}") for i in range(12)}
+    sql_keys = tuple(entries.keys())
+    errors: list[BaseException] = []
+    stop_event = threading.Event()
+
+    def writer(offset: int) -> None:
+        try:
+            for step in range(400):
+                key = sql_keys[(step + offset) % len(sql_keys)]
+                qcache.set(key, entries[key])
+        except BaseException as exc:
+            errors.append(exc)
+
+    def reader(offset: int) -> None:
+        try:
+            idx = offset
+            while not stop_event.is_set():
+                key = sql_keys[idx % len(sql_keys)]
+                result = qcache.get(key)
+                if result is not None and result.compiled_sql != key:
+                    msg = f"Torn read: expected {key!r}, got {result.compiled_sql!r}"
+                    raise AssertionError(msg)
+                idx += 1
+        except BaseException as exc:
+            errors.append(exc)
+
+    def clearer() -> None:
+        try:
+            for _ in range(80):
+                qcache.clear()
+        except BaseException as exc:
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader, args=(i,)) for i in range(3)]
+    writers = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    clear_thread = threading.Thread(target=clearer)
+
+    for thread in readers:
+        thread.start()
+    for thread in writers:
+        thread.start()
+    clear_thread.start()
+
+    for thread in writers:
+        thread.join()
+    clear_thread.join()
+    stop_event.set()
+    for thread in readers:
+        thread.join()
+
+    assert not errors
+
+    for _ in range(40):
+        qcache.set("SELECT 0", entries["SELECT 0"])
+        qcache.set("SELECT 1", entries["SELECT 1"])
+        barrier = threading.Barrier(4)
+        race_errors: list[BaseException] = []
+
+        def race_reader(target_sql: str) -> None:
+            try:
+                barrier.wait()
+                for _ in range(100):
+                    res = qcache.get(target_sql)
+                    if res is not None and res.compiled_sql != target_sql:
+                        msg = f"Torn read during clear race: {res.compiled_sql!r} != {target_sql!r}"
+                        raise AssertionError(msg)
+            except BaseException as exc:
+                race_errors.append(exc)
+
+        def race_clearer() -> None:
+            try:
+                barrier.wait()
+                qcache.clear()
+            except BaseException as exc:
+                race_errors.append(exc)
+
+        race_threads = [
+            threading.Thread(target=race_reader, args=("SELECT 0",)),
+            threading.Thread(target=race_reader, args=("SELECT 1",)),
+            threading.Thread(target=race_reader, args=("SELECT 0",)),
+            threading.Thread(target=race_clearer),
+        ]
+        for thread in race_threads:
+            thread.start()
+        for thread in race_threads:
+            thread.join()
+
+        assert not race_errors
+        assert len(qcache) == 0
+        assert qcache._last_item is None
+        assert qcache.get("SELECT 0") is None
+        assert qcache.get("SELECT 1") is None
+
+
+def _make_cached_query(sql: str) -> cache_module.CachedQuery:
+    return cache_module.CachedQuery(
+        compiled_sql=sql,
+        parameter_profile=ParameterProfile(),
+        input_named_parameters=(),
+        applied_wrap_types=False,
+        parameter_casts={},
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+        param_count=0,
+        processed_state=ProcessedState(compiled_sql=sql, execution_parameters=[], operation_type="SELECT"),
+    )
