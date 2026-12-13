@@ -2,7 +2,6 @@
 
 import asyncio
 import atexit
-import sys
 import weakref
 from collections.abc import Awaitable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -863,10 +862,6 @@ class SQLSpec:
         """Walk every live SQLSpec and drain its sync pools at process exit."""
         for instance in list(cls._live_instances):
             instance._cleanup_sync_pools()  # pyright: ignore[reportPrivateUsage]
-
-        duckdb_types = sys.modules.get("sqlspec.adapters.duckdb._typing")
-        if duckdb_types is not None:
-            duckdb_types.detach_connection_methods()
 
     def _cleanup_sync_pools(self) -> None:
         """Clean up only synchronous connection pools at exit."""

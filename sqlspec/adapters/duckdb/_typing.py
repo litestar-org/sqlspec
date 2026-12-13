@@ -4,8 +4,6 @@ This module contains type aliases and classes that are excluded from mypyc
 compilation to avoid ABI boundary issues.
 """
 
-import sys
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 import duckdb as duckdb_module
@@ -65,20 +63,8 @@ __all__ = (
     "DuckDBSyntaxException",
     "DuckDBTransactionException",
     "DuckDBTypeMismatchException",
-    "detach_connection_methods",
     "duckdb_module",
 )
-
-
-def detach_connection_methods() -> None:
-    """Break the DuckDB 2.x nanobind type/module cycle at exit without removing user overrides."""
-    relation = sys.modules.get("duckdb._relation")
-    methods = getattr(relation, "CONNECTION_METHODS", None)
-    if isinstance(methods, dict):
-        for name, method in methods.items():
-            if vars(DuckDBConnection).get(name) is method:
-                with suppress(AttributeError, TypeError):
-                    delattr(DuckDBConnection, name)
 
 
 class DuckDBCursor:

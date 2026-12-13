@@ -789,31 +789,6 @@ def test_duckdb_pool_rejects_invalid_max_idle_task_connections(invalid_limit: An
         DuckDBConnectionPool(connection_config={"database": ":memory:"}, max_idle_task_connections=invalid_limit)
 
 
-@pytest.mark.parametrize("reset", [False, True])
-def test_shrink_memory_only_on_outer_release(reset: bool) -> None:
-    """A missing DuckDB pragma disables future probes without retiring an in-memory connection."""
-    config = DuckDBConfig(
-        connection_config={"database": ":memory:"},
-        driver_features={"shrink_memory_on_release": True, "reset_session_on_release": reset},
-    )
-    pool = config.provide_pool()
-    try:
-        with pool.get_connection() as connection:
-            connection.execute("CREATE TABLE retained (id INTEGER)")
-            supported = connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM duckdb_functions() WHERE function_name = 'shrink_memory')"
-            ).fetchone()
-            with pool.get_connection() as inner:
-                pool.release(inner)
-            assert pool._shrink_memory_on_release
-        assert supported is not None
-        assert pool._shrink_memory_on_release is supported[0]
-        with pool.get_connection() as next_connection:
-            assert next_connection.execute("SELECT count(*) FROM retained").fetchone() == (0,)
-    finally:
-        config.close_pool()
-
-
 @pytest.mark.parametrize("limit", [0, 1])
 def test_manual_release_respects_idle_task_limit(limit: int) -> None:
     """Released task holders return to the idle pool after rolling back outstanding work."""

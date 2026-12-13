@@ -286,7 +286,6 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
     ),
     "duckdb": (
         "reset_session_on_release",
-        "shrink_memory_on_release",
         "extensions",
         "secrets",
         "on_connection_create",
