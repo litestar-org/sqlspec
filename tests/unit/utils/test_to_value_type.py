@@ -2,9 +2,12 @@
 
 import datetime as dt
 import enum
-from dataclasses import dataclass
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any, TypedDict
 from unittest.mock import patch
 from uuid import UUID
@@ -12,17 +15,34 @@ from uuid import UUID
 import attrs
 import msgspec
 import pytest
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    RootModel,
+    ValidationError,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
+import sqlspec.typing as sqlspec_typing
 import sqlspec.utils.schema as schema_utils
+import sqlspec.utils.schema._hydration as schema_hydration
+import sqlspec.utils.schema._numpy as schema_numpy
 from sqlspec.data_dictionary import ForeignKeyMetadata
 from sqlspec.utils.schema import (
-    _convert_foreign_key_metadata,
+    _TUPLE_HYDRATE_FALLBACK,
     _default_msgspec_deserializer,
-    _get_schema_converter,
+    _reset_schema_caches,
     to_schema,
     to_value_type,
 )
+from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
+from sqlspec.utils.schema._hydration import SCHEMA_CONVERTER_REGISTRY, _get_schema_converter
+from sqlspec.utils.schema._msgspec import MSGSPEC_CODEC
+from sqlspec.utils.schema._pydantic import PYDANTIC_CODEC
 
 
 def test_foreign_key_metadata_recognized_via_issubclass() -> None:
@@ -61,18 +81,18 @@ def test_unrelated_class_named_foreign_key_metadata_not_matched() -> None:
 
 def test_foreign_key_metadata_list_conversion() -> None:
     """A list of FK dictionaries converts to FK metadata instances."""
-    result = _convert_foreign_key_metadata(
-        [
-            {"table_name": "orders", "column_name": "user_id", "referenced_table": "users", "referenced_column": "id"},
-            {"table_name": "items", "column_name": "order_id", "referenced_table": "orders", "referenced_column": "id"},
-        ],
-        ForeignKeyMetadata,
-    )
+    rows = [
+        {"table_name": "orders", "column_name": "user_id", "referenced_table": "users", "referenced_column": "id"},
+        {"table_name": "items", "column_name": "order_id", "referenced_table": "orders", "referenced_column": "id"},
+    ]
+    result = DATACLASS_CODEC.convert_foreign_key_metadata(rows, ForeignKeyMetadata)
     assert isinstance(result, list)
     assert len(result) == 2
     assert all(isinstance(item, ForeignKeyMetadata) for item in result)
     assert result[0].table_name == "orders"
     assert result[1].table_name == "items"
+    via_to_schema = to_schema(rows, schema_type=ForeignKeyMetadata)
+    assert via_to_schema == result
 
 
 @pytest.mark.parametrize(
@@ -156,8 +176,8 @@ def test_msgspec_conversion_does_not_walk_numpy_for_plain_payload(monkeypatch: p
         msg = "numpy walk should not run for plain msgspec payloads"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(schema_utils, "_convert_numpy_recursive", fail_walk)
-    result = schema_utils._convert_msgspec([{"id": 1, "name": "Alice"}], User)
+    monkeypatch.setattr(schema_numpy, "_convert_numpy_recursive", fail_walk)
+    result = MSGSPEC_CODEC.convert([{"id": 1, "name": "Alice"}], User)
     assert result == [User(id=1, name="Alice")]
 
 
@@ -169,7 +189,7 @@ def test_msgspec_conversion_falls_back_to_numpy_walk_for_ndarray_payload() -> No
     class Measurement(msgspec.Struct):
         values: list[float]
 
-    result = schema_utils._convert_msgspec([{"values": np.array([1.0, 2.0])}], Measurement)
+    result = MSGSPEC_CODEC.convert([{"values": np.array([1.0, 2.0])}], Measurement)
     assert result == [Measurement(values=[1.0, 2.0])]
 
 
@@ -422,8 +442,33 @@ def test_fallback_conversion_unsupported_conversion_raises() -> None:
         def __init__(self) -> None:
             pass
 
-    with pytest.raises(TypeError, match="Cannot convert"):
+    with pytest.raises(TypeError, match="Cannot convert") as exc_info:
         to_value_type("value", NoConstructor)
+    assert isinstance(exc_info.value.__cause__, TypeError)
+
+
+class _RejectingValueType:
+    def __init__(self, _value: Any) -> None:
+        msg = "rejected"
+        raise ValueError(msg)
+
+
+@pytest.mark.parametrize(
+    ("value", "target_type", "expected_cause"),
+    [
+        pytest.param(float("inf"), int, OverflowError, id="float_inf_to_int"),
+        pytest.param(float("-inf"), int, OverflowError, id="float_neg_inf_to_int"),
+        pytest.param(float("nan"), int, ValueError, id="float_nan_to_int"),
+        pytest.param(Decimal("NaN"), int, ValueError, id="decimal_nan_to_int"),
+        pytest.param(Decimal("Infinity"), int, OverflowError, id="decimal_inf_to_int"),
+        pytest.param("bad", _RejectingValueType, ValueError, id="fallback_value_error"),
+    ],
+)
+def test_conversion_wraps_underlying_cause(value: Any, target_type: type[Any], expected_cause: type[Exception]) -> None:
+    """Failed coercions wrap the underlying exception cause via with_cause(TypeError(...))."""
+    with pytest.raises(TypeError, match="Cannot convert") as exc_info:
+        to_value_type(value, target_type)
+    assert isinstance(exc_info.value.__cause__, expected_cause)
 
 
 class UserPydantic(BaseModel):
@@ -501,8 +546,8 @@ def test_pydantic_conversion_pydantic_identity() -> None:
 def test_pydantic_conversion_schema_conversion_uses_cached_converter_path() -> None:
     """Schema conversion should not re-enter schema-type detection before dispatch."""
     data = {"name": "Alice", "email": "alice@example.com"}
-    schema_utils._SCHEMA_CONVERTER_CACHE[UserPydantic] = schema_utils._convert_pydantic
-    with patch.object(schema_utils, "is_pydantic_model", side_effect=AssertionError("unexpected schema detection")):
+    SCHEMA_CONVERTER_REGISTRY.set_converter(UserPydantic, PYDANTIC_CODEC.convert)
+    with patch.object(schema_hydration, "is_pydantic_model", side_effect=AssertionError("unexpected schema detection")):
         result = to_value_type(data, UserPydantic)
     assert isinstance(result, UserPydantic)
     assert result.name == "Alice"
@@ -615,3 +660,514 @@ def test_foreign_key_metadata_conversion_reads_catalog_aliases_and_actions() -> 
         on_delete="SET NULL",
         on_update="CASCADE",
     )
+
+
+class _ReadOnlyMapping(Mapping[str, Any]):
+    """Minimal non-dict Mapping for TypedDict conversion tests."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+class _FlatStatus(enum.Enum):
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+
+
+class _FlatScalarPydantic(BaseModel):
+    id: int
+    name: str
+    status: _FlatStatus = _FlatStatus.ACTIVE
+    created_at: dt.datetime | None = None
+    external_id: UUID | None = None
+
+
+class _NestedAddressPydantic(BaseModel):
+    city: str
+
+
+class _NestedPersonPydantic(BaseModel):
+    name: str
+    address: _NestedAddressPydantic
+
+
+class _SimpleTuplePydantic(BaseModel):
+    id: int
+    name: str
+    score: float | None = None
+
+
+class _ForbidExtraPydantic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: int
+    name: str
+
+
+class _AllowExtraPydantic(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: int
+    name: str
+
+
+class _FactoryPydantic(BaseModel):
+    id: int
+    tag: str = Field(default_factory=lambda: "auto")
+
+
+class _FieldValidatorPydantic(BaseModel):
+    id: int
+
+    @field_validator("id")
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        return value
+
+
+class _ModelValidatorPydantic(BaseModel):
+    id: int
+
+    @model_validator(mode="after")
+    def _check(self) -> "_ModelValidatorPydantic":
+        return self
+
+
+class _ComputedFieldPydantic(BaseModel):
+    id: int
+
+    @computed_field
+    def doubled(self) -> int:
+        return self.id * 2
+
+
+class _PostInitPydantic(BaseModel):
+    id: int
+
+    def model_post_init(self, context: Any) -> None:
+        _ = context
+
+
+class _CustomInitPydantic(BaseModel):
+    id: int
+
+    def __init__(self, **data: Any) -> None:
+        super().__init__(**data)
+
+
+class _PrivateAttrPydantic(BaseModel):
+    id: int
+    _secret: str = PrivateAttr(default="test-token-placeholder")
+
+
+class _AliasPydantic(BaseModel):
+    id: int = Field(alias="user_id")
+
+
+class _ValidationAliasPydantic(BaseModel):
+    id: int = Field(validation_alias="user_id")
+
+
+class _ConstrainedPydantic(BaseModel):
+    id: int = Field(gt=0)
+
+
+class _StripWhitespacePydantic(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str
+
+
+class _IntRootModel(RootModel[int]):
+    pass
+
+
+def test_pydantic_flat_plan_and_from_attributes_guard() -> None:
+    """Flat models skip from_attributes for exact dicts while nested or object inputs keep it."""
+    _reset_schema_caches()
+    flat_plan = PYDANTIC_CODEC.get_plan(_FlatScalarPydantic)
+    nested_plan = PYDANTIC_CODEC.get_plan(_NestedPersonPydantic)
+    assert flat_plan is not None
+    assert flat_plan.is_flat is True
+    assert nested_plan is not None
+    assert nested_plan.is_flat is False
+
+    flat_dict_result = to_schema({"id": 1, "name": "Alice", "status": "active"}, schema_type=_FlatScalarPydantic)
+    assert isinstance(flat_dict_result, _FlatScalarPydantic)
+    assert flat_dict_result.status is _FlatStatus.ACTIVE
+
+    flat_list_result = to_schema(
+        [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}], schema_type=_FlatScalarPydantic
+    )
+    assert [item.id for item in flat_list_result] == [1, 2]
+
+    attr_obj = SimpleNamespace(id=3, name="Cara", status="inactive", created_at=None, external_id=None)
+    assert to_schema(attr_obj, schema_type=_FlatScalarPydantic).id == 3
+
+    mixed_batch = to_schema([{"id": 1, "name": "Alice"}, attr_obj], schema_type=_FlatScalarPydantic)
+    assert [item.id for item in mixed_batch] == [1, 3]
+
+    nested_result = to_schema(
+        {"name": "Alice", "address": SimpleNamespace(city="Austin")}, schema_type=_NestedPersonPydantic
+    )
+    assert nested_result == _NestedPersonPydantic(name="Alice", address=_NestedAddressPydantic(city="Austin"))
+
+
+def test_pydantic_defer_build_mock_val_ser_not_cached() -> None:
+    """Incomplete defer_build models backed by MockValSer must never be cached in PydanticCodec."""
+
+    class _DeferredUser(BaseModel):
+        model_config = ConfigDict(defer_build=True)
+        id: int
+        name: str
+
+    _reset_schema_caches()
+    assert _DeferredUser.__pydantic_complete__ is False
+    assert type(_DeferredUser.__pydantic_validator__).__name__ == "MockValSer"
+    assert PYDANTIC_CODEC.get_plan(_DeferredUser) is None
+    assert (_DeferredUser, False) not in PYDANTIC_CODEC._plan_cache
+
+    single = to_schema({"id": 1, "name": "Alice"}, schema_type=_DeferredUser)
+    assert single == _DeferredUser.model_construct(id=1, name="Alice")
+    assert (_DeferredUser, False) not in PYDANTIC_CODEC._plan_cache
+
+    batch = to_schema([{"id": 2, "name": "Bob"}], schema_type=_DeferredUser)
+    assert len(batch) == 1
+    assert batch[0].name == "Bob"
+    assert (_DeferredUser, False) not in PYDANTIC_CODEC._plan_cache
+
+    _DeferredUser.model_rebuild()
+    assert _DeferredUser.__pydantic_complete__ is True
+    plan = PYDANTIC_CODEC.get_plan(_DeferredUser)
+    assert plan is not None
+    assert type(plan.validator).__name__ == "SchemaValidator"
+    assert (_DeferredUser, False) in PYDANTIC_CODEC._plan_cache
+
+
+@pytest.mark.parametrize(
+    ("fail_fast", "expected_error_count"),
+    [pytest.param(False, 4, id="fail_fast_disabled"), pytest.param(True, 2, id="fail_fast_enabled")],
+)
+def test_pydantic_fail_fast_runtime_toggle(
+    monkeypatch: pytest.MonkeyPatch, fail_fast: bool, expected_error_count: int
+) -> None:
+    """Toggling sqlspec.typing.PYDANTIC_USE_FAILFAST dynamically changes batch error reporting."""
+
+    class _StrictPair(BaseModel):
+        a: int
+        b: int
+
+    _reset_schema_caches()
+    monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", fail_fast)
+    bad_rows = [{"a": "x", "b": "y"}, {"a": "z", "b": "w"}]
+    with pytest.raises(ValidationError) as exc_info:
+        to_schema(bad_rows, schema_type=_StrictPair)
+    assert len(exc_info.value.errors()) == expected_error_count
+
+    single = to_schema({"a": 1, "b": 2}, schema_type=_StrictPair)
+    assert single == _StrictPair(a=1, b=2)
+
+
+def test_pydantic_fail_fast_roundtrip_without_cache_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runtime toggles between False and True stay isolated in the (schema_type, fail_fast) cache."""
+
+    class _Pair(BaseModel):
+        a: int
+        b: int
+
+    bad_rows = [{"a": "x", "b": "y"}, {"a": "z", "b": "w"}]
+    monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", False)
+    with pytest.raises(ValidationError) as first_exc:
+        to_schema(bad_rows, schema_type=_Pair)
+    assert len(first_exc.value.errors()) == 4
+
+    monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", True)
+    with pytest.raises(ValidationError) as second_exc:
+        to_schema(bad_rows, schema_type=_Pair)
+    assert len(second_exc.value.errors()) == 2
+
+    monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", False)
+    with pytest.raises(ValidationError) as third_exc:
+        to_schema(bad_rows, schema_type=_Pair)
+    assert len(third_exc.value.errors()) == 4
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param('{"name": "Bob", "email": "bob@example.com"}', id="json_str"),
+        pytest.param(b'{"name": "Bob", "email": "bob@example.com"}', id="json_bytes"),
+    ],
+)
+def test_pydantic_validate_json_direct_path(payload: str | bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    """to_value_type routes Pydantic JSON payloads through validate_json before JSON fallback."""
+
+    def fail_ensure_json(_value: Any) -> Any:
+        msg = "_ensure_json_parsed should not run when validate_json succeeds"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(schema_hydration, "_ensure_json_parsed", fail_ensure_json)
+    result = to_value_type(payload, UserPydantic)
+    assert result == UserPydantic(name="Bob", email="bob@example.com")
+
+
+def test_pydantic_validate_json_falls_back_on_error() -> None:
+    """validate_json_value falls back to parsed JSON conversion for JSON array payloads."""
+    result = PYDANTIC_CODEC.validate_json_value('[{"name": "Alice", "email": "alice@example.com"}]', UserPydantic)
+    assert result == [UserPydantic(name="Alice", email="alice@example.com")]
+
+
+def test_pydantic_tuple_plan_passes_plain_model_and_copies_fields_set() -> None:
+    """Plain BaseModels pass the five individual decorator checks and hydrate with independent fields_set copies."""
+    assert bool(_SimpleTuplePydantic.__pydantic_decorators__) is True
+    plan = PYDANTIC_CODEC.get_plan(_SimpleTuplePydantic)
+    assert plan is not None
+    assert plan.tuple_plan is not None
+
+    rows = PYDANTIC_CODEC.hydrate_rows(
+        [(1, "Alice", 9.5), (2, "Bob", None)], ["id", "name", "score"], _SimpleTuplePydantic
+    )
+    assert rows == [
+        _SimpleTuplePydantic(id=1, name="Alice", score=9.5),
+        _SimpleTuplePydantic(id=2, name="Bob", score=None),
+    ]
+    assert rows is not None
+    assert rows[0].__pydantic_fields_set__ is not rows[1].__pydantic_fields_set__
+    rows[0].__pydantic_fields_set__.discard("score")
+    assert "score" in rows[1].__pydantic_fields_set__
+
+    mapped = PYDANTIC_CODEC.hydrate_rows([(10, "Cara")], ["id", "name"], _SimpleTuplePydantic)
+    assert mapped == [_SimpleTuplePydantic(id=10, name="Cara", score=None)]
+    assert mapped is not None
+    assert mapped[0].__pydantic_fields_set__ == {"id", "name"}
+
+    coerced = PYDANTIC_CODEC.hydrate_rows(
+        [(1, "Alice", 9.5), ("2", "Bob", 4)], ["id", "name", "score"], _SimpleTuplePydantic
+    )
+    assert coerced == [
+        _SimpleTuplePydantic(id=1, name="Alice", score=9.5),
+        _SimpleTuplePydantic(id=2, name="Bob", score=4.0),
+    ]
+
+    single = PYDANTIC_CODEC.hydrate_row((7, "Dan", 1.5), ["id", "name", "score"], _SimpleTuplePydantic)
+    assert single == _SimpleTuplePydantic(id=7, name="Dan", score=1.5)
+
+
+@pytest.mark.parametrize(
+    "model_cls",
+    [
+        pytest.param(_FieldValidatorPydantic, id="field_validator"),
+        pytest.param(_ModelValidatorPydantic, id="model_validator"),
+        pytest.param(_ComputedFieldPydantic, id="computed_field"),
+        pytest.param(_PostInitPydantic, id="model_post_init"),
+        pytest.param(_CustomInitPydantic, id="custom_init"),
+        pytest.param(_PrivateAttrPydantic, id="private_attr"),
+        pytest.param(_AllowExtraPydantic, id="extra_allow"),
+        pytest.param(_AliasPydantic, id="alias"),
+        pytest.param(_ValidationAliasPydantic, id="validation_alias"),
+        pytest.param(_ConstrainedPydantic, id="field_constraint"),
+        pytest.param(_StripWhitespacePydantic, id="str_strip_whitespace"),
+        pytest.param(_IntRootModel, id="root_model"),
+        pytest.param(_NestedPersonPydantic, id="nested_model"),
+    ],
+)
+def test_pydantic_tuple_plan_rejects_unsafe_models(model_cls: type[BaseModel]) -> None:
+    """Decorated, constrained, aliased, custom-init, extra-allow, and RootModel classes skip tuple hydration."""
+    plan = PYDANTIC_CODEC.get_plan(model_cls)
+    assert plan is not None
+    assert plan.tuple_plan is None
+    assert PYDANTIC_CODEC.hydrate_rows([(1,)], ["id"], model_cls) is None
+    assert PYDANTIC_CODEC.hydrate_row((1,), ["id"], model_cls) is _TUPLE_HYDRATE_FALLBACK
+
+
+@pytest.mark.parametrize("decorator_attr", ["validators", "root_validators"])
+def test_pydantic_tuple_plan_checks_legacy_decorator_collections(
+    decorator_attr: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy validators and root_validators collections on __pydantic_decorators__ disable tuple hydration."""
+
+    class _Plain(BaseModel):
+        id: int
+
+    _reset_schema_caches()
+    monkeypatch.setattr(_Plain.__pydantic_decorators__, decorator_attr, {"legacy": object()})
+    plan = PYDANTIC_CODEC.get_plan(_Plain)
+    assert plan is not None
+    assert plan.tuple_plan is None
+
+
+def test_pydantic_tuple_plan_forbid_extra_and_default_factory_guards() -> None:
+    """extra='forbid' rejects unknown columns and omitted default_factory columns fall back."""
+    forbid_plan = PYDANTIC_CODEC.get_plan(_ForbidExtraPydantic)
+    assert forbid_plan is not None
+    assert forbid_plan.tuple_plan is not None
+    assert forbid_plan.tuple_plan.extra_forbid is True
+    assert PYDANTIC_CODEC.hydrate_rows([(1, "Alice")], ["id", "name"], _ForbidExtraPydantic) == [
+        _ForbidExtraPydantic(id=1, name="Alice")
+    ]
+    assert PYDANTIC_CODEC.hydrate_rows([(1, "Alice", "x")], ["id", "name", "extra"], _ForbidExtraPydantic) is None
+    assert (
+        PYDANTIC_CODEC.hydrate_row((1, "Alice", "x"), ["id", "name", "extra"], _ForbidExtraPydantic)
+        is _TUPLE_HYDRATE_FALLBACK
+    )
+
+    assert PYDANTIC_CODEC.hydrate_rows([(1, "custom")], ["id", "tag"], _FactoryPydantic) == [
+        _FactoryPydantic(id=1, tag="custom")
+    ]
+    assert PYDANTIC_CODEC.hydrate_rows([(1,)], ["id"], _FactoryPydantic) is None
+    assert PYDANTIC_CODEC.hydrate_row((1,), ["id"], _FactoryPydantic) is _TUPLE_HYDRATE_FALLBACK
+
+
+@dataclass
+class _FlatDataclass:
+    id: int
+    name: str
+    score: float = 0.0
+    tags: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True, frozen=True)
+class _SlottedFrozenDataclass:
+    id: int
+    name: str
+
+
+@dataclass(kw_only=True)
+class _KwOnlyDataclass:
+    id: int
+    name: str
+
+
+@dataclass
+class _FieldKwOnlyDataclass:
+    id: int
+    name: str = field(kw_only=True)
+
+
+@dataclass
+class _InitFalseFieldDataclass:
+    id: int
+    derived: int = field(init=False, default=0)
+
+
+@dataclass(init=False)
+class _NoInitDataclass:
+    id: int
+    name: str
+
+    def __init__(self, id: int, name: str) -> None:
+        self.id = id
+        self.name = name
+
+
+@dataclass
+class _CustomInitDataclass:
+    id: int
+    name: str
+
+    def __init__(self, id: int, name: str) -> None:
+        self.id = id * 10
+        self.name = name
+
+
+@dataclass
+class _PositionalOnlyDataclass:
+    id: int
+    name: str
+
+    def __init__(self, id: int, /, name: str) -> None:
+        self.id = id
+        self.name = name
+
+
+@dataclass
+class _NonTrailingFactoryDataclass:
+    id: int
+    tags: list[str] = field(default_factory=list)
+    active: bool = True
+
+
+def test_dataclass_codec_batch_and_single_conversion() -> None:
+    """DataclassCodec converts plain dicts, dict subclasses, and passes through existing instances."""
+    existing = UserDataclass(name="Existing", email="e@example.com")
+    ordered = OrderedDict([("name", "Ord"), ("email", "ord@example.com")])
+    batch = DATACLASS_CODEC.convert([{"name": "Alice", "email": "a@example.com"}, ordered, existing], UserDataclass)
+    assert batch == [
+        UserDataclass(name="Alice", email="a@example.com"),
+        UserDataclass(name="Ord", email="ord@example.com"),
+        existing,
+    ]
+    assert batch[2] is existing
+    assert DATACLASS_CODEC.convert(ordered, UserDataclass) == UserDataclass(name="Ord", email="ord@example.com")
+    assert DATACLASS_CODEC.convert(existing, UserDataclass) is existing
+
+
+def test_dataclass_tuple_hydration_exact_mapped_and_trailing_factory() -> None:
+    """DataclassCodec hydrates exact, reordered, default, and trailing default_factory rows cleanly."""
+    exact = DATACLASS_CODEC.hydrate_rows([(1, "Alice"), (2, "Bob")], ["id", "name"], _SlottedFrozenDataclass)
+    assert exact == [_SlottedFrozenDataclass(id=1, name="Alice"), _SlottedFrozenDataclass(id=2, name="Bob")]
+    assert DATACLASS_CODEC.hydrate_row((3, "Cara"), ["id", "name"], _SlottedFrozenDataclass) == _SlottedFrozenDataclass(
+        id=3, name="Cara"
+    )
+
+    reordered = DATACLASS_CODEC.hydrate_rows([("Alice", 1), ("Bob", 2)], ["name", "id"], _FlatDataclass)
+    assert reordered == [
+        _FlatDataclass(id=1, name="Alice", score=0.0, tags=[]),
+        _FlatDataclass(id=2, name="Bob", score=0.0, tags=[]),
+    ]
+    assert reordered is not None
+    assert reordered[0].tags is not reordered[1].tags
+
+    assert DATACLASS_CODEC.hydrate_rows([(1, "Alice", 10)], ["id", "name", "extra"], _FlatDataclass) is None
+    assert DATACLASS_CODEC.hydrate_rows([(1, "Alice", 2)], ["id", "name", "id"], _FlatDataclass) is None
+    assert (
+        DATACLASS_CODEC.hydrate_row((1, "Alice", 10), ["id", "name", "extra"], _FlatDataclass)
+        is _TUPLE_HYDRATE_FALLBACK
+    )
+    assert DATACLASS_CODEC.hydrate_row((1, "Alice", 2), ["id", "name", "id"], _FlatDataclass) is _TUPLE_HYDRATE_FALLBACK
+
+
+@pytest.mark.parametrize(
+    "dc_cls",
+    [
+        pytest.param(_KwOnlyDataclass, id="kw_only_class"),
+        pytest.param(_FieldKwOnlyDataclass, id="kw_only_field"),
+        pytest.param(_InitFalseFieldDataclass, id="init_false_field"),
+        pytest.param(_NoInitDataclass, id="init_false_class"),
+        pytest.param(_CustomInitDataclass, id="custom_init"),
+        pytest.param(_PositionalOnlyDataclass, id="positional_only"),
+        pytest.param(_NonTrailingFactoryDataclass, id="non_trailing_default_factory"),
+    ],
+)
+def test_dataclass_tuple_plan_rejects_unsafe_dataclasses(dc_cls: type[Any]) -> None:
+    """Ineligible dataclasses reject tuple plans and return fallback sentinels."""
+    assert DATACLASS_CODEC.get_tuple_plan(dc_cls) is None
+    assert DATACLASS_CODEC.hydrate_rows([(1, "Alice")], ["id", "name"], dc_cls) is None
+    assert DATACLASS_CODEC.hydrate_row((1, "Alice"), ["id", "name"], dc_cls) is _TUPLE_HYDRATE_FALLBACK
+
+
+def test_typed_dict_short_circuit_and_mapping_conversion() -> None:
+    """TypedDict conversion returns exact dicts and lists directly while normalizing non-dict mappings."""
+    exact_dict = {"name": "Alice", "email": "alice@example.com"}
+    exact_list = [exact_dict]
+    assert DATACLASS_CODEC.convert_typed_dict(exact_dict, UserTypedDict) is exact_dict
+    assert DATACLASS_CODEC.convert_typed_dict(exact_list, UserTypedDict) is exact_list
+
+    custom_mapping = _ReadOnlyMapping({"name": "Bob", "email": "bob@example.com"})
+    converted_single = DATACLASS_CODEC.convert_typed_dict(custom_mapping, UserTypedDict)
+    assert type(converted_single) is dict
+    assert converted_single == {"name": "Bob", "email": "bob@example.com"}
+
+    converted_tuple = DATACLASS_CODEC.convert_typed_dict((exact_dict, custom_mapping), UserTypedDict)
+    assert isinstance(converted_tuple, list)
+    assert converted_tuple[0] is exact_dict
+    assert type(converted_tuple[1]) is dict
+    assert converted_tuple[1] == {"name": "Bob", "email": "bob@example.com"}

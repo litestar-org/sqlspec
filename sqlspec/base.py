@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import sys
 import weakref
 from collections.abc import Awaitable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -31,8 +32,6 @@ from sqlspec.core.cache import (
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events._channel import AsyncEventChannel, SyncEventChannel
-from sqlspec.loader import SQLFileLoader
-from sqlspec.observability._diagnostics import TelemetryDiagnostics
 from sqlspec.observability._runtime import ObservabilityRuntime
 from sqlspec.typing import ConnectionT
 from sqlspec.utils.logging import get_logger
@@ -45,7 +44,9 @@ if TYPE_CHECKING:
     from sqlspec.core.parameters._declared import ParameterDeclaration
     from sqlspec.core.statement import SQL, StatementConfig
     from sqlspec.driver._routing import AsyncDriverT, AsyncRoutingSession, SyncDriverT, SyncRoutingSession
+    from sqlspec.loader import SQLFileLoader
     from sqlspec.observability._config import ObservabilityConfig
+    from sqlspec.observability._diagnostics import TelemetryDiagnostics
     from sqlspec.typing import PoolT
     from sqlspec.utils.tenant._context import TenantContextPayload
 
@@ -74,10 +75,10 @@ class SQLSpec:
             atexit.register(SQLSpec._cleanup_all_sync_pools)
             SQLSpec._atexit_registered = True
         self._observability_config = observability_config
-        self._loader_runtime = ObservabilityRuntime(observability_config, config_name="SQLFileLoader")
+        self._loader_runtime: ObservabilityRuntime | None = None
         self._loader = loader
         if self._loader is not None:
-            self._loader.set_observability_runtime(self._loader_runtime)
+            self._loader.set_observability_runtime(self._ensure_loader_runtime())
 
     async def __aenter__(self) -> Self:
         """Async context manager entry."""
@@ -99,7 +100,7 @@ class SQLSpec:
         return self._configs
 
     @property
-    def loader(self) -> SQLFileLoader:
+    def loader(self) -> "SQLFileLoader":
         """Access the SQL file loader.
 
         Returns:
@@ -224,7 +225,9 @@ class SQLSpec:
             return connection_context
 
         config_is_async = getattr(config, "is_async", None)
-        is_async = config_is_async if type(config_is_async) is bool else _is_async_context_manager(connection_context)
+        is_async = (
+            config_is_async if type(config_is_async) is bool else self._is_async_context_manager(connection_context)
+        )
         if is_async:
             return _RuntimeAsyncContext(cast("AbstractAsyncContextManager[Any]", connection_context), runtime)
 
@@ -294,7 +297,7 @@ class SQLSpec:
             return session_context
 
         config_is_async = getattr(config, "is_async", None)
-        is_async = config_is_async if type(config_is_async) is bool else _is_async_context_manager(session_context)
+        is_async = config_is_async if type(config_is_async) is bool else self._is_async_context_manager(session_context)
         if is_async:
             return _RuntimeAsyncContext(cast("AbstractAsyncContextManager[Any]", session_context), runtime, config)
 
@@ -336,7 +339,7 @@ class SQLSpec:
         """
         self._ensure_registered(config)
         context = config.provide_replica_connection(*args, replica_group=replica_group, **kwargs)
-        if _is_async_context_manager(context):
+        if self._is_async_context_manager(context):
             return _RuntimeReadAsyncContext[ConnectionT](context, session=False)
         return _RuntimeReadSyncContext[ConnectionT](cast("AbstractContextManager[ConnectionT]", context), session=False)
 
@@ -395,7 +398,7 @@ class SQLSpec:
             bypass_tenant=bypass_tenant,
             **kwargs,
         )
-        if _is_async_context_manager(context):
+        if self._is_async_context_manager(context):
             return _RuntimeReadAsyncContext[DriverT](context, session=True)
         return _RuntimeReadSyncContext[DriverT](cast("AbstractContextManager[DriverT]", context), session=True)
 
@@ -583,11 +586,13 @@ class SQLSpec:
 
     def telemetry_snapshot(self) -> "dict[str, Any]":
         """Return aggregated diagnostics across all registered configurations."""
+        from sqlspec.observability._diagnostics import TelemetryDiagnostics
 
         diagnostics = TelemetryDiagnostics()
-        loader_metrics = self._loader_runtime.metrics_snapshot()
-        if loader_metrics:
-            diagnostics.add_metric_snapshot(loader_metrics)
+        if self._loader_runtime is not None:
+            loader_metrics = self._loader_runtime.metrics_snapshot()
+            if loader_metrics:
+                diagnostics.add_metric_snapshot(loader_metrics)
         seen: set[int] = set()
         configurations = tuple(self._configs.values())
         for config in sorted(configurations, key=lambda item: not bool(item.replica_groups)):
@@ -789,7 +794,7 @@ class SQLSpec:
 
     @staticmethod
     def _collect_replica_telemetry(
-        config: "DatabaseConfigProtocol[Any, Any, Any]", diagnostics: TelemetryDiagnostics, seen: set[int]
+        config: "DatabaseConfigProtocol[Any, Any, Any]", diagnostics: "TelemetryDiagnostics", seen: set[int]
     ) -> None:
         runtime = config.get_observability_runtime()
         base_key = runtime.diagnostics_key
@@ -828,9 +833,16 @@ class SQLSpec:
         if id(config) not in self._configs:
             self.add_config(config)
 
-    def _ensure_loader(self) -> SQLFileLoader:
+    def _ensure_loader_runtime(self) -> ObservabilityRuntime:
+        if self._loader_runtime is None:
+            self._loader_runtime = ObservabilityRuntime(self._observability_config, config_name="SQLFileLoader")
+        return self._loader_runtime
+
+    def _ensure_loader(self) -> "SQLFileLoader":
         if self._loader is None:
-            self._loader = SQLFileLoader(runtime=self._loader_runtime)
+            from sqlspec.loader import SQLFileLoader
+
+            self._loader = SQLFileLoader(runtime=self._ensure_loader_runtime())
         return self._loader
 
     async def _driver_from_async_connection(
@@ -851,6 +863,10 @@ class SQLSpec:
         """Walk every live SQLSpec and drain its sync pools at process exit."""
         for instance in list(cls._live_instances):
             instance._cleanup_sync_pools()  # pyright: ignore[reportPrivateUsage]
+
+        duckdb_types = sys.modules.get("sqlspec.adapters.duckdb._typing")
+        if duckdb_types is not None:
+            duckdb_types.detach_connection_methods()
 
     def _cleanup_sync_pools(self) -> None:
         """Clean up only synchronous connection pools at exit."""
@@ -880,6 +896,10 @@ class SQLSpec:
             return f"{config.__class__.__name__}: {exc}"
         return None
 
+    @staticmethod
+    def _is_async_context_manager(obj: Any) -> TypeGuard[AbstractAsyncContextManager[Any]]:
+        return isinstance(obj, AbstractAsyncContextManager)
+
 
 def coerce_sqlspec(
     sqlspec: "SQLSpec | DatabaseConfigProtocol[Any, Any, Any] | Sequence[DatabaseConfigProtocol[Any, Any, Any]]",
@@ -903,7 +923,7 @@ def coerce_sqlspec(
     """
     if isinstance(sqlspec, SQLSpec):
         if loader is not None and sqlspec._loader is None:
-            loader.set_observability_runtime(sqlspec._loader_runtime)
+            loader.set_observability_runtime(sqlspec._ensure_loader_runtime())
             sqlspec._loader = loader
         return sqlspec
     if isinstance(sqlspec, DatabaseConfigProtocol):
@@ -923,10 +943,6 @@ def coerce_sqlspec(
         return registry
     msg = "SQLSpecPlugin expects a SQLSpec instance, a database configuration, or a sequence of database configurations"
     raise ImproperConfigurationError(msg)
-
-
-def _is_async_context_manager(obj: Any) -> TypeGuard[AbstractAsyncContextManager[Any]]:
-    return isinstance(obj, AbstractAsyncContextManager)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)

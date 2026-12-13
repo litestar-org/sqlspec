@@ -15,14 +15,18 @@ across the entire SQLSpec system.
 """
 
 import concurrent.futures
+import subprocess
+import sys
 import threading
 import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sqlspec.base import SQLSpec
+from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.core import CacheConfig
+from sqlspec.loader import SQLFileLoader
+from sqlspec.observability._runtime import ObservabilityRuntime
 from tests.conftest import requires_interpreted
 
 
@@ -640,3 +644,78 @@ def test_provide_session_and_connection_bypass_runtime_wrapper_when_lifecycle_id
         assert len(lifecycle_starts) == 1
     finally:
         hook_cfg.close_pool()
+
+
+@pytest.mark.parametrize("trigger", ["loader_property", "add_named_sql", "coerce_sqlspec"])
+def test_loader_runtime_initialized_lazily(trigger: str) -> None:
+    """SQLSpec defers ObservabilityRuntime creation for the loader until first loader use."""
+    sql_spec = SQLSpec()
+    assert sql_spec._loader is None
+    assert sql_spec._loader_runtime is None
+
+    if trigger == "loader_property":
+        loader = sql_spec.loader
+    elif trigger == "add_named_sql":
+        sql_spec.add_named_sql("health_check", "SELECT 1")
+        loader = sql_spec.loader
+    else:
+        custom_loader = SQLFileLoader()
+        coerced = coerce_sqlspec(sql_spec, loader=custom_loader)
+        assert coerced is sql_spec
+        loader = custom_loader
+
+    assert isinstance(sql_spec._loader_runtime, ObservabilityRuntime)
+    assert loader._runtime is sql_spec._loader_runtime
+    assert sql_spec._ensure_loader_runtime() is sql_spec._loader_runtime
+
+
+def test_init_with_loader_initializes_loader_runtime() -> None:
+    """Providing a loader at SQLSpec construction initializes and binds _loader_runtime."""
+    custom_loader = SQLFileLoader()
+    sql_spec = SQLSpec(loader=custom_loader)
+
+    assert isinstance(sql_spec._loader_runtime, ObservabilityRuntime)
+    assert custom_loader._runtime is sql_spec._loader_runtime
+
+
+def test_telemetry_snapshot_without_loader_keeps_runtime_uninitialized() -> None:
+    """Calling telemetry_snapshot before loader access succeeds without creating _loader_runtime."""
+    sql_spec = SQLSpec()
+    assert sql_spec._loader_runtime is None
+
+    snapshot = sql_spec.telemetry_snapshot()
+
+    assert isinstance(snapshot, dict)
+    assert sql_spec._loader_runtime is None
+
+
+def test_coerce_sqlspec_attaches_initialized_runtime_to_custom_loader() -> None:
+    """Coercing an existing SQLSpec with a loader attaches a non-None ObservabilityRuntime."""
+    existing = SQLSpec()
+    assert existing._loader_runtime is None
+    custom_loader = SQLFileLoader()
+
+    result = coerce_sqlspec(existing, loader=custom_loader)
+
+    assert result is existing
+    assert existing.loader is custom_loader
+    assert existing._loader_runtime is not None
+    assert isinstance(existing._loader_runtime, ObservabilityRuntime)
+    assert custom_loader._runtime is existing._loader_runtime
+
+
+@pytest.mark.parametrize(
+    ("module_name", "deferred_module"),
+    [
+        ("sqlspec.base", "sqlspec.observability._diagnostics"),
+        ("sqlspec.observability._diagnostics", "sqlspec.storage.pipeline"),
+    ],
+)
+def test_deferred_diagnostics_imports_not_loaded_on_module_import(module_name: str, deferred_module: str) -> None:
+    """Deferred diagnostics and storage pipeline modules stay unloaded on module import."""
+    script = (
+        "import importlib, sys; "
+        f"importlib.import_module({module_name!r}); "
+        f"assert {deferred_module!r} not in sys.modules, {deferred_module!r}"
+    )
+    subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)

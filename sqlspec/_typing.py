@@ -1,4 +1,4 @@
-# ruff: noqa: RUF100, PLR0913, A002, DOC201, PLR6301, PLR0917, ARG004, ARG002, ARG001
+# ruff: noqa: RUF100, PLR0913, A002, DOC201, PLR6301, PLR0917, ARG004, ARG003, ARG002, ARG001
 """Private implementation for SQLSpec typing and optional dependency shims.
 
 Public consumers should import from :mod:`sqlspec.typing`. This module is kept
@@ -7,7 +7,6 @@ aliases, and mypyc-excluded type boundaries for package internals.
 """
 
 import enum
-import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -45,6 +44,38 @@ if TYPE_CHECKING:
     from pyarrow import Schema as ArrowSchema
     from pyarrow import Table as ArrowTable
     from pydantic import BaseModel, FailFast, TypeAdapter
+
+    from sqlspec.utils.module_loader import OptionalDependencyFlag
+
+    ALLOYDB_CONNECTOR_INSTALLED: OptionalDependencyFlag
+    ATTRS_INSTALLED: OptionalDependencyFlag
+    CATTRS_INSTALLED: OptionalDependencyFlag
+    CLOUD_SQL_CONNECTOR_INSTALLED: OptionalDependencyFlag
+    FSSPEC_INSTALLED: OptionalDependencyFlag
+    IBM_DB_INSTALLED: OptionalDependencyFlag
+    LITESTAR_INSTALLED: OptionalDependencyFlag
+    MSGSPEC_INSTALLED: OptionalDependencyFlag
+    NANOID_INSTALLED: OptionalDependencyFlag
+    NUMPY_INSTALLED: OptionalDependencyFlag
+    OBSTORE_INSTALLED: OptionalDependencyFlag
+    OPENTELEMETRY_INSTALLED: OptionalDependencyFlag
+    ORJSON_INSTALLED: OptionalDependencyFlag
+    PANDAS_INSTALLED: OptionalDependencyFlag
+    PG8000_INSTALLED: OptionalDependencyFlag
+    PGVECTOR_INSTALLED: OptionalDependencyFlag
+    POLARS_INSTALLED: OptionalDependencyFlag
+    PROMETHEUS_INSTALLED: OptionalDependencyFlag
+    PYARROW_INSTALLED: OptionalDependencyFlag
+    PYDANTIC_INSTALLED: OptionalDependencyFlag
+    PYDRDA_INSTALLED: OptionalDependencyFlag
+    UUID_UTILS_INSTALLED: OptionalDependencyFlag
+    msgspec_asdict: Callable[[Any], dict[str, Any]] | None
+    msgspec_cursor_decode: Callable[[bytes], Any]
+    msgspec_cursor_encode: Callable[[dict[str, Any]], bytes]
+    msgspec_is_struct: Callable[[object], bool] | None
+    msgspec_is_struct_type: Callable[[object], bool] | None
+    msgspec_json_decode: Callable[[str | bytes], Any]
+    msgspec_to_builtins: Callable[..., Any] | None
 
 __all__ = (
     "ALLOYDB_CONNECTOR_INSTALLED",
@@ -146,6 +177,34 @@ __all__ = (
 )
 
 
+T = TypeVar("T")
+_NODEFAULT_STUB: Final[object] = object()
+_LAZY_DEPENDENCY_FLAGS: Final[dict[str, str]] = {
+    "ALLOYDB_CONNECTOR_INSTALLED": "google.cloud.alloydb.connector",
+    "ATTRS_INSTALLED": "attrs",
+    "CATTRS_INSTALLED": "cattrs",
+    "CLOUD_SQL_CONNECTOR_INSTALLED": "google.cloud.sql.connector",
+    "FSSPEC_INSTALLED": "fsspec",
+    "IBM_DB_INSTALLED": "ibm_db",
+    "LITESTAR_INSTALLED": "litestar",
+    "MSGSPEC_INSTALLED": "msgspec",
+    "NANOID_INSTALLED": "fastnanoid",
+    "NUMPY_INSTALLED": "numpy",
+    "OBSTORE_INSTALLED": "obstore",
+    "OPENTELEMETRY_INSTALLED": "opentelemetry",
+    "ORJSON_INSTALLED": "orjson",
+    "PANDAS_INSTALLED": "pandas",
+    "PG8000_INSTALLED": "pg8000",
+    "PGVECTOR_INSTALLED": "pgvector",
+    "POLARS_INSTALLED": "polars",
+    "PROMETHEUS_INSTALLED": "prometheus_client",
+    "PYARROW_INSTALLED": "pyarrow",
+    "PYDANTIC_INSTALLED": "pydantic",
+    "PYDRDA_INSTALLED": "drda",
+    "UUID_UTILS_INSTALLED": "uuid_utils",
+}
+
+
 @runtime_checkable
 class DataclassProtocol(Protocol):
     """Protocol for instance checking dataclasses."""
@@ -153,84 +212,229 @@ class DataclassProtocol(Protocol):
     __dataclass_fields__: "ClassVar[dict[str, Any]]"
 
 
-T = TypeVar("T")
-
-
 class BaseModelStub:
-    """Placeholder implementation."""
+    """Placeholder implementation for pydantic.BaseModel."""
 
     model_fields: ClassVar[dict[str, Any]] = {}
+    model_config: ClassVar[dict[str, Any]] = {}
+    __pydantic_fields__: ClassVar[dict[str, Any]] = {}
+    __pydantic_complete__: ClassVar[bool] = True
+    __pydantic_validator__: ClassVar[Any] = None
+    __pydantic_serializer__: ClassVar[Any] = None
+    __pydantic_decorators__: ClassVar[Any] = None
     __slots__ = ("__dict__", "__pydantic_extra__", "__pydantic_fields_set__", "__pydantic_private__")
 
     def __init__(self, **data: Any) -> None:
+        self.__pydantic_extra__: dict[str, Any] | None = None
+        self.__pydantic_fields_set__: set[str] = set(data.keys())
+        self.__pydantic_private__: dict[str, Any] | None = None
         for key, value in data.items():
             setattr(self, key, value)
 
-    def model_dump(  # noqa: PLR0913
+    @classmethod
+    def model_validate(
+        cls,
+        obj: Any,
+        *,
+        strict: "bool | None" = None,
+        extra: "Literal['allow', 'ignore', 'forbid'] | None" = None,
+        from_attributes: "bool | None" = None,
+        context: "Any | None" = None,
+        by_alias: "bool | None" = None,
+        by_name: "bool | None" = None,
+    ) -> Self:
+        """Validate and instantiate a model from a Python object."""
+        if isinstance(obj, cls):
+            return obj
+        if isinstance(obj, Mapping):
+            return cls(**obj)
+        if from_attributes and hasattr(obj, "__dict__"):
+            return cls(**{k: v for k, v in vars(obj).items() if not k.startswith("_")})
+        return cls()
+
+    @classmethod
+    def model_validate_json(
+        cls,
+        json_data: "str | bytes | bytearray",
+        *,
+        strict: "bool | None" = None,
+        extra: "Literal['allow', 'ignore', 'forbid'] | None" = None,
+        context: "Any | None" = None,
+        by_alias: "bool | None" = None,
+        by_name: "bool | None" = None,
+    ) -> Self:
+        """Validate and instantiate a model from a JSON payload."""
+        import json
+
+        data = json.loads(json_data)
+        if isinstance(data, Mapping):
+            return cls(**data)
+        return cls()
+
+    @classmethod
+    def model_construct(cls, _fields_set: "set[str] | None" = None, **values: Any) -> Self:
+        """Construct a model instance without running validation."""
+        instance = cls(**values)
+        if _fields_set is not None:
+            instance.__pydantic_fields_set__ = set(_fields_set)
+        return instance
+
+    @classmethod
+    def model_rebuild(
+        cls,
+        *,
+        force: bool = False,
+        raise_errors: bool = True,
+        _parent_namespace_depth: int = 2,
+        _types_namespace: "Mapping[str, Any] | None" = None,
+    ) -> "bool | None":
+        """Rebuild the model schema when incomplete or forced."""
+        if not force and cls.__pydantic_complete__:
+            return None
+        return True
+
+    def model_post_init(self, context: Any, /) -> None:
+        """Placeholder post-initialization hook."""
+
+    def model_dump(
         self,
         /,
         *,
-        include: "Any | None" = None,  # noqa: ARG002
-        exclude: "Any | None" = None,  # noqa: ARG002
-        context: "Any | None" = None,  # noqa: ARG002
-        by_alias: bool = False,  # noqa: ARG002
-        exclude_unset: bool = False,  # noqa: ARG002
-        exclude_defaults: bool = False,  # noqa: ARG002
-        exclude_none: bool = False,  # noqa: ARG002
-        round_trip: bool = False,  # noqa: ARG002
-        warnings: "bool | Literal['none', 'warn', 'error']" = True,  # noqa: ARG002
-        serialize_as_any: bool = False,  # noqa: ARG002
+        mode: str = "python",
+        include: "Any | None" = None,
+        exclude: "Any | None" = None,
+        context: "Any | None" = None,
+        by_alias: "bool | None" = None,
+        exclude_unset: bool = False,
+        exclude_defaults: bool = False,
+        exclude_none: bool = False,
+        exclude_computed_fields: bool = False,
+        round_trip: bool = False,
+        warnings: "bool | Literal['none', 'warn', 'error']" = True,
+        fallback: "Callable[[Any], Any] | None" = None,
+        serialize_as_any: bool = False,
     ) -> "dict[str, Any]":
         """Placeholder implementation."""
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
 
-    def model_dump_json(  # noqa: PLR0913
+    def model_dump_json(
         self,
         /,
         *,
-        include: "Any | None" = None,  # noqa: ARG002
-        exclude: "Any | None" = None,  # noqa: ARG002
-        context: "Any | None" = None,  # noqa: ARG002
-        by_alias: bool = False,  # noqa: ARG002
-        exclude_unset: bool = False,  # noqa: ARG002
-        exclude_defaults: bool = False,  # noqa: ARG002
-        exclude_none: bool = False,  # noqa: ARG002
-        round_trip: bool = False,  # noqa: ARG002
-        warnings: "bool | Literal['none', 'warn', 'error']" = True,  # noqa: ARG002
-        serialize_as_any: bool = False,  # noqa: ARG002
+        indent: "int | None" = None,
+        ensure_ascii: bool = False,
+        include: "Any | None" = None,
+        exclude: "Any | None" = None,
+        context: "Any | None" = None,
+        by_alias: "bool | None" = None,
+        exclude_unset: bool = False,
+        exclude_defaults: bool = False,
+        exclude_none: bool = False,
+        exclude_computed_fields: bool = False,
+        round_trip: bool = False,
+        warnings: "bool | Literal['none', 'warn', 'error']" = True,
+        fallback: "Callable[[Any], Any] | None" = None,
+        serialize_as_any: bool = False,
     ) -> str:
         """Placeholder implementation."""
-        return "{}"
+        import json
+
+        return json.dumps(self.model_dump(), indent=indent, ensure_ascii=ensure_ascii, default=fallback)
 
 
 class TypeAdapterStub:
-    """Placeholder implementation."""
+    """Placeholder implementation for pydantic.TypeAdapter."""
 
-    __slots__ = ("_type",)
+    __slots__ = ("_type", "core_schema", "serializer", "validator")
 
     def __init__(
-        self,
-        type: Any,  # noqa: A002
-        *,
-        config: "Any | None" = None,  # noqa: ARG002
-        _parent_depth: int = 2,  # noqa: ARG002
-        module: "str | None" = None,  # noqa: ARG002
+        self, type: Any, *, config: "Any | None" = None, _parent_depth: int = 2, module: "str | None" = None
     ) -> None:
         """Initialize."""
         self._type = type
+        self.core_schema: Any = None
+        self.serializer: Any = None
+        self.validator: Any = None
 
-    def validate_python(  # noqa: PLR0913
+    def validate_python(
         self,
         object: Any,
         /,
         *,
-        strict: "bool | None" = None,  # noqa: ARG002
-        from_attributes: "bool | None" = None,  # noqa: ARG002
-        context: "dict[str, Any] | None" = None,  # noqa: ARG002
-        experimental_allow_partial: "bool | Literal['off', 'on', 'trailing-strings']" = False,  # noqa: ARG002
+        strict: "bool | None" = None,
+        extra: "Literal['allow', 'ignore', 'forbid'] | None" = None,
+        from_attributes: "bool | None" = None,
+        context: "dict[str, Any] | None" = None,
+        experimental_allow_partial: "bool | Literal['off', 'on', 'trailing-strings']" = False,
+        by_alias: "bool | None" = None,
+        by_name: "bool | None" = None,
     ) -> Any:
         """Validate Python object."""
         return object
+
+    def validate_json(
+        self,
+        data: "str | bytes | bytearray",
+        /,
+        *,
+        strict: "bool | None" = None,
+        extra: "Literal['allow', 'ignore', 'forbid'] | None" = None,
+        context: "dict[str, Any] | None" = None,
+        experimental_allow_partial: "bool | Literal['off', 'on', 'trailing-strings']" = False,
+        by_alias: "bool | None" = None,
+        by_name: "bool | None" = None,
+    ) -> Any:
+        """Validate JSON data."""
+        import json
+
+        return json.loads(data)
+
+    def dump_python(
+        self,
+        instance: Any,
+        /,
+        *,
+        mode: "Literal['json', 'python']" = "python",
+        include: "Any | None" = None,
+        exclude: "Any | None" = None,
+        by_alias: "bool | None" = None,
+        exclude_unset: bool = False,
+        exclude_defaults: bool = False,
+        exclude_none: bool = False,
+        exclude_computed_fields: bool = False,
+        round_trip: bool = False,
+        warnings: "bool | Literal['none', 'warn', 'error']" = True,
+        fallback: "Callable[[Any], Any] | None" = None,
+        serialize_as_any: bool = False,
+        context: "dict[str, Any] | None" = None,
+    ) -> Any:
+        """Dump Python object."""
+        return instance
+
+    def dump_json(
+        self,
+        instance: Any,
+        /,
+        *,
+        indent: "int | None" = None,
+        ensure_ascii: bool = False,
+        include: "Any | None" = None,
+        exclude: "Any | None" = None,
+        by_alias: "bool | None" = None,
+        exclude_unset: bool = False,
+        exclude_defaults: bool = False,
+        exclude_none: bool = False,
+        exclude_computed_fields: bool = False,
+        round_trip: bool = False,
+        warnings: "bool | Literal['none', 'warn', 'error']" = True,
+        fallback: "Callable[[Any], Any] | None" = None,
+        serialize_as_any: bool = False,
+        context: "dict[str, Any] | None" = None,
+    ) -> bytes:
+        """Dump object to JSON bytes."""
+        import json
+
+        return json.dumps(instance, indent=indent, ensure_ascii=ensure_ascii, default=fallback).encode("utf-8")
 
 
 @dataclass
@@ -246,7 +450,12 @@ class FieldInfoStub:
     __slots__ = ("default", "default_factory", "encode_name", "name", "type")
 
     def __init__(
-        self, name: str = "", encode_name: str = "", type: Any = Any, default: Any = None, default_factory: Any = None
+        self,
+        name: str = "",
+        encode_name: str = "",
+        type: Any = Any,
+        default: Any = _NODEFAULT_STUB,
+        default_factory: Any = _NODEFAULT_STUB,
     ) -> None:
         self.name = name
         self.encode_name = encode_name or name
@@ -257,7 +466,7 @@ class FieldInfoStub:
     @property
     def required(self) -> bool:
         """Return whether the field has no default."""
-        return self.default is None and self.default_factory is None
+        return self.default is _NODEFAULT_STUB and self.default_factory is _NODEFAULT_STUB
 
 
 @dataclass_transform()
@@ -274,21 +483,21 @@ class StructStub:
             setattr(self, key, value)
 
 
-def convert_stub(  # noqa: PLR0913
+def convert_stub(
     obj: Any,
-    type: Any,  # noqa: A002,ARG001
+    type: Any,
     *,
-    strict: bool = True,  # noqa: ARG001
-    from_attributes: bool = False,  # noqa: ARG001
-    dec_hook: "Any | None" = None,  # noqa: ARG001
-    builtin_types: "Any | None" = None,  # noqa: ARG001
-    str_keys: bool = False,  # noqa: ARG001
+    strict: bool = True,
+    from_attributes: bool = False,
+    dec_hook: "Any | None" = None,
+    builtin_types: "Any | None" = None,
+    str_keys: bool = False,
 ) -> Any:
     """Placeholder implementation."""
     return obj
 
 
-def msgspec_fields_stub(type_: Any, /) -> "tuple[FieldInfoStub, ...]":  # noqa: ARG001
+def msgspec_fields_stub(type_: Any, /) -> "tuple[FieldInfoStub, ...]":
     """Placeholder implementation."""
     return ()
 
@@ -298,15 +507,6 @@ class UnsetTypeStub(enum.Enum):
 
 
 UNSET_STUB = UnsetTypeStub.UNSET
-_NODEFAULT_STUB: Final[object] = object()
-
-
-def _stdlib_cursor_encode(payload: "dict[str, Any]") -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def _stdlib_cursor_decode(raw_bytes: bytes) -> Any:
-    return json.loads(raw_bytes.decode("utf-8"))
 
 
 try:
@@ -317,10 +517,6 @@ try:
     from msgspec import UnsetType as _RealUnsetType
     from msgspec import ValidationError as _RealMsgspecValidationError
     from msgspec import convert as _real_convert
-    from msgspec import to_builtins as _real_to_builtins
-    from msgspec.json import Decoder as _RealMsgspecDecoder
-    from msgspec.json import Encoder as _RealMsgspecEncoder
-    from msgspec.structs import asdict as _real_msgspec_asdict
     from msgspec.structs import fields as _real_msgspec_fields
 
     MsgspecDecodeError: type[Exception] = _RealMsgspecDecodeError
@@ -330,21 +526,7 @@ try:
     UnsetType = _RealUnsetType
     UNSET = _REAL_UNSET
     convert = _real_convert
-    msgspec_asdict: "Callable[[Any], dict[str, Any]] | None" = _real_msgspec_asdict
-    msgspec_cursor_decode: "Callable[[bytes], Any]" = _RealMsgspecDecoder().decode
-    msgspec_cursor_encode: "Callable[[dict[str, Any]], bytes]" = _RealMsgspecEncoder(order="deterministic").encode
     msgspec_fields = _real_msgspec_fields
-    msgspec_json_decode: "Callable[[str | bytes], Any]" = _RealMsgspecDecoder().decode
-    msgspec_to_builtins: "Callable[..., Any] | None" = _real_to_builtins
-    try:
-        from msgspec.inspect import is_struct as _real_is_struct
-        from msgspec.inspect import is_struct_type as _real_is_struct_type
-
-        msgspec_is_struct: "Callable[[object], bool] | None" = _real_is_struct
-        msgspec_is_struct_type: "Callable[[object], bool] | None" = _real_is_struct_type
-    except ImportError:
-        msgspec_is_struct = None
-        msgspec_is_struct_type = None
 except ImportError:
     MsgspecDecodeError = ValueError
     MsgspecValidationError = ValueError
@@ -353,14 +535,7 @@ except ImportError:
     UnsetType = UnsetTypeStub  # type: ignore[assignment,misc]
     UNSET = UNSET_STUB  # type: ignore[assignment] # pyright: ignore[reportConstantRedefinition]
     convert = convert_stub
-    msgspec_asdict = None
-    msgspec_cursor_decode = _stdlib_cursor_decode
-    msgspec_cursor_encode = _stdlib_cursor_encode
     msgspec_fields = msgspec_fields_stub  # type: ignore[assignment]
-    msgspec_is_struct = None
-    msgspec_is_struct_type = None
-    msgspec_json_decode = json.loads
-    msgspec_to_builtins = None
 
 
 @runtime_checkable
@@ -586,6 +761,53 @@ class NumpyArrayStub(Protocol):
         ...
 
 
+def __getattr__(name: str) -> Any:
+    """Resolve optional dependency flags, codecs, and symbols lazily on first access."""
+    if name in _LAZY_DEPENDENCY_FLAGS:
+        flag = dependency_flag(_LAZY_DEPENDENCY_FLAGS[name])
+        globals()[name] = flag
+        return flag
+
+    if name in {"msgspec_json_decode", "msgspec_cursor_decode"}:
+        try:
+            from msgspec.json import Decoder
+
+            decode_fn: Any = Decoder().decode
+            globals()["msgspec_json_decode"] = decode_fn
+            globals()["msgspec_cursor_decode"] = decode_fn
+        except ImportError:
+            import json
+
+            globals()["msgspec_json_decode"] = json.loads
+            globals()["msgspec_cursor_decode"] = _stdlib_cursor_decode
+        return globals()[name]
+
+    if name == "msgspec_cursor_encode":
+        try:
+            from msgspec.json import Encoder
+
+            encode_fn: Any = Encoder(order="deterministic").encode
+        except ImportError:
+            encode_fn = _stdlib_cursor_encode
+        globals()["msgspec_cursor_encode"] = encode_fn
+        return encode_fn
+
+    try:
+        module_name, attr_name, fallback = _LAZY_EXPORTS[name]
+    except KeyError:
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg) from None
+
+    resolved = resolve_optional_attr(module_name, attr_name, fallback)
+    globals()[name] = resolved
+    return resolved
+
+
+def __dir__() -> "list[str]":
+    """Expose the public surface for autocomplete and ``dir()``."""
+    return sorted(set(globals()) | set(__all__))
+
+
 class _SpanShim:
     __slots__ = ()
 
@@ -641,6 +863,9 @@ _TracerShim.__qualname__ = "Tracer"
 
 class _TraceModule:
     __slots__ = ()
+    TracerProvider = type(None)
+    StatusCode = type(None)
+    Status = type(None)
 
     def get_tracer(
         self,
@@ -653,10 +878,6 @@ class _TraceModule:
 
     def get_tracer_provider(self) -> Any:  # pragma: no cover
         return None
-
-    TracerProvider = type(None)
-    StatusCode = type(None)
-    Status = type(None)
 
 
 class _Metric:
@@ -721,34 +942,32 @@ _HistogramShim.__name__ = "Histogram"
 _HistogramShim.__qualname__ = "Histogram"
 
 
-ATTRS_INSTALLED = dependency_flag("attrs")
-CATTRS_INSTALLED = dependency_flag("cattrs")
-CLOUD_SQL_CONNECTOR_INSTALLED = dependency_flag("google.cloud.sql.connector")
-FSSPEC_INSTALLED = dependency_flag("fsspec")
-IBM_DB_INSTALLED = dependency_flag("ibm_db")
-LITESTAR_INSTALLED = dependency_flag("litestar")
-MSGSPEC_INSTALLED = dependency_flag("msgspec")
-NUMPY_INSTALLED = dependency_flag("numpy")
-OBSTORE_INSTALLED = dependency_flag("obstore")
-OPENTELEMETRY_INSTALLED = dependency_flag("opentelemetry")
-ORJSON_INSTALLED = dependency_flag("orjson")
-PANDAS_INSTALLED = dependency_flag("pandas")
-PG8000_INSTALLED = dependency_flag("pg8000")
-PGVECTOR_INSTALLED = dependency_flag("pgvector")
-POLARS_INSTALLED = dependency_flag("polars")
-PROMETHEUS_INSTALLED = dependency_flag("prometheus_client")
-PYARROW_INSTALLED = dependency_flag("pyarrow")
-PYDANTIC_INSTALLED = dependency_flag("pydantic")
-PYDRDA_INSTALLED = dependency_flag("drda")
-ALLOYDB_CONNECTOR_INSTALLED = dependency_flag("google.cloud.alloydb.connector")
-NANOID_INSTALLED = dependency_flag("fastnanoid")
-UUID_UTILS_INSTALLED = dependency_flag("uuid_utils")
+def _stdlib_cursor_encode(payload: "dict[str, Any]") -> bytes:
+    """Encode cursor payload deterministically using stdlib JSON with raw UTF-8 output."""
+    import json
+
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def _stdlib_cursor_decode(raw_bytes: bytes) -> Any:
+    """Decode UTF-8 JSON cursor bytes using stdlib JSON."""
+    import json
+
+    return json.loads(raw_bytes.decode("utf-8"))
+
+
+def _attrs_define_identity(cls: Any) -> Any:
+    return cls
+
 
 cattrs_structure_stub.__name__ = "cattrs_structure"
 cattrs_structure_stub.__qualname__ = "cattrs_structure"
 cattrs_unstructure_stub.__name__ = "cattrs_unstructure"
 cattrs_unstructure_stub.__qualname__ = "cattrs_unstructure"
-_LAZY_EXPORTS: "dict[str, tuple[str, str | None, Any]]" = {
+
+_LAZY_EXPORTS: "Final[dict[str, tuple[str, str | None, Any]]]" = {
     "ArrowException": ("pyarrow", "ArrowException", ArrowExceptionStubError),
     "ArrowRecordBatch": ("pyarrow", "RecordBatch", ArrowRecordBatchResult),
     "ArrowRecordBatchReader": ("pyarrow", "RecordBatchReader", ArrowRecordBatchReaderProtocol),
@@ -776,29 +995,9 @@ _LAZY_EXPORTS: "dict[str, tuple[str, str | None, Any]]" = {
     "attrs_has": ("attrs", "has", attrs_has_stub),
     "cattrs_structure": ("cattrs", "structure", cattrs_structure_stub),
     "cattrs_unstructure": ("cattrs", "unstructure", cattrs_unstructure_stub),
+    "msgspec_asdict": ("msgspec.structs", "asdict", None),
+    "msgspec_is_struct": ("msgspec.inspect", "is_struct", None),
+    "msgspec_is_struct_type": ("msgspec.inspect", "is_struct_type", None),
+    "msgspec_to_builtins": ("msgspec", "to_builtins", None),
     "trace": ("opentelemetry.trace", None, _TraceModule()),
 }
-
-
-def __getattr__(name: str) -> Any:
-    """Resolve optional dependency symbols lazily on first access."""
-
-    try:
-        module_name, attr_name, fallback = _LAZY_EXPORTS[name]
-    except KeyError:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg) from None
-
-    resolved = resolve_optional_attr(module_name, attr_name, fallback)
-    globals()[name] = resolved
-    return resolved
-
-
-def __dir__() -> "list[str]":
-    """Expose the public surface for autocomplete and ``dir()``."""
-
-    return sorted(set(globals()) | set(__all__))
-
-
-def _attrs_define_identity(cls: Any) -> Any:
-    return cls

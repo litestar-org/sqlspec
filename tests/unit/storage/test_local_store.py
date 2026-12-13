@@ -2,6 +2,8 @@
 # pyright: reportPrivateImportUsage = false, reportPrivateUsage = false
 """Unit tests for LocalStore backend."""
 
+import os
+import shutil
 from pathlib import Path
 from typing import Any, cast
 
@@ -1017,3 +1019,160 @@ def test_delete_file_unchanged(tmp_path: Path) -> None:
     store.delete_sync("keep.txt")
 
     assert not (tmp_path / "keep.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "payload"),
+    [
+        ("single.bin", b"single-segment-payload"),
+        ("empty.bin", b""),
+        ("nested/level1/level2/file.bin", b"nested-payload"),
+        (Path("path_obj.bin"), b"path-object-payload"),
+    ],
+    ids=["single-segment", "empty", "nested-dir", "path-obj"],
+)
+def test_local_store_fast_and_nested_read_write_round_trip(tmp_path: Path, key: str | Path, payload: bytes) -> None:
+    """Single-segment POSIX fast path, nested writes, and Path inputs round-trip identically."""
+    store = LocalStore(str(tmp_path))
+
+    store.write_bytes_sync(key, payload)
+    assert store.read_bytes_sync(key) == payload
+
+    updated = payload + b"-v2"
+    store.write_bytes_sync(key, updated, overwrite=True)
+    assert store.read_bytes_sync(key) == updated
+
+
+@pytest.mark.parametrize(
+    "key", ["exclusive_single.bin", "nested/dir/exclusive_nested.bin"], ids=["single-segment", "nested-dir"]
+)
+def test_local_store_overwrite_false_raises_file_exists(tmp_path: Path, key: str) -> None:
+    """Exclusive writes fail with FileExistsInStorageError on both fast and resolved paths."""
+    store = LocalStore(str(tmp_path))
+
+    store.write_bytes_sync(key, b"initial", overwrite=False)
+    with pytest.raises(FileExistsInStorageError):
+        store.write_bytes_sync(key, b"conflict", overwrite=False)
+
+    assert store.read_bytes_sync(key) == b"initial"
+
+
+@pytest.mark.parametrize("operation", ["read", "write_overwrite", "write_create_in_readonly_dir"])
+def test_local_store_permission_errors_raise_storage_operation_failed(tmp_path: Path, operation: str) -> None:
+    """Permission failures on fast-path reads and writes normalize to StorageOperationFailedError."""
+    if os.name != "posix" or os.geteuid() == 0:
+        pytest.skip("POSIX non-root permission enforcement required")
+
+    store = LocalStore(str(tmp_path))
+
+    if operation == "read":
+        target = tmp_path / "unreadable.bin"
+        target.write_bytes(b"secret")
+        target.chmod(0o000)
+        try:
+            with pytest.raises(StorageOperationFailedError):
+                store.read_bytes_sync("unreadable.bin")
+        finally:
+            target.chmod(0o600)
+    elif operation == "write_overwrite":
+        target = tmp_path / "readonly.bin"
+        target.write_bytes(b"locked")
+        target.chmod(0o444)
+        try:
+            with pytest.raises(StorageOperationFailedError):
+                store.write_bytes_sync("readonly.bin", b"attempt", overwrite=True)
+        finally:
+            target.chmod(0o600)
+    else:
+        readonly_root = tmp_path / "ro_root"
+        readonly_root.mkdir()
+        ro_store = LocalStore(str(readonly_root))
+        readonly_root.chmod(0o555)
+        try:
+            with pytest.raises(StorageOperationFailedError):
+                ro_store.write_bytes_sync("blocked.bin", b"attempt", overwrite=True)
+        finally:
+            readonly_root.chmod(0o700)
+
+
+def test_local_store_read_directory_raises_storage_operation_failed(tmp_path: Path) -> None:
+    """Reading a single-segment directory falls back on EISDIR and raises StorageOperationFailedError."""
+    store = LocalStore(str(tmp_path))
+    (tmp_path / "subdir").mkdir()
+
+    with pytest.raises(StorageOperationFailedError):
+        store.read_bytes_sync("subdir")
+
+
+@pytest.mark.parametrize("as_str", [False, True], ids=["path", "str"])
+def test_local_store_base_path_reassignment_syncs_base_path_str(tmp_path: Path, as_str: bool) -> None:
+    """Reassigning store.base_path keeps _base_path and _base_path_str synchronized for fast-path I/O."""
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    root_b.mkdir()
+
+    store = LocalStore(str(root_a))
+    store.write_bytes_sync("item.bin", b"from-a")
+    assert store._base_path_str == str(root_a.resolve())
+
+    store.base_path = str(root_b) if as_str else root_b  # type: ignore[assignment]
+    assert store.base_path == root_b.resolve()
+    assert store._base_path_str == str(root_b.resolve())
+
+    store.write_bytes_sync("item.bin", b"from-b")
+    assert store.read_bytes_sync("item.bin") == b"from-b"
+    assert (root_a / "item.bin").read_bytes() == b"from-a"
+    assert (root_b / "item.bin").read_bytes() == b"from-b"
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["overwrite-true", "overwrite-false"])
+def test_local_store_missing_root_auto_created_on_write(tmp_path: Path, overwrite: bool) -> None:
+    """Writing to a missing root auto-creates base_path on ENOENT retry."""
+    root = tmp_path / "vanished_root"
+    store = LocalStore(str(root))
+    shutil.rmtree(root)
+    assert not root.exists()
+
+    store.write_bytes_sync("recreated.bin", b"recovered", overwrite=overwrite)
+    assert root.is_dir()
+    assert store.read_bytes_sync("recreated.bin") == b"recovered"
+
+
+def test_local_store_reassigned_nonexistent_root_auto_created(tmp_path: Path) -> None:
+    """Reassigning base_path to a not-yet-created directory auto-creates it on first write."""
+    store = LocalStore(str(tmp_path / "initial"))
+    deferred_root = tmp_path / "deferred" / "nested_root"
+    store.base_path = deferred_root
+
+    store.write_bytes_sync("file.bin", b"lazy-root")
+    assert store.read_bytes_sync("file.bin") == b"lazy-root"
+    assert (deferred_root / "file.bin").read_bytes() == b"lazy-root"
+
+
+def test_local_store_in_root_symlink_read_and_write_semantics(tmp_path: Path) -> None:
+    """In-root symlinks remain readable/overwritable while overwrite=False raises FileExistsInStorageError."""
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "real.txt"
+    target.write_bytes(b"original")
+    in_link = root / "alias.txt"
+    in_link.symlink_to(target)
+
+    dangling_link = root / "dangling.txt"
+    dangling_link.symlink_to(root / "not_yet.txt")
+
+    store = LocalStore(str(root))
+
+    assert store.read_bytes_sync("alias.txt") == b"original"
+
+    with pytest.raises(FileExistsInStorageError):
+        store.write_bytes_sync("alias.txt", b"blocked", overwrite=False)
+    assert target.read_bytes() == b"original"
+
+    with pytest.raises(FileExistsInStorageError):
+        store.write_bytes_sync("dangling.txt", b"blocked", overwrite=False)
+    assert not (root / "not_yet.txt").exists()
+
+    store.write_bytes_sync("alias.txt", b"updated", overwrite=True)
+    assert target.read_bytes() == b"updated"
+    assert store.read_bytes_sync("alias.txt") == b"updated"

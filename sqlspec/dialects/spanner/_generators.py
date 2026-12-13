@@ -8,24 +8,34 @@ same AST renders to either dialect grammar:
 - PostgreSQL: ``) INTERLEAVE IN [PARENT] t [ON DELETE ...] TTL INTERVAL
   'n days' ON col`` (no commas, TTL replaces ROW DELETION POLICY).
 
-Extension happens through ``TRANSFORMS`` entries on the base generators:
-sqlglot invokes those with explicit ``(generator, expression)`` arguments, so
-the callables stay compilable. Subclassing or monkeypatching generator methods
-is not an option because sqlglot[c] generator classes reject interpreted
-subclasses and mypyc-compiled functions do not bind as methods.
+Extension happens through per-instance ``_dispatch`` overlays built by
+``spanner_dispatch`` and ``spangres_dispatch``: sqlglot invokes dispatch
+handlers with explicit ``(generator, expression)`` arguments, so the callables
+stay mypyc-compilable without mutating ``BigQueryGenerator.TRANSFORMS`` or
+``PostgresGenerator.TRANSFORMS`` or subclassing ``sqlglot[c]`` generators.
 """
 
 import re
+from collections.abc import Callable
 from typing import Any, Final, cast
 
 from sqlglot import exp
 from sqlglot.generators.bigquery import BigQueryGenerator
 from sqlglot.generators.postgres import PostgresGenerator
 
-from sqlspec.builder._generation import invalidate_generator_dispatch
 from sqlspec.dialects.spanner._expressions import CosineDistance, DotProduct, EuclideanDistance, Search
 
-__all__ = ("SpangresGenerator", "SpannerGenerator")
+__all__ = (
+    "SPANGRES_TRANSFORMS",
+    "SPANNER_TRANSFORMS",
+    "SpangresGenerator",
+    "SpannerGenerator",
+    "spangres_dispatch",
+    "spanner_dispatch",
+)
+
+SpannerGenerator = BigQueryGenerator
+SpangresGenerator = PostgresGenerator
 
 _TTL_MIN_COMPONENTS = 2
 _APPROX_COSINE_MIN_ARGS = 2
@@ -44,9 +54,56 @@ _SPANNER_UNSIZED_COLUMN_TYPES: Final[dict[exp.DType, str]] = {
 }
 
 _original_bq_property_sql = BigQueryGenerator.property_sql
-_original_bq_properties_sql = BigQueryGenerator.properties_sql
 _original_pg_property_sql = PostgresGenerator.property_sql
 _original_pg_properties_sql = PostgresGenerator.properties_sql
+
+_original_bq_create_transform = BigQueryGenerator.TRANSFORMS.get(exp.Create)
+_original_bq_index_transform = BigQueryGenerator.TRANSFORMS.get(exp.Index)
+_original_bq_alter_transform = BigQueryGenerator.TRANSFORMS.get(exp.Alter)
+_original_bq_drop_transform = BigQueryGenerator.TRANSFORMS.get(exp.Drop)
+_original_bq_datatype_transform = BigQueryGenerator.TRANSFORMS.get(exp.DataType)
+_original_bq_select_transform = BigQueryGenerator.TRANSFORMS.get(exp.Select)
+_original_bq_table_transform = BigQueryGenerator.TRANSFORMS.get(exp.Table)
+_original_bq_join_transform = BigQueryGenerator.TRANSFORMS.get(exp.Join)
+_original_bq_anonymous_transform = BigQueryGenerator.TRANSFORMS.get(exp.Anonymous)
+
+_original_pg_create_transform = PostgresGenerator.TRANSFORMS.get(exp.Create)
+_original_pg_index_transform = PostgresGenerator.TRANSFORMS.get(exp.Index)
+_original_pg_alter_transform = PostgresGenerator.TRANSFORMS.get(exp.Alter)
+_original_pg_drop_transform = PostgresGenerator.TRANSFORMS.get(exp.Drop)
+_original_pg_select_transform = PostgresGenerator.TRANSFORMS.get(exp.Select)
+_original_pg_table_transform = PostgresGenerator.TRANSFORMS.get(exp.Table)
+_original_pg_join_transform = PostgresGenerator.TRANSFORMS.get(exp.Join)
+_original_pg_anonymous_transform = PostgresGenerator.TRANSFORMS.get(exp.Anonymous)
+
+_spanner_overlay_cache: (
+    tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None
+) = None
+_spangres_overlay_cache: (
+    tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None
+) = None
+
+
+def spanner_dispatch(base: dict[type[exp.Expr], Callable[..., str]]) -> dict[type[exp.Expr], Callable[..., str]]:
+    """Return the Spanner GoogleSQL dispatch table layered over a BigQuery generator dispatch table."""
+    global _spanner_overlay_cache
+    cache = _spanner_overlay_cache
+    if cache is not None and cache[0] is base:
+        return cache[1]
+    overlay = {**base, **SPANNER_TRANSFORMS}
+    _spanner_overlay_cache = (base, overlay)
+    return overlay
+
+
+def spangres_dispatch(base: dict[type[exp.Expr], Callable[..., str]]) -> dict[type[exp.Expr], Callable[..., str]]:
+    """Return the Spangres dispatch table layered over a Postgres generator dispatch table."""
+    global _spangres_overlay_cache
+    cache = _spangres_overlay_cache
+    if cache is not None and cache[0] is base:
+        return cache[1]
+    overlay = {**base, **SPANGRES_TRANSFORMS}
+    _spangres_overlay_cache = (base, overlay)
+    return overlay
 
 
 def _normalize_interval_expression(expression: exp.Expr) -> exp.Expr:
@@ -239,55 +296,6 @@ def _spangres_properties_sql(self: Any, expression: exp.Properties) -> str:
     return " ".join(parts)
 
 
-_original_bq_property_transform = BigQueryGenerator.TRANSFORMS.get(exp.Property)
-_original_bq_properties_transform = BigQueryGenerator.TRANSFORMS.get(exp.Properties)
-_original_bq_create_transform = BigQueryGenerator.TRANSFORMS.get(exp.Create)
-_original_bq_index_transform = BigQueryGenerator.TRANSFORMS.get(exp.Index)
-_original_bq_alter_transform = BigQueryGenerator.TRANSFORMS.get(exp.Alter)
-_original_bq_drop_transform = BigQueryGenerator.TRANSFORMS.get(exp.Drop)
-_original_bq_computed_column_transform = BigQueryGenerator.TRANSFORMS.get(exp.ComputedColumnConstraint)
-_original_bq_datatype_transform = BigQueryGenerator.TRANSFORMS.get(exp.DataType)
-_original_bq_default_transform = BigQueryGenerator.TRANSFORMS.get(exp.DefaultColumnConstraint)
-_original_bq_hint_transform = BigQueryGenerator.TRANSFORMS.get(exp.Hint)
-_original_bq_returning_transform = BigQueryGenerator.TRANSFORMS.get(exp.Returning)
-_original_bq_select_transform = BigQueryGenerator.TRANSFORMS.get(exp.Select)
-_original_bq_table_transform = BigQueryGenerator.TRANSFORMS.get(exp.Table)
-_original_bq_join_transform = BigQueryGenerator.TRANSFORMS.get(exp.Join)
-_original_bq_anonymous_transform = BigQueryGenerator.TRANSFORMS.get(exp.Anonymous)
-
-_original_pg_property_transform = PostgresGenerator.TRANSFORMS.get(exp.Property)
-_original_pg_properties_transform = PostgresGenerator.TRANSFORMS.get(exp.Properties)
-_original_pg_create_transform = PostgresGenerator.TRANSFORMS.get(exp.Create)
-_original_pg_index_transform = PostgresGenerator.TRANSFORMS.get(exp.Index)
-_original_pg_alter_transform = PostgresGenerator.TRANSFORMS.get(exp.Alter)
-_original_pg_drop_transform = PostgresGenerator.TRANSFORMS.get(exp.Drop)
-_original_pg_hint_transform = PostgresGenerator.TRANSFORMS.get(exp.Hint)
-_original_pg_select_transform = PostgresGenerator.TRANSFORMS.get(exp.Select)
-_original_pg_table_transform = PostgresGenerator.TRANSFORMS.get(exp.Table)
-_original_pg_join_transform = PostgresGenerator.TRANSFORMS.get(exp.Join)
-_original_pg_anonymous_transform = PostgresGenerator.TRANSFORMS.get(exp.Anonymous)
-
-
-def _bq_property_transform(self: Any, expression: exp.Property) -> str:
-    """Transform properties for Spanner or delegate to original BigQuery transform."""
-    dialect_name = _get_dialect_name(self)
-    if dialect_name == "Spanner":
-        return _spanner_property_sql(self, expression)
-    if _original_bq_property_transform is not None:
-        return str(_original_bq_property_transform(self, expression))
-    return str(_original_bq_property_sql(self, expression))
-
-
-def _bq_properties_transform(self: Any, expression: exp.Properties) -> str:
-    """Transform property collections for Spanner or delegate to original BigQuery transform."""
-    dialect_name = _get_dialect_name(self)
-    if dialect_name == "Spanner":
-        return _spanner_properties_sql(self, expression)
-    if _original_bq_properties_transform is not None:
-        return str(_original_bq_properties_transform(self, expression))
-    return str(_original_bq_properties_sql(self, expression))
-
-
 def _render_approx_cosine_distance(generator: Any, expression: exp.Expr) -> str:
     """Render APPROX_COSINE_DISTANCE function with optional neighbor count options."""
     exprs = getattr(expression, "expressions", None)
@@ -360,7 +368,7 @@ def _spanner_index_sql(generator: Any, expression: exp.Index) -> str:
         if options:
             parts.append(f"OPTIONS ({_render_options_sql(generator, options)})")
         return " ".join(parts)
-    orig = _original_pg_index_transform if _get_dialect_name(generator) == "Spangres" else _original_bq_index_transform
+    orig = _original_pg_index_transform if isinstance(generator, PostgresGenerator) else _original_bq_index_transform
     if orig is not None:
         return str(orig(generator, expression))
     return str(generator.index_sql(expression))
@@ -433,7 +441,7 @@ def _spanner_ddl_create_sql(generator: Any, expression: exp.Create) -> "str | No
     return None
 
 
-def _spanner_create_transform(generator: Any, expression: exp.Create) -> str:
+def _spanner_create_sql(generator: Any, expression: exp.Create) -> str:
     """Transform CREATE statements for Spanner including TABLE, SEQUENCE, CHANGE STREAM, and PROPERTY GRAPH."""
     ddl_sql = _spanner_ddl_create_sql(generator, expression)
     if ddl_sql is not None:
@@ -453,22 +461,11 @@ def _spanner_create_transform(generator: Any, expression: exp.Create) -> str:
     return str(generator.create_sql(target))
 
 
-def _bq_create_transform(self: Any, expression: exp.Create) -> str:
-    """Transform CREATE statements for Spanner or delegate to original BigQuery transform."""
-    dialect_name = _get_dialect_name(self)
-    if dialect_name == "Spanner":
-        return _spanner_create_transform(self, expression)
-    if _original_bq_create_transform is not None:
-        return str(_original_bq_create_transform(self, expression))
-    return str(self.create_sql(expression))
-
-
-def _pg_create_transform(self: Any, expression: exp.Create) -> str:
-    """Transform CREATE statements for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(self) == "Spangres":
-        ddl_sql = _spanner_ddl_create_sql(self, expression)
-        if ddl_sql is not None:
-            return ddl_sql
+def _spangres_create_sql(self: Any, expression: exp.Create) -> str:
+    """Transform CREATE statements for Spangres including PROPERTY GRAPH, SEQUENCE, and CHANGE STREAM."""
+    ddl_sql = _spanner_ddl_create_sql(self, expression)
+    if ddl_sql is not None:
+        return ddl_sql
     if _original_pg_create_transform is not None:
         return str(_original_pg_create_transform(self, expression))
     return str(self.create_sql(expression))
@@ -483,7 +480,7 @@ def _spanner_alter_sql(generator: Any, expression: exp.Alter) -> str:
         if options:
             return f"ALTER {kind} {name} SET OPTIONS ({_render_options_sql(generator, options)})"
         return f"ALTER {kind} {name}"
-    orig = _original_pg_alter_transform if _get_dialect_name(generator) == "Spangres" else _original_bq_alter_transform
+    orig = _original_pg_alter_transform if isinstance(generator, PostgresGenerator) else _original_bq_alter_transform
     if orig is not None:
         return str(orig(generator, expression))
     return str(generator.alter_sql(expression))
@@ -496,7 +493,7 @@ def _spanner_drop_sql(generator: Any, expression: exp.Drop) -> str:
         exists_sql = " IF EXISTS" if expression.args.get("exists") else ""
         name = generator.sql(expression, "this")
         return f"DROP {kind}{exists_sql} {name}"
-    orig = _original_pg_drop_transform if _get_dialect_name(generator) == "Spangres" else _original_bq_drop_transform
+    orig = _original_pg_drop_transform if isinstance(generator, PostgresGenerator) else _original_bq_drop_transform
     if orig is not None:
         return str(orig(generator, expression))
     return str(generator.drop_sql(expression))
@@ -564,199 +561,74 @@ def _render_table_with_hints(generator: Any, expression: exp.Table, original_tra
     return str(default_fn(generator, expression))
 
 
-def _bq_index_transform(generator: Any, expression: exp.Index) -> str:
-    """Transform INDEX statements for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        return _spanner_index_sql(generator, expression)
-    if _original_bq_index_transform is not None:
-        return str(_original_bq_index_transform(generator, expression))
-    return str(generator.index_sql(expression))
+def _spanner_computed_column_sql(generator: Any, expression: exp.ComputedColumnConstraint) -> str:
+    """Render Spanner generated and computed column constraints."""
+    this_sql = generator.sql(expression, "this")
+    if expression.args.get("hidden"):
+        if expression.args.get("persisted"):
+            return f"AS {this_sql} STORED HIDDEN"
+        return f"AS {this_sql} HIDDEN"
+    return f"AS {this_sql} STORED"
 
 
-def _bq_alter_transform(generator: Any, expression: exp.Alter) -> str:
-    """Transform ALTER statements for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        return _spanner_alter_sql(generator, expression)
-    if _original_bq_alter_transform is not None:
-        return str(_original_bq_alter_transform(generator, expression))
-    return str(generator.alter_sql(expression))
-
-
-def _bq_drop_transform(generator: Any, expression: exp.Drop) -> str:
-    """Transform DROP statements for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        return _spanner_drop_sql(generator, expression)
-    if _original_bq_drop_transform is not None:
-        return str(_original_bq_drop_transform(generator, expression))
-    return str(generator.drop_sql(expression))
-
-
-def _pg_index_transform(generator: Any, expression: exp.Index) -> str:
-    """Transform INDEX statements for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(generator) == "Spangres":
-        return _spanner_index_sql(generator, expression)
-    if _original_pg_index_transform is not None:
-        return str(_original_pg_index_transform(generator, expression))
-    return str(generator.index_sql(expression))
-
-
-def _pg_alter_transform(generator: Any, expression: exp.Alter) -> str:
-    """Transform ALTER statements for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(generator) == "Spangres":
-        return _spanner_alter_sql(generator, expression)
-    if _original_pg_alter_transform is not None:
-        return str(_original_pg_alter_transform(generator, expression))
-    return str(generator.alter_sql(expression))
-
-
-def _pg_drop_transform(generator: Any, expression: exp.Drop) -> str:
-    """Transform DROP statements for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(generator) == "Spangres":
-        return _spanner_drop_sql(generator, expression)
-    if _original_pg_drop_transform is not None:
-        return str(_original_pg_drop_transform(generator, expression))
-    return str(generator.drop_sql(expression))
-
-
-def _bq_computed_column_transform(generator: Any, expression: exp.ComputedColumnConstraint) -> str:
-    """Transform COMPUTED COLUMN statements for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        this_sql = generator.sql(expression, "this")
-        if expression.args.get("hidden"):
-            if expression.args.get("persisted"):
-                return f"AS {this_sql} STORED HIDDEN"
-            return f"AS {this_sql} HIDDEN"
-        return f"AS {this_sql} STORED"
-    if _original_bq_computed_column_transform is not None:
-        return str(_original_bq_computed_column_transform(generator, expression))
-    return str(generator.computedcolumnconstraint_sql(expression))
-
-
-def _bq_datatype_transform(generator: Any, expression: exp.DataType) -> str:
-    """Transform data types for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        type_value = expression.this
-        if type_value == exp.DataType.Type.FLOAT:
-            return "FLOAT32"
-        if type_value == exp.DataType.Type.DOUBLE:
-            return "FLOAT64"
-        if type_value == exp.DataType.Type.USERDEFINED and expression.args.get("kind") == "TOKENLIST":
-            return "TOKENLIST"
-        unsized = _SPANNER_UNSIZED_COLUMN_TYPES.get(type_value)
-        if (
-            unsized is not None
-            and not expression.expressions
-            and isinstance(expression.find_ancestor(exp.ColumnDef, exp.Cast), exp.ColumnDef)
-        ):
-            return unsized
+def _spanner_datatype_sql(generator: Any, expression: exp.DataType) -> str:
+    """Render Spanner data types with FLOAT32/FLOAT64, TOKENLIST, and unsized column mappings."""
+    type_value = expression.this
+    if type_value == exp.DataType.Type.FLOAT:
+        return "FLOAT32"
+    if type_value == exp.DataType.Type.DOUBLE:
+        return "FLOAT64"
+    if type_value == exp.DataType.Type.USERDEFINED and expression.args.get("kind") == "TOKENLIST":
+        return "TOKENLIST"
+    unsized = _SPANNER_UNSIZED_COLUMN_TYPES.get(type_value)
+    if (
+        unsized is not None
+        and not expression.expressions
+        and isinstance(expression.find_ancestor(exp.ColumnDef, exp.Cast), exp.ColumnDef)
+    ):
+        return unsized
     if _original_bq_datatype_transform is not None:
         return str(_original_bq_datatype_transform(generator, expression))
     return str(BigQueryGenerator.datatype_sql(generator, expression))
 
 
-def _bq_default_transform(generator: Any, expression: exp.DefaultColumnConstraint) -> str:
+def _spanner_default_sql(generator: Any, expression: exp.DefaultColumnConstraint) -> str:
     """Render Spanner column defaults as the parenthesized expression Spanner requires."""
-    if _get_dialect_name(generator) == "Spanner":
-        default = expression.this
-        if isinstance(default, exp.Paren):
-            return f"DEFAULT {generator.sql(default)}"
-        return f"DEFAULT ({generator.sql(default)})"
-    if _original_bq_default_transform is not None:
-        return str(_original_bq_default_transform(generator, expression))
-    return str(generator.defaultcolumnconstraint_sql(expression))
+    default = expression.this
+    if isinstance(default, exp.Paren):
+        return f"DEFAULT {generator.sql(default)}"
+    return f"DEFAULT ({generator.sql(default)})"
 
 
-def _bq_returning_transform(generator: Any, expression: exp.Returning) -> str:
+def _spanner_returning_sql(generator: Any, expression: exp.Returning) -> str:
     """Render ``RETURNING`` as Spanner ``THEN RETURN [WITH ACTION [AS alias]]``."""
-    if _get_dialect_name(generator) == "Spanner":
-        clause = " THEN RETURN"
-        action = expression.args.get("with_action")
-        if action is not None:
-            clause += " WITH ACTION"
-            if isinstance(action, exp.Identifier):
-                clause += f" AS {generator.sql(action)}"
-        return f"{clause} {generator.expressions(expression, flat=True)}"
-    if _original_bq_returning_transform is not None:
-        return str(_original_bq_returning_transform(generator, expression))
-    return str(generator.returning_sql(expression))
+    clause = " THEN RETURN"
+    action = expression.args.get("with_action")
+    if action is not None:
+        clause += " WITH ACTION"
+        if isinstance(action, exp.Identifier):
+            clause += f" AS {generator.sql(action)}"
+    return f"{clause} {generator.expressions(expression, flat=True)}"
 
 
-def _bq_hint_transform(generator: Any, expression: exp.Hint) -> str:
-    """Transform hints for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        return f"@{{{_render_hint_body(generator, expression)}}}"
-    if _original_bq_hint_transform is not None:
-        return str(_original_bq_hint_transform(generator, expression))
-    return str(generator.hint_sql(expression))
+def _spanner_hint_sql(generator: Any, expression: exp.Hint) -> str:
+    """Render Spanner GoogleSQL hints as ``@{...}``."""
+    return f"@{{{_render_hint_body(generator, expression)}}}"
 
 
-def _bq_select_transform(generator: Any, expression: exp.Select) -> str:
-    """Transform SELECT statements for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        return _spanner_select_sql(generator, expression)
-    if _original_bq_select_transform is not None:
-        return str(_original_bq_select_transform(generator, expression))
-    return str(BigQueryGenerator.select_sql(generator, expression))
+def _spangres_hint_sql(generator: Any, expression: exp.Hint) -> str:
+    """Render Spangres hints as ``/*@ ... */``."""
+    return f"/*@ {_render_hint_body(generator, expression)} */"
 
 
-def _bq_table_transform(generator: Any, expression: exp.Table) -> str:
-    """Transform table references for Spanner or delegate to original BigQuery transform."""
-    if _get_dialect_name(generator) == "Spanner":
-        return _render_table_with_hints(
-            generator, expression, _original_bq_table_transform, BigQueryGenerator.table_sql
-        )
-    if _original_bq_table_transform is not None:
-        return str(_original_bq_table_transform(generator, expression))
-    return str(BigQueryGenerator.table_sql(generator, expression))
+def _spanner_table_sql(generator: Any, expression: exp.Table) -> str:
+    """Render table references for Spanner with attached hints."""
+    return _render_table_with_hints(generator, expression, _original_bq_table_transform, BigQueryGenerator.table_sql)
 
 
-def _pg_property_transform(self: Any, expression: exp.Property) -> str:
-    """Transform properties for Spangres or delegate to original Postgres transform."""
-    dialect_name = _get_dialect_name(self)
-    if dialect_name == "Spangres":
-        return _spangres_property_sql(self, expression)
-    if _original_pg_property_transform is not None:
-        return str(_original_pg_property_transform(self, expression))
-    return str(_original_pg_property_sql(self, expression))
-
-
-def _pg_properties_transform(self: Any, expression: exp.Properties) -> str:
-    """Transform property collections for Spangres or delegate to original Postgres transform."""
-    dialect_name = _get_dialect_name(self)
-    if dialect_name == "Spangres":
-        return _spangres_properties_sql(self, expression)
-    if _original_pg_properties_transform is not None:
-        return str(_original_pg_properties_transform(self, expression))
-    return str(_original_pg_properties_sql(self, expression))
-
-
-def _pg_hint_transform(generator: Any, expression: exp.Hint) -> str:
-    """Transform hints for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(generator) == "Spangres":
-        return f"/*@ {_render_hint_body(generator, expression)} */"
-    if _original_pg_hint_transform is not None:
-        return str(_original_pg_hint_transform(generator, expression))
-    return str(generator.hint_sql(expression))
-
-
-def _pg_select_transform(generator: Any, expression: exp.Select) -> str:
-    """Transform SELECT statements for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(generator) == "Spangres":
-        return _spangres_select_sql(generator, expression)
-    if _original_pg_select_transform is not None:
-        return str(_original_pg_select_transform(generator, expression))
-    return str(PostgresGenerator.select_sql(generator, expression))
-
-
-def _pg_table_transform(generator: Any, expression: exp.Table) -> str:
-    """Transform table references for Spangres or delegate to original Postgres transform."""
-    if _get_dialect_name(generator) == "Spangres":
-        return _render_table_with_hints(
-            generator, expression, _original_pg_table_transform, PostgresGenerator.table_sql
-        )
-    if _original_pg_table_transform is not None:
-        return str(_original_pg_table_transform(generator, expression))
-    return str(PostgresGenerator.table_sql(generator, expression))
+def _spangres_table_sql(generator: Any, expression: exp.Table) -> str:
+    """Render table references for Spangres with attached hints."""
+    return _render_table_with_hints(generator, expression, _original_pg_table_transform, PostgresGenerator.table_sql)
 
 
 def _render_spanner_custom_anonymous(generator: Any, expression: exp.Anonymous) -> "str | None":
@@ -778,23 +650,21 @@ def _render_spanner_custom_anonymous(generator: Any, expression: exp.Anonymous) 
     return None
 
 
-def _spanner_anonymous_transform(generator: Any, expression: exp.Anonymous) -> str:
+def _spanner_anonymous_sql(generator: Any, expression: exp.Anonymous) -> str:
     """Transform Anonymous function calls for Spanner."""
-    if _get_dialect_name(generator) == "Spanner":
-        rendered = _render_spanner_custom_anonymous(generator, expression)
-        if rendered is not None:
-            return rendered
+    rendered = _render_spanner_custom_anonymous(generator, expression)
+    if rendered is not None:
+        return rendered
     if _original_bq_anonymous_transform is not None:
         return str(_original_bq_anonymous_transform(generator, expression))
     return str(generator.anonymous_sql(expression))
 
 
-def _spangres_anonymous_transform(generator: Any, expression: exp.Anonymous) -> str:
+def _spangres_anonymous_sql(generator: Any, expression: exp.Anonymous) -> str:
     """Transform Anonymous function calls for Spangres."""
-    if _get_dialect_name(generator) == "Spangres":
-        rendered = _render_spanner_custom_anonymous(generator, expression)
-        if rendered is not None:
-            return rendered
+    rendered = _render_spanner_custom_anonymous(generator, expression)
+    if rendered is not None:
+        return rendered
     if _original_pg_anonymous_transform is not None:
         return str(_original_pg_anonymous_transform(generator, expression))
     return str(generator.anonymous_sql(expression))
@@ -802,104 +672,56 @@ def _spangres_anonymous_transform(generator: Any, expression: exp.Anonymous) -> 
 
 def _spanner_join_sql(generator: Any, expression: exp.Join) -> str:
     """Preserve native join hints in their position after JOIN."""
-    dialect_name = _get_dialect_name(generator)
     orig = _original_pg_join_transform if isinstance(generator, PostgresGenerator) else _original_bq_join_transform
     sql = str(orig(generator, expression)) if orig is not None else str(generator.join_sql(expression))
     hint = expression.args.get("spanner_hint")
-    if hint is not None and dialect_name in {"Spanner", "Spangres"}:
+    if hint is not None:
         hint_sql = generator.sql(hint)
         return re.sub(r"\b(JOIN)\s+", rf"\1 {hint_sql} ", sql, count=1, flags=re.IGNORECASE)
     return sql
 
 
-def _build_function_fallback_transform(expected_dialect: str, original: Any) -> Any:
-    def _transform(generator: Any, expression: exp.Expr) -> str:
-        if _get_dialect_name(generator) == expected_dialect:
-            return str(generator.function_fallback_sql(expression))
-        if original is not None:
-            return str(original(generator, expression))
-        return str(generator.function_fallback_sql(expression))
-
-    return _transform
+def _spanner_function_fallback_sql(generator: Any, expression: exp.Expr) -> str:
+    """Render Spanner vector distance and search nodes with function syntax."""
+    return str(generator.function_fallback_sql(expression))
 
 
-_GENERATOR_TRANSFORMS_REGISTERED_ATTR: Final[str] = "_sqlspec_spanner_generator_transforms"
-_original_bq_cosine_distance_transform = BigQueryGenerator.TRANSFORMS.get(CosineDistance)
-_original_bq_euclidean_distance_transform = BigQueryGenerator.TRANSFORMS.get(EuclideanDistance)
-_original_bq_dot_product_transform = BigQueryGenerator.TRANSFORMS.get(DotProduct)
-_original_bq_search_transform = BigQueryGenerator.TRANSFORMS.get(Search)
-_original_pg_cosine_distance_transform = PostgresGenerator.TRANSFORMS.get(CosineDistance)
-_original_pg_euclidean_distance_transform = PostgresGenerator.TRANSFORMS.get(EuclideanDistance)
-_original_pg_dot_product_transform = PostgresGenerator.TRANSFORMS.get(DotProduct)
-_original_pg_search_transform = PostgresGenerator.TRANSFORMS.get(Search)
+SPANNER_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
+    exp.Property: _spanner_property_sql,
+    exp.Properties: _spanner_properties_sql,
+    exp.Create: _spanner_create_sql,
+    exp.Index: _spanner_index_sql,
+    exp.Alter: _spanner_alter_sql,
+    exp.Drop: _spanner_drop_sql,
+    exp.ComputedColumnConstraint: _spanner_computed_column_sql,
+    exp.DataType: _spanner_datatype_sql,
+    exp.DefaultColumnConstraint: _spanner_default_sql,
+    exp.Hint: _spanner_hint_sql,
+    exp.Returning: _spanner_returning_sql,
+    exp.Select: _spanner_select_sql,
+    exp.Table: _spanner_table_sql,
+    exp.Join: _spanner_join_sql,
+    exp.Anonymous: _spanner_anonymous_sql,
+    CosineDistance: _spanner_function_fallback_sql,
+    EuclideanDistance: _spanner_function_fallback_sql,
+    DotProduct: _spanner_function_fallback_sql,
+    Search: _spanner_function_fallback_sql,
+}
 
-
-def _register_spanner_generator_transforms() -> None:
-    """Install Spanner transforms on the BigQuery and Postgres generator classes."""
-    updated = False
-    if not getattr(BigQueryGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, False):
-        BigQueryGenerator.TRANSFORMS[exp.Property] = _bq_property_transform
-        BigQueryGenerator.TRANSFORMS[exp.Properties] = _bq_properties_transform
-        BigQueryGenerator.TRANSFORMS[exp.Create] = _bq_create_transform
-        BigQueryGenerator.TRANSFORMS[exp.Index] = _bq_index_transform
-        BigQueryGenerator.TRANSFORMS[exp.Alter] = _bq_alter_transform
-        BigQueryGenerator.TRANSFORMS[exp.Drop] = _bq_drop_transform
-        BigQueryGenerator.TRANSFORMS[exp.ComputedColumnConstraint] = _bq_computed_column_transform
-        BigQueryGenerator.TRANSFORMS[exp.DataType] = _bq_datatype_transform
-        BigQueryGenerator.TRANSFORMS[exp.DefaultColumnConstraint] = _bq_default_transform
-        BigQueryGenerator.TRANSFORMS[exp.Hint] = _bq_hint_transform
-        BigQueryGenerator.TRANSFORMS[exp.Returning] = _bq_returning_transform
-        BigQueryGenerator.TRANSFORMS[exp.Select] = _bq_select_transform
-        BigQueryGenerator.TRANSFORMS[exp.Table] = _bq_table_transform
-        BigQueryGenerator.TRANSFORMS[exp.Join] = _spanner_join_sql
-        BigQueryGenerator.TRANSFORMS[exp.Anonymous] = _spanner_anonymous_transform
-        BigQueryGenerator.TRANSFORMS[CosineDistance] = _build_function_fallback_transform(
-            "Spanner", _original_bq_cosine_distance_transform
-        )
-        BigQueryGenerator.TRANSFORMS[EuclideanDistance] = _build_function_fallback_transform(
-            "Spanner", _original_bq_euclidean_distance_transform
-        )
-        BigQueryGenerator.TRANSFORMS[DotProduct] = _build_function_fallback_transform(
-            "Spanner", _original_bq_dot_product_transform
-        )
-        BigQueryGenerator.TRANSFORMS[Search] = _build_function_fallback_transform(
-            "Spanner", _original_bq_search_transform
-        )
-        setattr(BigQueryGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, True)
-        updated = True
-
-    if not getattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, False):
-        PostgresGenerator.TRANSFORMS[exp.Property] = _pg_property_transform
-        PostgresGenerator.TRANSFORMS[exp.Properties] = _pg_properties_transform
-        PostgresGenerator.TRANSFORMS[exp.Create] = _pg_create_transform
-        PostgresGenerator.TRANSFORMS[exp.Index] = _pg_index_transform
-        PostgresGenerator.TRANSFORMS[exp.Alter] = _pg_alter_transform
-        PostgresGenerator.TRANSFORMS[exp.Drop] = _pg_drop_transform
-        PostgresGenerator.TRANSFORMS[exp.Hint] = _pg_hint_transform
-        PostgresGenerator.TRANSFORMS[exp.Select] = _pg_select_transform
-        PostgresGenerator.TRANSFORMS[exp.Table] = _pg_table_transform
-        PostgresGenerator.TRANSFORMS[exp.Join] = _spanner_join_sql
-        PostgresGenerator.TRANSFORMS[exp.Anonymous] = _spangres_anonymous_transform
-        PostgresGenerator.TRANSFORMS[CosineDistance] = _build_function_fallback_transform(
-            "Spangres", _original_pg_cosine_distance_transform
-        )
-        PostgresGenerator.TRANSFORMS[EuclideanDistance] = _build_function_fallback_transform(
-            "Spangres", _original_pg_euclidean_distance_transform
-        )
-        PostgresGenerator.TRANSFORMS[DotProduct] = _build_function_fallback_transform(
-            "Spangres", _original_pg_dot_product_transform
-        )
-        PostgresGenerator.TRANSFORMS[Search] = _build_function_fallback_transform(
-            "Spangres", _original_pg_search_transform
-        )
-        setattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, True)
-        updated = True
-
-    if updated:
-        invalidate_generator_dispatch(BigQueryGenerator, PostgresGenerator)
-
-
-_register_spanner_generator_transforms()
-
-SpannerGenerator = BigQueryGenerator
-SpangresGenerator = PostgresGenerator
+SPANGRES_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
+    exp.Property: _spangres_property_sql,
+    exp.Properties: _spangres_properties_sql,
+    exp.Create: _spangres_create_sql,
+    exp.Index: _spanner_index_sql,
+    exp.Alter: _spanner_alter_sql,
+    exp.Drop: _spanner_drop_sql,
+    exp.Hint: _spangres_hint_sql,
+    exp.Select: _spangres_select_sql,
+    exp.Table: _spangres_table_sql,
+    exp.Join: _spanner_join_sql,
+    exp.Anonymous: _spangres_anonymous_sql,
+    CosineDistance: _spanner_function_fallback_sql,
+    EuclideanDistance: _spanner_function_fallback_sql,
+    DotProduct: _spanner_function_fallback_sql,
+    Search: _spanner_function_fallback_sql,
+}

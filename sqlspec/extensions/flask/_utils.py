@@ -4,9 +4,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
+from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS, merge_tenant_payload, tenant_receipt_key
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
-from sqlspec.extensions.flask._state import tenant_receipt_key
-from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
 
@@ -27,20 +26,7 @@ __all__ = (
 )
 
 _MISSING = object()
-_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = frozenset({
-    "adbc",
-    "arrow_odbc",
-    "asyncpg",
-    "cockroach_asyncpg",
-    "db2",
-    "duckdb",
-    "pg8000",
-    "psqlpy",
-    "pydrda",
-    "snowflake",
-    "sybase",
-    "teradata",
-})
+_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
 
 
 def get_context_value(target: Any, key: str, default: Any = _MISSING) -> Any:
@@ -83,30 +69,28 @@ def get_or_create_db_session(config_state: "FlaskConfigState", portal: "Portal |
     """
     from flask import g
 
-    cache_key = f"sqlspec_session_cache_{config_state.session_key}"
-    blocking_key = f"sqlspec_portal_session_{config_state.session_key}"
+    g_data = _context_dict(g)
+    cache_key = config_state.session_cache_key
+    blocking_key = config_state.portal_session_key
     if not config_state.is_async:
         portal = None
     if portal is not None:
-        existing_view = get_context_value(g, blocking_key, None)
+        existing_view = g_data.get(blocking_key)
         if existing_view is not None:
             return existing_view
-    session = get_context_value(g, cache_key, None)
+    session = g_data.get(cache_key)
     if session is None:
         config = config_state.config
         session = config._prepare_driver(
             config.driver_type(
-                connection=get_context_value(g, config_state.connection_key),
+                connection=g_data[config_state.connection_key],
                 statement_config=config.statement_config,
                 driver_features=config.driver_features,
             )
         )
-        if (
-            config_state.commit_mode in {"manual", "autocommit", "autocommit_include_redirect"}
-            and resolve_adapter_name(config) in _LAZY_BEGIN_ADAPTERS
-        ):
+        if config_state.auto_begin_on_write:
             session._auto_begin_on_write = True
-        set_context_value(g, cache_key, session)
+        g_data[cache_key] = session
         runtime = session.observability
         if not runtime.is_idle:
             if portal is not None:
@@ -118,7 +102,7 @@ def get_or_create_db_session(config_state: "FlaskConfigState", portal: "Portal |
     if portal is None:
         return session
     view = PortalSession(session, portal)
-    set_context_value(g, blocking_key, view)
+    g_data[blocking_key] = view
     return view
 
 
@@ -141,7 +125,9 @@ def set_request_tenant(
     payload = tenant_id if isinstance(tenant_id, TenantContextPayload) else TenantContextPayload(tenant_id)
     if variables is not None:
         payload = TenantContextPayload(
-            payload.tenant_id, variables={**payload.variables, **variables}, is_bypass=payload.is_bypass
+            payload.tenant_id,
+            variables=merge_tenant_payload(dict(payload.variables), dict(variables)),
+            is_bypass=payload.is_bypass,
         )
     set_context_value(g, tenant_receipt_key(key), payload)
     return payload
@@ -151,17 +137,12 @@ def get_request_tenant(config_state: "FlaskConfigState") -> Any:
     """Return any explicit tenant receipt stored for ``config_state`` on ``flask.g``."""
     from flask import g
 
-    candidate_keys = config_state.tenant_receipt_keys
-    for receipt_key in candidate_keys:
-        stored = get_context_value(g, receipt_key, None)
+    g_data = _context_dict(g)
+    for receipt_key in config_state.tenant_receipt_keys:
+        stored = g_data.get(receipt_key)
         if stored is not None:
             return stored
     return None
-
-
-def _context_dict(target: Any) -> dict[str, Any]:
-    """Return the underlying context dictionary."""
-    return cast("DictProtocol", target).__dict__
 
 
 @deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
@@ -171,3 +152,8 @@ def get_or_create_session(config_state: "FlaskConfigState", portal: "Portal | No
     Deprecated alias of :func:`get_or_create_db_session`.
     """
     return get_or_create_db_session(config_state, portal)
+
+
+def _context_dict(target: Any) -> dict[str, Any]:
+    """Return the underlying context dictionary."""
+    return cast("DictProtocol", target).__dict__

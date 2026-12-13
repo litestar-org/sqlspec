@@ -124,3 +124,56 @@ async def test_litestar_correlation_middleware_ignores_binary_unrelated_headers_
 
     await _call_middleware(scope, app, headers=("grpc-trace-bin", "x-correlation-id"))
     assert seen["cid"] == "first-valid"
+
+
+async def test_litestar_correlation_middleware_cleanup_tolerates_missing_key() -> None:
+    """Deleting a correlation key already popped downstream never raises KeyError."""
+    from sqlspec.extensions.litestar._utils import delete_sqlspec_scope_state
+
+    async def popping_app(scope: Any, _receive: Any, _send: Any) -> None:
+        delete_sqlspec_scope_state(scope, CORRELATION_STATE_KEY)
+
+    scope: dict[str, Any] = {"type": "http", "headers": [(b"x-request-id", b"cid-missing")]}
+    await _call_middleware(scope, popping_app)
+    assert get_sqlspec_scope_state(cast("Any", scope), CORRELATION_STATE_KEY) is None
+
+
+@pytest.mark.parametrize("enable_sqlcommenter", [False, True])
+def test_litestar_correlation_and_cleanup_middleware_ordering(enable_sqlcommenter: bool) -> None:
+    """CorrelationMiddleware runs outer to ConnectionCleanupMiddleware on app init."""
+    from litestar import Litestar, get
+    from litestar.middleware import DefineMiddleware
+    from litestar.testing import TestClient
+
+    from sqlspec import SQLSpec
+    from sqlspec.adapters.sqlite.config import SqliteConfig
+    from sqlspec.core import StatementConfig
+    from sqlspec.extensions.litestar.plugin import ConnectionCleanupMiddleware, SQLCommenterMiddleware, SQLSpecPlugin
+
+    @get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    spec = SQLSpec()
+    spec.add_config(
+        SqliteConfig(
+            connection_config={"database": ":memory:"},
+            statement_config=StatementConfig(enable_sqlcommenter=enable_sqlcommenter),
+        )
+    )
+    plugin = SQLSpecPlugin(sqlspec=spec)
+    app = Litestar(route_handlers=[health], plugins=[plugin])
+
+    middleware_classes = [
+        entry.middleware if isinstance(entry, DefineMiddleware) else entry for entry in app.middleware
+    ]
+    assert middleware_classes.index(CorrelationMiddleware) < middleware_classes.index(ConnectionCleanupMiddleware)
+    if enable_sqlcommenter:
+        assert middleware_classes.index(SQLCommenterMiddleware) < middleware_classes.index(ConnectionCleanupMiddleware)
+    else:
+        assert SQLCommenterMiddleware not in middleware_classes
+
+    with TestClient(app) as client:
+        response = client.get("/health", headers={"x-request-id": "req-123"})
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}

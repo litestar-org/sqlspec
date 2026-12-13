@@ -1,13 +1,16 @@
 # pyright: reportAttributeAccessIssue=false
 """Unit tests for SELECT builder methods."""
 
+import inspect
 from typing import Any, cast
 
 import pytest
 from sqlglot import exp
 
-from sqlspec import sql
+from sqlspec import SQL, sql
+from sqlspec.builder import Column, Select
 from sqlspec.builder._base import QueryBuilder
+from sqlspec.core.cache import NamespacedCache
 from sqlspec.exceptions import SQLBuilderError
 
 
@@ -878,3 +881,295 @@ def test_select_supported_boolean_projections_build(projection: Any, expected_fr
     """Documented boolean projection forms build cleanly on PostgreSQL."""
     built = sql.select("u.id", projection).from_("users u").build(dialect="postgres")
     assert expected_fragment in _normalized_sql(built)
+
+
+def test_select_init_accepts_explicit_query_builder_options_without_var_kwargs() -> None:
+    """Select.__init__ exposes explicit QueryBuilder options without **kwargs."""
+    signature = inspect.signature(Select.__init__)
+    assert all(param.kind is not inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
+    schema = {"users": {"id": "INT", "name": "TEXT"}}
+    query = Select(
+        "id",
+        "name",
+        dialect="postgres",
+        schema=schema,
+        enable_optimization=False,
+        optimize_joins=False,
+        optimize_predicates=False,
+        simplify_expressions=True,
+    ).from_("users")
+    assert query.dialect == "postgres"
+    assert query.schema == schema
+    assert query.enable_optimization is False
+    assert query.optimize_joins is False
+    assert query.optimize_predicates is False
+    assert query.simplify_expressions is True
+    assert query._extra_cache_key_state() is None
+    query.with_hint("INDEX(users idx_users_name)", dialect="postgres")
+    assert query._extra_cache_key_state() == (("INDEX(users idx_users_name)", "statement", None, "postgres", None),)
+    built = query.build()
+    assert '"id"' in built.sql
+    assert '"name"' in built.sql
+
+
+@pytest.mark.parametrize(
+    ("apply_predicate", "expected_where", "expected_params"),
+    [
+        pytest.param(
+            lambda q: q.where_eq("status", "active"), '"t"."status" = %(status)s', {"status": "active"}, id="eq"
+        ),
+        pytest.param(lambda q: q.where_eq("status", None), '"t"."status" IS NULL', {}, id="eq-none"),
+        pytest.param(
+            lambda q: q.where_neq("status", "deleted"), '"t"."status" <> %(status)s', {"status": "deleted"}, id="neq"
+        ),
+        pytest.param(lambda q: q.where_neq("status", None), 'NOT "t"."status" IS NULL', {}, id="neq-none"),
+        pytest.param(lambda q: q.where_lt("age", 30), '"t"."age" < %(age)s', {"age": 30}, id="lt"),
+        pytest.param(lambda q: q.where_lte("age", 30), '"t"."age" <= %(age)s', {"age": 30}, id="lte"),
+        pytest.param(lambda q: q.where_gt("age", 18), '"t"."age" > %(age)s', {"age": 18}, id="gt"),
+        pytest.param(lambda q: q.where_gte("age", 18), '"t"."age" >= %(age)s', {"age": 18}, id="gte"),
+        pytest.param(
+            lambda q: q.where_between("age", 18, 65),
+            '"t"."age" BETWEEN %(age_low)s AND %(age_high)s',
+            {"age_low": 18, "age_high": 65},
+            id="between",
+        ),
+        pytest.param(lambda q: q.where_like("name", "a%"), '"t"."name" LIKE %(name)s', {"name": "a%"}, id="like"),
+        pytest.param(
+            lambda q: q.where_like("name", "100!%", escape="!"),
+            '"t"."name" LIKE %(name)s ESCAPE \'!\'',
+            {"name": "100!%"},
+            id="like-escape",
+        ),
+        pytest.param(
+            lambda q: q.where_not_like("name", "%bot%"),
+            'NOT "t"."name" LIKE %(name)s',
+            {"name": "%bot%"},
+            id="not-like",
+        ),
+        pytest.param(
+            lambda q: q.where_ilike("name", "%ada%"), '"t"."name" ILIKE %(name)s', {"name": "%ada%"}, id="ilike"
+        ),
+        pytest.param(lambda q: q.where_is_null("deleted_at"), '"t"."deleted_at" IS NULL', {}, id="is-null"),
+        pytest.param(lambda q: q.where_is_not_null("deleted_at"), 'NOT "t"."deleted_at" IS NULL', {}, id="is-not-null"),
+        pytest.param(
+            lambda q: q.where_in("id", [1, 2]), '"t"."id" IN (%(id_1)s, %(id_2)s)', {"id_1": 1, "id_2": 2}, id="in"
+        ),
+        pytest.param(
+            lambda q: q.where_not_in("id", [1, 2]),
+            'NOT "t"."id" IN (%(id_1)s, %(id_2)s)',
+            {"id_1": 1, "id_2": 2},
+            id="not-in",
+        ),
+        pytest.param(
+            lambda q: q.where_any("role", ["admin", "owner"]),
+            '"t"."role" = ANY( ARRAY[%(role_any_1)s, %(role_any_2)s] )',
+            {"role_any_1": "admin", "role_any_2": "owner"},
+            id="any",
+        ),
+        pytest.param(
+            lambda q: q.where_not_any("role", ["guest"]),
+            'NOT "t"."role" = ANY( ARRAY[%(role)s] )',
+            {"role": "guest"},
+            id="not-any",
+        ),
+        pytest.param(
+            lambda q: q.where_exists(sql.select("1").from_("u").where_eq("u.id", 7)),
+            'EXISTS( ( SELECT 1 AS "1" FROM "u" AS "u" WHERE "u"."id" = %(id)s ) )',
+            {"id": 7},
+            id="exists",
+        ),
+        pytest.param(
+            lambda q: q.where_not_exists(sql.select("1").from_("u").where_eq("u.id", 7)),
+            'NOT EXISTS( ( SELECT 1 AS "1" FROM "u" AS "u" WHERE "u"."id" = %(id)s ) )',
+            {"id": 7},
+            id="not-exists",
+        ),
+        pytest.param(
+            lambda q: q.where_like_any("name", ["a%", "b%"]),
+            '"t"."name" LIKE %(name)s OR "t"."name" LIKE %(name_1)s',
+            {"name": "a%", "name_1": "b%"},
+            id="like-any",
+        ),
+    ],
+)
+def test_where_helpers_attach_predicates_and_bind_parameters(
+    apply_predicate: Any, expected_where: str, expected_params: dict[str, Any]
+) -> None:
+    """Builder-constructed where_* helpers attach expected SQL predicates and parameter bindings."""
+    built = apply_predicate(sql.select("t.id").from_("t")).build(dialect="postgres")
+    assert _normalized_sql(built) == f'SELECT "t"."id" AS "id" FROM "t" AS "t" WHERE {expected_where}'
+    assert built.parameters == expected_params
+
+
+@pytest.mark.parametrize(
+    "bad_condition",
+    [
+        pytest.param("id = 1; DROP TABLE t", id="raw-string-multi-statement"),
+        pytest.param("DROP TABLE t", id="raw-string-ddl"),
+        pytest.param(exp.Drop(this=exp.to_table("t"), kind="TABLE"), id="exp-drop"),
+        pytest.param(exp.Command(this="DROP", expression="TABLE t"), id="exp-command"),
+        pytest.param(exp.Insert(this=exp.to_table("t")), id="exp-dml"),
+        pytest.param(SQL("DROP TABLE t"), id="sql-ddl"),
+    ],
+)
+def test_where_rejects_forbidden_statement_nodes(bad_condition: Any) -> None:
+    """where() rejects forbidden DDL, DML, and Command nodes across string, SQL, and AST inputs."""
+    with pytest.raises(SQLBuilderError):
+        sql.select("id").from_("t").where(bad_condition)
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected_fragment", "expected_params"),
+    [
+        pytest.param("id = 1", '"t"."id" = 1', {}, id="raw-string"),
+        pytest.param(("id", 5), '"t"."id" = %(id)s', {"id": 5}, id="tuple-pair"),
+        pytest.param(("id", ">=", 5), '"t"."id" >= %(id)s', {"id": 5}, id="tuple-triple"),
+        pytest.param(Column("id") == 9, '"t"."id" = %(where_param_1)s', {"where_param_1": 9}, id="column-expression"),
+        pytest.param(SQL("id = :uid", {"uid": 11}), '"t"."id" = %(uid)s', {"uid": 11}, id="sql-object"),
+        pytest.param(
+            exp.alias_(exp.EQ(this=exp.column("id"), expression=exp.Literal.number(3)), "flag"),
+            '"t"."id" = 3',
+            {},
+            id="aliased-expr-unwrapped",
+        ),
+    ],
+)
+def test_where_accepts_supported_input_forms_and_unwraps_alias(
+    condition: Any, expected_fragment: str, expected_params: dict[str, Any]
+) -> None:
+    """where() handles raw strings, tuples, ColumnExpression, SQL, and unwrapped exp.Alias nodes."""
+    built = sql.select("id").from_("t").where(condition).build(dialect="postgres")
+    assert _normalized_sql(built) == f'SELECT "t"."id" AS "id" FROM "t" AS "t" WHERE {expected_fragment}'
+    assert built.parameters == expected_params
+
+
+@pytest.mark.parametrize(
+    ("column", "expected_param_name"),
+    [
+        pytest.param("name", "name", id="bare-column"),
+        pytest.param("t.name", "name", id="qualified-column"),
+        pytest.param(exp.column("name", table="t"), "name", id="exp-column"),
+        pytest.param("LOWER(name)", "lower_name", id="function-column"),
+    ],
+)
+def test_where_eq_and_where_like_derive_parameter_name_from_single_column_parse(
+    column: Any, expected_param_name: str
+) -> None:
+    """Single-pass column parsing derives identical parameter names for eq and like predicates."""
+    eq_built = sql.select("id").from_("t").where_eq(column, "alice").build(dialect="postgres")
+    like_built = sql.select("id").from_("t").where_like(column, "a%").build(dialect="postgres")
+    assert eq_built.parameters == {expected_param_name: "alice"}
+    assert like_built.parameters == {expected_param_name: "a%"}
+
+
+@pytest.mark.parametrize("method", ["build", "to_statement"], ids=["build", "to-statement"])
+def test_select_lazy_shape_warm_cache_hit_avoids_ast_allocation(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    """Warm 6-clause Select chains hit the builder cache without materializing an AST."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    def make_query(status: str, min_age: int) -> Select:
+        return (
+            sql
+            .select("id", "name")
+            .from_("users")
+            .where_eq("status", status)
+            .where_gt("age", min_age)
+            .order_by("created_at", desc=True)
+            .limit(10)
+            .offset(5)
+        )
+
+    assert Select._SUPPORTS_LAZY_SHAPE is True
+    assert "_SUPPORTS_LAZY_SHAPE" in Select.__dict__
+    assert "_initialize_expression" in Select.__dict__
+    assert "_materialize_expression" in Select.__dict__
+
+    cold_builder = make_query("active", 18)
+    assert cold_builder._raw_expr is None
+    assert cold_builder._shape_valid is True
+
+    cold_result = cold_builder.build() if method == "build" else cold_builder.to_statement()
+    assert cold_builder._raw_expr is None
+    assert cold_builder._shape_valid is True
+
+    warm_builder = make_query("pending", 30)
+    assert warm_builder._raw_expr is None
+
+    def fail_materialize(self: Select) -> exp.Select:
+        msg = "Warm cache hit must not materialize SQLGlot AST"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(Select, "_materialize_expression", fail_materialize)
+    warm_result = warm_builder.build() if method == "build" else warm_builder.to_statement()
+
+    assert warm_builder._raw_expr is None
+    assert warm_builder._shape_valid is True
+    assert warm_result.sql == cold_result.sql
+    if isinstance(warm_result, SQL):
+        assert warm_result.named_parameters == {"status": "pending", "age": 30}
+    else:
+        assert warm_result.parameters == {"status": "pending", "age": 30}
+    stats = cache._caches["builder"].get_stats()
+    assert (stats.misses, stats.hits) == (1, 1)
+
+
+@pytest.mark.parametrize("method", ["build", "to_statement"], ids=["build", "to-statement"])
+def test_select_chaining_after_cold_build_preserves_lazy_shape_and_emits_updated_sql(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """Chaining fluent clauses after a cold build updates _shape_ops and emits the expanded query."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    builder = sql.select("id", "name").from_("users").where_eq("status", "active")
+    first = builder.build() if method == "build" else builder.to_statement()
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    builder.where_eq("role", "admin").order_by("id").limit(5)
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    second = builder.build() if method == "build" else builder.to_statement()
+    assert second.sql != first.sql
+    assert "role" in second.sql
+    assert "LIMIT 5" in second.sql
+    assert builder.parameters == {"status": "active", "role": "admin"}
+
+
+def test_select_get_expression_materializes_and_invalidates_lazy_shape_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accessing get_expression() materializes _raw_expr, clears _shape_ops, and reflects AST mutations."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    builder = sql.select("id").from_("users").where_eq("status", "active")
+    initial_sql = builder.build().sql
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    expr = builder.get_expression()
+    assert isinstance(expr, exp.Select)
+    assert builder._raw_expr is expr
+    assert builder._shape_valid is False
+    assert builder._shape_ops is None
+
+    expr.where(exp.EQ(this=exp.column("tenant_id"), expression=exp.Literal.number(7)), copy=False)
+    mutated_sql = builder.build().sql
+    assert mutated_sql != initial_sql
+    assert "tenant_id" in mutated_sql
+
+
+@pytest.mark.parametrize(
+    ("table", "alias"),
+    [
+        pytest.param("users; DROP TABLE x", None, id="semicolon-injection"),
+        pytest.param("invalid table!", None, id="invalid-table-chars"),
+        pytest.param("users", "as", id="reserved-alias-keyword"),
+        pytest.param("users", "u; DROP TABLE x", id="invalid-alias-injection"),
+    ],
+)
+def test_select_from_rejects_invalid_table_or_alias_eagerly(table: str, alias: str | None) -> None:
+    """Invalid table or alias strings raise SQLBuilderError immediately at from_()."""
+    with pytest.raises(SQLBuilderError):
+        sql.select("id").from_(table, alias=alias)

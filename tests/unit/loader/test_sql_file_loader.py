@@ -457,29 +457,6 @@ def test_skipped_file_logging(tmp_path: Path, caplog) -> None:
     assert "sql.load" in caplog.text
 
 
-def test_strip_leading_comments() -> None:
-    """Test stripping leading comments from SQL."""
-    sql_text = """
--- This is a comment
--- Another comment
-SELECT * FROM users;
-"""
-
-    result = SQLFileLoader._strip_leading_comments(sql_text)
-    assert result == "SELECT * FROM users;"
-
-
-def test_strip_leading_comments_all_comments() -> None:
-    """Test stripping when all lines are comments."""
-    sql_text = """
--- This is a comment
--- Another comment
-"""
-
-    result = SQLFileLoader._strip_leading_comments(sql_text)
-    assert result == ""
-
-
 def test_file_cache_key() -> None:
     """Test file cache key generation."""
     loader = SQLFileLoader()
@@ -1234,3 +1211,98 @@ def test_scan_sql_comments_dual_mode_parity(sql_text: str, monkeypatch: pytest.M
     assert native == regex
     monkeypatch.setattr(loader_module, "_USE_NATIVE_SCAN", True)
     assert loader_module._scan_sql_comments(sql_text) == native
+
+
+@pytest.mark.parametrize(
+    ("lookup_name", "expected_sql"),
+    [
+        ("get_user_by_id", "SELECT id FROM users WHERE id = :id"),
+        ("get-user-by-id", "SELECT id FROM users WHERE id = :id"),
+    ],
+    ids=["canonical", "hyphenated"],
+)
+def test_canonical_and_normalized_lookup_parity(tmp_path: Path, lookup_name: str, expected_sql: str) -> None:
+    """Canonical and non-canonical query and fragment lookups return identical results across loader seams."""
+    sql_file = tmp_path / "queries.sql"
+    sql_file.write_text(
+        "-- fragment: active_filter\nactive = TRUE\n\n"
+        "-- name: get-user-by-id\n-- param: id int\n-- slot: extra = TRUE\n"
+        "SELECT id FROM users WHERE id = :id AND /* slot: extra */\n",
+        encoding="utf-8",
+    )
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    assert loader.has_query(lookup_name) is True
+    assert loader.get_query_text(lookup_name).startswith("SELECT id FROM users")
+    assert loader.get_file_for_query(lookup_name) == loader.get_file(sql_file)
+    assert len(loader.get_query_parameters(lookup_name)) == 1
+    assert [slot.name for slot in loader.get_query_slots(lookup_name)] == ["extra"]
+    assert expected_sql in loader.get_sql(lookup_name).sql
+
+    frag_lookup = "active_filter" if lookup_name == "get_user_by_id" else "active-filter"
+    assert loader.has_fragment(frag_lookup) is True
+    assert loader.get_fragment_text(frag_lookup) == "active = TRUE"
+
+
+@requires_patchable_internals
+def test_canonical_lookup_skips_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Canonical query and fragment names resolve via direct dict probes without calling _normalize_query_name."""
+    sql_file = tmp_path / "queries.sql"
+    sql_file.write_text(
+        "-- fragment: active_only\nactive = TRUE\n\n"
+        "-- name: list_active\n-- param: limit_rows int\n-- slot: extra = TRUE\n"
+        "SELECT id FROM users WHERE /* include: active_only */ AND /* slot: extra */ LIMIT :limit_rows\n",
+        encoding="utf-8",
+    )
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    calls = 0
+    real_normalize = loader_module._normalize_query_name
+
+    def counting_normalize(name: str) -> str:
+        nonlocal calls
+        calls += 1
+        return real_normalize(name)
+
+    monkeypatch.setattr(loader_module, "_normalize_query_name", counting_normalize)
+
+    assert loader.has_query("list_active") is True
+    assert loader.has_fragment("active_only") is True
+    assert loader.get_file_for_query("list_active") is not None
+    assert len(loader.get_query_parameters("list_active")) == 1
+    assert len(loader.get_query_slots("list_active")) == 1
+    assert "active = TRUE" in loader.get_query_text("list_active")
+    assert "active = TRUE" in loader.get_sql("list_active").sql
+    assert "active = TRUE" in loader.get_sql("list_active").sql
+    assert loader.get_fragment_text("active_only") == "active = TRUE"
+    assert calls == 0
+
+
+@requires_patchable_internals
+def test_fragment_caches_include_spans_without_rescanning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLFragment precomputes include_spans once at creation so fragment assembly never rescans fragment text."""
+    loader = SQLFileLoader()
+    loader.add_fragment("inner_frag", "id > 0")
+    loader.add_fragment("outer_frag", "SELECT * FROM users WHERE /* include: inner_frag */")
+    loader.add_named_sql("get_users", "/* include: outer_frag */")
+
+    assert loader._fragments["inner_frag"].include_spans == ()
+    assert loader._fragments["outer_frag"].include_spans == ((26, 51, "inner_frag"),)
+
+    scanned_texts: list[str] = []
+    real_marker_comments = loader_module._marker_comments
+
+    def tracking_marker_comments(text: str, pattern: Any) -> Any:
+        scanned_texts.append(text)
+        return real_marker_comments(text, pattern)
+
+    monkeypatch.setattr(loader_module, "_marker_comments", tracking_marker_comments)
+
+    assert loader.get_fragment_text("outer_frag") == "SELECT * FROM users WHERE id > 0"
+    assert loader.get_fragment_text("outer_frag") == "SELECT * FROM users WHERE id > 0"
+    assert scanned_texts == []
+
+    assert loader.get_sql("get_users").sql == "SELECT * FROM users WHERE id > 0"
+    assert scanned_texts == ["/* include: outer_frag */"]

@@ -13,7 +13,6 @@ from urllib.parse import urlparse
 import sqlglot
 from sqlglot import exp
 
-from sqlspec._typing import msgspec_to_builtins
 from sqlspec.adapters.bigquery._typing import BIGQUERY_DEFAULT_RETRY as DEFAULT_RETRY
 from sqlspec.adapters.bigquery._typing import BigQueryConnection, BigQueryParam, GoogleCloudError
 from sqlspec.adapters.bigquery._typing import BigQueryLoadJobConfig as LoadJobConfig
@@ -44,7 +43,7 @@ from sqlspec.exceptions import (
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
 from sqlspec.typing import PYARROW_INSTALLED
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.serializers._json import MsgspecSerializer, from_json, get_default_serializer, to_json
+from sqlspec.utils.serializers._json import from_json, normalize_json_builtins, to_json
 from sqlspec.utils.type_converters import build_uuid_coercions
 from sqlspec.utils.type_guards import has_errors
 
@@ -917,6 +916,33 @@ def run_query_and_wait(
     return connection.query_and_wait(sql, **query_kwargs)
 
 
+def resolve_dataset_id(config: Any) -> "str | None":
+    """Resolve the dataset identifier from connection configuration or default job config."""
+    connection_config = getattr(config, "connection_config", None)
+    if isinstance(connection_config, dict):
+        dataset_id = connection_config.get("dataset_id")
+        if isinstance(dataset_id, str) and dataset_id:
+            return dataset_id
+    default_job_config = getattr(config, "_default_query_job_config", None)
+    if default_job_config is None and isinstance(connection_config, dict):
+        default_job_config = connection_config.get("default_query_job_config")
+    if default_job_config is None:
+        driver_features = getattr(config, "driver_features", None)
+        if isinstance(driver_features, dict):
+            default_job_config = driver_features.get("default_query_job_config")
+    if default_job_config is None:
+        return None
+    default_dataset = getattr(default_job_config, "default_dataset", None)
+    if default_dataset is None:
+        return None
+    if isinstance(default_dataset, str):
+        return default_dataset or None
+    resolved_id = getattr(default_dataset, "dataset_id", None)
+    if resolved_id:
+        return str(resolved_id)
+    return str(default_dataset)
+
+
 class _BigQueryRow(Protocol):
     def items(self) -> "Iterable[tuple[str, object]]": ...
 
@@ -1053,15 +1079,9 @@ def _build_multi_row_insert_script(
     return ";\n".join(statements)
 
 
-def _normalize_json_value(value: Any, json_serializer: "Callable[[Any], str]") -> Any:
-    if msgspec_to_builtins is not None and json_serializer is to_json:
-        serializer = get_default_serializer()
-        if isinstance(serializer, MsgspecSerializer):
-            try:
-                return msgspec_to_builtins(value, str_keys=True, enc_hook=serializer._enc_hook)
-            except (TypeError, ValueError) as exc:
-                if "unsupported json value" in str(exc).lower():
-                    raise
+def _normalize_json_value(value: Any, json_serializer: "Callable[[Any], str] | None" = None) -> Any:
+    if json_serializer is None or json_serializer is to_json:
+        return normalize_json_builtins(value)
     return from_json(json_serializer(value))
 
 
@@ -1090,7 +1110,7 @@ def _create_array_parameter(
                 normalized_items.append(item.value)
             elif isinstance(item, _UUID_TYPES):
                 normalized_items.append(str(item))
-            elif array_type == "JSON" and json_serializer is not None:
+            elif array_type == "JSON":
                 normalized_items.append(_normalize_json_value(item, json_serializer))
             else:
                 normalized_items.append(item)
@@ -1103,9 +1123,10 @@ def _create_json_parameter(
     """Create a BigQuery JSON parameter.
 
     The client encodes JSON parameters itself with the standard library, which
-    rejects values such as UUID and Decimal. The configured serializer is used
-    to normalize the value first, then the result is decoded back into plain
-    containers so the client encodes a JSON object rather than a JSON string.
+    rejects values such as UUID and Decimal. Default serialization normalizes
+    values directly into JSON-safe builtins, while custom serializers decode
+    their JSON output back into plain containers so the client encodes a JSON
+    object rather than a JSON string.
 
     Args:
         name: Parameter name.
@@ -1115,9 +1136,7 @@ def _create_json_parameter(
     Returns:
         ScalarQueryParameter with JSON type.
     """
-    normalized = value
-    if value is not None and json_serializer is not None:
-        normalized = _normalize_json_value(value, json_serializer)
+    normalized = _normalize_json_value(value, json_serializer) if value is not None else None
     return cast("BigQueryParam", bigquery.ScalarQueryParameter(name, "JSON", normalized))
 
 
@@ -1368,30 +1387,3 @@ def _bigquery_partition_clauses(
         options.append(f"partition_expiration_days = {expiration_days}")
     options_clause = f" OPTIONS({', '.join(options)})" if options else ""
     return f" PARTITION BY DATE({column})", options_clause
-
-
-def resolve_dataset_id(config: Any) -> "str | None":
-    """Resolve the dataset identifier from connection configuration or default job config."""
-    connection_config = getattr(config, "connection_config", None)
-    if isinstance(connection_config, dict):
-        dataset_id = connection_config.get("dataset_id")
-        if isinstance(dataset_id, str) and dataset_id:
-            return dataset_id
-    default_job_config = getattr(config, "_default_query_job_config", None)
-    if default_job_config is None and isinstance(connection_config, dict):
-        default_job_config = connection_config.get("default_query_job_config")
-    if default_job_config is None:
-        driver_features = getattr(config, "driver_features", None)
-        if isinstance(driver_features, dict):
-            default_job_config = driver_features.get("default_query_job_config")
-    if default_job_config is None:
-        return None
-    default_dataset = getattr(default_job_config, "default_dataset", None)
-    if default_dataset is None:
-        return None
-    if isinstance(default_dataset, str):
-        return default_dataset or None
-    resolved_id = getattr(default_dataset, "dataset_id", None)
-    if resolved_id:
-        return str(resolved_id)
-    return str(default_dataset)

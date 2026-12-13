@@ -8,7 +8,7 @@ import contextlib
 import sys
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -68,7 +68,7 @@ from sqlspec.utils.text import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from sqlspec.adapters.adbc._typing import AdbcConnection, AdbcRawCursor
     from sqlspec.builder._base import QueryBuilder
@@ -90,6 +90,7 @@ _MULTI_ROW_BIND_UNSUPPORTED = "Binding multiple rows at once is not supported"
 _SCHEMA_QUALIFIED_PARTS = 2
 _TEMPORARY_STAGE_DIALECTS = frozenset({"sqlite", "duckdb"})
 _CATALOG_QUALIFIED_PARTS = 3
+_DUCKDB_ADBC_INGEST_BATCH_SIZE: Final[int] = 2048
 _SCRIPT_PARAMETER_VALIDATOR = ParameterValidator()
 
 
@@ -322,6 +323,24 @@ class AdbcDriver(SyncDriverAdapterBase):
         """Return whether this session created any lazy native stream."""
         return self._has_streams
 
+    @property
+    def data_dictionary(self) -> "AdbcDataDictionary":
+        """Get the data dictionary for this driver.
+
+        Returns:
+            Data dictionary instance for metadata queries
+        """
+        if self._data_dictionary is None:
+            self._data_dictionary = AdbcDataDictionary()
+        return self._data_dictionary
+
+    @property
+    def observability_db_system(self) -> str | None:
+        """Return the backend db.system for Teradata and Snowflake sessions, else the adapter attribution."""
+        if self._dialect_name in _DB_SYSTEM_OVERRIDE_DIALECTS:
+            return resolve_db_system(self._dialect_name)
+        return None
+
     def close_streams(self) -> None:
         """Close every registered native owner before returning a session connection."""
         closers, self._stream_closers = self._stream_closers, []
@@ -334,17 +353,6 @@ class AdbcDriver(SyncDriverAdapterBase):
                     first_error = exc
         if first_error is not None:
             raise first_error
-
-    @property
-    def data_dictionary(self) -> "AdbcDataDictionary":
-        """Get the data dictionary for this driver.
-
-        Returns:
-            Data dictionary instance for metadata queries
-        """
-        if self._data_dictionary is None:
-            self._data_dictionary = AdbcDataDictionary()
-        return self._data_dictionary
 
     def dispatch_execute(self, cursor: "AdbcRawCursor", statement: SQL) -> "ExecutionResult":
         """Execute single SQL statement.
@@ -572,13 +580,6 @@ class AdbcDriver(SyncDriverAdapterBase):
         self._stream_closers.append(source.close)
         return stream
 
-    @property
-    def observability_db_system(self) -> str | None:
-        """Return the backend db.system for Teradata and Snowflake sessions, else the adapter attribution."""
-        if self._dialect_name in _DB_SYSTEM_OVERRIDE_DIALECTS:
-            return resolve_db_system(self._dialect_name)
-        return None
-
     def begin(self) -> None:
         """Begin a transaction, disabling native autocommit when its state is available."""
         if self._transaction_active:
@@ -723,12 +724,6 @@ class AdbcDriver(SyncDriverAdapterBase):
             if tag:
                 return AdbcCursor(connection, adbc_stmt_kwargs={"adbc.snowflake.statement.query_tag": tag})
         return AdbcCursor(connection)
-
-    def _map_native_error(self, error: BaseException) -> SQLSpecError:
-        """Map a native ADBC error with Teradata diagnostics enabled for Teradata connections."""
-        if self._dialect_name == "teradata":
-            return create_teradata_mapped_exception(error)
-        return create_mapped_exception(error)
 
     def handle_database_exceptions(self) -> "AdbcExceptionHandler":
         """Handle database-specific exceptions and wrap them appropriately.
@@ -972,135 +967,6 @@ class AdbcDriver(SyncDriverAdapterBase):
             )
         return self._ingest_arrow(table, source, partitioner=partitioner, overwrite=overwrite, telemetry=telemetry)
 
-    def _requires_regular_stage_table(self) -> bool:
-        """Return whether staged loads through ``load_from_arrow`` need a regular stage table.
-
-        ADBC ingest into an unqualified name targets the main schema on SQLite and DuckDB,
-        so plain ``load_from_arrow`` does not reach a session TEMP stage table.
-
-        Returns:
-            True for the SQLite and DuckDB dialects.
-        """
-        return self._dialect_name in _TEMPORARY_STAGE_DIALECTS
-
-    def _load_stage_from_arrow(
-        self,
-        table: str,
-        source: "ArrowResult | Any",
-        *,
-        partitioner: "dict[str, object] | None" = None,
-        overwrite: bool = False,
-        telemetry: "StorageTelemetry | None" = None,
-    ) -> "StorageBridgeJob":
-        """Ingest Arrow data into a staging table created by the staged-load flow.
-
-        Unqualified SQLite and DuckDB stage tables are TEMP tables, and ADBC ingests into the main
-        schema unless temporary ingest is requested. Schema-qualified stage tables are regular tables.
-        """
-        return self._ingest_arrow(
-            table,
-            source,
-            partitioner=partitioner,
-            overwrite=overwrite,
-            telemetry=telemetry,
-            temporary=self._dialect_name in _TEMPORARY_STAGE_DIALECTS,
-        )
-
-    def _ingest_arrow(
-        self,
-        table: str,
-        source: "ArrowResult | Any",
-        *,
-        partitioner: "dict[str, object] | None" = None,
-        overwrite: bool = False,
-        telemetry: "StorageTelemetry | None" = None,
-        temporary: bool = False,
-    ) -> "StorageBridgeJob":
-        ensure_pyarrow()
-
-        source_data: Any = source.get_data() if hasattr(source, "get_data") else source
-        ingest_mode: Literal["append", "create", "replace", "create_append"]
-        ingest_mode = "replace" if overwrite else "create_append"
-        target_table, ingest_kwargs = _parse_adbc_ingest_target(
-            table, mode=ingest_mode, temporary=temporary, catalog_qualifier=self._dialect_name == "sqlite"
-        )
-
-        if hasattr(source_data, "read_next_batch"):
-            row_count = 0
-            exc_handler = self.handle_database_exceptions()
-            with self.with_cursor(self.connection) as cursor, exc_handler:
-                try:
-                    ingest_result = cursor.adbc_ingest(target_table, source_data, **ingest_kwargs)
-                except Exception:
-                    handle_postgres_rollback(self._dialect_name, cursor, logger)
-                    raise
-                if isinstance(ingest_result, int) and ingest_result > 0:
-                    row_count = ingest_result
-
-            self._check_pending_exception(exc_handler)
-            telemetry_payload: StorageTelemetry = {
-                "rows_processed": row_count,
-                "bytes_processed": 0,
-                "format": "arrow",
-                "destination": table,
-            }
-            self._attach_partition_telemetry(telemetry_payload, partitioner)
-            return self._storage_job(telemetry_payload, telemetry)
-
-        arrow_table = self._coerce_arrow_table(source_data)
-        exc_handler = self.handle_database_exceptions()
-        with self.with_cursor(self.connection) as cursor, exc_handler:
-            try:
-                cursor.adbc_ingest(target_table, arrow_table, **ingest_kwargs)
-            except Exception:
-                handle_postgres_rollback(self._dialect_name, cursor, logger)
-                raise
-
-        self._check_pending_exception(exc_handler)
-        telemetry_payload = self._ingest_telemetry(arrow_table)
-        telemetry_payload["destination"] = table
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
-    def _align_snowflake_load_columns(
-        self,
-        table: str,
-        source: "ArrowResult | Any",
-        conflict_keys: "Sequence[str] | None",
-        exclude_update_columns: "Sequence[str] | None",
-        type_casts: "Mapping[str, str] | None",
-    ) -> "tuple[Any, Sequence[str] | None, Sequence[str] | None, Mapping[str, str] | None]":
-        """Rename load columns to the target table's catalog column names."""
-        catalog_columns = [
-            str(column["column_name"])
-            for column in self.data_dictionary.get_columns(self, table)
-            if column.get("column_name") is not None
-        ]
-        if not catalog_columns:
-            return source, conflict_keys, exclude_update_columns, type_casts
-
-        def resolve(name: str) -> str:
-            return resolve_catalog_identifier(name, catalog_columns) or name
-
-        pa = import_pyarrow()
-
-        source_data: Any = source.get_data() if hasattr(source, "get_data") else source
-        if hasattr(source_data, "read_next_batch"):
-            names = [resolve(name) for name in source_data.schema.names]
-            schema = pa.schema([field.with_name(name) for field, name in zip(source_data.schema, names, strict=True)])
-            aligned: Any = pa.RecordBatchReader.from_batches(
-                schema, (pa.RecordBatch.from_arrays(batch.columns, schema=schema) for batch in source_data)
-            )
-        else:
-            arrow_table = self._coerce_arrow_table(source_data)
-            aligned = arrow_table.rename_columns([resolve(name) for name in arrow_table.column_names])
-        return (
-            aligned,
-            [resolve(name) for name in conflict_keys] if conflict_keys else conflict_keys,
-            [resolve(name) for name in exclude_update_columns] if exclude_update_columns else exclude_update_columns,
-            {resolve(name): value for name, value in type_casts.items()} if type_casts else type_casts,
-        )
-
     def collect_rows(self, cursor: "AdbcRawCursor", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         """Collect ADBC rows for the direct execution path."""
         column_names = self._resolve_column_names(cursor.description)
@@ -1166,6 +1032,160 @@ class AdbcDriver(SyncDriverAdapterBase):
             )
 
         return super().prepare_driver_parameters(parameters, statement_config, is_many, prepared_statement)
+
+    def _map_native_error(self, error: BaseException) -> SQLSpecError:
+        """Map a native ADBC error with Teradata diagnostics enabled for Teradata connections."""
+        if self._dialect_name == "teradata":
+            return create_teradata_mapped_exception(error)
+        return create_mapped_exception(error)
+
+    def _requires_regular_stage_table(self) -> bool:
+        """Return whether staged loads through ``load_from_arrow`` need a regular stage table.
+
+        ADBC ingest into an unqualified name targets the main schema on SQLite and DuckDB,
+        so plain ``load_from_arrow`` does not reach a session TEMP stage table.
+
+        Returns:
+            True for the SQLite and DuckDB dialects.
+        """
+        return self._dialect_name in _TEMPORARY_STAGE_DIALECTS
+
+    def _load_stage_from_arrow(
+        self,
+        table: str,
+        source: "ArrowResult | Any",
+        *,
+        partitioner: "dict[str, object] | None" = None,
+        overwrite: bool = False,
+        telemetry: "StorageTelemetry | None" = None,
+    ) -> "StorageBridgeJob":
+        """Ingest Arrow data into a staging table created by the staged-load flow.
+
+        Unqualified SQLite and DuckDB stage tables are TEMP tables, and ADBC ingests into the main
+        schema unless temporary ingest is requested. Schema-qualified stage tables are regular tables.
+        """
+        return self._ingest_arrow(
+            table,
+            source,
+            partitioner=partitioner,
+            overwrite=overwrite,
+            telemetry=telemetry,
+            temporary=self._dialect_name in _TEMPORARY_STAGE_DIALECTS,
+        )
+
+    def _ingest_arrow(
+        self,
+        table: str,
+        source: "ArrowResult | Any",
+        *,
+        partitioner: "dict[str, object] | None" = None,
+        overwrite: bool = False,
+        telemetry: "StorageTelemetry | None" = None,
+        temporary: bool = False,
+    ) -> "StorageBridgeJob":
+        """Ingest an Arrow table or record batch stream via ADBC.
+
+        For DuckDB, incoming batches exceeding ``_DUCKDB_ADBC_INGEST_BATCH_SIZE`` (2,048 rows)
+        are chunked into a streaming ``RecordBatchReader`` before invoking ``adbc_ingest`` so
+        DuckDB's C++ appender receives batches within its standard vector size.
+        """
+        ensure_pyarrow()
+
+        source_data: Any = source.get_data() if hasattr(source, "get_data") else source
+        ingest_mode: Literal["append", "create", "replace", "create_append"]
+        ingest_mode = "replace" if overwrite else "create_append"
+        target_table, ingest_kwargs = _parse_adbc_ingest_target(
+            table, mode=ingest_mode, temporary=temporary, catalog_qualifier=self._dialect_name == "sqlite"
+        )
+
+        if hasattr(source_data, "read_next_batch"):
+            ingest_source: Any = source_data
+            if self._dialect_name == "duckdb":
+                pa = import_pyarrow()
+                ingest_source = pa.RecordBatchReader.from_batches(
+                    source_data.schema, self._chunk_record_batches(source_data, _DUCKDB_ADBC_INGEST_BATCH_SIZE)
+                )
+            row_count = 0
+            exc_handler = self.handle_database_exceptions()
+            with self.with_cursor(self.connection) as cursor, exc_handler:
+                try:
+                    ingest_result = cursor.adbc_ingest(target_table, ingest_source, **ingest_kwargs)
+                except Exception:
+                    handle_postgres_rollback(self._dialect_name, cursor, logger)
+                    raise
+                if isinstance(ingest_result, int) and ingest_result > 0:
+                    row_count = ingest_result
+
+            self._check_pending_exception(exc_handler)
+            telemetry_payload: StorageTelemetry = {
+                "rows_processed": row_count,
+                "bytes_processed": 0,
+                "format": "arrow",
+                "destination": table,
+            }
+            self._attach_partition_telemetry(telemetry_payload, partitioner)
+            return self._storage_job(telemetry_payload, telemetry)
+
+        arrow_table = self._coerce_arrow_table(source_data)
+        ingest_source = (
+            arrow_table.to_reader(max_chunksize=_DUCKDB_ADBC_INGEST_BATCH_SIZE)
+            if self._dialect_name == "duckdb"
+            and arrow_table.num_rows > _DUCKDB_ADBC_INGEST_BATCH_SIZE
+            and any(batch.num_rows > _DUCKDB_ADBC_INGEST_BATCH_SIZE for batch in arrow_table.to_batches())
+            else arrow_table
+        )
+        exc_handler = self.handle_database_exceptions()
+        with self.with_cursor(self.connection) as cursor, exc_handler:
+            try:
+                cursor.adbc_ingest(target_table, ingest_source, **ingest_kwargs)
+            except Exception:
+                handle_postgres_rollback(self._dialect_name, cursor, logger)
+                raise
+
+        self._check_pending_exception(exc_handler)
+        telemetry_payload = self._ingest_telemetry(arrow_table)
+        telemetry_payload["destination"] = table
+        self._attach_partition_telemetry(telemetry_payload, partitioner)
+        return self._storage_job(telemetry_payload, telemetry)
+
+    def _align_snowflake_load_columns(
+        self,
+        table: str,
+        source: "ArrowResult | Any",
+        conflict_keys: "Sequence[str] | None",
+        exclude_update_columns: "Sequence[str] | None",
+        type_casts: "Mapping[str, str] | None",
+    ) -> "tuple[Any, Sequence[str] | None, Sequence[str] | None, Mapping[str, str] | None]":
+        """Rename load columns to the target table's catalog column names."""
+        catalog_columns = [
+            str(column["column_name"])
+            for column in self.data_dictionary.get_columns(self, table)
+            if column.get("column_name") is not None
+        ]
+        if not catalog_columns:
+            return source, conflict_keys, exclude_update_columns, type_casts
+
+        def resolve(name: str) -> str:
+            return resolve_catalog_identifier(name, catalog_columns) or name
+
+        pa = import_pyarrow()
+
+        source_data: Any = source.get_data() if hasattr(source, "get_data") else source
+        if hasattr(source_data, "read_next_batch"):
+            names = [resolve(name) for name in source_data.schema.names]
+            schema = pa.schema([field.with_name(name) for field, name in zip(source_data.schema, names, strict=True)])
+            aligned: Any = pa.RecordBatchReader.from_batches(
+                schema, (pa.RecordBatch.from_arrays(batch.columns, schema=schema) for batch in source_data)
+            )
+        else:
+            arrow_table = self._coerce_arrow_table(source_data)
+            aligned = arrow_table.rename_columns([resolve(name) for name in arrow_table.column_names])
+        return (
+            aligned,
+            [resolve(name) for name in conflict_keys] if conflict_keys else conflict_keys,
+            [resolve(name) for name in exclude_update_columns] if exclude_update_columns else exclude_update_columns,
+            {resolve(name): value for name, value in type_casts.items()} if type_casts else type_casts,
+        )
 
     def _compiled_sql(
         self, statement: "SQL", statement_config: "StatementConfig", flatten_single_parameters: bool = False
@@ -1348,6 +1368,25 @@ class AdbcDriver(SyncDriverAdapterBase):
             cursor.executemany(sql, execute_parameters)
             return
         cursor.executemany(sql, [execute_parameters])
+
+    @staticmethod
+    def _chunk_record_batches(reader: Any, max_rows: int) -> "Iterator[Any]":
+        """Yield record batches with at most ``max_rows`` rows via zero-copy slicing.
+
+        Args:
+            reader: PyArrow ``RecordBatchReader`` or iterable of ``RecordBatch`` objects.
+            max_rows: Maximum number of rows permitted per yielded batch.
+
+        Yields:
+            Record batches containing at most ``max_rows`` rows.
+        """
+        for batch in reader:
+            num_rows = batch.num_rows
+            if num_rows <= max_rows:
+                yield batch
+                continue
+            for offset in range(0, num_rows, max_rows):
+                yield batch.slice(offset, min(max_rows, num_rows - offset))
 
 
 def _parse_adbc_ingest_target(

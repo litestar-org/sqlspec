@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from sqlspec.exceptions import MigrationError, SQLSpecError
-from sqlspec.extensions.adk import (
+from sqlspec.extensions.adk._config_utils import (
     adk_memory_migration_enabled,
     adk_sessions_migration_enabled,
     resolve_adk_artifact_store_class,

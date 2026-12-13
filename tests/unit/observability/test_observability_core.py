@@ -25,7 +25,7 @@ from sqlspec.core import SQL, ArrowResult, StatementConfig
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, TableMetadata
 from sqlspec.driver import SyncDataDictionaryBase, SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError
+from sqlspec.exceptions import MissingDependencyError, SQLSpecError
 from sqlspec.observability import (
     GCPLogFormatter,
     LifecycleDispatcher,
@@ -46,7 +46,7 @@ from sqlspec.storage.pipeline import (
     reset_storage_bridge_metrics,
 )
 from sqlspec.utils.correlation import CorrelationContext
-from tests.conftest import requires_interpreted
+from tests.conftest import requires_interpreted, requires_patchable_internals
 
 _LIFECYCLE_EVENTS = (
     "on_pool_create",
@@ -1653,3 +1653,122 @@ def test_get_trace_context_caches_otel_trace_module(monkeypatch: pytest.MonkeyPa
         assert import_attempts == first_count
     finally:
         obs_common._reset_otel_trace_cache()
+
+
+@pytest.mark.parametrize(
+    ("exit_mode", "expected_enabled"),
+    [
+        pytest.param("missing_dependency", False, marks=requires_patchable_internals),
+        pytest.param("import_error", False, marks=requires_patchable_internals),
+        pytest.param("valid_provider", True),
+    ],
+)
+def test_span_manager_resolve_api_exits_sync_is_enabled(
+    exit_mode: str, expected_enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All three SpanManager._resolve_api() exit paths keep _is_enabled synchronized with is_enabled."""
+    provider: Any = None
+    if exit_mode == "missing_dependency":
+
+        def _raise_missing() -> None:
+            raise MissingDependencyError("opentelemetry", install_package="opentelemetry")
+
+        monkeypatch.setattr("sqlspec.observability._spans.ensure_opentelemetry", _raise_missing)
+        manager = SpanManager(TelemetryConfig(enable_spans=True))
+    elif exit_mode == "import_error":
+
+        def _noop_ensure() -> None:
+            return None
+
+        def _raise_import(name: str) -> Any:
+            raise ImportError(name)
+
+        monkeypatch.setattr("sqlspec.observability._spans.ensure_opentelemetry", _noop_ensure)
+        monkeypatch.setattr("sqlspec.observability._spans.import_module", _raise_import)
+        manager = SpanManager(TelemetryConfig(enable_spans=True))
+    else:
+        trace_sdk = pytest.importorskip("opentelemetry.sdk.trace")
+        provider = trace_sdk.TracerProvider()
+        manager = SpanManager(TelemetryConfig(enable_spans=True, provider_factory=lambda: provider))
+
+    try:
+        assert manager._is_enabled is expected_enabled
+        assert manager.is_enabled is expected_enabled
+        assert manager._is_enabled is manager.is_enabled
+        if not expected_enabled:
+            assert manager._enabled is False
+            assert manager._tracer is None
+            assert manager.start_span("sqlspec.custom") is None
+            assert (
+                manager.start_query_span(
+                    driver="SqliteDriver", adapter="SqliteConfig", bind_key=None, sql="SELECT 1", operation="SELECT"
+                )
+                is None
+            )
+        else:
+            span = manager.start_span("sqlspec.custom")
+            assert span is not None
+            manager.end_span(span)
+    finally:
+        if provider is not None:
+            provider.shutdown()
+
+
+def test_observability_runtime_tracks_idle_lifecycle_and_generation_across_hooks_and_span_manager(
+    tmp_path: Path,
+) -> None:
+    """ObservabilityRuntime tracks idle, session lifecycle, and hook_generation without redundant cached attributes."""
+    runtime = ObservabilityRuntime(ObservabilityConfig(), config_name="DummyAdapter")
+    assert not hasattr(runtime, "_is_idle")
+    assert not hasattr(runtime, "_has_session_lifecycle")
+    assert runtime.is_idle is True
+    assert runtime.has_session_lifecycle is False
+    assert runtime.hook_generation == 0
+    assert isinstance(runtime.span_manager, SpanManager)
+
+    fake_manager = _FakeSpanManager()
+    runtime.span_manager = cast("Any", fake_manager)
+    assert runtime.span_manager is fake_manager
+    assert runtime.hook_generation == 1
+    assert runtime.is_idle is False
+    assert runtime.has_session_lifecycle is True
+
+    fake_manager.is_enabled = False
+    assert runtime.is_idle is True
+    assert runtime.has_session_lifecycle is False
+
+    fake_manager.is_enabled = True
+    assert runtime.is_idle is False
+    assert runtime.has_session_lifecycle is True
+
+    native_disabled = SpanManager(TelemetryConfig(enable_spans=False))
+    runtime.span_manager = native_disabled
+    assert runtime.span_manager is native_disabled
+    assert runtime.hook_generation == 2
+    assert runtime.is_idle is True
+    assert runtime.has_session_lifecycle is False
+
+    runtime.register_lifecycle_hook("on_session_start", lambda _ctx: None)
+    assert runtime.hook_generation == 3
+    assert runtime.is_idle is False
+    assert runtime.has_session_lifecycle is True
+
+    spec = SQLSpec()
+    config = SqliteConfig(connection_config={"database": str(tmp_path / "idle_swap.db")})
+    spec.add_config(config)
+    try:
+        with spec.provide_session(config) as session:
+            assert session._observability is not None
+            assert session._observability.is_idle is True
+            assert session._has_active_observability is False
+            session.execute("SELECT 1")
+            assert session._stmt_cache_enabled is True
+            session_span_manager = _FakeSpanManager()
+            session._observability.span_manager = cast("Any", session_span_manager)
+            assert session._observability.is_idle is False
+            assert session._observability.has_session_lifecycle is True
+            session.execute("SELECT 1")
+            assert session._has_active_observability is True
+            assert len(session_span_manager.finished) == 1
+    finally:
+        config.close_pool()

@@ -1,6 +1,7 @@
 """DuckDB driver implementation."""
 
 import contextlib
+import weakref
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -27,6 +28,8 @@ from sqlspec.adapters.duckdb.core import (
     driver_profile,
     duckdb_copy_filename_follows_query,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     format_identifier,
     normalize_execute_parameters,
     read_duckdb_profile_json,
@@ -102,7 +105,14 @@ class DuckDBDriver(SyncDriverAdapterBase):
     the sqlspec.core modules for statement processing and caching.
     """
 
-    __slots__ = ("_created_profile_path", "_data_dictionary", "_migration_schema_restore", "_transaction_active")
+    __slots__ = (
+        "_created_profile_path",
+        "_data_dictionary",
+        "_migration_schema_restore",
+        "_profile_finalizer",
+        "_profile_guard",
+        "_transaction_active",
+    )
     dialect: "DialectType | None" = "duckdb"
     native_arrow_export: ClassVar[bool] = True
 
@@ -116,18 +126,23 @@ class DuckDBDriver(SyncDriverAdapterBase):
             statement_config = default_statement_config.replace(
                 enable_caching=get_cache_config().compiled_cache_enabled
             )
-        driver_features = dict(driver_features) if driver_features else {}
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._created_profile_path: Path | None = None
+        self._profile_finalizer: weakref.finalize[..., Any] | None = None
+        self._profile_guard: _ProfilePathGuard | None = None
         self._data_dictionary: DuckDBDataDictionary | None = None
         self._transaction_active = False
         self._migration_schema_restore: str | None = None
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), DuckDBDriver) else None
+        if cache_hit_hooks_unchanged(type(self), DuckDBDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self.driver_features, self._cache_holder)
-
-    def __del__(self) -> None:
-        self.close()
 
     @property
     def data_dictionary(self) -> "DuckDBDataDictionary":
@@ -142,9 +157,15 @@ class DuckDBDriver(SyncDriverAdapterBase):
 
     def close(self) -> None:
         """Close driver and clean up temporary statement profile files."""
-        if self._created_profile_path is not None:
-            cleanup_duckdb_profile_path(self._created_profile_path)
-            self._created_profile_path = None
+        finalizer = self._profile_finalizer
+        profile_path = self._created_profile_path
+        self._profile_finalizer = None
+        self._profile_guard = None
+        self._created_profile_path = None
+        if finalizer is not None:
+            finalizer()
+        elif profile_path is not None:
+            cleanup_duckdb_profile_path(profile_path)
 
     def dispatch_execute(self, cursor: "DuckDBConnection", statement: SQL) -> "ExecutionResult":
         """Execute single SQL statement with data handling.
@@ -497,7 +518,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
                             if batch_size is not None
                             else stream_cursor.to_arrow_reader()
                         )
-                    arrow_reader = _ensure_arrow_reader(arrow_reader)
+                    arrow_reader = self._ensure_arrow_reader(arrow_reader)
                     if close_cursor:
                         arrow_reader = arrow_reader_with_deferred_close(arrow_reader, stream_cursor.close)
                     arrow_result = build_arrow_result_from_reader(
@@ -695,7 +716,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
                 self.connection.register(temp_view, arrow_source)
                 try:
                     insert_result = self.connection.execute(insert_sql)
-                    inserted_rows = _resolve_duckdb_inserted_rows(insert_result)
+                    inserted_rows = self._resolve_duckdb_inserted_rows(insert_result)
                 finally:
                     with contextlib.suppress(Exception):
                         self.connection.unregister(temp_view)
@@ -820,9 +841,18 @@ class DuckDBDriver(SyncDriverAdapterBase):
         if self.driver_features.get("_duckdb_profile_path"):
             return
         profile_path = create_duckdb_profile_path()
-        configure_duckdb_statement_profiling(cursor, profile_path)
-        self.driver_features["_duckdb_profile_path"] = str(profile_path)
+        try:
+            configure_duckdb_statement_profiling(cursor, profile_path)
+        except BaseException:
+            cleanup_duckdb_profile_path(profile_path)
+            raise
+        self.driver_features = {**self.driver_features, "_duckdb_profile_path": str(profile_path)}
+        if self._cache_hit_state is not None:
+            self._cache_hit_state = (self.driver_features, self._cache_holder)
         self._created_profile_path = profile_path
+        guard = _ProfilePathGuard()
+        self._profile_guard = guard
+        self._profile_finalizer = weakref.finalize(guard, cleanup_duckdb_profile_path, profile_path)
 
     def _capture_statement_profile(self, executed_sql: str) -> "dict[str, Any] | None":
         """Read the latest DuckDB JSON profile and stage it for StatementEvent emission."""
@@ -858,9 +888,10 @@ class DuckDBDriver(SyncDriverAdapterBase):
                         self._cache_holder.set_row_count_hint(cache_key, row_count)
                     return data, column_names, row_count, "tuple"
                 arrow_table = relation.to_arrow_table()
-                data = arrow_table.to_pylist()
-                _restore_uuid_columns(data, description)
                 column_names = list(arrow_table.column_names)
+                data = arrow_table.to_pylist()
+                del arrow_table
+                _restore_uuid_columns(data, description)
                 row_count = len(data)
                 if hint != row_count:
                     self._cache_holder.set_row_count_hint(cache_key, row_count)
@@ -898,9 +929,10 @@ class DuckDBDriver(SyncDriverAdapterBase):
             return self._materialize_fetched_rows(cursor, compiled_sql)
 
         arrow_table = cursor.to_arrow_table()
-        data = arrow_table.to_pylist()
-        _restore_uuid_columns(data, description)
         column_names = list(arrow_table.column_names)
+        data = arrow_table.to_pylist()
+        del arrow_table
+        _restore_uuid_columns(data, description)
         row_count = len(data)
         if hint != row_count:
             self._cache_holder.set_row_count_hint(compiled_sql, row_count)
@@ -958,12 +990,14 @@ class DuckDBDriver(SyncDriverAdapterBase):
         self, expression: exp.Insert, prepared_parameters: Any, compiled_sql: str = ""
     ) -> "DMLResult | None":
         """Execute a batch INSERT via Arrow registration when the payload is simple."""
-        if not isinstance(prepared_parameters, list) or not prepared_parameters:
+        if not self.driver_features.get("enable_arrow_ingest", True):
+            return None
+        if not isinstance(prepared_parameters, list) or len(prepared_parameters) < ARROW_MIN_ROWS:
             return None
         if not isinstance(expression.this, exp.Schema):
             return None
 
-        if not _is_plain_values_insert(expression, len(expression.this.expressions)):
+        if not self._is_plain_values_insert(expression, len(expression.this.expressions)):
             return None
         if not isinstance(prepared_parameters[0], (list, tuple)):
             return None
@@ -1078,8 +1112,8 @@ class DuckDBDriver(SyncDriverAdapterBase):
         try:
             reader_result = self._run_with_exception_handler(handler, _fetch_reader)
             self._check_pending_exception(handler)
-            reader, description = _ensure_stream_reader_result(reader_result)
-            reader = _ensure_arrow_reader(reader)
+            reader, description = self._ensure_stream_reader_result(reader_result)
+            reader = self._ensure_arrow_reader(reader)
             if close_cursor and not isinstance(reader, _DuckDBFetchManyReader):
                 reader = arrow_reader_with_deferred_close(reader, stream_cursor.close)
         except BaseException:
@@ -1089,8 +1123,65 @@ class DuckDBDriver(SyncDriverAdapterBase):
             raise
         return reader, description
 
+    @staticmethod
+    def _ensure_arrow_reader(reader: Any) -> Any:
+        if reader is None:
+            msg = "DuckDB did not return an Arrow record batch reader."
+            raise SQLSpecError(msg)
+        return reader
+
+    @staticmethod
+    def _ensure_stream_reader_result(result: "tuple[Any, list[Any] | None] | None") -> "tuple[Any, list[Any] | None]":
+        if result is None:
+            msg = "DuckDB did not return an Arrow record batch reader."
+            raise SQLSpecError(msg)
+        return result
+
+    @staticmethod
+    def _is_plain_values_insert(expression: exp.Insert, column_count: int) -> bool:
+        if any(expression.args.get(key) for key in ("conflict", "alternative", "with_")):
+            return False
+        values = expression.expression
+        if not isinstance(values, exp.Values) or len(values.expressions) != 1:
+            return False
+        row = values.expressions[0]
+        if not isinstance(row, exp.Tuple) or not column_count or len(row.expressions) != column_count:
+            return False
+        for index, item in enumerate(row.expressions, 1):
+            if isinstance(item, exp.Placeholder):
+                if item.name not in ("", "?", str(index)):
+                    return False
+            elif not isinstance(item, exp.Parameter) or item.name != str(index):
+                return False
+        return True
+
+    @staticmethod
+    def _resolve_duckdb_inserted_rows(result: object) -> int:
+        fetchall = getattr(result, "fetchall", None)
+        if not callable(fetchall):
+            return 0
+        try:
+            rows = fetchall()
+        except Exception:
+            return 0
+        if not isinstance(rows, list) or not rows:
+            return 0
+        first_row = rows[0]
+        if isinstance(first_row, (tuple, list)) and first_row and isinstance(first_row[0], int):
+            return max(first_row[0], 0)
+        if isinstance(first_row, int):
+            return max(first_row, 0)
+        return 0
+
 
 register_driver_profile("duckdb", driver_profile)
+
+
+@mypyc_attr(native_class=False)
+class _ProfilePathGuard:
+    """Weakref-capable guard anchoring temporary DuckDB profile file cleanup."""
+
+    __slots__ = ("__weakref__",)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -1140,53 +1231,3 @@ class _DuckDBFetchManyReader:
             complete_method = getattr(target, "complete", None)
             if callable(complete_method):
                 complete_method()
-
-
-def _ensure_arrow_reader(reader: Any) -> Any:
-    if reader is None:
-        msg = "DuckDB did not return an Arrow record batch reader."
-        raise SQLSpecError(msg)
-    return reader
-
-
-def _ensure_stream_reader_result(result: "tuple[Any, list[Any] | None] | None") -> "tuple[Any, list[Any] | None]":
-    if result is None:
-        msg = "DuckDB did not return an Arrow record batch reader."
-        raise SQLSpecError(msg)
-    return result
-
-
-def _is_plain_values_insert(expression: exp.Insert, column_count: int) -> bool:
-    if any(expression.args.get(key) for key in ("conflict", "alternative", "with_")):
-        return False
-    values = expression.expression
-    if not isinstance(values, exp.Values) or len(values.expressions) != 1:
-        return False
-    row = values.expressions[0]
-    if not isinstance(row, exp.Tuple) or not column_count or len(row.expressions) != column_count:
-        return False
-    for index, item in enumerate(row.expressions, 1):
-        if isinstance(item, exp.Placeholder):
-            if item.name not in ("", "?", str(index)):
-                return False
-        elif not isinstance(item, exp.Parameter) or item.name != str(index):
-            return False
-    return True
-
-
-def _resolve_duckdb_inserted_rows(result: object) -> int:
-    fetchall = getattr(result, "fetchall", None)
-    if not callable(fetchall):
-        return 0
-    try:
-        rows = fetchall()
-    except Exception:
-        return 0
-    if not isinstance(rows, list) or not rows:
-        return 0
-    first_row = rows[0]
-    if isinstance(first_row, (tuple, list)) and first_row and isinstance(first_row[0], int):
-        return max(first_row[0], 0)
-    if isinstance(first_row, int):
-        return max(first_row, 0)
-    return 0

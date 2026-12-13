@@ -16,7 +16,7 @@ from sqlspec.extensions.litestar._tenant_resolution import (
     route_tenant_plan,
 )
 from sqlspec.extensions.litestar._utils import get_sqlspec_scope_state, set_sqlspec_scope_state
-from sqlspec.utils.tenant import TenantContextPayload, coerce_tenant_payload
+from sqlspec.utils.tenant._context import TenantContextPayload, coerce_tenant_payload
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Generator
@@ -42,10 +42,6 @@ _UNSET: Final[Any] = object()
 
 def tenant_receipt_key(key: str | None) -> str:
     """Return the scope state key holding a tenant receipt for ``key``, or the shared receipt."""
-    return _receipt_key(key)
-
-
-def _receipt_key(key: str | None) -> str:
     return _TENANT_SCOPE_KEY if key is None else f"{_TENANT_SCOPE_KEY}_{key}"
 
 
@@ -74,7 +70,7 @@ def set_request_tenant(
         payload = TenantContextPayload(
             payload.tenant_id, variables={**payload.variables, **variables}, is_bypass=payload.is_bypass
         )
-    set_sqlspec_scope_state(cast("Scope", scope), _receipt_key(key), payload)
+    set_sqlspec_scope_state(cast("Scope", scope), tenant_receipt_key(key), payload)
     return payload
 
 
@@ -95,7 +91,7 @@ def resolve_litestar_tenant(
     Returns:
         The resolved payload, None, or an awaitable resolving to either.
     """
-    return resolve_route_tenant(scope, settings, tuple(_receipt_key(key) for key in receipt_keys))
+    return resolve_route_tenant(scope, settings, tuple(tenant_receipt_key(key) for key in receipt_keys))
 
 
 def resolve_route_tenant(

@@ -3,15 +3,28 @@
 # ruff: noqa: S311
 
 import random
-import threading
 import time
 from collections.abc import Callable, Sequence
 from math import isfinite
-from typing import Any, Literal, Protocol, TypeAlias, final
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError
+
+if TYPE_CHECKING:
+    from _thread import LockType as _StdLockType
+
+    from librt.threading import Lock as _LibrtLock
+
+try:
+    from librt.threading import Lock as _NativeLock
+
+    _Lock: "Callable[[], _LibrtLock | _StdLockType]" = _NativeLock
+except ImportError:
+    from threading import Lock as _FallbackLock
+
+    _Lock = _FallbackLock
 
 __all__ = (
     "RandomSelector",
@@ -34,7 +47,7 @@ class ReplicaSpec:
     __slots__ = ("config", "max_staleness_seconds", "name", "weight")
 
     def __init__(
-        self, config: Any, *, weight: int = 1, name: str | None = None, max_staleness_seconds: float | None = None
+        self, config: Any, *, weight: object = 1, name: str | None = None, max_staleness_seconds: float | None = None
     ) -> None:
         """Validate and retain a replica's configuration and selection metadata."""
         if not isinstance(weight, int) or isinstance(weight, bool) or weight < 1:
@@ -90,7 +103,7 @@ class ReplicaHealthBreaker:
         self._failure_counts = [0] * replica_count
         self._opened_until = [0.0] * replica_count
         self._half_open_in_flight = [False] * replica_count
-        self._lock = threading.Lock()
+        self._lock = _Lock()
 
     def is_available(self, index: int) -> bool:
         """Observe candidate eligibility without reserving a recovery probe."""
@@ -167,7 +180,7 @@ class RoundRobinSelector:
             raise ImproperConfigurationError(msg)
         self._specs = tuple(specs)
         self._current_weights = [0] * len(specs)
-        self._lock = threading.Lock()
+        self._lock = _Lock()
 
     @property
     def specs(self) -> tuple[ReplicaSpec, ...]:
@@ -214,7 +227,7 @@ class RandomSelector:
         self._specs = tuple(specs)
         self._weights = [spec.weight for spec in specs]
         self._rng = random.Random(seed)
-        self._lock = threading.Lock()
+        self._lock = _Lock()
 
     @property
     def specs(self) -> tuple[ReplicaSpec, ...]:
@@ -256,6 +269,7 @@ def build_selector(strategy: SelectionStrategy | ReplicaSelector, specs: Sequenc
 def _eligible(
     specs: tuple[ReplicaSpec, ...], breaker: ReplicaHealthBreaker | None, max_staleness_seconds: float | None
 ) -> list[int]:
+    """Return healthy, staleness-eligible replica indices in original order."""
     if max_staleness_seconds is None:
         return [index for index in range(len(specs)) if breaker is None or breaker.is_available(index)]
     has_bounded_specs = any(spec.max_staleness_seconds is not None for spec in specs)

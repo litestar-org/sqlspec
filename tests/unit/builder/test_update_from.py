@@ -1,12 +1,14 @@
 """Unit tests for UPDATE ... FROM clause support and dialect validation."""
 
+import inspect
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlglot import exp
 
 from sqlspec import sql
+from sqlspec.builder import Delete, Insert, QueryBuilder, Update
 from sqlspec.core import StatementConfig
 from sqlspec.exceptions import SQLBuilderError
 
@@ -243,3 +245,127 @@ def test_update_set_splits_table_qualified_column_target() -> None:
     statement = sql.update("t", dialect="postgres").set("t.a", 42).build()
     assert " ".join(statement.sql.split()) == 'UPDATE "t" SET "t"."a" = %(a)s'
     assert statement.parameters == {"a": 42}
+
+
+@pytest.mark.parametrize("builder_cls", [Insert, Update, Delete])
+@pytest.mark.parametrize("dialect_mode", ["positional", "keyword"])
+def test_dml_builders_explicit_constructor_options(
+    builder_cls: type[Insert] | type[Update] | type[Delete], dialect_mode: str
+) -> None:
+    """Insert, Update, and Delete accept positional or keyword dialect without kwargs allocation."""
+    schema = {"users": {"id": "INT"}}
+    if dialect_mode == "positional":
+        builder = builder_cls(
+            "users",
+            "postgres",
+            schema=schema,
+            enable_optimization=False,
+            optimize_joins=False,
+            optimize_predicates=False,
+            simplify_expressions=True,
+        )
+    else:
+        builder = builder_cls(
+            "users",
+            dialect="postgres",
+            schema=schema,
+            enable_optimization=False,
+            optimize_joins=False,
+            optimize_predicates=False,
+            simplify_expressions=True,
+        )
+
+    assert builder.dialect == "postgres"
+    assert builder.schema == schema
+    assert builder.enable_optimization is False
+    assert builder.optimize_joins is False
+    assert builder.optimize_predicates is False
+    assert builder.simplify_expressions is True
+    assert "_expression" not in getattr(builder_cls, "__annotations__", {})
+
+    params = inspect.signature(builder_cls.__init__).parameters
+    assert all(param.kind is not inspect.Parameter.VAR_KEYWORD for param in params.values())
+    assert params["table"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert params["dialect"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    for option_name in (
+        "schema",
+        "enable_optimization",
+        "optimize_joins",
+        "optimize_predicates",
+        "simplify_expressions",
+    ):
+        assert params[option_name].kind is inspect.Parameter.KEYWORD_ONLY
+
+    with pytest.raises(TypeError):
+        cast("Any", builder_cls)("users", "postgres", schema)
+    with pytest.raises(TypeError):
+        cast("Any", builder_cls)("users", unexpected_option=True)
+
+
+@pytest.mark.parametrize(
+    ("builder_factory", "match"),
+    [
+        pytest.param(Update, "No table specified for UPDATE statement", id="update_missing_table"),
+        pytest.param(
+            lambda: Update("users"),
+            "At least one SET clause must be specified for UPDATE statement",
+            id="update_no_set",
+        ),
+        pytest.param(Delete, "DELETE requires a table to be specified", id="delete_missing_table"),
+    ],
+)
+def test_update_and_delete_inherit_query_builder_build_validation(builder_factory: Any, match: str) -> None:
+    """Update and Delete inherit QueryBuilder.build and enforce validation via _prepare_expression_for_build."""
+    assert Update.build is QueryBuilder.build
+    assert Delete.build is QueryBuilder.build
+
+    with pytest.raises(SQLBuilderError, match=match):
+        builder_factory().build()
+
+
+def test_update_and_delete_inherited_build_renders_dialect_sql() -> None:
+    """Update and Delete build dialect SQL with bound parameters through inherited QueryBuilder.build."""
+    update_stmt = Update("users", "postgres").set(name="Alice").where_eq("id", 1).build()
+    delete_stmt = Delete("users", "postgres").where_eq("id", 1).build()
+
+    assert update_stmt.dialect == "postgres"
+    assert " ".join(update_stmt.sql.split()) == 'UPDATE "users" SET "name" = %(name)s WHERE "id" = %(id)s'
+    assert update_stmt.parameters == {"name": "Alice", "id": 1}
+
+    assert delete_stmt.dialect == "postgres"
+    assert " ".join(delete_stmt.sql.split()) == 'DELETE FROM "users" WHERE "id" = %(id)s'
+    assert delete_stmt.parameters == {"id": 1}
+
+
+@pytest.mark.parametrize(
+    ("join_type", "alias", "on_clause", "expected_join"),
+    [
+        pytest.param("INNER", None, "users.id = profiles.user_id", "JOIN `profiles` ON", id="inner_unaliased"),
+        pytest.param("LEFT", "p", "users.id = p.user_id", "LEFT JOIN `profiles` AS `p` ON", id="left_aliased"),
+    ],
+)
+def test_update_join_builds_without_protocol_cast(
+    join_type: str, alias: str | None, on_clause: str, expected_join: str
+) -> None:
+    """Update.join builds table joins and merges subquery parameters without SQLBuilderProtocol casts."""
+    statement = (
+        Update("users", "mysql")
+        .join("profiles", on=on_clause, alias=alias, join_type=join_type)
+        .set(name="Alice")
+        .build()
+    )
+    normalized = " ".join(statement.sql.split())
+    assert expected_join in normalized
+    assert statement.parameters == {"name": "Alice"}
+
+
+def test_update_join_subquery_and_missing_table_validation() -> None:
+    """Update.join supports subquery joins with bound parameters and rejects calls before table()."""
+    subquery = sql.select("user_id").from_("profiles").where_eq("active", True)
+    statement = Update("users", "mysql").join(subquery, on="users.id = p.user_id", alias="p").set(name="Alice").build()
+
+    assert "JOIN (" in statement.sql
+    assert statement.parameters == {"active": True, "name": "Alice"}
+
+    with pytest.raises(SQLBuilderError, match="before the UPDATE target table is set"):
+        Update().join("profiles", on="users.id = profiles.user_id")

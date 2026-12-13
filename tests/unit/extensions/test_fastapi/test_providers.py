@@ -21,6 +21,7 @@ from sqlspec.core import (
     SearchFilter,
 )
 from sqlspec.extensions.fastapi.providers import (
+    ChoiceField,
     DependencyDefaults,
     FieldNameType,
     FilterConfig,
@@ -1092,3 +1093,129 @@ def test_search_provider_escape_opt_out() -> None:
     compiled_sql, params = _search_compiled(provider, "50%_off")
     assert "ESCAPE" not in compiled_sql
     assert list(params) == ["%50%_off%"]
+
+
+def test_shared_filter_providers_module_has_zero_framework_imports() -> None:
+    """Shared _filter_providers module must import without loading fastapi or litestar."""
+    import subprocess
+    import sys
+
+    script = (
+        "import importlib, sys; "
+        "importlib.import_module('sqlspec.extensions._filter_providers'); "
+        "assert 'fastapi' not in sys.modules; "
+        "assert 'litestar' not in sys.modules"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: FieldNameType("status", str),
+        lambda: ChoiceField("status", ["active", "pending"]),
+        lambda: DependencyDefaults(),
+    ],
+    ids=["FieldNameType", "ChoiceField", "DependencyDefaults"],
+)
+def test_shared_filter_config_types_roundtrip_deepcopy_and_pickle(factory: Any) -> None:
+    """Shared filter configuration types survive copy.deepcopy and pickle round-trips."""
+    import copy
+    import pickle
+
+    original = factory()
+    deep_copied = copy.deepcopy(original)
+    unpickled = pickle.loads(pickle.dumps(original))
+    assert deep_copied is not original
+    assert type(deep_copied) is type(original)
+    assert type(unpickled) is type(original)
+
+
+@pytest.mark.parametrize(
+    ("config", "dep_key", "call_kwargs", "expected"),
+    [
+        (
+            {"pagination_type": "limit_offset", "pagination_size": 15},
+            "limit_offset_filter",
+            {"current_page": 3, "page_size": 10},
+            LimitOffsetFilter(limit=10, offset=20),
+        ),
+        (
+            {"sort_field": ["created_at", "name"], "sort_order": "asc"},
+            "order_by_filter",
+            {"field_name": "name", "sort_order": "desc"},
+            OrderByFilter(field_name="name", sort_order="desc"),
+        ),
+        (
+            {"search": "name,email", "search_ignore_case": True},
+            "search_filter",
+            {"search_string": "alice", "ignore_case": False},
+            SearchFilter(field_name={"name", "email"}, value="alice", ignore_case=False, escape_wildcards=True),
+        ),
+        (
+            {"in_fields": [FieldNameType("status", str)]},
+            "status_in_filter",
+            {"status_in_values": {"active"}},
+            InCollectionFilter(field_name="status", values={"active"}),
+        ),
+        (
+            {"not_in_fields": [FieldNameType("role", str)]},
+            "role_not_in_filter",
+            {"role_not_in_values": {"guest"}},
+            NotInCollectionFilter(field_name="role", values={"guest"}),
+        ),
+        (
+            {"null_fields": "deleted_at"},
+            "deleted_at_null_filter",
+            {"deleted_at_is_null": True},
+            NullFilter(field_name="deleted_at"),
+        ),
+        (
+            {"not_null_fields": "verified_at"},
+            "verified_at_not_null_filter",
+            {"verified_at_is_not_null": True},
+            NotNullFilter(field_name="verified_at"),
+        ),
+        (
+            {"created_at": True},
+            "created_filter",
+            {"created_at_before": "2026-01-01T00:00:00+00:00"},
+            BeforeAfterFilter(field_name="created_at", before=dt.datetime(2026, 1, 1, tzinfo=dt.UTC), after=None),
+        ),
+    ],
+    ids=[
+        "limit_offset",
+        "order_by",
+        "search",
+        "in_fields",
+        "not_in_fields",
+        "null_fields",
+        "not_null_fields",
+        "created_at_iso",
+    ],
+)
+def test_fastapi_provider_parametrized_filter_seams(
+    config: FilterConfig, dep_key: str, call_kwargs: dict[str, Any], expected: Any
+) -> None:
+    """FastAPI provider dependencies build expected filter objects across all filter families."""
+    provider = _get_dependency(provide_filters(config), dep_key)
+    result = provider(**call_kwargs)
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("config", "dep_key", "call_kwargs"),
+    [
+        ({"created_at": True}, "created_filter", {"created_at_before": "not-a-timestamp"}),
+        ({"sort_field": ["id"]}, "order_by_filter", {"field_name": "unknown_field"}),
+    ],
+    ids=["invalid_iso_datetime", "invalid_sort_field"],
+)
+def test_fastapi_provider_parametrized_validation_errors(
+    config: FilterConfig, dep_key: str, call_kwargs: dict[str, Any]
+) -> None:
+    """FastAPI provider dependencies raise RequestValidationError on invalid date or sort inputs."""
+    provider = _get_dependency(provide_filters(config), dep_key)
+    with pytest.raises(RequestValidationError):
+        provider(**call_kwargs)

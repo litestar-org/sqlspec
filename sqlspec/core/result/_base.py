@@ -44,12 +44,7 @@ from sqlspec.utils.arrow_helpers import (
     convert_dict_to_arrow,
 )
 from sqlspec.utils.module_loader import ensure_pandas, ensure_polars
-from sqlspec.utils.schema import (
-    _TUPLE_HYDRATE_FALLBACK,
-    to_schema,
-    try_hydrate_tuple_row_to_msgspec,
-    try_hydrate_tuple_rows_to_msgspec,
-)
+from sqlspec.utils.schema import _TUPLE_HYDRATE_FALLBACK, to_schema, try_hydrate_tuple_row, try_hydrate_tuple_rows
 from sqlspec.utils.type_guards import has_arrow_table_stats
 
 if TYPE_CHECKING:
@@ -73,69 +68,10 @@ RowFormat = Literal["dict", "tuple", "record"]
 _EMPTY_RESULT_STATEMENT: Final = SQL("-- empty stack result --")
 _EMPTY_RESULT_DATA: Final[tuple[Any, ...]] = ()
 _PEEK_EMPTY: Final = object()
-_DEFAULT_DML_METADATA: Final[dict[str, Any]] = {}
 _TWO_COLUMN_THRESHOLD: Final[int] = 2
 _THREE_COLUMN_THRESHOLD: Final[int] = 3
 _FOUR_COLUMN_THRESHOLD: Final[int] = 4
 _FIVE_COLUMN_THRESHOLD: Final[int] = 5
-
-
-class _ChainedCloseableIterator:
-    """Chain a peeked first item with an iterator while releasing the first item and forwarding close()."""
-
-    __slots__ = ("_exhausted_first", "_first", "_iterator")
-
-    def __init__(self, first: Any, iterator: Iterator[Any]) -> None:
-        self._first = first
-        self._iterator = iterator
-        self._exhausted_first = False
-
-    def __iter__(self) -> "_ChainedCloseableIterator":
-        return self
-
-    def __next__(self) -> Any:
-        if not self._exhausted_first:
-            self._exhausted_first = True
-            first = self._first
-            self._first = None
-            return first
-        return next(self._iterator)
-
-    def close(self) -> None:
-        self._exhausted_first = True
-        self._first = None
-        close_sync_arrow_source(self._iterator)
-
-
-def _resolve_arrow_result_batches_source(data: Any) -> Any:
-    """Resolve an iterable or batch-producing object into a streaming batch source."""
-    source = data
-    if not isinstance(source, Iterable):
-        to_batches_fn = getattr(source, "to_batches", None)
-        if callable(to_batches_fn):
-            source = to_batches_fn()
-        else:
-            iter_batches_fn = getattr(source, "iter_batches", None)
-            if callable(iter_batches_fn):
-                source = iter_batches_fn()
-    iterable_source = cast("Iterable[Any]", source)
-    iterator = iter(iterable_source)
-    try:
-        first = next(iterator, _PEEK_EMPTY)
-    except BaseException:
-        close_sync_arrow_source(iterator)
-        raise
-    if first is _PEEK_EMPTY:
-        close_sync_arrow_source(iterator)
-        return ()
-    chained = _ChainedCloseableIterator(first, iterator)
-    if has_arrow_table_stats(first) and not hasattr(first, "combine_chunks"):
-        return chained
-    try:
-        _cols, batch_iter = coerce_arrow_batches(chained)
-    finally:
-        chained.close()
-    return batch_iter
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -155,21 +91,17 @@ class StatementResult:
     """
 
     __slots__ = (
-        "_lazy_cached_state",
-        "_lazy_compiled_sql",
-        "_lazy_config",
-        "_lazy_params",
-        "_lazy_sql",
+        "_metadata",
         "_operation_type",
         "_statement",
         "data",
         "execution_time",
         "last_inserted_id",
-        "metadata",
         "rows_affected",
     )
 
     _operation_type: "OperationType"
+    data: Any
 
     def __init__(
         self,
@@ -191,56 +123,38 @@ class StatementResult:
             metadata: Additional metadata about the operation.
         """
         self._statement: SQL | None = statement
-        self._lazy_sql: str | None = None
-        self._lazy_config: StatementConfig | None = None
-        self._lazy_cached_state: ProcessedState | None = None
-        self._lazy_compiled_sql: str | None = None
-        self._lazy_params: Any = None
         self._operation_type = statement.operation_type if statement is not None else "SELECT"
         self.data = data
         self.rows_affected = rows_affected
         self.last_inserted_id = last_inserted_id
         self.execution_time = execution_time
-        self.metadata = metadata if metadata is not None else {}
+        self._metadata: dict[str, Any] | None = metadata
+
+    @abstractmethod
+    def __iter__(self) -> "Iterator[Any]":
+        """Iterate over result rows."""
 
     @property
     def statement(self) -> "SQL":
-        """Return the executed SQL statement, materializing it on demand for fast-path results."""
-        stmt = self._statement
-        if stmt is not None:
-            return stmt
-        raw_sql = self._lazy_sql
-        config = self._lazy_config
-        cached_state = self._lazy_cached_state
-        if raw_sql is not None and config is not None and cached_state is not None:
-            direct_state = ProcessedState(
-                compiled_sql=self._lazy_compiled_sql or cached_state.compiled_sql,
-                execution_parameters=self._lazy_params,
-                parsed_expression=cached_state.parsed_expression,
-                operation_type=cached_state.operation_type,
-                input_named_parameters=cached_state.input_named_parameters,
-                applied_wrap_types=cached_state.applied_wrap_types,
-                filter_hash=cached_state.filter_hash,
-                parameter_fingerprint=cached_state.parameter_fingerprint,
-                parameter_casts=cached_state.parameter_casts,
-                validation_errors=cached_state.validation_errors,
-                parameter_profile=cached_state.parameter_profile,
-                operation_profile=cached_state.operation_profile,
-                is_many=False,
-                expression_is_shared=True,
-            )
-            stmt = SQL._create_cached_direct(raw_sql, config, direct_state, pooled=False)
-            self._statement = stmt
-            return stmt
-        return _EMPTY_RESULT_STATEMENT
+        """Return the executed SQL statement."""
+        return self._statement if self._statement is not None else _EMPTY_RESULT_STATEMENT
 
     @statement.setter
     def statement(self, value: "SQL") -> None:
         self._statement = value
 
-    @abstractmethod
-    def __iter__(self) -> "Iterator[Any]":
-        """Iterate over result rows."""
+    @property
+    def metadata(self) -> "dict[str, Any]":
+        """Additional metadata about the operation, allocated lazily on first access."""
+        meta = self._metadata
+        if meta is None:
+            meta = {}
+            self._metadata = meta
+        return meta
+
+    @metadata.setter
+    def metadata(self, value: "dict[str, Any] | None") -> None:
+        self._metadata = value
 
     @property
     def operation_type(self) -> "OperationType":
@@ -277,7 +191,10 @@ class StatementResult:
         Returns:
             The metadata value or default.
         """
-        return self.metadata.get(key, default)
+        meta = self._metadata
+        if meta is None:
+            return default
+        return meta.get(key, default)
 
     def set_metadata(self, key: str, value: Any) -> None:
         """Set metadata value by key.
@@ -286,10 +203,11 @@ class StatementResult:
             key: The metadata key to set.
             value: The value to set.
         """
-        if self.metadata is _DEFAULT_DML_METADATA:
-            self.metadata = {key: value}
+        meta = self._metadata
+        if meta is None:
+            self._metadata = {key: value}
             return
-        self.metadata[key] = value
+        meta[key] = value
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -368,16 +286,14 @@ class SQLResult(StatementResult):
             successful_statements: Count of successful statements in a script.
             row_format: Format of raw rows - "tuple", "dict", or "record".
         """
-        super().__init__(
-            statement=statement,
-            data=data,
-            rows_affected=rows_affected,
-            last_inserted_id=last_inserted_id,
-            execution_time=execution_time,
-            metadata=metadata,
-        )
-        self.error = error
+        self._statement = statement
         self._operation_type = operation_type
+        self.data = data
+        self.rows_affected = rows_affected
+        self.last_inserted_id = last_inserted_id
+        self.execution_time = execution_time
+        self._metadata = metadata
+        self.error = error
         self.operation_index = operation_index
         self.parameters = parameters
         self._row_format = row_format
@@ -662,7 +578,7 @@ class SQLResult(StatementResult):
                 self._assert_row_format_fidelity(raw)
             if schema_type:
                 return self._get_raw_first_schema_row(raw[0], schema_type)
-            return _row_to_dict(raw[0], self._row_format, self._column_names)
+            return self._row_to_dict(raw[0])
         rows = self._get_rows()
         if not rows:
             return None
@@ -767,7 +683,7 @@ class SQLResult(StatementResult):
                 self._assert_row_format_fidelity(raw)
             if schema_type:
                 return self._get_raw_first_schema_row(raw[0], schema_type)
-            return _row_to_dict(raw[0], self._row_format, self._column_names)
+            return self._row_to_dict(raw[0])
         rows = self._get_rows()
         if not rows:
             msg = "No result found, exactly one row expected"
@@ -812,7 +728,7 @@ class SQLResult(StatementResult):
                 self._assert_row_format_fidelity(raw)
             if schema_type:
                 return self._get_raw_first_schema_row(raw[0], schema_type)
-            return _row_to_dict(raw[0], self._row_format, self._column_names)
+            return self._row_to_dict(raw[0])
         rows = self._get_rows()
         if not rows:
             return None
@@ -890,6 +806,20 @@ class SQLResult(StatementResult):
             msg = "No data available"
             raise ValueError(msg)
 
+        if (
+            self._materialized_dicts is None
+            and self._row_format == "tuple"
+            and self._column_names
+            and isinstance(self.data, list)
+        ):
+            raw = self.data
+            if not raw:
+                return convert_dict_to_arrow([], return_format="table")
+            if __debug__:
+                self._assert_row_format_fidelity(raw)
+            col_names = self._column_names
+            return coerce_arrow_table({col: [row[idx] for row in raw] for idx, col in enumerate(col_names)})
+
         return convert_dict_to_arrow(self._get_rows(), return_format="table")
 
     def to_pandas(self) -> "PandasDataFrame":
@@ -908,6 +838,20 @@ class SQLResult(StatementResult):
         ensure_pandas()
         import pandas as pd
 
+        if (
+            self._materialized_dicts is None
+            and self._row_format == "tuple"
+            and self._column_names
+            and len(set(self._column_names)) == len(self._column_names)
+            and isinstance(self.data, list)
+        ):
+            raw = self.data
+            if not raw:
+                return pd.DataFrame([])
+            if __debug__:
+                self._assert_row_format_fidelity(raw)
+            return pd.DataFrame(raw, columns=self._column_names)
+
         return pd.DataFrame(self._get_rows())
 
     def to_polars(self) -> "PolarsDataFrame":
@@ -925,6 +869,20 @@ class SQLResult(StatementResult):
 
         ensure_polars()
         import polars as pl
+
+        if (
+            self._materialized_dicts is None
+            and self._row_format == "tuple"
+            and self._column_names
+            and len(set(self._column_names)) == len(self._column_names)
+            and isinstance(self.data, list)
+        ):
+            raw = self.data
+            if not raw:
+                return pl.DataFrame([])
+            if __debug__:
+                self._assert_row_format_fidelity(raw)
+            return pl.DataFrame(raw, schema=self._column_names, orient="row")
 
         return pl.DataFrame(self._get_rows())
 
@@ -1014,10 +972,14 @@ class SQLResult(StatementResult):
         first_row = rows[0]
         row_format = self._row_format
         if row_format == "dict":
-            assert isinstance(first_row, dict), "row_format='dict' requires dict rows"
+            if not isinstance(first_row, dict):
+                msg = "row_format='dict' requires dict rows"
+                raise AssertionError(msg)
             return
         if row_format == "tuple":
-            assert isinstance(first_row, tuple), "row_format='tuple' requires tuple rows"
+            if not isinstance(first_row, tuple):
+                msg = "row_format='tuple' requires tuple rows"
+                raise AssertionError(msg)
             return
         if row_format == "record":
             try:
@@ -1025,7 +987,9 @@ class SQLResult(StatementResult):
             except AttributeError as exc:
                 msg = "row_format='record' requires dict-like rows"
                 raise with_cause(AssertionError(msg), exc) from exc
-            assert callable(keys), "row_format='record' requires dict-like rows"
+            if not callable(keys):
+                msg = "row_format='record' requires dict-like rows"
+                raise AssertionError(msg)
 
     def _get_schema_rows(self, schema_type: "type[SchemaT]") -> "list[SchemaT]":
         cache = self._schema_rows_cache
@@ -1038,7 +1002,7 @@ class SQLResult(StatementResult):
         if not preserve_dicts and self._row_format == "tuple" and self._column_names and isinstance(self.data, list):
             if __debug__:
                 self._assert_row_format_fidelity(self.data)
-            hydrated = try_hydrate_tuple_rows_to_msgspec(self.data, self._column_names, schema_type)
+            hydrated = try_hydrate_tuple_rows(self.data, self._column_names, schema_type)
             if hydrated is not None:
                 converted_rows = cast("list[SchemaT]", hydrated)
         if converted_rows is None:
@@ -1058,7 +1022,7 @@ class SQLResult(StatementResult):
             if cached_row is not None:
                 return cast("SchemaT", cached_row)
         if self._row_format == "tuple" and self._column_names:
-            hydrated = try_hydrate_tuple_row_to_msgspec(raw_first, self._column_names, schema_type)
+            hydrated = try_hydrate_tuple_row(raw_first, self._column_names, schema_type)
             if hydrated is not _TUPLE_HYDRATE_FALLBACK:
                 converted_row = cast("SchemaT", hydrated)
                 if row_cache is None:
@@ -1066,7 +1030,7 @@ class SQLResult(StatementResult):
                 else:
                     row_cache[schema_type] = converted_row
                 return converted_row
-        return self._get_schema_row(schema_type, _row_to_dict(raw_first, self._row_format, self._column_names))
+        return self._get_schema_row(schema_type, self._row_to_dict(raw_first))
 
     def _get_schema_row(self, schema_type: "type[SchemaT]", row: "dict[str, Any]") -> "SchemaT":
         row_cache = self._schema_row_cache
@@ -1080,6 +1044,35 @@ class SQLResult(StatementResult):
         else:
             row_cache[schema_type] = converted_row
         return converted_row
+
+    def _row_to_dict(self, row: Any) -> "dict[str, Any]":
+        """Materialize a single raw row into a dict without allocating a row list."""
+        fmt = self._row_format
+        if fmt == "dict":
+            return cast("dict[str, Any]", row)
+        if fmt == "tuple":
+            col_names = self._column_names
+            col_count = len(col_names) if col_names else 0
+            if col_count == 0 or not col_names:
+                return {}
+            if col_count == 1:
+                return {col_names[0]: row[0]}
+            if col_count == _TWO_COLUMN_THRESHOLD:
+                return {col_names[0]: row[0], col_names[1]: row[1]}
+            if col_count == _THREE_COLUMN_THRESHOLD:
+                return {col_names[0]: row[0], col_names[1]: row[1], col_names[2]: row[2]}
+            if col_count == _FOUR_COLUMN_THRESHOLD:
+                return {col_names[0]: row[0], col_names[1]: row[1], col_names[2]: row[2], col_names[3]: row[3]}
+            if col_count == _FIVE_COLUMN_THRESHOLD:
+                return {
+                    col_names[0]: row[0],
+                    col_names[1]: row[1],
+                    col_names[2]: row[2],
+                    col_names[3]: row[3],
+                    col_names[4]: row[4],
+                }
+            return dict(zip(col_names, row, strict=False))
+        return dict(row)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -1252,7 +1245,7 @@ class ArrowResult(StatementResult):
             msg = "Async Arrow batch sources require write_to_storage_async"
             raise TypeError(msg)
         batch_iter: Any = None
-        result_metadata = self.metadata
+        result_metadata = self._metadata
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         table_data = self.data if self._cached_table is None else self._cached_table
         if self._cached_table is None and self._is_single_pass():
@@ -1272,7 +1265,7 @@ class ArrowResult(StatementResult):
                 or callable(getattr(self.data, "to_batches", None))
                 or callable(getattr(self.data, "iter_batches", None))
             ):
-                batch_iter = _resolve_arrow_result_batches_source(self.data)
+                batch_iter = self._resolve_arrow_result_batches_source(self.data)
                 batches = batch_iter
             else:
                 table = coerce_arrow_table(self.data)
@@ -1320,7 +1313,7 @@ class ArrowResult(StatementResult):
         batch_iter: Any = None
         telemetry: StorageTelemetry | None = None
         pending_exc: BaseException | None = None
-        result_metadata = self.metadata
+        result_metadata = self._metadata
         stream_aclose = result_metadata.get("stream_aclose") if isinstance(result_metadata, dict) else None
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         table_data = self.data if self._cached_table is None else self._cached_table
@@ -1343,7 +1336,7 @@ class ArrowResult(StatementResult):
                 or callable(getattr(self.data, "to_batches", None))
                 or callable(getattr(self.data, "iter_batches", None))
             ):
-                batch_iter = _resolve_arrow_result_batches_source(self.data)
+                batch_iter = self._resolve_arrow_result_batches_source(self.data)
                 batches = batch_iter
             else:
                 table = coerce_arrow_table(self.data)
@@ -1403,7 +1396,7 @@ class ArrowResult(StatementResult):
                 "call the row helpers first to keep the rows available"
             )
             raise ValueError(msg)
-        result_metadata = self.metadata
+        result_metadata = self._metadata
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         try:
             table = coerce_arrow_table(self.data)
@@ -1418,6 +1411,36 @@ class ArrowResult(StatementResult):
     def _is_single_pass(self) -> bool:
         data = self.data
         return not (has_arrow_table_stats(data) or isinstance(data, (Sequence, Mapping)))
+
+    def _resolve_arrow_result_batches_source(self, data: Any) -> Any:
+        """Resolve an iterable or batch-producing object into a streaming batch source."""
+        source = data
+        if not isinstance(source, Iterable):
+            to_batches_fn = getattr(source, "to_batches", None)
+            if callable(to_batches_fn):
+                source = to_batches_fn()
+            else:
+                iter_batches_fn = getattr(source, "iter_batches", None)
+                if callable(iter_batches_fn):
+                    source = iter_batches_fn()
+        iterable_source = cast("Iterable[Any]", source)
+        iterator = iter(iterable_source)
+        try:
+            first = next(iterator, _PEEK_EMPTY)
+        except BaseException:
+            close_sync_arrow_source(iterator)
+            raise
+        if first is _PEEK_EMPTY:
+            close_sync_arrow_source(iterator)
+            return ()
+        chained = _ChainedCloseableIterator(first, iterator)
+        if has_arrow_table_stats(first) and not hasattr(first, "combine_chunks"):
+            return chained
+        try:
+            _cols, batch_iter = coerce_arrow_batches(chained)
+        finally:
+            chained.close()
+        return batch_iter
 
 
 @final
@@ -1440,40 +1463,12 @@ class EmptyResult(StatementResult):
         return []
 
 
-def _row_to_dict(row: Any, fmt: RowFormat, col_names: "list[str] | None") -> "dict[str, Any]":
-    """Materialize a single raw row into a dict without allocating a row list."""
-    if fmt == "dict":
-        return cast("dict[str, Any]", row)
-    if fmt == "tuple":
-        col_count = len(col_names) if col_names else 0
-        if col_count == 0 or not col_names:
-            return {}
-        if col_count == 1:
-            return {col_names[0]: row[0]}
-        if col_count == _TWO_COLUMN_THRESHOLD:
-            return {col_names[0]: row[0], col_names[1]: row[1]}
-        if col_count == _THREE_COLUMN_THRESHOLD:
-            return {col_names[0]: row[0], col_names[1]: row[1], col_names[2]: row[2]}
-        if col_count == _FOUR_COLUMN_THRESHOLD:
-            return {col_names[0]: row[0], col_names[1]: row[1], col_names[2]: row[2], col_names[3]: row[3]}
-        if col_count == _FIVE_COLUMN_THRESHOLD:
-            return {
-                col_names[0]: row[0],
-                col_names[1]: row[1],
-                col_names[2]: row[2],
-                col_names[3]: row[3],
-                col_names[4]: row[4],
-            }
-        return dict(zip(col_names, row, strict=False))
-    return dict(row)
-
-
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class CachedSelectResult(SQLResult):
     """Optimized flat-slot SELECT result constructed by cached query fast paths."""
 
-    __slots__ = ()
+    __slots__ = ("_lazy_cached_state", "_lazy_compiled_sql", "_lazy_config", "_lazy_params", "_lazy_sql")
 
     def __init__(
         self,
@@ -1489,17 +1484,17 @@ class CachedSelectResult(SQLResult):
         last_inserted_id: int | str | None = None,
     ) -> None:
         self._statement = None
-        self._lazy_sql = sql
-        self._lazy_config = config
-        self._lazy_cached_state = cached_state
-        self._lazy_compiled_sql = compiled_sql
-        self._lazy_params = params
+        self._lazy_sql: str = sql
+        self._lazy_config: StatementConfig = config
+        self._lazy_cached_state: ProcessedState = cached_state
+        self._lazy_compiled_sql: str = compiled_sql
+        self._lazy_params: Any = params
         self._operation_type = "SELECT"
         self.data = data
         self.rows_affected = rows_affected
         self.last_inserted_id = last_inserted_id
         self.execution_time = None
-        self.metadata = _DEFAULT_DML_METADATA
+        self._metadata = None
 
         self.error = None
         self.operation_index = None
@@ -1522,6 +1517,37 @@ class CachedSelectResult(SQLResult):
         self.total_statements = 0
         self.successful_statements = 0
 
+    @property
+    def statement(self) -> "SQL":
+        """Return the executed SQL statement, materializing it on demand for fast-path results."""
+        stmt = self._statement
+        if stmt is not None:
+            return stmt
+        cached_state = self._lazy_cached_state
+        direct_state = ProcessedState(
+            compiled_sql=self._lazy_compiled_sql or cached_state.compiled_sql,
+            execution_parameters=self._lazy_params,
+            parsed_expression=cached_state.parsed_expression,
+            operation_type=cached_state.operation_type,
+            input_named_parameters=cached_state.input_named_parameters,
+            applied_wrap_types=cached_state.applied_wrap_types,
+            filter_hash=cached_state.filter_hash,
+            parameter_fingerprint=cached_state.parameter_fingerprint,
+            parameter_casts=cached_state.parameter_casts,
+            validation_errors=cached_state.validation_errors,
+            parameter_profile=cached_state.parameter_profile,
+            operation_profile=cached_state.operation_profile,
+            is_many=False,
+            expression_is_shared=True,
+        )
+        stmt = SQL._create_cached_direct(self._lazy_sql, self._lazy_config, direct_state, pooled=False)
+        self._statement = stmt
+        return stmt
+
+    @statement.setter
+    def statement(self, value: "SQL") -> None:
+        self._statement = value
+
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -1538,16 +1564,11 @@ class DMLResult(SQLResult):
         self, op_type: "OperationType", rows_affected: int = 0, last_inserted_id: int | str | None = None
     ) -> None:
         self._statement = _EMPTY_RESULT_STATEMENT
-        self._lazy_sql = None
-        self._lazy_config = None
-        self._lazy_cached_state = None
-        self._lazy_compiled_sql = None
-        self._lazy_params = None
         self.data = _EMPTY_RESULT_DATA
         self.rows_affected = rows_affected
         self.last_inserted_id = last_inserted_id
         self.execution_time = None
-        self.metadata = _DEFAULT_DML_METADATA
+        self._metadata = None
 
         self.error = None
         self._operation_type = op_type
@@ -1654,7 +1675,7 @@ class StackResult:
     def from_sql_result(cls, result: "SQLResult") -> "StackResult":
         """Convert a standard SQLResult into a stack-friendly representation."""
 
-        metadata = result.metadata or None
+        metadata = result._metadata or None
         warning = metadata.get("warning") if metadata else None
         return cls(result=result, rows_affected=result.rows_affected, warning=warning, metadata=metadata)
 
@@ -1665,7 +1686,7 @@ class StackResult:
         External/extension API: not called internally.
         """
 
-        metadata = result.metadata or None
+        metadata = result._metadata or None
         return cls(result=result, rows_affected=result.rows_affected, metadata=metadata)
 
     @classmethod
@@ -1831,3 +1852,30 @@ def create_arrow_result(
         metadata=metadata,
         schema=schema,
     )
+
+
+class _ChainedCloseableIterator:
+    """Chain a peeked first item with an iterator while releasing the first item and forwarding close()."""
+
+    __slots__ = ("_exhausted_first", "_first", "_iterator")
+
+    def __init__(self, first: Any, iterator: Iterator[Any]) -> None:
+        self._first = first
+        self._iterator = iterator
+        self._exhausted_first = False
+
+    def __iter__(self) -> "_ChainedCloseableIterator":
+        return self
+
+    def __next__(self) -> Any:
+        if not self._exhausted_first:
+            self._exhausted_first = True
+            first = self._first
+            self._first = None
+            return first
+        return next(self._iterator)
+
+    def close(self) -> None:
+        self._exhausted_first = True
+        self._first = None
+        close_sync_arrow_source(self._iterator)

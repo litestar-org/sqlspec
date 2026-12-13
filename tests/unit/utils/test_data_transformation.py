@@ -4,7 +4,13 @@ Tests the transform_dict_keys function and related utilities for field name
 conversion when mapping database results to schema objects.
 """
 
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
 from sqlspec.utils.schema import transform_dict_keys
+from sqlspec.utils.schema._coercers import is_sequence_input, partial_evict_dict
 from sqlspec.utils.text import camelize, kebabize, pascalize
 
 
@@ -341,3 +347,203 @@ def test_transform_dict_keys_numeric_in_keys() -> None:
     result = transform_dict_keys(data, camelize)
     expected = {"field1": "value1", "field2a": "value2a", "userId123": "user123", "item456Name": "item456"}
     assert result == expected
+
+
+class _CustomDict(dict[Any, Any]):
+    """Dictionary subclass for recursive fallback testing."""
+
+
+class _CustomList(list[Any]):
+    """List subclass for recursive fallback testing."""
+
+
+class _CustomStr(str):
+    """String subclass for non-exact str key testing."""
+
+    __slots__ = ()
+
+
+@pytest.mark.parametrize(
+    ("converter", "expected_keys"),
+    [
+        pytest.param(camelize, ("userId", "firstName", "isActive"), id="camelize"),
+        pytest.param(kebabize, ("user-id", "first-name", "is-active"), id="kebabize"),
+        pytest.param(pascalize, ("UserId", "FirstName", "IsActive"), id="pascalize"),
+    ],
+)
+def test_transform_dict_keys_homogeneous_flat_list_fast_path(
+    converter: Callable[[str], str], expected_keys: tuple[str, str, str]
+) -> None:
+    """Homogeneous 100-row flat dict lists convert each key once and map all rows accurately."""
+    calls: list[str] = []
+
+    def counting_converter(key: str) -> str:
+        calls.append(key)
+        return converter(key)
+
+    rows = [{"user_id": i, "first_name": f"User{i}", "is_active": i % 2 == 0} for i in range(100)]
+    result = transform_dict_keys(rows, counting_converter)
+
+    assert len(calls) == 3
+    assert len(result) == 100
+    k0, k1, k2 = expected_keys
+    assert result == [{k0: i, k1: f"User{i}", k2: i % 2 == 0} for i in range(100)]
+    assert list(result[0].keys()) == list(expected_keys)
+    assert list(result[99].keys()) == list(expected_keys)
+
+
+@pytest.mark.parametrize(
+    ("rows", "converter", "expected"),
+    [
+        pytest.param(
+            [{"a": 1, "b": 2}, {"b": 20, "a": 10}], str.upper, [{"A": 1, "B": 2}, {"B": 20, "A": 10}], id="ab"
+        ),
+        pytest.param(
+            [{"first_name": "Ada", "last_name": "Lovelace"}, {"last_name": "Turing", "first_name": "Alan"}],
+            camelize,
+            [{"firstName": "Ada", "lastName": "Lovelace"}, {"lastName": "Turing", "firstName": "Alan"}],
+            id="snake_case",
+        ),
+    ],
+)
+def test_transform_dict_keys_same_key_set_different_insertion_order(
+    rows: list[dict[str, Any]], converter: Callable[[str], str], expected: list[dict[str, Any]]
+) -> None:
+    """Rows sharing the same key set in different insertion orders never swap values."""
+    result = transform_dict_keys(rows, converter)
+
+    assert result == expected
+    assert [list(row.keys()) for row in result] == [list(row.keys()) for row in expected]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param(
+            [{"user_id": 1, "meta_info": None}, {"user_id": 2, "meta_info": {"inner_key": "value"}}],
+            [{"userId": 1, "metaInfo": None}, {"userId": 2, "metaInfo": {"innerKey": "value"}}],
+            id="nested_dict_in_later_row",
+        ),
+        pytest.param(
+            [{"user_id": 1, "items_list": [{"item_id": 10}]}, {"user_id": 2, "items_list": []}],
+            [{"userId": 1, "itemsList": [{"itemId": 10}]}, {"userId": 2, "itemsList": []}],
+            id="nested_list_in_first_row",
+        ),
+        pytest.param(
+            [{"user_id": 1, "meta_info": _CustomDict(inner_key="a")}, {"user_id": 2, "meta_info": None}],
+            [{"userId": 1, "metaInfo": {"innerKey": "a"}}, {"userId": 2, "metaInfo": None}],
+            id="dict_subclass_value",
+        ),
+        pytest.param(
+            [{"user_id": 1, "items_list": None}, {"user_id": 2, "items_list": _CustomList([{"nested_field": 42}])}],
+            [{"userId": 1, "itemsList": None}, {"userId": 2, "itemsList": [{"nestedField": 42}]}],
+            id="list_subclass_value",
+        ),
+        pytest.param(
+            [_CustomDict(user_id=1), {"user_id": 2}], [{"userId": 1}, {"userId": 2}], id="dict_subclass_first_row"
+        ),
+        pytest.param(
+            [{"user_id": 1}, _CustomDict(user_id=2)], [{"userId": 1}, {"userId": 2}], id="dict_subclass_second_row"
+        ),
+        pytest.param(
+            _CustomList([{"user_id": 1}, {"user_id": 2}]), [{"userId": 1}, {"userId": 2}], id="list_subclass_container"
+        ),
+    ],
+)
+def test_transform_dict_keys_list_nested_and_subclass_fallback(payload: Any, expected: list[dict[str, Any]]) -> None:
+    """Nested dicts/lists and dict/list subclasses take the recursive fallback."""
+    assert transform_dict_keys(payload, camelize) == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [{1: "one", "user_id": 10}, {1: "two", "user_id": 20}],
+            [{1: "one", "userId": 10}, {1: "two", "userId": 20}],
+            id="int_key_in_first_row",
+        ),
+        pytest.param(
+            [{"user_id": 10, "item_code": "a"}, {1: "two", "user_id": 20}],
+            [{"userId": 10, "itemCode": "a"}, {1: "two", "userId": 20}],
+            id="int_key_in_second_row",
+        ),
+        pytest.param(
+            [{_CustomStr("user_id"): 10}, {_CustomStr("user_id"): 20}],
+            [{"userId": 10}, {"userId": 20}],
+            id="str_subclass_key",
+        ),
+    ],
+)
+def test_transform_dict_keys_list_non_str_keys(rows: list[dict[Any, Any]], expected: list[dict[Any, Any]]) -> None:
+    """Lists containing non-str or str-subclass keys preserve exact key semantics."""
+    assert transform_dict_keys(rows, camelize) == expected
+
+
+@pytest.mark.parametrize("error_type", [ValueError, TypeError, AttributeError])
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [{"user_id": 1, "bad_key": "a"}, {"user_id": 2, "bad_key": "b"}],
+            [{"userId": 1, "bad_key": "a"}, {"userId": 2, "bad_key": "b"}],
+            id="error_in_first_row",
+        ),
+        pytest.param(
+            [{"user_id": 1}, {"bad_key": "b", "user_id": 2}],
+            [{"userId": 1}, {"bad_key": "b", "userId": 2}],
+            id="error_in_later_row",
+        ),
+    ],
+)
+def test_transform_dict_keys_list_failing_converter(
+    error_type: type[Exception], rows: list[dict[str, Any]], expected: list[dict[str, Any]]
+) -> None:
+    """Converter TypeError, ValueError, and AttributeError fall back and preserve original keys."""
+
+    def failing_converter(key: str) -> str:
+        if key == "bad_key":
+            msg = "cannot convert key"
+            raise error_type(msg)
+        return camelize(key)
+
+    assert transform_dict_keys(rows, failing_converter) == expected
+
+
+@pytest.mark.parametrize(
+    ("cache", "max_size", "expected"),
+    [
+        pytest.param({"a": 1, "b": 2}, 4, {"a": 1, "b": 2}, id="below_capacity"),
+        pytest.param({"a": 1, "b": 2, "c": 3, "d": 4}, 4, {"c": 3, "d": 4}, id="at_capacity_keeps_newest_half"),
+        pytest.param({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}, 4, {"d": 4, "e": 5}, id="above_capacity_keeps_newest"),
+        pytest.param({"a": 1, "b": 2, "c": 3}, 1, {}, id="max_size_one_clears"),
+        pytest.param({"a": 1}, 0, {}, id="max_size_zero_clears"),
+    ],
+)
+def test_partial_evict_dict(cache: dict[str, int], max_size: int, expected: dict[str, int]) -> None:
+    """partial_evict_dict copies below capacity and retains the newest max_size // 2 entries when full."""
+    result = partial_evict_dict(cache, max_size)
+
+    assert result == expected
+    assert result is not cache
+    assert list(result.items()) == list(expected.items())
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param([1, 2], True, id="list"),
+        pytest.param((1, 2), True, id="tuple"),
+        pytest.param(range(3), True, id="range"),
+        pytest.param(_CustomList([1]), True, id="list_subclass"),
+        pytest.param("abc", False, id="str"),
+        pytest.param(b"abc", False, id="bytes"),
+        pytest.param(bytearray(b"abc"), False, id="bytearray"),
+        pytest.param({"a": 1}, False, id="dict"),
+        pytest.param(42, False, id="int"),
+        pytest.param(None, False, id="none"),
+    ],
+)
+def test_is_sequence_input(value: Any, expected: bool) -> None:
+    """is_sequence_input accepts non-text sequences and rejects mappings, text, bytes, and scalars."""
+    assert is_sequence_input(value) is expected

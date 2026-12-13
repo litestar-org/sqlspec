@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.sanic._state import tenant_receipt_key
-from sqlspec.utils.adapters import resolve_adapter_name
+from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS, merge_tenant_payload, tenant_receipt_key
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
 
@@ -27,20 +26,7 @@ __all__ = (
 )
 
 _MISSING = object()
-_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = frozenset({
-    "adbc",
-    "arrow_odbc",
-    "asyncpg",
-    "cockroach_asyncpg",
-    "db2",
-    "duckdb",
-    "pg8000",
-    "psqlpy",
-    "pydrda",
-    "snowflake",
-    "sybase",
-    "teradata",
-})
+_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
 
 
 def get_context_value(context: Any, key: str, default: Any = _MISSING) -> Any:
@@ -187,7 +173,9 @@ def set_request_tenant(
     payload = tenant_id if isinstance(tenant_id, TenantContextPayload) else TenantContextPayload(tenant_id)
     if variables is not None:
         payload = TenantContextPayload(
-            payload.tenant_id, variables={**payload.variables, **variables}, is_bypass=payload.is_bypass
+            payload.tenant_id,
+            variables=merge_tenant_payload(dict(payload.variables), dict(variables)),
+            is_bypass=payload.is_bypass,
         )
     set_context_value(ctx, tenant_receipt_key(key), payload)
     return payload
@@ -204,9 +192,18 @@ def get_request_tenant(request: Any, config_state: "SanicConfigState") -> Any:
     return None
 
 
+@deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
+def get_or_create_session(request: Any, config_state: "SanicConfigState") -> Any:
+    """Return the request's database session.
+
+    Deprecated alias of :func:`get_or_create_db_session`.
+    """
+    return get_or_create_db_session(request, config_state)
+
+
 def _resolve_or_build_db_session(request: Any, config_state: "SanicConfigState") -> tuple[Any, bool]:
     """Return the cached request session or build and cache a fresh one."""
-    session_instance_key = f"{config_state.session_key}_instance"
+    session_instance_key = config_state.session_instance_key
     existing_session = get_context_value(request.ctx, session_instance_key, None)
     if existing_session is not None:
         return existing_session, False
@@ -218,19 +215,7 @@ def _resolve_or_build_db_session(request: Any, config_state: "SanicConfigState")
             driver_features=config.driver_features,
         )
     )
-    if (
-        config_state.commit_mode in {"manual", "autocommit", "autocommit_include_redirect"}
-        and resolve_adapter_name(config) in _LAZY_BEGIN_ADAPTERS
-    ):
+    if config_state.auto_begin_on_write:
         session._auto_begin_on_write = True
     set_context_value(request.ctx, session_instance_key, session)
     return session, True
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
-def get_or_create_session(request: Any, config_state: "SanicConfigState") -> Any:
-    """Return the request's database session.
-
-    Deprecated alias of :func:`get_or_create_db_session`.
-    """
-    return get_or_create_db_session(request, config_state)

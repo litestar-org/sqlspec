@@ -7,8 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from sqlspec.exceptions import StoragePathTraversalError
-from sqlspec.storage._paths import parse_file_uri_path, resolve_storage_path
+from sqlspec.exceptions import FileExistsInStorageError, StorageOperationFailedError, StoragePathTraversalError
+from sqlspec.storage._paths import (
+    check_local_delete_target,
+    ensure_path_within_root,
+    parse_file_uri_path,
+    resolve_storage_path,
+)
 from sqlspec.storage.backends.local import LocalStore
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED, PYARROW_INSTALLED
 
@@ -236,3 +241,104 @@ def test_local_store_rejects_outside_file_uri_and_resolves_inside_file_uri(tmp_p
         store.resolve_uri("file:///etc/passwd")
     with pytest.raises(StoragePathTraversalError):
         store.glob_sync("file:///etc/*.txt")
+
+
+@pytest.mark.parametrize("dangling", [False, True], ids=["existing-outside", "dangling-outside"])
+@pytest.mark.parametrize(
+    "operation",
+    ["read", "write_overwrite_true", "write_overwrite_false"],
+    ids=["read", "write-overwrite", "write-excl"],
+)
+def test_local_store_symlink_escape_blocked_on_fast_path_ops(tmp_path: Path, dangling: bool, operation: str) -> None:
+    """Single-segment escaping symlinks raise StoragePathTraversalError across read, overwrite, and exclusive writes."""
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    outside_file = outside / "secret.txt"
+    if not dangling:
+        outside_file.write_bytes(b"outside-secret")
+
+    escape_link = root / "escape.txt"
+    escape_link.symlink_to(outside_file)
+    store = LocalStore(str(root))
+
+    with pytest.raises(StoragePathTraversalError):
+        if operation == "read":
+            store.read_bytes_sync("escape.txt")
+        elif operation == "write_overwrite_true":
+            store.write_bytes_sync("escape.txt", b"tampered", overwrite=True)
+        else:
+            store.write_bytes_sync("escape.txt", b"tampered", overwrite=False)
+
+    if dangling:
+        assert not outside_file.exists()
+    else:
+        assert outside_file.read_bytes() == b"outside-secret"
+
+
+def test_local_store_in_root_symlink_eexist_raises_file_exists_not_traversal(tmp_path: Path) -> None:
+    """An in-root symlink on overwrite=False raises FileExistsInStorageError rather than StoragePathTraversalError."""
+    root = tmp_path / "root"
+    root.mkdir()
+    inside = root / "inside.txt"
+    inside.write_bytes(b"inside")
+    (root / "in_link.txt").symlink_to(inside)
+
+    store = LocalStore(str(root))
+    with pytest.raises(FileExistsInStorageError):
+        store.write_bytes_sync("in_link.txt", b"new", overwrite=False)
+    assert inside.read_bytes() == b"inside"
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    ["%2e%2e", "%2E%2E", "prefix%2foutside.txt", "prefix%5coutside.txt", "data%00.bin", "data\x00.bin"],
+    ids=["pct-dots-lower", "pct-dots-upper", "pct-slash", "pct-backslash", "pct-nul", "raw-nul"],
+)
+@pytest.mark.parametrize(
+    "operation",
+    ["read", "write_overwrite_true", "write_overwrite_false"],
+    ids=["read", "write-overwrite", "write-excl"],
+)
+def test_local_store_single_segment_encoded_controls_bypass_fast_path(
+    tmp_path: Path, candidate: str, operation: str
+) -> None:
+    """Single-segment percent-encoded controls and NUL bytes bypass the fast path and raise StoragePathTraversalError."""
+    store = LocalStore(str(tmp_path))
+
+    with pytest.raises(StoragePathTraversalError):
+        if operation == "read":
+            store.read_bytes_sync(candidate)
+        elif operation == "write_overwrite_true":
+            store.write_bytes_sync(candidate, b"blocked", overwrite=True)
+        else:
+            store.write_bytes_sync(candidate, b"blocked", overwrite=False)
+
+
+def test_path_containment_helpers_with_root_resolved_flag(tmp_path: Path) -> None:
+    """Internal containment helpers preserve identical enforcement when root_resolved=True."""
+    root = (tmp_path / "root").resolve()
+    root.mkdir()
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir()
+    outside_file = outside / "secret.txt"
+    outside_file.write_bytes(b"secret")
+    (root / "escape.txt").symlink_to(outside_file)
+    subdir = root / "subdir"
+    subdir.mkdir()
+
+    assert ensure_path_within_root("nested/file.txt", root, root_resolved=True) == "nested/file.txt"
+    assert ensure_path_within_root(".", root, root_resolved=True) == ""
+
+    with pytest.raises(StoragePathTraversalError):
+        ensure_path_within_root("escape.txt", root, root_resolved=True)
+    with pytest.raises(StoragePathTraversalError):
+        ensure_path_within_root("../outside/secret.txt", root, root_resolved=True)
+
+    with pytest.raises(StorageOperationFailedError, match="storage root"):
+        check_local_delete_target(root, root, recursive=True, root_resolved=True)
+    with pytest.raises(StorageOperationFailedError, match="recursive=True"):
+        check_local_delete_target(subdir, root, recursive=False, root_resolved=True)
+    check_local_delete_target(subdir, root, recursive=True, root_resolved=True)

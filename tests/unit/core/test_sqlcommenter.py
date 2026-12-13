@@ -1,8 +1,11 @@
 """Tests for sqlspec.core.sqlcommenter — Google SQLCommenter spec compliance via sqlglot AST."""
 
+import sys
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 import sqlglot
 from sqlglot import exp
 
@@ -23,6 +26,7 @@ from sqlspec.core.sqlcommenter import (
     strip_sqlcomment,
 )
 from sqlspec.utils.correlation import CorrelationContext
+from tests.conftest import requires_patchable_internals
 
 
 def test_generate_comment_basic() -> None:
@@ -429,8 +433,8 @@ def test_dynamic_sqlcommenter_uses_compiled_cache_without_caching_comment() -> N
     assert "route='%2Ffirst'" not in second_result.compiled_sql
     assert processor.cache_stats["hits"] == 1
     assert processor.cache_stats["misses"] == 1
-    assert processor._last_result is not None
-    assert "route=" not in processor._last_result.compiled_sql
+    assert processor._last_mru is not None
+    assert "route=" not in processor._last_mru[1].compiled_sql
 
 
 def test_statement_config_enable_sqlcommenter() -> None:
@@ -630,3 +634,147 @@ def test_equal_sqlcommenter_statement_configs_share_hash_and_pipeline_fingerprin
     assert StatementPipelineRegistry._fingerprint_config(c1) == StatementPipelineRegistry._fingerprint_config(c2)
     assert c1 != c3
     assert StatementPipelineRegistry._fingerprint_config(c1) != StatementPipelineRegistry._fingerprint_config(c3)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (StatementConfig(enable_sqlcommenter=False), "SELECT 1"),
+        (
+            StatementConfig(
+                enable_sqlcommenter=True,
+                sqlcommenter_attributes={"db_driver": "sqlite"},
+                sqlcommenter_enable_context=False,
+            ),
+            "SELECT 1 /* db_driver='sqlite' */",
+        ),
+        (
+            StatementConfig(
+                enable_sqlcommenter=True,
+                sqlcommenter_attributes={"db_driver": "sqlite"},
+                sqlcommenter_enable_context=True,
+            ),
+            "SELECT 1 /* correlation_id='test-token-placeholder',db_driver='sqlite',route='%2Fitems' */",
+        ),
+    ],
+    ids=["disabled", "enabled-static-only", "enabled-with-context"],
+)
+def test_format_wire_sqlcomment_statement_config_fast_path(config: StatementConfig, expected: str) -> None:
+    """format_wire_sqlcomment handles real StatementConfig instances via its fast path."""
+    with SQLCommenterContext.scope({"route": "/items"}), CorrelationContext.context("test-token-placeholder"):
+        result = format_wire_sqlcomment("SELECT 1", config)
+
+    assert result == expected
+    assert sqlcommenter_module._STATEMENT_CONFIG_CLS is StatementConfig
+
+
+def test_format_wire_sqlcomment_statement_config_raises_no_attribute_error() -> None:
+    """Warm StatementConfig fast path performs direct slot reads without raising AttributeError."""
+    disabled_config = StatementConfig(enable_sqlcommenter=False)
+    enabled_config = StatementConfig(
+        enable_sqlcommenter=True, sqlcommenter_attributes={"db_driver": "sqlite"}, sqlcommenter_enable_context=False
+    )
+    format_wire_sqlcomment("SELECT 1", disabled_config)
+
+    attribute_errors: list[tuple[str, str]] = []
+
+    def trace_exceptions(frame: Any, event: str, arg: Any) -> Any:
+        if event == "exception" and issubclass(arg[0], AttributeError):
+            attribute_errors.append((frame.f_code.co_name, str(arg[1])))
+        return trace_exceptions
+
+    sys.settrace(trace_exceptions)
+    try:
+        assert format_wire_sqlcomment("SELECT 1", disabled_config) == "SELECT 1"
+        assert format_wire_sqlcomment("SELECT 1", enabled_config) == "SELECT 1 /* db_driver='sqlite' */"
+    finally:
+        sys.settrace(None)
+
+    assert attribute_errors == []
+
+
+@pytest.mark.parametrize(
+    ("custom_config", "expected"),
+    [
+        (
+            SimpleNamespace(
+                enable_sqlcommenter=True,
+                sqlcommenter_attributes={"app": "custom"},
+                sqlcommenter_enable_traceparent=False,
+                sqlcommenter_enable_context=False,
+                sqlcommenter_enable_correlation_id=True,
+            ),
+            "SELECT 1 /* app='custom',correlation_id='test-token-placeholder' */",
+        ),
+        (
+            SimpleNamespace(
+                enable_sqlcommenter=True,
+                sqlcommenter_attributes={"app": "custom"},
+                sqlcommenter_enable_traceparent=False,
+                sqlcommenter_enable_context=False,
+                sqlcommenter_enable_correlation_id=False,
+            ),
+            "SELECT 1 /* app='custom' */",
+        ),
+        (SimpleNamespace(enable_sqlcommenter=False), "SELECT 1"),
+        ({"enable_sqlcommenter": True, "sqlcommenter_attributes": {"app": "ignored"}}, "SELECT 1"),
+    ],
+    ids=["duck-typed-correlation-id", "duck-typed-static-only", "duck-typed-disabled", "dict-config-ignored"],
+)
+def test_format_wire_sqlcomment_duck_typed_custom_config(custom_config: Any, expected: str) -> None:
+    """format_wire_sqlcomment retains getattr fallback for duck-typed custom configs."""
+    with CorrelationContext.context("test-token-placeholder"):
+        result = format_wire_sqlcomment("SELECT 1", custom_config)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected"),
+    [
+        ("SELECT 1", "SELECT 1 /* app='new' */"),
+        ("SELECT 1;", "SELECT 1 /* app='new' */;"),
+        ("SELECT 1 /* app='old' */", "SELECT 1 /* app='new' */"),
+        ("SELECT 1 /* app='old' */;", "SELECT 1 /* app='new' */;"),
+        ("SELECT /*+ INDEX(t idx) */ 1", "SELECT /*+ INDEX(t idx) */ 1 /* app='new' */"),
+    ],
+    ids=["plain", "semicolon", "replace-comment", "replace-comment-semicolon", "preserve-hint"],
+)
+def test_format_wire_and_append_sqlcomment_block_comment_handling(raw_sql: str, expected: str) -> None:
+    """Both format_wire_sqlcomment and append_sqlcomment handle SQL with and without block comments."""
+    config = StatementConfig(enable_sqlcommenter=True, sqlcommenter_attributes={"app": "new"})
+
+    assert format_wire_sqlcomment(raw_sql, config) == expected
+    assert append_sqlcomment(raw_sql, {"app": "new"}) == expected
+
+
+@requires_patchable_internals
+def test_format_wire_and_append_sqlcomment_skip_strip_without_comment_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """strip_sqlcomment is bypassed when SQL contains no block-comment marker."""
+    real_strip = sqlcommenter_module.strip_sqlcomment
+    strip_calls = 0
+
+    def spy_strip(sql: str) -> str:
+        nonlocal strip_calls
+        strip_calls += 1
+        return real_strip(sql)
+
+    monkeypatch.setattr(sqlcommenter_module, "strip_sqlcomment", spy_strip)
+    config = StatementConfig(enable_sqlcommenter=True, sqlcommenter_attributes={"app": "new"})
+
+    assert format_wire_sqlcomment("SELECT 1", config) == "SELECT 1 /* app='new' */"
+    assert append_sqlcomment("SELECT 1", {"app": "new"}) == "SELECT 1 /* app='new' */"
+    assert strip_calls == 0
+
+    assert format_wire_sqlcomment("SELECT 1 /* app='old' */", config) == "SELECT 1 /* app='new' */"
+    assert append_sqlcomment("SELECT 1 /* app='old' */", {"app": "new"}) == "SELECT 1 /* app='new' */"
+    assert strip_calls == 2
+
+
+@requires_patchable_internals
+def test_format_wire_sqlcomment_lazy_caches_statement_config_cls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_STATEMENT_CONFIG_CLS is lazily populated from sys.modules on first StatementConfig call."""
+    monkeypatch.setattr(sqlcommenter_module, "_STATEMENT_CONFIG_CLS", None)
+
+    assert format_wire_sqlcomment("SELECT 1", StatementConfig(enable_sqlcommenter=False)) == "SELECT 1"
+    assert sqlcommenter_module._STATEMENT_CONFIG_CLS is StatementConfig

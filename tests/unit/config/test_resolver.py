@@ -350,7 +350,6 @@ def test_assert_guards_default_serializer_raises_runtime_error_if_fallback_does_
 
     monkeypatch.setattr(json_module, "_default_serializer", None)
     monkeypatch.setattr(json_module, "MSGSPEC_INSTALLED", False)
-    monkeypatch.setattr(json_module, "ORJSON_INSTALLED", False)
     monkeypatch.setattr(json_module, "StandardLibSerializer", lambda: None)
     with pytest.raises(RuntimeError, match="No JSON serializer available"):
         json_module.get_default_serializer()

@@ -7,8 +7,6 @@ and driver system for database versioning.
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from sqlspec import _COMPILED
-
 if TYPE_CHECKING:
     from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands, create_migration_commands
     from sqlspec.migrations.loaders import (
@@ -96,9 +94,3 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | _EXPORTS.keys())
-
-
-if _COMPILED:
-    for _name in __all__:
-        if _name not in globals() and _EXPORTS[_name][0] != "sqlspec.migrations.commands":
-            __getattr__(_name)

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from mypy_extensions import mypyc_attr, trait
 
 from sqlspec.adapters.db2.core import TABLE_EXISTS_SQL, split_db2_table_name, utc_now
-from sqlspec.builder import sql
+from sqlspec.builder._factory import sql
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -13,8 +13,10 @@ from sqlspec.utils.text import normalize_identifier, quote_identifier
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlspec.builder import CreateTable, Insert
-    from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
+    from sqlspec.builder._ddl import CreateTable
+    from sqlspec.builder._insert import Insert
+    from sqlspec.driver._async import AsyncDriverAdapterBase
+    from sqlspec.driver._sync import SyncDriverAdapterBase
 
 __all__ = (
     "Db2AsyncMigrationTracker",
@@ -22,18 +24,6 @@ __all__ = (
     "Db2SyncMigrationTracker",
     "build_guarded_drop_table",
 )
-
-
-def _dictionary_identifier(catalog_name: str) -> str:
-    """Return a catalog name in the form the Db2 data dictionary resolves back to that exact name.
-
-    Args:
-        catalog_name: Exact name stored in the Db2 catalog.
-
-    Returns:
-        The name, quoted when the dictionary's normalization would otherwise change it.
-    """
-    return catalog_name if normalize_identifier(catalog_name, "db2") == catalog_name else quote_identifier(catalog_name)
 
 
 def build_guarded_drop_table(table_name: str, statement: str) -> DropStatement:
@@ -58,6 +48,31 @@ class Db2MigrationTrackerMixin:
 
     version_table: str
 
+    def catalog_schema_name(self) -> "str | None":
+        """Return the tracking table's catalog schema in the form the Db2 data dictionary accepts.
+
+        Returns:
+            Schema name for metadata lookups, or None when the table is unqualified.
+        """
+        schema, _ = split_db2_table_name(self.version_table)
+        return None if schema is None else self._dictionary_identifier(schema)
+
+    @staticmethod
+    def _dictionary_identifier(catalog_name: str) -> str:
+        """Return a catalog name in the form the Db2 data dictionary resolves back to that exact name.
+
+        Args:
+            catalog_name: Exact name stored in the Db2 catalog.
+
+        Returns:
+            The name, quoted when the dictionary's normalization would otherwise change it.
+        """
+        return (
+            catalog_name
+            if normalize_identifier(catalog_name, "db2") == catalog_name
+            else quote_identifier(catalog_name)
+        )
+
     def _tracking_table_ddl(self) -> "CreateTable":
         """Return Db2 DDL for the migration tracking table.
 
@@ -79,15 +94,6 @@ class Db2MigrationTrackerMixin:
             .column("replaces", "VARCHAR(1000)")
         )
 
-    def catalog_schema_name(self) -> "str | None":
-        """Return the tracking table's catalog schema in the form the Db2 data dictionary accepts.
-
-        Returns:
-            Schema name for metadata lookups, or None when the table is unqualified.
-        """
-        schema, _ = split_db2_table_name(self.version_table)
-        return None if schema is None else _dictionary_identifier(schema)
-
     def _tracking_schema_target(self) -> SchemaTarget:
         """Return the schema target that reads the tracking table's columns by its catalog names.
 
@@ -96,8 +102,8 @@ class Db2MigrationTrackerMixin:
         """
         target = SchemaTarget(self.version_table, self._tracking_table_ddl())
         schema, table = split_db2_table_name(self.version_table)
-        target.table_name = _dictionary_identifier(table)
-        target.schema = None if schema is None else _dictionary_identifier(schema)
+        target.table_name = self._dictionary_identifier(table)
+        target.schema = None if schema is None else self._dictionary_identifier(schema)
         return target
 
     def _tracking_table_exists_sql(self) -> "tuple[str, tuple[str | None, str]]":

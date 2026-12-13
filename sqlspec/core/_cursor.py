@@ -17,8 +17,29 @@ from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec._typing import msgspec_cursor_decode, msgspec_cursor_encode
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
+
+try:
+    from librt.base64 import b64encode as _b64encode
+    from librt.base64 import urlsafe_b64decode as _urlsafe_b64decode
+    from librt.base64 import urlsafe_b64encode as _urlsafe_b64encode
+except ImportError:
+    from base64 import b64encode as _b64encode
+    from base64 import urlsafe_b64decode as _urlsafe_b64decode
+    from base64 import urlsafe_b64encode as _urlsafe_b64encode
+
+try:
+    from msgspec import DecodeError as _RealMsgspecDecodeError
+    from msgspec.json import Decoder as _MsgspecJsonDecoder
+    from msgspec.json import Encoder as _MsgspecJsonEncoder
+
+    MsgspecDecodeError: type[Exception] = _RealMsgspecDecodeError
+    _MSGSPEC_CURSOR_ENCODE: Callable[[dict[str, Any]], bytes] | None = _MsgspecJsonEncoder(order="deterministic").encode
+    _MSGSPEC_CURSOR_DECODE: Callable[[bytes], Any] | None = _MsgspecJsonDecoder().decode
+except ImportError:
+    MsgspecDecodeError = ValueError
+    _MSGSPEC_CURSOR_ENCODE = None
+    _MSGSPEC_CURSOR_DECODE = None
 
 __all__ = (
     "CURSOR_TOKEN_MAX_LENGTH",
@@ -48,14 +69,6 @@ _B64_PART_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _CURSOR_TAG_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,15}")
 
 
-def _encode_cursor_payload(payload: "dict[str, Any]") -> bytes:
-    return msgspec_cursor_encode(payload)
-
-
-def _decode_cursor_payload(raw_bytes: bytes) -> Any:
-    return msgspec_cursor_decode(raw_bytes)
-
-
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class DecodedCursor:
@@ -71,7 +84,7 @@ class DecodedCursor:
 _ENCODERS: dict[type, tuple[str, Callable[[Any], str]]] = {
     float: ("f", repr),
     str: ("s", str),
-    bytes: ("y", lambda value: base64.b64encode(value).decode("ascii")),
+    bytes: ("y", lambda value: _b64encode(value).decode("ascii")),
     Decimal: ("d", str),
     UUID: ("u", str),
     dt.datetime: ("dt", lambda value: value.isoformat()),
@@ -291,7 +304,7 @@ def encode_cursor(
         payload["i"] = issued_at
         payload["e"] = expires_at
 
-    plaintext = _encode_cursor_payload(payload)
+    plaintext = msgspec_cursor_encode(payload)
     if encrypted:
         assert secret is not None
         encryption_key, mac_key = _derive_encryption_keys(secret)
@@ -361,8 +374,8 @@ def decode_cursor(
         raise InvalidCursorError(msg)
 
     try:
-        payload = _decode_cursor_payload(raw_bytes)
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        payload = msgspec_cursor_decode(raw_bytes)
+    except (MsgspecDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc
     if (
@@ -385,6 +398,30 @@ def decode_cursor(
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc
     return DecodedCursor(values, payload["d"] == "b")
+
+
+def _stdlib_cursor_encode(payload: "dict[str, Any]") -> bytes:
+    """Encode cursor payload deterministically using stdlib JSON with raw UTF-8 output."""
+    import json
+
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def _stdlib_cursor_decode(raw_bytes: bytes) -> Any:
+    """Decode UTF-8 JSON cursor bytes using stdlib JSON."""
+    import json
+
+    return json.loads(raw_bytes.decode("utf-8"))
+
+
+msgspec_cursor_encode: Callable[[dict[str, Any]], bytes] = (
+    _MSGSPEC_CURSOR_ENCODE if _MSGSPEC_CURSOR_ENCODE is not None else _stdlib_cursor_encode
+)
+msgspec_cursor_decode: Callable[[bytes], Any] = (
+    _MSGSPEC_CURSOR_DECODE if _MSGSPEC_CURSOR_DECODE is not None else _stdlib_cursor_decode
+)
 
 
 def _float(value: str) -> float:
@@ -468,8 +505,8 @@ def _decode_signed_parts(parts: "list[str]", *, secret: bytes | None, encrypted:
             msg = "Invalid pagination cursor: signature mismatch"
             raise InvalidCursorError(msg)
     try:
-        return base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
-    except binascii.Error as exc:
+        return _urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    except (binascii.Error, ValueError) as exc:
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc
 
@@ -495,8 +532,8 @@ def _decode_encrypted_parts(parts: "list[str]", *, secret: bytes | None, encrypt
         msg = "Invalid pagination cursor: signature mismatch"
         raise InvalidCursorError(msg)
     try:
-        sealed = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
-    except binascii.Error as exc:
+        sealed = _urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+    except (binascii.Error, ValueError) as exc:
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc
     if len(sealed) < _NONCE_LENGTH:
@@ -557,7 +594,7 @@ def _encode_value(value: Any) -> list[Any]:
 
 
 def _b64(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+    return _urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
 def _decode_value(entry: Any) -> Any:

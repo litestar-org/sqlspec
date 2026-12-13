@@ -35,11 +35,14 @@ from sqlspec.adapters.sybase import (
 from sqlspec.adapters.sybase._typing import SybaseRawCursor
 from sqlspec.adapters.sybase.adk import SybaseADKMemoryStore, SybaseADKStore
 from sqlspec.adapters.sybase.core import (
+    apply_driver_features,
     build_insert_statement,
+    collect_rows,
     execute_cache_hit,
     format_identifier,
     prepare_execute_many_statement,
     prepare_execution_statement,
+    resolve_column_names,
     resolve_column_types,
 )
 from sqlspec.adapters.sybase.events import SybaseEventQueueStore
@@ -2270,3 +2273,256 @@ def test_sybase_select_to_arrow_and_stream_preserve_non_string_all_null_columns(
         "label": "string",
     }
     assert cached_hit.get_data().schema.field("score").type == pa.null()
+
+
+def _mixed_case_description() -> "list[tuple[Any, ...]]":
+    return [
+        ("ID", pymssql.NUMBER, None, None, None, None, False),
+        ("USER_NAME", pymssql.STRING, None, None, None, None, True),
+        ("MixedCase", pymssql.STRING, None, None, None, None, True),
+        ("myCol", pymssql.STRING, None, None, None, None, True),
+        ("1COL", pymssql.STRING, None, None, None, None, True),
+    ]
+
+
+def _expected_mixed_case_columns(lowercase: bool) -> "list[str]":
+    if lowercase:
+        return ["id", "user_name", "MixedCase", "myCol", "1COL"]
+    return ["ID", "USER_NAME", "MixedCase", "myCol", "1COL"]
+
+
+def test_sybase_enable_lowercase_column_names_defaults_to_false() -> None:
+    """SybaseConfig and apply_driver_features default enable_lowercase_column_names to False."""
+    default_config = SybaseConfig()
+    assert default_config.driver_features["enable_lowercase_column_names"] is False
+
+    enabled_config = SybaseConfig(driver_features={"enable_lowercase_column_names": True})
+    assert enabled_config.driver_features["enable_lowercase_column_names"] is True
+
+    _, applied_default = apply_driver_features(default_statement_config, None)
+    assert applied_default["enable_lowercase_column_names"] is False
+
+    _, applied_enabled = apply_driver_features(default_statement_config, {"enable_lowercase_column_names": True})
+    assert applied_enabled["enable_lowercase_column_names"] is True
+
+
+@pytest.mark.parametrize(
+    ("lowercase", "expected_names"),
+    [
+        pytest.param(False, ["ID", "USER_NAME", "MixedCase", "myCol", "1COL", "MY COL", "MY-COL"], id="disabled"),
+        pytest.param(True, ["id", "user_name", "MixedCase", "myCol", "1COL", "MY COL", "MY-COL"], id="enabled"),
+    ],
+)
+def test_sybase_resolve_column_names_and_types_casing_with_shared_cache(
+    lowercase: bool, expected_names: "list[str]"
+) -> None:
+    """resolve_column_names and resolve_column_types fold only all-uppercase ASCII names and isolate cache keys."""
+    description = [
+        ("ID", pymssql.NUMBER, None, None, None, None, False),
+        ("USER_NAME", pymssql.STRING, None, None, None, None, True),
+        ("MixedCase", pymssql.STRING, None, None, None, None, True),
+        ("myCol", pymssql.STRING, None, None, None, None, True),
+        ("1COL", pymssql.STRING, None, None, None, None, True),
+        ("MY COL", pymssql.STRING, None, None, None, None, True),
+        ("MY-COL", pymssql.DATETIME, None, None, None, None, True),
+    ]
+    cache: dict[tuple[int, bool], tuple[Any, list[str]]] = {}
+
+    assert resolve_column_names(description, cache, lowercase=False) == [
+        "ID",
+        "USER_NAME",
+        "MixedCase",
+        "myCol",
+        "1COL",
+        "MY COL",
+        "MY-COL",
+    ]
+    assert resolve_column_names(description, cache, lowercase=lowercase) == expected_names
+    assert resolve_column_names(description, cache, lowercase=lowercase) == expected_names
+    assert resolve_column_names(description, None, lowercase=lowercase) == expected_names
+
+    expected_types = {
+        expected_names[0]: "null",
+        expected_names[1]: "string",
+        expected_names[2]: "string",
+        expected_names[3]: "string",
+        expected_names[4]: "string",
+        expected_names[5]: "string",
+        expected_names[6]: "timestamp",
+    }
+    assert resolve_column_types(description, lowercase=lowercase) == expected_types
+
+
+@pytest.mark.parametrize("lowercase", [False, True], ids=["preserve-case", "lowercase"])
+@pytest.mark.parametrize("as_dict", [False, True], ids=["tuple-rows", "dict-rows"])
+def test_sybase_collect_rows_casing(lowercase: bool, as_dict: bool) -> None:
+    """collect_rows and SybaseDriver.collect_rows normalize tuple and as_dict=True dict rows consistently."""
+    description = _mixed_case_description()
+    expected_columns = _expected_mixed_case_columns(lowercase)
+    raw_row: Any = (
+        {"ID": 1, "USER_NAME": "Ada", "MixedCase": "M", "myCol": "c", "1COL": "n"}
+        if as_dict
+        else (1, "Ada", "M", "c", "n")
+    )
+
+    rows, column_names, row_format = collect_rows([raw_row], description, {}, lowercase=lowercase)
+    assert column_names == expected_columns
+    assert row_format == ("dict" if as_dict else "tuple")
+    if as_dict:
+        assert rows == [dict(zip(expected_columns, (1, "Ada", "M", "c", "n"), strict=True))]
+    else:
+        assert rows == [(1, "Ada", "M", "c", "n")]
+
+    cursor = FakeCursor(rows=[raw_row], description=cast("Any", description))
+    driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cursor)), driver_features={"enable_lowercase_column_names": lowercase}
+    )
+    driver_rows, driver_columns, driver_count = driver.collect_rows(cast("SybaseRawCursor", cursor), [raw_row])
+    assert driver_columns == expected_columns
+    assert driver_count == 1
+    assert driver_rows == rows
+
+
+@pytest.mark.parametrize(
+    ("feature_value", "expected_lowercase"),
+    [
+        pytest.param(None, False, id="default"),
+        pytest.param(False, False, id="disabled"),
+        pytest.param(True, True, id="enabled"),
+    ],
+)
+@pytest.mark.parametrize("as_dict", [False, True], ids=["tuple-rows", "dict-rows"])
+def test_sybase_dispatch_execute_and_cache_hit_lowercase_column_names(
+    feature_value: bool | None, expected_lowercase: bool, as_dict: bool
+) -> None:
+    """dispatch_execute and execute_cache_hit honor enable_lowercase_column_names for tuple and dict rows."""
+    description = _mixed_case_description()
+    expected_columns = _expected_mixed_case_columns(expected_lowercase)
+    raw_row: Any = (
+        {"ID": 1, "USER_NAME": "Ada", "MixedCase": "M", "myCol": "c", "1COL": "n"}
+        if as_dict
+        else (1, "Ada", "M", "c", "n")
+    )
+    expected_row = dict(zip(expected_columns, (1, "Ada", "M", "c", "n"), strict=True))
+    expected_types = {
+        expected_columns[0]: "null",
+        expected_columns[1]: "string",
+        expected_columns[2]: "string",
+        expected_columns[3]: "string",
+        expected_columns[4]: "string",
+    }
+
+    driver_features: dict[str, Any] = {} if feature_value is None else {"enable_lowercase_column_names": feature_value}
+    cursor = FakeCursor(rows=[raw_row], description=cast("Any", description))
+    driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cursor)),
+        statement_config=default_statement_config.replace(enable_caching=True),
+        driver_features=driver_features,
+    )
+    sql = "SELECT ID, USER_NAME, MixedCase, myCol, [1COL] FROM dbo.users WHERE ID = ?"
+
+    cold_result = driver.execute(sql, 1)
+    warm_result = driver.execute(sql, 2)
+    direct_result = _run_cache_hit_executor(driver, sql, (3,))
+
+    for result in (cold_result, warm_result, direct_result):
+        assert result is not None
+        assert result.column_names == expected_columns
+        assert result.get_data() == [expected_row]
+        assert result.metadata["column_types"] == expected_types
+
+    cached = cast("Any", driver._stmt_cache.get(sql))
+    legacy_state_result = execute_cache_hit(driver.connection, sql, (4,), cached, driver.statement_config, {})
+    assert legacy_state_result is not None
+    assert legacy_state_result.column_names == _expected_mixed_case_columns(False)
+    assert legacy_state_result.get_data() == [
+        {"ID": 1, "USER_NAME": "Ada", "MixedCase": "M", "myCol": "c", "1COL": "n"}
+    ]
+
+
+@pytest.mark.parametrize("lowercase", [False, True], ids=["preserve-case", "lowercase"])
+@pytest.mark.parametrize("as_dict", [False, True], ids=["tuple-rows", "dict-rows"])
+def test_sybase_select_stream_lowercase_column_names(lowercase: bool, as_dict: bool) -> None:
+    """SybaseStreamSource applies enable_lowercase_column_names to streamed rows and column_types."""
+    description = _mixed_case_description()
+    expected_columns = _expected_mixed_case_columns(lowercase)
+    raw_rows: list[Any] = (
+        [
+            {"ID": 1, "USER_NAME": "Ada", "MixedCase": "M1", "myCol": "c1", "1COL": "n1"},
+            {"ID": 2, "USER_NAME": "Grace", "MixedCase": "M2", "myCol": "c2", "1COL": "n2"},
+        ]
+        if as_dict
+        else [(1, "Ada", "M1", "c1", "n1"), (2, "Grace", "M2", "c2", "n2")]
+    )
+    cursor = FakeCursor(rows=list(raw_rows), description=cast("Any", description))
+    driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cursor)), driver_features={"enable_lowercase_column_names": lowercase}
+    )
+
+    with driver.select_stream(
+        "SELECT ID, USER_NAME, MixedCase, myCol, [1COL] FROM dbo.users", native_only=True, chunk_size=1
+    ) as stream:
+        rows = list(stream)
+        assert stream.column_types == {
+            expected_columns[0]: "null",
+            expected_columns[1]: "string",
+            expected_columns[2]: "string",
+            expected_columns[3]: "string",
+            expected_columns[4]: "string",
+        }
+
+    assert rows == [
+        dict(zip(expected_columns, (1, "Ada", "M1", "c1", "n1"), strict=True)),
+        dict(zip(expected_columns, (2, "Grace", "M2", "c2", "n2"), strict=True)),
+    ]
+
+
+@pytest.mark.parametrize("lowercase", [False, True], ids=["preserve-case", "lowercase"])
+@pytest.mark.parametrize("as_dict", [False, True], ids=["tuple-rows", "dict-rows"])
+def test_sybase_select_to_arrow_lowercase_column_names(lowercase: bool, as_dict: bool) -> None:
+    """select_to_arrow aligns Arrow schema names and column_types metadata with enable_lowercase_column_names."""
+    pa = pytest.importorskip("pyarrow")
+    description = [
+        ("ID", pymssql.NUMBER, None, None, None, None, False),
+        ("CREATED_AT", pymssql.DATETIME, None, None, None, None, True),
+        ("SCORE", pymssql.NUMBER, None, None, None, None, True),
+        ("MixedCase", pymssql.STRING, None, None, None, None, True),
+        ("1COL", pymssql.STRING, None, None, None, None, True),
+    ]
+    expected_columns = (
+        ["id", "created_at", "score", "MixedCase", "1COL"]
+        if lowercase
+        else ["ID", "CREATED_AT", "SCORE", "MixedCase", "1COL"]
+    )
+    raw_row: Any = (
+        {"ID": 1, "CREATED_AT": None, "SCORE": None, "MixedCase": "ok", "1COL": "v"}
+        if as_dict
+        else (1, None, None, "ok", "v")
+    )
+    cursor = FakeCursor(rows=[raw_row], description=cast("Any", description))
+    config = SybaseConfig(driver_features={"enable_lowercase_column_names": lowercase})
+    driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cursor)),
+        statement_config=default_statement_config.replace(enable_caching=True),
+        driver_features=config.driver_features,
+    )
+    sql = "SELECT ID, CREATED_AT, SCORE, MixedCase, [1COL] FROM dbo.metrics WHERE ID = ?"
+
+    cold_arrow = driver.select_to_arrow(sql, 1)
+    warm_arrow = driver.select_to_arrow(sql, 1)
+
+    expected_types = {
+        expected_columns[0]: "null",
+        expected_columns[1]: "timestamp",
+        expected_columns[2]: "null",
+        expected_columns[3]: "string",
+        expected_columns[4]: "string",
+    }
+    for arrow_result in (cold_arrow, warm_arrow):
+        table = arrow_result.get_data()
+        assert arrow_result.metadata["column_types"] == expected_types
+        assert table.schema.names == expected_columns
+        assert table.schema.field(expected_columns[1]).type == pa.timestamp("us")
+        assert table.schema.field(expected_columns[2]).type == pa.null()
+        assert table.schema.field(expected_columns[3]).type == pa.string()
+        assert table.schema.field(expected_columns[4]).type == pa.string()

@@ -1,12 +1,16 @@
 """Regression tests for the lazy typing hubs."""
 
+import json
 import pickle
-from typing import get_args
+import subprocess
+import sys
+from typing import Any, get_args
 
 import pytest
 
 import sqlspec.typing as public_typing
 from sqlspec import _typing as private_typing
+from sqlspec.utils.module_loader import OptionalDependencyFlag
 
 
 def test_typing_hubs_expose_all_public_names_in_dir() -> None:
@@ -133,3 +137,224 @@ def test_get_type_adapter_resolves_lazy_pydantic_exports(monkeypatch: pytest.Mon
     assert isinstance(public_typing.get_type_adapter(int), FakeTypeAdapter)
     assert get_args(created[-1])[0] is int
     assert isinstance(get_args(created[-1])[1], FakeFailFast)
+
+
+def test_get_type_adapter_cache_maxsize() -> None:
+    """get_type_adapter should keep an LRU cache of 1024 entries."""
+    assert public_typing.get_type_adapter.cache_info().maxsize == 1024
+
+
+def test_fresh_import_avoids_eager_json_codecs_and_untouched_flags() -> None:
+    """Importing typing hubs in a fresh subprocess avoids stdlib json, lazy codecs, and untouched flags."""
+    probe_code = (
+        "import sys\n"
+        "import sqlspec._typing as pt\n"
+        "import sqlspec.typing as pub\n"
+        "assert 'json' not in sys.modules, 'json was eagerly imported'\n"
+        "lazy_msgspec = (\n"
+        "    'msgspec_asdict', 'msgspec_cursor_decode', 'msgspec_cursor_encode',\n"
+        "    'msgspec_is_struct', 'msgspec_is_struct_type', 'msgspec_json_decode', 'msgspec_to_builtins',\n"
+        ")\n"
+        "for key in lazy_msgspec:\n"
+        "    assert key not in vars(pt), f'{key} was eagerly populated in sqlspec._typing'\n"
+        "untouched = (\n"
+        "    'ALLOYDB_CONNECTOR_INSTALLED', 'ATTRS_INSTALLED', 'CATTRS_INSTALLED',\n"
+        "    'CLOUD_SQL_CONNECTOR_INSTALLED', 'FSSPEC_INSTALLED', 'IBM_DB_INSTALLED',\n"
+        "    'LITESTAR_INSTALLED', 'MSGSPEC_INSTALLED', 'NUMPY_INSTALLED', 'OBSTORE_INSTALLED',\n"
+        "    'OPENTELEMETRY_INSTALLED', 'ORJSON_INSTALLED', 'PANDAS_INSTALLED', 'PG8000_INSTALLED',\n"
+        "    'PGVECTOR_INSTALLED', 'POLARS_INSTALLED', 'PROMETHEUS_INSTALLED', 'PYARROW_INSTALLED',\n"
+        "    'PYDANTIC_INSTALLED', 'PYDRDA_INSTALLED',\n"
+        ")\n"
+        "for flag in untouched:\n"
+        "    assert flag not in vars(pt), f'{flag} was eagerly created in sqlspec._typing'\n"
+        "    assert flag not in vars(pub), f'{flag} was eagerly bound in sqlspec.typing'\n"
+    )
+    completed = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_fresh_import_without_msgspec_avoids_json_and_msgspec_submodules() -> None:
+    """When msgspec is absent, importing typing hubs loads none of json, msgspec.json, or msgspec.inspect."""
+    probe_code = (
+        "import sys\n"
+        "from importlib.abc import MetaPathFinder\n"
+        "class _BlockMsgspec(MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'msgspec' or fullname.startswith('msgspec.'):\n"
+        "            raise ModuleNotFoundError(fullname)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockMsgspec())\n"
+        "import sqlspec._typing as pt\n"
+        "import sqlspec.typing as pub\n"
+        "for forbidden in ('json', 'msgspec', 'msgspec.json', 'msgspec.inspect'):\n"
+        "    assert forbidden not in sys.modules, f'{forbidden} was eagerly imported'\n"
+        "assert 'PYDANTIC_INSTALLED' not in vars(pt)\n"
+        "assert 'PYDANTIC_INSTALLED' not in vars(pub)\n"
+        "assert 'msgspec_json_decode' not in vars(pt)\n"
+        "assert 'msgspec_cursor_decode' not in vars(pt)\n"
+        "assert 'msgspec_cursor_encode' not in vars(pt)\n"
+    )
+    completed = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+@pytest.mark.parametrize(
+    "flag_name", ("ATTRS_INSTALLED", "PYDANTIC_INSTALLED", "PYARROW_INSTALLED", "CLOUD_SQL_CONNECTOR_INSTALLED")
+)
+def test_lazy_dependency_flags_resolve_and_cache_across_both_hubs(
+    monkeypatch: pytest.MonkeyPatch, flag_name: str
+) -> None:
+    """Dependency flags should be created lazily on first access and shared across hubs."""
+    monkeypatch.delitem(public_typing.__dict__, flag_name, raising=False)
+    monkeypatch.delitem(private_typing.__dict__, flag_name, raising=False)
+
+    public_flag = getattr(public_typing, flag_name)
+    private_flag = getattr(private_typing, flag_name)
+
+    assert isinstance(public_flag, OptionalDependencyFlag)
+    assert public_flag is private_flag
+    assert vars(public_typing)[flag_name] is public_flag
+    assert vars(private_typing)[flag_name] is private_flag
+
+
+@pytest.mark.parametrize(
+    ("first_attr", "second_attr"),
+    (("msgspec_cursor_decode", "msgspec_json_decode"), ("msgspec_json_decode", "msgspec_cursor_decode")),
+)
+def test_msgspec_decoders_share_single_lazy_decoder_instance(
+    monkeypatch: pytest.MonkeyPatch, first_attr: str, second_attr: str
+) -> None:
+    """msgspec_cursor_decode and msgspec_json_decode should share one lazily created Decoder."""
+    monkeypatch.delitem(private_typing.__dict__, "msgspec_cursor_decode", raising=False)
+    monkeypatch.delitem(private_typing.__dict__, "msgspec_json_decode", raising=False)
+
+    first = getattr(private_typing, first_attr)
+    second = getattr(private_typing, second_attr)
+
+    assert first is second
+    assert getattr(first, "__self__", None) is not None
+    assert first.__self__ is second.__self__
+    assert first(b'{"k":1}') == {"k": 1}
+
+
+@pytest.mark.parametrize(
+    ("first_attr", "second_attr"),
+    (("msgspec_cursor_decode", "msgspec_json_decode"), ("msgspec_json_decode", "msgspec_cursor_decode")),
+)
+def test_msgspec_codec_fallback_parity_when_msgspec_json_blocked(
+    monkeypatch: pytest.MonkeyPatch, first_attr: str, second_attr: str
+) -> None:
+    """When msgspec.json cannot be imported, lazy codecs fall back to stdlib JSON helpers."""
+    monkeypatch.setitem(sys.modules, "msgspec.json", None)
+    monkeypatch.delitem(private_typing.__dict__, "msgspec_cursor_decode", raising=False)
+    monkeypatch.delitem(private_typing.__dict__, "msgspec_json_decode", raising=False)
+    monkeypatch.delitem(private_typing.__dict__, "msgspec_cursor_encode", raising=False)
+
+    first = getattr(private_typing, first_attr)
+    second = getattr(private_typing, second_attr)
+    encoder = getattr(private_typing, "msgspec_cursor_encode")
+
+    assert first is (private_typing._stdlib_cursor_decode if first_attr == "msgspec_cursor_decode" else json.loads)
+    assert second is (private_typing._stdlib_cursor_decode if second_attr == "msgspec_cursor_decode" else json.loads)
+    assert encoder is private_typing._stdlib_cursor_encode
+
+    payload = {"b": "café", "a": 1}
+    encoded = encoder(payload)
+    assert encoded == '{"a":1,"b":"café"}'.encode()
+    assert private_typing.msgspec_cursor_decode(encoded) == payload
+    assert private_typing.msgspec_json_decode(encoded) == payload
+
+
+def test_stdlib_cursor_encode_preserves_raw_utf8_parity() -> None:
+    """_stdlib_cursor_encode should emit raw UTF-8 matching msgspec deterministic JSON output."""
+    payload: dict[str, Any] = {"z": "café", "a": "東京", "m": "🚀"}
+    stdlib_bytes = private_typing._stdlib_cursor_encode(payload)
+
+    assert b"\\u" not in stdlib_bytes
+    assert "café".encode() in stdlib_bytes
+    assert "東京".encode() in stdlib_bytes
+    assert "🚀".encode() in stdlib_bytes
+    assert private_typing._stdlib_cursor_decode(stdlib_bytes) == payload
+
+    monkeypatch_ready_encoder = private_typing.msgspec_cursor_encode
+    assert stdlib_bytes == monkeypatch_ready_encoder(payload)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_required"),
+    (
+        ({"name": "x"}, True),
+        ({"name": "x", "default": None}, False),
+        ({"name": "x", "default": 0}, False),
+        ({"name": "x", "default": ""}, False),
+        ({"name": "x", "default_factory": list}, False),
+    ),
+)
+def test_field_info_stub_required_uses_nodefault_sentinel(kwargs: dict[str, Any], expected_required: bool) -> None:
+    """FieldInfoStub.required distinguishes explicit None/falsy defaults from omitted defaults."""
+    field_info = private_typing.FieldInfoStub(**kwargs)
+    assert field_info.required is expected_required
+
+
+def test_base_model_stub_pydantic_v2_parity() -> None:
+    """BaseModelStub exposes Pydantic v2 class attributes and model lifecycle methods."""
+    assert private_typing.BaseModelStub.model_fields == {}
+    assert private_typing.BaseModelStub.model_config == {}
+    assert private_typing.BaseModelStub.__pydantic_fields__ == {}
+    assert private_typing.BaseModelStub.__pydantic_complete__ is True
+    assert private_typing.BaseModelStub.__pydantic_validator__ is None
+    assert private_typing.BaseModelStub.__pydantic_serializer__ is None
+    assert private_typing.BaseModelStub.__pydantic_decorators__ is None
+
+    validated = private_typing.BaseModelStub.model_validate(
+        {"name": "alice", "count": 2}, strict=False, extra="ignore", by_alias=True, by_name=True
+    )
+    assert validated.model_dump(mode="python", by_alias=True, fallback=str) == {"name": "alice", "count": 2}
+    assert json.loads(validated.model_dump_json(indent=2, by_alias=False, fallback=str)) == {
+        "name": "alice",
+        "count": 2,
+    }
+    assert private_typing.BaseModelStub.model_validate(validated) is validated
+
+    from_json = private_typing.BaseModelStub.model_validate_json(b'{"name": "bob"}', by_alias=True, by_name=True)
+    assert from_json.model_dump() == {"name": "bob"}
+
+    constructed = private_typing.BaseModelStub.model_construct({"name"}, name="carol", role="admin")
+    assert constructed.model_dump() == {"name": "carol", "role": "admin"}
+    assert constructed.__pydantic_fields_set__ == {"name"}
+
+    assert private_typing.BaseModelStub.model_rebuild() is None
+    assert private_typing.BaseModelStub.model_rebuild(force=True) is True
+    constructed.model_post_init(None)
+    assert constructed.model_dump() == {"name": "carol", "role": "admin"}
+
+
+def test_type_adapter_stub_pydantic_v2_parity() -> None:
+    """TypeAdapterStub exposes Pydantic v2 slots and validate/dump methods."""
+    adapter = private_typing.TypeAdapterStub(dict[str, int])
+    assert adapter.core_schema is None
+    assert adapter.serializer is None
+    assert adapter.validator is None
+
+    value = {"a": 1}
+    assert adapter.validate_python(value, by_alias=True, by_name=True) is value
+    assert adapter.validate_json(b'{"a": 1}', by_alias=True, by_name=True) == value
+    assert adapter.dump_python(value, mode="json", by_alias=True, fallback=str) is value
+    dumped_bytes = adapter.dump_json(value, indent=None, by_alias=False, fallback=str)
+    assert isinstance(dumped_bytes, bytes)
+    assert json.loads(dumped_bytes) == value
+
+
+@pytest.mark.parametrize(
+    "export_name", ("msgspec_asdict", "msgspec_is_struct", "msgspec_is_struct_type", "msgspec_to_builtins")
+)
+def test_lazy_msgspec_helpers_resolve_and_fallback_to_none(monkeypatch: pytest.MonkeyPatch, export_name: str) -> None:
+    """Lazy msgspec helper exports resolve on demand and fall back to None when msgspec is unavailable."""
+    monkeypatch.delitem(private_typing.__dict__, export_name, raising=False)
+    resolved = getattr(private_typing, export_name)
+    assert callable(resolved)
+    assert vars(private_typing)[export_name] is resolved
+
+    monkeypatch.delitem(private_typing.__dict__, export_name, raising=False)
+    monkeypatch.setattr(private_typing, "resolve_optional_attr", lambda _m, _a, fallback: fallback)
+    assert getattr(private_typing, export_name) is None

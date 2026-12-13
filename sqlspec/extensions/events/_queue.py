@@ -40,7 +40,6 @@ _LEASED_STATUS = "leased"
 _ACKED_STATUS = "acked"
 _FAILED_STATUS = "failed"
 _DEFAULT_TABLE = "sqlspec_event_queue"
-_MAX_EMPTY_POLL_CHANNELS = 1_024
 _MAX_TRACKED_LEASES = 10_000
 
 
@@ -55,8 +54,6 @@ class _BaseTableEventQueue:
         "_config",
         "_delete_by_id_statement",
         "_dialect",
-        "_empty_poll_delays",
-        "_empty_poll_lock",
         "_fail_statement",
         "_insert_statement",
         "_lease_lock",
@@ -105,8 +102,6 @@ class _BaseTableEventQueue:
         self._statement_config = config.statement_config
         self._runtime = config.get_observability_runtime()
         self._dialect = str(self._statement_config.dialect or "").lower() if self._statement_config else ""
-        self._empty_poll_delays: dict[str, float] = {}
-        self._empty_poll_lock = threading.Lock()
         self._lease_lock = threading.Lock()
         self._leases: dict[str, tuple[str, datetime]] = {}
         self._table_name = normalize_queue_table_name(queue_table or _DEFAULT_TABLE)
@@ -190,19 +185,16 @@ class _BaseTableEventQueue:
 
     def _next_empty_poll_delay(self, channel: str, poll_interval: "float | None") -> float:
         """Record and return the bounded empty-poll delay for a channel."""
+        _ = channel
         if poll_interval is None or poll_interval <= 0:
             return 0.0
-        with self._empty_poll_lock:
-            if channel not in self._empty_poll_delays and len(self._empty_poll_delays) >= _MAX_EMPTY_POLL_CHANNELS:
-                self._empty_poll_delays.pop(next(iter(self._empty_poll_delays)))
-            delay = poll_interval
-            self._empty_poll_delays[channel] = delay
+        delay = poll_interval
         self._runtime.record_metric("events.poll.backoff", delay)
         return delay
 
     def _reset_empty_poll_delay(self, channel: str) -> None:
-        with self._empty_poll_lock:
-            self._empty_poll_delays.pop(channel, None)
+        """Clear any per-channel empty-poll backoff state."""
+        _ = channel
 
     def _claim_sql(self) -> str:
         return (
@@ -508,19 +500,6 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             return event
         return None
 
-    def _hydrate_claimed_event(self, row: "dict[str, Any]", leased_until: "datetime") -> EventMessage:
-        try:
-            return self._claimed_event(row, leased_until)
-        except (EventChannelError, ValueError, TypeError, LookupError) as exc:
-            event_id = row.get("event_id")
-            channel = row.get("channel")
-            if isinstance(event_id, str) and isinstance(channel, str):
-                self._record_lease(event_id, channel, leased_until)
-                with suppress(Exception):
-                    self.nack(event_id)
-            msg = f"Failed to decode claimed event {event_id!r}"
-            raise with_cause(EventChannelError(msg), exc) from exc
-
     def ack(self, event_id: str) -> bool:
         lease = self._take_lease(event_id)
         row = self._owned_row(self._fetch_by_event_id(event_id), lease) if lease is not None else None
@@ -564,13 +543,26 @@ class SyncTableEventQueue(_BaseTableEventQueue):
         self._runtime.increment_metric("events.nack")
         return True
 
+    def shutdown(self) -> None:
+        """Shutdown the backend (no-op for table queue)."""
+
+    def _hydrate_claimed_event(self, row: "dict[str, Any]", leased_until: "datetime") -> EventMessage:
+        try:
+            return self._claimed_event(row, leased_until)
+        except (EventChannelError, ValueError, TypeError, LookupError) as exc:
+            event_id = row.get("event_id")
+            channel = row.get("channel")
+            if isinstance(event_id, str) and isinstance(channel, str):
+                self._record_lease(event_id, channel, leased_until)
+                with suppress(Exception):
+                    self.nack(event_id)
+            msg = f"Failed to decode claimed event {event_id!r}"
+            raise with_cause(EventChannelError(msg), exc) from exc
+
     def _owned_write_confirmed(self, event_id: str, rows_affected: int, leased_until: "datetime") -> bool:
         if rows_affected > 0:
             return True
         return self._owned_write_applied(self._fetch_by_event_id(event_id), leased_until)
-
-    def shutdown(self) -> None:
-        """Shutdown the backend (no-op for table queue)."""
 
     def _cleanup(self, reference: "datetime") -> None:
         cutoff = reference - timedelta(seconds=self._retention_seconds)
@@ -818,21 +810,6 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             return event
         return None
 
-    async def _hydrate_claimed_event(self, row: "dict[str, Any]", leased_until: "datetime") -> EventMessage:
-        decode_error: Exception | None = None
-        try:
-            return self._claimed_event(row, leased_until)
-        except (EventChannelError, ValueError, TypeError, LookupError) as exc:
-            decode_error = exc
-        event_id = row.get("event_id")
-        channel = row.get("channel")
-        if isinstance(event_id, str) and isinstance(channel, str):
-            self._record_lease(event_id, channel, leased_until)
-            with suppress(Exception):
-                await self.nack(event_id)
-        msg = f"Failed to decode claimed event {event_id!r}"
-        raise with_cause(EventChannelError(msg), decode_error) from decode_error
-
     async def ack(self, event_id: str) -> bool:
         lease = self._take_lease(event_id)
         row = self._owned_row(await self._fetch_by_event_id(event_id), lease) if lease is not None else None
@@ -876,13 +853,28 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         self._runtime.increment_metric("events.nack")
         return True
 
+    async def shutdown(self) -> None:
+        """Shutdown the backend (no-op for table queue)."""
+
+    async def _hydrate_claimed_event(self, row: "dict[str, Any]", leased_until: "datetime") -> EventMessage:
+        decode_error: Exception | None = None
+        try:
+            return self._claimed_event(row, leased_until)
+        except (EventChannelError, ValueError, TypeError, LookupError) as exc:
+            decode_error = exc
+        event_id = row.get("event_id")
+        channel = row.get("channel")
+        if isinstance(event_id, str) and isinstance(channel, str):
+            self._record_lease(event_id, channel, leased_until)
+            with suppress(Exception):
+                await self.nack(event_id)
+        msg = f"Failed to decode claimed event {event_id!r}"
+        raise with_cause(EventChannelError(msg), decode_error) from decode_error
+
     async def _owned_write_confirmed(self, event_id: str, rows_affected: int, leased_until: "datetime") -> bool:
         if rows_affected > 0:
             return True
         return self._owned_write_applied(await self._fetch_by_event_id(event_id), leased_until)
-
-    async def shutdown(self) -> None:
-        """Shutdown the backend (no-op for table queue)."""
 
     async def _cleanup(self, reference: "datetime") -> None:
         cutoff = reference - timedelta(seconds=self._retention_seconds)

@@ -692,3 +692,188 @@ def test_tokenize_sql_script_dialect_tokens(dialect: str, script: str, expected:
         if token.type != TokenType.WHITESPACE and (token.type != TokenType.OTHER or token.value in {"/", "go"})
     ]
     assert observed == expected
+
+
+@pytest.mark.parametrize("config_class", PUBLIC_DIALECT_CONFIGS)
+def test_statement_splitter_defers_regex_compilation_for_builtin_dialects(
+    config_class: "type[splitter_module.DialectConfig]",
+) -> None:
+    """Built-in dialects split and tokenize without eagerly compiling legacy regex patterns."""
+    splitter_module.clear_splitter_caches()
+    config = config_class()
+    splitter = StatementSplitter(config)
+
+    assert splitter._token_patterns is None
+    assert splitter._pattern_cache_key is None
+    assert splitter._compiled_patterns is None
+
+    assert splitter.split("SELECT 1; SELECT 2;") == ["SELECT 1;", "SELECT 2;"]
+    assert splitter._compiled_patterns is None
+
+    tokens = tokenize_sql_script("SELECT 1; SELECT 2;", dialect=config.name)
+    assert [token.value for token in tokens if token.type != TokenType.WHITESPACE][:3] == (
+        ["S", "E", "L"] if config.name == "snowflake" else ["SELECT", "1", ";"]
+    )
+    cached_splitter = splitter_module._get_cached_splitter(config.name, strip_trailing_terminator=False)
+    assert cached_splitter._compiled_patterns is None
+
+
+@pytest.mark.skipif(_SPLITTER_COMPILED, reason="DialectConfig disallows interpreted subclasses when compiled")
+def test_statement_splitter_compiles_patterns_lazily_for_custom_dialect() -> None:
+    """Custom DialectConfig subclasses defer regex compilation until legacy tokenization runs."""
+
+    class _CustomDialectConfig(splitter_module.DialectConfig):
+        @property
+        def name(self) -> str:
+            return "custom_test"
+
+        @property
+        def block_starters(self) -> set[str]:
+            return {"BEGIN"}
+
+        @property
+        def block_enders(self) -> set[str]:
+            return {"END"}
+
+        @property
+        def statement_terminators(self) -> set[str]:
+            return {";"}
+
+    splitter = StatementSplitter(_CustomDialectConfig())
+
+    assert splitter._scan_flags is None
+    assert splitter._compiled_patterns is None
+
+    assert splitter.split("SELECT 1; SELECT 2;") == ["SELECT 1;", "SELECT 2;"]
+    assert splitter._compiled_patterns is not None
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("BEGIN\n  NULL;\nEND   ;\n/\nSELECT 1 FROM dual;", ["BEGIN\n  NULL;\nEND   ;\n/", "SELECT 1 FROM dual;"]),
+        (
+            "BEGIN\n  NULL;\nEND my_proc;\n/\nSELECT 2 FROM dual;",
+            ["BEGIN\n  NULL;\nEND my_proc;", "SELECT 2 FROM dual;"],
+        ),
+    ],
+    ids=["oracle-ws-between-end-and-semicolon", "oracle-identifier-between-end-and-semicolon"],
+)
+def test_oracle_scan_split_fast_preserves_end_tracking(
+    monkeypatch: pytest.MonkeyPatch, script: str, expected: list[str]
+) -> None:
+    """Skipping redundant isspace checks preserves Oracle END semicolon delay semantics."""
+    splitter_module.clear_splitter_caches()
+    inst = splitter_module._get_cached_splitter("oracle", strip_trailing_terminator=False)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", True)
+    native_out = inst._do_split(script)
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", False)
+    regex_out = inst._do_split(script)
+
+    saved_flags = inst._scan_flags
+    inst._scan_flags = None
+    try:
+        legacy_out = inst._do_split(script)
+    finally:
+        inst._scan_flags = saved_flags
+
+    assert native_out == regex_out == legacy_out == expected
+
+
+@pytest.mark.parametrize(
+    ("dialect", "script"),
+    [
+        (
+            "postgresql",
+            "/* outer /* inner\n */ */ CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN\n  ATOMIC RETURN 1; END;\nSELECT $$a\nb$$, $tag$x;y$tag$, E'esc\\'\nstr', $1;",
+        ),
+        (
+            "oracle",
+            "SELECT 10 / 2, q'[a; it's\nb]', NQ'{c;d}', q' ' FROM dual;\nBEGIN\n  NULL;\nEND;\n/\n  / -- trailing\n  / 2\n",
+        ),
+        (
+            "mysql",
+            "SELECT `a``;b`, \"dbl\\\";s\", 's\\';q' # mysql comment\n\\g\nSELECT 2\\g SELECT 3\\G\nSELECT 4\\go",
+        ),
+        (
+            "tsql",
+            "SELECT [a]];b], go FROM t;\nSELECT 'line1\nline2' GO\nFROM t;\nGO\nBEGIN TRY SELECT 1; END TRY BEGIN CATCH SELECT 2; END CATCH;",
+        ),
+        (
+            "snowflake",
+            '// sf note\r\nSELECT \'https://x\', https://host/a//b, $$multi\nline$$, "q\\"id";\nBEGIN /* c\n*/ TRANSACTION; END /* c\n*/ IF; END -- c\n CASE;',
+        ),
+        (
+            "generic",
+            "-- header\nSELECT 'a''b', \"c\\\"d\", E'e\\'\nf', $$g\nh$$, END$1, BEGIN$1, café\xa0FROM t; SELECT 'unterm",
+        ),
+        ("sqlite", "BEGIN; SELECT 'a''b', \"col\", 'unterm; SELECT 2;"),
+        ("duckdb", "/* a /* b\n*/ c */ SELECT $t$x;y$t$;"),
+        ("bigquery", "SELECT `col``1`, 'val';"),
+        ("databricks", "SELECT \"a\\\";b\", 'c\\';d';"),
+        ("db2", "BEGIN ATOMIC UPDATE t SET c = 1; END;"),
+        ("postgresql", ""),
+    ],
+    ids=[
+        "postgres-dollar-nested-block-atomic",
+        "oracle-qstring-slash-division",
+        "mysql-hash-backtick-backslash-g",
+        "tsql-bracket-go-try-catch",
+        "snowflake-slash-dollar-control-enders",
+        "generic-unicode-escapes-boundaries",
+        "sqlite-ansi-unterminated-quote",
+        "duckdb-nested-block-dollar",
+        "bigquery-backtick",
+        "databricks-backslash-quotes",
+        "db2-begin-atomic",
+        "empty-script",
+    ],
+)
+def test_tokenize_sql_script_dual_mode_matches_legacy(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, script: str
+) -> None:
+    """Native and regex fast tokenizers match legacy tokenization in type, value, line, column, and position."""
+    splitter_module.clear_splitter_caches()
+    inst = splitter_module._get_cached_splitter(dialect, strip_trailing_terminator=False)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", True)
+    native_tokens = tokenize_sql_script(script, dialect=dialect)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", False)
+    regex_tokens = tokenize_sql_script(script, dialect=dialect)
+
+    assert inst._compiled_patterns is None
+
+    saved_flags = inst._scan_flags
+    inst._scan_flags = None
+    try:
+        legacy_tokens = tokenize_sql_script(script, dialect=dialect)
+    finally:
+        inst._scan_flags = saved_flags
+
+    native_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in native_tokens]
+    regex_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in regex_tokens]
+    legacy_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in legacy_tokens]
+
+    assert native_sig == regex_sig == legacy_sig
+
+
+def test_tokenize_sql_script_tracks_multiline_line_column_and_position() -> None:
+    """Multi-line whitespace, strings, dollar quotes, and block comments preserve exact 1-based line/col and 0-based pos."""
+    script = "SELECT\n  'a\nb',\n  /* c1\n  /* c2 */\n  */ $$d1\nd2$$;"
+
+    tokens = tokenize_sql_script(script, dialect="postgresql")
+    observed = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in tokens]
+
+    assert observed == [
+        (TokenType.OTHER, "SELECT", 1, 1, 0),
+        (TokenType.WHITESPACE, "\n  ", 1, 7, 6),
+        (TokenType.STRING_LITERAL, "'a\nb'", 2, 3, 9),
+        (TokenType.OTHER, ",", 3, 3, 14),
+        (TokenType.WHITESPACE, "\n  ", 3, 4, 15),
+        (TokenType.COMMENT_BLOCK, "/* c1\n  /* c2 */\n  */", 4, 3, 18),
+        (TokenType.WHITESPACE, " ", 6, 5, 39),
+        (TokenType.STRING_LITERAL, "$$d1\nd2$$", 6, 6, 40),
+        (TokenType.TERMINATOR, ";", 7, 5, 49),
+    ]

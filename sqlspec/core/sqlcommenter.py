@@ -6,10 +6,11 @@ expression tree and coexist with existing comments and optimizer hints.
 """
 
 import re
+import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, ClassVar, Final, TypedDict, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, TypedDict, cast, final
 from urllib.parse import quote, unquote
 
 from mypy_extensions import mypyc_attr
@@ -17,6 +18,9 @@ from sqlglot import exp
 
 from sqlspec.observability._common import get_trace_context
 from sqlspec.utils.correlation import CorrelationContext
+
+if TYPE_CHECKING:
+    from sqlspec.core.statement import StatementConfig
 
 __all__ = (
     "SQLCommenterAttributes",
@@ -31,6 +35,12 @@ __all__ = (
     "split_sqlcomment",
     "strip_sqlcomment",
 )
+
+_sqlcommenter_ctx: Final[ContextVar[dict[str, str] | None]] = ContextVar("_sqlcommenter_ctx", default=None)
+_UNRESERVED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_.\-~]*\Z")
+_QUOTE_CACHE_LIMIT: Final[int] = 1024
+_QUOTE_CACHE: dict[str, str] = {}
+_STATEMENT_CONFIG_CLS: "type[StatementConfig] | None" = None
 
 
 class SQLCommenterAttributes(TypedDict, total=False):
@@ -52,23 +62,6 @@ class SQLCommenterAttributes(TypedDict, total=False):
     """W3C Trace Context ``traceparent`` header value for distributed tracing."""
     tracestate: str
     """W3C Trace Context ``tracestate`` vendor state string."""
-
-
-_sqlcommenter_ctx: Final[ContextVar[dict[str, str] | None]] = ContextVar("_sqlcommenter_ctx", default=None)
-_UNRESERVED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_.\-~]*\Z")
-_QUOTE_CACHE_LIMIT: Final[int] = 1024
-_QUOTE_CACHE: dict[str, str] = {}
-
-
-def _quote_component(value: str) -> str:
-    """Percent-encode a sqlcommenter key or value. Callers skip unreserved ASCII first."""
-    cached = _QUOTE_CACHE.get(value)
-    if cached is not None:
-        return cached
-    encoded = quote(value, safe="")
-    if len(_QUOTE_CACHE) < _QUOTE_CACHE_LIMIT:
-        _QUOTE_CACHE[value] = encoded
-    return encoded
 
 
 class SQLCommenterContext:
@@ -251,7 +244,7 @@ def append_sqlcomment(sql: str, attrs: Mapping[str, str | None]) -> str:
     Returns:
         SQL text with the formatted sqlcommenter comment appended.
     """
-    base_sql = strip_sqlcomment(sql)
+    base_sql = strip_sqlcomment(sql) if "/*" in sql else sql
     return _append_comment(base_sql, attrs)
 
 
@@ -277,13 +270,25 @@ def format_wire_sqlcomment(
     Returns:
         SQL string with wire-level sqlcommenter comment applied.
     """
+    static_attrs: Mapping[str, str | None]
     if config is not None:
-        if type(config) is dict or not getattr(config, "enable_sqlcommenter", False):
-            return sql
-        static_attrs: Mapping[str, str | None] = getattr(config, "sqlcommenter_attributes", None) or {}
-        use_traceparent = bool(getattr(config, "sqlcommenter_enable_traceparent", False))
-        use_context = bool(getattr(config, "sqlcommenter_enable_context", True))
-        use_correlation_id = bool(getattr(config, "sqlcommenter_enable_correlation_id", False))
+        stmt_cfg_cls = _STATEMENT_CONFIG_CLS
+        if stmt_cfg_cls is None:
+            stmt_cfg_cls = _resolve_statement_config_cls()
+        if type(config) is stmt_cfg_cls:
+            if not config.enable_sqlcommenter:
+                return sql
+            static_attrs = config.sqlcommenter_attributes or {}
+            use_traceparent = bool(config.sqlcommenter_enable_traceparent)
+            use_context = bool(config.sqlcommenter_enable_context)
+            use_correlation_id = False
+        else:
+            if type(config) is dict or not getattr(config, "enable_sqlcommenter", False):
+                return sql
+            static_attrs = getattr(config, "sqlcommenter_attributes", None) or {}
+            use_traceparent = bool(getattr(config, "sqlcommenter_enable_traceparent", False))
+            use_context = bool(getattr(config, "sqlcommenter_enable_context", True))
+            use_correlation_id = bool(getattr(config, "sqlcommenter_enable_correlation_id", False))
     else:
         static_attrs = attributes or {}
         use_traceparent = enable_traceparent
@@ -296,7 +301,7 @@ def format_wire_sqlcomment(
         enable_context=use_context,
         enable_correlation_id=use_correlation_id,
     )
-    base_sql = strip_sqlcomment(sql)
+    base_sql = strip_sqlcomment(sql) if "/*" in sql else sql
     return _append_comment(base_sql, merged)
 
 
@@ -372,6 +377,31 @@ def create_sqlcommenter_statement_transformer(
         enable_context=enable_context,
         enable_correlation_id=enable_correlation_id,
     )
+
+
+def _resolve_statement_config_cls() -> "type[StatementConfig] | None":
+    """Lazily resolve ``StatementConfig`` from ``sys.modules`` without importing it."""
+    global _STATEMENT_CONFIG_CLS
+    stmt_mod = sys.modules.get("sqlspec.core.statement")
+    if stmt_mod is None:
+        return None
+    stmt_cfg_cls = getattr(stmt_mod, "StatementConfig", None)
+    if isinstance(stmt_cfg_cls, type):
+        resolved = cast("type[StatementConfig]", stmt_cfg_cls)
+        _STATEMENT_CONFIG_CLS = resolved
+        return resolved
+    return None
+
+
+def _quote_component(value: str) -> str:
+    """Percent-encode a sqlcommenter key or value. Callers skip unreserved ASCII first."""
+    cached = _QUOTE_CACHE.get(value)
+    if cached is not None:
+        return cached
+    encoded = quote(value, safe="")
+    if len(_QUOTE_CACHE) < _QUOTE_CACHE_LIMIT:
+        _QUOTE_CACHE[value] = encoded
+    return encoded
 
 
 def _is_sqlcommenter_comment(comment: str) -> bool:

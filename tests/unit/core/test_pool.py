@@ -5,6 +5,8 @@ import threading
 from queue import Queue
 from typing import cast
 
+from sqlspec.core import compiler as compiler_module
+from sqlspec.core import statement as statement_module
 from sqlspec.core._pool import ObjectPool, get_processed_state_pool, get_sql_pool
 
 
@@ -124,3 +126,18 @@ def test_object_pool_thread_isolation() -> None:
 
     worker_pool = queue.get()
     assert worker_pool is not get_sql_pool()
+
+
+def test_processed_state_pool_returns_compiler_processed_state() -> None:
+    """ProcessedState pool returns unified compiler.ProcessedState instances."""
+    assert compiler_module.ProcessedState is statement_module.ProcessedState
+    assert compiler_module.PROCESSED_STATE_SLOTS is statement_module.PROCESSED_STATE_SLOTS
+    pool = get_processed_state_pool()
+    state = pool.acquire()
+    try:
+        assert type(state) is compiler_module.ProcessedState
+        assert isinstance(state, statement_module.ProcessedState)
+        assert state.compiled_sql == ""
+        assert state.operation_type == "COMMAND"
+    finally:
+        pool.release(state)

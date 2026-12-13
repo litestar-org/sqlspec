@@ -16,7 +16,10 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.base import SQLSpec
 from sqlspec.core import SQL, StatementConfig, StatementStack
-from sqlspec.driver._common import _CLOSED_CONNECTION
+from sqlspec.core.cache import StatementCacheHolder
+from sqlspec.core.filters import LimitOffsetFilter
+from sqlspec.core.result._base import SQLResult
+from sqlspec.driver._common import _CLOSED_CONNECTION, CommonDriverAttributesMixin
 from sqlspec.driver._routing import SyncRoutingSession
 from sqlspec.exceptions import (
     ImproperConfigurationError,
@@ -26,6 +29,7 @@ from sqlspec.exceptions import (
     TransactionError,
 )
 from sqlspec.utils.routing import DEFAULT_BIND_KEY, RoutingContext, RoutingContextPayload, RoutingEntry
+from tests.conftest import is_compiled
 
 
 def seed_routing_databases(tmp_path: Path) -> tuple[str, str]:
@@ -879,3 +883,147 @@ def test_sync_primary_fallback_does_not_reuse_when_read_constraints_are_configur
                 session.select_value("SELECT origin FROM notes WHERE id=1")
     finally:
         primary.close_pool()
+
+
+def test_sync_routing_lazy_preparer_on_idle_session(routing_config: SqliteConfig) -> None:
+    with SyncRoutingSession(routing_config) as session:
+        assert session._preparer is None
+    assert session._preparer is None
+
+    with SyncRoutingSession(routing_config) as session:
+        assert session._preparer is None
+        assert session.storage_capabilities() == routing_config.storage_capabilities()
+        assert session._preparer is not None
+
+
+@pytest.mark.parametrize(
+    ("method_name", "expected"),
+    [
+        ("execute", [{"origin": "replica"}]),
+        ("select", [{"origin": "replica"}]),
+        ("select_one", {"origin": "replica"}),
+        ("select_one_or_none", {"origin": "replica"}),
+        ("select_value", "replica"),
+        ("select_value_or_none", "replica"),
+        ("fetch", [{"origin": "replica"}]),
+        ("fetch_one", {"origin": "replica"}),
+        ("fetch_one_or_none", {"origin": "replica"}),
+        ("fetch_value", "replica"),
+        ("fetch_value_or_none", "replica"),
+    ],
+)
+def test_sync_routing_call1_cache_population_and_call2_raw_l1_passthrough(
+    routing_config: SqliteConfig, monkeypatch: pytest.MonkeyPatch, method_name: str, expected: Any
+) -> None:
+    query = "SELECT origin FROM notes WHERE id = ?"
+    holder = routing_config.driver_features["_statement_cache_holder"]
+    assert isinstance(holder, StatementCacheHolder)
+    assert holder.query_cache.get(query) is None
+
+    with SyncRoutingSession(routing_config) as session:
+        first_result = getattr(session, method_name)(query, 1)
+        assert (first_result.get_data() if isinstance(first_result, SQLResult) else first_result) == expected
+        assert session.primary_session is None
+        replica = session.replica_session
+        assert replica is not None
+
+        cached = holder.query_cache.get(query)
+        assert cached is not None
+        assert cached.operation_profile.is_read_only is True
+        assert replica._stmt_cache.get(query) is not None
+
+        prepare_calls: list[Any] = []
+        if not is_compiled():
+            original_prepare = CommonDriverAttributesMixin.prepare_statement
+
+            def spy_prepare(driver_self: Any, statement: Any, *args: Any, **kwargs: Any) -> Any:
+                prepare_calls.append(statement)
+                return original_prepare(driver_self, statement, *args, **kwargs)
+
+            monkeypatch.setattr(CommonDriverAttributesMixin, "prepare_statement", spy_prepare)
+            if method_name != "execute":
+                monkeypatch.setattr(
+                    type(replica),
+                    "build_cached_select_result",
+                    lambda *_a, **_kw: pytest.fail("warm raw select hit must not allocate CachedSelectResult"),
+                )
+
+        second_result = getattr(session, method_name)(query, 2)
+        assert (second_result.get_data() if isinstance(second_result, SQLResult) else second_result) == expected
+        assert prepare_calls == []
+
+    with SyncRoutingSession(routing_config) as warm_session:
+        assert warm_session._preparer is None
+        third_result = getattr(warm_session, method_name)(query, 3)
+        assert (third_result.get_data() if isinstance(third_result, SQLResult) else third_result) == expected
+        assert warm_session._preparer is None
+        assert warm_session.primary_session is None
+        prepare_calls.clear()
+        fourth_result = getattr(warm_session, method_name)(query, 1)
+        assert (fourth_result.get_data() if isinstance(fourth_result, SQLResult) else fourth_result) == expected
+        assert warm_session._preparer is None
+        assert prepare_calls == []
+
+
+def test_sync_routing_cached_write_enforcement_and_pinning(
+    routing_config: SqliteConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    insert_sql = "INSERT INTO notes VALUES (?, ?)"
+    holder = routing_config.driver_features["_statement_cache_holder"]
+    assert isinstance(holder, StatementCacheHolder)
+
+    with SyncRoutingSession(routing_config) as warmup:
+        warmup.execute(insert_sql, (4, "warm"))
+        warmup.commit()
+
+    cached = holder.query_cache.get(insert_sql)
+    assert cached is not None
+    assert cached.operation_profile.is_read_only is False
+
+    prepare_calls: list[Any] = []
+    if not is_compiled():
+        original_prepare = CommonDriverAttributesMixin.prepare_statement
+
+        def spy_prepare(driver_self: Any, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            prepare_calls.append(statement)
+            return original_prepare(driver_self, statement, *args, **kwargs)
+
+        monkeypatch.setattr(CommonDriverAttributesMixin, "prepare_statement", spy_prepare)
+
+    with RoutingContext.scope(), SyncRoutingSession(routing_config) as session:
+        with RoutingContext.replica(), pytest.raises(RoutingContextError):
+            session.execute(insert_sql, (5, "blocked"))
+        assert session.primary_session is None
+        assert session.replica_session is None
+        assert session._preparer is None
+
+        session.execute(insert_sql, (5, "cached_write"))
+        session.commit()
+        assert session.pinned_to_primary is True
+        assert cast("RoutingEntry", RoutingContext.get_entry("shop")).pinned_by_write is True
+        assert session._preparer is None
+        assert prepare_calls == []
+
+
+def test_sync_routing_filter_override_and_closed_session_bypass_raw_cache(routing_config: SqliteConfig) -> None:
+    list_sql = "SELECT id, origin FROM notes"
+    override_sql = "SELECT origin FROM notes WHERE id = 2"
+    custom_config = routing_config.statement_config.replace(enable_caching=False)
+    holder = routing_config.driver_features["_statement_cache_holder"]
+    assert isinstance(holder, StatementCacheHolder)
+
+    with SyncRoutingSession(routing_config) as session:
+        assert len(session.select(list_sql)) == 3
+        assert holder.query_cache.get(list_sql) is not None
+
+        limited = session.select(list_sql, LimitOffsetFilter(limit=1, offset=0))
+        assert len(limited) == 1
+        assert limited[0]["origin"] == "replica"
+
+        override_value = session.select_value(override_sql, statement_config=custom_config)
+        assert override_value == "replica"
+        assert holder.query_cache.get(override_sql) is None
+        assert session._cached_raw_read_only(list_sql, (), custom_config, {}) is None
+
+    with pytest.raises(SQLSpecError, match="Routing session is closed"):
+        session.select(list_sql)

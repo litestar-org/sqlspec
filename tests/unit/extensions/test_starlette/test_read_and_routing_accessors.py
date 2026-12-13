@@ -332,3 +332,87 @@ def test_starlette_primary_commit_failure_still_rolls_back_routing_session(
     with config.provide_session() as verify:
         assert verify.select_value_or_none("SELECT origin FROM notes WHERE id=4") is None
     config.close_pool()
+
+
+@pytest.mark.parametrize("async_config", [False, True])
+def test_read_and_routing_lazy_resources_zero_alloc_on_non_db_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, async_config: bool
+) -> None:
+    """Replica and routing setups allocate zero locks or exit stacks on non-DB routes and lazily allocate on DB use."""
+    from contextlib import AsyncExitStack, ExitStack
+
+    from sqlspec.extensions.starlette import middleware as middleware_mod
+
+    primary, replica = seed_routing_databases(tmp_path)
+    config_type = AiosqliteConfig if async_config else SqliteConfig
+    config = config_type(
+        connection_config={"database": primary},
+        replicas=[{"database": replica}],
+        extension_config={
+            "starlette": {
+                "routing_session_key": "router",
+                "commit_mode": "autocommit",
+                "enable_correlation_middleware": False,
+                "enable_sqlcommenter_middleware": False,
+            }
+        },
+    )
+
+    lock_count = 0
+    async_stack_count = 0
+    sync_stack_count = 0
+    orig_lock = asyncio.Lock
+
+    def counting_lock() -> asyncio.Lock:
+        nonlocal lock_count
+        lock_count += 1
+        return orig_lock()
+
+    class CountingAsyncExitStack(AsyncExitStack):
+        def __init__(self) -> None:
+            nonlocal async_stack_count
+            async_stack_count += 1
+            super().__init__()
+
+    class CountingExitStack(ExitStack):
+        def __init__(self) -> None:
+            nonlocal sync_stack_count
+            sync_stack_count += 1
+            super().__init__()
+
+    monkeypatch.setattr(asyncio, "Lock", counting_lock)
+    monkeypatch.setattr(middleware_mod, "AsyncExitStack", CountingAsyncExitStack)
+    monkeypatch.setattr(middleware_mod, "ExitStack", CountingExitStack)
+
+    async def nodb(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    async def read_replica(request: Request) -> JSONResponse:
+        if async_config:
+            session = await plugin.get_db_replica_session_async(request)
+            origin = await session.select_value("SELECT origin FROM notes WHERE id=1")
+        else:
+            origin = plugin.get_db_replica_session(request).select_value("SELECT origin FROM notes WHERE id=1")
+        return JSONResponse({"origin": origin})
+
+    app = Starlette(routes=[Route("/nodb", nodb), Route("/replica", read_replica)])
+    plugin = SQLSpecPlugin(config, app)
+
+    with TestClient(app) as client:
+        lock_count = 0
+        async_stack_count = 0
+        sync_stack_count = 0
+        assert client.get("/nodb").json() == {"ok": True}
+        assert lock_count == 0
+        assert async_stack_count == 0
+        assert sync_stack_count == 0
+
+        assert client.get("/replica").json() == {"origin": "replica"}
+        if async_config:
+            assert lock_count == 1
+            assert async_stack_count == 1
+            assert sync_stack_count == 0
+        else:
+            assert lock_count == 0
+            assert async_stack_count == 0
+            assert sync_stack_count == 1

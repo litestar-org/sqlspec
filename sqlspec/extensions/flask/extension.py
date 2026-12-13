@@ -3,37 +3,23 @@
 import atexit
 import inspect
 import logging
-from collections.abc import Mapping
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast, overload
 
 from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
 from sqlspec.core import CorrelationExtractor
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions._web_common import has_tenant_strategy
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
 from sqlspec.extensions.flask._state import FlaskConfigState
-from sqlspec.extensions.flask._utils import (
-    get_context_value,
-    get_or_create_db_session,
-    get_request_tenant,
-    has_context_value,
-    pop_context_value,
-    set_context_value,
-    set_request_tenant,
-)
+from sqlspec.extensions.flask._utils import get_or_create_db_session, get_request_tenant, set_request_tenant
 from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.portal import PortalProvider
-from sqlspec.utils.routing import (
-    RoutingContext,
-    RoutingContextPayload,
-    RoutingEntry,
-    apply_request_routing_hints,
-    validate_routing_middleware_settings,
-)
+from sqlspec.utils.routing import RoutingContext, RoutingContextPayload, RoutingEntry, apply_request_routing_hints
 from sqlspec.utils.tenant import (
     TenantContext,
     TenantContextPayload,
@@ -43,13 +29,14 @@ from sqlspec.utils.tenant import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from uuid import UUID
 
     from flask import Flask, Response
 
     from sqlspec.config import AsyncConfigT, DatabaseConfigProtocol, NoPoolSyncConfig, SyncConfigT, SyncDatabaseConfig
     from sqlspec.loader import SQLFileLoader
+    from sqlspec.protocols import DictProtocol
 
 __all__ = ("SQLSpecPlugin",)
 
@@ -117,9 +104,12 @@ class SQLSpecPlugin:
             ):
                 self._enable_sqlcommenter = True
 
-        self._routing_states: tuple[FlaskConfigState, ...] = tuple(
-            state for state in self._config_states if _uses_request_routing(state)
-        )
+        self._routing_states: tuple[FlaskConfigState, ...] = ()
+        self._tenant_configs: tuple[DatabaseConfigProtocol[Any, Any, Any], ...] = ()
+        self._di_states: tuple[FlaskConfigState, ...] = ()
+        self._routing_session_states: tuple[FlaskConfigState, ...] = ()
+        self._db_g_keys: frozenset[str] = frozenset()
+        self._refresh_precomputed_states()
 
         if app is not None:
             self.init_app(app)
@@ -151,6 +141,7 @@ class SQLSpecPlugin:
             raise ImproperConfigurationError(msg)
 
         self._ensure_unique_keys()
+        self._refresh_precomputed_states()
 
         if self._has_async_configs:
             self._portal = PortalProvider()
@@ -171,20 +162,20 @@ class SQLSpecPlugin:
 
         app.extensions["sqlspec"] = {"plugin": self, "pools": pools}
 
-        if self._routing_states or any(
-            not state.disable_di
-            or _has_tenant_strategy(state.config)
-            or state.enable_correlation_middleware
-            or (state.enable_sqlcommenter_middleware and state.config.statement_config.enable_sqlcommenter)
-            for state in self._config_states
+        if (
+            self._routing_states
+            or self._di_states
+            or self._tenant_configs
+            or self._enable_correlation
+            or self._enable_sqlcommenter
         ):
             app.before_request(self._before_request_handler)
             app.after_request(self._after_request_handler)
             app.teardown_appcontext(self._teardown_appcontext_handler)
-            if any(_has_tenant_strategy(state.config) for state in self._config_states):
+            if self._tenant_configs:
                 from flask import appcontext_pushed
 
-                appcontext_pushed.connect(_rebind_streamed_tenant, app, weak=False)
+                appcontext_pushed.connect(self._rebind_streamed_tenant, app, weak=False)
 
         self._register_shutdown_hook()
 
@@ -379,11 +370,12 @@ class SQLSpecPlugin:
         if resource_key is None:
             msg = "routing_session_key must be configured to use routing sessions"
             raise ImproperConfigurationError(msg)
-        current = get_context_value(g, resource_key, None)
+        g_data = cast("DictProtocol", g).__dict__
+        current = g_data.get(resource_key)
         if current is not None:
             return current
         captured_payload = (
-            TenantContext.require(state.config) if _has_tenant_strategy(state.config) else _current_tenant_payload()
+            TenantContext.require(state.config) if state.has_tenant_strategy else self._current_tenant_payload()
         )
         context: Any
         with TenantContext.bind(captured_payload):
@@ -400,12 +392,12 @@ class SQLSpecPlugin:
                     current = PortalSession(current, self._portal.portal, routing_bind_key=state.config.bind_key)
             else:
                 current = context.__enter__()
-        contexts = get_context_value(g, _RESOURCE_CONTEXTS_KEY, None)
+        contexts = g_data.get(_RESOURCE_CONTEXTS_KEY)
         if contexts is None:
             contexts = []
-            set_context_value(g, _RESOURCE_CONTEXTS_KEY, contexts)
+            g_data[_RESOURCE_CONTEXTS_KEY] = contexts
         contexts.append((state, resource_key, context, current, captured_payload))
-        set_context_value(g, resource_key, current)
+        g_data[resource_key] = current
         return current
 
     def _config_state(self, config: Any) -> FlaskConfigState:
@@ -435,15 +427,9 @@ class SQLSpecPlugin:
         enable_sqlcommenter = bool(flask_config.get("enable_sqlcommenter_middleware", True))
 
         is_async = isinstance(config, (AsyncDatabaseConfig, NoPoolAsyncConfig))
-        if flask_config.get("tenant_extractor") is not None and not _has_tenant_strategy(config):
+        if flask_config.get("tenant_extractor") is not None and not has_tenant_strategy(config):
             msg = "tenant_extractor requires driver_features['tenant_strategy'] on the same configuration"
             raise ImproperConfigurationError(msg)
-        enable_routing, routing_header, primary_pin_cookie, primary_pin_secret = validate_routing_middleware_settings(
-            enable_routing_middleware=flask_config.get("enable_routing_middleware", True),
-            routing_header=flask_config.get("routing_header"),
-            primary_pin_cookie=flask_config.get("primary_pin_cookie"),
-            primary_pin_secret=flask_config.get("primary_pin_secret"),
-        )
 
         return FlaskConfigState(
             config=config,
@@ -472,11 +458,32 @@ class SQLSpecPlugin:
             ),
             routing_session_key=flask_config.get("routing_session_key"),
             default_routing_mode=flask_config.get("default_routing_mode", "auto"),
-            enable_routing_middleware=enable_routing,
-            routing_header=routing_header,
-            primary_pin_cookie=primary_pin_cookie,
-            primary_pin_secret=primary_pin_secret,
+            enable_routing_middleware=flask_config.get("enable_routing_middleware", True),
+            routing_header=flask_config.get("routing_header"),
+            primary_pin_cookie=flask_config.get("primary_pin_cookie"),
+            primary_pin_secret=flask_config.get("primary_pin_secret"),
         )
+
+    def _refresh_precomputed_states(self) -> None:
+        self._routing_states = tuple(state for state in self._config_states if state.uses_request_routing)
+        self._tenant_configs = tuple(state.config for state in self._config_states if state.has_tenant_strategy)
+        self._di_states = tuple(state for state in self._config_states if not state.disable_di)
+        self._routing_session_states = tuple(
+            state for state in self._config_states if state.routing_session_key is not None
+        )
+        db_keys: list[str] = [_RESOURCE_CONTEXTS_KEY]
+        for state in self._di_states:
+            db_keys.extend((
+                state.connection_key,
+                state.session_cache_key,
+                state.connection_ctx_key,
+                state.tenant_payload_key,
+                state.portal_session_key,
+            ))
+        db_keys.extend(
+            state.routing_session_key for state in self._routing_session_states if state.routing_session_key is not None
+        )
+        self._db_g_keys = frozenset(db_keys)
 
     def _ensure_unique_keys(self) -> None:
         """Validate that all state keys are unique across configs.
@@ -523,7 +530,9 @@ class SQLSpecPlugin:
         """
         from flask import g, request
 
-        if self._routing_states and not has_context_value(g, _ROUTING_SCOPE_KEY):
+        g_data = cast("DictProtocol", g).__dict__
+
+        if self._routing_states and _ROUTING_SCOPE_KEY not in g_data:
             payload = RoutingContext.current() or RoutingContextPayload()
             for state in self._routing_states:
                 if state.default_routing_mode == "primary" and payload.get(state.config.bind_key) is None:
@@ -540,11 +549,11 @@ class SQLSpecPlugin:
                     primary_pin_cookie=state.primary_pin_cookie,
                     primary_pin_secret=state.primary_pin_secret,
                 )
-            set_context_value(g, _ROUTING_SCOPE_KEY, RoutingContext.set(payload))
+            g_data[_ROUTING_SCOPE_KEY] = RoutingContext.set(payload)
 
         if self._enable_correlation and self._extractor is not None:
             correlation_id = self._extractor.extract(lambda h: request.headers.get(h))
-            set_context_value(g, "correlation_id", correlation_id)
+            g_data["correlation_id"] = correlation_id
             CorrelationContext.set(correlation_id)
 
         if self._enable_sqlcommenter:
@@ -554,16 +563,15 @@ class SQLSpecPlugin:
                 attrs["action"] = endpoint
             SQLCommenterContext.set(attrs)
 
-        tenant_keys = tuple(state.config for state in self._config_states if _has_tenant_strategy(state.config))
-        if tenant_keys and not has_context_value(g, _TENANT_SCOPE_KEY):
+        if self._tenant_configs and _TENANT_SCOPE_KEY not in g_data:
             binding = TenantRequestBinding(
                 self._resolve_route_tenant,
-                keys=tenant_keys,
+                keys=self._tenant_configs,
                 ambient=TenantContext.current_binding(),
-                missing=_reject_missing_tenant,
+                missing=self._reject_missing_tenant,
             )
-            set_context_value(g, _TENANT_BINDING_KEY, binding)
-            set_context_value(g, _TENANT_SCOPE_KEY, TenantContext.bind_request(binding))
+            g_data[_TENANT_BINDING_KEY] = binding
+            g_data[_TENANT_SCOPE_KEY] = TenantContext.bind_request(binding)
 
     def _after_request_handler(self, response: "Response") -> "Response":
         """Handle transaction after request based on response status.
@@ -579,38 +587,39 @@ class SQLSpecPlugin:
         """
         from flask import g
 
-        binding = TenantContext.current_binding()
-        if isinstance(binding, TenantRequestBinding) and has_context_value(g, _TENANT_SCOPE_KEY):
-            binding.freeze()
+        g_data = cast("DictProtocol", g).__dict__
+
+        if _TENANT_SCOPE_KEY in g_data:
+            binding = TenantContext.current_binding()
+            if isinstance(binding, TenantRequestBinding):
+                binding.freeze()
 
         if self._enable_correlation:
-            correlation_id = get_context_value(g, "correlation_id", None)
+            correlation_id = g_data.get("correlation_id")
             if correlation_id:
                 response.headers["X-Correlation-ID"] = correlation_id
 
+        if self._db_g_keys.isdisjoint(g_data):
+            return response
+
         if response.is_streamed:
             entries: list[tuple[Any, ...]] = []
-            for config_state in self._config_states:
-                if config_state.disable_di:
-                    continue
-                connection = get_context_value(g, config_state.connection_key, None)
+            for config_state in self._di_states:
+                connection = g_data.get(config_state.connection_key)
                 if connection is None:
                     continue
-                cache_key = f"sqlspec_session_cache_{config_state.session_key}"
-                blocking_key = f"sqlspec_portal_session_{config_state.session_key}"
-                ctx_key = f"{config_state.connection_key}_ctx"
-                payload_key = f"{config_state.connection_key}_tenant_payload"
-                session = pop_context_value(g, cache_key)
-                pop_context_value(g, blocking_key)
-                pop_context_value(g, config_state.connection_key)
-                conn_ctx = pop_context_value(g, ctx_key)
-                has_captured_payload = has_context_value(g, payload_key)
-                captured_payload = pop_context_value(g, payload_key)
+                payload_key = config_state.tenant_payload_key
+                session = g_data.pop(config_state.session_cache_key, None)
+                g_data.pop(config_state.portal_session_key, None)
+                g_data.pop(config_state.connection_key, None)
+                conn_ctx = g_data.pop(config_state.connection_ctx_key, None)
+                has_captured_payload = payload_key in g_data
+                captured_payload = g_data.pop(payload_key, None)
                 entries.append((config_state, session, connection, conn_ctx, captured_payload, has_captured_payload))
-            raw_contexts = pop_context_value(g, _RESOURCE_CONTEXTS_KEY) or []
+            raw_contexts = g_data.pop(_RESOURCE_CONTEXTS_KEY, None) or []
             resource_contexts = list(reversed(raw_contexts))
             for _, resource_key, _, _, _ in resource_contexts:
-                pop_context_value(g, resource_key)
+                g_data.pop(resource_key, None)
             if entries or resource_contexts:
                 release = _StreamedResponseFinalizer(
                     self, response.status_code, entries, resource_contexts=resource_contexts
@@ -619,13 +628,9 @@ class SQLSpecPlugin:
                 response.call_on_close(release)
             return response
 
-        for config_state in self._config_states:
-            if config_state.disable_di:
-                continue
-
-            cache_key = f"sqlspec_session_cache_{config_state.session_key}"
-            session = get_context_value(g, cache_key, None)
-            connection = get_context_value(g, config_state.connection_key, None)
+        for config_state in self._di_states:
+            session = g_data.get(config_state.session_cache_key)
+            connection = g_data.get(config_state.connection_key)
 
             if session is None and connection is None:
                 continue
@@ -635,10 +640,11 @@ class SQLSpecPlugin:
             elif config_state.should_rollback(response.status_code):
                 self._execute_rollback(session, config_state, connection=connection)
 
-        for config_state in self._config_states:
-            if config_state.routing_session_key is None:
+        for config_state in self._routing_session_states:
+            routing_key = config_state.routing_session_key
+            if routing_key is None:
                 continue
-            facade = get_context_value(g, config_state.routing_session_key, None)
+            facade = g_data.get(routing_key)
             if facade is not None and facade.pinned_to_primary:
                 if config_state.should_commit(response.status_code):
                     self._execute_commit(facade, config_state)
@@ -650,17 +656,21 @@ class SQLSpecPlugin:
         """Release request connections and always restore the caller's tenant context."""
         from flask import g
 
+        g_data = cast("DictProtocol", g).__dict__
         try:
-            self._close_request_connections(_exc)
+            self._close_request_connections(_exc, g_data)
         finally:
-            token = pop_context_value(g, _TENANT_SCOPE_KEY)
-            if token is not None:
-                TenantContext.reset(token)
-            routing_token = pop_context_value(g, _ROUTING_SCOPE_KEY)
-            if routing_token is not None:
-                RoutingContext.reset(routing_token)
+            if g_data:
+                token = g_data.pop(_TENANT_SCOPE_KEY, None)
+                if token is not None:
+                    TenantContext.reset(token)
+                routing_token = g_data.pop(_ROUTING_SCOPE_KEY, None)
+                if routing_token is not None:
+                    RoutingContext.reset(routing_token)
 
-    def _close_request_connections(self, _exc: "BaseException | None" = None) -> None:
+    def _close_request_connections(
+        self, _exc: "BaseException | None" = None, g_data: "dict[str, Any] | None" = None
+    ) -> None:
         """Clean up connections when request context ends.
 
         Rolls back uncommitted transactions when an unhandled exception occurred,
@@ -671,20 +681,26 @@ class SQLSpecPlugin:
 
         Args:
             _exc: Exception that occurred (if any).
+            g_data: Pre-resolved ``flask.g`` dictionary when available.
         """
-        from flask import g
+        if g_data is None:
+            from flask import g
+
+            g_data = cast("DictProtocol", g).__dict__
 
         if self._enable_correlation:
             CorrelationContext.clear()
-            if has_context_value(g, "correlation_id"):
-                pop_context_value(g, "correlation_id")
+            g_data.pop("correlation_id", None)
 
         if self._enable_sqlcommenter:
             SQLCommenterContext.set(None)
 
+        if self._db_g_keys.isdisjoint(g_data):
+            return
+
         exc_info = (type(_exc), _exc, _exc.__traceback__) if _exc is not None else (None, None, None)
 
-        contexts = pop_context_value(g, _RESOURCE_CONTEXTS_KEY) or []
+        contexts = g_data.pop(_RESOURCE_CONTEXTS_KEY, None) or []
         resource_errors: list[BaseException] = []
         for config_state, resource_key, context, resource, captured_payload in reversed(contexts):
             try:
@@ -699,43 +715,37 @@ class SQLSpecPlugin:
             except BaseException as error:
                 resource_errors.append(error)
             finally:
-                pop_context_value(g, resource_key)
+                g_data.pop(resource_key, None)
 
-        for config_state in self._config_states:
-            if config_state.disable_di:
+        for config_state in self._di_states:
+            cache_key = config_state.session_cache_key
+            blocking_key = config_state.portal_session_key
+            ctx_key = config_state.connection_ctx_key
+            payload_key = config_state.tenant_payload_key
+
+            session = g_data.get(cache_key)
+            connection = g_data.get(config_state.connection_key)
+            conn_ctx = g_data.get(ctx_key)
+            has_captured_payload = payload_key in g_data
+            captured_payload = g_data.pop(payload_key, None)
+
+            if session is None and connection is None and conn_ctx is None:
+                g_data.pop(blocking_key, None)
                 continue
-
-            cache_key = f"sqlspec_session_cache_{config_state.session_key}"
-            blocking_key = f"sqlspec_portal_session_{config_state.session_key}"
-            ctx_key = f"{config_state.connection_key}_ctx"
-            payload_key = f"{config_state.connection_key}_tenant_payload"
-
-            session = get_context_value(g, cache_key, None)
-            connection = get_context_value(g, config_state.connection_key, None)
-            conn_ctx = get_context_value(g, ctx_key, None)
-            has_captured_payload = has_context_value(g, payload_key)
-            captured_payload = pop_context_value(g, payload_key)
 
             try:
                 if _exc is not None and (session is not None or connection is not None):
                     self._execute_rollback(session, config_state, connection=connection)
             finally:
                 try:
-                    if session is not None or connection is not None or conn_ctx is not None:
-                        self._release_request_connection(
-                            config_state,
-                            session,
-                            connection,
-                            conn_ctx,
-                            captured_payload,
-                            has_captured_payload,
-                            exc_info,
-                        )
+                    self._release_request_connection(
+                        config_state, session, connection, conn_ctx, captured_payload, has_captured_payload, exc_info
+                    )
                 finally:
-                    pop_context_value(g, config_state.connection_key)
-                    pop_context_value(g, ctx_key)
-                    pop_context_value(g, cache_key)
-                    pop_context_value(g, blocking_key)
+                    g_data.pop(config_state.connection_key, None)
+                    g_data.pop(ctx_key, None)
+                    g_data.pop(cache_key, None)
+                    g_data.pop(blocking_key, None)
 
         if resource_errors:
             raise resource_errors[0]
@@ -839,7 +849,7 @@ class SQLSpecPlugin:
         """Return the tenant-enabled state for a configuration key, built once per plugin."""
         states = self._tenant_states
         if states is None:
-            tenant_states = [state for state in self._config_states if _has_tenant_strategy(state.config)]
+            tenant_states = [state for state in self._config_states if state.has_tenant_strategy]
             states = {id(state.config): state for state in tenant_states}
             states[0] = tenant_states[0]
             self._tenant_states = states
@@ -863,31 +873,32 @@ class SQLSpecPlugin:
     def _ensure_request_connection(self, config_state: FlaskConfigState) -> Any:
         from flask import current_app, g
 
-        if has_context_value(g, config_state.connection_key) or config_state.disable_di:
-            return get_context_value(g, config_state.connection_key, None)
-        if not _has_tenant_strategy(config_state.config):
-            return self._acquire_config_connection(current_app, g, config_state, None, bind_payload=False)
+        g_data = cast("DictProtocol", g).__dict__
+        if config_state.disable_di or config_state.connection_key in g_data:
+            return g_data.get(config_state.connection_key)
+        if not config_state.has_tenant_strategy:
+            return self._acquire_config_connection(current_app, g_data, config_state, None, bind_payload=False)
         payload = TenantContext.require(config_state.config)
-        return self._acquire_config_connection(current_app, g, config_state, payload, bind_payload=True)
+        return self._acquire_config_connection(current_app, g_data, config_state, payload, bind_payload=True)
 
     def _acquire_config_connection(
         self,
         app: "Flask",
-        g_obj: Any,
+        g_data: dict[str, Any],
         config_state: FlaskConfigState,
         payload: TenantContextPayload | None,
         *,
         bind_payload: bool,
     ) -> Any:
-        payload_key = f"{config_state.connection_key}_tenant_payload"
-        set_context_value(g_obj, payload_key, payload if bind_payload else _current_tenant_payload())
+        payload_key = config_state.tenant_payload_key
+        g_data[payload_key] = payload if bind_payload else self._current_tenant_payload()
         try:
             conn_ctx: Any = None
             if config_state.config.supports_connection_pooling:
                 pool = app.extensions["sqlspec"]["pools"][config_state.session_key]
                 with TenantContext.bind(payload) if bind_payload else nullcontext():
                     conn_ctx = config_state.config.provide_connection(pool)
-            elif _has_tenant_strategy(config_state.config):
+            elif config_state.has_tenant_strategy:
                 with TenantContext.bind(payload) if bind_payload else nullcontext():
                     conn_ctx = config_state.config.provide_connection()
 
@@ -902,16 +913,16 @@ class SQLSpecPlugin:
                         connection = conn_ctx.__enter__()
                 else:
                     connection = conn_ctx.__enter__()
-                set_context_value(g_obj, f"{config_state.connection_key}_ctx", conn_ctx)
+                g_data[config_state.connection_ctx_key] = conn_ctx
             elif config_state.is_async:
                 connection = self._call_portal(config_state, config_state.config.create_connection)
             else:
                 connection = config_state.config.create_connection()
         except BaseException:
-            pop_context_value(g_obj, payload_key)
+            g_data.pop(payload_key, None)
             raise
 
-        set_context_value(g_obj, config_state.connection_key, connection)
+        g_data[config_state.connection_key] = connection
         return connection
 
     def _config_state_by_key(self, key: Any) -> FlaskConfigState:
@@ -1079,6 +1090,32 @@ class SQLSpecPlugin:
                 error_type=type(exc).__name__,
             )
 
+    @staticmethod
+    def _rebind_streamed_tenant(_app: Any, **_: Any) -> None:
+        """Rebind the frozen request binding when ``stream_with_context`` pushes the context again."""
+        from flask import g
+
+        g_data = cast("DictProtocol", g).__dict__
+        binding = g_data.get(_TENANT_BINDING_KEY)
+        if isinstance(binding, TenantRequestBinding) and _TENANT_SCOPE_KEY not in g_data:
+            g_data[_TENANT_SCOPE_KEY] = TenantContext.bind_request(binding)
+
+    @staticmethod
+    def _reject_missing_tenant(_key: Any) -> NoReturn:
+        """Raise the Flask response for a request without an authorized tenant."""
+        from flask import g
+        from werkzeug.exceptions import Forbidden, Unauthorized
+
+        user = g.get("user", None) or g.get("_login_user", None)
+        if user is None or not bool(getattr(user, "is_authenticated", True)):
+            raise Unauthorized(description="Authentication required")
+        raise Forbidden(description="An authorized tenant is required")
+
+    @staticmethod
+    def _current_tenant_payload() -> TenantContextPayload | None:
+        binding = TenantContext.current_binding()
+        return binding if isinstance(binding, TenantContextPayload) else None
+
 
 class _StreamedResponseFinalizer:
     """Finalize and release request connections when a streamed response closes."""
@@ -1160,46 +1197,3 @@ class _StreamedResponseFinalizer:
                     primary_exc = exc
         if primary_exc is not None:
             raise primary_exc
-
-
-def _rebind_streamed_tenant(_app: Any, **_: Any) -> None:
-    """Rebind the frozen request binding when ``stream_with_context`` pushes the context again."""
-    from flask import g
-
-    binding = g.get(_TENANT_BINDING_KEY, None)
-    if isinstance(binding, TenantRequestBinding) and not has_context_value(g, _TENANT_SCOPE_KEY):
-        set_context_value(g, _TENANT_SCOPE_KEY, TenantContext.bind_request(binding))
-
-
-def _reject_missing_tenant(_key: Any) -> NoReturn:
-    """Raise the Flask response for a request without an authorized tenant."""
-    from flask import g
-    from werkzeug.exceptions import Forbidden, Unauthorized
-
-    user = g.get("user", None) or g.get("_login_user", None)
-    if user is None or not bool(getattr(user, "is_authenticated", True)):
-        raise Unauthorized(description="Authentication required")
-    raise Forbidden(description="An authorized tenant is required")
-
-
-def _has_tenant_strategy(config: Any) -> bool:
-    features = getattr(config, "driver_features", None)
-    return isinstance(features, Mapping) and features.get("tenant_strategy") not in (None, False)
-
-
-def _current_tenant_payload() -> TenantContextPayload | None:
-    binding = TenantContext.current_binding()
-    return binding if isinstance(binding, TenantContextPayload) else None
-
-
-def _uses_request_routing(state: FlaskConfigState) -> bool:
-    return bool(
-        state.enable_routing_middleware
-        and (
-            getattr(state.config, "has_replicas", False)
-            or getattr(state.config, "supports_read_routing", False)
-            or state.routing_header is not None
-            or state.primary_pin_cookie is not None
-            or state.default_routing_mode != "auto"
-        )
-    )

@@ -4,12 +4,18 @@
 import inspect
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock
 
+import attrs
+import msgspec
+import pydantic
 import pytest
 
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from sqlspec.typing import PYARROW_INSTALLED
 from tests.conftest import requires_interpreted
@@ -280,3 +286,72 @@ async def test_async_fetch_one_preserves_schema_type() -> None:
         "SELECT * FROM users WHERE id = 1", schema_type=UserSchema, statement_config=None
     )
     assert result is expected
+
+
+class _FetchMsgspecUser(msgspec.Struct):
+    id: int
+    name: str
+
+
+class _FetchPydanticUser(pydantic.BaseModel):
+    id: int
+    name: str
+
+
+@dataclass
+class _FetchDataclassUser:
+    id: int
+    name: str
+
+
+@attrs.define
+class _FetchAttrsUser:
+    id: int
+    name: str
+
+
+_FETCH_SCHEMA_MAP: dict[str, type[Any]] = {
+    "msgspec": _FetchMsgspecUser,
+    "pydantic": _FetchPydanticUser,
+    "dataclass": _FetchDataclassUser,
+    "attrs": _FetchAttrsUser,
+}
+
+
+@pytest.mark.parametrize("library", ["msgspec", "pydantic", "dataclass", "attrs"])
+def test_sync_fetch_aliases_warm_schema_parity(library: str) -> None:
+    """Sync fetch aliases preserve schema hydration parity across warm cache hits."""
+    schema_type = _FETCH_SCHEMA_MAP[library]
+    with SqliteConfig(connection_config={"database": ":memory:"}).provide_session() as driver:
+        driver.execute("CREATE TABLE alias_users (id INTEGER PRIMARY KEY, name TEXT)")
+        driver.execute("INSERT INTO alias_users (id, name) VALUES (1, 'Ada'), (2, 'Lin')")
+        sql_all = "SELECT id, name FROM alias_users ORDER BY id"
+        sql_one = "SELECT id, name FROM alias_users WHERE id = ?"
+        assert driver.select(sql_all, schema_type=schema_type) == driver.fetch(sql_all, schema_type=schema_type)
+        assert driver.select_one(sql_one, 1, schema_type=schema_type) == driver.fetch_one(
+            sql_one, 1, schema_type=schema_type
+        )
+        assert driver.select_one_or_none(sql_one, 2, schema_type=schema_type) == driver.fetch_one_or_none(
+            sql_one, 2, schema_type=schema_type
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("library", ["msgspec", "pydantic", "dataclass", "attrs"])
+async def test_async_fetch_aliases_warm_schema_parity(library: str) -> None:
+    """Async fetch aliases preserve schema hydration parity across warm cache hits."""
+    schema_type = _FETCH_SCHEMA_MAP[library]
+    async with AiosqliteConfig(connection_config={"database": ":memory:"}).provide_session() as driver:
+        await driver.execute("CREATE TABLE alias_users (id INTEGER PRIMARY KEY, name TEXT)")
+        await driver.execute("INSERT INTO alias_users (id, name) VALUES (1, 'Ada'), (2, 'Lin')")
+        sql_all = "SELECT id, name FROM alias_users ORDER BY id"
+        sql_one = "SELECT id, name FROM alias_users WHERE id = ?"
+        assert await driver.select(sql_all, schema_type=schema_type) == await driver.fetch(
+            sql_all, schema_type=schema_type
+        )
+        assert await driver.select_one(sql_one, 1, schema_type=schema_type) == await driver.fetch_one(
+            sql_one, 1, schema_type=schema_type
+        )
+        assert await driver.select_one_or_none(sql_one, 2, schema_type=schema_type) == await driver.fetch_one_or_none(
+            sql_one, 2, schema_type=schema_type
+        )

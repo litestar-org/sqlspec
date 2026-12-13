@@ -15,7 +15,7 @@ import os
 import sys
 import threading
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, cast, final, overload
 
 from typing_extensions import ParamSpec
 
@@ -125,15 +125,6 @@ class CapacityLimiter:
         self._semaphore.release()
 
 
-_default_async_executor: concurrent.futures.ThreadPoolExecutor | None = None
-_default_async_executor_pid: int | None = None
-_managed_async_executor: concurrent.futures.ThreadPoolExecutor | None = None
-_managed_async_executor_lock = threading.Lock()
-_managed_async_executor_max_workers: int | None = None
-_managed_async_executor_pid: int | None = None
-_managed_async_executor_resolved_max_workers: int | None = None
-
-
 def set_default_async_executor(executor: "concurrent.futures.ThreadPoolExecutor | None") -> None:
     """Set a caller-owned process-local default thread executor for ``async_``.
 
@@ -145,11 +136,7 @@ def set_default_async_executor(executor: "concurrent.futures.ThreadPoolExecutor 
         executor: Caller-owned thread executor to use by default, or ``None``
             to clear it and use SQLSpec's managed pool.
     """
-    global _default_async_executor, _default_async_executor_pid
-    validated_executor = _validate_async_thread_executor(executor)
-    with _managed_async_executor_lock:
-        _default_async_executor = validated_executor
-        _default_async_executor_pid = os.getpid() if validated_executor is not None else None
+    _executor_manager.set_default(executor)
 
 
 def enable_default_async_thread_pool(max_workers: int | None = None) -> None:
@@ -159,10 +146,7 @@ def enable_default_async_thread_pool(max_workers: int | None = None) -> None:
         max_workers: Optional worker limit. When omitted, ``SQLSPEC_ASYNC_THREAD_LIMIT``
             is read, falling back to ``DEFAULT_ASYNC_THREAD_LIMIT``.
     """
-    global _managed_async_executor_max_workers
-    with _managed_async_executor_lock:
-        _managed_async_executor_max_workers = max_workers
-        _ensure_managed_async_executor_locked(os.getpid())
+    _executor_manager.enable_managed(max_workers=max_workers)
 
 
 def get_default_async_executor() -> concurrent.futures.ThreadPoolExecutor:
@@ -171,16 +155,7 @@ def get_default_async_executor() -> concurrent.futures.ThreadPoolExecutor:
     Returns:
         Caller-owned default thread executor or SQLSpec-managed executor.
     """
-    global _default_async_executor, _default_async_executor_pid
-    current_pid = os.getpid()
-    with _managed_async_executor_lock:
-        if _default_async_executor is not None:
-            if _default_async_executor_pid == current_pid:
-                return _default_async_executor
-            _default_async_executor = None
-            _default_async_executor_pid = None
-
-        return _ensure_managed_async_executor_locked(current_pid)
+    return _executor_manager.get()
 
 
 def shutdown_default_async_executor(wait: bool = False) -> None:
@@ -191,21 +166,7 @@ def shutdown_default_async_executor(wait: bool = False) -> None:
     Args:
         wait: Whether to wait for SQLSpec-managed executor tasks to finish.
     """
-    global _default_async_executor, _default_async_executor_pid
-    global _managed_async_executor, _managed_async_executor_max_workers, _managed_async_executor_pid
-    global _managed_async_executor_resolved_max_workers
-    with _managed_async_executor_lock:
-        if _managed_async_executor is not None:
-            _managed_async_executor.shutdown(wait=wait)
-        _managed_async_executor = None
-        _managed_async_executor_max_workers = None
-        _managed_async_executor_pid = None
-        _managed_async_executor_resolved_max_workers = None
-        _default_async_executor = None
-        _default_async_executor_pid = None
-
-
-atexit.register(shutdown_default_async_executor)
+    _executor_manager.shutdown(wait=wait)
 
 
 def run_(async_function: "Callable[ParamSpecT, Coroutine[Any, Any, ReturnT]]") -> "Callable[ParamSpecT, ReturnT]":
@@ -342,43 +303,124 @@ async def get_next(iterable: Any, default: Any = NO_VALUE, *args: Any) -> Any:  
     return await anext(iterable, default)
 
 
-def _ensure_managed_async_executor_locked(current_pid: int) -> concurrent.futures.ThreadPoolExecutor:
-    global _managed_async_executor, _managed_async_executor_pid, _managed_async_executor_resolved_max_workers
-    max_workers = _resolve_managed_async_thread_limit()
-    if (
-        _managed_async_executor is None
-        or _managed_async_executor_pid != current_pid
-        or _managed_async_executor_resolved_max_workers != max_workers
-    ):
-        if _managed_async_executor is not None:
-            _managed_async_executor.shutdown(wait=False)
-        _managed_async_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix=_ASYNC_THREAD_NAME_PREFIX
-        )
-        _managed_async_executor_pid = current_pid
-        _managed_async_executor_resolved_max_workers = max_workers
-    return _managed_async_executor
+@final
+class _AsyncExecutorManager:
+    """Process-local and managed thread-pool executor state with lock-free reads."""
+
+    __slots__ = (
+        "_cached",
+        "_default_executor",
+        "_default_pid",
+        "_lock",
+        "_managed_executor",
+        "_managed_max_workers",
+        "_managed_pid",
+        "_managed_resolved_max_workers",
+    )
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._default_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._default_pid: int | None = None
+        self._managed_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._managed_max_workers: int | None = None
+        self._managed_pid: int | None = None
+        self._managed_resolved_max_workers: int | None = None
+        self._cached: tuple[int, str | None, bool, concurrent.futures.ThreadPoolExecutor] | None = None
+
+    @staticmethod
+    def validate_executor(executor: object) -> "concurrent.futures.ThreadPoolExecutor | None":
+        if executor is None or isinstance(executor, concurrent.futures.ThreadPoolExecutor):
+            return executor
+        msg = "async_ executors must be concurrent.futures.ThreadPoolExecutor instances to preserve contextvars"
+        raise TypeError(msg)
+
+    def set_default(self, executor: "concurrent.futures.ThreadPoolExecutor | None") -> None:
+        validated_executor = self.validate_executor(executor)
+        with self._lock:
+            self._default_executor = validated_executor
+            if validated_executor is not None:
+                current_pid = os.getpid()
+                self._default_pid = current_pid
+                self._cached = (current_pid, None, False, validated_executor)
+            else:
+                self._default_pid = None
+                self._cached = None
+
+    def enable_managed(self, max_workers: int | None = None) -> None:
+        current_pid = os.getpid()
+        with self._lock:
+            self._managed_max_workers = max_workers
+            check_env = max_workers is None
+            raw_env = os.environ.get(ASYNC_THREAD_LIMIT_ENV) if check_env else None
+            managed = self._ensure_managed_locked(current_pid)
+            if self._default_executor is not None and self._default_pid == current_pid:
+                self._cached = (current_pid, None, False, self._default_executor)
+            else:
+                self._cached = (current_pid, raw_env, check_env, managed)
+
+    def get(self) -> concurrent.futures.ThreadPoolExecutor:
+        current_pid = os.getpid()
+        cached = self._cached
+        if cached is not None:
+            cached_pid, cached_env, check_env, cached_executor = cached
+            if cached_pid == current_pid and (not check_env or os.environ.get(ASYNC_THREAD_LIMIT_ENV) == cached_env):
+                return cached_executor
+        return self._get_slow(current_pid)
+
+    def shutdown(self, wait: bool = False) -> None:
+        with self._lock:
+            self._cached = None
+            if self._managed_executor is not None:
+                self._managed_executor.shutdown(wait=wait)
+            self._managed_executor = None
+            self._managed_max_workers = None
+            self._managed_pid = None
+            self._managed_resolved_max_workers = None
+            self._default_executor = None
+            self._default_pid = None
+
+    def _get_slow(self, current_pid: int) -> concurrent.futures.ThreadPoolExecutor:
+        with self._lock:
+            if self._default_executor is not None:
+                if self._default_pid == current_pid:
+                    self._cached = (current_pid, None, False, self._default_executor)
+                    return self._default_executor
+                self._default_executor = None
+                self._default_pid = None
+
+            check_env = self._managed_max_workers is None
+            raw_env = os.environ.get(ASYNC_THREAD_LIMIT_ENV) if check_env else None
+            managed = self._ensure_managed_locked(current_pid)
+            self._cached = (current_pid, raw_env, check_env, managed)
+            return managed
+
+    def _ensure_managed_locked(self, current_pid: int) -> concurrent.futures.ThreadPoolExecutor:
+        max_workers = self._resolve_thread_limit()
+        if (
+            self._managed_executor is None
+            or self._managed_pid != current_pid
+            or self._managed_resolved_max_workers != max_workers
+        ):
+            if self._managed_executor is not None:
+                self._managed_executor.shutdown(wait=False)
+            self._managed_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix=_ASYNC_THREAD_NAME_PREFIX
+            )
+            self._managed_pid = current_pid
+            self._managed_resolved_max_workers = max_workers
+        return self._managed_executor
+
+    def _resolve_thread_limit(self) -> int:
+        if self._managed_max_workers is None:
+            max_workers = get_env(ASYNC_THREAD_LIMIT_ENV, DEFAULT_ASYNC_THREAD_LIMIT)()
+        else:
+            max_workers = self._managed_max_workers
+        return max(1, max_workers)
 
 
-def _validate_async_thread_executor(executor: object) -> "concurrent.futures.ThreadPoolExecutor | None":
-    if executor is None or isinstance(executor, concurrent.futures.ThreadPoolExecutor):
-        return executor
-    msg = "async_ executors must be concurrent.futures.ThreadPoolExecutor instances to preserve contextvars"
-    raise TypeError(msg)
-
-
-def _resolve_managed_async_thread_limit() -> int:
-    if _managed_async_executor_max_workers is None:
-        max_workers = get_env(ASYNC_THREAD_LIMIT_ENV, DEFAULT_ASYNC_THREAD_LIMIT)()
-    else:
-        max_workers = _managed_async_executor_max_workers
-    return max(1, max_workers)
-
-
-def _run_in_new_loop(partial_f: "Callable[[], Coroutine[Any, Any, ReturnT]]") -> "ReturnT":
-    if uvloop and sys.platform != "win32":
-        return uvloop.run(partial_f())  # pyright: ignore[reportUnknownMemberType]
-    return asyncio.run(partial_f())
+_executor_manager: Final[_AsyncExecutorManager] = _AsyncExecutorManager()
+atexit.register(shutdown_default_async_executor)
 
 
 class _RunWrapper(Generic[ParamSpecT, ReturnT]):
@@ -397,8 +439,14 @@ class _RunWrapper(Generic[ParamSpecT, ReturnT]):
 
         if loop is not None and loop.is_running():
             ctx = contextvars.copy_context()
-            return get_default_async_executor().submit(ctx.run, _run_in_new_loop, partial_f).result()
-        return _run_in_new_loop(partial_f)
+            return get_default_async_executor().submit(ctx.run, self._run_in_new_loop, partial_f).result()
+        return self._run_in_new_loop(partial_f)
+
+    @staticmethod
+    def _run_in_new_loop(partial_f: "Callable[[], Coroutine[Any, Any, ReturnT]]") -> "ReturnT":
+        if uvloop and sys.platform != "win32":
+            return uvloop.run(partial_f())  # pyright: ignore[reportUnknownMemberType]
+        return asyncio.run(partial_f())
 
 
 class _AwaitWrapper(Generic[ParamSpecT, ReturnT]):
@@ -412,25 +460,19 @@ class _AwaitWrapper(Generic[ParamSpecT, ReturnT]):
         functools.update_wrapper(self, async_function)
 
     def __call__(self, *args: "ParamSpecT.args", **kwargs: "ParamSpecT.kwargs") -> "ReturnT":
-        partial_f = functools.partial(self._function, *args, **kwargs)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if self._raise_sync_error:
+        if self._raise_sync_error:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
                 msg = "Cannot run async function"
                 raise with_cause(RuntimeError(msg), None) from None
-            portal = get_global_portal()
-            typed_partial = cast("Callable[[], Coroutine[Any, Any, ReturnT]]", partial_f)
-            return portal.call(typed_partial)
-        if self._raise_sync_error:
             if loop.is_running():
                 msg = "await_ cannot be called from within an async task running on the same event loop. Use 'await' instead."
                 raise RuntimeError(msg)
             msg = "Cannot run async function"
             raise RuntimeError(msg)
         portal = get_global_portal()
-        typed_partial = cast("Callable[[], Coroutine[Any, Any, ReturnT]]", partial_f)
-        return portal.call(typed_partial)
+        return portal._call_with_args(self._function, args, kwargs)
 
 
 class _AsyncWrapper(Generic[ParamSpecT, ReturnT]):
@@ -442,7 +484,7 @@ class _AsyncWrapper(Generic[ParamSpecT, ReturnT]):
         limiter: "CapacityLimiter | None",
         executor: "concurrent.futures.ThreadPoolExecutor | None",
     ) -> None:
-        self._executor = _validate_async_thread_executor(executor)
+        self._executor = _AsyncExecutorManager.validate_executor(executor)
         self._function = function
         self._limiter = limiter
         functools.update_wrapper(self, function)

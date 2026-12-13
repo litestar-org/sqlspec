@@ -9,10 +9,16 @@ Run with::
 """
 
 import gc
+import importlib
+import importlib.machinery
+import importlib.util
 import io
 import json
+import shutil
 import sqlite3
 import statistics
+import subprocess
+import sys
 import tempfile
 import time
 import timeit
@@ -23,8 +29,6 @@ from typing import Any
 import click
 from rich.console import Console
 from rich.table import Table
-
-from tools.profiling import HotPathProfiler
 
 __all__ = ("SubsystemBenchmark", "main", "print_results_table", "run_benchmarks")
 
@@ -88,9 +92,10 @@ def run_benchmarks(db_path: Path, iterations: int, warmup: int, profile: bool = 
 
         results: list[dict[str, Any]] = []
         if profile:
+            hot_path_profiler = _load_hot_path_profiler()
             for bench in active_benchmarks:
                 click.echo(f"  Benchmarking: {bench.name}...")
-                with HotPathProfiler() as prof:
+                with hot_path_profiler() as prof:
                     elapsed = timeit.timeit(bench.bench_fn, number=bench.iterations)
                 click.echo(f"  Profile results for {bench.name}:")
                 prof.print_report(limit=10)
@@ -221,12 +226,34 @@ def print_results_table(results: list[dict[str, Any]]) -> None:
 @click.option("--warmup", default=100, show_default=True, help="Number of warmup iterations (not timed)")
 @click.option("--profile", is_flag=True, default=False, help="Profile the benchmarks using HotPathProfiler")
 @click.option("--json-output", default=None, type=click.Path(), help="Write subsystem results to a JSON file")
-def main(iterations: int, warmup: int, profile: bool, json_output: str | None) -> None:
+@click.option(
+    "--require-compiled", is_flag=True, default=False, help="Refuse to run unless sqlspec is a mypyc-compiled build."
+)
+@click.option(
+    "--require-ancestor", default=None, type=str, help="Refuse to run unless HEAD descends from this git commit."
+)
+def main(
+    iterations: int,
+    warmup: int,
+    profile: bool,
+    json_output: str | None,
+    require_compiled: bool,
+    require_ancestor: str | None,
+) -> None:
     """Run subsystem micro-benchmarks for sqlspec hot path profiling.
 
     Isolates each execution subsystem and measures it independently to
     identify exactly where time is spent during query execution.
     """
+    repo_root = Path(__file__).resolve().parents[2]
+    if require_ancestor is not None:
+        _verify_ancestor(require_ancestor, repo_root)
+
+    mypyc_compiled = _detect_compiled()
+    if require_compiled and not mypyc_compiled:
+        msg = "--require-compiled set, but sqlspec is not mypyc-compiled."
+        raise click.ClickException(msg)
+
     console = Console()
     console.print("[bold]sqlspec Subsystem Micro-Benchmarks[/bold]")
     console.print(f"  iterations={iterations}, warmup={warmup}, profile={profile}")
@@ -240,7 +267,15 @@ def main(iterations: int, warmup: int, profile: bool, json_output: str | None) -
         click.echo()
         print_results_table(results)
         if json_output is not None:
-            _write_json_results(results, json_output, iterations=iterations, warmup=warmup, profile=profile)
+            _write_json_results(
+                results,
+                json_output,
+                iterations=iterations,
+                warmup=warmup,
+                profile=profile,
+                mypyc_compiled=mypyc_compiled,
+                git_sha=_git_head_sha(repo_root),
+            )
             click.secho(f"Subsystem report written to {json_output}", fg="green")
     finally:
         with suppress(OSError):
@@ -663,7 +698,8 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
     from sqlspec.core.result._base import SQLResult
     from sqlspec.core.statement import SQL
     from sqlspec.driver._common import _check_declared_parameters, run_cached_execution
-    from sqlspec.storage.pipeline import SyncStoragePipeline, _decode_arrow_payload, _encode_row_payload
+    from sqlspec.storage._arrow_payload import decode_arrow_payload as _decode_arrow_payload
+    from sqlspec.storage.pipeline import SyncStoragePipeline
     from sqlspec.storage.registry import StorageRegistry
     from sqlspec.typing import Empty
 
@@ -921,7 +957,7 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
     storage_registry.register_alias("bench_store", storage_uri, backend="local")
     storage_registry.get("bench_store")
     storage_pipeline = SyncStoragePipeline(registry=storage_registry)
-    jsonl_payload = _encode_row_payload(storage_rows, "jsonl")
+    jsonl_payload = SyncStoragePipeline._encode_row_payload(storage_rows, "jsonl")
     storage_pipeline.write_rows(storage_rows, storage_destination, format_hint="jsonl")
 
     def bench_storage_registry_cached_alias() -> None:
@@ -1030,8 +1066,137 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
     return benchmarks
 
 
+def _detect_compiled() -> bool:
+    """Return whether sqlspec.core.statement is loaded from a compiled extension."""
+    try:
+        statement_mod = importlib.import_module("sqlspec.core.statement")
+    except ImportError:
+        return False
+    return (getattr(statement_mod, "__file__", "") or "").endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES))
+
+
+def _verify_ancestor(ancestor: str, repo_root: Path) -> None:
+    """Verify that HEAD in repo_root descends from ancestor.
+
+    Args:
+        ancestor: Git commit or ref expected to be an ancestor of HEAD.
+        repo_root: Repository root directory for git execution.
+
+    Raises:
+        click.ClickException: When ancestor is invalid, git is unavailable,
+            git times out, or HEAD does not descend from ancestor.
+    """
+    cleaned = ancestor.strip()
+    if not cleaned:
+        msg = "--require-ancestor requires a non-empty git commit or ref."
+        raise click.ClickException(msg)
+    if cleaned.startswith("-"):
+        msg = f"--require-ancestor value must not start with '-': {ancestor!r}."
+        raise click.ClickException(msg)
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        msg = "git executable not found on PATH; cannot verify --require-ancestor."
+        raise click.ClickException(msg)
+    try:
+        proc = subprocess.run(
+            [git_bin, "merge-base", "--is-ancestor", "--end-of-options", cleaned, "HEAD"],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        msg = f"Timed out verifying git ancestor {cleaned!r}."
+        raise click.ClickException(msg) from exc
+    except OSError as exc:
+        msg = f"Failed to execute git while verifying ancestor {cleaned!r}: {exc}"
+        raise click.ClickException(msg) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip()
+        if detail:
+            msg = f"HEAD does not descend from required ancestor {cleaned!r} (git exit {proc.returncode}: {detail})."
+        else:
+            msg = f"HEAD does not descend from required ancestor {cleaned!r} (git exit {proc.returncode})."
+        raise click.ClickException(msg)
+
+
+def _git_head_sha(repo_root: Path) -> str | None:
+    """Return the short HEAD commit SHA for repo_root, or None if unavailable.
+
+    Args:
+        repo_root: Repository root directory for git execution.
+
+    Returns:
+        Short git SHA string when available, otherwise None.
+    """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [git_bin, "rev-parse", "--short", "HEAD"],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = (proc.stdout or "").strip()
+    return sha or None
+
+
+def _load_hot_path_profiler() -> type[Any]:
+    """Load HotPathProfiler lazily with a direct-path fallback for python -I runs.
+
+    Returns:
+        The HotPathProfiler class.
+
+    Raises:
+        click.ClickException: When HotPathProfiler cannot be imported or loaded.
+    """
+    try:
+        from tools.profiling import HotPathProfiler
+    except ModuleNotFoundError:
+        profiling_path = Path(__file__).resolve().parents[1] / "profiling.py"
+        if not profiling_path.is_file():
+            msg = f"Unable to locate HotPathProfiler module at {profiling_path}."
+            raise click.ClickException(msg)
+        module_name = "_sqlspec_tools_profiling"
+        spec = importlib.util.spec_from_file_location(module_name, profiling_path)
+        if spec is None or spec.loader is None:
+            msg = f"Unable to load HotPathProfiler from {profiling_path}."
+            raise click.ClickException(msg)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            sys.modules.pop(module_name, None)
+            msg = f"Failed to load HotPathProfiler from {profiling_path}: {exc}"
+            raise click.ClickException(msg) from exc
+        profiler_cls = getattr(module, "HotPathProfiler", None)
+        if not isinstance(profiler_cls, type):
+            sys.modules.pop(module_name, None)
+            msg = f"HotPathProfiler class not found in {profiling_path}."
+            raise click.ClickException(msg)
+        return profiler_cls
+    return HotPathProfiler
+
+
 def _write_json_results(
-    results: list[dict[str, Any]], output_path: str | Path, *, iterations: int, warmup: int, profile: bool
+    results: list[dict[str, Any]],
+    output_path: str | Path,
+    *,
+    iterations: int,
+    warmup: int,
+    profile: bool,
+    mypyc_compiled: bool,
+    git_sha: str | None,
 ) -> None:
     """Write subsystem benchmark results to JSON."""
     output = {
@@ -1039,6 +1204,8 @@ def _write_json_results(
             "iterations": iterations,
             "warmup": warmup,
             "profile": profile,
+            "mypyc_compiled": mypyc_compiled,
+            "git_sha": git_sha,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         },
         "included_cases": [result["name"] for result in results],

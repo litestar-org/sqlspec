@@ -25,6 +25,7 @@ __all__ = (
     "test_export_profiles_have_complete_closure_across_target_environments",
     "test_main_writes_output_file_and_errors_without_selection",
     "test_parse_and_closure_error_cases",
+    "test_pgo_and_runtime_mypyc_profile_roots",
     "test_render_follows_extras_and_preserves_markers",
 )
 
@@ -38,6 +39,23 @@ _TARGET_ENVIRONMENTS: tuple[dict[str, str], ...] = (
     {"os_name": "posix", "sys_platform": "darwin", "python_version": "3.12", "python_full_version": "3.12.6"},
     {"os_name": "nt", "sys_platform": "win32", "python_version": "3.13", "python_full_version": "3.13.1"},
 )
+
+
+def test_pgo_and_runtime_mypyc_profile_roots() -> None:
+    """PGO includes msgspec and librt (excluding orjson), and librt stays isolated in runtime-mypyc."""
+    pgo_roots = REQUIREMENT_PROFILES["pgo"]
+    assert "msgspec" in pgo_roots
+    assert "librt" in pgo_roots
+    assert "orjson" not in pgo_roots
+
+    pgo_rendered = render_profile_requirements(_UV_LOCK_DATA, _UV_EXPORTED_TEXT, roots=pgo_roots)
+    pgo_parsed = parse_exported_requirements(pgo_rendered)
+    assert "msgspec" in pgo_parsed
+    assert "librt" in pgo_parsed
+    assert "orjson" not in pgo_parsed
+
+    assert "librt" in REQUIREMENT_PROFILES["runtime-mypyc"]
+    assert "librt" not in REQUIREMENT_PROFILES["runtime"]
 
 
 @pytest.mark.parametrize("profile_name", sorted(REQUIREMENT_PROFILES))

@@ -606,3 +606,114 @@ async def test_artifact_service_real_registry_named_custom_backend_alias_roundtr
         ("read_bytes_async", expected_key),
         ("delete_async", expected_key),
     ]
+
+
+@pytest.mark.parametrize(
+    ("part", "expected_present_key", "expected_absent_keys"),
+    [
+        (types.Part.from_text(text="hello"), "text", ("inline_data", "file_data", "function_call")),
+        (
+            types.Part(inline_data=types.Blob(mime_type="application/octet-stream", data=b"\x01\x02")),
+            "inline_data",
+            ("text", "file_data", "function_call"),
+        ),
+        (
+            types.Part(file_data=types.FileData(file_uri="gs://bucket/item.txt", mime_type="text/plain")),
+            "file_data",
+            ("text", "inline_data", "function_call"),
+        ),
+    ],
+    ids=["text-part", "inline-blob-part", "file-data-part"],
+)
+def test_artifact_part_codec_roundtrip_excludes_none_fields(
+    part: types.Part, expected_present_key: str, expected_absent_keys: tuple[str, ...]
+) -> None:
+    """_PartCodec serializes with exclude_none=True and round-trips via SchemaValidator."""
+    from sqlspec.extensions.adk.artifact.service import _PartCodec
+    from sqlspec.utils.serializers import from_json
+
+    codec = _PartCodec()
+    payload = codec.serialize(part)
+    assert isinstance(payload, bytes)
+
+    decoded = from_json(payload)
+    assert expected_present_key in decoded
+    for absent_key in expected_absent_keys:
+        assert absent_key not in decoded
+    assert decoded == part.model_dump(exclude_none=True, mode="json")
+
+    restored = codec.deserialize(payload)
+    assert restored == part
+
+
+def test_artifact_part_codec_cold_deferred_build_rebuilds_in_fresh_process() -> None:
+    """Fresh deferred-build types.Part is rebuilt once and never caches MockValSer."""
+    import subprocess
+    import sys
+
+    script = """
+from google.genai import types
+from sqlspec.extensions.adk.converters import _PydanticModelCodec
+
+assert getattr(types.Part, "__pydantic_complete__", False) is False
+assert type(getattr(types.Part, "__pydantic_serializer__", None)).__name__ == "MockValSer"
+
+codec = _PydanticModelCodec(types.Part)
+serializer = codec.resolve_serializer()
+val = codec.resolve_validator(require_json_method=True)
+assert getattr(types.Part, "__pydantic_complete__", False) is True
+assert type(serializer).__name__ == "SchemaSerializer"
+assert type(val).__name__ == "SchemaValidator"
+
+from sqlspec.extensions.adk.artifact.service import _PART_CODEC
+
+raw = _PART_CODEC.serialize(types.Part.from_text(text="cold-start"))
+restored = _PART_CODEC.deserialize(raw)
+assert restored.text == "cold-start"
+print("ok")
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "ok"
+
+
+def test_artifact_part_codec_mock_val_ser_fallback_never_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Incomplete or MockValSer Part falls back without caching MockValSer."""
+    from pydantic._internal._mock_val_ser import MockValSer
+
+    from sqlspec.extensions.adk.artifact.service import _PartCodec
+
+    codec = _PartCodec()
+    part = types.Part.from_text(text="fallback-part")
+    mock_ser: MockValSer[Any] = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="serializer")
+    mock_val: MockValSer[Any] = MockValSer("incomplete", code="class-not-fully-defined", val_or_ser="validator")
+    dump_calls: list[str] = []
+    validate_calls: list[bytes] = []
+
+    def fake_model_dump_json(self: types.Part, **_kwargs: Any) -> str:
+        dump_calls.append(self.text or "")
+        return '{"text":"fallback-part"}'
+
+    @classmethod  # type: ignore[misc]
+    def fake_model_validate_json(_cls: type[types.Part], raw: str | bytes, **_kwargs: Any) -> types.Part:
+        validate_calls.append(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
+        return types.Part.model_construct(text="fallback-part")
+
+    monkeypatch.setattr(types.Part, "__pydantic_complete__", False)
+    monkeypatch.setattr(types.Part, "__pydantic_serializer__", mock_ser)
+    monkeypatch.setattr(types.Part, "__pydantic_validator__", mock_val)
+    monkeypatch.setattr(types.Part, "model_rebuild", classmethod(lambda _cls: None))
+    monkeypatch.setattr(types.Part, "model_dump_json", fake_model_dump_json)
+    monkeypatch.setattr(types.Part, "model_validate_json", fake_model_validate_json)
+
+    assert codec._codec.resolve_serializer() is None
+    assert codec._codec.resolve_validator(require_json_method=True) is None
+    assert codec._codec._serializer is None
+    assert codec._codec._validator is None
+
+    serialized = codec.serialize(part)
+    assert serialized == b'{"text":"fallback-part"}'
+    assert dump_calls == ["fallback-part"]
+
+    restored = codec.deserialize(serialized)
+    assert restored.text == "fallback-part"
+    assert validate_calls == [b'{"text":"fallback-part"}']

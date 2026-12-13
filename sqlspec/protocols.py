@@ -840,12 +840,17 @@ class HasExpressionProtocol(Protocol):
 class SQLBuilderProtocol(Protocol):
     """Protocol for SQL query builders."""
 
-    _expression: "exp.Expr | None"
     _parameters: dict[str, Any]
     _parameter_counter: int
     _parameter_name_counters: dict[str, int]
     _with_ctes: Any
     dialect: Any
+
+    @property
+    def _expression(self) -> "exp.Expr | None": ...
+
+    @_expression.setter
+    def _expression(self, value: "exp.Expr | None") -> None: ...
 
     @property
     def dialect_name(self) -> "str | None":

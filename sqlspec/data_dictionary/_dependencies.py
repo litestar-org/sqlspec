@@ -102,10 +102,10 @@ class DependencyEdge:
             raise ValueError(msg)
         self.from_object = from_object
         self.to_object = to_object
-        self.kind = _coerce_edge_kind(kind)
+        self.kind = self._coerce_edge_kind(kind)
         self.strength = _coerce_strength(strength)
-        self.create_direction = _coerce_direction(create_direction)
-        self.drop_direction = _coerce_direction(drop_direction)
+        self.create_direction = self._coerce_direction(create_direction)
+        self.drop_direction = self._coerce_direction(drop_direction)
         self.source = _coerce_source(source)
         self.confidence = confidence
 
@@ -119,7 +119,16 @@ class DependencyEdge:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, DependencyEdge):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.from_object == other.from_object
+            and self.to_object == other.to_object
+            and self.kind == other.kind
+            and self.strength == other.strength
+            and self.create_direction == other.create_direction
+            and self.drop_direction == other.drop_direction
+            and self.source == other.source
+            and self.confidence == other.confidence
+        )
 
     def __hash__(self) -> int:
         return hash((
@@ -146,6 +155,18 @@ class DependencyEdge:
             "confidence": self.confidence,
         }
 
+    @staticmethod
+    def _coerce_edge_kind(value: "DependencyEdgeKind | str") -> DependencyEdgeKind:
+        if isinstance(value, DependencyEdgeKind):
+            return value
+        return DependencyEdgeKind(value)
+
+    @staticmethod
+    def _coerce_direction(value: "DependencyDirection | str") -> DependencyDirection:
+        if isinstance(value, DependencyDirection):
+            return value
+        return DependencyDirection(value)
+
 
 class DependencyCycle:
     """Named dependency cycle with participating objects and edge diagnostics."""
@@ -162,7 +183,7 @@ class DependencyCycle:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, DependencyCycle):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return self.objects == other.objects and self.edges == other.edges
 
     def __hash__(self) -> int:
         return hash((self.objects, self.edges))
@@ -170,9 +191,9 @@ class DependencyCycle:
     def describe(self) -> str:
         """Return a compact human-readable cycle diagnostic."""
         if not self.edges:
-            return " -> ".join(_format_identity(identity) for identity in self.objects)
+            return " -> ".join(self._format_identity(identity) for identity in self.objects)
         return "; ".join(
-            f"{_format_identity(edge.from_object)} --{edge.kind.value}--> {_format_identity(edge.to_object)}"
+            f"{self._format_identity(edge.from_object)} --{edge.kind.value}--> {self._format_identity(edge.to_object)}"
             for edge in self.edges
         )
 
@@ -182,6 +203,15 @@ class DependencyCycle:
             "objects": tuple(identity.to_dict() for identity in self.objects),
             "edges": tuple(edge.to_dict() for edge in self.edges),
         }
+
+    @staticmethod
+    def _format_identity(identity: ObjectIdentity) -> str:
+        name = identity.name
+        if identity.schema:
+            name = f"{identity.schema}.{name}"
+        if identity.catalog:
+            name = f"{identity.catalog}.{name}"
+        return f"{name} ({identity.object_type})"
 
 
 class DependencyCycleError(SQLSpecError):
@@ -210,7 +240,7 @@ class DependencySortResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, DependencySortResult):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return self.ordered == other.ordered and self.cycles == other.cycles
 
     def __hash__(self) -> int:
         return hash((self.ordered, self.cycles))
@@ -443,38 +473,10 @@ def _edge_order(edge: DependencyEdge, order: "Literal['create', 'drop']") -> "tu
     return edge.to_object, edge.from_object
 
 
-def _ordered_nodes(
-    nodes: "Iterable[ObjectIdentity]", preferred_order: "Sequence[ObjectIdentity]"
-) -> "tuple[ObjectIdentity, ...]":
-    node_set = set(nodes)
-    return tuple(node for node in preferred_order if node in node_set)
-
-
-def _format_identity(identity: ObjectIdentity) -> str:
-    name = identity.name
-    if identity.schema:
-        name = f"{identity.schema}.{name}"
-    if identity.catalog:
-        name = f"{identity.catalog}.{name}"
-    return f"{name} ({identity.object_type})"
-
-
-def _coerce_edge_kind(value: "DependencyEdgeKind | str") -> DependencyEdgeKind:
-    if isinstance(value, DependencyEdgeKind):
-        return value
-    return DependencyEdgeKind(value)
-
-
 def _coerce_strength(value: "DependencyStrength | str") -> DependencyStrength:
     if isinstance(value, DependencyStrength):
         return value
     return DependencyStrength(value)
-
-
-def _coerce_direction(value: "DependencyDirection | str") -> DependencyDirection:
-    if isinstance(value, DependencyDirection):
-        return value
-    return DependencyDirection(value)
 
 
 def _coerce_source(value: "MetadataSource | str") -> MetadataSource:

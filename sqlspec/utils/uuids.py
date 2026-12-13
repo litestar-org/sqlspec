@@ -64,7 +64,7 @@ def uuid_from_string(value: str) -> "UUID":
     Returns:
         A standard-library UUID suitable for native database drivers.
     """
-    module = _get_uuid_utils_native_mod()
+    module = _get_optional_module("uuid_utils")
     if module is None:
         return UUID(value)
     try:
@@ -113,7 +113,7 @@ def uuid3(name: str, namespace: "UUID | None" = None) -> "UUID":
     Returns:
         A deterministic UUID based on namespace and name.
     """
-    module = _get_uuid_utils_mod()
+    module = _get_optional_module("uuid_utils.compat")
     namespace_value = NAMESPACE_DNS if namespace is None else namespace
     if module is None:
         return _stdlib_uuid3(namespace_value, name)
@@ -129,7 +129,7 @@ def uuid4() -> "UUID":
     Returns:
         A randomly generated UUID.
     """
-    module = _get_uuid_utils_mod()
+    module = _get_optional_module("uuid_utils.compat")
     if module is None:
         return _stdlib_uuid4()
     return cast("UUID", module.uuid4())
@@ -148,7 +148,7 @@ def uuid5(name: str, namespace: "UUID | None" = None) -> "UUID":
     Returns:
         A deterministic UUID based on namespace and name.
     """
-    module = _get_uuid_utils_mod()
+    module = _get_optional_module("uuid_utils.compat")
     namespace_value = NAMESPACE_DNS if namespace is None else namespace
     if module is None:
         return _stdlib_uuid5(namespace_value, name)
@@ -168,7 +168,7 @@ def uuid6() -> "UUID":
     Returns:
         A time-ordered UUID, or a random UUID if time-ordered generation unavailable.
     """
-    module = _get_uuid_utils_mod()
+    module = _get_optional_module("uuid_utils.compat")
     if module is not None:
         return cast("UUID", module.uuid6())
 
@@ -198,7 +198,7 @@ def uuid7() -> "UUID":
     Returns:
         A time-ordered UUID, or a random UUID if time-ordered generation unavailable.
     """
-    module = _get_uuid_utils_mod()
+    module = _get_optional_module("uuid_utils.compat")
     if module is not None:
         return cast("UUID", module.uuid7())
 
@@ -229,7 +229,7 @@ def nanoid() -> str:
         A 21-character Nano ID string, or 32-character UUID hex if
         fastnanoid unavailable.
     """
-    module = _get_fastnanoid_mod()
+    module = _get_optional_module("fastnanoid")
     if module is None:
         warnings.warn(
             "fastnanoid not installed, falling back to uuid4.hex for Nano ID generation. "
@@ -241,25 +241,20 @@ def nanoid() -> str:
     return cast("str", module.generate())
 
 
-def _get_uuid_utils_mod() -> "Any | None":
-    if not UUID_UTILS_INSTALLED:
+def _get_optional_module(module_name: str) -> "Any | None":
+    if module_name == "fastnanoid":
+        installed = NANOID_INSTALLED
+        cached = _fastnanoid_mod
+    elif module_name == "uuid_utils":
+        installed = UUID_UTILS_INSTALLED
+        cached = _uuid_utils_native_mod
+    elif module_name == "uuid_utils.compat":
+        installed = UUID_UTILS_INSTALLED
+        cached = _uuid_utils_mod
+    else:
         return None
-    if _uuid_utils_mod is not None:
-        return _uuid_utils_mod
-    return import_optional("uuid_utils.compat")
-
-
-def _get_uuid_utils_native_mod() -> "Any | None":
-    if not UUID_UTILS_INSTALLED:
+    if not installed:
         return None
-    if _uuid_utils_native_mod is not None:
-        return _uuid_utils_native_mod
-    return import_optional("uuid_utils")
-
-
-def _get_fastnanoid_mod() -> "Any | None":
-    if not NANOID_INSTALLED:
-        return None
-    if _fastnanoid_mod is not None:
-        return _fastnanoid_mod
-    return import_optional("fastnanoid")
+    if cached is not None:
+        return cached
+    return import_optional(module_name)

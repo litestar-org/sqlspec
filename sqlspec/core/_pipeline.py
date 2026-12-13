@@ -21,6 +21,7 @@ __all__ = (
     "configure_statement_pipeline_cache",
     "get_statement_pipeline_metrics",
     "reset_statement_pipeline_cache",
+    "resolve_pipeline_processor",
 )
 
 DEBUG_ENV_FLAG: Final[str] = "SQLSPEC_DEBUG_PIPELINE_CACHE"
@@ -50,13 +51,6 @@ _METRIC_KEYS: Final[tuple[str, ...]] = (
 
 
 _NEXT_PIPELINE_EPOCH: int = 1
-
-
-def _allocate_pipeline_epoch() -> int:
-    global _NEXT_PIPELINE_EPOCH
-    epoch = _NEXT_PIPELINE_EPOCH
-    _NEXT_PIPELINE_EPOCH += 1
-    return epoch
 
 
 @final
@@ -97,7 +91,11 @@ class StatementPipelineRegistry:
         record_metrics = _RECORD_PIPELINE_METRICS
         if config._cached_pipeline_epoch == self._epoch:
             cached_pipeline = config._cached_pipeline
-            if cached_pipeline is not None and (cached_pipeline._metrics is not None) == record_metrics:
+            if (
+                cached_pipeline is not None
+                and not cached_pipeline._evicted
+                and (cached_pipeline._metrics is not None) == record_metrics
+            ):
                 return cast(
                     "CompiledSQL",
                     cached_pipeline.compile(
@@ -121,8 +119,36 @@ class StatementPipelineRegistry:
             sql, parameters, is_many, record_metrics, expression=expression, param_fingerprint=param_fingerprint
         )
 
+    def resolve_processor(self, config: "StatementConfig") -> "SQLProcessor | None":
+        """Resolve the cached ``SQLProcessor`` for ``config`` when metrics are disabled.
+
+        Returns ``None`` when pipeline metrics recording is active so callers route
+        through ``compile()`` for instrumentation.
+
+        Args:
+            config: Statement configuration to resolve.
+
+        Returns:
+            Cached ``SQLProcessor`` instance, or ``None`` when metrics are enabled.
+        """
+        if _RECORD_PIPELINE_METRICS:
+            return None
+        if config._cached_pipeline_epoch == self._epoch:
+            cached_pipeline = config._cached_pipeline
+            if cached_pipeline is not None and not cached_pipeline._evicted:
+                return cast("SQLProcessor", cached_pipeline._processor)
+
+        if not getattr(config, "_is_frozen", False):
+            config.freeze()
+        base_key = self._fingerprint_config(config)
+        pipeline = self._resolve_pipeline(base_key, config, False)
+        config._cached_pipeline = pipeline
+        config._cached_pipeline_epoch = self._epoch
+        return pipeline._processor
+
     def reset(self) -> None:
         for pipeline in self._pipelines.values():
+            pipeline._evicted = True
             pipeline.config._cached_pipeline = None
             pipeline.config._cached_pipeline_epoch = 0
             pipeline.reset()
@@ -160,7 +186,7 @@ class StatementPipelineRegistry:
             existing = self._pipelines.get(slot_key)
             if existing is None:
                 break
-            if _matches_pipeline_config(existing.config, config):
+            if self._matches_pipeline_config(existing.config, config):
                 self._pipelines.move_to_end(slot_key)
                 return existing
             collision_index += 1
@@ -170,6 +196,7 @@ class StatementPipelineRegistry:
         )
         if len(self._pipelines) >= self._max_pipelines:
             _, evicted = self._pipelines.popitem(last=False)
+            evicted._evicted = True
             evicted.config._cached_pipeline = None
             evicted.config._cached_pipeline_epoch = 0
         self._pipelines[slot_key] = pipeline
@@ -202,8 +229,21 @@ class StatementPipelineRegistry:
 
         return full_fingerprint
 
-
-_PIPELINE_REGISTRY: "StatementPipelineRegistry" = StatementPipelineRegistry()
+    @staticmethod
+    def _matches_pipeline_config(cached_config: "StatementConfig", config: "StatementConfig") -> bool:
+        if cached_config is config:
+            return True
+        if cached_config != config:
+            return False
+        cached_params = cached_config.parameter_config
+        target_params = config.parameter_config
+        return (
+            type(cached_config.parameter_converter) is type(config.parameter_converter)
+            and type(cached_config.parameter_validator) is type(config.parameter_validator)
+            and cached_params.output_transformer is target_params.output_transformer
+            and cached_params.ast_transformer is target_params.ast_transformer
+            and cached_config.output_transformer is config.output_transformer
+        )
 
 
 def compile_with_pipeline(
@@ -217,6 +257,11 @@ def compile_with_pipeline(
     return _PIPELINE_REGISTRY.compile(
         config, sql, parameters, is_many=is_many, expression=expression, param_fingerprint=param_fingerprint
     )
+
+
+def resolve_pipeline_processor(config: "StatementConfig") -> "SQLProcessor | None":
+    """Return the cached ``SQLProcessor`` for ``config``, or ``None`` if metrics are active."""
+    return _PIPELINE_REGISTRY.resolve_processor(config)
 
 
 def reset_statement_pipeline_cache() -> None:
@@ -234,7 +279,7 @@ def get_statement_pipeline_metrics() -> "list[dict[str, Any]]":
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _StatementPipeline:
-    __slots__ = ("_metrics", "_processor", "config", "dialect", "parameter_style")
+    __slots__ = ("_evicted", "_metrics", "_processor", "config", "dialect", "parameter_style")
 
     def __init__(
         self,
@@ -257,6 +302,7 @@ class _StatementPipeline:
         parameter_style = config.parameter_config.default_parameter_style
         self.parameter_style = parameter_style.value if parameter_style else "unknown"
         self._metrics: dict[str, int] | None = dict.fromkeys(_METRIC_KEYS, 0) if record_metrics else None
+        self._evicted: bool = False
 
     def compile(
         self,
@@ -291,24 +337,16 @@ class _StatementPipeline:
         return self._metrics.copy()
 
 
-def _matches_pipeline_config(cached_config: "StatementConfig", config: "StatementConfig") -> bool:
-    if cached_config is config:
-        return True
-    if cached_config != config:
-        return False
-    cached_params = cached_config.parameter_config
-    target_params = config.parameter_config
-    return (
-        type(cached_config.parameter_converter) is type(config.parameter_converter)
-        and type(cached_config.parameter_validator) is type(config.parameter_validator)
-        and cached_params.output_transformer is target_params.output_transformer
-        and cached_params.ast_transformer is target_params.ast_transformer
-        and cached_config.output_transformer is config.output_transformer
-    )
+def _allocate_pipeline_epoch() -> int:
+    global _NEXT_PIPELINE_EPOCH
+    epoch = _NEXT_PIPELINE_EPOCH
+    _NEXT_PIPELINE_EPOCH += 1
+    return epoch
 
 
 def _is_truthy(value: "str | None") -> bool:
     return bool(value and value.strip().lower() in {"1", "true", "yes", "on"})
 
 
+_PIPELINE_REGISTRY: "StatementPipelineRegistry" = StatementPipelineRegistry()
 _RECORD_PIPELINE_METRICS: Final[bool] = _is_truthy(os.environ.get(DEBUG_ENV_FLAG))

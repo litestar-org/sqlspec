@@ -1773,6 +1773,44 @@ def test_read_data_file_records_enforces_size_limit(
         MigrationCommandsCore._read_data_file_records(data_path, suffix)
 
 
+@pytest.mark.parametrize(
+    ("suffix", "payload"),
+    [
+        (".json", '[{"id": 1, "label": "café 🚀 日本語"}, {"id": 2, "label": "ok"}]'),
+        (".json.gz", '[{"id": 1, "label": "café 🚀 日本語"}, {"id": 2, "label": "ok"}]'),
+        (".jsonl", '{"id": 1, "label": "café 🚀 日本語"}\n{"id": 2, "label": "ok"}\n'),
+        (".jsonl.gz", '{"id": 1, "label": "café 🚀 日本語"}\n{"id": 2, "label": "ok"}\n'),
+        (".ndjson", '{"id": 1, "label": "café 🚀 日本語"}\n{"id": 2, "label": "ok"}\n'),
+    ],
+    ids=["json", "json-gz", "jsonl", "jsonl-gz", "ndjson"],
+)
+def test_read_data_file_records_decodes_utf8_bytes_for_json_and_jsonl(
+    tmp_path: Path, suffix: str, payload: str
+) -> None:
+    """MigrationCommandsCore._read_data_file_records decodes plain and gzipped JSON/JSONL UTF-8 bytes."""
+    data_path = tmp_path / f"seed{suffix}"
+    raw_bytes = payload.encode("utf-8")
+    data_path.write_bytes(gzip.compress(raw_bytes) if suffix.endswith(".gz") else raw_bytes)
+
+    records = MigrationCommandsCore._read_data_file_records(data_path, suffix)
+
+    assert records == [{"id": 1, "label": "café 🚀 日本語"}, {"id": 2, "label": "ok"}]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "payload"),
+    [(".json", '{"id": 1}'), (".json", '[{"id": 1}, "not-a-dict"]'), (".jsonl", "123\n")],
+    ids=["json-object", "json-mixed-list", "jsonl-scalar"],
+)
+def test_read_data_file_records_rejects_invalid_structures(tmp_path: Path, suffix: str, payload: str) -> None:
+    """MigrationCommandsCore._read_data_file_records rejects non-list or non-object payloads."""
+    data_path = tmp_path / f"bad{suffix}"
+    data_path.write_bytes(payload.encode("utf-8"))
+
+    with pytest.raises(MigrationError, match="must contain a list of JSON objects"):
+        MigrationCommandsCore._read_data_file_records(data_path, suffix)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("failure_kind", ["upgrade_sql", "downgrade_sql", "downgrade_missing_down", "stamp_unknown"])

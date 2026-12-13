@@ -141,7 +141,15 @@ class ObjectIdentity:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ObjectIdentity):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.catalog == other.catalog
+            and self.schema == other.schema
+            and self.name == other.name
+            and self.object_type == other.object_type
+            and self.dialect == other.dialect
+            and self.quoted_name == other.quoted_name
+            and self.source == other.source
+        )
 
     def __hash__(self) -> int:
         return hash((
@@ -225,7 +233,14 @@ class MetadataCapability:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, MetadataCapability):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.domain == other.domain
+            and self.support == other.support
+            and self.fidelity == other.fidelity
+            and self.source == other.source
+            and self.risks == other.risks
+            and self.warnings == other.warnings
+        )
 
     def __hash__(self) -> int:
         return hash((self.domain, self.support, self.fidelity, self.source, self.risks, self.warnings))
@@ -282,7 +297,9 @@ class MetadataCapabilityProfile:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, MetadataCapabilityProfile):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.dialect == other.dialect and self.adapter == other.adapter and self.capabilities == other.capabilities
+        )
 
     def __hash__(self) -> int:
         return hash((self.dialect, self.adapter, self.capabilities))
@@ -349,7 +366,12 @@ class MetadataResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, MetadataResult):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.domain == other.domain
+            and self.capability == other.capability
+            and self.warnings == other.warnings
+            and _metadata_items_equal(self.items, other.items)
+        )
 
     def __hash__(self) -> int:
         return hash((self.domain, self.capability, self.items, self.warnings))
@@ -408,7 +430,15 @@ class MetadataQuery:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, MetadataQuery):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.dialect == other.dialect
+            and self.domain == other.domain
+            and self.name == other.name
+            and self.mode == other.mode
+            and self.capability == other.capability
+            and self.query_text == other.query_text
+            and self.warnings == other.warnings
+        )
 
     def __hash__(self) -> int:
         return hash((self.dialect, self.domain, self.name, self.mode, self.capability, self.query_text, self.warnings))
@@ -492,7 +522,17 @@ class DDLResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, DDLResult):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.identity == other.identity
+            and self.status == other.status
+            and self.fidelity == other.fidelity
+            and self.source == other.source
+            and self.ddl == other.ddl
+            and self.dependencies == other.dependencies
+            and self.redactions == other.redactions
+            and self.context == other.context
+            and self.warnings == other.warnings
+        )
 
     def __hash__(self) -> int:
         return hash((
@@ -974,7 +1014,19 @@ class SystemMetadataCapability:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SystemMetadataCapability):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.domain == other.domain
+            and self.support == other.support
+            and self.fidelity == other.fidelity
+            and self.source == other.source
+            and self.risks == other.risks
+            and self.required_privileges == other.required_privileges
+            and self.cost_implications == other.cost_implications
+            and self.license_gate == other.license_gate
+            and self.managed_service_restricted == other.managed_service_restricted
+            and self.redaction_fields == other.redaction_fields
+            and self.warnings == other.warnings
+        )
 
     def __hash__(self) -> int:
         return hash((
@@ -1094,7 +1146,14 @@ class SystemMetadataResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SystemMetadataResult):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            _system_requests_equal(self.request, other.request)
+            and self.capability == other.capability
+            and self.rows == other.rows
+            and self.source == other.source
+            and self.warnings == other.warnings
+            and self.redactions == other.redactions
+        )
 
     def __hash__(self) -> int:
         rows_hash = tuple(tuple(sorted((key, repr(value)) for key, value in row.items())) for row in self.rows)
@@ -1632,7 +1691,17 @@ class ColumnProfileMetadata:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ColumnProfileMetadata):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return (
+            self.column_name == other.column_name
+            and self.declared_type == other.declared_type
+            and self.inferred_type == other.inferred_type
+            and self.row_count == other.row_count
+            and self.null_count == other.null_count
+            and self.distinct_count == other.distinct_count
+            and self.nullable == other.nullable
+            and self.max_char_length == other.max_char_length
+            and self.is_unique_candidate == other.is_unique_candidate
+        )
 
     def __hash__(self) -> int:
         return hash((
@@ -1850,3 +1919,65 @@ def _normalize_referential_action(value: object) -> "str | None":
         return None
     normalized = " ".join(str(value).replace("_", " ").split()).upper()
     return normalized or None
+
+
+def _metadata_items_equal(left: "tuple[object, ...]", right: "tuple[object, ...]") -> bool:
+    if len(left) != len(right):
+        return False
+    for left_item, right_item in zip(left, right, strict=True):
+        if left_item is right_item:
+            continue
+        if isinstance(left_item, TableDetails) and isinstance(right_item, TableDetails):
+            if (
+                left_item.identity != right_item.identity
+                or left_item.source != right_item.source
+                or left_item.attributes != right_item.attributes
+                or left_item.table_type != right_item.table_type
+                or left_item.ddl != right_item.ddl
+            ):
+                return False
+            continue
+        if (
+            isinstance(left_item, ObjectMetadata)
+            and isinstance(right_item, ObjectMetadata)
+            and not isinstance(left_item, TableDetails)
+            and not isinstance(right_item, TableDetails)
+        ):
+            if (
+                left_item.identity != right_item.identity
+                or left_item.source != right_item.source
+                or left_item.attributes != right_item.attributes
+            ):
+                return False
+            continue
+        if left_item != right_item:
+            return False
+    return True
+
+
+def _system_requests_equal(left: SystemMetadataRequest, right: SystemMetadataRequest) -> bool:
+    if left is right:
+        return True
+    left_policy = left.redaction_policy
+    right_policy = right.redaction_policy
+    return (
+        left.domain == right.domain
+        and left.include_system == right.include_system
+        and left.include_performance == right.include_performance
+        and left.allow_billed_metadata == right.allow_billed_metadata
+        and left.allow_license_gated_diagnostics == right.allow_license_gated_diagnostics
+        and left.include_sensitive == right.include_sensitive
+        and left.table == right.table
+        and left.schema == right.schema
+        and (
+            left_policy is right_policy
+            or (
+                left_policy.redact_sql_text == right_policy.redact_sql_text
+                and left_policy.redact_users == right_policy.redact_users
+                and left_policy.redact_hosts == right_policy.redact_hosts
+                and left_policy.redact_settings == right_policy.redact_settings
+                and left_policy.redact_connection_strings == right_policy.redact_connection_strings
+                and left_policy.redact_grants == right_policy.redact_grants
+            )
+        )
+    )

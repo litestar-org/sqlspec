@@ -9,7 +9,7 @@ parameter binding and validation.
 import re
 from collections.abc import Iterable, Mapping
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Self, Union, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, Union, cast
 
 from mypy_extensions import mypyc_attr, trait
 from sqlglot import exp
@@ -20,14 +20,18 @@ from sqlspec.builder._explain import ExplainMixin
 from sqlspec.builder._expression_wrappers import ExpressionWrapper
 from sqlspec.builder._join import JoinClauseMixin, _attach_as_of_version
 from sqlspec.builder._parsing_utils import (
+    _BARE_KEYWORDS,
     _PARAMETER_VALIDATOR,
     _coerce_column,
     _cube_expression,
     _grouping_sets_expression,
+    _is_simple_identifier,
     _normalize_dialect,
     _parse_alias_identifier,
     _parse_order_items,
+    _parse_table_reference,
     _rollup_expression,
+    _simple_column_expression,
     extract_column_name,
     extract_expression,
     extract_sql_object_expression,
@@ -51,8 +55,6 @@ if TYPE_CHECKING:
 
     from sqlglot.dialects.dialect import DialectType
 
-    from sqlspec.protocols import SQLBuilderProtocol
-
 __all__ = (
     "Case",
     "CaseBuilder",
@@ -74,6 +76,15 @@ BETWEEN_BOUND_COUNT = 2
 PAIR_LENGTH = 2
 TRIPLE_LENGTH = 3
 _APPROX_LIMIT_FETCH_RE: Final[re.Pattern[str]] = re.compile(r"\bFETCH\s+FIRST\s+(\S+)\s+ROWS\s+ONLY\b", re.IGNORECASE)
+_SQL_VALUE_CARRIER_TYPES: Final[tuple[type[Any], ...]] = (
+    exp.Expr,
+    QueryBuilder,
+    SQL,
+    Column,
+    FunctionColumn,
+    ColumnExpression,
+    ExpressionWrapper,
+)
 
 
 def is_explicitly_quoted(identifier: Any) -> bool:
@@ -245,15 +256,33 @@ class SelectClauseMixin:
             str, exp.Expr, "Column", "FunctionColumn", "ColumnExpression", ExpressionWrapper, SQL, Case, "QueryBuilder"
         ],
     ) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
+        if (
+            builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("select",)
+        ):
+            if not columns:
+                return self
+            simple_cols: list[str] = []
+            all_simple = True
+            for column in columns:
+                if type(column) is str and (column == "*" or _is_simple_identifier(column)):
+                    simple_cols.append("*" if column == "*" else column.strip())
+                else:
+                    all_simple = False
+                    break
+            if all_simple:
+                builder._shape_ops.append(("select", tuple(simple_cols)))
+                return self
         select_expr = _ensure_select_expression(builder, error_message="Cannot add columns to non-SELECT expression.")
         for column in columns:
             column_expr = column.expression if isinstance(column, Case) else parse_column_expression(column, builder)
-            if isinstance(builder, QueryBuilder):
-                column_expr = builder._merge_subquery_fragments(column_expr)
+            column_expr = builder._merge_subquery_fragments(column_expr)
             select_expr = select_expr.select(column_expr, copy=False)
-        self.set_expression(select_expr)
-        return cast("Self", builder)
+        builder.set_expression(select_expr)
+        return self
 
     def select_only(
         self,
@@ -262,21 +291,20 @@ class SelectClauseMixin:
         ],
     ) -> Self:
         """Replace currently selected columns with new ones."""
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         select_expr = _ensure_select_expression(builder, error_message="Cannot add columns to non-SELECT expression.")
         select_expr.set("expressions", [])
         for column in columns:
             column_expr = column.expression if isinstance(column, Case) else parse_column_expression(column, builder)
-            if isinstance(builder, QueryBuilder):
-                column_expr = builder._merge_subquery_fragments(column_expr)
+            column_expr = builder._merge_subquery_fragments(column_expr)
             select_expr = select_expr.select(column_expr, copy=False)
-        self.set_expression(select_expr)
-        return cast("Self", builder)
+        builder.set_expression(select_expr)
+        return self
 
     def distinct(
         self, *columns: Union[str, exp.Expr, "Column", "FunctionColumn", "ColumnExpression", ExpressionWrapper, SQL]
     ) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         select_expr = _ensure_select_expression(builder, error_message="Cannot add DISTINCT to non-SELECT expression.")
         if not columns:
             select_expr.set("distinct", exp.Distinct())
@@ -284,7 +312,7 @@ class SelectClauseMixin:
             distinct_columns = [parse_column_expression(column, builder) for column in columns]
             select_expr.set("distinct", exp.Distinct(expressions=distinct_columns))
         builder.set_expression(select_expr)
-        return cast("Self", builder)
+        return self
 
     def from_(
         self,
@@ -302,7 +330,18 @@ class SelectClauseMixin:
         ``from_(sql.raw("fn(:n)", n=1), alias="f")``. Table text must be trusted, because engines may resolve
         names to files or external sources.
         """
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
+        if (
+            as_of is None
+            and builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("select",)
+            and _is_bare_table_identifier(table)
+            and (alias is None or _is_bare_alias_identifier(alias))
+        ):
+            builder._shape_ops.append(("from", table, alias))
+            return self
         select_expr = _ensure_select_expression(builder, error_message="FROM clause only valid for SELECT.")
         from_expr: exp.Expr
         unwrapped_source = unwrap_expression_source(table)
@@ -313,8 +352,7 @@ class SelectClauseMixin:
             from_expr = (
                 exp.alias_(unwrapped_source, alias, copy=isinstance(table, exp.Expr)) if alias else unwrapped_source
             )
-            if isinstance(builder, QueryBuilder):
-                from_expr = builder._merge_subquery_fragments(from_expr)
+            from_expr = builder._merge_subquery_fragments(from_expr)
         elif has_parameter_builder(table):
             subquery_expression = (
                 cast("QueryBuilder", table)._build_final_expression(copy=True)
@@ -326,10 +364,9 @@ class SelectClauseMixin:
                 raise SQLBuilderError(msg)
 
             subquery_copy = subquery_expression if isinstance(table, QueryBuilder) else subquery_expression.copy()
-            base_builder = cast("QueryBuilder", builder)
-            param_mapping = base_builder._merge_cte_parameters(alias or "subquery", table.parameters)
+            param_mapping = builder._merge_cte_parameters(alias or "subquery", table.parameters)
             if param_mapping:
-                subquery_copy = base_builder._update_placeholders(subquery_copy, param_mapping)
+                subquery_copy = builder._update_placeholders(subquery_copy, param_mapping)
 
             if isinstance(subquery_copy, exp.Values):
                 if alias:
@@ -349,21 +386,21 @@ class SelectClauseMixin:
             from_expr = _attach_as_of_version(from_expr, alias, as_of, as_of_type)
 
         builder.set_expression(select_expr.from_(from_expr, copy=False))
-        return cast("Self", builder)
+        return self
 
     def group_by(
         self, *columns: Union[str, exp.Expr, "Column", "FunctionColumn", "ColumnExpression", "ExpressionWrapper"]
     ) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         select_expr = builder.get_expression()
         if select_expr is None or not isinstance(select_expr, exp.Select):
-            return cast("Self", builder)
+            return self
 
         for column in columns:
             column_expr = extract_expression(column)
             select_expr = select_expr.group_by(column_expr, copy=False)
         builder.set_expression(select_expr)
-        return cast("Self", builder)
+        return self
 
     def group_by_rollup(
         self, *columns: Union[str, exp.Expr, "Column", "FunctionColumn", "ColumnExpression", "ExpressionWrapper"]
@@ -383,8 +420,6 @@ class SelectClauseMixin:
 @trait
 class OrderByClauseMixin:
     __slots__ = ()
-
-    _expression: exp.Expr | None
 
     def order_by(
         self,
@@ -409,7 +444,29 @@ class OrderByClauseMixin:
         ``order_by("u.name", "desc nulls last")``), ``(column, direction)`` or
         ``(column, direction, nulls)`` tuples, and typed column/expression objects.
         """
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
+        if (
+            nulls is None
+            and builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("select",)
+        ):
+            if not items:
+                return self
+            simple_items: list[str] = []
+            all_simple = True
+            for item in items:
+                if type(item) is str and _is_simple_identifier(item):
+                    stripped = item.strip()
+                    if stripped.lower() not in {"asc", "desc"}:
+                        simple_items.append(stripped)
+                        continue
+                all_simple = False
+                break
+            if all_simple:
+                builder._shape_ops.append(("order_by", tuple(simple_items), bool(desc)))
+                return self
         select_expr = _ensure_select_expression(builder, error_message="ORDER BY only valid for SELECT.")
         parsed_items = _parse_order_items(items, dialect=builder.dialect, desc=desc, nulls=nulls)
 
@@ -417,7 +474,7 @@ class OrderByClauseMixin:
         for order_item in parsed_items:
             current_expr = current_expr.order_by(order_item, copy=False)
         builder.set_expression(current_expr)
-        return cast("Self", builder)
+        return self
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -425,13 +482,20 @@ class OrderByClauseMixin:
 class LimitOffsetClauseMixin:
     __slots__ = ()
 
-    _expression: exp.Expr | None
-
     def limit(self, value: int) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
+        if (
+            type(value) is int
+            and builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("select",)
+        ):
+            builder._shape_ops.append(("limit", value))
+            return self
         select_expr = _ensure_select_expression(builder, error_message="LIMIT only valid for SELECT.")
         builder.set_expression(select_expr.limit(exp.convert(value), copy=False))
-        return cast("Self", builder)
+        return self
 
     def approx_limit(self, value: int, *, target_accuracy: int | None = None) -> Self:
         self.limit(value)
@@ -441,10 +505,19 @@ class LimitOffsetClauseMixin:
         return self
 
     def offset(self, value: int) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
+        if (
+            type(value) is int
+            and builder._shape_valid
+            and builder._raw_expr is None
+            and builder._shape_ops
+            and builder._shape_ops[0] == ("select",)
+        ):
+            builder._shape_ops.append(("offset", value))
+            return self
         select_expr = _ensure_select_expression(builder, error_message="OFFSET only valid for SELECT.")
         builder.set_expression(select_expr.offset(exp.convert(value), copy=False))
-        return cast("Self", builder)
+        return self
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -461,7 +534,7 @@ class WhereClauseMixin:
         operator: str | None = None,
         **kwargs: Any,
     ) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         current_expr = builder.get_expression()
         if current_expr is None:
             msg = "Cannot add WHERE clause: expression is not initialized."
@@ -472,72 +545,96 @@ class WhereClauseMixin:
             raise SQLBuilderError(msg)
 
         where_expr = self._process_where_condition(condition, values, operator, kwargs)
-
-        if isinstance(current_expr, (exp.Select, exp.Update, exp.Delete)):
-            updated_expr = current_expr.where(where_expr, copy=False)
-            builder.set_expression(updated_expr)
-            return cast("Self", builder)
-        msg = f"WHERE clause not supported for {type(current_expr).__name__}"
-        raise SQLBuilderError(msg)
+        return self._attach_where_expr(where_expr)
 
     def where_eq(self, column: str | exp.Column, value: Any) -> Self:
-        return self.where(self._equality_condition(column, value, negate=False))
+        builder = cast("QueryBuilder", self)
+        if value is None:
+            if _record_lazy_where_null(builder, "where_is_null", column):
+                return self
+        elif _record_lazy_where_comparison(builder, "where_eq", column, value):
+            return self
+        return self._attach_where_expr(self._equality_condition(column, value, negate=False))
 
     def where_neq(self, column: str | exp.Column, value: Any) -> Self:
-        return self.where(self._equality_condition(column, value, negate=True))
+        builder = cast("QueryBuilder", self)
+        if value is None:
+            if _record_lazy_where_null(builder, "where_is_not_null", column):
+                return self
+        elif _record_lazy_where_comparison(builder, "where_neq", column, value):
+            return self
+        return self._attach_where_expr(self._equality_condition(column, value, negate=True))
 
     def where_lt(self, column: str | exp.Column, value: Any) -> Self:
-        return self.where(self._create_parameterized_condition(column, value, expr_lt))
+        if _record_lazy_where_comparison(cast("QueryBuilder", self), "where_lt", column, value):
+            return self
+        return self._attach_where_expr(self._create_parameterized_condition(column, value, expr_lt))
 
     def where_lte(self, column: str | exp.Column, value: Any) -> Self:
-        return self.where(self._create_parameterized_condition(column, value, expr_lte))
+        if _record_lazy_where_comparison(cast("QueryBuilder", self), "where_lte", column, value):
+            return self
+        return self._attach_where_expr(self._create_parameterized_condition(column, value, expr_lte))
 
     def where_gt(self, column: str | exp.Column, value: Any) -> Self:
-        return self.where(self._create_parameterized_condition(column, value, expr_gt))
+        if _record_lazy_where_comparison(cast("QueryBuilder", self), "where_gt", column, value):
+            return self
+        return self._attach_where_expr(self._create_parameterized_condition(column, value, expr_gt))
 
     def where_gte(self, column: str | exp.Column, value: Any) -> Self:
-        return self.where(self._create_parameterized_condition(column, value, expr_gte))
+        if _record_lazy_where_comparison(cast("QueryBuilder", self), "where_gte", column, value):
+            return self
+        return self._attach_where_expr(self._create_parameterized_condition(column, value, expr_gte))
 
     def where_between(self, column: str | exp.Column, low: Any, high: Any) -> Self:
-        return self.where(self._build_between_condition(column, low, high))
+        return self._attach_where_expr(self._build_between_condition(column, low, high))
 
     def where_like(self, column: str | exp.Column, pattern: str, escape: str | None = None) -> Self:
-        return self.where(self._build_like_condition(column, pattern, escape))
+        if (
+            escape is None
+            and type(pattern) is str
+            and _record_lazy_where_comparison(cast("QueryBuilder", self), "where_like", column, pattern)
+        ):
+            return self
+        return self._attach_where_expr(self._build_like_condition(column, pattern, escape))
 
     def where_not_like(self, column: str | exp.Column, pattern: str) -> Self:
-        return self.where(self._create_parameterized_condition(column, pattern, expr_not_like))
+        return self._attach_where_expr(self._create_parameterized_condition(column, pattern, expr_not_like))
 
     def where_ilike(self, column: str | exp.Column, pattern: str) -> Self:
-        return self.where(self._create_parameterized_condition(column, pattern, _expr_ilike))
+        return self._attach_where_expr(self._create_parameterized_condition(column, pattern, _expr_ilike))
 
     def where_is_null(self, column: str | exp.Column) -> Self:
-        return self.where(self._build_is_null_condition(column))
+        if _record_lazy_where_null(cast("QueryBuilder", self), "where_is_null", column):
+            return self
+        return self._attach_where_expr(self._build_is_null_condition(column))
 
     def where_is_not_null(self, column: str | exp.Column) -> Self:
-        return self.where(self._build_is_not_null_condition(column))
+        if _record_lazy_where_null(cast("QueryBuilder", self), "where_is_not_null", column):
+            return self
+        return self._attach_where_expr(self._build_is_not_null_condition(column))
 
     def where_in(self, column: str | exp.Column, values: Any) -> Self:
-        return self.where(self._build_in_condition(column, values))
+        return self._attach_where_expr(self._build_in_condition(column, values))
 
     def where_not_in(self, column: str | exp.Column, values: Any) -> Self:
-        return self.where(self._build_not_in_condition(column, values))
+        return self._attach_where_expr(self._build_not_in_condition(column, values))
 
     def where_any(self, column: str | exp.Column, subquery: Any) -> Self:
-        return self.where(self._build_any_condition(column, subquery))
+        return self._attach_where_expr(self._build_any_condition(column, subquery))
 
     def where_not_any(self, column: str | exp.Column, subquery: Any) -> Self:
-        return self.where(self._build_not_any_condition(column, subquery))
+        return self._attach_where_expr(self._build_not_any_condition(column, subquery))
 
     def where_exists(self, subquery: Any) -> Self:
-        return self.where(self._build_exists_condition(subquery))
+        return self._attach_where_expr(self._build_exists_condition(subquery))
 
     def where_not_exists(self, subquery: Any) -> Self:
-        return self.where(self._build_not_exists_condition(subquery))
+        return self._attach_where_expr(self._build_not_exists_condition(subquery))
 
     def where_like_any(self, column: str | exp.Column, patterns: list[str]) -> Self:
         conditions = [self._create_parameterized_condition(column, pattern, _expr_like_exp) for pattern in patterns]
         or_condition = self._create_or_expression(conditions)
-        return self.where(or_condition)
+        return self._attach_where_expr(or_condition)
 
     def or_where_eq(self, column: str | exp.Column, value: Any) -> Self:
         return self._combine_with_or(self._equality_condition(column, value, negate=False))
@@ -604,14 +701,14 @@ class WhereClauseMixin:
             msg = "where_or() requires at least one condition"
             raise SQLBuilderError(msg)
 
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         if builder.get_expression() is None:
             msg = "Cannot add WHERE OR clause: expression is not initialized."
             raise SQLBuilderError(msg)
 
         processed_conditions = [self._process_where_condition(condition, (), None, {}) for condition in conditions]
         or_condition = self._create_or_expression(processed_conditions)
-        return self.where(or_condition)
+        return self._attach_where_expr(or_condition)
 
     def or_where(
         self,
@@ -622,6 +719,24 @@ class WhereClauseMixin:
     ) -> Self:
         or_condition = self._process_where_condition(condition, values, operator, kwargs)
         return self._combine_with_or(or_condition)
+
+    def _attach_where_expr(self, where_expr: exp.Expr) -> Self:
+        builder = cast("QueryBuilder", self)
+        current_expr = builder.get_expression()
+        if current_expr is None:
+            msg = "Cannot add WHERE clause: expression is not initialized."
+            raise SQLBuilderError(msg)
+
+        if isinstance(current_expr, exp.Delete) and not current_expr.args.get("this"):
+            msg = "WHERE clause requires a table to be set. Use from() to set the table first."
+            raise SQLBuilderError(msg)
+
+        if isinstance(current_expr, (exp.Select, exp.Update, exp.Delete)):
+            updated_expr = current_expr.where(where_expr, copy=False)
+            builder.set_expression(updated_expr)
+            return self
+        msg = f"WHERE clause not supported for {type(current_expr).__name__}"
+        raise SQLBuilderError(msg)
 
     def _equality_condition(self, column: str | exp.Column, value: Any, *, negate: bool) -> exp.Expr:
         """Build ``column = :param`` / ``column <> :param``, or a NULL test for ``None``.
@@ -636,24 +751,27 @@ class WhereClauseMixin:
     def _parse_predicate_column(self, column: Any) -> exp.Expr:
         if type(column) is exp.Column:
             return column
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         return parse_column_expression(column, builder, dialect=builder.dialect, allow_alias=False)
 
     def _create_parameterized_condition(
         self, column: str | exp.Column, value: Any, condition_factory: "Callable[[exp.Expr, exp.Expr], exp.Expr]"
     ) -> exp.Expr:
-        builder = cast("SQLBuilderProtocol", self)
-        column_name = extract_column_name(column)
-        col_expr = self._parse_predicate_column(column)
+        builder = cast("QueryBuilder", self)
+        col_expr = (
+            column
+            if type(column) is exp.Column
+            else parse_column_expression(column, builder, dialect=builder.dialect, allow_alias=False)
+        )
+        column_name = col_expr.name if isinstance(col_expr, exp.Column) else extract_column_name(column)
         resolved = resolve_value_expression(value, self, column_name)
         if resolved is not None:
             return condition_factory(col_expr, resolved)
-        param_name = builder._next_parameter_name(column_name)
-        _, param_name = builder.add_parameter(value, name=param_name)
+        param_name = builder._bind_unique_parameter(value, column_name)
         return condition_factory(col_expr, exp.Placeholder(this=param_name))
 
     def _current_where_clause(self) -> exp.Where | None:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         expression = builder.get_expression()
         if isinstance(expression, (exp.Select, exp.Update, exp.Delete)):
             where_clause = expression.args.get("where")
@@ -662,7 +780,7 @@ class WhereClauseMixin:
         return None
 
     def _combine_with_or(self, new_condition: exp.Expr) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         expression = builder.get_expression()
         if expression is None or not isinstance(expression, (exp.Select, exp.Update, exp.Delete)):
             msg = "OR WHERE clause not supported for current expression. Use where() first."
@@ -673,16 +791,14 @@ class WhereClauseMixin:
             msg = "Cannot add OR WHERE clause: no existing WHERE clause found. Use where() before or_where()."
             raise SQLBuilderError(msg)
 
-        merged_condition = (
-            builder._merge_subquery_fragments(new_condition) if isinstance(builder, QueryBuilder) else new_condition
-        )
+        merged_condition = builder._merge_subquery_fragments(new_condition)
         combined_condition = exp.Or(this=where_clause.this, expression=merged_condition)
         where_clause.set("this", combined_condition)
         builder.set_expression(expression)
-        return cast("Self", builder)
+        return self
 
     def _handle_in_operator(self, column_exp: exp.Expr, value: Any, column_name: str = "column") -> exp.Expr:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         if isinstance(value, (QueryBuilder, exp.Expr)):
             subquery_expr = self._normalize_subquery_expression(value, builder)
             return exp.In(this=column_exp, expressions=[subquery_expr])
@@ -699,13 +815,11 @@ class WhereClauseMixin:
                 if resolved_element is not None:
                     elements.append(resolved_element)
                     continue
-                param_name = builder._next_parameter_name(name_seed)
-                _, param_name = builder.add_parameter(element, name=param_name)
+                param_name = builder._bind_unique_parameter(element, name_seed)
                 elements.append(exp.Placeholder(this=param_name))
             return exp.In(this=column_exp, expressions=elements)
 
-        param_name = builder._next_parameter_name(column_name)
-        _, param_name = builder.add_parameter(value, name=param_name)
+        param_name = builder._bind_unique_parameter(value, column_name)
         return exp.In(this=column_exp, expressions=[exp.Placeholder(this=param_name)])
 
     def _handle_not_in_operator(self, column_exp: exp.Expr, value: Any, column_name: str = "column") -> exp.Expr:
@@ -749,9 +863,8 @@ class WhereClauseMixin:
         resolved = resolve_value_expression(value, self, name_seed)
         if resolved is not None:
             return resolved
-        builder = cast("SQLBuilderProtocol", self)
-        param_name = builder._next_parameter_name(name_seed)
-        _, param_name = builder.add_parameter(value, name=param_name)
+        builder = cast("QueryBuilder", self)
+        param_name = builder._bind_unique_parameter(value, name_seed)
         return exp.Placeholder(this=param_name)
 
     def _any_comparison(self, column_expr: exp.Expr, values: Any, column_name: str, *, negate: bool) -> exp.Expr:
@@ -765,13 +878,13 @@ class WhereClauseMixin:
         return exp.Not(this=any_expr) if negate else any_expr
 
     def _any_operand(self, values: Any, column_name: str, *, negate: bool) -> exp.Expr:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         error_context = "WHERE NOT ANY" if negate else "WHERE ANY"
         parameter_suffix = "not_any" if negate else "any"
         if isinstance(values, QueryBuilder):
             return exp.Any(this=self._normalize_subquery_expression(values, builder))
         if isinstance(values, exp.Expr):
-            return exp.Any(this=values)
+            return exp.Any(this=builder._merge_subquery_fragments(values))
         if isinstance(values, SQL):
 
             def parse_any_sql(sql_text: str) -> exp.Expr:
@@ -798,11 +911,8 @@ class WhereClauseMixin:
             if resolved_element is not None:
                 placeholders.append(resolved_element)
                 continue
-            if len(values_list) == 1:
-                param_name = builder._next_parameter_name(column_name)
-            else:
-                param_name = builder._next_parameter_name(f"{column_name}_{parameter_suffix}_{index + 1}")
-            _, param_name = builder.add_parameter(element, name=param_name)
+            name_seed = column_name if len(values_list) == 1 else f"{column_name}_{parameter_suffix}_{index + 1}"
+            param_name = builder._bind_unique_parameter(element, name_seed)
             placeholders.append(exp.Placeholder(this=param_name))
         return exp.Any(this=exp.Paren(this=exp.Array(expressions=placeholders)))
 
@@ -812,16 +922,15 @@ class WhereClauseMixin:
     def _create_not_any_condition(self, column_expr: exp.Expr, values: Any, column_name: str) -> exp.Expr:
         return self._any_comparison(column_expr, values, column_name, negate=True)
 
-    def _normalize_subquery_expression(self, subquery: Any, builder: "SQLBuilderProtocol") -> exp.Expr:
+    def _normalize_subquery_expression(self, subquery: Any, builder: QueryBuilder) -> exp.Expr:
         if isinstance(subquery, QueryBuilder):
             subquery_builder = subquery
             parsed_subquery = subquery_builder._build_final_expression(copy=True)
             parameters: Any = subquery_builder.parameters
             if isinstance(parameters, dict):
-                query_builder = cast("QueryBuilder", builder)
-                param_mapping = query_builder._merge_parameter_dict(parameters)
+                param_mapping = builder._merge_parameter_dict(parameters)
                 if param_mapping:
-                    parsed_subquery = query_builder._update_placeholders(parsed_subquery, param_mapping)
+                    parsed_subquery = builder._update_placeholders(parsed_subquery, param_mapping)
             elif isinstance(parameters, (list, tuple)):
                 for param_value in parameters:
                     builder.add_parameter(param_value)
@@ -841,7 +950,7 @@ class WhereClauseMixin:
             return extract_sql_object_expression(subquery, builder=self, parse_sql=parse_subquery)
 
         if isinstance(subquery, exp.Expr):
-            return subquery.copy()
+            return builder._merge_subquery_fragments(subquery.copy())
 
         msg = f"Unsupported subquery type: {type(subquery).__name__}"
         raise SQLBuilderError(msg)
@@ -866,7 +975,7 @@ class WhereClauseMixin:
         value: Any = condition[2]
         operator_upper = str(operator).upper()
         column_expr = self._parse_predicate_column(column_raw)
-        column_name = extract_column_name(column_raw)
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column_raw)
 
         if value is None and operator_upper in _EQUALITY_OPERATORS:
             return self._equality_condition(column_raw, value, negate=operator_upper in {"!=", "<>"})
@@ -896,13 +1005,7 @@ class WhereClauseMixin:
         operator: str | None,
         kwargs: dict[str, Any],
     ) -> exp.Expr:
-        def _normalize_condition_expression(expression: exp.Expr) -> exp.Expr:
-            if isinstance(expression, exp.Alias) and isinstance(expression.this, exp.Expr):
-                return expression.this
-            return expression
-
-        builder = cast("SQLBuilderProtocol", self)
-        query_builder = cast("QueryBuilder", self)
+        builder = cast("QueryBuilder", self)
 
         if values or kwargs:
             if not isinstance(condition, str):
@@ -946,7 +1049,7 @@ class WhereClauseMixin:
         if isinstance(condition, str):
             return parse_condition_expression(condition, builder)
         if isinstance(condition, exp.Expr):
-            return query_builder._merge_subquery_fragments(
+            return builder._merge_subquery_fragments(
                 _normalize_condition_expression(parse_condition_expression(condition, builder))
             )
         if isinstance(condition, tuple):
@@ -958,7 +1061,7 @@ class WhereClauseMixin:
                 raise SQLBuilderError(msg)
             return _normalize_condition_expression(expression_attr)
         if isinstance(condition, (Column, FunctionColumn, ColumnExpression)):
-            merged_expr = query_builder._merge_subquery_fragments(
+            merged_expr = builder._merge_subquery_fragments(
                 _normalize_condition_expression(condition.sqlglot_expression)
             )
             return builder._parameterize_expression(merged_expr)
@@ -972,14 +1075,18 @@ class WhereClauseMixin:
 
     def _build_between_condition(self, column: str | exp.Column, low: Any, high: Any) -> exp.Expr:
         column_expr = self._parse_predicate_column(column)
-        return self._handle_between_operator(column_expr, (low, high), extract_column_name(column))
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
+        return self._handle_between_operator(column_expr, (low, high), column_name)
 
     def _build_like_condition(self, column: str | exp.Column, pattern: str, escape: str | None) -> exp.Expr:
-        builder = cast("SQLBuilderProtocol", self)
-        column_name = extract_column_name(column)
-        param_name = builder._next_parameter_name(column_name)
-        _, param_name = builder.add_parameter(pattern, name=param_name)
-        column_expr = self._parse_predicate_column(column)
+        builder = cast("QueryBuilder", self)
+        column_expr = (
+            column
+            if type(column) is exp.Column
+            else parse_column_expression(column, builder, dialect=builder.dialect, allow_alias=False)
+        )
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
+        param_name = builder._bind_unique_parameter(pattern, column_name)
         placeholder = exp.Placeholder(this=param_name)
         if escape is not None:
             return exp.Escape(
@@ -997,22 +1104,26 @@ class WhereClauseMixin:
 
     def _build_in_condition(self, column: str | exp.Column, values: Any) -> exp.Expr:
         column_expr = self._parse_predicate_column(column)
-        return self._handle_in_operator(column_expr, values, extract_column_name(column))
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
+        return self._handle_in_operator(column_expr, values, column_name)
 
     def _build_not_in_condition(self, column: str | exp.Column, values: Any) -> exp.Expr:
         column_expr = self._parse_predicate_column(column)
-        return self._handle_not_in_operator(column_expr, values, extract_column_name(column))
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
+        return self._handle_not_in_operator(column_expr, values, column_name)
 
     def _build_any_condition(self, column: str | exp.Column, subquery: Any) -> exp.Expr:
         column_expr = self._parse_predicate_column(column)
-        return self._create_any_condition(column_expr, subquery, extract_column_name(column))
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
+        return self._create_any_condition(column_expr, subquery, column_name)
 
     def _build_not_any_condition(self, column: str | exp.Column, subquery: Any) -> exp.Expr:
         column_expr = self._parse_predicate_column(column)
-        return self._create_not_any_condition(column_expr, subquery, extract_column_name(column))
+        column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
+        return self._create_not_any_condition(column_expr, subquery, column_name)
 
     def _build_exists_condition(self, subquery: Any) -> exp.Expr:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         return exp.Exists(this=self._normalize_subquery_expression(subquery, builder))
 
     def _build_not_exists_condition(self, subquery: Any) -> exp.Expr:
@@ -1025,21 +1136,19 @@ class HavingClauseMixin:
     __slots__ = ()
 
     def having(self, condition: str | exp.Expr | exp.Condition | tuple[str, Any] | tuple[str, str, Any]) -> Self:
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         current_expr = builder.get_expression()
         if current_expr is None or not isinstance(current_expr, exp.Select):
-            return cast("Self", builder)
+            return self
 
         if isinstance(condition, tuple):
             where_mixin = cast("WhereClauseMixin", self)
             having_expr = where_mixin._process_tuple_condition(condition)
         else:
-            having_expr = cast("QueryBuilder", self)._merge_subquery_fragments(
-                parse_condition_expression(condition, builder)
-            )
+            having_expr = builder._merge_subquery_fragments(parse_condition_expression(condition, builder))
 
         builder.set_expression(current_expr.having(having_expr, copy=False))
-        return cast("Self", builder)
+        return self
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -1055,7 +1164,7 @@ class PivotClauseMixin:
         pivot_values: list[str | int | float | exp.Expr],
         alias: str | None = None,
     ) -> "Select":
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         current_expr = builder.get_expression()
         if not isinstance(current_expr, exp.Select):
             msg = "Pivot can only be applied to a Select expression managed by SelectBuilder."
@@ -1105,7 +1214,7 @@ class UnpivotClauseMixin:
         columns_to_unpivot: list[str | exp.Expr],
         alias: str | None = None,
     ) -> "Select":
-        builder = cast("SQLBuilderProtocol", self)
+        builder = cast("QueryBuilder", self)
         current_expr = builder.get_expression()
         if not isinstance(current_expr, exp.Select):
             msg = "Unpivot can only be applied to a Select expression managed by Select."
@@ -1243,16 +1352,39 @@ class Select(
     """
 
     __slots__ = ("_hints",)
-    _expression: exp.Expr | None
 
-    def __init__(self, *columns: str, **kwargs: Any) -> None:
+    _SUPPORTS_LAZY_SHAPE: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        *columns: Any,
+        dialect: "DialectType | None" = None,
+        schema: dict[str, dict[str, str]] | None = None,
+        enable_optimization: bool = True,
+        optimize_joins: bool = True,
+        optimize_predicates: bool = True,
+        simplify_expressions: bool = False,
+    ) -> None:
         """Initialize SELECT with optional columns.
 
         Args:
-            *columns: Column names to select
-            **kwargs: Additional QueryBuilder arguments (dialect, schema, etc.)
+            *columns: Column names or expressions to select.
+            dialect: Target SQL dialect.
+            schema: Optional schema mapping for optimization.
+            enable_optimization: Enable SQLGlot query optimization.
+            optimize_joins: Enable join optimization when optimization is enabled.
+            optimize_predicates: Enable predicate pushdown when optimization is enabled.
+            simplify_expressions: Enable expression simplification when optimization is enabled.
         """
-        self._init_query_builder(kwargs)
+        QueryBuilder.__init__(
+            self,
+            dialect=dialect,
+            schema=schema,
+            enable_optimization=enable_optimization,
+            optimize_joins=optimize_joins,
+            optimize_predicates=optimize_predicates,
+            simplify_expressions=simplify_expressions,
+        )
 
         self._hints: list[dict[str, object]] = []
 
@@ -1334,6 +1466,15 @@ class Select(
         """
         return self._add_lock(update=True, key=True)
 
+    def _extra_cache_key_state(self) -> Any:
+        """Include hint metadata in builder cache keys."""
+        if not self._hints:
+            return None
+        return tuple(
+            (h.get("hint"), h.get("location"), h.get("table"), h.get("dialect"), h.get("target_accuracy"))
+            for h in self._hints
+        )
+
     def _prepare_expression_for_build(self, dialect: "DialectType" = None, *, copy: bool = True) -> exp.Expr:
         target_dialect = _normalize_dialect(dialect or self.dialect)
         base_expr = super()._prepare_expression_for_build(dialect=dialect, copy=True if self._hints else copy)
@@ -1383,11 +1524,45 @@ class Select(
     def _has_sql_postprocessing(self) -> bool:
         return bool(self._hints)
 
+    def _initialize_expression(self) -> None:
+        """Initialize lazy shape state for SELECT without allocating an AST."""
+        self._raw_expr = None
+        self._shape_ops = [("select",)]
+        self._shape_valid = True
+
+    def _materialize_expression(self) -> exp.Select:
+        """Materialize a SQLGlot Select AST from recorded shape operations."""
+        expr = exp.Select()
+        ops = self._shape_ops
+        if not ops:
+            return expr
+        for op in ops:
+            if len(op) == 1:
+                continue
+            op_name = op[0]
+            if op_name == "select":
+                for col in op[1]:
+                    col_expr: exp.Expr = exp.Star() if col == "*" else _simple_column_expression(col)
+                    expr = expr.select(col_expr, copy=False)
+            elif op_name == "from":
+                expr = expr.from_(_parse_table_reference(op[1], op[2], self.dialect), copy=False)
+            elif op_name == "order_by":
+                desc_arg: bool | None = True if op[2] else None
+                for item in op[1]:
+                    expr = expr.order_by(ordered(_simple_column_expression(item), desc=desc_arg), copy=False)
+            elif op_name == "limit":
+                expr = expr.limit(exp.convert(op[1]), copy=False)
+            elif op_name == "offset":
+                expr = expr.offset(exp.convert(op[1]), copy=False)
+            else:
+                condition = _build_where_shape_condition(op)
+                if condition is not None:
+                    expr = expr.where(condition, copy=False)
+        return expr
+
     def _create_base_expression(self) -> exp.Select:
         """Create base SELECT expression."""
-        if self._expression is None or not isinstance(self._expression, exp.Select):
-            self._expression = exp.Select()
-        return self._expression
+        return exp.Select()
 
     def _validate_select_expression(self) -> None:
         """Validate that current expression is a valid SELECT statement.
@@ -1475,9 +1650,13 @@ def _expr_ilike(col: "exp.Expr", operand: "exp.Expr") -> "exp.Expr":
     return cast("exp.Expr", col.ilike(operand))
 
 
-def _ensure_select_expression(
-    mixin: "SQLBuilderProtocol", *, error_message: str, initialize: bool = True
-) -> exp.Select:
+def _normalize_condition_expression(expression: exp.Expr) -> exp.Expr:
+    if isinstance(expression, exp.Alias) and isinstance(expression.this, exp.Expr):
+        return expression.this
+    return expression
+
+
+def _ensure_select_expression(mixin: QueryBuilder, *, error_message: str, initialize: bool = True) -> exp.Select:
     expression = mixin.get_expression()
     if expression is None and initialize:
         mixin.set_expression(exp.Select())
@@ -1510,3 +1689,99 @@ def _hint_expression(hint: Any) -> exp.Expr:
 def _compile_table_hint_pattern(table: str) -> re.Pattern[str]:
     """Compile and cache the table-hint replacement pattern for ``table``."""
     return re.compile(TABLE_HINT_PATTERN.format(re.escape(table)), re.IGNORECASE)
+
+
+def _is_bare_table_identifier(value: Any) -> bool:
+    if type(value) is not str:
+        return False
+    if not value.isascii() or not value.isidentifier():
+        return False
+    lowered = value.lower()
+    return lowered not in _BARE_KEYWORDS and lowered != "as"
+
+
+def _is_bare_alias_identifier(value: Any) -> bool:
+    return type(value) is str and value.isascii() and value.isidentifier() and value.lower() != "as"
+
+
+def _is_scalar_where_value(value: Any) -> bool:
+    if (
+        type(value) is str
+        or type(value) is int
+        or type(value) is float
+        or type(value) is bool
+        or type(value) is bytes
+        or type(value) is bytearray
+    ):
+        return True
+    return not isinstance(value, _SQL_VALUE_CARRIER_TYPES)
+
+
+def _can_record_lazy_where(builder: QueryBuilder) -> bool:
+    ops = builder._shape_ops
+    if not ops:
+        return False
+    kind = ops[0][0]
+    if kind == "delete":
+        if not any(op[0] == "delete_from" for op in ops):
+            msg = "WHERE clause requires a table to be set. Use from() to set the table first."
+            raise SQLBuilderError(msg)
+        return True
+    return kind in {"select", "update"}
+
+
+def _record_lazy_where_comparison(builder: QueryBuilder, op_name: str, column: str | exp.Column, value: Any) -> bool:
+    if (
+        not builder._shape_valid
+        or builder._raw_expr is not None
+        or builder._shape_ops is None
+        or type(column) is not str
+        or not _is_scalar_where_value(value)
+        or not _is_simple_identifier(column)
+    ):
+        return False
+    if not _can_record_lazy_where(builder):
+        return False
+    stripped = column.strip()
+    col_name = stripped.rsplit(".", 1)[-1] if "." in stripped else stripped
+    param_name = builder._bind_unique_parameter(value, col_name)
+    builder._shape_ops.append((op_name, stripped, param_name))
+    return True
+
+
+def _record_lazy_where_null(builder: QueryBuilder, op_name: str, column: str | exp.Column) -> bool:
+    if (
+        not builder._shape_valid
+        or builder._raw_expr is not None
+        or builder._shape_ops is None
+        or type(column) is not str
+        or not _is_simple_identifier(column)
+    ):
+        return False
+    if not _can_record_lazy_where(builder):
+        return False
+    builder._shape_ops.append((op_name, column.strip()))
+    return True
+
+
+def _build_where_shape_condition(op: tuple[Any, ...]) -> exp.Expr | None:
+    op_name = op[0]
+    if op_name == "where_eq":
+        return exp.EQ(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_neq":
+        return exp.NEQ(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_lt":
+        return exp.LT(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_lte":
+        return exp.LTE(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_gt":
+        return exp.GT(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_gte":
+        return exp.GTE(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_like":
+        return exp.Like(this=_simple_column_expression(op[1]), expression=exp.Placeholder(this=op[2]))
+    if op_name == "where_is_null":
+        return exp.Is(this=_simple_column_expression(op[1]), expression=exp.Null())
+    if op_name == "where_is_not_null":
+        return exp.Not(this=exp.Is(this=_simple_column_expression(op[1]), expression=exp.Null()))
+    return None

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from time import time
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlspec.observability._common import (
@@ -34,14 +34,17 @@ _SPAN_SQL_MAX_CHARS: Final[int] = 4096
 _CORRELATION_UNSET: Final[Any] = object()
 
 
+@final
 class ObservabilityRuntime:
     """Aggregates dispatchers, observers, spans, and custom metrics."""
 
     __slots__ = (
+        "_custom_span_manager",
         "_db_system_cache",
         "_has_session_lifecycle_cached",
         "_is_idle_cached",
         "_metrics",
+        "_native_span_manager",
         "_redaction",
         "_statement_observers",
         "bind_key",
@@ -49,10 +52,7 @@ class ObservabilityRuntime:
         "config_name",
         "hook_generation",
         "lifecycle",
-        "span_manager",
     )
-
-    span_manager: "Any"
 
     def __init__(
         self, config: ObservabilityConfig | None = None, *, bind_key: str | None = None, config_name: str | None = None
@@ -65,7 +65,8 @@ class ObservabilityRuntime:
         self.config_name = config_name or "SQLSpecConfig"
         lifecycle_config = cast("dict[str, Iterable[LifecycleHook]] | None", config.lifecycle)
         self.lifecycle = LifecycleDispatcher(lifecycle_config)
-        self.span_manager = SpanManager(config.telemetry)
+        self._native_span_manager: SpanManager | None = SpanManager(config.telemetry)
+        self._custom_span_manager: Any = None
         observers: list[StatementObserver] = []
         if config.statement_observers:
             observers.extend(config.statement_observers)
@@ -81,29 +82,24 @@ class ObservabilityRuntime:
         self._refresh_cached_flags()
 
     @property
+    def span_manager(self) -> Any:
+        """Return the active span manager instance."""
+        return self._native_span_manager if self._custom_span_manager is None else self._custom_span_manager
+
+    @span_manager.setter
+    def span_manager(self, value: Any) -> None:
+        if isinstance(value, SpanManager):
+            self._native_span_manager = value
+            self._custom_span_manager = None
+        else:
+            self._native_span_manager = None
+            self._custom_span_manager = value
+        self.hook_generation += 1
+
+    @property
     def has_session_lifecycle(self) -> bool:
         """Return True when session or connection lifecycle hooks or telemetry spans are active."""
-        return self._has_session_lifecycle_cached or self.span_manager.is_enabled
-
-    def _refresh_cached_flags(self) -> None:
-        """Recompute the cached lifecycle and idle flags from the dispatcher and observers."""
-        lifecycle = self.lifecycle
-        self._has_session_lifecycle_cached = (
-            lifecycle.has_connection_create
-            or lifecycle.has_connection_destroy
-            or lifecycle.has_session_start
-            or lifecycle.has_session_end
-        )
-        self._is_idle_cached = not lifecycle.is_enabled and not self._statement_observers
-
-    def _resolve_db_system_cached(self, driver: str, db_system: str | None) -> str:
-        key = (driver, db_system)
-        cached = self._db_system_cache.get(key)
-        if cached is not None:
-            return cached
-        resolved = resolve_effective_db_system(self.config_name, driver, db_system)
-        self._db_system_cache[key] = resolved
-        return resolved
+        return self._has_session_lifecycle_cached or self._spans_enabled()
 
     @property
     def is_idle(self) -> bool:
@@ -113,7 +109,7 @@ class ObservabilityRuntime:
         and telemetry spans are disabled. Drivers can use this to skip
         expensive context construction.
         """
-        return self._is_idle_cached and not self.span_manager.is_enabled
+        return self._is_idle_cached and not self._spans_enabled()
 
     @property
     def has_statement_observers(self) -> bool:
@@ -168,7 +164,7 @@ class ObservabilityRuntime:
     ) -> Any:
         """Start a migration span when telemetry is enabled."""
 
-        if not self.span_manager.is_enabled:
+        if not self._spans_enabled():
             return None
         attributes: dict[str, Any] = {"sqlspec.migration.event": event, "sqlspec.config": self.config_name}
         if self.bind_key:
@@ -536,7 +532,7 @@ class ObservabilityRuntime:
     ) -> Any:
         """Start a query span with runtime metadata."""
 
-        if not self.span_manager.is_enabled:
+        if not self._spans_enabled():
             return None
 
         correlation_id = CorrelationContext.get()
@@ -574,7 +570,7 @@ class ObservabilityRuntime:
     ) -> Any:
         """Start a storage bridge span for read/write operations."""
 
-        if not self.span_manager.is_enabled:
+        if not self._spans_enabled():
             return None
         attributes: dict[str, Any] = {"sqlspec.storage.operation": operation, "sqlspec.config": self.config_name}
         if self.bind_key:
@@ -583,7 +579,7 @@ class ObservabilityRuntime:
         if correlation_id:
             attributes["sqlspec.correlation_id"] = correlation_id
         if destination:
-            attributes["sqlspec.storage.destination"] = _sanitize_storage_destination(destination)
+            attributes["sqlspec.storage.destination"] = self._sanitize_storage_destination(destination)
         if format_label:
             attributes["sqlspec.storage.format"] = format_label
         return self.span_manager.start_span(f"sqlspec.storage.{operation}", attributes)
@@ -591,7 +587,7 @@ class ObservabilityRuntime:
     def start_span(self, name: str, *, attributes: dict[str, Any] | None = None) -> Any:
         """Start a custom span enriched with configuration context."""
 
-        if not self.span_manager.is_enabled:
+        if not self._spans_enabled():
             return None
         merged: dict[str, Any] = attributes.copy() if attributes else {}
         merged.setdefault("sqlspec.config", self.config_name)
@@ -632,6 +628,33 @@ class ObservabilityRuntime:
             annotated["bind_key"] = self.bind_key
         return annotated
 
+    def _spans_enabled(self) -> bool:
+        if self._native_span_manager is not None:
+            return self._native_span_manager._is_enabled
+        if self._custom_span_manager is None:
+            return False
+        return bool(self._custom_span_manager.is_enabled)
+
+    def _refresh_cached_flags(self) -> None:
+        """Recompute the cached lifecycle and idle flags from the dispatcher and observers."""
+        lifecycle = self.lifecycle
+        self._has_session_lifecycle_cached = (
+            lifecycle.has_connection_create
+            or lifecycle.has_connection_destroy
+            or lifecycle.has_session_start
+            or lifecycle.has_session_end
+        )
+        self._is_idle_cached = not lifecycle.is_enabled and not self._statement_observers
+
+    def _resolve_db_system_cached(self, driver: str, db_system: str | None) -> str:
+        key = (driver, db_system)
+        cached = self._db_system_cache.get(key)
+        if cached is not None:
+            return cached
+        resolved = resolve_effective_db_system(self.config_name, driver, db_system)
+        self._db_system_cache[key] = resolved
+        return resolved
+
     def _build_context(self, **extras: Any) -> dict[str, Any]:
         context = self.base_context()
         for key, value in extras.items():
@@ -646,7 +669,7 @@ class ObservabilityRuntime:
         return context
 
     def _start_lifecycle_span(self, event: str, subject: Any | None = None) -> Any:
-        if not self.span_manager.is_enabled:
+        if not self._spans_enabled():
             return None
         attributes: dict[str, Any] = {"sqlspec.lifecycle.event": event, "sqlspec.config": self.config_name}
         if self.bind_key:
@@ -668,7 +691,9 @@ class ObservabilityRuntime:
         if "rows_processed" in telemetry and telemetry["rows_processed"] is not None:
             span.set_attribute("sqlspec.storage.rows_processed", telemetry["rows_processed"])
         if "destination" in telemetry and telemetry["destination"] is not None:
-            span.set_attribute("sqlspec.storage.destination", _sanitize_storage_destination(telemetry["destination"]))
+            span.set_attribute(
+                "sqlspec.storage.destination", self._sanitize_storage_destination(telemetry["destination"])
+            )
         if "format" in telemetry and telemetry["format"] is not None:
             span.set_attribute("sqlspec.storage.format", telemetry["format"])
         if "duration_s" in telemetry and telemetry["duration_s"] is not None:
@@ -687,7 +712,7 @@ class ObservabilityRuntime:
         if config is None or not config.mask_parameters:
             return parameters
         allow_list = set(config.parameter_allow_list or ())
-        return _mask_parameters(parameters, allow_list)
+        return self._mask_parameters(parameters, allow_list)
 
     def _redact_profile(self, profile: dict[str, Any] | None, dialect: str | None = None) -> dict[str, Any] | None:
         if profile is None:
@@ -695,40 +720,44 @@ class ObservabilityRuntime:
         config = self._redaction
         if config is None or (not config.mask_literals and not config.mask_parameters):
             return profile
-        return cast("dict[str, Any]", _redact_profile_value(profile, dialect or self.config_name))
+        return cast("dict[str, Any]", self._redact_profile_value(profile, dialect or self.config_name))
 
+    @staticmethod
+    def _redact_profile_value(value: Any, dialect: str | None = None) -> Any:
+        """Recursively mask SQL literals inside nested statement profile dictionaries without mutating inputs."""
+        if isinstance(value, str):
+            return redact_sql_literals(value, dialect=dialect)
+        if isinstance(value, Mapping):
+            return {key: ObservabilityRuntime._redact_profile_value(item, dialect) for key, item in value.items()}
+        if isinstance(value, list):
+            return [ObservabilityRuntime._redact_profile_value(item, dialect) for item in value]
+        if isinstance(value, tuple):
+            return tuple([ObservabilityRuntime._redact_profile_value(item, dialect) for item in value])
+        return value
 
-def _redact_profile_value(value: Any, dialect: str | None = None) -> Any:
-    """Recursively mask SQL literals inside nested statement profile dictionaries without mutating inputs."""
-    if isinstance(value, str):
-        return redact_sql_literals(value, dialect=dialect)
-    if isinstance(value, Mapping):
-        return {key: _redact_profile_value(item, dialect) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_profile_value(item, dialect) for item in value]
-    if isinstance(value, tuple):
-        return tuple([_redact_profile_value(item, dialect) for item in value])
-    return value
+    @staticmethod
+    def _mask_parameters(value: Any, allow_list: set[str], *, is_allowed: bool = False) -> Any:
+        if isinstance(value, Mapping):
+            return {
+                key: ObservabilityRuntime._mask_parameters(
+                    item, allow_list, is_allowed=bool(allow_list and key in allow_list)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [ObservabilityRuntime._mask_parameters(item, allow_list, is_allowed=is_allowed) for item in value]
+        if isinstance(value, tuple):
+            return tuple(
+                ObservabilityRuntime._mask_parameters(item, allow_list, is_allowed=is_allowed) for item in value
+            )
+        return value if is_allowed else "***"
 
-
-def _mask_parameters(value: Any, allow_list: set[str], *, is_allowed: bool = False) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            key: _mask_parameters(item, allow_list, is_allowed=bool(allow_list and key in allow_list))
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_mask_parameters(item, allow_list, is_allowed=is_allowed) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_mask_parameters(item, allow_list, is_allowed=is_allowed) for item in value)
-    return value if is_allowed else "***"
-
-
-def _sanitize_storage_destination(destination: str) -> str:
-    if "://" not in destination and "?" not in destination:
-        return destination
-    parsed = urlsplit(destination)
-    netloc = parsed.netloc
-    if "@" in netloc:
-        netloc = netloc.rsplit("@", 1)[-1]
-    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    @staticmethod
+    def _sanitize_storage_destination(destination: str) -> str:
+        if "://" not in destination and "?" not in destination:
+            return destination
+        parsed = urlsplit(destination)
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))

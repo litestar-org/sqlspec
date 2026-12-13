@@ -5,12 +5,16 @@ Uses function-based pytest approach as per AGENTS.md requirements.
 """
 
 import logging
+import subprocess
+import sys
 import typing
+import warnings
 from collections import UserDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Generic, TypeVar, cast
+from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
 import msgspec
@@ -19,7 +23,7 @@ from sqlglot import exp
 from typing_extensions import TypedDict
 
 from sqlspec.core import SQL
-from sqlspec.typing import PYARROW_INSTALLED, SupportedSchemaModel
+from sqlspec.typing import ATTRS_INSTALLED, PYARROW_INSTALLED, PYDANTIC_INSTALLED, SupportedSchemaModel
 from sqlspec.utils.config_tools import parse_mysql_dsn
 from sqlspec.utils.correlation import CorrelationContext, get_correlation_adapter
 from sqlspec.utils.deprecation import deprecated
@@ -33,6 +37,7 @@ from sqlspec.utils.serializers import (
 from sqlspec.utils.serializers._json import StandardLibSerializer
 from sqlspec.utils.text import normalize_identifier
 from sqlspec.utils.type_guards import (
+    _reset_msgspec_rename_caches,
     dataclass_to_dict,
     expression_has_limit,
     extract_dataclass_fields,
@@ -1139,25 +1144,50 @@ def test_has_expression_and_parameters_rejects_sqlglot_nodes() -> None:
     assert has_expression_and_parameters(exp.column("a")) is False
 
 
-def test_is_msgspec_struct_and_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """is_msgspec_struct handles structs, GenericAliases, fallback path, and StructStub exposes metadata."""
+_T = TypeVar("_T")
+
+
+class _DirectMsgspecStruct(msgspec.Struct):
+    name: str
+
+
+class _SubMsgspecStruct(_DirectMsgspecStruct):
+    count: int = 0
+
+
+class _CustomStructMeta(type(msgspec.Struct)):  # type: ignore[misc]
+    pass
+
+
+class _CustomMetaMsgspecStruct(msgspec.Struct, metaclass=_CustomStructMeta):
+    label: str
+
+
+@dataclass
+class _SubSampleDataclass(SampleDataclass):
+    extra: str = "x"
+
+
+def test_is_msgspec_struct_and_stubs() -> None:
+    """is_msgspec_struct uses direct StructMeta/Struct checks and StructStub exposes metadata."""
     from sqlspec import _typing as private_typing
     from sqlspec.utils import type_guards as tg_module
 
     class _Item(msgspec.Struct):
         name: str
 
+    assert not hasattr(tg_module, "msgspec_is_struct")
+    assert not hasattr(tg_module, "msgspec_is_struct_type")
+    assert is_msgspec_struct(msgspec.Struct) is True
     assert is_msgspec_struct(_Item) is True
     assert is_msgspec_struct(_Item(name="a")) is True
+    assert is_msgspec_struct(_SubMsgspecStruct) is True
+    assert is_msgspec_struct(_SubMsgspecStruct(name="a", count=1)) is True
+    assert is_msgspec_struct(_CustomMetaMsgspecStruct) is True
+    assert is_msgspec_struct(_CustomMetaMsgspecStruct(label="a")) is True
     assert is_msgspec_struct(list[_Item]) is False
     assert is_msgspec_struct(dict[str, int]) is False
     assert is_msgspec_struct(int) is False
-
-    monkeypatch.setattr(tg_module, "msgspec_is_struct", None)
-    monkeypatch.setattr(tg_module, "msgspec_is_struct_type", None)
-    assert is_msgspec_struct(_Item) is True
-    assert is_msgspec_struct(_Item(name="a")) is True
-    assert is_msgspec_struct(list[_Item]) is False
 
     field_info = private_typing.FieldInfoStub(name="user_id", encode_name="userId", type=int)
     assert field_info.name == "user_id"
@@ -1167,3 +1197,243 @@ def test_is_msgspec_struct_and_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     assert private_typing.StructStub.__struct_encode_fields__ == ()
     assert private_typing.StructStub.__struct_defaults__ == ()
     assert private_typing.msgspec_fields_stub(_Item) == ()
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        pytest.param(msgspec.Struct, True, id="base_struct_class"),
+        pytest.param(_DirectMsgspecStruct, True, id="direct_subclass"),
+        pytest.param(_SubMsgspecStruct, True, id="nested_subclass"),
+        pytest.param(_CustomMetaMsgspecStruct, True, id="custom_structmeta_subclass"),
+        pytest.param(_DirectMsgspecStruct(name="a"), True, id="direct_instance"),
+        pytest.param(_SubMsgspecStruct(name="a", count=2), True, id="nested_instance"),
+        pytest.param(_CustomMetaMsgspecStruct(label="a"), True, id="custom_meta_instance"),
+        pytest.param(list[_DirectMsgspecStruct], False, id="generic_list_alias"),
+        pytest.param(dict[str, int], False, id="generic_dict_alias"),
+        pytest.param(SampleDataclass, False, id="dataclass_type"),
+        pytest.param(SampleDataclass(name="a", age=1), False, id="dataclass_instance"),
+        pytest.param(int, False, id="builtin_int"),
+        pytest.param(object, False, id="builtin_object"),
+        pytest.param(None, False, id="none"),
+        pytest.param("not-a-struct", False, id="string"),
+        pytest.param({}, False, id="dict"),
+    ],
+)
+def test_is_msgspec_struct_direct_structmeta(target: Any, expected: bool) -> None:
+    """Validate direct StructMeta/Struct detection across classes, instances, and non-structs."""
+    assert is_msgspec_struct(target) is expected
+
+
+@pytest.mark.skipif(is_compiled(), reason="mypyc direct calls bypass patched module globals")
+def test_is_msgspec_struct_returns_false_when_msgspec_unloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Return False without importing msgspec when msgspec is absent from sys.modules."""
+    from sqlspec.utils import type_guards as tg_module
+
+    monkeypatch.setattr(tg_module, "_MSGSPEC_STRUCT_CLS", None)
+    monkeypatch.setattr(tg_module, "_MSGSPEC_STRUCT_META", None)
+    monkeypatch.delitem(sys.modules, "msgspec", raising=False)
+    assert is_msgspec_struct(object()) is False
+    assert "msgspec" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(SQL("SELECT 1"), True, id="sql_object"),
+        pytest.param(SimpleNamespace(expression=None, sql="SELECT 1"), True, id="carrier_with_sql"),
+        pytest.param(SimpleNamespace(expression=None, raw_sql="SELECT 1"), True, id="carrier_with_raw_sql"),
+        pytest.param(SimpleNamespace(expression=None), False, id="expression_only"),
+        pytest.param(object(), False, id="plain_object"),
+    ],
+)
+def test_has_expression_and_sql_without_sqlglot_loaded(
+    monkeypatch: pytest.MonkeyPatch, value: Any, expected: bool
+) -> None:
+    """Skip only exp.Expr rejection when sqlglot.expressions is unloaded and still check carrier attributes."""
+    monkeypatch.delitem(sys.modules, "sqlglot.expressions", raising=False)
+    assert has_expression_and_sql(value) is expected
+    assert "sqlglot.expressions" not in sys.modules
+
+
+def test_is_expression_and_copy_without_sqlglot_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Return False without importing sqlglot when sqlglot.expressions is not in sys.modules."""
+    monkeypatch.delitem(sys.modules, "sqlglot.expressions", raising=False)
+    assert is_expression(object()) is False
+    assert is_copy_statement(object()) is False
+    assert "sqlglot.expressions" not in sys.modules
+
+
+def test_is_copy_statement_with_sqlglot_expressions() -> None:
+    """Detect SQLGlot COPY statements when sqlglot.expressions is loaded."""
+    assert is_copy_statement(exp.Command(this="COPY", expression="users FROM STDIN")) is True
+    assert is_copy_statement(exp.select("1")) is False
+
+
+def test_type_guards_defers_sqlglot_import_in_subprocess() -> None:
+    """Importing sqlspec.utils.type_guards and calling expression guards must not import sqlglot."""
+    script = (
+        "import sys; "
+        "from types import SimpleNamespace; "
+        "from sqlspec.utils.type_guards import has_expression_and_sql, is_copy_statement, is_expression; "
+        "assert 'sqlglot' not in sys.modules; "
+        "assert 'sqlglot.expressions' not in sys.modules; "
+        "assert is_expression(object()) is False; "
+        "assert is_copy_statement(object()) is False; "
+        "assert has_expression_and_sql(SimpleNamespace(expression=None, sql='SELECT 1')) is True; "
+        "assert has_expression_and_sql(SimpleNamespace(expression=None, raw_sql='SELECT 1')) is True; "
+        "assert has_expression_and_sql(SimpleNamespace(expression=None)) is False; "
+        "assert 'sqlglot' not in sys.modules; "
+        "assert 'sqlglot.expressions' not in sys.modules"
+    )
+    result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not PYDANTIC_INSTALLED, reason="Pydantic not installed")
+def test_pydantic_field_guards_emit_zero_deprecation_warnings() -> None:
+    """Pydantic v2.11+ instance and class field checks emit zero DeprecationWarnings."""
+    import pydantic
+
+    class _SamplePydanticModel(pydantic.BaseModel):
+        name: str
+        age: int = 0
+
+    class _EmptyPydanticModel(pydantic.BaseModel):
+        pass
+
+    cases: list[tuple[Any, str, bool, bool]] = [
+        (_SamplePydanticModel(name="alice"), "name", True, False),
+        (_SamplePydanticModel(name="alice"), "missing", False, True),
+        (_SamplePydanticModel, "name", True, False),
+        (_SamplePydanticModel, "missing", False, True),
+        (_EmptyPydanticModel(), "name", False, True),
+        (_EmptyPydanticModel, "name", False, True),
+        (pydantic.BaseModel, "name", False, True),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for target, field_name, expected_with, expected_without in cases:
+            assert is_pydantic_model(target) is True
+            assert is_pydantic_model_with_field(target, field_name) is expected_with
+            assert is_pydantic_model_without_field(target, field_name) is expected_without
+
+    deprecations = [item for item in caught if issubclass(item.category, DeprecationWarning)]
+    assert deprecations == []
+
+
+@pytest.mark.skipif(not ATTRS_INSTALLED, reason="attrs not installed")
+def test_attrs_guards_direct_attribute_accuracy() -> None:
+    """Direct __attrs_attrs__ guards accurately classify classes, generics, instances, and mocks."""
+    import attrs
+
+    @attrs.define
+    class _AttrsItem:
+        name: str
+        age: int = 0
+
+    @attrs.define
+    class _AttrsEmpty:
+        pass
+
+    @attrs.define
+    class _AttrsGeneric(Generic[_T]):
+        value: _T
+
+    class _FakeAttrs:
+        __attrs_attrs__ = "not a tuple"
+
+    class _MockAttrHolder:
+        __attrs_attrs__ = Mock()
+
+    instance = _AttrsItem(name="alice")
+    empty_instance = _AttrsEmpty()
+    generic_instance = _AttrsGeneric(value=1)
+
+    assert is_attrs_instance(instance) is True
+    assert is_attrs_instance(empty_instance) is True
+    assert is_attrs_instance(generic_instance) is True
+    assert is_attrs_instance(_AttrsItem) is False
+    assert is_attrs_instance(_AttrsGeneric[int]) is False
+    assert is_attrs_instance(_FakeAttrs()) is False
+    assert is_attrs_instance(_MockAttrHolder()) is False
+    assert is_attrs_instance(MagicMock()) is False
+    assert is_attrs_instance(MagicMock(spec=_AttrsItem)) is False
+    assert is_attrs_instance(SampleDataclass(name="a", age=1)) is False
+
+    assert is_attrs_schema(_AttrsItem) is True
+    assert is_attrs_schema(_AttrsEmpty) is True
+    assert is_attrs_schema(_AttrsGeneric) is True
+    assert is_attrs_schema(_AttrsGeneric[int]) is True
+    assert is_attrs_schema(instance) is False
+    assert is_attrs_schema(_FakeAttrs) is False
+    assert is_attrs_schema(_MockAttrHolder) is False
+    assert is_attrs_schema(MagicMock()) is False
+    assert is_attrs_schema(list[int]) is False
+    assert is_attrs_schema(SampleDataclass) is False
+
+    assert is_attrs_instance_with_field(instance, "name") is True
+    assert is_attrs_instance_with_field(instance, "missing") is False
+    assert is_attrs_instance_with_field(_AttrsItem, "name") is False
+    assert is_attrs_instance_with_field(_FakeAttrs(), "name") is False
+    assert is_attrs_instance_without_field(instance, "missing") is True
+    assert is_attrs_instance_without_field(instance, "name") is False
+    assert is_attrs_instance_without_field(_AttrsItem, "missing") is False
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_instance", "expected_dataclass"),
+    [
+        pytest.param(SampleDataclass(name="a", age=1), True, True, id="base_instance"),
+        pytest.param(_SubSampleDataclass(name="a", age=1), True, True, id="subclass_instance"),
+        pytest.param(SampleDataclass, False, True, id="base_class"),
+        pytest.param(_SubSampleDataclass, False, True, id="subclass_type"),
+        pytest.param(MagicMock(), False, False, id="magic_mock"),
+        pytest.param(MagicMock(spec=SampleDataclass), False, False, id="magic_mock_spec"),
+        pytest.param(None, False, False, id="none"),
+    ],
+)
+def test_dataclass_guards_direct_fields_accuracy(
+    target: Any, expected_instance: bool, expected_dataclass: bool
+) -> None:
+    """Direct __dataclass_fields__ guards match dataclass instance and type semantics."""
+    assert is_dataclass_instance(target) is expected_instance
+    assert is_dataclass(target) is expected_dataclass
+
+
+def test_msgspec_rename_cache_partial_eviction_above_max_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rename config and pattern caches evict only the oldest half above 1,024 entries."""
+    from sqlspec.utils import type_guards as tg_module
+
+    _reset_msgspec_rename_caches()
+    try:
+        classes = [
+            msgspec.defstruct(f"_EvictRenameStruct{i}", [(f"field_{i}_name", str)], rename="camel") for i in range(1025)
+        ]
+        for cls in classes:
+            assert get_msgspec_rename_config(cls) == "camel"
+
+        assert len(tg_module._MSGSPEC_RENAME_CACHE._config_cache) == 513
+        assert len(tg_module._MSGSPEC_RENAME_CACHE._pattern_cache) == 513
+
+        original_fields = msgspec.structs.fields
+        call_count = 0
+
+        def counting_fields(schema_type: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            return original_fields(schema_type)
+
+        monkeypatch.setattr(msgspec.structs, "fields", counting_fields)
+
+        assert get_msgspec_rename_config(classes[-1]) == "camel"
+        assert get_msgspec_rename_config(classes[512]) == "camel"
+        assert call_count == 0
+
+        assert get_msgspec_rename_config(classes[0]) == "camel"
+        assert call_count == 1
+    finally:
+        _reset_msgspec_rename_caches()
+        assert len(tg_module._MSGSPEC_RENAME_CACHE._config_cache) == 0
+        assert len(tg_module._MSGSPEC_RENAME_CACHE._pattern_cache) == 0

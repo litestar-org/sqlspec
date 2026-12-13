@@ -4,7 +4,7 @@ import asyncio
 import gc
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
@@ -34,16 +34,6 @@ BASE_PARAMS: dict[str, Any] = {
     "http_path": "/sql/1.0/warehouses/abc123",
     "access_token": "test-token-placeholder",
 }
-
-
-@pytest.fixture(autouse=True)
-def _reset_databricks_dependency_cache() -> Iterator[None]:
-    """Invalidate cached optional databricks modules before and after each test."""
-    reset_dependency_cache("databricks.sql")
-    reset_dependency_cache("databricks.sql.exc")
-    yield
-    reset_dependency_cache("databricks.sql")
-    reset_dependency_cache("databricks.sql.exc")
 
 
 def _install_fake_sql(monkeypatch: pytest.MonkeyPatch, *, connect: Callable[..., Any] | None = None) -> ModuleType:

@@ -2,28 +2,25 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, final
+from typing import Any, Literal, final
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.config import DatabaseConfigProtocol
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions._web_common import (
+    build_tenant_receipt_keys,
+    has_tenant_strategy,
+    should_auto_begin_on_write,
+    should_commit_status,
+    uses_request_routing,
+    validate_commit_rollback_overlap,
+)
 from sqlspec.utils.routing import validate_routing_middleware_settings
 
 __all__ = ("CommitMode", "SQLSpecConfigState")
 
 CommitMode = Literal["manual", "autocommit", "autocommit_include_redirect"]
-HTTP_200_OK = 200
-HTTP_300_MULTIPLE_CHOICES = 300
-HTTP_400_BAD_REQUEST = 400
-
-
-TENANT_RECEIPT_KEY: Final = "_sqlspec_tenant_context"
-
-
-def tenant_receipt_key(key: str | None) -> str:
-    """Return the request state key holding a tenant receipt for ``key``, or the shared receipt."""
-    return TENANT_RECEIPT_KEY if key is None else f"{TENANT_RECEIPT_KEY}_{key}"
 
 
 @final
@@ -61,9 +58,17 @@ class SQLSpecConfigState:
     primary_pin_cookie: str | None = None
     primary_pin_secret: str | bytes | None = None
     routing_header_bytes: bytes | None = field(default=None, init=False, repr=False, compare=False)
+    is_async: bool = field(default=False, init=False, repr=False, compare=False)
+    auto_begin_on_write: bool = field(default=False, init=False, repr=False, compare=False)
+    has_tenant_strategy: bool = field(default=False, init=False, repr=False, compare=False)
+    uses_request_routing: bool = field(default=False, init=False, repr=False, compare=False)
+    session_instance_key: str = field(default="", init=False, repr=False, compare=False)
+    deferred_session_key: str = field(default="", init=False, repr=False, compare=False)
+    deferred_connection_key: str = field(default="", init=False, repr=False, compare=False)
+    response_completion_key: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate transaction status overrides."""
+        """Validate transaction status overrides and precompute derived request state."""
         enable_routing, normalized_header, normalized_cookie, normalized_secret = validate_routing_middleware_settings(
             enable_routing_middleware=self.enable_routing_middleware,
             routing_header=self.routing_header,
@@ -76,31 +81,30 @@ class SQLSpecConfigState:
         self.primary_pin_secret = normalized_secret
         self.routing_header_bytes = normalized_header.lower().encode("ascii") if normalized_header is not None else None
         bind_key = getattr(self.config, "bind_key", None)
-        keys = [tenant_receipt_key(self.session_key), tenant_receipt_key(self.connection_key)]
-        if isinstance(bind_key, str) and bind_key:
-            keys.append(tenant_receipt_key(bind_key))
-        keys.append(TENANT_RECEIPT_KEY)
-        self.tenant_receipt_keys = tuple(keys)
+        receipt_inputs = (
+            (self.session_key, self.connection_key, bind_key)
+            if isinstance(bind_key, str) and bind_key
+            else (self.session_key, self.connection_key)
+        )
+        self.tenant_receipt_keys = build_tenant_receipt_keys(receipt_inputs)
+        self.is_async = bool(getattr(self.config, "is_async", False))
+        self.auto_begin_on_write = should_auto_begin_on_write(self.config, self.commit_mode)
+        self.has_tenant_strategy = has_tenant_strategy(self.config)
+        self.uses_request_routing = uses_request_routing(self)
+        self.session_instance_key = f"{self.session_key}_instance"
+        self.deferred_session_key = f"{self.session_key}_deferred"
+        self.deferred_connection_key = f"sqlspec_pending_connection_{self.connection_key}"
+        self.response_completion_key = f"sqlspec_response_owner_{self.connection_key}"
         if self.tenant_extractor is not None and not callable(self.tenant_extractor):
             msg = "tenant_extractor must be callable"
             raise ImproperConfigurationError(msg)
-        if (self.extra_commit_statuses or set()) & (self.extra_rollback_statuses or set()):
-            msg = "Extra rollback statuses and commit statuses must not share any status codes"
-            raise ImproperConfigurationError(msg)
+        validate_commit_rollback_overlap(self.extra_commit_statuses, self.extra_rollback_statuses)
 
     def should_commit(self, status_code: int) -> bool:
         """Return whether a response status should trigger a commit."""
-        if self.commit_mode == "manual":
-            return False
-        if self.extra_commit_statuses and status_code in self.extra_commit_statuses:
-            return True
-        if self.extra_rollback_statuses and status_code in self.extra_rollback_statuses:
-            return False
-        if self.commit_mode == "autocommit":
-            return HTTP_200_OK <= status_code < HTTP_300_MULTIPLE_CHOICES
-        if self.commit_mode == "autocommit_include_redirect":
-            return HTTP_200_OK <= status_code < HTTP_400_BAD_REQUEST
-        return False
+        return should_commit_status(
+            status_code, self.commit_mode, self.extra_commit_statuses, self.extra_rollback_statuses
+        )
 
     def should_rollback(self, status_code: int) -> bool:
         """Return whether a response status should trigger a rollback."""

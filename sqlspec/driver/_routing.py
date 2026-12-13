@@ -4,12 +4,13 @@ import sys
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, ExitStack, contextmanager
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Self, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Self, cast, final, overload
 from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 from typing_extensions import TypeVar
 
+from sqlspec.core.cache import StatementCacheHolder
 from sqlspec.core.result._base import ArrowResult, SQLResult, StackResult
 from sqlspec.core.stack import StatementStack
 from sqlspec.core.statement import SQL, Statement, StatementConfig
@@ -22,6 +23,7 @@ from sqlspec.driver._sync import SyncDataDictionaryBase, SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, RoutingContextError, SQLSpecError, TransactionError
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.tenant._context import TenantContextPayload
+from sqlspec.utils.type_guards import is_statement_filter
 
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
@@ -123,7 +125,7 @@ class _RoutingSessionState:
 
     def storage_capabilities(self) -> "StorageCapabilities":
         """Return primary driver storage capabilities without acquiring a connection."""
-        return self._preparer.storage_capabilities()
+        return self._get_preparer().storage_capabilities()
 
     def in_transaction(self) -> bool:
         """Return whether the acquired primary owns a transaction."""
@@ -145,7 +147,7 @@ class _RoutingSessionState:
         self, script: str, statement_config: StatementConfig, strip_trailing_semicolon: bool = False
     ) -> list[str]:
         """Split a script using the same dialect-aware rules as native drivers."""
-        return self._preparer.split_script_statements(script, statement_config, strip_trailing_semicolon)
+        return self._get_preparer().split_script_statements(script, statement_config, strip_trailing_semicolon)
 
     def convert_to_dialect(
         self, statement: Statement, to_dialect: "DialectType | None" = None, pretty: bool = DEFAULT_PRETTY
@@ -179,7 +181,47 @@ class _RoutingSessionState:
         self._replica_max_staleness: float | None = None
         self._replica_strict = False
         self._replica_streams = 0
-        self._preparer = CommonDriverAttributesMixin(None, self._statement_config, config.driver_features)
+        self._preparer: CommonDriverAttributesMixin | None = None
+
+    def _get_preparer(self) -> CommonDriverAttributesMixin:
+        preparer = self._preparer
+        if preparer is None:
+            preparer = CommonDriverAttributesMixin(None, self._statement_config, self._config.driver_features)
+            self._preparer = preparer
+        return preparer
+
+    def _cached_raw_read_only(
+        self,
+        statement: Any,
+        parameters: "tuple[Any, ...]",
+        statement_config: "StatementConfig | None",
+        kwargs: "dict[str, Any]",
+    ) -> bool | None:
+        if type(statement) is not str:
+            return None
+        if statement_config is not None and statement_config is not self._statement_config:
+            return None
+        if kwargs and (
+            "is_many" in kwargs or "is_script" in kwargs or "dialect" in kwargs or "declared_parameters" in kwargs
+        ):
+            return None
+        if parameters:
+            if (
+                len(parameters) == 1
+                and isinstance(parameters[0], list)
+                and len(parameters[0]) > 1
+                and isinstance(parameters[0][0], (tuple, list, dict))
+            ):
+                return None
+            if any(is_statement_filter(param) for param in parameters):
+                return None
+        holder = self._config.driver_features.get("_statement_cache_holder")
+        if not isinstance(holder, StatementCacheHolder) or holder.statement_config is not self._statement_config:
+            return None
+        cached = holder.query_cache.get(statement)
+        if cached is None:
+            return None
+        return cached.operation_profile.is_read_only
 
     def _open_drivers(self) -> "tuple[Any, ...]":
         drivers = []
@@ -222,7 +264,9 @@ class _RoutingSessionState:
         kwargs: dict[str, Any],
     ) -> SQL:
         self._ensure_open()
-        return self._preparer.prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
+        return self._get_preparer().prepare_statement(
+            statement, parameters, statement_config=statement_config, kwargs=kwargs
+        )
 
     def _choose_replica(self, read_only: bool) -> bool:
         entry = RoutingContext.get_entry(self._config.bind_key)
@@ -340,22 +384,6 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         finally:
             self._mark_closed()
 
-    def _close_open_streams(self, *, error: bool = False) -> None:
-        """Close row streams held by the primary and replica sessions.
-
-        Args:
-            error: Whether the session is ending because of an error.
-        """
-        first_error: BaseException | None = None
-        for driver in self._open_drivers():
-            try:
-                driver._close_open_streams(error=error)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
-
     def close(self) -> None:
         """Release all physical checkouts and prevent further execution."""
         self.__exit__(None, None, None)
@@ -446,6 +474,10 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "SQLResult":
         """Execute a statement with parameter handling."""
+        if type(statement) is str:
+            raw_driver = self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return raw_driver.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         return driver.execute(sql)
 
@@ -508,6 +540,12 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
+        if type(statement) is str:
+            raw_driver = self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return raw_driver.select(
+                    statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         return driver.select(sql, schema_type=schema_type)
 
@@ -543,6 +581,12 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any]":
         """Execute a select statement and return exactly one row."""
+        if type(statement) is str:
+            raw_driver = self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return raw_driver.select_one(
+                    statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         return driver.select_one(sql, schema_type=schema_type)
 
@@ -578,6 +622,12 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any] | None":
         """Execute a select statement and return at most one row."""
+        if type(statement) is str:
+            raw_driver = self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return raw_driver.select_one_or_none(
+                    statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         return driver.select_one_or_none(sql, schema_type=schema_type)
 
@@ -613,6 +663,12 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any":
         """Execute a select statement and return a single scalar value."""
+        if type(statement) is str:
+            raw_driver = self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return raw_driver.select_value(
+                    statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         return driver.select_value(sql, value_type=value_type)
 
@@ -648,6 +704,12 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any | None":
         """Execute a select statement and return a single scalar value or None."""
+        if type(statement) is str:
+            raw_driver = self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return raw_driver.select_value_or_none(
+                    statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         return driver.select_value_or_none(sql, value_type=value_type)
 
@@ -1182,6 +1244,22 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
             **kwargs,
         )
 
+    def _close_open_streams(self, *, error: bool = False) -> None:
+        """Close row streams held by the primary and replica sessions.
+
+        Args:
+            error: Whether the session is ending because of an error.
+        """
+        first_error: BaseException | None = None
+        for driver in self._open_drivers():
+            try:
+                driver._close_open_streams(error=error)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
     def _release_replica(self) -> None:
         if self._replica_stack is not None or self._replica_driver is not None:
             if self._replica_streams:
@@ -1296,6 +1374,19 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
             self._replica_strict = strict_replica
         return cast("SyncDriverT", self._replica_driver)
 
+    def _resolve_raw_driver(
+        self,
+        statement: str,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> SyncDriverT | None:
+        self._ensure_open()
+        read_only = self._cached_raw_read_only(statement, parameters, statement_config, kwargs)
+        if read_only is None:
+            return None
+        return self._acquire_replica() if self._choose_replica(read_only) else self._acquire_primary()
+
     def _resolve_driver(
         self,
         statement: "SQL | Statement | QueryBuilder",
@@ -1304,7 +1395,15 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         kwargs: dict[str, Any],
     ) -> tuple[SyncDriverT, SQL]:
         sql = self._prepare(statement, parameters, statement_config, kwargs)
-        driver = self._acquire_replica() if self._choose_replica(sql.is_read_only()) else self._acquire_primary()
+        read_only = sql.is_read_only()
+        if (
+            type(statement) is str
+            and (statement_config is None or statement_config is self._statement_config)
+            and (not kwargs or "dialect" not in kwargs)
+            and (not parameters or not any(is_statement_filter(param) for param in parameters))
+        ):
+            self._get_preparer()._cache_statement(sql)
+        driver = self._acquire_replica() if self._choose_replica(read_only) else self._acquire_primary()
         return driver, sql
 
 
@@ -1360,22 +1459,6 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
             await self._stack.__aexit__(exc_type, exc_val, exc_tb)
         finally:
             self._mark_closed()
-
-    async def _close_open_streams(self, *, error: bool = False) -> None:
-        """Close row streams held by the primary and replica sessions.
-
-        Args:
-            error: Whether the session is ending because of an error.
-        """
-        first_error: BaseException | None = None
-        for driver in self._open_drivers():
-            try:
-                await driver._close_open_streams(error=error)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
 
     async def aclose(self) -> None:
         """Release all physical checkouts and prevent further execution."""
@@ -1461,6 +1544,10 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "SQLResult":
         """Execute a statement with parameter handling."""
+        if type(statement) is str:
+            raw_driver = await self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return await raw_driver.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         driver, sql = await self._resolve_driver(statement, parameters, statement_config, kwargs)
         return await driver.execute(sql)
 
@@ -1523,6 +1610,12 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
+        if type(statement) is str:
+            raw_driver = await self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return await raw_driver.select(
+                    statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = await self._resolve_driver(statement, parameters, statement_config, kwargs)
         return await driver.select(sql, schema_type=schema_type)
 
@@ -1558,6 +1651,12 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any]":
         """Execute a select statement and return exactly one row."""
+        if type(statement) is str:
+            raw_driver = await self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return await raw_driver.select_one(
+                    statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = await self._resolve_driver(statement, parameters, statement_config, kwargs)
         return await driver.select_one(sql, schema_type=schema_type)
 
@@ -1593,6 +1692,12 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "SchemaT | dict[str, Any] | None":
         """Execute a select statement and return at most one row."""
+        if type(statement) is str:
+            raw_driver = await self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return await raw_driver.select_one_or_none(
+                    statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = await self._resolve_driver(statement, parameters, statement_config, kwargs)
         return await driver.select_one_or_none(sql, schema_type=schema_type)
 
@@ -1628,6 +1733,12 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any":
         """Execute a select statement and return a single scalar value."""
+        if type(statement) is str:
+            raw_driver = await self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return await raw_driver.select_value(
+                    statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = await self._resolve_driver(statement, parameters, statement_config, kwargs)
         return await driver.select_value(sql, value_type=value_type)
 
@@ -1663,6 +1774,12 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         **kwargs: Any,
     ) -> "ValueT | Any | None":
         """Execute a select statement and return a single scalar value or None."""
+        if type(statement) is str:
+            raw_driver = await self._resolve_raw_driver(statement, parameters, statement_config, kwargs)
+            if raw_driver is not None:
+                return await raw_driver.select_value_or_none(
+                    statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
+                )
         driver, sql = await self._resolve_driver(statement, parameters, statement_config, kwargs)
         return await driver.select_value_or_none(sql, value_type=value_type)
 
@@ -2198,6 +2315,22 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
             **kwargs,
         )
 
+    async def _close_open_streams(self, *, error: bool = False) -> None:
+        """Close row streams held by the primary and replica sessions.
+
+        Args:
+            error: Whether the session is ending because of an error.
+        """
+        first_error: BaseException | None = None
+        for driver in self._open_drivers():
+            try:
+                await driver._close_open_streams(error=error)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
     async def _release_replica(self) -> None:
         if self._replica_stack is not None or self._replica_driver is not None:
             if self._replica_streams:
@@ -2321,6 +2454,19 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
             self._replica_strict = strict_replica
         return cast("AsyncDriverT", self._replica_driver)
 
+    async def _resolve_raw_driver(
+        self,
+        statement: str,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> AsyncDriverT | None:
+        self._ensure_open()
+        read_only = self._cached_raw_read_only(statement, parameters, statement_config, kwargs)
+        if read_only is None:
+            return None
+        return await self._acquire_replica() if self._choose_replica(read_only) else await self._acquire_primary()
+
     async def _resolve_driver(
         self,
         statement: "SQL | Statement | QueryBuilder",
@@ -2329,12 +2475,19 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         kwargs: dict[str, Any],
     ) -> tuple[AsyncDriverT, SQL]:
         sql = self._prepare(statement, parameters, statement_config, kwargs)
-        driver = (
-            await self._acquire_replica() if self._choose_replica(sql.is_read_only()) else await self._acquire_primary()
-        )
+        read_only = sql.is_read_only()
+        if (
+            type(statement) is str
+            and (statement_config is None or statement_config is self._statement_config)
+            and (not kwargs or "dialect" not in kwargs)
+            and (not parameters or not any(is_statement_filter(param) for param in parameters))
+        ):
+            self._get_preparer()._cache_statement(sql)
+        driver = await self._acquire_replica() if self._choose_replica(read_only) else await self._acquire_primary()
         return driver, sql
 
 
+@final
 class _SyncRoutingRowSource:
     """Retain the current replica lease until the native stream closes."""
 
@@ -2360,10 +2513,6 @@ class _SyncRoutingRowSource:
         self._require_open_inner()
         return self._inner_stream._source.fetch_chunk()
 
-    def _require_open_inner(self) -> None:
-        if self._inner_stream._session_closed:
-            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
-
     def close(self, error: bool = False) -> None:
         try:
             self._inner_stream._source.close(error=error)
@@ -2372,7 +2521,12 @@ class _SyncRoutingRowSource:
                 self._routing_session._replica_streams -= 1
                 self._tracked = False
 
+    def _require_open_inner(self) -> None:
+        if self._inner_stream._session_closed:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
 
+
+@final
 class _AsyncRoutingRowSource:
     """Acquire the selected session only when an async stream starts consuming."""
 
@@ -2442,6 +2596,7 @@ class _AsyncRoutingRowSource:
                     self._tracked = False
 
 
+@final
 class _AsyncRoutingDataDictionary(Generic[AsyncDriverT]):
     """Resolve primary lazily for asynchronous dictionary operations."""
 
@@ -2711,6 +2866,7 @@ class _AsyncRoutingDataDictionary(Generic[AsyncDriverT]):
         return await primary.data_dictionary.get_foreign_keys(primary, table, schema)
 
 
+@final
 class _EnteredReadSyncContext:
     """Adapt an already-entered sync read context onto a lifetime stack."""
 
@@ -2734,6 +2890,7 @@ class _EnteredReadSyncContext:
         return self._context.__exit__(exc_type, exc_val, exc_tb)
 
 
+@final
 class _EnteredReadAsyncContext:
     """Adapt an already-entered async read context onto a lifetime stack."""
 
@@ -2757,6 +2914,7 @@ class _EnteredReadAsyncContext:
         return await self._context.__aexit__(exc_type, exc_val, exc_tb)
 
 
+@final
 class _AsyncRoutingTransactionContext:
     """Async context manager owning a primary transaction for AsyncRoutingSession."""
 
@@ -2784,6 +2942,7 @@ class _AsyncRoutingTransactionContext:
         return await inner.__aexit__(exc_type, exc_val, exc_tb)
 
 
+@final
 class _AsyncRoutingWithoutIndexesContext:
     """Async context manager delegating index teardown to the primary driver."""
 

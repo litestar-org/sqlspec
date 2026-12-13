@@ -106,6 +106,14 @@ def test_starlette_config_state_field_order() -> None:
         "primary_pin_cookie",
         "primary_pin_secret",
         "routing_header_bytes",
+        "is_async",
+        "auto_begin_on_write",
+        "has_tenant_strategy",
+        "uses_request_routing",
+        "session_instance_key",
+        "deferred_session_key",
+        "deferred_connection_key",
+        "response_completion_key",
     ]
 
 
@@ -126,6 +134,16 @@ def test_sanic_config_state_field_order() -> None:
         "routing_header",
         "primary_pin_cookie",
         "primary_pin_secret",
+        "is_async",
+        "auto_begin_on_write",
+        "has_tenant_strategy",
+        "uses_request_routing",
+        "enables_sqlcommenter",
+        "session_instance_key",
+        "deferred_session_key",
+        "deferred_key",
+        "connection_manager_key",
+        "tenant_payload_key",
     ]
 
 
@@ -156,6 +174,13 @@ def test_flask_config_state_field_order() -> None:
         "routing_header",
         "primary_pin_cookie",
         "primary_pin_secret",
+        "auto_begin_on_write",
+        "has_tenant_strategy",
+        "uses_request_routing",
+        "session_cache_key",
+        "portal_session_key",
+        "connection_ctx_key",
+        "tenant_payload_key",
     ]
 
 
@@ -297,8 +322,10 @@ def test_all_frameworks_default_to_autocommit(framework: str) -> None:
     ],
 )
 def test_lazy_begin_adapters_parity(module_path: str) -> None:
-    """Verify _LAZY_BEGIN_ADAPTERS matches across all framework registries."""
+    """Verify _LAZY_BEGIN_ADAPTERS aliases _web_common.LAZY_BEGIN_ADAPTERS across all framework registries."""
     import importlib
+
+    from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS
 
     mod = importlib.import_module(module_path)
     expected = frozenset({
@@ -315,6 +342,7 @@ def test_lazy_begin_adapters_parity(module_path: str) -> None:
         "sybase",
         "teradata",
     })
+    assert mod._LAZY_BEGIN_ADAPTERS is LAZY_BEGIN_ADAPTERS
     assert mod._LAZY_BEGIN_ADAPTERS == expected
 
 
@@ -364,6 +392,7 @@ def test_all_adapters_lazy_begin_arming_across_commit_modes(
         extra_rollback_statuses=None,
         disable_di=False,
     )
+    assert starlette_state.auto_begin_on_write is expect_lazy_begin
     starlette_req = SimpleNamespace(state=SimpleNamespace(db_connection=MagicMock()))
     starlette_session = starlette_get_session(cast("Any", starlette_req), starlette_state)
     assert starlette_session._auto_begin_on_write is expect_lazy_begin
@@ -378,6 +407,7 @@ def test_all_adapters_lazy_begin_arming_across_commit_modes(
         extra_rollback_statuses=None,
         disable_di=False,
     )
+    assert sanic_state.auto_begin_on_write is expect_lazy_begin
     sanic_req = SimpleNamespace(ctx=SimpleNamespace())
     sanic_set_ctx(sanic_req.ctx, "db_connection", MagicMock())
     sanic_session = sanic_get_session(sanic_req, sanic_state)
@@ -395,6 +425,7 @@ def test_all_adapters_lazy_begin_arming_across_commit_modes(
         is_async=False,
         disable_di=False,
     )
+    assert flask_state.auto_begin_on_write is expect_lazy_begin
     flask_app = Flask(__name__)
     with flask_app.app_context():
         g.db_connection = MagicMock()
@@ -723,3 +754,58 @@ def test_flask_execute_commit_and_rollback_skip_raw_connection_without_tx_method
     raw_without_tx = object()
     plugin._execute_commit(None, state, connection=raw_without_tx)
     plugin._execute_rollback(None, state, connection=raw_without_tx)
+
+
+@pytest.mark.parametrize("commit_mode", ["manual", "autocommit", "autocommit_include_redirect"])
+@pytest.mark.parametrize("status_code", [200, 302, 404, 500])
+def test_four_framework_status_and_auto_begin_parity(commit_mode: str, status_code: int) -> None:
+    """Starlette, Flask, Sanic, and Litestar agree on status commit rules and precomputed auto_begin_on_write."""
+    from sqlspec.adapters.asyncpg import AsyncpgConfig
+    from sqlspec.adapters.sqlite import SqliteConfig
+    from sqlspec.extensions._web_common import should_auto_begin_on_write, should_commit_status
+    from sqlspec.extensions.litestar.handlers import build_db_session
+
+    extra_commit = {404}
+    extra_rollback = {201}
+    expected_commit = should_commit_status(status_code, commit_mode, extra_commit, extra_rollback)
+    for state in _state(commit_mode, extra_commit, extra_rollback):
+        assert state.should_commit(status_code) is expected_commit
+        assert state.should_rollback(status_code) is (not expected_commit)
+
+    for cfg in (SqliteConfig(connection_config={"database": ":memory:"}), AsyncpgConfig()):
+        expected_lazy = should_auto_begin_on_write(cfg, commit_mode)
+        starlette_state = SQLSpecConfigState(
+            config=cfg,
+            connection_key="db_connection",
+            pool_key="db_pool",
+            session_key="db_session",
+            commit_mode=cast("Any", commit_mode),
+            extra_commit_statuses=None,
+            extra_rollback_statuses=None,
+            disable_di=False,
+        )
+        flask_state = FlaskConfigState(
+            config=cfg,
+            connection_key="db_connection",
+            session_key="db_session",
+            commit_mode=cast("Any", commit_mode),
+            extra_commit_statuses=None,
+            extra_rollback_statuses=None,
+            is_async=bool(cfg.is_async),
+            disable_di=False,
+        )
+        sanic_state = SanicConfigState(
+            config=cfg,
+            connection_key="db_connection",
+            pool_key="db_pool",
+            session_key="db_session",
+            commit_mode=cast("Any", commit_mode),
+            extra_commit_statuses=None,
+            extra_rollback_statuses=None,
+            disable_di=False,
+        )
+        litestar_session = build_db_session(cfg, object(), cast("Any", commit_mode))
+        assert starlette_state.auto_begin_on_write is expected_lazy
+        assert flask_state.auto_begin_on_write is expected_lazy
+        assert sanic_state.auto_begin_on_write is expected_lazy
+        assert litestar_session._auto_begin_on_write is expected_lazy

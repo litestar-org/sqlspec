@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from sqlspec.exceptions import ImproperConfigurationError, MigrationError
-from sqlspec.extensions.events import resolve_backend_name
+from sqlspec.extensions.events._channel import resolve_backend_name
 from sqlspec.migrations.schema import (
     ensure_schema_async,
     ensure_schema_sync,

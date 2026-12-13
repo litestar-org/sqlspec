@@ -1,12 +1,18 @@
 """Adapter name and extension store resolution utilities."""
 
 import importlib
-from typing import Any
+import threading
+from itertools import islice
+from typing import Any, Final, cast
 
 __all__ = ("resolve_adapter_name", "resolve_extension_store_class")
 
-_ADAPTERS_MODULE_PREFIX = "sqlspec.adapters."
-_MIN_ADAPTER_MODULE_PARTS = 3
+_ADAPTERS_MODULE_PREFIX: Final[str] = "sqlspec.adapters."
+_MIN_ADAPTER_MODULE_PARTS: Final[int] = 3
+_ADAPTER_NAME_CACHE_MAX_SIZE: Final[int] = 256
+_CACHE_MISS: Final[object] = object()
+_adapter_name_cache: dict[type[Any], str | None] = {}
+_adapter_name_cache_lock = threading.Lock()
 
 
 def resolve_adapter_name(config_or_store: object) -> "str | None":
@@ -82,18 +88,39 @@ def resolve_extension_store_class(
 
 
 def _resolve_adapter_name_from_mro(target_cls: "type[Any]") -> "str | None":
+    global _adapter_name_cache
+    cached = _adapter_name_cache.get(target_cls, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cast("str | None", cached)
+
+    resolved: str | None = None
     for cls in target_cls.__mro__:
         explicit = cls.__dict__.get("adapter_name")
         if isinstance(explicit, str):
             stripped = explicit.strip()
             if stripped:
-                return stripped
+                resolved = stripped
+                break
         module_name = cls.__module__
         if module_name.startswith(_ADAPTERS_MODULE_PREFIX):
             parts = module_name.split(".")
             if len(parts) >= _MIN_ADAPTER_MODULE_PARTS and parts[2]:
-                return parts[2]
-    return None
+                resolved = parts[2]
+                break
+
+    with _adapter_name_cache_lock:
+        current = _adapter_name_cache
+        existing = current.get(target_cls, _CACHE_MISS)
+        if existing is not _CACHE_MISS:
+            return cast("str | None", existing)
+        if len(current) < _ADAPTER_NAME_CACHE_MAX_SIZE:
+            new_cache = dict(current)
+        else:
+            keep = _ADAPTER_NAME_CACHE_MAX_SIZE // 2
+            new_cache = dict(islice(current.items(), len(current) - keep, None))
+        new_cache[target_cls] = resolved
+        _adapter_name_cache = new_cache
+    return resolved
 
 
 def _import_extension_store_module(adapter_name: str, extension: str) -> "Any | None":

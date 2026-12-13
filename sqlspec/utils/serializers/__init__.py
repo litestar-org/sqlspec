@@ -3,10 +3,16 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from sqlspec import _COMPILED
-
 if TYPE_CHECKING:
-    from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, TypeEncodersMap, from_json, to_json
+    from sqlspec.utils.serializers._json import (
+        DEFAULT_TYPE_ENCODERS,
+        TypeEncodersMap,
+        from_json,
+        from_jsonl,
+        normalize_json_builtins,
+        to_json,
+        to_jsonl,
+    )
     from sqlspec.utils.serializers._numpy import numpy_array_dec_hook, numpy_array_enc_hook
     from sqlspec.utils.serializers._schema import (
         SchemaSerializer,
@@ -22,14 +28,17 @@ __all__ = (
     "SchemaSerializer",
     "TypeEncodersMap",
     "from_json",
+    "from_jsonl",
     "get_collection_serializer",
     "get_serializer_metrics",
+    "normalize_json_builtins",
     "numpy_array_dec_hook",
     "numpy_array_enc_hook",
     "reset_serializer_cache",
     "schema_dump",
     "serialize_collection",
     "to_json",
+    "to_jsonl",
 )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
@@ -37,14 +46,17 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SchemaSerializer": ("sqlspec.utils.serializers._schema", "SchemaSerializer"),
     "TypeEncodersMap": ("sqlspec.utils.serializers._json", "TypeEncodersMap"),
     "from_json": ("sqlspec.utils.serializers._json", "from_json"),
+    "from_jsonl": ("sqlspec.utils.serializers._json", "from_jsonl"),
     "get_collection_serializer": ("sqlspec.utils.serializers._schema", "get_collection_serializer"),
     "get_serializer_metrics": ("sqlspec.utils.serializers._schema", "get_serializer_metrics"),
+    "normalize_json_builtins": ("sqlspec.utils.serializers._json", "normalize_json_builtins"),
     "numpy_array_dec_hook": ("sqlspec.utils.serializers._numpy", "numpy_array_dec_hook"),
     "numpy_array_enc_hook": ("sqlspec.utils.serializers._numpy", "numpy_array_enc_hook"),
     "reset_serializer_cache": ("sqlspec.utils.serializers._schema", "reset_serializer_cache"),
     "schema_dump": ("sqlspec.utils.serializers._schema", "schema_dump"),
     "serialize_collection": ("sqlspec.utils.serializers._schema", "serialize_collection"),
     "to_json": ("sqlspec.utils.serializers._json", "to_json"),
+    "to_jsonl": ("sqlspec.utils.serializers._json", "to_jsonl"),
 }
 
 
@@ -61,9 +73,3 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | _EXPORTS.keys())
-
-
-if _COMPILED:
-    for _name in __all__:
-        if _name not in globals():
-            __getattr__(_name)

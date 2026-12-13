@@ -37,6 +37,12 @@ __all__ = (
 StorageFormat = Literal["jsonl", "json", "parquet", "arrow-ipc", "csv"]
 
 _PYARROW_JSON_BLOCK_SIZE = 1 << 20
+_SMALL_READ_BUCKET_4K = 4096
+_SMALL_READ_BUCKET_8K = 8192
+_SMALL_READ_BUCKET_16K = 16384
+_SMALL_READ_BUCKET_32K = 32768
+_SMALL_READ_BUCKET_64K = 65536
+_READ_OPTIONS_CACHE: "dict[tuple[str, int], Any]" = {}
 _MAX_PENDING_CHUNKS = 2
 _END = object()
 
@@ -90,214 +96,6 @@ _ALLOWED_WRITE_OPTIONS: dict[str, frozenset[str]] = {
 }
 
 
-class _BridgeAbortedError(Exception):
-    """Internal signal indicating an async sink bridge was aborted."""
-
-
-class _ByteCountingSink:
-    """Wrap a WritableBytesSink for pyarrow.PythonFile without closing the backend sink."""
-
-    __slots__ = ("_closed", "_sink", "bytes_written")
-
-    def __init__(self, sink: Any) -> None:
-        self._sink = sink
-        self._closed = False
-        self.bytes_written = 0
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
-    def writable(self) -> bool:
-        return not self._closed
-
-    def close_for_writes(self) -> None:
-        self._closed = True
-
-    def write(self, data: Any, /) -> int:
-        if self._closed:
-            return 0
-        payload = data if type(data) is bytes else bytes(data)
-        nbytes = len(payload)
-        if nbytes == 0:
-            return 0
-        written = self._sink.write(payload)
-        if written is not None and written < nbytes:
-            if written <= 0:
-                msg = "Writable sink returned 0 bytes for non-empty write"
-                raise OSError(msg)
-            view = memoryview(payload)
-            offset = written
-            while offset < nbytes:
-                if self._closed:
-                    return offset
-                step = self._sink.write(view[offset:].tobytes())
-                if step is None:
-                    offset = nbytes
-                    break
-                if step <= 0:
-                    msg = "Writable sink returned 0 bytes for non-empty write"
-                    raise OSError(msg)
-                offset += step
-        self.bytes_written += nbytes
-        return nbytes
-
-    def flush(self) -> None:
-        if self._closed:
-            return
-        flush_fn = getattr(self._sink, "flush", None)
-        if callable(flush_fn):
-            flush_fn()
-
-    def close(self) -> None:
-        self._closed = True
-
-
-class _AsyncSinkBridge:
-    """Bounded queue bridging threaded sink writes to an asynchronous consumer."""
-
-    __slots__ = (
-        "_aborted",
-        "_buffer",
-        "_chunk_size",
-        "_cond",
-        "_data_available",
-        "_failed",
-        "_loop",
-        "_pending",
-        "_queue",
-        "_worker_done",
-    )
-
-    def __init__(self, loop: asyncio.AbstractEventLoop, chunk_size: int) -> None:
-        self._loop = loop
-        self._chunk_size = chunk_size
-        self._buffer = bytearray()
-        self._queue: collections.deque[bytes] = collections.deque()
-        self._cond = threading.Condition()
-        self._data_available = asyncio.Event()
-        self._pending: concurrent.futures.Future[Any] | None = None
-        self._worker_done = False
-        self._failed = False
-        self._aborted = False
-
-    def write(self, data: Any, /) -> int:
-        if self._aborted:
-            raise _BridgeAbortedError
-        payload = data if type(data) is bytes else bytes(data)
-        total_len = len(payload)
-        if total_len == 0:
-            return 0
-
-        offset = 0
-        chunk_size = self._chunk_size
-        while offset < total_len:
-            if self._aborted:
-                raise _BridgeAbortedError
-            needed = chunk_size - len(self._buffer)
-            available = total_len - offset
-            take = min(needed, available)
-            self._buffer.extend(payload[offset : offset + take])
-            offset += take
-            if len(self._buffer) == chunk_size:
-                self._enqueue(bytes(self._buffer))
-                self._buffer.clear()
-
-        if self._aborted:
-            raise _BridgeAbortedError
-        return total_len
-
-    def _enqueue(self, chunk: bytes) -> None:
-        with self._cond:
-            while len(self._queue) >= _MAX_PENDING_CHUNKS and not self._aborted:
-                self._cond.wait()
-            if self._aborted:
-                raise _BridgeAbortedError
-            self._queue.append(chunk)
-            with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._data_available.set)
-
-    def finish(self) -> None:
-        with self._cond:
-            if self._aborted:
-                raise _BridgeAbortedError
-            if self._buffer:
-                self._queue.append(bytes(self._buffer))
-                self._buffer.clear()
-            self._worker_done = True
-            with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._data_available.set)
-            self._cond.notify_all()
-
-    def mark_aborted_done(self) -> None:
-        with self._cond:
-            self._worker_done = True
-            with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._data_available.set)
-            self._cond.notify_all()
-
-    def fail(self) -> None:
-        with self._cond:
-            self._buffer.clear()
-            self._queue.clear()
-            self._failed = True
-            self._worker_done = True
-            with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._data_available.set)
-            self._cond.notify_all()
-
-    def abort(self) -> None:
-        with self._cond:
-            self._aborted = True
-            self._buffer.clear()
-            self._queue.clear()
-            pending = self._pending
-            self._pending = None
-            if pending is not None:
-                pending.cancel()
-            self._cond.notify_all()
-
-    def raise_if_aborted(self) -> None:
-        with self._cond:
-            if self._aborted:
-                raise _BridgeAbortedError
-
-    def set_pending(self, future: "concurrent.futures.Future[Any] | None") -> None:
-        with self._cond:
-            if future is not None and self._aborted:
-                future.cancel()
-                return
-            self._pending = future
-
-    async def dequeue(self) -> bytes | None:
-        while True:
-            with self._cond:
-                if self._failed:
-                    return None
-                if self._queue:
-                    chunk = self._queue.popleft()
-                    self._cond.notify()
-                    return chunk
-                if self._worker_done:
-                    return None
-                self._data_available.clear()
-            await self._data_available.wait()
-
-
-def _normalize_arrow_schema(schema: Any, pa: Any) -> tuple[Any, bool]:
-    new_fields = []
-    has_change = False
-    for field in schema:
-        if str(field.type).startswith(("decimal32", "decimal64")):
-            new_fields.append(field.with_type(pa.decimal128(field.type.precision, field.type.scale)))
-            has_change = True
-        else:
-            new_fields.append(field)
-    if has_change:
-        return pa.schema(new_fields, metadata=schema.metadata), True
-    return schema, False
-
-
 def validate_arrow_write_options(format_hint: StorageFormat, options: "dict[str, Any] | None") -> None:
     """Validate format-specific write options against allowed option sets.
 
@@ -340,95 +138,6 @@ def resolve_parquet_use_dictionary(
     if not has_float_vector:
         return True
     return [field.name for field in schema if not _is_float_vector_field(field, pa)]
-
-
-def _resolve_arrow_source(data: Any, pa: Any) -> tuple[Any, Any, Any, Any]:
-    if isinstance(data, pa.Table):
-        return data, data.schema, None, None
-    if isinstance(data, pa.RecordBatch):
-        return None, data.schema, iter((data,)), None
-    if isinstance(data, pa.RecordBatchReader):
-        return None, data.schema, iter(data), None
-    if hasattr(data, "__arrow_c_stream__"):
-        reader = pa.RecordBatchReader.from_stream(data)
-        return None, reader.schema, iter(reader), reader
-    iterator = iter(data)
-    first_batch = next(iterator, None)
-    if first_batch is None:
-        empty_table = pa.table({})
-        return empty_table, empty_table.schema, None, iterator
-    return (None, first_batch.schema, itertools.chain((first_batch,), iterator), iterator)
-
-
-def _create_format_writer(
-    format_hint: StorageFormat,
-    pa_sink: Any,
-    target_schema: Any,
-    *,
-    compression: str | None,
-    write_options: "dict[str, Any] | None",
-) -> tuple[Any, Any]:
-    if format_hint == "parquet":
-        pq = import_pyarrow_parquet()
-        parquet_opts = dict(write_options) if write_options else {}
-        row_group_size = parquet_opts.pop("row_group_size", None)
-        resolved_compression = compression if compression is not None else parquet_opts.pop("compression", None)
-        parquet_opts.pop("compression", None)
-        parquet_opts["use_dictionary"] = resolve_parquet_use_dictionary(
-            target_schema, parquet_opts.get("use_dictionary")
-        )
-        writer = pq.ParquetWriter(
-            pa_sink,
-            target_schema,
-            compression="NONE" if resolved_compression is None else resolved_compression,
-            **parquet_opts,
-        )
-        return writer, row_group_size
-    if format_hint == "arrow-ipc":
-        pa = import_pyarrow()
-        ipc_kwargs = dict(write_options) if write_options else {}
-        if compression is not None:
-            ipc_kwargs["compression"] = compression
-        ipc_options = pa.ipc.IpcWriteOptions(**ipc_kwargs) if ipc_kwargs else None
-        return pa.ipc.new_file(pa_sink, target_schema, options=ipc_options), None
-    pa_csv = import_pyarrow_csv()
-    csv_opts = pa_csv.WriteOptions(**write_options) if write_options else None
-    return pa_csv.CSVWriter(pa_sink, target_schema, write_options=csv_opts), None
-
-
-def _write_table_or_batches(
-    writer: Any,
-    table: Any,
-    batches_iter: Any,
-    target_schema: Any,
-    *,
-    format_hint: StorageFormat,
-    schema_changed: bool,
-    row_group_size: Any,
-) -> int:
-    if table is not None:
-        if schema_changed:
-            table = table.cast(target_schema)
-        if format_hint == "parquet":
-            writer.write_table(table, row_group_size=row_group_size)
-        else:
-            writer.write_table(table)
-        return cast("int", table.num_rows)
-
-    batches_written = 0
-    rows_processed = 0
-    for batch in batches_iter:
-        if schema_changed:
-            batch = batch.cast(target_schema)
-        if format_hint == "parquet":
-            writer.write_batch(batch, row_group_size=row_group_size)
-        else:
-            writer.write_batch(batch)
-        rows_processed += batch.num_rows
-        batches_written += 1
-    if batches_written == 0:
-        writer.write_table(target_schema.empty_table())
-    return rows_processed
 
 
 def encode_arrow_to_sink(
@@ -569,34 +278,6 @@ async def join_shielded(future: "asyncio.Future[Any] | asyncio.Task[Any]", *, su
     return future.result()
 
 
-async def _next_batch(iterator: Any, active_tasks: "list[asyncio.Task[Any]]") -> Any:
-    current = asyncio.current_task()
-    if current is not None:
-        active_tasks[:] = [current]
-    try:
-        return await anext(iterator)
-    except StopAsyncIteration:
-        return _END
-
-
-def _iter_async_source(
-    iterator: Any, loop: asyncio.AbstractEventLoop, bridge: _AsyncSinkBridge, active_tasks: "list[asyncio.Task[Any]]"
-) -> Any:
-    while True:
-        bridge.raise_if_aborted()
-        future = asyncio.run_coroutine_threadsafe(_next_batch(iterator, active_tasks), loop)
-        bridge.set_pending(future)
-        try:
-            item = future.result()
-        except concurrent.futures.CancelledError as exc:
-            raise _BridgeAbortedError from exc
-        finally:
-            bridge.set_pending(None)
-        if item is _END:
-            break
-        yield item
-
-
 async def encode_arrow_to_async_sink(
     data: "ArrowTable | Any",
     sink: "AsyncWritableBytesSink",
@@ -716,8 +397,12 @@ def decode_arrow_payload(payload: bytes, format_choice: StorageFormat, *, arrow_
             return table.cast(arrow_schema) if arrow_schema is not None else table
     if format_choice == "csv":
         pa_csv = import_pyarrow_csv()
+        read_options = _get_small_read_options("csv", len(payload), pa_csv)
         convert_opts = pa_csv.ConvertOptions(column_types=arrow_schema) if arrow_schema is not None else None
-        return cast("ArrowTable", pa_csv.read_csv(pa.BufferReader(payload), convert_options=convert_opts))
+        return cast(
+            "ArrowTable",
+            pa_csv.read_csv(pa.BufferReader(payload), read_options=read_options, convert_options=convert_opts),
+        )
     if format_choice == "json":
         if not payload.strip():
             return cast("ArrowTable", pa.table({}))
@@ -728,7 +413,10 @@ def decode_arrow_payload(payload: bytes, format_choice: StorageFormat, *, arrow_
         if payload == b"":
             return cast("ArrowTable", pa.table({}))
         pa_json = import_pyarrow_json()
-        read_options = pa_json.ReadOptions(block_size=max(_PYARROW_JSON_BLOCK_SIZE, len(payload)))
+        payload_len = len(payload)
+        read_options = _get_small_read_options("jsonl", payload_len, pa_json)
+        if read_options is None:
+            read_options = pa_json.ReadOptions(block_size=max(_PYARROW_JSON_BLOCK_SIZE, payload_len))
         parse_options = pa_json.ParseOptions(explicit_schema=arrow_schema) if arrow_schema is not None else None
         return cast(
             "ArrowTable",
@@ -793,6 +481,353 @@ def decode_shard_in_process_worker(
     table = decode_arrow_payload(payload, file_format)
     ipc_bytes = encode_arrow_payload(table, "arrow-ipc", compression=None)
     return shard_uri, ipc_bytes, len(payload), perf_counter() - t0
+
+
+class _BridgeAbortedError(Exception):
+    """Internal signal indicating an async sink bridge was aborted."""
+
+
+class _ByteCountingSink:
+    """Wrap a WritableBytesSink for pyarrow.PythonFile without closing the backend sink."""
+
+    __slots__ = ("_closed", "_sink", "bytes_written")
+
+    def __init__(self, sink: Any) -> None:
+        self._sink = sink
+        self._closed = False
+        self.bytes_written = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def writable(self) -> bool:
+        return not self._closed
+
+    def close_for_writes(self) -> None:
+        self._closed = True
+
+    def write(self, data: Any, /) -> int:
+        if self._closed:
+            return 0
+        payload = data if type(data) is bytes else bytes(data)
+        nbytes = len(payload)
+        if nbytes == 0:
+            return 0
+        written = self._sink.write(payload)
+        if written is not None and written < nbytes:
+            if written <= 0:
+                msg = "Writable sink returned 0 bytes for non-empty write"
+                raise OSError(msg)
+            view = memoryview(payload)
+            offset = written
+            while offset < nbytes:
+                if self._closed:
+                    return offset
+                step = self._sink.write(view[offset:].tobytes())
+                if step is None:
+                    offset = nbytes
+                    break
+                if step <= 0:
+                    msg = "Writable sink returned 0 bytes for non-empty write"
+                    raise OSError(msg)
+                offset += step
+        self.bytes_written += nbytes
+        return nbytes
+
+    def flush(self) -> None:
+        if self._closed:
+            return
+        flush_fn = getattr(self._sink, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+
+    def close(self) -> None:
+        self._closed = True
+
+
+class _AsyncSinkBridge:
+    """Bounded queue bridging threaded sink writes to an asynchronous consumer."""
+
+    __slots__ = (
+        "_aborted",
+        "_buffer",
+        "_chunk_size",
+        "_cond",
+        "_data_available",
+        "_failed",
+        "_loop",
+        "_pending",
+        "_queue",
+        "_worker_done",
+    )
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, chunk_size: int) -> None:
+        self._loop = loop
+        self._chunk_size = chunk_size
+        self._buffer = bytearray()
+        self._queue: collections.deque[bytes] = collections.deque()
+        self._cond = threading.Condition()
+        self._data_available = asyncio.Event()
+        self._pending: concurrent.futures.Future[Any] | None = None
+        self._worker_done = False
+        self._failed = False
+        self._aborted = False
+
+    def write(self, data: Any, /) -> int:
+        if self._aborted:
+            raise _BridgeAbortedError
+        payload = data if type(data) is bytes else bytes(data)
+        total_len = len(payload)
+        if total_len == 0:
+            return 0
+
+        offset = 0
+        chunk_size = self._chunk_size
+        while offset < total_len:
+            if self._aborted:
+                raise _BridgeAbortedError
+            needed = chunk_size - len(self._buffer)
+            available = total_len - offset
+            take = min(needed, available)
+            self._buffer.extend(payload[offset : offset + take])
+            offset += take
+            if len(self._buffer) == chunk_size:
+                self._enqueue(bytes(self._buffer))
+                self._buffer.clear()
+
+        if self._aborted:
+            raise _BridgeAbortedError
+        return total_len
+
+    def finish(self) -> None:
+        with self._cond:
+            if self._aborted:
+                raise _BridgeAbortedError
+            if self._buffer:
+                self._queue.append(bytes(self._buffer))
+                self._buffer.clear()
+            self._worker_done = True
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._data_available.set)
+            self._cond.notify_all()
+
+    def mark_aborted_done(self) -> None:
+        with self._cond:
+            self._worker_done = True
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._data_available.set)
+            self._cond.notify_all()
+
+    def fail(self) -> None:
+        with self._cond:
+            self._buffer.clear()
+            self._queue.clear()
+            self._failed = True
+            self._worker_done = True
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._data_available.set)
+            self._cond.notify_all()
+
+    def abort(self) -> None:
+        with self._cond:
+            self._aborted = True
+            self._buffer.clear()
+            self._queue.clear()
+            pending = self._pending
+            self._pending = None
+            if pending is not None:
+                pending.cancel()
+            self._cond.notify_all()
+
+    def raise_if_aborted(self) -> None:
+        with self._cond:
+            if self._aborted:
+                raise _BridgeAbortedError
+
+    def set_pending(self, future: "concurrent.futures.Future[Any] | None") -> None:
+        with self._cond:
+            if future is not None and self._aborted:
+                future.cancel()
+                return
+            self._pending = future
+
+    async def dequeue(self) -> bytes | None:
+        while True:
+            with self._cond:
+                if self._failed:
+                    return None
+                if self._queue:
+                    chunk = self._queue.popleft()
+                    self._cond.notify()
+                    return chunk
+                if self._worker_done:
+                    return None
+                self._data_available.clear()
+            await self._data_available.wait()
+
+    def _enqueue(self, chunk: bytes) -> None:
+        with self._cond:
+            while len(self._queue) >= _MAX_PENDING_CHUNKS and not self._aborted:
+                self._cond.wait()
+            if self._aborted:
+                raise _BridgeAbortedError
+            self._queue.append(chunk)
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._data_available.set)
+
+
+def _get_small_read_options(format_name: str, payload_len: int, reader_module: Any) -> Any:
+    if payload_len > _SMALL_READ_BUCKET_64K:
+        return None
+    if payload_len <= _SMALL_READ_BUCKET_4K:
+        bucket_size = _SMALL_READ_BUCKET_4K
+    elif payload_len <= _SMALL_READ_BUCKET_8K:
+        bucket_size = _SMALL_READ_BUCKET_8K
+    elif payload_len <= _SMALL_READ_BUCKET_16K:
+        bucket_size = _SMALL_READ_BUCKET_16K
+    elif payload_len <= _SMALL_READ_BUCKET_32K:
+        bucket_size = _SMALL_READ_BUCKET_32K
+    else:
+        bucket_size = _SMALL_READ_BUCKET_64K
+    cache_key = (format_name, bucket_size)
+    cached = _READ_OPTIONS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    read_options = reader_module.ReadOptions(use_threads=False, block_size=bucket_size)
+    _READ_OPTIONS_CACHE[cache_key] = read_options
+    return read_options
+
+
+def _normalize_arrow_schema(schema: Any, pa: Any) -> tuple[Any, bool]:
+    new_fields = []
+    has_change = False
+    for field in schema:
+        if str(field.type).startswith(("decimal32", "decimal64")):
+            new_fields.append(field.with_type(pa.decimal128(field.type.precision, field.type.scale)))
+            has_change = True
+        else:
+            new_fields.append(field)
+    if has_change:
+        return pa.schema(new_fields, metadata=schema.metadata), True
+    return schema, False
+
+
+def _resolve_arrow_source(data: Any, pa: Any) -> tuple[Any, Any, Any, Any]:
+    if isinstance(data, pa.Table):
+        return data, data.schema, None, None
+    if isinstance(data, pa.RecordBatch):
+        return None, data.schema, iter((data,)), None
+    if isinstance(data, pa.RecordBatchReader):
+        return None, data.schema, iter(data), None
+    if hasattr(data, "__arrow_c_stream__"):
+        reader = pa.RecordBatchReader.from_stream(data)
+        return None, reader.schema, iter(reader), reader
+    iterator = iter(data)
+    first_batch = next(iterator, None)
+    if first_batch is None:
+        empty_table = pa.table({})
+        return empty_table, empty_table.schema, None, iterator
+    return (None, first_batch.schema, itertools.chain((first_batch,), iterator), iterator)
+
+
+def _create_format_writer(
+    format_hint: StorageFormat,
+    pa_sink: Any,
+    target_schema: Any,
+    *,
+    compression: str | None,
+    write_options: "dict[str, Any] | None",
+) -> tuple[Any, Any]:
+    if format_hint == "parquet":
+        pq = import_pyarrow_parquet()
+        parquet_opts = dict(write_options) if write_options else {}
+        row_group_size = parquet_opts.pop("row_group_size", None)
+        resolved_compression = compression if compression is not None else parquet_opts.pop("compression", None)
+        parquet_opts.pop("compression", None)
+        parquet_opts["use_dictionary"] = resolve_parquet_use_dictionary(
+            target_schema, parquet_opts.get("use_dictionary")
+        )
+        writer = pq.ParquetWriter(
+            pa_sink,
+            target_schema,
+            compression="NONE" if resolved_compression is None else resolved_compression,
+            **parquet_opts,
+        )
+        return writer, row_group_size
+    if format_hint == "arrow-ipc":
+        pa = import_pyarrow()
+        ipc_kwargs = dict(write_options) if write_options else {}
+        if compression is not None:
+            ipc_kwargs["compression"] = compression
+        ipc_options = pa.ipc.IpcWriteOptions(**ipc_kwargs) if ipc_kwargs else None
+        return pa.ipc.new_file(pa_sink, target_schema, options=ipc_options), None
+    pa_csv = import_pyarrow_csv()
+    csv_opts = pa_csv.WriteOptions(**write_options) if write_options else None
+    return pa_csv.CSVWriter(pa_sink, target_schema, write_options=csv_opts), None
+
+
+def _write_table_or_batches(
+    writer: Any,
+    table: Any,
+    batches_iter: Any,
+    target_schema: Any,
+    *,
+    format_hint: StorageFormat,
+    schema_changed: bool,
+    row_group_size: Any,
+) -> int:
+    if table is not None:
+        if schema_changed:
+            table = table.cast(target_schema)
+        if format_hint == "parquet":
+            writer.write_table(table, row_group_size=row_group_size)
+        else:
+            writer.write_table(table)
+        return cast("int", table.num_rows)
+
+    batches_written = 0
+    rows_processed = 0
+    for batch in batches_iter:
+        if schema_changed:
+            batch = batch.cast(target_schema)
+        if format_hint == "parquet":
+            writer.write_batch(batch, row_group_size=row_group_size)
+        else:
+            writer.write_batch(batch)
+        rows_processed += batch.num_rows
+        batches_written += 1
+    if batches_written == 0:
+        writer.write_table(target_schema.empty_table())
+    return rows_processed
+
+
+async def _next_batch(iterator: Any, active_tasks: "list[asyncio.Task[Any]]") -> Any:
+    current = asyncio.current_task()
+    if current is not None:
+        active_tasks[:] = [current]
+    try:
+        return await anext(iterator)
+    except StopAsyncIteration:
+        return _END
+
+
+def _iter_async_source(
+    iterator: Any, loop: asyncio.AbstractEventLoop, bridge: _AsyncSinkBridge, active_tasks: "list[asyncio.Task[Any]]"
+) -> Any:
+    while True:
+        bridge.raise_if_aborted()
+        future = asyncio.run_coroutine_threadsafe(_next_batch(iterator, active_tasks), loop)
+        bridge.set_pending(future)
+        try:
+            item = future.result()
+        except concurrent.futures.CancelledError as exc:
+            raise _BridgeAbortedError from exc
+        finally:
+            bridge.set_pending(None)
+        if item is _END:
+            break
+        yield item
 
 
 def _is_float_vector_field(field: Any, pa: Any) -> bool:

@@ -4,16 +4,18 @@
 import asyncio
 import concurrent.futures
 import gc
+import io
 import os
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
 
+import sqlspec.storage._arrow_payload as arrow_payload
 import sqlspec.storage.pipeline as storage_pipeline
 from sqlspec.core.result import ArrowResult
 from sqlspec.core.statement import SQL
@@ -121,7 +123,7 @@ def test_sync_row_write_rejects_arrow_formats_before_encoding_or_io(
     pipeline = SyncStoragePipeline()
     backend = _install_backend(monkeypatch, SyncStoragePipeline)
     monkeypatch.setattr(storage_pipeline, "serialize_collection", pytest.fail)
-    monkeypatch.setattr(storage_pipeline, "_encode_row_payload", pytest.fail)
+    monkeypatch.setattr(SyncStoragePipeline, "_encode_row_payload", staticmethod(pytest.fail))
     reset_storage_bridge_events()
 
     with pytest.raises(StorageCapabilityError, match="Row storage writes support only JSON and JSONL"):
@@ -137,7 +139,7 @@ def test_sync_arrow_write_rejects_row_formats_before_encoding_or_io(
 ) -> None:
     pipeline = SyncStoragePipeline()
     backend = _install_backend(monkeypatch, SyncStoragePipeline)
-    monkeypatch.setattr(storage_pipeline, "_encode_arrow_source_to_bytes", pytest.fail)
+    monkeypatch.setattr(SyncStoragePipeline, "_encode_arrow_source_to_bytes", staticmethod(pytest.fail))
     monkeypatch.setattr(storage_pipeline, "encode_arrow_to_sink", pytest.fail)
     reset_storage_bridge_events()
 
@@ -155,7 +157,7 @@ async def test_async_row_write_rejects_arrow_formats_before_io(
     pipeline = AsyncStoragePipeline()
     backend = _install_backend(monkeypatch, AsyncStoragePipeline)
     monkeypatch.setattr(storage_pipeline, "serialize_collection", pytest.fail)
-    monkeypatch.setattr(storage_pipeline, "_encode_row_payload", pytest.fail)
+    monkeypatch.setattr(AsyncStoragePipeline, "_encode_row_payload", staticmethod(pytest.fail))
     reset_storage_bridge_events()
 
     with pytest.raises(StorageCapabilityError, match="Row storage writes support only JSON and JSONL"):
@@ -171,7 +173,7 @@ async def test_async_arrow_write_rejects_row_formats_before_io(
 ) -> None:
     pipeline = AsyncStoragePipeline()
     backend = _install_backend(monkeypatch, AsyncStoragePipeline)
-    monkeypatch.setattr(storage_pipeline, "_encode_arrow_source_to_bytes", pytest.fail)
+    monkeypatch.setattr(AsyncStoragePipeline, "_encode_arrow_source_to_bytes", staticmethod(pytest.fail))
     monkeypatch.setattr(storage_pipeline, "encode_arrow_to_async_sink", pytest.fail)
     reset_storage_bridge_events()
 
@@ -715,7 +717,9 @@ async def test_direct_stream_pipeline_bypasses_buffered_encoding_seams(monkeypat
 
     monkeypatch.setattr(ObStoreBackend, "write_bytes_sync", pytest.fail)
     monkeypatch.setattr(ObStoreBackend, "write_bytes_async", pytest.fail)
-    monkeypatch.setattr(storage_pipeline, "_encode_arrow_source_to_bytes", pytest.fail)
+    monkeypatch.setattr(
+        storage_pipeline._StoragePipelineBase, "_encode_arrow_source_to_bytes", staticmethod(pytest.fail)
+    )
 
     registry = StorageRegistry()
     registry.register_alias("mem_direct", "memory://", backend="obstore")
@@ -886,3 +890,160 @@ async def test_arrow_result_rejects_sync_write_for_async_batches_and_routes_asyn
     assert len(backend.writes) == 1
     restored = decode_arrow_payload(backend.writes[0][1], "parquet")
     assert restored.to_pylist() == [{"id": 10}, {"id": 20}, {"id": 30}]
+
+
+def _build_exact_size_payload(format_choice: StorageFormat, target_bytes: int) -> bytes:
+    if target_bytes == 0:
+        if format_choice == "jsonl":
+            return b""
+        empty_table = pa.table({"id": pa.array([], type=pa.int64()), "val": pa.array([], type=pa.string())})
+        return encode_arrow_payload(empty_table, "csv", compression=None)
+
+    chunks: list[bytes] = []
+    current_size = 0
+    if format_choice == "csv":
+        header = b'"id","val"\n'
+        chunks.append(header)
+        current_size = len(header)
+
+    row_index = 0
+    while True:
+        prefix = f'{{"id":{row_index},"val":"'.encode() if format_choice == "jsonl" else f'{row_index},"'.encode()
+        suffix = b'"}\n' if format_choice == "jsonl" else b'"\n'
+        overhead = len(prefix) + len(suffix)
+        remaining = target_bytes - current_size
+        if remaining <= overhead + 64:
+            pad_len = max(remaining - overhead, 0)
+            chunks.append(prefix + (b"x" * pad_len) + suffix)
+            break
+        body_len = min(48, remaining - overhead - 40)
+        row_bytes = prefix + (b"v" * max(body_len, 1)) + suffix
+        chunks.append(row_bytes)
+        current_size += len(row_bytes)
+        row_index += 1
+
+    payload = b"".join(chunks)
+    assert len(payload) == target_bytes
+    return payload
+
+
+@pytest.mark.parametrize("format_choice", ["jsonl", "csv"])
+@pytest.mark.parametrize("target_bytes", [0, 128, 4096, 65536, 131072])
+def test_decode_arrow_payload_sized_round_trips_and_schema_parity(
+    format_choice: StorageFormat, target_bytes: int
+) -> None:
+    import pyarrow.csv as pa_csv
+    import pyarrow.json as pa_json
+
+    payload = _build_exact_size_payload(format_choice, target_bytes)
+    table = decode_arrow_payload(payload, format_choice)
+
+    if target_bytes == 0 and format_choice == "jsonl":
+        assert table.equals(pa.table({}))
+        return
+
+    if target_bytes == 0 and format_choice == "csv":
+        assert table.num_rows == 0
+        assert table.column_names == ["id", "val"]
+        with pytest.raises(pa.ArrowInvalid):
+            decode_arrow_payload(b"", "csv")
+        return
+
+    if format_choice == "jsonl":
+        reference = pa_json.read_json(
+            io.BytesIO(payload), read_options=pa_json.ReadOptions(block_size=max(1 << 20, len(payload)))
+        )
+    else:
+        reference = pa_csv.read_csv(io.BytesIO(payload))
+
+    assert table.schema == reference.schema
+    assert table.equals(reference)
+
+    explicit_schema = pa.schema(cast("Any", [("id", pa.int64()), ("val", pa.string())]))
+    typed_table = decode_arrow_payload(payload, format_choice, arrow_schema=explicit_schema)
+    assert typed_table.schema == explicit_schema
+    assert typed_table.to_pylist() == reference.to_pylist()
+
+
+@pytest.mark.parametrize("format_choice", ["jsonl", "csv"])
+def test_decode_arrow_payload_caches_bucketed_single_threaded_read_options(
+    monkeypatch: pytest.MonkeyPatch, format_choice: StorageFormat
+) -> None:
+    import pyarrow.csv as pa_csv
+    import pyarrow.json as pa_json
+
+    reader_module: Any = pa_json if format_choice == "jsonl" else pa_csv
+    read_fn_name = "read_json" if format_choice == "jsonl" else "read_csv"
+    real_read_options = reader_module.ReadOptions
+    real_read_fn = getattr(reader_module, read_fn_name)
+
+    allocations: list[tuple[bool | None, int | None]] = []
+    observed_options: list[Any] = []
+
+    def _tracking_read_options(*args: Any, **kwargs: Any) -> Any:
+        opts = real_read_options(*args, **kwargs)
+        allocations.append((opts.use_threads, opts.block_size))
+        return opts
+
+    def _tracking_read_fn(*args: Any, **kwargs: Any) -> Any:
+        observed_options.append(kwargs.get("read_options"))
+        return real_read_fn(*args, **kwargs)
+
+    saved_cache = dict(arrow_payload._READ_OPTIONS_CACHE)
+    arrow_payload._READ_OPTIONS_CACHE.clear()
+    monkeypatch.setattr(reader_module, "ReadOptions", _tracking_read_options)
+    monkeypatch.setattr(reader_module, read_fn_name, _tracking_read_fn)
+
+    try:
+        payload_128 = _build_exact_size_payload(format_choice, 128)
+        payload_4k = _build_exact_size_payload(format_choice, 4096)
+        payload_8k = _build_exact_size_payload(format_choice, 4097)
+        payload_16k = _build_exact_size_payload(format_choice, 8193)
+        payload_32k = _build_exact_size_payload(format_choice, 16385)
+        payload_64k = _build_exact_size_payload(format_choice, 65536)
+        payload_128k = _build_exact_size_payload(format_choice, 131072)
+
+        decode_arrow_payload(payload_128, format_choice)
+        decode_arrow_payload(payload_128, format_choice)
+        decode_arrow_payload(payload_4k, format_choice)
+        assert observed_options[0] is observed_options[1] is observed_options[2]
+        assert observed_options[0].use_threads is False
+        assert observed_options[0].block_size == 4096
+
+        for payload, expected_bucket in (
+            (payload_8k, 8192),
+            (payload_16k, 16384),
+            (payload_32k, 32768),
+            (payload_64k, 65536),
+        ):
+            before_idx = len(observed_options)
+            decode_arrow_payload(payload, format_choice)
+            decode_arrow_payload(payload, format_choice)
+            first_opts = observed_options[before_idx]
+            second_opts = observed_options[before_idx + 1]
+            assert first_opts is second_opts
+            assert first_opts.use_threads is False
+            assert first_opts.block_size == expected_bucket
+
+        assert allocations == [(False, 4096), (False, 8192), (False, 16384), (False, 32768), (False, 65536)]
+        assert set(arrow_payload._READ_OPTIONS_CACHE) == {
+            (format_choice, 4096),
+            (format_choice, 8192),
+            (format_choice, 16384),
+            (format_choice, 32768),
+            (format_choice, 65536),
+        }
+
+        decode_arrow_payload(payload_128k, format_choice)
+        large_opts = observed_options[-1]
+        if format_choice == "csv":
+            assert large_opts is None
+            assert len(allocations) == 5
+        else:
+            assert large_opts is not None
+            assert large_opts.use_threads is True
+            assert large_opts.block_size == 1 << 20
+            assert len(allocations) == 6
+    finally:
+        arrow_payload._READ_OPTIONS_CACHE.clear()
+        arrow_payload._READ_OPTIONS_CACHE.update(saved_cache)

@@ -65,12 +65,13 @@ class StorageRegistry:
     unless explicitly overridden.
     """
 
-    __slots__ = ("_alias_configs", "_alias_instances", "_backends", "_instances")
+    __slots__ = ("_alias_configs", "_alias_instances", "_backends", "_fast_alias_cache", "_instances")
 
     def __init__(self) -> None:
         self._alias_configs: dict[str, tuple[StorageBackendFactory, str, dict[str, Any]]] = {}
         self._alias_instances: dict[str, ObjectStoreProtocol] = {}
         self._backends: dict[str, StorageBackendFactory] = {}
+        self._fast_alias_cache: dict[str, ObjectStoreProtocol] = {}
         self._instances: dict[str | tuple[str, tuple[tuple[str, Any], ...]], ObjectStoreProtocol] = {}
 
     def register_backend(
@@ -98,11 +99,11 @@ class StorageRegistry:
             ValueError: If ``name`` is empty, targets a built-in backend name,
                 or already exists while ``overwrite`` is ``False``.
         """
-        normalized = _normalize_backend_name(name)
+        normalized = self._normalize_backend_name(name)
         if normalized in _BUILTIN_BACKEND_NAMES:
             msg = f"Cannot override built-in storage backend: '{normalized}'."
             raise ValueError(msg)
-        if _is_backend_instance(backend_factory):
+        if self._is_backend_instance(backend_factory):
             msg = (
                 "register_backend() expects a backend class or factory callable, "
                 "not a pre-configured ObjectStoreProtocol instance. "
@@ -127,7 +128,7 @@ class StorageRegistry:
             logging.DEBUG,
             "storage.backend.register",
             backend=normalized,
-            factory=_describe_backend(backend_factory),
+            factory=self._describe_backend(backend_factory),
             overwrite=overwrite,
         )
 
@@ -243,7 +244,7 @@ class StorageRegistry:
             ValueError: If ``backend`` is an empty or unknown backend name.
             MissingDependencyError: If auto-detected URI scheme lacks a backend.
         """
-        _validate_alias(alias)
+        self._validate_alias(alias)
         if uri is not None and not isinstance(uri, str):
             msg = "Storage URI must be a string or None."
             raise TypeError(msg)
@@ -256,23 +257,25 @@ class StorageRegistry:
                 msg = "Storage URI must be a non-empty string unless registering a pre-configured backend instance."
                 raise ImproperConfigurationError(msg)
             backend_factory = self._determine_backend_class(uri) if backend is None else self._backend_class(backend)
-        elif _is_backend_instance(backend):
+        elif self._is_backend_instance(backend):
             if base_path or kwargs:
                 msg = (
                     f"Storage alias {alias!r} is registered as a pre-configured instance "
                     "and does not accept base_path or keyword arguments."
                 )
                 raise ImproperConfigurationError(msg)
-            self._alias_instances[alias] = cast("ObjectStoreProtocol", backend)
+            inst = cast("ObjectStoreProtocol", backend)
+            self._alias_instances[alias] = inst
             self._alias_configs.pop(alias, None)
             self.clear_cache(alias)
+            self._fast_alias_cache[alias] = inst
             log_with_context(
                 logger,
                 logging.DEBUG,
                 "storage.alias.register",
                 alias=alias,
                 uri=sanitize_uri_for_log(uri) if uri and uri.strip() else None,
-                backend_type=_describe_backend(backend),
+                backend_type=self._describe_backend(backend),
                 base_path=None,
             )
             return
@@ -300,7 +303,7 @@ class StorageRegistry:
             "storage.alias.register",
             alias=alias,
             uri=sanitize_uri_for_log(uri),
-            backend_type=_describe_backend(backend_factory),
+            backend_type=self._describe_backend(backend_factory),
             base_path=base_path or None,
         )
 
@@ -325,6 +328,7 @@ class StorageRegistry:
         removed_config = self._alias_configs.pop(alias, None) is not None
         removed_instance = self._alias_instances.pop(alias, None) is not None
         if removed_config or removed_instance:
+            self._fast_alias_cache.pop(alias, None)
             self.clear_cache(alias)
             return True
         return False
@@ -360,9 +364,11 @@ class StorageRegistry:
             msg = "URI or alias cannot be empty."
             raise ImproperConfigurationError(msg)
 
-        if type(uri_or_alias) is str and backend is None and not kwargs and "://" not in uri_or_alias:
-            fast_hit = self._get_fast_alias(uri_or_alias)
+        if type(uri_or_alias) is str and backend is None and not kwargs:
+            fast_hit = self._fast_alias_cache.get(uri_or_alias)
             if fast_hit is not None:
+                if logger.isEnabledFor(logging.DEBUG):
+                    self._log_storage_resolve(uri_or_alias, cached=True)
                 return fast_hit
 
         path_str = uri_or_alias if isinstance(uri_or_alias, str) else str(uri_or_alias)
@@ -376,7 +382,7 @@ class StorageRegistry:
                     "and does not accept backend overrides or keyword arguments."
                 )
                 raise ImproperConfigurationError(msg)
-            _log_storage_resolve(path_str, cached=True)
+            self._log_storage_resolve(path_str, cached=True)
             return self._alias_instances[potential_alias]
 
         base_uri = path_str
@@ -410,7 +416,7 @@ class StorageRegistry:
             resolved_factory = self._resolve_backend_factory(backend)
             if isinstance(backend, str):
                 cache_params = {} if cache_params is None else cache_params
-                cache_params["__backend__"] = _normalize_backend_name(backend)
+                cache_params["__backend__"] = self._normalize_backend_name(backend)
             elif isinstance(backend, type):
                 cache_params = {} if cache_params is None else cache_params
                 cache_params["__backend__"] = backend
@@ -422,7 +428,9 @@ class StorageRegistry:
             cache_key = (base_uri, self._make_hashable(cache_params)) if cache_params else base_uri
             existing = self._instances.get(cache_key)
             if existing is not None:
-                _log_storage_resolve(path_str, cached=True)
+                if is_alias and cache_params is None:
+                    self._fast_alias_cache[base_uri] = existing
+                self._log_storage_resolve(path_str, cached=True)
                 return existing
 
         if not is_alias:
@@ -434,20 +442,10 @@ class StorageRegistry:
 
         if cacheable:
             self._instances[cache_key] = instance
-        _log_storage_resolve(path_str, cached=False)
+            if is_alias and cache_params is None:
+                self._fast_alias_cache[base_uri] = instance
+        self._log_storage_resolve(path_str, cached=False)
         return instance
-
-    def _get_fast_alias(self, alias: str) -> "ObjectStoreProtocol | None":
-        alias_inst = self._alias_instances.get(alias)
-        if alias_inst is not None:
-            _log_storage_resolve(alias, cached=True)
-            return alias_inst
-        if alias in self._alias_configs:
-            cached_inst = self._instances.get(alias)
-            if cached_inst is not None:
-                _log_storage_resolve(alias, cached=True)
-                return cached_inst
-        return None
 
     def is_alias_registered(self, alias: str) -> bool:
         """Check if a named alias is registered.
@@ -483,24 +481,34 @@ class StorageRegistry:
                     keys_to_remove.append(key)
             for key in keys_to_remove:
                 self._instances.pop(key, None)
+            if uri_or_alias not in self._alias_instances:
+                self._fast_alias_cache.pop(uri_or_alias, None)
             return
         self._instances.clear()
+        self._fast_alias_cache.clear()
+        if self._alias_instances:
+            self._fast_alias_cache.update(self._alias_instances)
 
     def clear(self) -> None:
         """Clear all aliases, instance aliases, custom backends, and cached instances."""
         self._alias_configs.clear()
         self._alias_instances.clear()
         self._backends.clear()
+        self._fast_alias_cache.clear()
         self._instances.clear()
 
     def clear_instances(self) -> None:
         """Clear only cached transient instances, keeping aliases and custom backends."""
         self._instances.clear()
+        self._fast_alias_cache.clear()
+        if self._alias_instances:
+            self._fast_alias_cache.update(self._alias_instances)
 
     def clear_aliases(self) -> None:
         """Clear only aliases (both config and instance), keeping cached instances and custom backends."""
         self._alias_configs.clear()
         self._alias_instances.clear()
+        self._fast_alias_cache.clear()
 
     def clear_backends(self) -> None:
         """Clear all custom backends and evict instances cached for those backend names."""
@@ -521,6 +529,8 @@ class StorageRegistry:
                     break
         for key in keys_to_remove:
             self._instances.pop(key, None)
+            if isinstance(key, tuple) and key and key[0] not in self._alias_instances:
+                self._fast_alias_cache.pop(key[0], None)
 
     def _make_hashable(self, obj: Any) -> Any:
         """Convert nested dict/list structures to hashable tuples."""
@@ -555,7 +565,7 @@ class StorageRegistry:
         """
         if isinstance(backend, str):
             return self._backend_class(backend)
-        if _is_backend_instance(backend):
+        if self._is_backend_instance(backend):
             msg = (
                 "Backend overrides expect a backend name, class, or factory callable, "
                 "not a pre-configured ObjectStoreProtocol instance. "
@@ -647,7 +657,7 @@ class StorageRegistry:
 
     def _backend_class(self, backend_type: str) -> StorageBackendFactory:
         """Get backend class or factory callable by type name."""
-        normalized = _normalize_backend_name(backend_type)
+        normalized = self._normalize_backend_name(backend_type)
         if normalized == "local":
             return cast("StorageBackendFactory", LocalStore)
         if normalized == "obstore":
@@ -672,6 +682,62 @@ class StorageRegistry:
         match = SCHEME_REGEX.match(uri)
         return match.group(1).lower() if match else None
 
+    @staticmethod
+    def _validate_alias(alias: str) -> None:
+        """Validate that a storage alias is a clean non-empty path segment."""
+        if not isinstance(alias, str):
+            msg = "Storage alias must be a string."
+            raise TypeError(msg)
+        stripped = alias.strip()
+        if not stripped:
+            msg = "Storage alias cannot be empty."
+            raise ImproperConfigurationError(msg)
+        if stripped != alias:
+            msg = f"Storage alias cannot have leading or trailing whitespace: {alias!r}."
+            raise ImproperConfigurationError(msg)
+        if "/" in alias or "\\" in alias or ":" in alias:
+            msg = f"Storage alias cannot contain '/', '\\\\', or ':': {alias!r}."
+            raise ImproperConfigurationError(msg)
+
+    @staticmethod
+    def _normalize_backend_name(name: str) -> str:
+        """Validate and normalize a backend name to trimmed lowercase."""
+        if not isinstance(name, str):
+            msg = f"Backend name must be a string, got {type(name).__name__}."
+            raise TypeError(msg)
+        normalized = name.strip().lower()
+        if not normalized:
+            msg = "Backend name cannot be empty."
+            raise ValueError(msg)
+        return normalized
+
+    @staticmethod
+    def _is_backend_instance(obj: Any) -> bool:
+        """Return ``True`` when *obj* satisfies the structural backend instance contract."""
+        if isinstance(obj, type):
+            return False
+        if not isinstance(getattr(obj, "protocol", None), str):
+            return False
+        if not isinstance(getattr(obj, "backend_type", None), str):
+            return False
+        return all(callable(getattr(obj, attr, None)) for attr in _INSTANCE_REQUIRED_CALLABLES)
+
+    @staticmethod
+    def _log_storage_resolve(uri_or_alias: str, *, cached: bool) -> None:
+        """Emit storage resolution debug logs only when debug logging is active."""
+        if logger.isEnabledFor(logging.DEBUG):
+            log_with_context(
+                logger, logging.DEBUG, "storage.resolve", uri_or_alias=sanitize_uri_for_log(uri_or_alias), cached=cached
+            )
+
+    @staticmethod
+    def _describe_backend(target: Any) -> str:
+        """Return a concise name for a backend class, factory callable, or instance."""
+        name = getattr(target, "__name__", None)
+        if isinstance(name, str) and name:
+            return name
+        return type(target).__name__
+
 
 storage_registry = StorageRegistry()
 
@@ -682,59 +748,3 @@ def _local_backend_uri(path: Path) -> str:
     if root_path.drive and not uri_path.startswith("/"):
         uri_path = f"/{uri_path}"
     return urlunparse(("file", "", uri_path, "", "", ""))
-
-
-def _validate_alias(alias: str) -> None:
-    """Validate that a storage alias is a clean non-empty path segment."""
-    if not isinstance(alias, str):
-        msg = "Storage alias must be a string."
-        raise TypeError(msg)
-    stripped = alias.strip()
-    if not stripped:
-        msg = "Storage alias cannot be empty."
-        raise ImproperConfigurationError(msg)
-    if stripped != alias:
-        msg = f"Storage alias cannot have leading or trailing whitespace: {alias!r}."
-        raise ImproperConfigurationError(msg)
-    if "/" in alias or "\\" in alias or ":" in alias:
-        msg = f"Storage alias cannot contain '/', '\\\\', or ':': {alias!r}."
-        raise ImproperConfigurationError(msg)
-
-
-def _normalize_backend_name(name: str) -> str:
-    """Validate and normalize a backend name to trimmed lowercase."""
-    if not isinstance(name, str):
-        msg = f"Backend name must be a string, got {type(name).__name__}."
-        raise TypeError(msg)
-    normalized = name.strip().lower()
-    if not normalized:
-        msg = "Backend name cannot be empty."
-        raise ValueError(msg)
-    return normalized
-
-
-def _is_backend_instance(obj: Any) -> bool:
-    """Return ``True`` when *obj* satisfies the structural backend instance contract."""
-    if isinstance(obj, type):
-        return False
-    if not isinstance(getattr(obj, "protocol", None), str):
-        return False
-    if not isinstance(getattr(obj, "backend_type", None), str):
-        return False
-    return all(callable(getattr(obj, attr, None)) for attr in _INSTANCE_REQUIRED_CALLABLES)
-
-
-def _log_storage_resolve(uri_or_alias: str, *, cached: bool) -> None:
-    """Emit storage resolution debug logs only when debug logging is active."""
-    if logger.isEnabledFor(logging.DEBUG):
-        log_with_context(
-            logger, logging.DEBUG, "storage.resolve", uri_or_alias=sanitize_uri_for_log(uri_or_alias), cached=cached
-        )
-
-
-def _describe_backend(target: Any) -> str:
-    """Return a concise name for a backend class, factory callable, or instance."""
-    name = getattr(target, "__name__", None)
-    if isinstance(name, str) and name:
-        return name
-    return type(target).__name__

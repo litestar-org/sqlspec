@@ -11,13 +11,13 @@ from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
-from dataclasses import is_dataclass as dataclasses_is_dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast, final
 
-from sqlglot import exp
+from mypy_extensions import mypyc_attr
 from typing_extensions import is_typeddict
 
-from sqlspec._typing import Empty, msgspec_is_struct, msgspec_is_struct_type
+from sqlspec._typing import Empty
 from sqlspec.protocols import (
     DictProtocol,
     HasExpressionAndParametersProtocol,
@@ -31,18 +31,13 @@ from sqlspec.protocols import (
     SupportsArrowResults,
     WithMethodProtocol,
 )
-from sqlspec.typing import (
-    ATTRS_INSTALLED,
-    LITESTAR_INSTALLED,
-    MSGSPEC_INSTALLED,
-    PYDANTIC_INSTALLED,
-    DataclassProtocol,
-    Struct,
-)
+from sqlspec.typing import ATTRS_INSTALLED, LITESTAR_INSTALLED, MSGSPEC_INSTALLED, PYDANTIC_INSTALLED
 from sqlspec.utils.text import camelize, kebabize, pascalize
 
 if TYPE_CHECKING:
     from typing import TypeGuard
+
+    from sqlglot import exp
 
     from sqlspec._typing import AttrsInstanceStub, BaseModelStub, DTODataStub, StructStub
     from sqlspec.core.filters import StatementFilter
@@ -88,7 +83,7 @@ if TYPE_CHECKING:
         SupportsDtypeStrProtocol,
         SupportsJsonTypeProtocol,
     )
-    from sqlspec.typing import SupportedSchemaModel
+    from sqlspec.typing import DataclassProtocol, SupportedSchemaModel
 
 __all__ = (
     "_reset_msgspec_rename_caches",
@@ -191,6 +186,14 @@ __all__ = (
     "supports_json_type",
     "supports_where",
 )
+
+_KT = TypeVar("_KT")
+_CACHE_MISS: Final = object()
+_MSGSPEC_RENAME_CACHE_MAX_SIZE: Final[int] = 1024
+WINDOWS_DRIVE_PATTERN_LENGTH: Final[int] = 3
+
+_MSGSPEC_STRUCT_CLS: "type[Any] | None" = None
+_MSGSPEC_STRUCT_META: "type[Any] | None" = None
 
 
 def is_readable(obj: Any) -> "TypeGuard[ReadableProtocol]":
@@ -551,9 +554,7 @@ def is_dataclass_instance(obj: Any) -> "TypeGuard[DataclassProtocol]":
     Returns:
         True if the object is a dataclass instance.
     """
-    if isinstance(obj, type):
-        return False
-    return dataclasses_is_dataclass(obj)
+    return not isinstance(obj, type) and hasattr(type(obj), "__dataclass_fields__")
 
 
 def is_dataclass(obj: Any) -> "TypeGuard[DataclassProtocol]":
@@ -565,7 +566,8 @@ def is_dataclass(obj: Any) -> "TypeGuard[DataclassProtocol]":
     Returns:
         bool
     """
-    return dataclasses_is_dataclass(obj)
+    cls = obj if isinstance(obj, type) else type(obj)
+    return hasattr(cls, "__dataclass_fields__")
 
 
 def is_dataclass_with_field(obj: Any, field_name: str) -> "TypeGuard[DataclassProtocol]":
@@ -633,12 +635,11 @@ def is_pydantic_model_with_field(obj: Any, field_name: str) -> "TypeGuard[BaseMo
     """
     if not is_pydantic_model(obj):
         return False
-    try:
-        fields = obj.model_fields
-    except AttributeError:
-        try:
-            fields = obj.__fields__  # type: ignore[attr-defined]
-        except AttributeError:
+    target_cls: Any = obj if isinstance(obj, type) else type(obj)
+    fields = getattr(target_cls, "__pydantic_fields__", None)
+    if fields is None:
+        fields = getattr(target_cls, "model_fields", None)
+        if fields is None:
             return False
     return field_name in fields
 
@@ -655,12 +656,11 @@ def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[Bas
     """
     if not is_pydantic_model(obj):
         return False
-    try:
-        fields = obj.model_fields
-    except AttributeError:
-        try:
-            fields = obj.__fields__  # type: ignore[attr-defined]
-        except AttributeError:
+    target_cls: Any = obj if isinstance(obj, type) else type(obj)
+    fields = getattr(target_cls, "__pydantic_fields__", None)
+    if fields is None:
+        fields = getattr(target_cls, "model_fields", None)
+        if fields is None:
             return True
     return field_name not in fields
 
@@ -674,18 +674,22 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[StructStub]":
     Returns:
         bool
     """
+    global _MSGSPEC_STRUCT_CLS, _MSGSPEC_STRUCT_META
     if not MSGSPEC_INSTALLED:
         return False
-    is_struct_type_fn = msgspec_is_struct_type
-    is_struct_fn = msgspec_is_struct
-    if is_struct_type_fn is not None and is_struct_fn is not None:
-        return bool(is_struct_type_fn(obj)) if isinstance(obj, type) else bool(is_struct_fn(obj))
-    if isinstance(obj, type):
-        try:
-            return issubclass(obj, Struct)
-        except TypeError:
+    struct_cls = _MSGSPEC_STRUCT_CLS
+    struct_meta = _MSGSPEC_STRUCT_META
+    if struct_cls is None or struct_meta is None:
+        msgspec_mod = sys.modules.get("msgspec")
+        if msgspec_mod is None:
             return False
-    return isinstance(obj, Struct)
+        struct_cls = msgspec_mod.Struct
+        struct_meta = type(struct_cls)
+        _MSGSPEC_STRUCT_CLS = struct_cls
+        _MSGSPEC_STRUCT_META = struct_meta
+    if isinstance(obj, type):
+        return type(obj) is struct_meta or isinstance(obj, struct_meta)
+    return isinstance(obj, struct_cls)
 
 
 def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[StructStub]":
@@ -726,26 +730,6 @@ def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Str
     return all(field.name != field_name for field in fields)
 
 
-_MSGSPEC_RENAME_CACHE_MAX_SIZE = 1024
-_CACHE_MISS: Final = object()
-_MSGSPEC_RENAME_CACHE_LOCK = threading.Lock()
-_MSGSPEC_RENAME_CONFIG_CACHE: "dict[object, str | None]" = {}
-_MSGSPEC_RENAME_PATTERN_CACHE: "dict[tuple[str, str], str | None]" = {}
-
-
-def _cache_rename_config(schema_type: object, value: "str | None") -> "str | None":
-    global _MSGSPEC_RENAME_CONFIG_CACHE
-    with _MSGSPEC_RENAME_CACHE_LOCK:
-        current = _MSGSPEC_RENAME_CONFIG_CACHE
-        existing = current.get(schema_type, _CACHE_MISS)
-        if existing is not _CACHE_MISS:
-            return cast("str | None", existing)
-        new_cache: dict[object, str | None] = {} if len(current) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE else dict(current)
-        new_cache[schema_type] = value
-        _MSGSPEC_RENAME_CONFIG_CACHE = new_cache
-    return value
-
-
 def get_msgspec_rename_config(schema_type: type) -> "str | None":
     """Extract msgspec rename configuration from a struct type.
 
@@ -760,25 +744,7 @@ def get_msgspec_rename_config(schema_type: type) -> "str | None":
         The rename configuration value ("camel", "kebab", "pascal", etc.) if detected,
         None if no rename configuration exists or if not a msgspec struct.
     """
-    cached = _MSGSPEC_RENAME_CONFIG_CACHE.get(schema_type, _CACHE_MISS)
-    if cached is not _CACHE_MISS:
-        return cast("str | None", cached)
-
-    if not MSGSPEC_INSTALLED or not is_msgspec_struct(schema_type):
-        return _cache_rename_config(schema_type, None)
-
-    from msgspec import structs
-
-    fields: tuple[Any, ...] = structs.fields(cast("Any", schema_type))
-    if not fields:
-        return _cache_rename_config(schema_type, None)
-
-    for field in fields:
-        if field.name != field.encode_name:
-            rename_config = _detect_rename_pattern(field.name, field.encode_name)
-            return _cache_rename_config(schema_type, rename_config)
-
-    return _cache_rename_config(schema_type, None)
+    return _MSGSPEC_RENAME_CACHE.get_config(schema_type)
 
 
 def is_attrs_instance(obj: Any) -> "TypeGuard[AttrsInstanceStub]":
@@ -790,12 +756,9 @@ def is_attrs_instance(obj: Any) -> "TypeGuard[AttrsInstanceStub]":
     Returns:
         bool
     """
-    if not ATTRS_INSTALLED:
+    if not ATTRS_INSTALLED or isinstance(obj, type):
         return False
-    from sqlspec.utils.module_loader import import_optional_attr
-
-    attrs_has = import_optional_attr("attrs", "has")
-    return bool(attrs_has(obj.__class__))
+    return isinstance(getattr(type(obj), "__attrs_attrs__", None), tuple)
 
 
 def is_attrs_schema(cls: Any) -> "TypeGuard[type[AttrsInstanceStub]]":
@@ -809,10 +772,10 @@ def is_attrs_schema(cls: Any) -> "TypeGuard[type[AttrsInstanceStub]]":
     """
     if not ATTRS_INSTALLED:
         return False
-    from sqlspec.utils.module_loader import import_optional_attr
-
-    attrs_has = import_optional_attr("attrs", "has")
-    return bool(attrs_has(cls))
+    if isinstance(cls, type):
+        return isinstance(getattr(cls, "__attrs_attrs__", None), tuple)
+    origin = getattr(cls, "__origin__", None)
+    return isinstance(origin, type) and isinstance(getattr(origin, "__attrs_attrs__", None), tuple)
 
 
 def is_attrs_instance_with_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
@@ -827,10 +790,7 @@ def is_attrs_instance_with_field(obj: Any, field_name: str) -> "TypeGuard[AttrsI
     """
     if not is_attrs_instance(obj):
         return False
-    from sqlspec.utils.module_loader import import_optional_attr
-
-    attrs_fields = import_optional_attr("attrs", "fields")
-    return any(field.name == field_name for field in attrs_fields(obj.__class__))
+    return any(field.name == field_name for field in getattr(type(obj), "__attrs_attrs__", ()))
 
 
 def is_attrs_instance_without_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
@@ -845,10 +805,7 @@ def is_attrs_instance_without_field(obj: Any, field_name: str) -> "TypeGuard[Att
     """
     if not is_attrs_instance(obj):
         return False
-    from sqlspec.utils.module_loader import import_optional_attr
-
-    attrs_fields = import_optional_attr("attrs", "fields")
-    return all(field.name != field_name for field in attrs_fields(obj.__class__))
+    return all(field.name != field_name for field in getattr(type(obj), "__attrs_attrs__", ()))
 
 
 def is_dict(obj: Any) -> "TypeGuard[dict[str, Any]]":
@@ -1000,7 +957,8 @@ def is_expression(obj: Any) -> "TypeGuard[exp.Expr]":
     Returns:
         bool
     """
-    return isinstance(obj, exp.Expr)
+    sqlglot_expressions = sys.modules.get("sqlglot.expressions")
+    return sqlglot_expressions is not None and isinstance(obj, sqlglot_expressions.Expr)
 
 
 def has_dict_attribute(obj: Any) -> "TypeGuard[DictProtocol]":
@@ -1321,14 +1279,18 @@ def is_copy_statement(expression: Any) -> "TypeGuard[exp.Expr]":
     if expression is None:
         return False
 
+    sqlglot_expressions = sys.modules.get("sqlglot.expressions")
+    if sqlglot_expressions is None:
+        return False
+
     try:
-        copy_expr = exp.Copy
+        copy_expr = sqlglot_expressions.Copy
     except AttributeError:
         copy_expr = None
     if copy_expr is not None and isinstance(expression, copy_expr):
         return True
 
-    if isinstance(expression, (exp.Command, exp.Anonymous)):
+    if isinstance(expression, (sqlglot_expressions.Command, sqlglot_expressions.Anonymous)):
         sql_text = str(expression).strip().upper()
         return sql_text.startswith("COPY ")
 
@@ -1360,7 +1322,10 @@ def has_expression_and_sql(obj: Any) -> "TypeGuard[HasExpressionAndSQLProtocol]"
     Returns:
         True if the object carries SQL through both attributes, False otherwise
     """
-    if isinstance(obj, exp.Expr) or not hasattr(obj, "expression"):
+    sqlglot_expressions = sys.modules.get("sqlglot.expressions")
+    if sqlglot_expressions is not None and isinstance(obj, sqlglot_expressions.Expr):
+        return False
+    if not hasattr(obj, "expression"):
         return False
     if hasattr(obj, "raw_sql"):
         return True
@@ -1380,9 +1345,6 @@ def has_expression_and_parameters(obj: Any) -> "TypeGuard[HasExpressionAndParame
         True if the object has both attributes, False otherwise
     """
     return isinstance(obj, HasExpressionAndParametersProtocol)
-
-
-WINDOWS_DRIVE_PATTERN_LENGTH = 3
 
 
 def is_local_path(uri: str) -> bool:
@@ -1478,48 +1440,105 @@ def has_migration_config(obj: Any) -> "TypeGuard[HasMigrationConfigProtocol]":
     return isinstance(obj, HasMigrationConfigProtocol)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _MsgspecRenameCache:
+    """Thread-safe copy-on-write cache for msgspec struct rename metadata."""
+
+    __slots__ = ("_config_cache", "_lock", "_max_size", "_pattern_cache")
+
+    def __init__(self, max_size: int = _MSGSPEC_RENAME_CACHE_MAX_SIZE) -> None:
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._config_cache: dict[object, str | None] = {}
+        self._pattern_cache: dict[tuple[str, str], str | None] = {}
+
+    def get_config(self, schema_type: type) -> "str | None":
+        """Extract and cache rename configuration for a msgspec struct type."""
+        cached = self._config_cache.get(schema_type, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            return cast("str | None", cached)
+
+        if not MSGSPEC_INSTALLED or not is_msgspec_struct(schema_type):
+            return self._store_config(schema_type, None)
+
+        from msgspec import structs
+
+        fields: tuple[Any, ...] = structs.fields(cast("Any", schema_type))
+        if not fields:
+            return self._store_config(schema_type, None)
+
+        for field in fields:
+            if field.name != field.encode_name:
+                rename_config = self.detect_pattern(field.name, field.encode_name)
+                return self._store_config(schema_type, rename_config)
+
+        return self._store_config(schema_type, None)
+
+    def detect_pattern(self, field_name: str, encode_name: str) -> "str | None":
+        """Detect the rename pattern by comparing field name transformations.
+
+        Args:
+            field_name: Original field name.
+            encode_name: Encoded field name.
+
+        Returns:
+            The detected rename pattern ("camel", "kebab", "pascal") or None.
+        """
+        key = (field_name, encode_name)
+        cached = self._pattern_cache.get(key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            return cast("str | None", cached)
+
+        result: str | None
+        if encode_name == camelize(field_name) and encode_name != field_name:
+            result = "camel"
+        elif encode_name == kebabize(field_name) and encode_name != field_name:
+            result = "kebab"
+        elif encode_name == pascalize(field_name) and encode_name != field_name:
+            result = "pascal"
+        else:
+            result = None
+
+        with self._lock:
+            current = self._pattern_cache
+            existing = current.get(key, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("str | None", existing)
+            new_cache = self._copy_or_evict(current)
+            new_cache[key] = result
+            self._pattern_cache = new_cache
+        return result
+
+    def reset(self) -> None:
+        """Clear internal msgspec rename configuration and pattern caches."""
+        with self._lock:
+            self._config_cache = {}
+            self._pattern_cache = {}
+
+    def _store_config(self, schema_type: object, value: "str | None") -> "str | None":
+        with self._lock:
+            current = self._config_cache
+            existing = current.get(schema_type, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("str | None", existing)
+            new_cache = self._copy_or_evict(current)
+            new_cache[schema_type] = value
+            self._config_cache = new_cache
+        return value
+
+    def _copy_or_evict(self, current: "dict[_KT, str | None]") -> "dict[_KT, str | None]":
+        if len(current) < self._max_size:
+            return dict(current)
+        keep = self._max_size // 2
+        if keep <= 0:
+            return {}
+        return dict(islice(current.items(), len(current) - keep, None))
+
+
+_MSGSPEC_RENAME_CACHE: Final[_MsgspecRenameCache] = _MsgspecRenameCache()
+
+
 def _reset_msgspec_rename_caches() -> None:
     """Clear internal msgspec rename configuration caches."""
-    global _MSGSPEC_RENAME_CONFIG_CACHE, _MSGSPEC_RENAME_PATTERN_CACHE
-    with _MSGSPEC_RENAME_CACHE_LOCK:
-        _MSGSPEC_RENAME_CONFIG_CACHE = {}
-        _MSGSPEC_RENAME_PATTERN_CACHE = {}
-
-
-def _detect_rename_pattern(field_name: str, encode_name: str) -> "str | None":
-    """Detect the rename pattern by comparing field name transformations.
-
-    Args:
-        field_name: Original field name
-        encode_name: Encoded field name
-
-    Returns:
-        The detected rename pattern ("camel", "kebab", "pascal") or None
-    """
-    global _MSGSPEC_RENAME_PATTERN_CACHE
-    key = (field_name, encode_name)
-    cached = _MSGSPEC_RENAME_PATTERN_CACHE.get(key, _CACHE_MISS)
-    if cached is not _CACHE_MISS:
-        return cast("str | None", cached)
-
-    result: str | None
-    if encode_name == camelize(field_name) and encode_name != field_name:
-        result = "camel"
-    elif encode_name == kebabize(field_name) and encode_name != field_name:
-        result = "kebab"
-    elif encode_name == pascalize(field_name) and encode_name != field_name:
-        result = "pascal"
-    else:
-        result = None
-
-    with _MSGSPEC_RENAME_CACHE_LOCK:
-        current = _MSGSPEC_RENAME_PATTERN_CACHE
-        existing = current.get(key, _CACHE_MISS)
-        if existing is not _CACHE_MISS:
-            return cast("str | None", existing)
-        new_cache: dict[tuple[str, str], str | None] = (
-            {} if len(current) >= _MSGSPEC_RENAME_CACHE_MAX_SIZE else dict(current)
-        )
-        new_cache[key] = result
-        _MSGSPEC_RENAME_PATTERN_CACHE = new_cache
-    return result
+    _MSGSPEC_RENAME_CACHE.reset()

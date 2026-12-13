@@ -271,3 +271,30 @@ def test_unterminated_quote_openers_scan_in_linear_time(opener: str, dialect: "s
     elapsed = time.perf_counter() - start
 
     assert elapsed < 2.0
+
+
+@pytest.mark.parametrize(
+    ("style_template", "expected_count", "dialect"),
+    [
+        ("col{i} = ?", 1000, "sqlite"),
+        ("col{i} = :param{i}", 1000, "postgres"),
+        ("col{i} = ${n}", 1000, "postgres"),
+        ("col{i} = %s", 1000, "mysql"),
+        ("col{i} = %(param{i})s", 1000, "postgres"),
+    ],
+    ids=["qmark", "named_colon", "numeric_dollar", "positional_pyformat", "named_pyformat"],
+)
+def test_zero_quote_fast_path_performance_on_large_sql(style_template: str, expected_count: int, dialect: str) -> None:
+    """Zero-quote single-sigil queries extract 1000 placeholders cleanly and quickly."""
+    validator = ParameterValidator(cache_max_size=0)
+    sql = "SELECT * FROM t WHERE " + " AND ".join(
+        style_template.format(i=idx, n=idx + 1) for idx in range(expected_count)
+    )
+
+    start = time.perf_counter()
+    params = validator.extract_parameters(sql, dialect=dialect)
+    elapsed = time.perf_counter() - start
+
+    assert len(params) == expected_count
+    assert [p.ordinal for p in params] == list(range(expected_count))
+    assert elapsed < 2.0

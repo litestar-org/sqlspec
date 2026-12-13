@@ -1,9 +1,12 @@
 """Unit tests for DuckDB JSON statement profiling and per-statement script events."""
 
+import gc
 import stat
 from pathlib import Path
 
-from sqlspec.adapters.duckdb import DuckDBConfig
+import duckdb
+
+from sqlspec.adapters.duckdb import DuckDBConfig, DuckDBDriver
 from sqlspec.adapters.duckdb.core import cleanup_duckdb_profile_path, create_duckdb_profile_path
 from sqlspec.observability import ObservabilityConfig, StatementEvent
 
@@ -160,3 +163,36 @@ def test_duckdb_secret_creation_excludes_credentials_from_profile_json(tmp_path:
     assert len(events) == 2
     assert all(isinstance(event.profile, dict) for event in events)
     assert all(secret_value not in repr(event.profile) for event in events)
+
+
+def test_duckdb_profile_file_cleaned_up_via_weakref_finalize_and_idempotent_close() -> None:
+    """Garbage collection removes temp profile files via weakref.finalize without __del__, and close() is idempotent."""
+    assert "__del__" not in DuckDBDriver.__dict__
+    assert not hasattr(DuckDBDriver, "__del__")
+
+    conn_gc = duckdb.connect(":memory:")
+    try:
+        driver_gc = DuckDBDriver(conn_gc, driver_features={"enable_statement_profiling": True})
+        driver_gc.execute("SELECT 1")
+        gc_profile_path = driver_gc._created_profile_path
+        assert gc_profile_path is not None
+        assert gc_profile_path.exists()
+        del driver_gc
+        gc.collect()
+        assert not gc_profile_path.exists()
+    finally:
+        conn_gc.close()
+
+    conn_close = duckdb.connect(":memory:")
+    try:
+        driver_close = DuckDBDriver(conn_close, driver_features={"enable_statement_profiling": True})
+        driver_close.execute("SELECT 1")
+        close_profile_path = driver_close._created_profile_path
+        assert close_profile_path is not None
+        assert close_profile_path.exists()
+        driver_close.close()
+        assert not close_profile_path.exists()
+        driver_close.close()
+        assert not close_profile_path.exists()
+    finally:
+        conn_close.close()

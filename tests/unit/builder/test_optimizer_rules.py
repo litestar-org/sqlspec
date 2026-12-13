@@ -1,7 +1,7 @@
 """Regression tests for query builder optimizer rule wiring."""
 
 from collections.abc import Callable
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from sqlglot import parse_one
@@ -16,6 +16,12 @@ from sqlspec.builder._base import _pushdown_predicates_without_simplify
 
 
 class _NoOpCache:
+    def get_builder(self, _cache_key: object, _dialect: str | None = None) -> None:
+        return None
+
+    def put_builder(self, _cache_key: object, _value: object, _dialect: str | None = None) -> None:
+        return None
+
     def get_optimized(self, _cache_key: object) -> None:
         return None
 
@@ -23,7 +29,7 @@ class _NoOpCache:
         return None
 
 
-def _build_join_where_query(**builder_kwargs: object) -> Select:
+def _build_join_where_query(**builder_kwargs: Any) -> Select:
     return (
         Select("users.id", "orders.total", **builder_kwargs)
         .from_("users")

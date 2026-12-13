@@ -461,7 +461,6 @@ class DDLBuilder(QueryBuilder):
 
     def __init__(self, dialect: "DialectType" = None) -> None:
         super().__init__(dialect=dialect)
-        self._expression: exp.Expr | None = None
         self._expression_dialect: DialectType | None = None
 
     def _prepare_expression_for_build(self, dialect: "DialectType" = None, *, copy: bool = True) -> exp.Expr:
@@ -497,7 +496,7 @@ class DDLBuilder(QueryBuilder):
         target_dialect = _normalize_dialect(dialect) if dialect is not None else self.dialect_name
         normalizer_key = None if target_dialect in _GENERIC_NORMALIZATION_DIALECTS else target_dialect
         normalizer = _get_cached_dialect(normalizer_key) or _BASE_DDL_DIALECT
-        return expression.transform(lambda node: _normalize_ddl_identifier(node, normalizer), copy=True)
+        return expression.transform(lambda node: DDLBuilder._normalize_ddl_identifier(node, normalizer), copy=True)
 
     def _resolve_select_query(self, query: object, context: str, *, require_select_type: bool = True) -> exp.Expr:
         effective_dialect = self._expression_dialect or self.dialect_name
@@ -527,6 +526,16 @@ class DDLBuilder(QueryBuilder):
             self.load_parameters(select_parameters)
 
         return select_expr
+
+    @staticmethod
+    def _normalize_ddl_identifier(node: exp.Expr, normalizer: Dialect) -> exp.Expr:
+        """Case-normalize and quote one DDL identifier unless it carries an explicit quote marker."""
+        if not isinstance(node, exp.Identifier):
+            return node
+        if not node.meta.get("sqlspec_explicit_table_quote"):
+            normalizer.normalize_identifier(node)
+        node.set("quoted", True)
+        return node
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -1237,7 +1246,9 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
             tablespace_name = _validate_clause_identifier(self._tablespace, label="tablespace")
             props.append(exp.Property(this=exp.to_identifier("TABLESPACE"), value=exp.to_identifier(tablespace_name)))
         if self._partition_by:
-            props.append(exp.PartitionedByProperty(this=_parse_partition_by(self._partition_by, effective_dialect)))
+            props.append(
+                exp.PartitionedByProperty(this=self._parse_partition_by(self._partition_by, effective_dialect))
+            )
 
         for key, value in self._table_options.items():
             if key != "engine":
@@ -1256,10 +1267,6 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
 
         create_target: exp.Expr = table_identifier if self._like_table and not column_defs else schema_expr
         return exp.Create(kind="TABLE", this=create_target, exists=self._if_not_exists, properties=properties_node)
-
-    def _has_primary_key_constraint(self) -> bool:
-        """Check if table already has a primary key constraint."""
-        return any(c.constraint_type == CONSTRAINT_TYPE_PRIMARY_KEY for c in self._constraints)
 
     def _find_primary_key_constraint(self) -> "ConstraintDefinition | None":
         """Find existing primary key constraint."""
@@ -1372,6 +1379,16 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
             generated_expression=computed_expr,
             persisted=persisted,
         )
+
+    @staticmethod
+    def _parse_partition_by(spec: str, dialect: "DialectType | None") -> exp.Expr:
+        """Parse and validate a CREATE TABLE PARTITION BY specification."""
+        try:
+            return _parse_ddl_expression(spec, label="PARTITION BY specification", dialect=dialect)
+        except SQLBuilderError:
+            if isinstance(spec, str) and _BARE_IDENTIFIER_RE.fullmatch(spec):
+                return exp.var(spec)
+            raise
 
 
 class _SingleObjectDropBuilder(DDLBuilder, _IfExistsDDLMixin, _CascadeRestrictDDLMixin):
@@ -2717,14 +2734,14 @@ class CreateSequence(DDLBuilder):
         self._sequence_name = sequence_name
         self._schema = schema
         self._if_not_exists = if_not_exists
-        self._start_with = _coerce_int_argument(start_with, name="start_with") if start_with is not None else None
+        self._start_with = self._coerce_int_argument(start_with, name="start_with") if start_with is not None else None
         self._increment_by = (
-            _coerce_int_argument(increment_by, name="increment_by") if increment_by is not None else None
+            self._coerce_int_argument(increment_by, name="increment_by") if increment_by is not None else None
         )
-        self._min_value = _coerce_int_argument(min_value, name="min_value") if min_value is not None else None
-        self._max_value = _coerce_int_argument(max_value, name="max_value") if max_value is not None else None
+        self._min_value = self._coerce_int_argument(min_value, name="min_value") if min_value is not None else None
+        self._max_value = self._coerce_int_argument(max_value, name="max_value") if max_value is not None else None
         self._cycle = cycle
-        self._cache = _coerce_int_argument(cache, name="cache") if cache is not None else None
+        self._cache = self._coerce_int_argument(cache, name="cache") if cache is not None else None
 
     def name(self, sequence_name: str) -> Self:
         """Set the sequence name."""
@@ -2743,22 +2760,22 @@ class CreateSequence(DDLBuilder):
 
     def start_with(self, value: int) -> Self:
         """Set the START WITH value for the sequence."""
-        self._start_with = _coerce_int_argument(value, name="start_with")
+        self._start_with = self._coerce_int_argument(value, name="start_with")
         return self
 
     def increment_by(self, value: int) -> Self:
         """Set the INCREMENT BY value for the sequence."""
-        self._increment_by = _coerce_int_argument(value, name="increment_by")
+        self._increment_by = self._coerce_int_argument(value, name="increment_by")
         return self
 
     def min_value(self, value: int) -> Self:
         """Set the MINVALUE for the sequence."""
-        self._min_value = _coerce_int_argument(value, name="min_value")
+        self._min_value = self._coerce_int_argument(value, name="min_value")
         return self
 
     def max_value(self, value: int) -> Self:
         """Set the MAXVALUE for the sequence."""
-        self._max_value = _coerce_int_argument(value, name="max_value")
+        self._max_value = self._coerce_int_argument(value, name="max_value")
         return self
 
     def cycle(self) -> Self:
@@ -2773,7 +2790,7 @@ class CreateSequence(DDLBuilder):
 
     def cache(self, value: int) -> Self:
         """Set the CACHE size for the sequence."""
-        self._cache = _coerce_int_argument(value, name="cache")
+        self._cache = self._coerce_int_argument(value, name="cache")
         return self
 
     def _create_base_expression(self) -> exp.Expr:
@@ -2840,6 +2857,25 @@ class CreateSequence(DDLBuilder):
             properties_node = exp.Properties(expressions=[seq_props])
 
         return exp.Create(this=table_expr, kind="SEQUENCE", exists=self._if_not_exists, properties=properties_node)
+
+    @staticmethod
+    def _coerce_int_argument(value: Any, *, name: str) -> int:
+        """Coerce an integer sequence option, rejecting booleans and non-integer values."""
+        if isinstance(value, bool):
+            msg = f"{name} must be an integer, got bool"
+            raise SQLBuilderError(msg)
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                try:
+                    return int(stripped)
+                except ValueError as exc:
+                    msg = f"{name} must be an integer, got {value!r}"
+                    raise with_cause(SQLBuilderError(msg), exc) from exc
+        msg = f"{name} must be an integer, got {type(value).__name__}"
+        raise SQLBuilderError(msg)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -3963,12 +3999,10 @@ def _wrap_properties(properties: "Sequence[exp.Expr]") -> exp.Properties | None:
     return exp.Properties(expressions=list(properties)) if properties else None
 
 
-@lru_cache(maxsize=512)
-def _parse_column_type_cached(
-    dtype: str, raw_dialect: "str | None", norm_dialect: "str | None"
+def _parse_column_type_uncached(
+    dtype: str, target_dialect: "DialectType | None", norm_dialect: "str | None"
 ) -> "exp.DataType | None":
-    """Parse and cache a template column type AST for string or ``None`` dialects."""
-    target_dialect: str | None = raw_dialect
+    """Parse a column type AST without memoization."""
     if norm_dialect == "sqlite":
         declared = dtype.strip()
         with contextlib.suppress(ParseError):
@@ -3992,6 +4026,14 @@ def _parse_column_type_cached(
     return None
 
 
+@lru_cache(maxsize=512)
+def _parse_column_type_cached(
+    dtype: str, raw_dialect: "str | None", norm_dialect: "str | None"
+) -> "exp.DataType | None":
+    """Parse and cache a template column type AST for string or ``None`` dialects."""
+    return _parse_column_type_uncached(dtype, raw_dialect, norm_dialect)
+
+
 def _parse_column_type(name: str | None, dtype: str, dialect: "DialectType | None") -> exp.DataType:
     """Parse a column type for ``dialect``.
 
@@ -4006,27 +4048,9 @@ def _parse_column_type(name: str | None, dtype: str, dialect: "DialectType | Non
             return cached.copy()
         msg = f"Column {name!r}: cannot parse type {dtype!r} for dialect {dialect!r}"
         raise SQLBuilderError(msg)
-    target_dialect: DialectType | None = dialect
-    if norm_dialect == "sqlite":
-        declared = dtype.strip()
-        with contextlib.suppress(ParseError):
-            built = exp.DataType.build(declared, dialect=target_dialect)
-            if _sqlite_type_affinity(built.sql(dialect="sqlite", copy=False)) == _sqlite_type_affinity(declared):
-                return built
-        return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=declared)
-    if norm_dialect in ("tsql", "mssql") and dtype.strip().upper().startswith("TIMESTAMP"):
-        target_dialect = None
-    with contextlib.suppress(ParseError):
-        return exp.DataType.build(dtype, dialect=target_dialect)
-    stripped = dtype.strip()
-    if _QUALIFIED_TYPE_NAME_RE.fullmatch(stripped):
-        type_name = _mark_explicit_table_quotes(exp.to_table(stripped, dialect=norm_dialect), stripped)
-        return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=type_name.sql(dialect=norm_dialect, copy=False))
-    if target_dialect is not None:
-        with contextlib.suppress(ParseError):
-            return exp.DataType.build(dtype)
-        if _VERBATIM_TYPE_NAME_RE.fullmatch(stripped):
-            return exp.DataType(this=exp.DataType.Type.USERDEFINED, kind=stripped)
+    parsed = _parse_column_type_uncached(dtype, dialect, norm_dialect)
+    if parsed is not None:
+        return parsed
     msg = f"Column {name!r}: cannot parse type {dtype!r} for dialect {dialect!r}"
     raise SQLBuilderError(msg)
 
@@ -4398,16 +4422,6 @@ def _decimal_values_precision(values: "Sequence[Any]") -> tuple[int, int]:
     return max(_DEFAULT_INFERRED_DECIMAL_PRECISION, integer_digits + scale), scale
 
 
-def _normalize_ddl_identifier(node: exp.Expr, normalizer: Dialect) -> exp.Expr:
-    """Case-normalize and quote one DDL identifier unless it carries an explicit quote marker."""
-    if not isinstance(node, exp.Identifier):
-        return node
-    if not node.meta.get("sqlspec_explicit_table_quote"):
-        normalizer.normalize_identifier(node)
-    node.set("quoted", True)
-    return node
-
-
 def _dialect_foreign_key_actions(
     constraint: "ConstraintDefinition", dialect: "DialectType | None"
 ) -> tuple[str | None, str | None]:
@@ -4494,32 +4508,3 @@ def _parse_ddl_expression(text: str, *, label: str, dialect: "DialectType | None
         msg = f"Invalid {label}: {text!r}"
         raise SQLBuilderError(msg)
     return _check_ddl_expression_nodes(statements[0], label=label, text=text)
-
-
-def _parse_partition_by(spec: str, dialect: "DialectType | None") -> exp.Expr:
-    """Parse and validate a CREATE TABLE PARTITION BY specification."""
-    try:
-        return _parse_ddl_expression(spec, label="PARTITION BY specification", dialect=dialect)
-    except SQLBuilderError:
-        if isinstance(spec, str) and _BARE_IDENTIFIER_RE.fullmatch(spec):
-            return exp.var(spec)
-        raise
-
-
-def _coerce_int_argument(value: Any, *, name: str) -> int:
-    """Coerce an integer sequence option, rejecting booleans and non-integer values."""
-    if isinstance(value, bool):
-        msg = f"{name} must be an integer, got bool"
-        raise SQLBuilderError(msg)
-    if isinstance(value, int):
-        return int(value)
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped:
-            try:
-                return int(stripped)
-            except ValueError as exc:
-                msg = f"{name} must be an integer, got {value!r}"
-                raise with_cause(SQLBuilderError(msg), exc) from exc
-    msg = f"{name} must be an integer, got {type(value).__name__}"
-    raise SQLBuilderError(msg)

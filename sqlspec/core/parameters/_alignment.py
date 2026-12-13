@@ -49,7 +49,13 @@ def looks_like_execute_many(parameters: Any) -> bool:
     """
     if not _is_sequence_like(parameters) or len(parameters) < EXECUTE_MANY_MIN_ROWS:
         return False
-    return all(_is_sequence_like(entry) or isinstance(entry, Mapping) for entry in parameters)
+    for entry in parameters:
+        entry_type = type(entry)
+        if entry_type is list or entry_type is tuple or entry_type is dict:
+            continue
+        if not (_is_sequence_like(entry) or isinstance(entry, Mapping)):
+            return False
+    return True
 
 
 def collect_null_parameter_ordinals(parameters: Any, profile: "ParameterProfile") -> "set[int]":
@@ -66,8 +72,15 @@ def collect_null_parameter_ordinals(parameters: Any, profile: "ParameterProfile"
         return set()
 
     null_positions: set[int] = set()
+    param_type = type(parameters)
 
-    if isinstance(parameters, Mapping):
+    if param_type is list or param_type is tuple:
+        for index, value in enumerate(parameters):
+            if value is None:
+                null_positions.add(index)
+        return null_positions
+
+    if param_type is dict or isinstance(parameters, Mapping):
         name_lookup: dict[str, int] = {}
         for parameter in profile.parameters:
             if parameter.name:
@@ -89,7 +102,7 @@ def collect_null_parameter_ordinals(parameters: Any, profile: "ParameterProfile"
                     null_positions.add(ordinal)
         return null_positions
 
-    if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+    if _is_sequence_like(parameters):
         for index, value in enumerate(parameters):
             if value is None:
                 null_positions.add(index)
@@ -122,7 +135,8 @@ def validate_parameter_alignment(
         if parameters is None:
             msg = "Parameter count mismatch: expected parameter sets for execute_many."
             raise sqlspec.exceptions.SQLSpecError(msg)
-        if not _is_sequence_like(parameters):
+        param_type = type(parameters)
+        if param_type is not list and param_type is not tuple and not _is_sequence_like(parameters):
             msg = "Parameter count mismatch: expected sequence of parameter sets for execute_many."
             raise sqlspec.exceptions.SQLSpecError(msg)
         if len(parameters) == 0:
@@ -159,11 +173,11 @@ def validate_parameter_alignment(
             )
         return
 
+    param_type = type(parameters)
     if simple_pos >= 0:
-        param_type = type(parameters)
-        if (param_type is tuple or param_type is list) and len(parameters) == simple_pos:
+        if (param_type is list or param_type is tuple) and len(parameters) == simple_pos:
             return
-    elif expected_named is not None and type(parameters) is dict and parameters.keys() == expected_named:
+    elif expected_named is not None and param_type is dict and parameters.keys() == expected_named:
         return
 
     expected_identifiers = _expected_identifiers(profile)
@@ -205,12 +219,18 @@ def _expected_identifiers(parameter_profile: "ParameterProfile") -> "set[tuple[s
 def _collect_actual_identifiers(parameters: Any) -> "tuple[set[tuple[str, int | str]], int]":
     if parameters is None:
         return set(), 0
-    if isinstance(parameters, Mapping):
+    param_type = type(parameters)
+    if param_type is list or param_type is tuple:
+        count = len(parameters)
+        identifiers = {("index", cast("int | str", index)) for index in range(count)}
+        return identifiers, count
+    if param_type is dict or isinstance(parameters, Mapping):
         mapping_identifiers = {normalize_parameter_key(key) for key in parameters}
         return mapping_identifiers, len(parameters)
     if _is_sequence_like(parameters):
-        identifiers = {("index", cast("int | str", index)) for index in range(len(parameters))}
-        return identifiers, len(parameters)
+        count = len(parameters)
+        identifiers = {("index", cast("int | str", index)) for index in range(count)}
+        return identifiers, count
     identifiers = {("index", cast("int | str", 0))}
     return identifiers, 1
 
@@ -320,4 +340,9 @@ def _check_parameter_identifiers(
 
 
 def _is_sequence_like(value: Any) -> bool:
+    value_type = type(value)
+    if value_type is list or value_type is tuple:
+        return True
+    if value_type is dict or value_type is str or value_type is bytes or value_type is bytearray:
+        return False
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))

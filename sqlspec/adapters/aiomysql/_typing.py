@@ -24,7 +24,7 @@ from sqlspec.driver._session import AsyncDriverSessionContext
 if TYPE_CHECKING:
     from typing import Protocol, TypeAlias
 
-    from pymysql.err import Error as _PymysqlError
+    from pymysql.err import Error as AiomysqlPymysqlError
     from pymysql.err import MySQLError as _PymysqlMySQLError
 
     from sqlspec.adapters.aiomysql.driver import AiomysqlDriver
@@ -58,7 +58,6 @@ if TYPE_CHECKING:
     AiomysqlDictCursor: TypeAlias = _AiomysqlDictCursor
     AiomysqlFieldType: TypeAlias = AiomysqlFieldTypeProtocol
     AiomysqlPool: TypeAlias = _AiomysqlPool
-    AiomysqlPymysqlError: TypeAlias = _PymysqlError
     AiomysqlPymysqlMySQLError: TypeAlias = _PymysqlMySQLError
 else:
     AiomysqlConnection = Connection

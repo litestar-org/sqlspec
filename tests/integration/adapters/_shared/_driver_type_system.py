@@ -49,6 +49,7 @@ DRIVER_FEATURE_TYPED_DICTS: dict[str, tuple[str, str]] = {
     "snowflake": ("sqlspec.adapters.snowflake.config", "SnowflakeDriverFeatures"),
     "spanner": ("sqlspec.adapters.spanner.config", "SpannerDriverFeatures"),
     "sqlite": ("sqlspec.adapters.sqlite.config", "SqliteDriverFeatures"),
+    "sybase": ("sqlspec.adapters.sybase.config", "SybaseDriverFeatures"),
 }
 
 _MIGRATED_DRIVER_FEATURE_ADAPTERS = (
@@ -76,6 +77,7 @@ _MIGRATED_DRIVER_FEATURE_ADAPTERS = (
     "snowflake",
     "spanner",
     "sqlite",
+    "sybase",
 )
 
 DRIVER_FEATURE_CONSUMED_KEYS: dict[str, tuple[str, ...]] = dict.fromkeys(DRIVER_FEATURE_TYPED_DICTS, ())
@@ -284,6 +286,7 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
     ),
     "duckdb": (
         "reset_session_on_release",
+        "shrink_memory_on_release",
         "extensions",
         "secrets",
         "on_connection_create",
@@ -293,6 +296,7 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
         "enable_events",
         "events_backend",
         "enable_statement_profiling",
+        "enable_arrow_ingest",
     ),
     "mssql_python": (
         "tenant_strategy",
@@ -477,6 +481,14 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
         "text_factory",
         "pragmas",
         "extensions",
+    ),
+    "sybase": (
+        "json_serializer",
+        "json_deserializer",
+        "on_connection_create",
+        "enable_events",
+        "events_backend",
+        "enable_lowercase_column_names",
     ),
 })
 

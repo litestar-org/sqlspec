@@ -9,10 +9,9 @@ import sqlite3 as aiosqlite_sqlite_module
 from typing import TYPE_CHECKING
 
 import aiosqlite as aiosqlite_module
+from aiosqlite import Connection as AiosqliteConnection
 
 from sqlspec.driver._session import AsyncDriverSessionContext
-
-_AiosqliteConnection = aiosqlite_module.Connection
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -20,11 +19,9 @@ if TYPE_CHECKING:
 
     from sqlspec.adapters.aiosqlite.driver import AiosqliteDriver
 
-    AiosqliteConnection: TypeAlias = _AiosqliteConnection
     AiosqliteConnectionFactory: TypeAlias = type[aiosqlite_sqlite_module.Connection]
     AiosqliteRawCursor: TypeAlias = aiosqlite_module.Cursor
 else:
-    AiosqliteConnection = _AiosqliteConnection
     AiosqliteConnectionFactory = type[aiosqlite_sqlite_module.Connection]
     AiosqliteRawCursor = aiosqlite_module.Cursor
 

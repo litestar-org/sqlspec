@@ -1,14 +1,17 @@
 """Tests for declared parameter metadata + type registry (Ch1, sqlspec-smgc.1)."""
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import pytest
 
 from sqlspec.core.parameters._declared import (
+    _TYPE_REGISTRY,
     ParameterDeclaration,
+    ParamTypeMatcher,
     matches_param_type,
     register_param_type,
     resolve_param_type,
@@ -138,3 +141,59 @@ def test_snowflake_loader_slot_parameter_does_not_collide_with_stage_name() -> N
     statement = loader.get_sql("q", filter=SQL("WHERE region = :sales", {"sales": "west"}))
     assert statement.named_parameters == {"sales": "west"}
     assert statement.raw_sql == "SELECT $1 FROM @sales WHERE region = :sales"
+
+
+@pytest.mark.parametrize(
+    ("type_str", "value", "expected"),
+    [
+        ("str", "test-token-placeholder", True),
+        ("str", 42, False),
+        ("int", 42, True),
+        ("int", "42", False),
+        ("float", 3.5, True),
+        ("bool", True, True),
+        ("bytes", b"raw", True),
+        ("date", date(2026, 1, 2), True),
+        ("datetime", datetime(2026, 1, 2, 3, 4, 5), True),
+        ("time", time(3, 4, 5), True),
+        ("decimal", Decimal("12.34"), True),
+        ("uuid", UUID("12345678-1234-5678-1234-567812345678"), True),
+        ("dict", {"k": "v"}, True),
+        ("list", [1, 2], True),
+        ("tuple", (1, 2), True),
+        ("  INT  ", 7, True),
+        ("  INT  ", "7", False),
+        ("  LIST[ INT ]  ", [1, 2], True),
+        ("  LIST[ INT ]  ", (1, 2), False),
+        ("Decimal", Decimal("2.5"), True),
+        ("UUID", UUID("12345678-1234-5678-1234-567812345678"), True),
+        ("DICT[ STR, ANY ]", {"a": 1}, True),
+        ("Money", "anything", True),
+        ("CustomDocType", 999, True),
+        ("  Unknown_Type  ", object(), True),
+    ],
+)
+def test_matches_param_type_canonical_variant_and_unknown(type_str: str, value: Any, expected: bool) -> None:
+    assert matches_param_type(type_str, value) is expected
+
+
+@pytest.mark.parametrize(
+    ("registered_name", "matcher", "lookup_name", "value", "expected"),
+    [
+        ("Currency", Decimal, "currency", Decimal("10.00"), True),
+        ("Currency", Decimal, "  CURRENCY  ", "10.00", False),
+        ("NumericPair", (int, float), "numericpair", 3.5, True),
+        ("NumericPair", (int, float), "NumericPair", "3.5", False),
+        ("NonEmptyToken", lambda v: isinstance(v, str) and bool(v), "nonemptytoken", "test-token-placeholder", True),
+        ("NonEmptyToken", lambda v: isinstance(v, str) and bool(v), "  NonEmptyToken  ", "", False),
+    ],
+)
+def test_matches_param_type_custom_registered_matchers(
+    registered_name: str, matcher: ParamTypeMatcher, lookup_name: str, value: Any, expected: bool
+) -> None:
+    normalized = "".join(registered_name.split()).lower()
+    register_param_type(registered_name, matcher)
+    try:
+        assert matches_param_type(lookup_name, value) is expected
+    finally:
+        _TYPE_REGISTRY.pop(normalized, None)

@@ -118,6 +118,8 @@ class SybaseDriverFeatures(TypedDict):
     """Enable database event listening."""
     events_backend: NotRequired[Literal["poll_queue"]]
     """Backend mechanism used for dispatching events."""
+    enable_lowercase_column_names: NotRequired[bool]
+    """Normalize all-uppercase ASCII column names to lowercase (defaults to ``False``)."""
 
 
 class SybaseConnectionContext(SyncPoolConnectionContext):

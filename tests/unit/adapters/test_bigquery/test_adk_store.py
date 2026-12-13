@@ -4,6 +4,7 @@
 import inspect
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, NotRequired, cast, get_args, get_origin
 from unittest.mock import MagicMock
 
@@ -16,6 +17,7 @@ from sqlspec.adapters.bigquery.litestar import BigQueryStore
 from sqlspec.config import ADKConfig, ExtensionConfigs
 from sqlspec.exceptions import ImproperConfigurationError, SerializationConflictError
 from sqlspec.extensions.adk import BaseSyncADKStore, StoredEvent
+from sqlspec.utils.serializers._json import to_json
 
 
 def _make_store(
@@ -828,3 +830,87 @@ def test_bigquery_adk_get_events_limit_reverses_desc_rows_to_chronological(monke
     events = store.get_events("app", "user", "session", limit=2)
 
     assert [event["id"] for event in events] == ["ev-2", "ev-3"]
+
+
+@pytest.mark.parametrize(
+    "driver_features",
+    [
+        pytest.param(None, id="default-features"),
+        pytest.param({"json_serializer": to_json}, id="explicit-default-to-json"),
+        pytest.param({"json_serializer": None}, id="explicit-none-serializer"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_value", "expected_value"),
+    [
+        pytest.param(Decimal("12.34"), 12.34, id="decimal"),
+        pytest.param(Decimal("NaN"), None, id="decimal-nan"),
+        pytest.param(float("nan"), None, id="float-nan"),
+        pytest.param(float("inf"), None, id="float-inf"),
+        pytest.param(float("-inf"), None, id="float-neg-inf"),
+    ],
+)
+def test_bigquery_adk_store_normalizes_session_and_event_json_payloads(
+    monkeypatch: pytest.MonkeyPatch, driver_features: dict[str, Any] | None, raw_value: Any, expected_value: Any
+) -> None:
+    """ADK session and event JSON parameters convert Decimal to float and non-finite values to None."""
+    store = _make_store(driver_features=driver_features)
+    captured_params: dict[str, Any] = {}
+
+    def capture(_store: BigQueryADKStore, sql: str, parameters: Any = None, **_kwargs: Any) -> list[dict[str, Any]]:
+        normalized = _normalized(sql)
+        if normalized.startswith("SELECT 1 FROM test_dataset.adk_session"):
+            return [{"1": 1}]
+        for param in parameters or []:
+            if param.name in {"state", "event_data"}:
+                captured_params[param.name] = param
+        return []
+
+    monkeypatch.setattr(BigQueryADKStore, "_run_query", capture)
+
+    payload = {"metric": raw_value, "nested": [{"price": Decimal("12.34"), "bad": raw_value}]}
+    store.create_session("session", "app", "user", payload)
+    event = _sample_event()
+    event["event_data"] = payload
+    store.append_event(event)
+
+    expected_payload = {"metric": expected_value, "nested": [{"price": 12.34, "bad": expected_value}]}
+    for param_name in ("state", "event_data"):
+        param = captured_params[param_name]
+        assert param.type_ == "JSON"
+        assert param.value == expected_payload
+        assert type(param.value["nested"][0]["price"]) is float
+        if expected_value is not None:
+            assert type(param.value["metric"]) is float
+        assert param.to_api_repr()["parameterType"] == {"type": "JSON"}
+
+
+def test_bigquery_adk_store_preserves_custom_json_serializer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Custom driver_features json_serializer remains authoritative for ADK JSON parameters."""
+    seen: list[Any] = []
+
+    def custom_serializer(value: Any) -> str:
+        seen.append(value)
+        return '{"source":"custom","amount":"12.34"}'
+
+    store = _make_store(driver_features={"json_serializer": custom_serializer})
+    captured_params: dict[str, Any] = {}
+
+    def capture(_store: BigQueryADKStore, sql: str, parameters: Any = None, **_kwargs: Any) -> list[dict[str, Any]]:
+        if _normalized(sql).startswith("SELECT 1 FROM test_dataset.adk_session"):
+            return [{"1": 1}]
+        for param in parameters or []:
+            if param.name in {"state", "event_data"}:
+                captured_params[param.name] = param
+        return []
+
+    monkeypatch.setattr(BigQueryADKStore, "_run_query", capture)
+
+    store.create_session("session", "app", "user", {"amount": Decimal("12.34")})
+    event = _sample_event()
+    event["event_data"] = {"amount": Decimal("56.78")}
+    store.append_event(event)
+
+    assert captured_params["state"].value == {"source": "custom", "amount": "12.34"}
+    assert captured_params["event_data"].value == {"source": "custom", "amount": "12.34"}
+    assert seen == [{"amount": Decimal("12.34")}, {"amount": Decimal("56.78")}]

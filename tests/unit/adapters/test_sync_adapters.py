@@ -317,7 +317,7 @@ def test_sync_driver_releases_pooled_statement(sqlite_sync_driver: SqliteDriver)
 
     assert failing_pooled._raw_sql == ""
     assert failing_pooled._processed_state is Empty
-    assert failing_pooled._filters == []
+    assert failing_pooled.filters == []
     assert failing_pooled._statement_config is get_default_config()
 
 

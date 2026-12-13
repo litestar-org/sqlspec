@@ -1,14 +1,58 @@
 """Tests for names promoted to the public package surfaces."""
 
+import ast
 import importlib
 import pickle
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 import sqlspec
 from sqlspec.utils import uuids
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_NON_ROOT_BARRELS: tuple[tuple[str, str, str, str], ...] = (
+    ("sqlspec/builder/__init__.py", "sqlspec.builder", "Merge", "sqlspec.builder._merge"),
+    ("sqlspec/core/__init__.py", "sqlspec.core", "SQL", "sqlspec.core.statement"),
+    (
+        "sqlspec/core/parameters/__init__.py",
+        "sqlspec.core.parameters",
+        "ParameterValidator",
+        "sqlspec.core.parameters._validator",
+    ),
+    ("sqlspec/core/result/__init__.py", "sqlspec.core.result", "SQLResult", "sqlspec.core.result._base"),
+    ("sqlspec/core/tenant/__init__.py", "sqlspec.core.tenant", "TenantStrategy", "sqlspec.core.tenant.base"),
+    (
+        "sqlspec/data_dictionary/__init__.py",
+        "sqlspec.data_dictionary",
+        "get_dialect_config",
+        "sqlspec.data_dictionary._registry",
+    ),
+    ("sqlspec/driver/__init__.py", "sqlspec.driver", "SyncDriverAdapterBase", "sqlspec.driver._sync"),
+    (
+        "sqlspec/extensions/events/__init__.py",
+        "sqlspec.extensions.events",
+        "SyncEventChannel",
+        "sqlspec.extensions.events._channel",
+    ),
+    ("sqlspec/migrations/__init__.py", "sqlspec.migrations", "MigrationSquasher", "sqlspec.migrations.squash"),
+    (
+        "sqlspec/observability/__init__.py",
+        "sqlspec.observability",
+        "ObservabilityConfig",
+        "sqlspec.observability._config",
+    ),
+    ("sqlspec/storage/__init__.py", "sqlspec.storage", "StorageRegistry", "sqlspec.storage.registry"),
+    (
+        "sqlspec/storage/backends/__init__.py",
+        "sqlspec.storage.backends",
+        "LocalStore",
+        "sqlspec.storage.backends.local",
+    ),
+    ("sqlspec/utils/tenant/__init__.py", "sqlspec.utils.tenant", "TenantContext", "sqlspec.utils.tenant._context"),
+)
 
 
 def test_top_level_uuid_exports() -> None:
@@ -204,14 +248,68 @@ assert all(value is getattr(sqlspec, name) for name, value in zip(names, values)
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("relative_path", [entry[0] for entry in _NON_ROOT_BARRELS])
+def test_non_root_barrels_have_no_compiled_warmup(relative_path: str) -> None:
+    """Non-root package barrels do not import _COMPILED or run eager warmup loops."""
+    barrel_path = _REPO_ROOT / relative_path
+    tree = ast.parse(barrel_path.read_text(encoding="utf-8"), filename=str(barrel_path))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported_names = {alias.name for alias in node.names}
+            assert "_COMPILED" not in imported_names, f"{relative_path} still imports _COMPILED"
+        if isinstance(node, ast.If):
+            test_names = {child.id for child in ast.walk(node.test) if isinstance(child, ast.Name)} | {
+                child.attr for child in ast.walk(node.test) if isinstance(child, ast.Attribute)
+            }
+            assert "_COMPILED" not in test_names, f"{relative_path} still contains an if _COMPILED block"
+        if isinstance(node, ast.Name):
+            assert node.id != "_COMPILED", f"{relative_path} still references _COMPILED"
+
+
+@pytest.mark.parametrize(
+    ("package_name", "attr_name", "target_submodule"), [(entry[1], entry[2], entry[3]) for entry in _NON_ROOT_BARRELS]
+)
+def test_non_root_barrels_resolve_exports_lazily(package_name: str, attr_name: str, target_submodule: str) -> None:
+    """Importing a non-root barrel keeps target submodules out of sys.modules until attribute access."""
+    expected_error = f"module {package_name!r} has no attribute 'unknown_nonexistent_export'"
+    script = f"""
+import importlib
+import sys
+
+package = importlib.import_module({package_name!r})
+assert {attr_name!r} in dir(package)
+assert {target_submodule!r} not in sys.modules
+value = getattr(package, {attr_name!r})
+assert {target_submodule!r} in sys.modules
+assert value is getattr(sys.modules[{target_submodule!r}], {attr_name!r})
+assert getattr(package, {attr_name!r}) is value
+try:
+    getattr(package, 'unknown_nonexistent_export')
+except AttributeError as exc:
+    assert str(exc) == {expected_error!r}
+else:
+    raise AssertionError('unknown attribute unexpectedly resolved')
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=20)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("package_name", "package_attr", "submodule_name", "submodule_attr"),
     [
+        ("sqlspec.builder", "Merge", "sqlspec.builder._merge", "Merge"),
         ("sqlspec.core", "SQL", "sqlspec.core.splitter", "contains_statement_terminator"),
         ("sqlspec.core.parameters", "ParameterValidator", "sqlspec.core.parameters._validator", "ParameterValidator"),
-        ("sqlspec.driver", "SyncDriverAdapterBase", "sqlspec.driver._common", "ExecutionResult"),
-        ("sqlspec.observability", "ObservabilityConfig", "sqlspec.observability._common", "resolve_db_system"),
+        ("sqlspec.core.result", "SQLResult", "sqlspec.core.result._base", "SQLResult"),
+        ("sqlspec.core.tenant", "TenantStrategy", "sqlspec.core.tenant.base", "TenantStrategy"),
         ("sqlspec.data_dictionary", "get_dialect_config", "sqlspec.data_dictionary._registry", "get_dialect_config"),
+        ("sqlspec.driver", "SyncDriverAdapterBase", "sqlspec.driver._common", "ExecutionResult"),
+        ("sqlspec.extensions.events", "SyncEventChannel", "sqlspec.extensions.events._channel", "SyncEventChannel"),
+        ("sqlspec.migrations", "MigrationSquasher", "sqlspec.migrations.squash", "MigrationSquasher"),
+        ("sqlspec.observability", "ObservabilityConfig", "sqlspec.observability._common", "resolve_db_system"),
+        ("sqlspec.storage", "StorageRegistry", "sqlspec.storage.registry", "StorageRegistry"),
+        ("sqlspec.storage.backends", "LocalStore", "sqlspec.storage.backends.local", "LocalStore"),
         ("sqlspec.utils.tenant", "TenantContext", "sqlspec.utils.tenant._context", "TenantContext"),
         ("sqlspec.utils.serializers", "to_json", "sqlspec.utils.serializers._json", "to_json"),
     ],

@@ -2,10 +2,12 @@
 
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+
+from sqlspec.utils.module_loader import reset_dependency_cache
 
 __all__ = (
     "DataError",
@@ -356,3 +358,13 @@ def databricks_connection() -> DatabricksConnectionFake:
 def fake_databricks_sql(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Install and return the fake ``databricks.sql`` module for offline SDK tests."""
     return install_fake_databricks_sql(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _reset_databricks_dependency_cache() -> Iterator[None]:
+    """Invalidate cached optional databricks modules before and after each test."""
+    reset_dependency_cache("databricks.sql")
+    reset_dependency_cache("databricks.sql.exc")
+    yield
+    reset_dependency_cache("databricks.sql")
+    reset_dependency_cache("databricks.sql.exc")

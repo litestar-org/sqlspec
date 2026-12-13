@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from typing_extensions import TypedDict
 
-from sqlspec.extensions.adk import resolve_adk_store_class
+from sqlspec.extensions.adk._config_utils import resolve_adk_store_class
 from sqlspec.utils.sync_tools import await_
 
 __all__ = (

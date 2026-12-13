@@ -262,7 +262,7 @@ class _DatetimeBoundFilter(StatementFilter):
         resolved_names = self._resolve_parameter_conflicts(statement, proposed_names)
 
         param_idx = 0
-        result = statement
+        named_params: dict[str, Any] = {}
         if self._upper_value:
             upper_param_name = resolved_names[param_idx]
             param_idx += 1
@@ -271,7 +271,7 @@ class _DatetimeBoundFilter(StatementFilter):
                     this=self._get_column_expression(self.field_name), expression=exp.Placeholder(this=upper_param_name)
                 )
             )
-            result = result.add_named_parameter(upper_param_name, self._upper_value)
+            named_params[upper_param_name] = self._upper_value
 
         if self._lower_value:
             lower_param_name = resolved_names[param_idx]
@@ -280,12 +280,13 @@ class _DatetimeBoundFilter(StatementFilter):
                     this=self._get_column_expression(self.field_name), expression=exp.Placeholder(this=lower_param_name)
                 )
             )
-            result = result.add_named_parameter(lower_param_name, self._lower_value)
+            named_params[lower_param_name] = self._lower_value
 
         final_condition = conditions[0]
         for cond in conditions[1:]:
             final_condition = exp.And(this=final_condition, expression=cond)
-        return result.where(final_condition)
+        new_expr = statement._apply_where_expr(final_condition)
+        return statement._copy_with_expression_and_params(new_expr, named_params)
 
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
@@ -407,11 +408,10 @@ class InAnyFilter(StatementFilter, Generic[T]):
         col_expr = self._get_column_expression(self.field_name)
         resolved_names = self._resolve_parameter_conflicts(statement, self.get_param_names())
         placeholders: list[exp.Expr] = [exp.Placeholder(this=param_name) for param_name in resolved_names]
-        result = statement.where(self._build_collection_condition(col_expr, placeholders))
-
-        for resolved_name, value in zip(resolved_names, values, strict=False):
-            result = result.add_named_parameter(resolved_name, value)
-        return result
+        condition = self._build_collection_condition(col_expr, placeholders)
+        new_expr = statement._apply_where_expr(condition)
+        named_params = dict(zip(resolved_names, values, strict=False))
+        return statement._copy_with_expression_and_params(new_expr, named_params)
 
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
@@ -558,9 +558,9 @@ class LimitOffsetFilter(PaginationFilter):
             ),
         )
 
-        result = statement.copy(statement=new_statement)
-        result = result.add_named_parameter(limit_param_name, self.limit)
-        return result.add_named_parameter(offset_param_name, self.offset)
+        return statement._copy_with_expression_and_params(
+            new_statement, {limit_param_name: self.limit, offset_param_name: self.offset}
+        )
 
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
@@ -858,10 +858,8 @@ class CursorFilter(PaginationFilter):
                 target.where(predicate, copy=False)
         target.limit(exp.Placeholder(this=resolved["cursor_limit"]), copy=False)
         target.set("offset", None)
-        result = statement.copy(statement=target)
-        for name, value in extracted_parameters.items():
-            result = result.add_named_parameter(resolved[name], value)
-        return result
+        named_params = {resolved[name]: value for name, value in extracted_parameters.items()}
+        return statement._copy_with_expression_and_params(target, named_params)
 
     def encode(self, row: abc.Mapping[str, Any], *, backward: bool) -> str:
         """Mint a token from a selected row.
@@ -998,7 +996,7 @@ class OrderByFilter(StatementFilter):
         else:
             new_statement = wrap_as_subquery(current_statement).order_by(order_expr, copy=False)
 
-        return statement.copy(statement=new_statement)
+        return statement._copy_with_expression_and_params(new_statement)
 
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
@@ -1112,17 +1110,15 @@ class _TextSearchFilter(StatementFilter):
         param_name = resolved_names[0]
 
         if isinstance(self.field_name, (str, exp.Expression)):
-            condition = self._build_search_condition(self.field_name, param_name)
-            result = statement.where(condition)
+            condition: Condition = self._build_search_condition(self.field_name, param_name)
         elif isinstance(self.field_name, set) and self.field_name:
             field_conditions = [self._build_search_condition(field, param_name) for field in self.field_name]
-            final_condition: Condition = field_conditions[0]
+            condition = field_conditions[0]
             for cond in field_conditions[1:]:
                 if self._combine_operator == "and":
-                    final_condition = exp.And(this=final_condition, expression=cond)
+                    condition = exp.And(this=condition, expression=cond)
                 else:
-                    final_condition = exp.Or(this=final_condition, expression=cond)
-            result = statement.where(final_condition)
+                    condition = exp.Or(this=condition, expression=cond)
         elif isinstance(self.field_name, set):
             return statement
         else:
@@ -1132,7 +1128,8 @@ class _TextSearchFilter(StatementFilter):
             )
             raise TypeError(msg)
 
-        return result.add_named_parameter(param_name, self.like_pattern)
+        new_expr = statement._apply_where_expr(condition)
+        return statement._copy_with_expression_and_params(new_expr, {param_name: self.like_pattern})
 
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
@@ -1286,8 +1283,8 @@ class BooleanFilter(StatementFilter):
 
         col_expr = self._get_column_expression(self.field_name)
         condition = exp.EQ(this=col_expr, expression=exp.Placeholder(this=param_name))
-        result = statement.where(condition)
-        return result.add_named_parameter(param_name, self.value)
+        new_expr = statement._apply_where_expr(condition)
+        return statement._copy_with_expression_and_params(new_expr, {param_name: self.value})
 
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""

@@ -1,20 +1,18 @@
 """Diagnostics aggregation utilities for observability exports."""
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING, TypeAlias, final
 
-from sqlspec.storage.pipeline import (
-    StorageDiagnostics,
-    StorageTelemetry,
-    get_recent_storage_events,
-    get_storage_bridge_diagnostics,
-)
+if TYPE_CHECKING:
+    from sqlspec.storage.pipeline import StorageDiagnostics, StorageTelemetry
 
 __all__ = ("DiagnosticsPayload", "TelemetryDiagnostics", "collect_diagnostics")
 
 
-DiagnosticsPayload = dict[str, float | list[StorageTelemetry]]
+DiagnosticsPayload: TypeAlias = "dict[str, float | list[StorageTelemetry]]"
 
 
+@final
 class TelemetryDiagnostics:
     """Aggregates lifecycle counters, custom metrics, and storage telemetry."""
 
@@ -22,7 +20,7 @@ class TelemetryDiagnostics:
 
     def __init__(self) -> None:
         self._lifecycle_sections: list[tuple[str, dict[str, float]]] = []
-        self._metrics: StorageDiagnostics = {}
+        self._metrics: dict[str, float] = {}
 
     def add_lifecycle_snapshot(self, config_key: str, counters: dict[str, int]) -> None:
         """Store lifecycle counters for later snapshot generation."""
@@ -32,7 +30,7 @@ class TelemetryDiagnostics:
         float_counters = {metric: float(value) for metric, value in counters.items()}
         self._lifecycle_sections.append((config_key, float_counters))
 
-    def add_metric_snapshot(self, metrics: StorageDiagnostics) -> None:
+    def add_metric_snapshot(self, metrics: "StorageDiagnostics") -> None:
         """Store custom metric snapshots."""
 
         for key, value in metrics.items():
@@ -43,23 +41,28 @@ class TelemetryDiagnostics:
 
     def snapshot(self) -> "DiagnosticsPayload":
         """Return aggregated diagnostics payload."""
+        from sqlspec.storage.pipeline import get_recent_storage_events, get_storage_bridge_diagnostics
 
         numeric_payload: dict[str, float] = {}
 
         for key, value in get_storage_bridge_diagnostics().items():
-            _increment_metric(numeric_payload, key, float(value))
+            self._increment_metric(numeric_payload, key, float(value))
         for prefix, counters in self._lifecycle_sections:
             for metric, value in counters.items():
                 prefixed = f"{prefix}.{metric}" if prefix and not metric.startswith(f"{prefix}.") else metric
-                _increment_metric(numeric_payload, prefixed, value)
+                self._increment_metric(numeric_payload, prefixed, value)
         for metric, value in self._metrics.items():
-            _increment_metric(numeric_payload, metric, float(value))
+            self._increment_metric(numeric_payload, metric, float(value))
 
         payload: DiagnosticsPayload = dict(numeric_payload)
         recent_jobs = get_recent_storage_events()
         if recent_jobs:
             payload["storage_bridge.recent_jobs"] = recent_jobs
         return payload
+
+    @staticmethod
+    def _increment_metric(payload: "dict[str, float]", metric: str, amount: float) -> None:
+        payload[metric] = payload.get(metric, 0.0) + amount
 
 
 def collect_diagnostics(sections: Iterable[tuple[str, dict[str, int]]]) -> DiagnosticsPayload:
@@ -69,7 +72,3 @@ def collect_diagnostics(sections: Iterable[tuple[str, dict[str, int]]]) -> Diagn
     for prefix, counters in sections:
         diag.add_lifecycle_snapshot(prefix, counters)
     return diag.snapshot()
-
-
-def _increment_metric(payload: "dict[str, float]", metric: str, amount: float) -> None:
-    payload[metric] = payload.get(metric, 0.0) + amount

@@ -1,11 +1,14 @@
 """Behavioral selection and passive health recovery contracts."""
 
+import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
 
+import sqlspec.core.routing as routing_module
 from sqlspec.core.routing import (
     RandomSelector,
     ReplicaHealthBreaker,
@@ -115,3 +118,110 @@ def test_root_routing_exports() -> None:
     assert sqlspec.RoutingContext is RoutingContext
     assert sqlspec.RoutingScope is RoutingScope
     assert sqlspec.ReplicaSpec is ReplicaSpec
+
+
+def test_routing_locks_and_monotonic_clock_contract() -> None:
+    """Routing primitives use _Lock without importing _now and keep time.monotonic as default clock."""
+    assert not hasattr(routing_module, "_now")
+
+    specs = [ReplicaSpec("a"), ReplicaSpec("b")]
+    breaker = ReplicaHealthBreaker(2)
+    rr = RoundRobinSelector(specs)
+    rnd = RandomSelector(specs, seed=7)
+    expected_lock_type = type(routing_module._Lock())  # pyright: ignore[reportPrivateUsage]
+
+    assert breaker._clock is time.monotonic  # pyright: ignore[reportPrivateUsage]
+    for component in (breaker, rr, rnd):
+        lock = component._lock  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(lock, expected_lock_type)
+        assert lock.acquire(blocking=False) is True
+        try:
+            assert lock.acquire(blocking=False) is False
+        finally:
+            lock.release()
+
+
+@pytest.mark.parametrize("strategy", ["round_robin", "random"])
+def test_selectors_and_breaker_concurrent_thread_stress(strategy: SelectionStrategy) -> None:
+    """Selectors and ReplicaHealthBreaker stay consistent under concurrent multi-threaded access."""
+    specs = [ReplicaSpec("a", weight=3), ReplicaSpec("b", weight=2), ReplicaSpec("c", weight=1)]
+    selector = build_selector(strategy, specs)
+    breaker = ReplicaHealthBreaker(3, failure_threshold=2, recovery_seconds=0.001)
+    barrier = threading.Barrier(6)
+    errors: list[BaseException] = []
+    first_choices: list[int] = []
+    choices_lock = threading.Lock()
+
+    def selector_worker() -> None:
+        local_choices: list[int] = []
+        try:
+            barrier.wait()
+            for _ in range(150):
+                order = selector.select_order(breaker)
+                assert len(order) == len(set(order))
+                assert all(0 <= index < len(specs) for index in order)
+                if order:
+                    local_choices.append(order[0])
+        except BaseException as exc:
+            errors.append(exc)
+        with choices_lock:
+            first_choices.extend(local_choices)
+
+    def breaker_worker(worker_id: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(150):
+                index = (step + worker_id) % len(specs)
+                if breaker.try_acquire_probe(index):
+                    if step % 3 == 0:
+                        breaker.record_failure(index)
+                    elif step % 3 == 1:
+                        breaker.record_success(index)
+                    else:
+                        breaker.release_probe(index)
+                breaker.is_available(index)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=selector_worker),
+        threading.Thread(target=selector_worker),
+        threading.Thread(target=selector_worker),
+        threading.Thread(target=selector_worker),
+        threading.Thread(target=breaker_worker, args=(0,)),
+        threading.Thread(target=breaker_worker, args=(1,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+
+    clean_selector = build_selector(strategy, specs)
+    clean_barrier = threading.Barrier(4)
+    clean_orders: list[list[int]] = []
+
+    def clean_worker() -> None:
+        local_orders: list[list[int]] = []
+        try:
+            clean_barrier.wait()
+            for _ in range(150):
+                order = clean_selector.select_order()
+                assert sorted(order) == [0, 1, 2]
+                local_orders.append(order)
+        except BaseException as exc:
+            errors.append(exc)
+        with choices_lock:
+            clean_orders.extend(local_orders)
+
+    clean_threads = [threading.Thread(target=clean_worker) for _ in range(4)]
+    for thread in clean_threads:
+        thread.start()
+    for thread in clean_threads:
+        thread.join()
+
+    assert not errors
+    assert len(clean_orders) == 600
+    if strategy == "round_robin":
+        assert Counter(order[0] for order in clean_orders) == {0: 300, 1: 200, 2: 100}

@@ -113,7 +113,7 @@ def default_nulls(item: exp.Ordered, source: str, dialect: str | None = None) ->
     return item
 
 
-def parse_nulls_placement(value: "str | None") -> "NullsPlacement | None":
+def parse_nulls_placement(value: object) -> "NullsPlacement | None":
     """Normalize an explicit NULLS placement value.
 
     Accepts ``"first"``, ``"last"``, ``"nulls first"``, and ``"nulls last"``

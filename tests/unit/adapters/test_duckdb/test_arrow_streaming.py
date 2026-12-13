@@ -9,9 +9,9 @@ import pyarrow as pa
 import pytest
 
 from sqlspec.adapters.duckdb import DuckDBConfig
-from sqlspec.adapters.duckdb.core import _DuckDBStreamSource
+from sqlspec.adapters.duckdb.core import ARROW_MIN_ROWS, _DuckDBStreamSource
 from sqlspec.adapters.duckdb.driver import DuckDBDriver
-from sqlspec.core.result import DMLResult
+from sqlspec.core.result import DMLResult, SQLResult
 from sqlspec.exceptions import MissingDependencyError, NotFoundError
 
 
@@ -89,18 +89,20 @@ def test_execute_many_uses_bulk_insert_fast_path() -> None:
     with _seed_driver() as driver:
         driver.execute("CREATE OR REPLACE TABLE bulk_target (id INTEGER, name VARCHAR)")
 
-        result = driver.execute_many(
-            "INSERT INTO bulk_target (id, name) VALUES (?, ?)", [(1, "one"), (2, "two"), (3, "three")]
-        )
+        small_result = driver.execute_many("INSERT INTO bulk_target (id, name) VALUES (?, ?)", [(0, "zero")])
+        assert isinstance(small_result, SQLResult)
+        assert small_result.rows_affected == 1
+
+        rows = [(index, f"row-{index}") for index in range(1, ARROW_MIN_ROWS + 1)]
+        result = driver.execute_many("INSERT INTO bulk_target (id, name) VALUES (?, ?)", rows)
 
         assert isinstance(result, DMLResult)
         assert result.operation_type == "INSERT"
-        assert result.rows_affected == 3
-        assert driver.execute("SELECT id, name FROM bulk_target ORDER BY id").get_data() == [
-            {"id": 1, "name": "one"},
-            {"id": 2, "name": "two"},
-            {"id": 3, "name": "three"},
-        ]
+        assert result.rows_affected == ARROW_MIN_ROWS
+        fetched = driver.execute("SELECT id, name FROM bulk_target ORDER BY id").get_data()
+        assert len(fetched) == ARROW_MIN_ROWS + 1
+        assert fetched[0] == {"id": 0, "name": "zero"}
+        assert fetched[-1] == {"id": ARROW_MIN_ROWS, "name": f"row-{ARROW_MIN_ROWS}"}
 
 
 def test_execute_many_bulk_path_survives_a_previous_driver() -> None:

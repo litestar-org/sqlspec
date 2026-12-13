@@ -1,4 +1,5 @@
 import base64
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, cast
@@ -16,6 +17,7 @@ from sqlspec.adapters.spanner.type_converter import (
     spanner_to_uuid,
 )
 from sqlspec.core import TypedParameter
+from sqlspec.utils.serializers._json import to_json
 
 
 def test_spanner_to_uuid_converts_bytes() -> None:
@@ -31,9 +33,7 @@ def test_spanner_json_uses_native_json_object() -> None:
 
 
 def test_spanner_json_with_default_and_custom_serializer() -> None:
-    """spanner_json normalizes via to_builtins for default to_json and honors custom json_serializer."""
-    from sqlspec.utils.serializers._json import to_json
-
+    """spanner_json normalizes via normalize_json_builtins for default to_json and honors custom json_serializer."""
     uid = UUID("550e8400-e29b-41d4-a716-446655440000")
     normalized = spanner_json({"id": uid, "tags": {"a"}}, json_serializer=to_json)
     assert normalized == {"id": str(uid), "tags": ["a"]}
@@ -221,3 +221,61 @@ def test_a_uuid_parameter_declares_string_before_coercion(uuid_value: Any) -> No
     types = infer_spanner_param_types({"id": uuid_value})
 
     assert types["id"] == param_types.STRING
+
+
+@pytest.mark.parametrize("json_serializer", [None, to_json], ids=["none", "default-to-json"])
+@pytest.mark.parametrize(
+    ("raw_value", "expected_value"),
+    [
+        pytest.param(Decimal("12.34"), 12.34, id="decimal"),
+        pytest.param(Decimal("NaN"), None, id="decimal-nan"),
+        pytest.param(Decimal("Infinity"), None, id="decimal-inf"),
+        pytest.param(Decimal("-Infinity"), None, id="decimal-neg-inf"),
+        pytest.param(float("nan"), None, id="float-nan"),
+        pytest.param(float("inf"), None, id="float-inf"),
+        pytest.param(float("-inf"), None, id="float-neg-inf"),
+    ],
+)
+def test_spanner_json_and_coerce_params_normalize_decimal_and_non_finite_floats(
+    json_serializer: Callable[[Any], str] | None, raw_value: Any, expected_value: Any
+) -> None:
+    """Spanner JSON normalization converts Decimal to float and non-finite floats/Decimals to None."""
+    payload = {"value": raw_value, "nested": [{"price": Decimal("12.34"), "bad": raw_value}]}
+    expected = {"value": expected_value, "nested": [{"price": 12.34, "bad": expected_value}]}
+
+    direct = spanner_json(payload, json_serializer=json_serializer)
+    assert isinstance(direct, JsonObject)
+    assert direct == expected
+    if expected_value is not None:
+        assert type(direct["value"]) is float
+    assert type(direct["nested"][0]["price"]) is float
+    assert isinstance(cast("Any", direct).serialize(), str)
+
+    coerced = coerce_params_for_spanner({"doc": payload, "docs": [payload]}, json_serializer=json_serializer)
+    assert coerced is not None
+    assert isinstance(coerced["doc"], JsonObject)
+    assert coerced["doc"] == expected
+    assert isinstance(coerced["docs"], JsonObject)
+    assert coerced["docs"] == [expected]
+    assert isinstance(cast("Any", coerced["doc"]).serialize(), str)
+    assert isinstance(cast("Any", coerced["docs"]).serialize(), str)
+
+
+def test_spanner_coerce_params_preserves_custom_json_serializer() -> None:
+    """Custom json_serializer stays authoritative across spanner_json and coerce_params_for_spanner."""
+    seen: list[Any] = []
+
+    def custom_serializer(value: Any) -> str:
+        seen.append(value)
+        return '{"custom":true,"amount":"12.34"}'
+
+    coerced = coerce_params_for_spanner(
+        {"doc": {"amount": Decimal("12.34")}, "docs": [{"amount": Decimal("12.34")}]}, json_serializer=custom_serializer
+    )
+
+    assert coerced is not None
+    assert isinstance(coerced["doc"], JsonObject)
+    assert coerced["doc"] == {"custom": True, "amount": "12.34"}
+    assert isinstance(coerced["docs"], JsonObject)
+    assert coerced["docs"] == {"custom": True, "amount": "12.34"}
+    assert seen == [{"amount": Decimal("12.34")}, [{"amount": Decimal("12.34")}]]

@@ -2,12 +2,14 @@
 
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import sqlglot
-from sqlglot import exp
+from sqlglot import Dialect, exp
 
-from sqlspec.builder import QueryBuilder, Values, sql
+import sqlspec.builder._parsing_utils as parsing_utils
+from sqlspec.builder import QueryBuilder, Values, parse_table_expression, sql
 from sqlspec.builder._join import JoinBuilder
 from sqlspec.builder._temporal import create_temporal_table
 from sqlspec.exceptions import SQLBuilderError
@@ -835,3 +837,91 @@ def test_sql_func_and_sql_raw_sources_across_builder_clauses(
     built = build_query().build(dialect="postgres")
     assert " ".join(built.sql.split()) == expected_sql
     assert built.parameters == expected_params
+
+
+@pytest.mark.parametrize(
+    ("table_name", "explicit_alias", "expected_sql"),
+    [
+        pytest.param("users", None, "users", id="bare-users"),
+        pytest.param("user_orders", None, "user_orders", id="bare-user-orders"),
+        pytest.param("users", "u", "users AS u", id="bare-with-alias"),
+    ],
+)
+def test_parse_table_reference_bare_ascii_fast_path_avoids_dialect_lookup(
+    table_name: str, explicit_alias: str | None, expected_sql: str
+) -> None:
+    """Plain ASCII table names construct exp.Table without instantiating or tokenizing a dialect."""
+    with (
+        patch.object(Dialect, "get_or_raise", side_effect=AssertionError("unexpected Dialect.get_or_raise")),
+        patch.object(Dialect, "tokenize", side_effect=AssertionError("unexpected Dialect.tokenize")),
+    ):
+        parsed = parse_table_expression(table_name, explicit_alias=explicit_alias)
+    assert isinstance(parsed, exp.Table)
+    assert parsed.sql() == expected_sql
+
+
+@pytest.mark.parametrize("keyword", ["as", "AS", "As"])
+def test_parse_table_reference_rejects_alias_keyword_from_fast_path(keyword: str) -> None:
+    """The bare alias keyword never matches the fast path and raises SQLBuilderError."""
+    with pytest.raises(SQLBuilderError, match="Invalid table reference"):
+        parse_table_expression(keyword)
+
+
+@pytest.mark.parametrize("keyword", ["select", "from"])
+def test_parse_table_reference_bare_keywords_bypass_fast_path(keyword: str) -> None:
+    """SQL keywords in _BARE_KEYWORDS fall through to the full tokenizer validation path."""
+    tokenize_calls = 0
+    original_tokenize = Dialect.tokenize
+
+    def recording_tokenize(self: Dialect, sql_text: str, dialect: Any = None) -> list[Any]:
+        nonlocal tokenize_calls
+        tokenize_calls += 1
+        return original_tokenize(self, sql_text, dialect=dialect)
+
+    with patch.object(Dialect, "tokenize", recording_tokenize):
+        parsed = parse_table_expression(keyword)
+    assert tokenize_calls > 0
+    assert isinstance(parsed, exp.Table)
+    assert parsed.sql() == keyword
+
+
+def test_parse_table_reference_preserves_whitespace_and_invisible_separator_validation() -> None:
+    """Leading/trailing ASCII spaces fall through to full validation, while invisible separators raise."""
+    padded = parse_table_expression(" users ")
+    assert isinstance(padded, exp.Table)
+    assert padded.sql() == "users"
+
+    with pytest.raises(SQLBuilderError, match="Invalid table reference"):
+        parse_table_expression("users\u200b")
+
+    with pytest.raises(SQLBuilderError, match="Invalid table reference"):
+        parse_table_expression(" \u200busers ")
+
+
+def test_parse_table_reference_tsql_variable_and_cached_dialect_reader() -> None:
+    """T-SQL @table_var works under tsql dialect and _table_reader reuses cached/base dialects."""
+    parsed = parse_table_expression("@table_var", dialect="tsql")
+    assert isinstance(parsed, exp.Table)
+    assert parsed.sql(dialect="tsql") == "@table_var"
+
+    with patch.object(Dialect, "get_or_raise", side_effect=AssertionError("unexpected Dialect.get_or_raise")):
+        assert parsing_utils._table_reader(None) is parsing_utils._BASE_SQLGLOT_DIALECT
+        dotted = parse_table_expression("schema.users")
+    assert isinstance(dotted, exp.Table)
+    assert dotted.sql() == "schema.users"
+
+    seen_dialects: list[Any] = []
+    original_get_or_raise = Dialect.get_or_raise
+
+    def recording_get_or_raise(dialect: Any = None) -> Dialect:
+        seen_dialects.append(dialect)
+        return original_get_or_raise(dialect)
+
+    with patch.object(Dialect, "get_or_raise", side_effect=recording_get_or_raise):
+        with pytest.raises(SQLBuilderError, match="Invalid table reference"):
+            parse_table_expression("@table_var")
+    assert None not in seen_dialects
+
+    pg_reader = parsing_utils._table_reader("postgres")
+    assert parsing_utils._table_reader("postgresql") is pg_reader
+    assert parsing_utils._table_reader("unknown_nonexistent_dialect_xyz") is parsing_utils._BASE_SQLGLOT_DIALECT

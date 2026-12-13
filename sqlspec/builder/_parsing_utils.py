@@ -8,6 +8,7 @@ import importlib
 import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final
 
 import sqlglot
@@ -29,6 +30,7 @@ from sqlspec.core._ordering import (
     parse_order_modifier,
     parse_order_tuple_modifiers,
 )
+from sqlspec.core.compiler import _get_cached_dialect
 from sqlspec.core.parameters._types import ParameterStyle
 from sqlspec.core.parameters._validator import ParameterValidator
 from sqlspec.core.query_modifiers import is_valid_parameter_name, parse_column_for_condition
@@ -130,6 +132,8 @@ _BARE_KEYWORDS: Final[frozenset[str]] = frozenset({
     "utc_timestamp",
     "where",
 })
+_BASE_SQLGLOT_DIALECT: Final[Dialect] = Dialect()
+_EXPRESSION_TEMPLATE_CACHE_SIZE: Final[int] = 512
 _PARAMETER_VALIDATOR = ParameterValidator()
 _NON_IDENTIFIER_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\W+")
 _SQLSPEC_DIALECT_MODULES: Final[dict[str, str]] = {
@@ -264,27 +268,7 @@ def parse_column_expression(
         if _is_simple_identifier(column_input):
             return _simple_column_expression(column_input)
         resolved_dialect = _normalize_dialect(dialect if dialect is not None else getattr(builder, "dialect", None))
-        if contains_statement_terminator(column_input, dialect=resolved_dialect):
-            msg = f"Invalid column expression: {column_input!r}"
-            raise SQLBuilderError(msg)
-        try:
-            parsed: exp.Expr | None = exp.maybe_parse(column_input, dialect=resolved_dialect)
-        except SqlglotError as exc:
-            msg = f"Invalid column expression: {column_input!r}"
-            raise with_cause(SQLBuilderError(msg), exc) from exc
-        if parsed is None:
-            msg = f"Invalid column expression: {column_input!r}"
-            raise SQLBuilderError(msg)
-        if isinstance(parsed, exp.Alias):
-            if not allow_alias or not parsed.alias or not isinstance(parsed.this, exp.Expr):
-                msg = f"Invalid column expression: {column_input!r}"
-                raise SQLBuilderError(msg)
-            _validate_scalar_ast_nodes(parsed.this, raw=column_input, allow_raw_hint=allow_alias)
-            return parsed
-        _validate_scalar_ast_nodes(parsed, raw=column_input, allow_raw_hint=allow_alias)
-        if isinstance(parsed, exp.Binary):
-            return exp.Paren(this=parsed)
-        return parsed
+        return _parse_column_expression_cached(column_input, resolved_dialect, allow_alias).copy()
 
     from sqlspec.builder._base import QueryBuilder
 
@@ -511,53 +495,10 @@ def parse_condition_expression(condition_input: str | exp.Expr | tuple[str, Any]
         condition_input = str(condition_input)
 
     resolved_dialect = _normalize_dialect(getattr(builder, "dialect", None))
-    if (
-        not condition_input
-        or not condition_input.strip()
-        or "\x00" in condition_input
-        or contains_statement_terminator(condition_input, dialect=resolved_dialect)
-    ):
+    if not condition_input or not condition_input.strip() or "\x00" in condition_input:
         msg = f"Invalid condition expression: {condition_input!r}"
         raise SQLBuilderError(msg)
-
-    param_info = (
-        _PARAMETER_VALIDATOR.extract_parameters(condition_input, dialect=resolved_dialect)
-        if resolved_dialect is not None
-        else _PARAMETER_VALIDATOR.extract_parameters(condition_input)
-    )
-
-    if param_info:
-        converted_condition = condition_input
-        for param in param_info[::-1]:
-            if param.style in {
-                ParameterStyle.NUMERIC,
-                ParameterStyle.POSITIONAL_PYFORMAT,
-                ParameterStyle.POSITIONAL_COLON,
-                ParameterStyle.QMARK,
-            }:
-                placeholder = f":param_{param.ordinal}"
-                converted_condition = (
-                    converted_condition[: param.position]
-                    + placeholder
-                    + converted_condition[param.position + len(param.placeholder_text) :]
-                )
-        condition_input = converted_condition
-
-    try:
-        parsed: exp.Expr | None = exp.maybe_parse(condition_input, dialect=resolved_dialect)
-        if parsed is None:
-            parsed = exp.condition(condition_input, dialect=resolved_dialect, copy=False)
-    except SqlglotError as exc:
-        msg = f"Invalid condition expression: {condition_input!r}"
-        raise with_cause(SQLBuilderError(msg), exc) from exc
-
-    if (
-        isinstance(parsed, (*_FORBIDDEN_STATEMENT_NODES, exp.Select, exp.SetOperation))
-        or parsed.find(*_FORBIDDEN_STATEMENT_NODES) is not None
-    ):
-        msg = f"Invalid condition expression: {condition_input!r}"
-        raise SQLBuilderError(msg)
-    return parsed
+    return _parse_condition_expression_cached(condition_input, resolved_dialect).copy()
 
 
 def extract_sql_object_expression(
@@ -718,6 +659,78 @@ def sql_named_parameters(sql_obj: Any) -> "Mapping[str, Any]":
     return parameters or {}
 
 
+@lru_cache(maxsize=_EXPRESSION_TEMPLATE_CACHE_SIZE)
+def _parse_column_expression_cached(column_input: str, resolved_dialect: str | None, allow_alias: bool) -> exp.Expr:
+    if contains_statement_terminator(column_input, dialect=resolved_dialect):
+        msg = f"Invalid column expression: {column_input!r}"
+        raise SQLBuilderError(msg)
+    try:
+        parsed: exp.Expr | None = exp.maybe_parse(column_input, dialect=resolved_dialect)
+    except SqlglotError as exc:
+        msg = f"Invalid column expression: {column_input!r}"
+        raise with_cause(SQLBuilderError(msg), exc) from exc
+    if parsed is None:
+        msg = f"Invalid column expression: {column_input!r}"
+        raise SQLBuilderError(msg)
+    if isinstance(parsed, exp.Alias):
+        if not allow_alias or not parsed.alias or not isinstance(parsed.this, exp.Expr):
+            msg = f"Invalid column expression: {column_input!r}"
+            raise SQLBuilderError(msg)
+        _validate_scalar_ast_nodes(parsed.this, raw=column_input, allow_raw_hint=allow_alias)
+        return parsed
+    _validate_scalar_ast_nodes(parsed, raw=column_input, allow_raw_hint=allow_alias)
+    if isinstance(parsed, exp.Binary):
+        return exp.Paren(this=parsed)
+    return parsed
+
+
+@lru_cache(maxsize=_EXPRESSION_TEMPLATE_CACHE_SIZE)
+def _parse_condition_expression_cached(condition_input: str, resolved_dialect: str | None) -> exp.Expr:
+    if contains_statement_terminator(condition_input, dialect=resolved_dialect):
+        msg = f"Invalid condition expression: {condition_input!r}"
+        raise SQLBuilderError(msg)
+
+    param_info = (
+        _PARAMETER_VALIDATOR.extract_parameters(condition_input, dialect=resolved_dialect)
+        if resolved_dialect is not None
+        else _PARAMETER_VALIDATOR.extract_parameters(condition_input)
+    )
+
+    parsed_input = condition_input
+    if param_info:
+        converted_condition = condition_input
+        for param in param_info[::-1]:
+            if param.style in {
+                ParameterStyle.NUMERIC,
+                ParameterStyle.POSITIONAL_PYFORMAT,
+                ParameterStyle.POSITIONAL_COLON,
+                ParameterStyle.QMARK,
+            }:
+                placeholder = f":param_{param.ordinal}"
+                converted_condition = (
+                    converted_condition[: param.position]
+                    + placeholder
+                    + converted_condition[param.position + len(param.placeholder_text) :]
+                )
+        parsed_input = converted_condition
+
+    try:
+        parsed: exp.Expr | None = exp.maybe_parse(parsed_input, dialect=resolved_dialect)
+        if parsed is None:
+            parsed = exp.condition(parsed_input, dialect=resolved_dialect, copy=False)
+    except SqlglotError as exc:
+        msg = f"Invalid condition expression: {parsed_input!r}"
+        raise with_cause(SQLBuilderError(msg), exc) from exc
+
+    if (
+        isinstance(parsed, (*_FORBIDDEN_STATEMENT_NODES, exp.Select, exp.SetOperation))
+        or parsed.find(*_FORBIDDEN_STATEMENT_NODES) is not None
+    ):
+        msg = f"Invalid condition expression: {parsed_input!r}"
+        raise SQLBuilderError(msg)
+    return parsed
+
+
 def _scalar_subquery(query: exp.Expr) -> exp.Expr:
     """Wrap a query as a scalar operand.
 
@@ -756,6 +769,14 @@ def _parse_table_reference(
         SQLBuilderError: If the text is anything other than a table name and optional alias, or
             if an alias appears both in the text and as ``explicit_alias``.
     """
+    if table_input.isascii() and table_input.isidentifier():
+        lowered = table_input.lower()
+        if lowered not in _BARE_KEYWORDS and lowered != _ALIAS_KEYWORD:
+            fast_table = exp.Table(this=exp.Identifier(this=table_input, quoted=False))
+            if explicit_alias:
+                fast_table.set("alias", exp.TableAlias(this=_parse_alias_identifier(explicit_alias)))
+            return fast_table
+
     if "(" in table_input and any(
         token.token_type == TokenType.L_PAREN
         for token in _read_table_tokens(table_input, dialect, _table_reference_error(table_input))
@@ -769,7 +790,11 @@ def _parse_table_reference(
     stripped = table_input.strip(_TABLE_TEXT_SEPARATOR_CHARACTERS)
     inline_alias: str | None = None
     table: exp.Table | None
-    variable = _TSQL_VARIABLE_RE.fullmatch(stripped) if _reads_as_tsql(dialect) else None
+    variable = (
+        _TSQL_VARIABLE_RE.fullmatch(stripped)
+        if stripped.startswith("@") and dialect is not None and _reads_as_tsql(dialect)
+        else None
+    )
     is_simple = _SIMPLE_IDENTIFIER_RE.fullmatch(stripped) is not None and _is_simple_identifier(stripped)
     if is_simple and stripped.lower() != _ALIAS_KEYWORD:
         table = _table_from_identifiers([exp.Identifier(this=part, quoted=False) for part in stripped.split(".")])
@@ -806,11 +831,21 @@ def _table_reference_error(table_input: str) -> str:
 
 def _table_reader(dialect: "DialectType | None") -> Dialect:
     """Resolve the dialect that reads table text, using the base dialect for unknown names."""
-    resolved: DialectType | None = _normalize_dialect(dialect) if isinstance(dialect, str) else dialect
+    if dialect is None:
+        return _BASE_SQLGLOT_DIALECT
+    if isinstance(dialect, Dialect):
+        return dialect
+    if isinstance(dialect, str):
+        resolved = _normalize_dialect(dialect)
+        try:
+            cached = _get_cached_dialect(resolved)
+        except ValueError:
+            return _BASE_SQLGLOT_DIALECT
+        return cached if cached is not None else _BASE_SQLGLOT_DIALECT
     try:
-        return Dialect.get_or_raise(resolved)
+        return Dialect.get_or_raise(dialect)
     except ValueError:
-        return Dialect.get_or_raise(None)
+        return _BASE_SQLGLOT_DIALECT
 
 
 def _read_table_tokens(text: str, dialect: "DialectType | None", error: str) -> "list[Token]":

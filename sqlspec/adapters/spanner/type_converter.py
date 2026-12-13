@@ -22,13 +22,12 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
-from sqlspec._typing import msgspec_to_builtins
 from sqlspec.adapters.spanner._typing import SpannerInterval as Interval
 from sqlspec.adapters.spanner._typing import SpannerJsonObject as JsonObject
 from sqlspec.adapters.spanner._typing import spanner_param_types as param_types
 from sqlspec.core.parameters._types import TypedParameter
 from sqlspec.utils.module_loader import import_optional_attr
-from sqlspec.utils.serializers._json import MsgspecSerializer, from_json, get_default_serializer, to_json
+from sqlspec.utils.serializers._json import from_json, normalize_json_builtins, to_json
 from sqlspec.utils.type_converters import should_json_encode_sequence
 from sqlspec.utils.uuids import uuid_from_bytes
 
@@ -70,18 +69,6 @@ _NULL_PARAM_TYPE_NAMES: "dict[type[Any], str]" = {
 
 UUID_BYTE_LENGTH: int = 16
 _PARAM_TYPES: "SpannerParamTypesProtocol" = cast("SpannerParamTypesProtocol", param_types)
-
-
-def _normalize_json_value(value: Any, json_serializer: "Callable[[Any], str]") -> Any:
-    if msgspec_to_builtins is not None and json_serializer is to_json:
-        serializer = get_default_serializer()
-        if isinstance(serializer, MsgspecSerializer):
-            try:
-                return msgspec_to_builtins(value, str_keys=True, enc_hook=serializer._enc_hook)
-            except (TypeError, ValueError) as exc:
-                if "unsupported json value" in str(exc).lower():
-                    raise
-    return from_json(json_serializer(value))
 
 
 def bytes_to_spanner(value: "bytes | None") -> "bytes | None":
@@ -171,10 +158,7 @@ def spanner_json(value: Any, json_serializer: "Callable[[Any], str] | None" = No
     json_type = cast("type[Any]", JsonObject)
     if isinstance(value, json_type):
         return value
-    if json_serializer is not None:
-        normalized = _normalize_json_value(value, json_serializer)
-        return json_type(normalized)
-    return json_type(value)
+    return json_type(_normalize_json_value(value, json_serializer))
 
 
 def coerce_params_for_spanner(
@@ -317,6 +301,12 @@ def infer_spanner_param_types(params: "dict[str, Any] | None") -> "dict[str, Any
             if seq_type is not None:
                 types[key] = seq_type
     return types
+
+
+def _normalize_json_value(value: Any, json_serializer: "Callable[[Any], str] | None" = None) -> Any:
+    if json_serializer is None or json_serializer is to_json:
+        return normalize_json_builtins(value)
+    return from_json(json_serializer(value))
 
 
 def _coerce_sequence_elements(

@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from unittest.mock import patch
 
+import attrs
+import msgspec
+import pydantic
 import pytest
 
 import sqlspec.core as core_module
@@ -809,6 +812,26 @@ def test_sql_result_to_polars_empty_data() -> None:
     assert len(df) == 0
 
 
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_duplicate_tuple_columns_match_materialized_rows(backend: str) -> None:
+    pytest.importorskip(backend)
+    result = SQLResult(
+        statement=SQL("SELECT 1 AS id, 2 AS id"),
+        data=[(1, 2)],
+        rows_affected=1,
+        column_names=["id", "id"],
+        row_format="tuple",
+    )
+    for _ in range(2):
+        if backend == "pandas":
+            frame = result.to_pandas()
+            assert list(frame.columns) == ["id"]
+            rows = frame.to_dict("records")
+        else:
+            rows = result.to_polars().to_dicts()
+        assert rows == result.get_data() == [{"id": 2}]
+
+
 def test_sql_result_to_polars_with_null_values() -> None:
     """Test to_polars() correctly handles NULL values."""
     pytest.importorskip("polars")
@@ -1422,3 +1445,413 @@ def test_sql_result_tuple_direct_hydration_edge_cases() -> None:
     )
     with pytest.raises(msgspec.ValidationError):
         bool_for_int.all(schema_type=_StrictItem)
+
+
+@pytest.mark.skipif(_RESULT_BASE_COMPILED, reason="mypyc native classes do not expose __slots__")
+def test_statement_result_slots_and_dead_sentinel_removed() -> None:
+    """StatementResult moves lazy slots to CachedSelectResult and deletes _DEFAULT_DML_METADATA."""
+    lazy_slots = ("_lazy_cached_state", "_lazy_compiled_sql", "_lazy_config", "_lazy_params", "_lazy_sql")
+    for slot in lazy_slots:
+        assert slot not in result_base.StatementResult.__slots__
+        assert slot in result_base.CachedSelectResult.__slots__
+    assert "_metadata" in result_base.StatementResult.__slots__
+    assert "metadata" not in result_base.StatementResult.__slots__
+    assert not hasattr(result_base, "_DEFAULT_DML_METADATA")
+
+
+@pytest.mark.parametrize(
+    ("row_format", "bad_rows", "expected_message"),
+    [
+        ("dict", [(1, "Alice")], "row_format='dict' requires dict rows"),
+        ("tuple", [{"id": 1, "name": "Alice"}], "row_format='tuple' requires tuple rows"),
+        ("record", [(1, "Alice")], "row_format='record' requires dict-like rows"),
+        ("record", [type("_NonCallableKeys", (), {"keys": 123})()], "row_format='record' requires dict-like rows"),
+    ],
+    ids=["dict-given-tuple", "tuple-given-dict", "record-missing-keys", "record-noncallable-keys"],
+)
+def test_sql_result_row_format_fidelity_raises_assertion_error(
+    row_format: result_base.RowFormat, bad_rows: list[Any], expected_message: str
+) -> None:
+    """_assert_row_format_fidelity raises explicit AssertionError for mismatched row shapes."""
+    result = SQLResult(
+        statement=SQL("SELECT id, name FROM users"),
+        data=bad_rows,
+        rows_affected=len(bad_rows),
+        column_names=["id", "name"],
+        row_format=row_format,
+    )
+    with pytest.raises(AssertionError, match=expected_message):
+        result._assert_row_format_fidelity(bad_rows)
+    with pytest.raises(AssertionError, match=expected_message):
+        result.all()
+
+
+@pytest.mark.parametrize("kind", ["sql_result", "dml_result", "cached_select_result"])
+def test_result_metadata_lazy_init_setter_get_and_set(kind: str) -> None:
+    """metadata allocates lazily, supports setter reassignment, zero-alloc get_metadata, and set_metadata."""
+    from sqlspec.core import ProcessedState, StatementConfig
+
+    def _make_result() -> result_base.StatementResult:
+        if kind == "sql_result":
+            return SQLResult(statement=SQL("SELECT 1"), data=[{"a": 1}], rows_affected=1)
+        if kind == "dml_result":
+            return result_base.DMLResult("INSERT", rows_affected=1)
+        state = ProcessedState(compiled_sql="SELECT 1 AS a", execution_parameters=[], operation_type="SELECT")
+        return SQLResult.create_cached_select(
+            sql="SELECT 1 AS a",
+            config=StatementConfig(),
+            cached_state=state,
+            compiled_sql="SELECT 1 AS a",
+            params=(),
+            data=[(1,)],
+            column_names=["a"],
+            rows_affected=1,
+            row_format="tuple",
+        )
+
+    res = _make_result()
+    assert res._metadata is None
+    assert res.get_metadata("missing") is None
+    assert res.get_metadata("missing", "fallback") == "fallback"
+    assert res._metadata is None
+
+    res.set_metadata("driver", "sqlite")
+    assert res._metadata == {"driver": "sqlite"}
+    assert res.get_metadata("driver") == "sqlite"
+    res.set_metadata("count", 3)
+    assert res.metadata == {"driver": "sqlite", "count": 3}
+
+    res.metadata = {"source": "driver"}
+    assert res._metadata == {"source": "driver"}
+    assert res.get_metadata("source") == "driver"
+
+    res.metadata = None
+    assert res._metadata is None
+    assert res.get_metadata("source", "missing") == "missing"
+    assert res._metadata is None
+
+    lazy_dict = res.metadata
+    assert lazy_dict == {}
+    assert res._metadata is lazy_dict
+    assert res.metadata is lazy_dict
+
+
+def test_cached_select_result_statement_lazy_materialization_and_setter() -> None:
+    """CachedSelectResult materializes statement lazily, caches it, and supports statement reassignment."""
+    from sqlspec.core import ProcessedState, StatementConfig
+
+    state = ProcessedState(compiled_sql="SELECT ? AS val", execution_parameters=[42], operation_type="SELECT")
+    cached = SQLResult.create_cached_select(
+        sql="SELECT ? AS val",
+        config=StatementConfig(),
+        cached_state=state,
+        compiled_sql="SELECT ? AS val",
+        params=(42,),
+        data=[(42,)],
+        column_names=["val"],
+        rows_affected=1,
+        row_format="tuple",
+    )
+    assert cached._statement is None
+
+    materialized = cached.statement
+    assert isinstance(materialized, SQL)
+    assert materialized.raw_sql == "SELECT ? AS val"
+    assert cached._statement is materialized
+    assert cached.statement is materialized
+
+    replacement = SQL("SELECT 99 AS val")
+    cached.statement = replacement
+    assert cached._statement is replacement
+    assert cached.statement is replacement
+
+    fresh = SQLResult.create_cached_select(
+        sql="SELECT ? AS val",
+        config=StatementConfig(),
+        cached_state=state,
+        compiled_sql="SELECT ? AS val",
+        params=(42,),
+        data=[(42,)],
+        column_names=["val"],
+        rows_affected=1,
+        row_format="tuple",
+    )
+    fresh.statement = replacement
+    assert fresh.statement is replacement
+
+
+@pytest.mark.parametrize(
+    ("tuple_rows", "dict_rows"),
+    [
+        (
+            [(1, "Alice", 30), (2, "Bob", 25), (3, "Charlie", 35)],
+            [
+                {"id": 1, "name": "Alice", "age": 30},
+                {"id": 2, "name": "Bob", "age": 25},
+                {"id": 3, "name": "Charlie", "age": 35},
+            ],
+        ),
+        (
+            [(1, "Alice", None), (2, None, 25)],
+            [{"id": 1, "name": "Alice", "age": None}, {"id": 2, "name": None, "age": 25}],
+        ),
+    ],
+    ids=["dense", "with-nulls"],
+)
+def test_sql_result_tuple_row_exports_skip_dict_materialization(
+    tuple_rows: list[tuple[Any, ...]], dict_rows: list[dict[str, Any]]
+) -> None:
+    """Tuple-row to_arrow, to_pandas, and to_polars avoid dict materialization and match dict-row exports."""
+    stmt = SQL("SELECT id, name, age FROM users")
+    columns = ["id", "name", "age"]
+
+    dict_result = SQLResult(statement=stmt, data=dict_rows, rows_affected=len(dict_rows), column_names=columns)
+
+    if PYARROW_INSTALLED:
+        arrow_tuple_res = SQLResult(
+            statement=stmt, data=tuple_rows, rows_affected=len(tuple_rows), column_names=columns, row_format="tuple"
+        )
+        tuple_table = arrow_tuple_res.to_arrow()
+        dict_table = dict_result.to_arrow()
+        assert arrow_tuple_res._materialized_dicts is None
+        assert tuple_table.column_names == dict_table.column_names
+        assert tuple_table.to_pylist() == dict_table.to_pylist()
+
+    pandas = pytest.importorskip("pandas")
+    pd_tuple_res = SQLResult(
+        statement=stmt, data=tuple_rows, rows_affected=len(tuple_rows), column_names=columns, row_format="tuple"
+    )
+    tuple_pdf = pd_tuple_res.to_pandas()
+    dict_pdf = dict_result.to_pandas()
+    assert pd_tuple_res._materialized_dicts is None
+    assert isinstance(tuple_pdf, pandas.DataFrame)
+    assert list(tuple_pdf.columns) == list(dict_pdf.columns)
+    assert tuple_pdf.equals(dict_pdf)
+
+    polars = pytest.importorskip("polars")
+    pl_tuple_res = SQLResult(
+        statement=stmt, data=tuple_rows, rows_affected=len(tuple_rows), column_names=columns, row_format="tuple"
+    )
+    tuple_pldf = pl_tuple_res.to_polars()
+    dict_pldf = dict_result.to_polars()
+    assert pl_tuple_res._materialized_dicts is None
+    assert isinstance(tuple_pldf, polars.DataFrame)
+    assert tuple_pldf.columns == dict_pldf.columns
+    assert tuple_pldf.equals(dict_pldf)
+
+
+def test_sql_result_tuple_row_empty_exports_skip_dict_materialization() -> None:
+    """Empty tuple-row exports skip dict materialization and match empty dict-row exports."""
+    stmt = SQL("SELECT id, name FROM users WHERE 1=0")
+    columns = ["id", "name"]
+
+    if PYARROW_INSTALLED:
+        res_arrow = SQLResult(statement=stmt, data=[], rows_affected=0, column_names=columns, row_format="tuple")
+        table = res_arrow.to_arrow()
+        assert res_arrow._materialized_dicts is None
+        assert table.num_rows == 0
+        assert table.column_names == []
+
+    pandas = pytest.importorskip("pandas")
+    res_pd = SQLResult(statement=stmt, data=[], rows_affected=0, column_names=columns, row_format="tuple")
+    df_pd = res_pd.to_pandas()
+    assert res_pd._materialized_dicts is None
+    assert isinstance(df_pd, pandas.DataFrame)
+    assert df_pd.equals(pandas.DataFrame([]))
+
+    polars = pytest.importorskip("polars")
+    res_pl = SQLResult(statement=stmt, data=[], rows_affected=0, column_names=columns, row_format="tuple")
+    df_pl = res_pl.to_polars()
+    assert res_pl._materialized_dicts is None
+    assert isinstance(df_pl, polars.DataFrame)
+    assert len(df_pl) == 0
+    assert df_pl.columns == []
+
+
+def test_sql_result_tuple_exports_check_row_format_fidelity() -> None:
+    """Tuple-row export fast paths enforce row_format='tuple' fidelity checks."""
+    stmt = SQL("SELECT id FROM users")
+    bad_rows: list[Any] = [{"id": 1}]
+
+    if PYARROW_INSTALLED:
+        res_arrow = SQLResult(statement=stmt, data=bad_rows, rows_affected=1, column_names=["id"], row_format="tuple")
+        with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+            res_arrow.to_arrow()
+
+    pytest.importorskip("pandas")
+    res_pd = SQLResult(statement=stmt, data=bad_rows, rows_affected=1, column_names=["id"], row_format="tuple")
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        res_pd.to_pandas()
+
+    pytest.importorskip("polars")
+    res_pl = SQLResult(statement=stmt, data=bad_rows, rows_affected=1, column_names=["id"], row_format="tuple")
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        res_pl.to_polars()
+
+
+class _UnifiedMsgspecUser(msgspec.Struct):
+    id: int
+    name: str
+    active: bool = True
+
+
+class _UnifiedPydanticUser(pydantic.BaseModel):
+    id: int
+    name: str
+    active: bool = True
+
+
+@dataclass
+class _UnifiedDataclassUser:
+    id: int
+    name: str
+    active: bool = True
+
+
+@attrs.define
+class _UnifiedAttrsUser:
+    id: int
+    name: str
+    active: bool = True
+
+
+class _TypedDictUser(TypedDict):
+    id: int
+    name: str
+    active: bool
+
+
+class _ValidatedPydanticUser(pydantic.BaseModel):
+    id: int
+    name: str
+    active: bool = True
+
+    @pydantic.field_validator("id")
+    @classmethod
+    def _must_be_positive(cls, value: int) -> int:
+        if value <= 0:
+            msg = "id must be positive"
+            raise ValueError(msg)
+        return value
+
+
+@dataclass(kw_only=True)
+class _KwOnlyDataclassUser:
+    id: int
+    name: str
+    active: bool = True
+
+
+def _coerce_upper(value: str) -> str:
+    return value.upper()
+
+
+@attrs.define
+class _ConvertedAttrsUser:
+    id: int
+    name: str = attrs.field(converter=_coerce_upper)
+    active: bool = True
+
+
+class _StrictMsgspecUser(msgspec.Struct, forbid_unknown_fields=True):
+    id: int
+    name: str
+
+
+_UNIFIED_SCHEMA_MAP: dict[str, type[Any]] = {
+    "msgspec": _UnifiedMsgspecUser,
+    "pydantic": _UnifiedPydanticUser,
+    "dataclass": _UnifiedDataclassUser,
+    "attrs": _UnifiedAttrsUser,
+}
+
+
+@pytest.mark.parametrize("library", ["msgspec", "pydantic", "dataclass", "attrs"])
+def test_sql_result_tuple_direct_hydration_multi_library(library: str) -> None:
+    """Unified tuple hydration bypasses dict materialization across all four schema libraries."""
+    schema_type = _UNIFIED_SCHEMA_MAP[library]
+    stmt = SQL("SELECT id, name, active FROM users")
+    tuples = [(1, "Alice", True), (2, "Bob", False)]
+    all_res = SQLResult(
+        statement=stmt, data=tuples, rows_affected=2, column_names=["id", "name", "active"], row_format="tuple"
+    )
+    users = all_res.all(schema_type=schema_type)
+    assert users == [schema_type(id=1, name="Alice", active=True), schema_type(id=2, name="Bob", active=False)]
+    assert all_res._materialized_dicts is None
+    assert all_res.get_data(schema_type=schema_type) is users
+    assert all_res.get_first(schema_type=schema_type) == schema_type(id=1, name="Alice", active=True)
+    assert all_res._materialized_dicts is None
+
+    single_res = SQLResult(
+        statement=stmt,
+        data=[(1, "Alice", True)],
+        rows_affected=1,
+        column_names=["id", "name", "active"],
+        row_format="tuple",
+    )
+    first_one = single_res.one(schema_type=schema_type)
+    assert first_one == schema_type(id=1, name="Alice", active=True)
+    assert single_res.one_or_none(schema_type=schema_type) is first_one
+    assert single_res._materialized_dicts is None
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "row", "column_names", "expected", "error_type"),
+    [
+        (
+            _TypedDictUser,
+            (1, "Alice", True),
+            ["id", "name", "active"],
+            {"id": 1, "name": "Alice", "active": True},
+            None,
+        ),
+        (
+            _ValidatedPydanticUser,
+            (1, "Alice", True),
+            ["id", "name", "active"],
+            _ValidatedPydanticUser(id=1, name="Alice", active=True),
+            None,
+        ),
+        (_ValidatedPydanticUser, (0, "Bad", True), ["id", "name", "active"], None, pydantic.ValidationError),
+        (
+            _KwOnlyDataclassUser,
+            (1, "Alice", True),
+            ["id", "name", "active"],
+            _KwOnlyDataclassUser(id=1, name="Alice", active=True),
+            None,
+        ),
+        (
+            _ConvertedAttrsUser,
+            (1, "alice", True),
+            ["id", "name", "active"],
+            _ConvertedAttrsUser(id=1, name="alice", active=True),
+            None,
+        ),
+        (_StrictMsgspecUser, (1, "Alice", 99), ["id", "name", "extra"], None, msgspec.ValidationError),
+    ],
+    ids=[
+        "typed-dict-valid",
+        "pydantic-validator-valid",
+        "pydantic-validator-invalid",
+        "kwonly-dataclass-valid",
+        "attrs-converter-valid",
+        "msgspec-extra-col-invalid",
+    ],
+)
+def test_sql_result_tuple_hydration_ineligible_fallbacks(
+    schema_type: type[Any],
+    row: tuple[Any, ...],
+    column_names: list[str],
+    expected: Any,
+    error_type: type[Exception] | None,
+) -> None:
+    """Ineligible schemas fall back cleanly to to_schema conversion and native validation errors."""
+    res = SQLResult(
+        statement=SQL("SELECT * FROM users"), data=[row], rows_affected=1, column_names=column_names, row_format="tuple"
+    )
+    if error_type is not None:
+        with pytest.raises(error_type):
+            res.all(schema_type=schema_type)
+        return
+    assert res.one(schema_type=schema_type) == expected
+    assert res.all(schema_type=schema_type) == [expected]

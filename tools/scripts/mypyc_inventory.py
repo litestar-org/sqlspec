@@ -369,6 +369,14 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "keep_interpreted",
         "reason": "Imports Google ADK models at module import time and keeps Pydantic model reconstruction interpreted.",
     },
+    "sqlspec/extensions/_web_common.py": {
+        "classification": "compile_now",
+        "reason": "Framework-free extension state, status-code, lazy-begin, and tenant helpers shared across all web frameworks.",
+    },
+    "sqlspec/extensions/_filter_providers.py": {
+        "classification": "compile_now",
+        "reason": "Shared compiled filter provider factory helpers for FastAPI and Litestar.",
+    },
     "sqlspec/extensions/starlette/_state.py": {
         "classification": "compile_now",
         "reason": "Unquoted Starlette extension state dataclass compiles without framework imports.",
@@ -694,9 +702,37 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Typed environment parsing utility is pure runtime logic and feeds compiled async bridge configuration.",
     },
-    "sqlspec/utils/schema.py": {
+    "sqlspec/utils/_pgcopy_binary.py": {
         "classification": "compile_now",
-        "reason": "Core schema conversion path is already compiled and actively optimized.",
+        "reason": "Pure stdlib PostgreSQL COPY binary frame encoder compiled on the bulk-copy hot path.",
+    },
+    "sqlspec/utils/schema/_attrs.py": {
+        "classification": "compile_now",
+        "reason": "Attrs schema coercion and conversion helpers compiled on the schema transformation path.",
+    },
+    "sqlspec/utils/schema/_coercers.py": {
+        "classification": "compile_now",
+        "reason": "Scalar coercers and dict key transformation helpers are compiled on the hot schema conversion path.",
+    },
+    "sqlspec/utils/schema/_dataclass.py": {
+        "classification": "compile_now",
+        "reason": "Dataclass schema coercion and conversion helpers compiled on the schema transformation path.",
+    },
+    "sqlspec/utils/schema/_hydration.py": {
+        "classification": "compile_now",
+        "reason": "Unified multi-library tuple hydrator compiled on the row-to-model hot path.",
+    },
+    "sqlspec/utils/schema/_msgspec.py": {
+        "classification": "compile_now",
+        "reason": "Msgspec Struct schema coercion and conversion helpers compiled on the schema transformation path.",
+    },
+    "sqlspec/utils/schema/_numpy.py": {
+        "classification": "compile_now",
+        "reason": "NumPy array conversion helpers compiled with deferred optional numpy import.",
+    },
+    "sqlspec/utils/schema/_pydantic.py": {
+        "classification": "compile_now",
+        "reason": "Pydantic model schema coercion and conversion helpers compiled on the schema transformation path.",
     },
     "sqlspec/utils/type_converters.py": {
         "classification": "compile_now",

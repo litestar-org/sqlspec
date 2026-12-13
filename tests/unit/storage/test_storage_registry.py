@@ -1263,3 +1263,125 @@ def test_instance_alias_does_not_match_partial_path_segment(tmp_path: Path, monk
     assert not_alias is not store
     assert isinstance(not_alias, LocalStore)
     assert not_alias.base_path.name == "db_backup"
+
+
+@pytest.mark.parametrize("alias_kind", ["config", "instance"])
+def test_fast_alias_cache_repeated_hits_and_reregistration(tmp_path: Path, alias_kind: str) -> None:
+    """Unified _fast_alias_cache serves repeated alias lookups and updates cleanly on re-registration."""
+    registry = StorageRegistry()
+    root_a = tmp_path / "a"
+    root_b = tmp_path / "b"
+
+    if alias_kind == "config":
+        registry.register_alias("hot", f"file://{root_a}", backend="local")
+        first = registry.get("hot")
+        assert registry._fast_alias_cache.get("hot") is first
+        assert registry.get("hot") is first
+
+        registry.register_alias("hot", f"file://{root_b}", backend="local")
+        assert "hot" not in registry._fast_alias_cache
+        second = registry.get("hot")
+        assert second is not first
+        assert registry._fast_alias_cache.get("hot") is second
+        assert str(second.base_path) == str(root_b.resolve())
+    else:
+        inst_a = cast("ObjectStoreProtocol", _CustomStoreStub("custom://a"))
+        inst_b = cast("ObjectStoreProtocol", _CustomStoreStub("custom://b"))
+        registry.register_alias("hot", backend=inst_a)
+        assert registry._fast_alias_cache.get("hot") is inst_a
+        assert registry.get("hot") is inst_a
+        assert registry.get("hot") is inst_a
+
+        registry.register_alias("hot", backend=inst_b)
+        assert registry._fast_alias_cache.get("hot") is inst_b
+        assert registry.get("hot") is inst_b
+
+
+@pytest.mark.parametrize("clear_mode", ["clear_cache_all", "clear_cache_targeted", "clear_instances"])
+def test_fast_alias_cache_evicts_config_aliases_and_retains_instance_aliases(tmp_path: Path, clear_mode: str) -> None:
+    """clear_cache and clear_instances evict config aliases from _fast_alias_cache while keeping _alias_instances."""
+    registry = StorageRegistry()
+    inst = cast("ObjectStoreProtocol", _CustomStoreStub("custom://inst"))
+    registry.register_alias("cfg", f"file://{tmp_path / 'cfg'}", backend="local")
+    registry.register_alias("cfg_other", f"file://{tmp_path / 'cfg_other'}", backend="local")
+    registry.register_alias("inst", backend=inst)
+
+    cfg_before = registry.get("cfg")
+    cfg_other_before = registry.get("cfg_other")
+    assert registry._fast_alias_cache["cfg"] is cfg_before
+    assert registry._fast_alias_cache["cfg_other"] is cfg_other_before
+    assert registry._fast_alias_cache["inst"] is inst
+
+    if clear_mode == "clear_cache_all":
+        registry.clear_cache()
+        assert "cfg" not in registry._fast_alias_cache
+        assert "cfg_other" not in registry._fast_alias_cache
+        assert registry._fast_alias_cache["inst"] is inst
+        assert registry.get("inst") is inst
+        assert registry.get("cfg") is not cfg_before
+        assert registry.get("cfg_other") is not cfg_other_before
+    elif clear_mode == "clear_cache_targeted":
+        registry.clear_cache("cfg")
+        registry.clear_cache("inst")
+        assert "cfg" not in registry._fast_alias_cache
+        assert registry._fast_alias_cache["cfg_other"] is cfg_other_before
+        assert registry._fast_alias_cache["inst"] is inst
+        assert registry.get("inst") is inst
+        assert registry.get("cfg_other") is cfg_other_before
+        assert registry.get("cfg") is not cfg_before
+    else:
+        registry.clear_instances()
+        assert "cfg" not in registry._fast_alias_cache
+        assert "cfg_other" not in registry._fast_alias_cache
+        assert registry._fast_alias_cache["inst"] is inst
+        assert registry.get("inst") is inst
+        assert registry.get("cfg") is not cfg_before
+        assert registry.get("cfg_other") is not cfg_other_before
+
+
+@pytest.mark.parametrize("invalidation", ["unregister_alias", "clear_aliases", "clear"])
+def test_fast_alias_cache_invalidated_on_removal_and_clear(tmp_path: Path, invalidation: str) -> None:
+    """unregister_alias, clear_aliases, and clear evict both config and instance entries from _fast_alias_cache."""
+    registry = StorageRegistry()
+    inst = cast("ObjectStoreProtocol", _CustomStoreStub("custom://inst"))
+    registry.register_alias("cfg", f"file://{tmp_path / 'cfg'}", backend="local")
+    registry.register_alias("inst", backend=inst)
+    _ = registry.get("cfg")
+    _ = registry.get("inst")
+    assert set(registry._fast_alias_cache) == {"cfg", "inst"}
+
+    if invalidation == "unregister_alias":
+        assert registry.unregister_alias("cfg") is True
+        assert registry.unregister_alias("inst") is True
+    elif invalidation == "clear_aliases":
+        registry.clear_aliases()
+    else:
+        registry.clear()
+
+    assert registry._fast_alias_cache == {}
+    with pytest.raises(ImproperConfigurationError, match="Unknown storage alias"):
+        registry.get("cfg")
+    with pytest.raises(ImproperConfigurationError, match="Unknown storage alias"):
+        registry.get("inst")
+
+
+def test_fast_alias_cache_eviction_on_backend_override_invalidation(tmp_path: Path) -> None:
+    """_evict_backend_instances evicts matching config-alias fast-cache entries without touching _alias_instances."""
+    registry = StorageRegistry()
+    inst = cast("ObjectStoreProtocol", _CustomStoreStub("custom://inst"))
+    registry.register_backend("oci", cast("Any", _CustomStoreStub))
+    registry.register_alias("cfg", f"file://{tmp_path}", backend="local")
+    registry.register_alias("inst", backend=inst)
+
+    base_cfg = registry.get("cfg")
+    oci_override = registry.get("cfg", backend="oci")
+    assert registry._fast_alias_cache["cfg"] is base_cfg
+    assert registry._fast_alias_cache["inst"] is inst
+
+    registry.unregister_backend("oci")
+    assert "cfg" not in registry._fast_alias_cache
+    assert registry._fast_alias_cache["inst"] is inst
+    assert registry.get("inst") is inst
+    assert registry.get("cfg") is base_cfg
+    assert registry._fast_alias_cache["cfg"] is base_cfg
+    assert oci_override is not base_cfg

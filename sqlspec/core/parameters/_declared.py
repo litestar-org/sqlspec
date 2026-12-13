@@ -102,12 +102,14 @@ def matches_param_type(type_str: str, value: object) -> bool:
     Unknown type strings are documentation-only and always match. ``None`` is
     handled by the driver as SQL ``NULL`` before this helper is called.
     """
-    resolved = resolve_param_type(type_str)
+    resolved = _TYPE_REGISTRY.get(type_str)
     if resolved is None:
-        return True
-    if isinstance(resolved, tuple):
-        return isinstance(value, resolved)
+        resolved = _TYPE_REGISTRY.get(_normalize_type_key(type_str))
+        if resolved is None:
+            return True
     if isinstance(resolved, type):
+        return isinstance(value, resolved)
+    if isinstance(resolved, tuple):
         return isinstance(value, resolved)
     return resolved(value)
 

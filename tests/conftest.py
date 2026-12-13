@@ -8,6 +8,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from sqlglot.expressions import core as _sqlglot_expression_core
 
 from sqlspec.core.cache import clear_all_caches
 from tests.fixtures.modules import module_is_available as _module_is_available
@@ -50,6 +51,16 @@ def is_compiled() -> bool:
         return False
 
 
+def is_sqlglot_compiled() -> bool:
+    """Detect if the sqlglot expression classes come from the compiled sqlglotc overlay.
+
+    Returns:
+        True when ``sqlglot.expressions.core`` is a compiled extension module.
+    """
+    module_file = getattr(_sqlglot_expression_core, "__file__", None) or ""
+    return bool(module_file and module_file.endswith(COMPILED_EXTENSION_SUFFIXES))
+
+
 def pytest_report_header(config: pytest.Config) -> list[str]:
     """Report driver module origin and compilation status in pytest header."""
     _ = config
@@ -68,6 +79,9 @@ requires_interpreted = pytest.mark.skipif(
 )
 requires_patchable_internals = pytest.mark.skipif(
     is_compiled(), reason="Test patches module internals that mypyc binds at compile time"
+)
+requires_interpreted_sqlglot = pytest.mark.skipif(
+    is_sqlglot_compiled(), reason="Test instantiates an interpreted subclass of a compiled sqlglot expression trait"
 )
 
 

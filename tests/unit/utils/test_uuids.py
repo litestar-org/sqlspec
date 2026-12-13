@@ -636,3 +636,108 @@ def test_uuid5_produces_known_uuid() -> None:
     """
     result = uuid5("python.org", namespace=NAMESPACE_DNS)
     assert str(result) == "886313e1-3b8a-5372-9b90-0c9aee199e5d"
+
+
+@pytest.mark.parametrize("use_accelerated", [True, False], ids=["uuid-utils-available", "stdlib-fallback"])
+def test_uuid_backend_availability_paths(monkeypatch: pytest.MonkeyPatch, use_accelerated: bool) -> None:
+    """UUID helpers route through uuid_utils/uuid_utils.compat when available and fall back to stdlib."""
+    import uuid as _uuid_mod
+
+    import sqlspec.utils.uuids as _uuids
+
+    compat_calls: list[str] = []
+    native_calls: list[str] = []
+    sample_uuid = UUID("12345678-1234-4234-8234-123456789abc")
+
+    class _FakeCompat:
+        @staticmethod
+        def uuid3(ns: UUID, name: str) -> UUID:
+            compat_calls.append(f"uuid3:{name}")
+            return sample_uuid
+
+        @staticmethod
+        def uuid4() -> UUID:
+            compat_calls.append("uuid4")
+            return sample_uuid
+
+        @staticmethod
+        def uuid5(ns: UUID, name: str) -> UUID:
+            compat_calls.append(f"uuid5:{name}")
+            return sample_uuid
+
+        @staticmethod
+        def uuid6() -> UUID:
+            compat_calls.append("uuid6")
+            return sample_uuid
+
+        @staticmethod
+        def uuid7() -> UUID:
+            compat_calls.append("uuid7")
+            return sample_uuid
+
+    class _FakeRustUuid:
+        def __init__(self, value: str) -> None:
+            native_calls.append(value)
+            self.int = sample_uuid.int
+
+    class _FakeNative:
+        UUID = _FakeRustUuid
+
+    monkeypatch.setattr(_uuids, "UUID_UTILS_INSTALLED", use_accelerated)
+    monkeypatch.setattr(_uuids, "_uuid_utils_mod", _FakeCompat() if use_accelerated else None)
+    monkeypatch.setattr(_uuids, "_uuid_utils_native_mod", _FakeNative() if use_accelerated else None)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        parsed = _uuids.uuid_from_string(str(sample_uuid))
+        v3 = _uuids.uuid3("item")
+        v4 = _uuids.uuid4()
+        v5 = _uuids.uuid5("item")
+        v6 = _uuids.uuid6()
+        v7 = _uuids.uuid7()
+
+    assert all(type(value) is UUID for value in (parsed, v3, v4, v5, v6, v7))
+    if use_accelerated:
+        assert native_calls == [str(sample_uuid)]
+        assert compat_calls == ["uuid3:item", "uuid4", "uuid5:item", "uuid6", "uuid7"]
+        assert caught == []
+    else:
+        assert native_calls == []
+        assert compat_calls == []
+        assert parsed == sample_uuid
+        assert v3.version == 3
+        assert v4.version == 4
+        assert v5.version == 5
+        if not hasattr(_uuid_mod, "uuid6"):
+            assert any("uuid-utils not installed" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize(
+    ("use_accelerated", "expected_len"),
+    [(True, 21), (False, 32)],
+    ids=["fastnanoid-available", "stdlib-uuid4-hex-fallback"],
+)
+def test_nanoid_backend_availability_paths(
+    monkeypatch: pytest.MonkeyPatch, use_accelerated: bool, expected_len: int
+) -> None:
+    """nanoid() routes through fastnanoid when available and warns on stdlib fallback."""
+    import sqlspec.utils.uuids as _uuids
+
+    class _FakeFastNanoid:
+        @staticmethod
+        def generate() -> str:
+            return "A" * 21
+
+    monkeypatch.setattr(_uuids, "NANOID_INSTALLED", use_accelerated)
+    monkeypatch.setattr(_uuids, "_fastnanoid_mod", _FakeFastNanoid() if use_accelerated else None)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = _uuids.nanoid()
+
+    assert len(result) == expected_len
+    if use_accelerated:
+        assert result == "A" * 21
+        assert caught == []
+    else:
+        assert any("fastnanoid not installed" in str(w.message) for w in caught)

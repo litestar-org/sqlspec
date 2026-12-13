@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+import sqlspec.utils.adapters as _adapters_module
 from sqlspec.adapters.adbc import AdbcConfig
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.asyncpg import AsyncpgConfig
@@ -282,3 +283,73 @@ def test_resolve_adapter_name_handles_mock_objects_without_recursion() -> None:
     mock_store = MagicMock()
     mock_store._config = SqliteConfig(connection_config={"database": ":memory:"})
     assert resolve_adapter_name(mock_store) == "sqlite"
+
+
+def test_resolve_adapter_name_caches_mro_without_synthetic_resolver_and_evicts_half() -> None:
+    """MRO adapter name cache hits for class attributes/modules and partially evicts at capacity."""
+    assert not hasattr(_adapters_module, "_AdapterResolver")
+
+    class DunderOnlyConfig:
+        __adapter_name__: ClassVar[str | None] = "ignored"
+
+    class ExplicitAttrConfig:
+        adapter_name: ClassVar[str | None] = "sqlite"
+
+    assert resolve_adapter_name(DunderOnlyConfig) is None
+    assert resolve_adapter_name(ExplicitAttrConfig) == "sqlite"
+    assert _adapters_module._adapter_name_cache[DunderOnlyConfig] is None
+    assert _adapters_module._adapter_name_cache[ExplicitAttrConfig] == "sqlite"
+    assert resolve_adapter_name(SqliteConfig) == "sqlite"
+    assert _adapters_module._adapter_name_cache[SqliteConfig] == "sqlite"
+
+    max_size = _adapters_module._ADAPTER_NAME_CACHE_MAX_SIZE
+    generated_classes: list[type[Any]] = []
+    for idx in range(max_size + 10):
+        cls = type(f"DynamicAdapterConfig{idx}", (), {"adapter_name": f"adapter_{idx}"})
+        generated_classes.append(cls)
+        assert resolve_adapter_name(cls) == f"adapter_{idx}"
+
+    assert len(_adapters_module._adapter_name_cache) <= max_size
+    assert resolve_adapter_name(generated_classes[0]) == "adapter_0"
+    assert resolve_adapter_name(generated_classes[-1]) == f"adapter_{max_size + 9}"
+
+
+@pytest.mark.parametrize("wrapper_kind", ["dict", "slots", "property"])
+def test_resolve_adapter_name_keeps_per_instance_bound_config_outside_class_cache(wrapper_kind: str) -> None:
+    """Two instances of one wrapper class bound to different configs resolve independently."""
+
+    class DictWrapper:
+        def __init__(self, config: Any) -> None:
+            self._config = config
+
+    class SlotsWrapper:
+        __slots__ = ("_config",)
+
+        def __init__(self, config: Any) -> None:
+            self._config = config
+
+    class PropertyWrapper:
+        def __init__(self, config: Any) -> None:
+            self._inner = config
+
+        @property
+        def _config(self) -> Any:
+            return self._inner
+
+    wrapper_cls: type[Any] = {"dict": DictWrapper, "slots": SlotsWrapper, "property": PropertyWrapper}[wrapper_kind]
+    sqlite_cfg = SqliteConfig(connection_config={"database": ":memory:"})
+    duckdb_cfg = DuckDBConfig()
+
+    wrapper_sqlite = wrapper_cls(sqlite_cfg)
+    wrapper_duckdb = wrapper_cls(duckdb_cfg)
+
+    assert resolve_adapter_name(wrapper_cls) is None
+    assert resolve_adapter_name(wrapper_sqlite) == "sqlite"
+    assert resolve_adapter_name(wrapper_duckdb) == "duckdb"
+    assert resolve_adapter_name(wrapper_sqlite) == "sqlite"
+    assert (
+        resolve_extension_store_class(
+            wrapper_sqlite, extension="events", store_attr="events_store_class", store_suffix="EventQueueStore"
+        )
+        is SqliteEventQueueStore
+    )

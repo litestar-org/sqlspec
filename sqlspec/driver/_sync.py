@@ -11,12 +11,12 @@ import logging
 import sys
 from abc import abstractmethod
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeVar, cast, final, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, NoReturn, Self, TypeVar, cast, final, overload
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.core.cache import CachedQuery
-from sqlspec.core.result._base import DMLResult, StackResult, create_arrow_result
+from sqlspec.core.result._base import DMLResult, RowFormat, StackResult, create_arrow_result
 from sqlspec.core.stack import StackOperation, StatementStack
 from sqlspec.core.statement import SQL
 from sqlspec.data_dictionary._capabilities import (
@@ -44,12 +44,15 @@ from sqlspec.driver._common import (
     StackExecutionObserver,
     SyncCachedStatementExecutor,
     SyncExceptionHandler,
+    _has_active_observability,
     _raise_database_exception,
     _resolve_fast_params,
     _sqlglot_dialect,
     describe_stack_statement,
     handle_single_row_error,
     operation_requires_transaction,
+    parameter_values_need_processing,
+    run_cached_execute_many,
     run_cached_execution,
     validate_savepoint_name,
 )
@@ -57,7 +60,7 @@ from sqlspec.driver._exception_handler import _run_with_sync_exception_handler
 from sqlspec.driver._sql_helpers import DEFAULT_PRETTY
 from sqlspec.driver._sql_helpers import convert_to_dialect as _convert_to_dialect_impl
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, SyncRowStream, _LazyEagerSyncRowSource
-from sqlspec.exceptions import ImproperConfigurationError, StackExecutionError
+from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, StackExecutionError
 from sqlspec.observability import _runtime as observability_runtime
 from sqlspec.observability._common import redact_sql_literals
 from sqlspec.storage._ingest import execute_load_from_storage_sync, execute_staged_load_sync
@@ -72,7 +75,13 @@ from sqlspec.storage.pipeline import (
 )
 from sqlspec.utils.arrow_helpers import arrow_batches_from_rows, convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger, log_with_context
-from sqlspec.utils.schema import ValueT, to_value_type
+from sqlspec.utils.schema import (
+    _TUPLE_HYDRATE_FALLBACK,
+    ValueT,
+    to_value_type,
+    try_hydrate_tuple_row,
+    try_hydrate_tuple_rows,
+)
 from sqlspec.utils.type_guards import resolve_row_format
 
 if TYPE_CHECKING:
@@ -102,6 +111,10 @@ __all__ = ("SyncDataDictionaryBase", "SyncDriverAdapterBase", "SyncPoolConnectio
 
 _LOGGER_NAME: Final[str] = "sqlspec.driver"
 _DEFAULT_EXPORT_BATCH_SIZE: Final[int] = 10_000
+_TWO_COLUMN_THRESHOLD: Final[int] = 2
+_THREE_COLUMN_THRESHOLD: Final[int] = 3
+_FOUR_COLUMN_THRESHOLD: Final[int] = 4
+_FIVE_COLUMN_THRESHOLD: Final[int] = 5
 logger = get_logger(_LOGGER_NAME)
 _SyncResultT = TypeVar("_SyncResultT")
 _SyncDriverT = TypeVar("_SyncDriverT", bound="SyncDriverAdapterBase")
@@ -255,23 +268,25 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 compiled_sql, execution_parameters = statement.compile()
             if self._auto_begin_on_write:
                 self._ensure_transaction_for_statement(statement)
-            result: SQLResult | None = None
 
             if runtime is None or runtime.is_idle:
-                exc_handler = self.handle_database_exceptions()
-                if sys.exc_info()[1] is None:
-                    with exc_handler:
-                        result = self._dispatch_statement_with_cursor(
+                if sys.exception() is None:
+                    caught_error: BaseException | None = None
+                    try:
+                        return self._dispatch_statement_with_cursor(
                             connection, statement, has_execution_parameters=bool(execution_parameters)
                         )
-                else:
-                    result = self._run_with_exception_handler(
-                        exc_handler,
-                        self._dispatch_statement_with_cursor,
-                        connection,
-                        statement,
-                        has_execution_parameters=bool(execution_parameters),
-                    )
+                    except BaseException as exc:
+                        caught_error = exc
+                    self._handle_caught_exception(caught_error, observed=False)
+                exc_handler = self.handle_database_exceptions()
+                result = self._run_with_exception_handler(
+                    exc_handler,
+                    self._dispatch_statement_with_cursor,
+                    connection,
+                    statement,
+                    has_execution_parameters=bool(execution_parameters),
+                )
                 self._check_pending_exception(exc_handler)
                 assert result is not None
                 return result
@@ -337,76 +352,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
         statements = self.split_script_statements(sql, self.statement_config, strip_trailing_semicolon=True)
-
-        statement_count: int = len(statements)
-        successful_count: int = 0
-        runtime = self._observability
-        has_observers = runtime is not None and runtime.has_statement_observers
-
-        for idx, stmt in enumerate(statements):
-            single_stmt = self._sub_statement(stmt, prepared_parameters)
-            stmt_started = perf_counter() if has_observers else 0.0
-            self._pending_statement_profile = None
-            try:
-                sub_result = self.dispatch_execute(cursor, single_stmt)
-            finally:
-                self._release_pooled_statement(single_stmt)
-            if has_observers:
-                stmt_duration = perf_counter() - stmt_started
-                stmt_profile = self._consume_statement_profile()
-                self._emit_script_statement_event(
-                    sql=stmt,
-                    parameters=prepared_parameters,
-                    operation=single_stmt.operation_type,
-                    rows_affected=sub_result.rowcount_override,
-                    duration_s=stmt_duration,
-                    started_at=stmt_started,
-                    profile=stmt_profile,
-                    script_ordinal=idx,
-                    script_statement_count=statement_count,
-                )
-            successful_count += 1
-
-        self._pending_statement_profile = None
-        return self.create_execution_result(
-            cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
-        )
-
-    def _dispatch_bound_script(self, cursor: Any, statements: "list[SQL]") -> ExecutionResult:
-        """Execute pre-bound script statements one at a time on the same cursor."""
-        statement_count: int = len(statements)
-        successful_count: int = 0
-        runtime = self._observability
-        has_observers = runtime is not None and runtime.has_statement_observers
-
-        for idx, single_stmt in enumerate(statements):
-            stmt_started = perf_counter() if has_observers else 0.0
-            self._pending_statement_profile = None
-            try:
-                sub_result = self.dispatch_execute(cursor, single_stmt)
-            finally:
-                self._release_pooled_statement(single_stmt)
-            if has_observers:
-                stmt_duration = perf_counter() - stmt_started
-                stmt_profile = self._consume_statement_profile()
-                compiled_sql, execution_parameters = single_stmt.compile()
-                self._emit_script_statement_event(
-                    sql=compiled_sql,
-                    parameters=execution_parameters,
-                    operation=single_stmt.operation_type,
-                    rows_affected=sub_result.rowcount_override,
-                    duration_s=stmt_duration,
-                    started_at=stmt_started,
-                    profile=stmt_profile,
-                    script_ordinal=idx,
-                    script_statement_count=statement_count,
-                )
-            successful_count += 1
-
-        self._pending_statement_profile = None
-        return self.create_execution_result(
-            cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
-        )
+        return self._execute_script_statements(cursor, statements, prepared_parameters=prepared_parameters)
 
     def dispatch_special_handling(self, cursor: Any, statement: "SQL") -> "SQLResult | None":
         """Hook for database-specific special operations.
@@ -580,7 +526,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         if (
             self._stmt_cache_enabled
             and (statement_config is None or statement_config is self.statement_config)
-            and isinstance(statement, str)
+            and type(statement) is str
         ):
             fast_params = _resolve_fast_params(parameters, kwargs)
             if fast_params is not None:
@@ -607,6 +553,19 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         Parameters passed will be used as the batch execution sequence.
         """
+        if (
+            self._stmt_cache_enabled
+            and (statement_config is None or statement_config is self.statement_config)
+            and type(statement) is str
+            and not filters
+            and not kwargs
+        ):
+            if self._auto_begin_on_write and not self._connection_in_transaction():
+                self.begin()
+            fast_result = run_cached_execute_many(self, statement, parameters)
+            if fast_result is not None:
+                return cast("SQLResult", fast_result)
+
         config = statement_config or self.statement_config
 
         if isinstance(statement, str) and not filters and not kwargs:
@@ -664,6 +623,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
+        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+        if raw_hit is not None:
+            return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         return result.get_data(schema_type=schema_type)
 
@@ -704,6 +666,12 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         See Also:
             select(): Primary method with identical behavior
         """
+        if getattr(type(self), "select", None) is SyncDriverAdapterBase.select:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            return result.get_data(schema_type=schema_type)
         return self.select(statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs)
 
     @overload
@@ -739,6 +707,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         Raises an exception if no rows or more than one row is returned.
         """
+        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+        if raw_hit is not None:
+            return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         try:
             return result.one(schema_type=schema_type)
@@ -784,6 +755,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         See Also:
             select_one(): Primary method with identical behavior
         """
+        if getattr(type(self), "select_one", None) is SyncDriverAdapterBase.select_one:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            try:
+                return result.one(schema_type=schema_type)
+            except ValueError as error:
+                handle_single_row_error(error)
         return self.select_one(
             statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
         )
@@ -824,6 +804,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         is returned. Any database or SQL execution errors raised by the driver are
         propagated unchanged.
         """
+        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+        if raw_hit is not None:
+            return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         return result.one_or_none(schema_type=schema_type)
 
@@ -867,6 +850,12 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         See Also:
             select_one_or_none(): Primary method with identical behavior
         """
+        if getattr(type(self), "select_one_or_none", None) is SyncDriverAdapterBase.select_one_or_none:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            return result.one_or_none(schema_type=schema_type)
         return self.select_one_or_none(
             statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs
         )
@@ -918,6 +907,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value, optionally converted to the specified type.
         """
+        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+        if raw_hit is not None:
+            return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         try:
             value = result.scalar()
@@ -968,6 +960,19 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         See Also:
             select_value(): Primary method with identical behavior
         """
+        if getattr(type(self), "select_value", None) is SyncDriverAdapterBase.select_value:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+            result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            try:
+                value = result.scalar()
+            except ValueError as error:
+                handle_single_row_error(error)
+
+            if value_type is not None:
+                return to_value_type(value, value_type)
+            return value
         return self.select_value(
             statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
         )
@@ -1020,6 +1025,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value (optionally converted), or None if no rows found.
         """
+        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+        if raw_hit is not None:
+            return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         value = result.scalar_or_none()
 
@@ -1070,6 +1078,18 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         See Also:
             select_value_or_none(): Primary method with identical behavior
         """
+        if getattr(type(self), "select_value_or_none", None) is SyncDriverAdapterBase.select_value_or_none:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+            result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
+            value = result.scalar_or_none()
+
+            if value is None:
+                return None
+            if value_type is not None:
+                return to_value_type(value, value_type)
+            return value
         return self.select_value_or_none(
             statement, *parameters, value_type=value_type, statement_config=statement_config, **kwargs
         )
@@ -1400,26 +1420,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             **kwargs,
         )
 
-    def _close_open_streams(self, *, error: bool = False) -> None:
-        """Close every registered row stream before the session releases its connection.
-
-        Every stream is closed even when an earlier close raises; the first such error is then re-raised.
-
-        Args:
-            error: Whether the session is ending because of an error.
-        """
-        open_streams = self._open_streams
-        self._open_streams = []
-        first_error: BaseException | None = None
-        for open_stream in open_streams:
-            try:
-                open_stream._close_for_session_exit(error=error)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
-
     def dispatch_select_stream(self, statement: "SQL", chunk_size: int) -> "SyncRowStream[dict[str, Any]] | None":
         """Adapter hook returning a native row stream, or None when unsupported."""
         return None
@@ -1719,6 +1719,264 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 raise pending
             raise pending from None
 
+    @staticmethod
+    def _raw_row_to_dict(row: Any, column_names: "list[str]", row_format: "RowFormat") -> "dict[str, Any]":
+        """Materialize a single raw row into a dict without allocating a row list."""
+        if row_format == "dict":
+            return cast("dict[str, Any]", row)
+        if row_format == "tuple":
+            col_count = len(column_names) if column_names else 0
+            if col_count == 0 or not column_names:
+                return {}
+            if col_count == 1:
+                return {column_names[0]: row[0]}
+            if col_count == _TWO_COLUMN_THRESHOLD:
+                return {column_names[0]: row[0], column_names[1]: row[1]}
+            if col_count == _THREE_COLUMN_THRESHOLD:
+                return {column_names[0]: row[0], column_names[1]: row[1], column_names[2]: row[2]}
+            if col_count == _FOUR_COLUMN_THRESHOLD:
+                return {
+                    column_names[0]: row[0],
+                    column_names[1]: row[1],
+                    column_names[2]: row[2],
+                    column_names[3]: row[3],
+                }
+            if col_count == _FIVE_COLUMN_THRESHOLD:
+                return {
+                    column_names[0]: row[0],
+                    column_names[1]: row[1],
+                    column_names[2]: row[2],
+                    column_names[3]: row[3],
+                    column_names[4]: row[4],
+                }
+            return dict(zip(column_names, row, strict=False))
+        return dict(row)
+
+    def _hydrate_raw_rows(
+        self, data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", schema_type: "type[SchemaT] | None"
+    ) -> "list[SchemaT] | list[dict[str, Any]]":
+        """Materialize raw rows directly into target schemas when eligible."""
+        if schema_type is None:
+            return self._extract_raw_rows(data, column_names, row_format)
+        if row_format == "tuple" and column_names:
+            hydrated = try_hydrate_tuple_rows(data, column_names, schema_type)
+            if hydrated is not None:
+                return cast("list[SchemaT]", hydrated)
+        return self.to_schema(self._extract_raw_rows(data, column_names, row_format), schema_type=schema_type)
+
+    def _hydrate_raw_one(
+        self, data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", schema_type: "type[SchemaT] | None"
+    ) -> "SchemaT | dict[str, Any]":
+        """Materialize exactly one raw row directly into the target schema when eligible."""
+        if schema_type is None:
+            return self._extract_raw_one(data, column_names, row_format)
+        if not data or (row_format == "tuple" and not column_names):
+            handle_single_row_error(ValueError("No result found, exactly one row expected"))
+        data_len = len(data)
+        if data_len > 1:
+            handle_single_row_error(ValueError(f"Multiple results found ({data_len}), exactly one row expected"))
+        if row_format == "tuple":
+            hydrated = try_hydrate_tuple_row(data[0], column_names, schema_type)
+            if hydrated is not _TUPLE_HYDRATE_FALLBACK:
+                return cast("SchemaT", hydrated)
+        return self.to_schema(self._raw_row_to_dict(data[0], column_names, row_format), schema_type=schema_type)
+
+    def _hydrate_raw_one_or_none(
+        self, data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", schema_type: "type[SchemaT] | None"
+    ) -> "SchemaT | dict[str, Any] | None":
+        """Materialize at most one raw row directly into the target schema when eligible."""
+        if schema_type is None:
+            return self._extract_raw_one_or_none(data, column_names, row_format)
+        if not data or (row_format == "tuple" and not column_names):
+            return None
+        data_len = len(data)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
+        if row_format == "tuple":
+            hydrated = try_hydrate_tuple_row(data[0], column_names, schema_type)
+            if hydrated is not _TUPLE_HYDRATE_FALLBACK:
+                return cast("SchemaT", hydrated)
+        return self.to_schema(self._raw_row_to_dict(data[0], column_names, row_format), schema_type=schema_type)
+
+    @staticmethod
+    def _extract_raw_rows(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat"
+    ) -> "list[dict[str, Any]]":
+        """Materialize raw rows into a list of dicts."""
+        if not data:
+            return []
+        if row_format == "dict":
+            return cast("list[dict[str, Any]]", data)
+        if row_format == "tuple":
+            col_count = len(column_names) if column_names else 0
+            if col_count == 0 or not column_names:
+                rows: list[dict[str, Any]] = []
+            elif col_count == 1:
+                key = column_names[0]
+                rows = [{key: row[0]} for row in data]
+            elif col_count == _TWO_COLUMN_THRESHOLD:
+                key0, key1 = column_names
+                rows = [{key0: row[0], key1: row[1]} for row in data]
+            elif col_count == _THREE_COLUMN_THRESHOLD:
+                key0, key1, key2 = column_names
+                rows = [{key0: row[0], key1: row[1], key2: row[2]} for row in data]
+            elif col_count == _FOUR_COLUMN_THRESHOLD:
+                key0, key1, key2, key3 = column_names
+                rows = [{key0: row[0], key1: row[1], key2: row[2], key3: row[3]} for row in data]
+            elif col_count == _FIVE_COLUMN_THRESHOLD:
+                key0, key1, key2, key3, key4 = column_names
+                rows = [{key0: row[0], key1: row[1], key2: row[2], key3: row[3], key4: row[4]} for row in data]
+            else:
+                rows = [dict(zip(column_names, row, strict=False)) for row in data]
+            return rows
+        return [dict(record) for record in data]
+
+    @staticmethod
+    def _extract_raw_one(data: "list[Any]", column_names: "list[str]", row_format: "RowFormat") -> "dict[str, Any]":
+        """Extract exactly one row as a dict, preserving select_one error parity."""
+        if not data or (row_format == "tuple" and not column_names):
+            handle_single_row_error(ValueError("No result found, exactly one row expected"))
+        data_len = len(data)
+        if data_len > 1:
+            handle_single_row_error(ValueError(f"Multiple results found ({data_len}), exactly one row expected"))
+        return SyncDriverAdapterBase._raw_row_to_dict(data[0], column_names, row_format)
+
+    @staticmethod
+    def _extract_raw_one_or_none(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat"
+    ) -> "dict[str, Any] | None":
+        """Extract at most one row as a dict, preserving select_one_or_none error parity."""
+        if not data or (row_format == "tuple" and not column_names):
+            return None
+        data_len = len(data)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
+        return SyncDriverAdapterBase._raw_row_to_dict(data[0], column_names, row_format)
+
+    @staticmethod
+    def _extract_raw_scalar(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", value_type: "type[ValueT] | None"
+    ) -> Any:
+        """Extract a single scalar value directly from raw rows without dict allocation."""
+        if not data or (row_format == "tuple" and not column_names):
+            handle_single_row_error(ValueError("No result found, exactly one row expected"))
+        data_len = len(data)
+        if data_len > 1:
+            handle_single_row_error(ValueError(f"Multiple results found ({data_len}), exactly one row expected"))
+        first_row = data[0]
+        value = next(iter(cast("dict[str, Any]", first_row).values())) if row_format == "dict" else first_row[0]
+        if value_type is not None:
+            return to_value_type(value, value_type)
+        return value
+
+    @staticmethod
+    def _extract_raw_scalar_or_none(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", value_type: "type[ValueT] | None"
+    ) -> Any:
+        """Extract at most one scalar value directly from raw rows without dict allocation."""
+        if not data or (row_format == "tuple" and not column_names):
+            return None
+        data_len = len(data)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
+        first_row = data[0]
+        value = next(iter(cast("dict[str, Any]", first_row).values())) if row_format == "dict" else first_row[0]
+        if value is None:
+            return None
+        if value_type is not None:
+            return to_value_type(value, value_type)
+        return value
+
+    def _handle_caught_exception(self, caught_error: BaseException, *, observed: bool) -> NoReturn:
+        """Map and re-raise an exception caught outside an exception handler context."""
+        exc_handler = self.handle_database_exceptions()
+        exc_handler.__enter__()
+        suppressed = exc_handler.__exit__(type(caught_error), caught_error, caught_error.__traceback__)
+        if observed:
+            if isinstance(caught_error, Exception):
+                if suppressed:
+                    if exc_handler.pending_exception is not None:
+                        _raise_database_exception(exc_handler, None)
+                elif exc_handler.pending_exception is not caught_error:
+                    _raise_database_exception(exc_handler, caught_error)
+            elif exc_handler.pending_exception is not None:
+                _raise_database_exception(exc_handler, None)
+            raise caught_error
+        self._check_pending_exception(exc_handler)
+        raise caught_error
+
+    def _close_open_streams(self, *, error: bool = False) -> None:
+        """Close every registered row stream before the session releases its connection.
+
+        Every stream is closed even when an earlier close raises; the first such error is then re-raised.
+
+        Args:
+            error: Whether the session is ending because of an error.
+        """
+        open_streams = self._open_streams
+        if not open_streams:
+            return
+        self._open_streams = None
+        first_error: BaseException | None = None
+        for open_stream in open_streams:
+            try:
+                open_stream._close_for_session_exit(error=error)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def _dispatch_bound_script(self, cursor: Any, statements: "list[SQL]") -> ExecutionResult:
+        """Execute pre-bound script statements one at a time on the same cursor."""
+        return self._execute_script_statements(cursor, statements)
+
+    def _execute_script_statements(
+        self, cursor: Any, statements: "Sequence[SQL | str]", *, prepared_parameters: Any = None
+    ) -> ExecutionResult:
+        """Execute split or pre-bound script statements sequentially on a single cursor."""
+        statement_count: int = len(statements)
+        successful_count: int = 0
+        runtime = self._observability
+        has_observers = runtime is not None and runtime.has_statement_observers
+
+        for idx, item in enumerate(statements):
+            single_stmt = self._sub_statement(item, prepared_parameters) if isinstance(item, str) else item
+            stmt_started = perf_counter() if has_observers else 0.0
+            self._pending_statement_profile = None
+            try:
+                sub_result = self.dispatch_execute(cursor, single_stmt)
+            finally:
+                self._release_pooled_statement(single_stmt)
+            if has_observers:
+                stmt_duration = perf_counter() - stmt_started
+                stmt_profile = self._consume_statement_profile()
+                if isinstance(item, str):
+                    event_sql = item
+                    event_parameters = prepared_parameters
+                else:
+                    event_sql, event_parameters = single_stmt.compile()
+                self._emit_script_statement_event(
+                    sql=event_sql,
+                    parameters=event_parameters,
+                    operation=single_stmt.operation_type,
+                    rows_affected=sub_result.rowcount_override,
+                    duration_s=stmt_duration,
+                    started_at=stmt_started,
+                    profile=stmt_profile,
+                    script_ordinal=idx,
+                    script_statement_count=statement_count,
+                )
+            successful_count += 1
+
+        self._pending_statement_profile = None
+        return self.create_execution_result(
+            cursor, statement_count=statement_count, successful_statements=successful_count, is_script_result=True
+        )
+
     def _run_with_exception_handler(
         self, exc_handler: SyncExceptionHandler, operation: "Callable[..., _SyncResultT]", *args: Any, **kwargs: Any
     ) -> "_SyncResultT | None":
@@ -1748,17 +2006,22 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             if is_script and runtime._redaction is not None and runtime._redaction.mask_parameters
             else compiled_sql
         )
-        query_context = {
-            "sql": observed_sql,
-            "parameters": execution_parameters,
-            "driver": driver_name,
-            "operation": operation,
-            "is_many": is_many,
-            "is_script": is_script,
-        }
-        if db_system is not None:
-            query_context["db_system"] = db_system
-        runtime.emit_query_start_sync(**query_context)
+        lifecycle = runtime.lifecycle
+        has_query_lifecycle = lifecycle.has_query_start or lifecycle.has_query_complete or lifecycle.has_error
+        query_context: dict[str, Any] | None = None
+        if has_query_lifecycle:
+            query_context = {
+                "sql": observed_sql,
+                "parameters": execution_parameters,
+                "driver": driver_name,
+                "operation": operation,
+                "is_many": is_many,
+                "is_script": is_script,
+            }
+            if db_system is not None:
+                query_context["db_system"] = db_system
+            if lifecycle.has_query_start:
+                runtime.emit_query_start_sync(**query_context)
         sql_hash = precomputed_sql_hash if not is_script else None
         if sql_hash is None and (
             runtime.span_manager.is_enabled
@@ -1773,7 +2036,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         except Exception as exc:
             self._pending_statement_profile = None
             runtime.span_manager.end_span(span, error=exc)
-            runtime.emit_error_sync(exc, **query_context)
+            if query_context is not None and lifecycle.has_error:
+                runtime.emit_error_sync(exc, **query_context)
+            else:
+                runtime.emit_error_sync(exc)
             runtime.emit_statement_event(
                 sql=observed_sql,
                 parameters=execution_parameters,
@@ -1795,7 +2061,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         profile = self._consume_statement_profile()
         runtime.span_manager.end_span(span)
         duration = perf_counter() - started
-        runtime.emit_query_complete_sync(**{**query_context, "rows_affected": result.rows_affected})
+        if query_context is not None and lifecycle.has_query_complete:
+            query_context["rows_affected"] = result.rows_affected
+            runtime.emit_query_complete_sync(**query_context)
         runtime.emit_statement_event(
             sql=observed_sql,
             parameters=execution_parameters,
@@ -1818,28 +2086,162 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         self, connection: Any, statement: "SQL", *, has_execution_parameters: bool
     ) -> "SQLResult":
         """Execute a statement inside an exception handler and raise any mapped error."""
+        if sys.exception() is None:
+            caught_error: BaseException | None = None
+            try:
+                return self._dispatch_statement_with_cursor(
+                    connection, statement, has_execution_parameters=has_execution_parameters
+                )
+            except BaseException as exc:
+                caught_error = exc
+            self._handle_caught_exception(caught_error, observed=True)
         exc_handler = self.handle_database_exceptions()
         result: SQLResult | None = None
         try:
-            if sys.exc_info()[1] is None:
-                with exc_handler:
-                    result = self._dispatch_statement_with_cursor(
-                        connection, statement, has_execution_parameters=has_execution_parameters
-                    )
-            else:
-                result = self._run_with_exception_handler(
-                    exc_handler,
-                    self._dispatch_statement_with_cursor,
-                    connection,
-                    statement,
-                    has_execution_parameters=has_execution_parameters,
-                )
+            result = self._run_with_exception_handler(
+                exc_handler,
+                self._dispatch_statement_with_cursor,
+                connection,
+                statement,
+                has_execution_parameters=has_execution_parameters,
+            )
         except Exception as exc:  # pragma: no cover
             _raise_database_exception(exc_handler, exc)
         if exc_handler.pending_exception is not None:
             _raise_database_exception(exc_handler, None)
         assert result is not None
         return result
+
+    def _try_raw_select_hit(
+        self,
+        statement: Any,
+        parameters: "tuple[Any, ...]",
+        statement_config: "StatementConfig | None",
+        kwargs: "dict[str, Any]",
+    ) -> "tuple[list[Any], list[str], RowFormat] | None":
+        """Execute a warm cached SELECT directly into raw rows without allocating a SQLResult."""
+        if not self._stmt_cache_enabled or (
+            statement_config is not None and statement_config is not self.statement_config
+        ):
+            return None
+        if type(statement) is not str:
+            return None
+        driver_type = type(self)
+        if getattr(driver_type, "execute", None) is not SyncDriverAdapterBase.execute:
+            return None
+        fast_params = _resolve_fast_params(parameters, kwargs)
+        if fast_params is None:
+            return None
+        params_type = type(fast_params)
+        if params_type is not tuple and params_type is not list:
+            return None
+        cached = self._stmt_cache.get(statement)
+        if (
+            cached is None
+            or not cached.simple_wire_fast_path
+            or not cached.operation_profile.returns_rows
+            or cached.param_count != len(fast_params)
+        ):
+            return None
+        seq_params = cast("tuple[Any, ...] | list[Any]", fast_params)
+        param_count = len(seq_params)
+        if param_count:
+            passthrough = self._cache_holder.passthrough_types
+            if (param_count != 1 or type(seq_params[0]) not in passthrough) and parameter_values_need_processing(
+                seq_params, self.statement_config.parameter_config.type_coercion_map, passthrough_types=passthrough
+            ):
+                return None
+        if _has_active_observability(self):
+            return None
+        raw_executor = self._raw_select_executor
+        if raw_executor is None and (
+            self._cache_hit_executor is not None
+            or getattr(driver_type, "_execute_cache_hit", None) is not SyncDriverAdapterBase._execute_cache_hit
+            or getattr(driver_type, "_execute_cache_hit_with_cursor", None)
+            is not SyncDriverAdapterBase._execute_cache_hit_with_cursor
+        ):
+            return None
+        if self.connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        if self._auto_begin_on_write:
+            self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+        if raw_executor is not None:
+            return cast(
+                "tuple[list[Any], list[str], RowFormat] | None",
+                raw_executor(
+                    self.connection, statement, seq_params, cached, self.statement_config, self._cache_hit_state
+                ),
+            )
+        if sys.exception() is None:
+            caught_error: BaseException | None = None
+            try:
+                return self._execute_raw_select_with_cursor(cached, seq_params)
+            except BaseException as exc:
+                caught_error = exc
+            self._handle_caught_exception(caught_error, observed=False)
+        exc_handler = self.handle_database_exceptions()
+        raw_result = self._run_with_exception_handler(
+            exc_handler, self._execute_raw_select_with_cursor, cached, seq_params
+        )
+        self._check_pending_exception(exc_handler)
+        return raw_result
+
+    def _execute_raw_select_with_cursor(
+        self, cached: CachedQuery, params: "tuple[Any, ...] | list[Any]"
+    ) -> "tuple[list[Any], list[str], RowFormat] | None":
+        """Execute a cached raw SELECT directly on a DB-API cursor."""
+        with self.with_cursor(self.connection) as cursor:
+            if cursor is self.connection:
+                return None
+            execute = getattr(cursor, "execute", None)
+            fetchall = getattr(cursor, "fetchall", None)
+            if execute is None or fetchall is None:
+                return None
+            wire_sql = self._format_wire_sql(cached.compiled_sql)
+            if params:
+                execute(wire_sql, params)
+            else:
+                execute(wire_sql)
+            fetched_data = fetchall()
+            if isinstance(fetched_data, tuple):
+                fetched_data = list(fetched_data)
+            data, column_names, _row_count = self.collect_rows(cursor, fetched_data)
+            return data, column_names, resolve_row_format(data)
+
+    def _execute_cached_many(
+        self, sql: str, parameter_sets: Any, cached: CachedQuery, compiled_sql: str
+    ) -> "SQLResult":
+        """Execute a cached execute_many batch via ``dispatch_execute_many``."""
+        if self.connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        direct_statement = self._cached_many_statement(sql, cached, parameter_sets, compiled_sql=compiled_sql)
+        if sys.exception() is None:
+            caught_error: BaseException | None = None
+            try:
+                return self._execute_cached_many_with_cursor(direct_statement, cached)
+            except BaseException as exc:
+                caught_error = exc
+            self._handle_caught_exception(caught_error, observed=False)
+        exc_handler = self.handle_database_exceptions()
+        result = self._run_with_exception_handler(
+            exc_handler, self._execute_cached_many_with_cursor, direct_statement, cached
+        )
+        self._check_pending_exception(exc_handler)
+        assert result is not None
+        return result
+
+    def _execute_cached_many_with_cursor(self, direct_statement: "SQL", cached: CachedQuery) -> "SQLResult":
+        """Execute a cached execute_many statement while owning only the cursor context."""
+        with self.with_cursor(self.connection) as cursor:
+            execution_result = self.dispatch_execute_many(cursor, direct_statement)
+            if not cached.operation_profile.returns_rows and not execution_result.special_data:
+                affected_rows = (
+                    execution_result.rowcount_override
+                    if execution_result.rowcount_override is not None and execution_result.rowcount_override >= 0
+                    else 0
+                )
+                return DMLResult(cached.operation_type, affected_rows, execution_result.last_inserted_id)
+            return self.build_statement_result(direct_statement, execution_result)
 
     def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: CachedQuery
@@ -1860,15 +2262,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         if self._auto_begin_on_write:
             self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+        if sys.exception() is None:
+            caught_error: BaseException | None = None
+            try:
+                return self._execute_cache_hit_with_cursor(sql, params, cached)
+            except BaseException as exc:
+                caught_error = exc
+            self._handle_caught_exception(caught_error, observed=False)
         exc_handler = self.handle_database_exceptions()
-        result: SQLResult | None = None
-        if sys.exc_info()[1] is None:
-            with exc_handler:
-                result = self._execute_cache_hit_with_cursor(sql, params, cached)
-        else:
-            result = self._run_with_exception_handler(
-                exc_handler, self._execute_cache_hit_with_cursor, sql, params, cached
-            )
+        result = self._run_with_exception_handler(exc_handler, self._execute_cache_hit_with_cursor, sql, params, cached)
         self._check_pending_exception(exc_handler)
         assert result is not None
         return result
@@ -1904,18 +2306,20 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         The statement is already compiled by run_cached_execution, so dispatch_execute
         will hit the fast path in _compiled_statement (is_processed check).
         """
-        exc_handler = self.handle_database_exceptions()
-        result: SQLResult | None = None
         try:
             if self._auto_begin_on_write:
                 self._ensure_transaction_for_statement(statement)
-            if sys.exc_info()[1] is None:
-                with exc_handler:
-                    result = self._execute_cached_statement_with_cursor(statement)
-            else:
-                result = self._run_with_exception_handler(
-                    exc_handler, self._execute_cached_statement_with_cursor, statement
-                )
+            if sys.exception() is None:
+                caught_error: BaseException | None = None
+                try:
+                    return self._execute_cached_statement_with_cursor(statement)
+                except BaseException as exc:
+                    caught_error = exc
+                self._handle_caught_exception(caught_error, observed=False)
+            exc_handler = self.handle_database_exceptions()
+            result = self._run_with_exception_handler(
+                exc_handler, self._execute_cached_statement_with_cursor, statement
+            )
             self._check_pending_exception(exc_handler)
             assert result is not None
             return result
@@ -1988,61 +2392,60 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             with self.with_cursor(self.connection) as cursor:
                 wire_sql = self._format_wire_sql(cached.compiled_sql)
                 returns_rows = cached.operation_profile.returns_rows
-                execute = getattr(cursor, "execute", None) if cursor is not self.connection else None
-                fetchall = getattr(cursor, "fetchall", None) if execute is not None and returns_rows else None
-                can_use_cursor_fast_path = execute is not None and (
-                    (returns_rows and fetchall is not None) or (not returns_rows and hasattr(cursor, "rowcount"))
+                if cursor is not self.connection:
+                    execute = getattr(cursor, "execute", None)
+                    if execute is not None:
+                        if returns_rows:
+                            fetchall = getattr(cursor, "fetchall", None)
+                            if fetchall is not None:
+                                if params:
+                                    execute(wire_sql, params)
+                                else:
+                                    execute(wire_sql)
+                                fetched_data = fetchall()
+                                if isinstance(fetched_data, tuple):
+                                    fetched_data = list(fetched_data)
+                                data, column_names, row_count = self.collect_rows(cursor, fetched_data)
+                                return self.build_cached_select_result(
+                                    sql,
+                                    params,
+                                    cached,
+                                    selected_data=data,
+                                    column_names=column_names,
+                                    data_row_count=row_count,
+                                    row_format=resolve_row_format(data),
+                                    compiled_sql=wire_sql,
+                                )
+                        elif hasattr(cursor, "rowcount"):
+                            if params:
+                                execute(wire_sql, params)
+                            else:
+                                execute(wire_sql)
+                            affected_rows = self.resolve_rowcount(cursor)
+                            last_inserted_id = (
+                                self.resolve_last_inserted_id(cursor)
+                                if cached.operation_type == "INSERT" and affected_rows > 0
+                                else None
+                            )
+                            return DMLResult(cached.operation_type, affected_rows, last_inserted_id)
+                direct_statement = self._cached_statement(
+                    sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
                 )
-                if can_use_cursor_fast_path:
-                    assert execute is not None
-                    if params:
-                        execute(wire_sql, params)
-                    else:
-                        execute(wire_sql)
-                    if returns_rows:
-                        assert fetchall is not None
-                        fetched_data = fetchall()
-                        if isinstance(fetched_data, tuple):
-                            fetched_data = list(fetched_data)
-                        data, column_names, row_count = self.collect_rows(cursor, fetched_data)
-                        result = self.build_cached_select_result(
-                            sql,
-                            params,
-                            cached,
-                            selected_data=data,
-                            column_names=column_names,
-                            data_row_count=row_count,
-                            row_format=resolve_row_format(data),
-                            compiled_sql=wire_sql,
-                        )
-                    else:
-                        affected_rows = self.resolve_rowcount(cursor)
-                        last_inserted_id = (
-                            self.resolve_last_inserted_id(cursor)
-                            if cached.operation_type == "INSERT" and affected_rows > 0
-                            else None
-                        )
-                        result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
+                execution_result = self.dispatch_execute(cursor, direct_statement)
+                if returns_rows:
+                    result = self.build_statement_result(direct_statement, execution_result)
                 else:
-                    direct_statement = self._cached_statement(
-                        sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
+                    affected_rows = (
+                        execution_result.rowcount_override
+                        if execution_result.rowcount_override is not None and execution_result.rowcount_override >= 0
+                        else 0
                     )
-                    execution_result = self.dispatch_execute(cursor, direct_statement)
-                    if returns_rows:
-                        result = self.build_statement_result(direct_statement, execution_result)
-                    else:
-                        affected_rows = (
-                            execution_result.rowcount_override
-                            if execution_result.rowcount_override is not None
-                            and execution_result.rowcount_override >= 0
-                            else 0
-                        )
-                        last_inserted_id = (
-                            execution_result.last_inserted_id
-                            if cached.operation_type == "INSERT" and affected_rows > 0
-                            else None
-                        )
-                        result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
+                    last_inserted_id = (
+                        execution_result.last_inserted_id
+                        if cached.operation_type == "INSERT" and affected_rows > 0
+                        else None
+                    )
+                    result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
             assert result is not None
             return result
         finally:

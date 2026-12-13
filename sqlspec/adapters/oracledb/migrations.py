@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from mypy_extensions import mypyc_attr, trait
 
 from sqlspec.adapters.oracledb.core import format_table_identifier
-from sqlspec.builder import CreateTable, Select, sql
+from sqlspec.builder._ddl import CreateTable
+from sqlspec.builder._factory import sql
+from sqlspec.builder._select import Select
 from sqlspec.migrations.tracker import (
     AsyncMigrationTracker,
     SyncMigrationTracker,
@@ -26,7 +28,8 @@ from sqlspec.utils.text import normalize_identifier, quote_identifier
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
+    from sqlspec.driver._async import AsyncDriverAdapterBase
+    from sqlspec.driver._sync import SyncDriverAdapterBase
     from sqlspec.migrations.base import AppliedMigrationRecord
 
 __all__ = ("OracleAsyncMigrationTracker", "OracleSyncMigrationTracker")
@@ -225,27 +228,6 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
 
     uses_explicit_applied_columns: ClassVar[bool] = True
 
-    def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
-        return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
-
-    def _tracking_table_ddl(self) -> CreateTable:
-        return OracleMigrationTrackerMixin._tracking_table_ddl(self)
-
-    def _current_version_query(self) -> Select:
-        return OracleMigrationTrackerMixin._current_version_query(self)
-
-    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
-        return OracleMigrationTrackerMixin._applied_migrations_query(self, include_down_checksum=include_down_checksum)
-
-    def _next_execution_sequence_query(self) -> Select:
-        return OracleMigrationTrackerMixin._next_execution_sequence_query(self)
-
-    def _check_versions_query(self, versions: "list[str]") -> Select:
-        return OracleMigrationTrackerMixin._check_versions_query(self, versions)
-
-    def _applied_by(self) -> str:
-        return OracleMigrationTrackerMixin._applied_by(self)
-
     def ensure_tracking_table(self, driver: "SyncDriverAdapterBase") -> None:
         """Create the migration tracking table if it doesn't exist.
 
@@ -399,6 +381,27 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
         driver.commit()
         _log_version_updated(driver, old_version, new_version)
 
+    def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
+        return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
+
+    def _tracking_table_ddl(self) -> CreateTable:
+        return OracleMigrationTrackerMixin._tracking_table_ddl(self)
+
+    def _current_version_query(self) -> Select:
+        return OracleMigrationTrackerMixin._current_version_query(self)
+
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
+        return OracleMigrationTrackerMixin._applied_migrations_query(self, include_down_checksum=include_down_checksum)
+
+    def _next_execution_sequence_query(self) -> Select:
+        return OracleMigrationTrackerMixin._next_execution_sequence_query(self)
+
+    def _check_versions_query(self, versions: "list[str]") -> Select:
+        return OracleMigrationTrackerMixin._check_versions_query(self, versions)
+
+    def _applied_by(self) -> str:
+        return OracleMigrationTrackerMixin._applied_by(self)
+
     def _migrate_schema_if_needed(self, driver: "SyncDriverAdapterBase") -> None:
         """Check for and add any missing columns to the tracking table.
 
@@ -457,27 +460,6 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
     """Oracle-specific async migration tracker."""
 
     uses_explicit_applied_columns: ClassVar[bool] = True
-
-    def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
-        return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
-
-    def _tracking_table_ddl(self) -> CreateTable:
-        return OracleMigrationTrackerMixin._tracking_table_ddl(self)
-
-    def _current_version_query(self) -> Select:
-        return OracleMigrationTrackerMixin._current_version_query(self)
-
-    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
-        return OracleMigrationTrackerMixin._applied_migrations_query(self, include_down_checksum=include_down_checksum)
-
-    def _next_execution_sequence_query(self) -> Select:
-        return OracleMigrationTrackerMixin._next_execution_sequence_query(self)
-
-    def _check_versions_query(self, versions: "list[str]") -> Select:
-        return OracleMigrationTrackerMixin._check_versions_query(self, versions)
-
-    def _applied_by(self) -> str:
-        return OracleMigrationTrackerMixin._applied_by(self)
 
     async def ensure_tracking_table(self, driver: "AsyncDriverAdapterBase") -> None:
         """Create the migration tracking table if it doesn't exist.
@@ -632,6 +614,27 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
 
         await driver.commit()
         _log_version_updated(driver, old_version, new_version)
+
+    def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
+        return OracleMigrationTrackerMixin._qualify_version_table(self, version_table_name, version_table_schema)
+
+    def _tracking_table_ddl(self) -> CreateTable:
+        return OracleMigrationTrackerMixin._tracking_table_ddl(self)
+
+    def _current_version_query(self) -> Select:
+        return OracleMigrationTrackerMixin._current_version_query(self)
+
+    def _applied_migrations_query(self, *, include_down_checksum: bool = True) -> Select:
+        return OracleMigrationTrackerMixin._applied_migrations_query(self, include_down_checksum=include_down_checksum)
+
+    def _next_execution_sequence_query(self) -> Select:
+        return OracleMigrationTrackerMixin._next_execution_sequence_query(self)
+
+    def _check_versions_query(self, versions: "list[str]") -> Select:
+        return OracleMigrationTrackerMixin._check_versions_query(self, versions)
+
+    def _applied_by(self) -> str:
+        return OracleMigrationTrackerMixin._applied_by(self)
 
     async def _migrate_schema_if_needed(self, driver: "AsyncDriverAdapterBase") -> None:
         """Check for and add any missing columns to the tracking table.

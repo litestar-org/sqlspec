@@ -1,6 +1,8 @@
 """Explicit tenant sessions preserve context across the complete session lifetime."""
 
 import asyncio
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -24,7 +26,9 @@ from sqlspec.adapters.pymssql import PymssqlConfig
 from sqlspec.adapters.spanner import SpannerAsyncConfig, SpannerSyncConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.base import coerce_sqlspec
+from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.core import StatementConfig
+from sqlspec.core.config_runtime import AsyncTenantSessionContext, SyncTenantSessionContext
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.loader import SQLFileLoader
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
@@ -284,3 +288,153 @@ def test_coerce_sqlspec_normalizes_registry_single_config_and_sequence() -> None
 def test_coerce_sqlspec_rejects_invalid_inputs(invalid: Any) -> None:
     with pytest.raises(ImproperConfigurationError, match="SQLSpecPlugin expects"):
         coerce_sqlspec(invalid)
+
+
+class _SyncTenantStubConfig(SyncDatabaseConfig[Any, Any, Any]):
+    __slots__ = ("events", "failure_stage")
+    supports_tenant_strategy = True
+
+    def __init__(self, *, failure_stage: str | None = None, **kwargs: Any) -> None:
+        self.events: list[tuple[str, str | None]] = []
+        self.failure_stage = failure_stage
+        super().__init__(**kwargs)
+
+    def _create_pool(self) -> Any:
+        return object()
+
+    def _close_pool(self) -> None:
+        return None
+
+    def _resolve_tenant_strategy(self, strategy: Any) -> Any:
+        if strategy is True:
+            return SimpleNamespace(checkout=lambda *_a, **_kw: None, checkin=lambda *_a, **_kw: None)
+        return strategy
+
+    def _provide_session_impl(self, *args: Any, **kwargs: Any) -> Any:
+        self.events.append(("provide_session", TenantContext.get_tenant_id()))
+        if self.failure_stage == "provide_session":
+            raise RuntimeError("provide_session failed")
+
+        @contextmanager
+        def _session() -> Generator[str]:
+            self.events.append(("enter", TenantContext.get_tenant_id()))
+            if self.failure_stage == "enter":
+                raise RuntimeError("enter failed")
+            try:
+                yield "sync-session"
+            finally:
+                self.events.append(("exit", TenantContext.get_tenant_id()))
+
+        return _session()
+
+
+class _AsyncTenantStubConfig(AsyncDatabaseConfig[Any, Any, Any]):
+    __slots__ = ("events", "failure_stage")
+    supports_tenant_strategy = True
+
+    def __init__(self, *, failure_stage: str | None = None, **kwargs: Any) -> None:
+        self.events: list[tuple[str, str | None]] = []
+        self.failure_stage = failure_stage
+        super().__init__(**kwargs)
+
+    async def _create_pool(self) -> Any:
+        return object()
+
+    async def _close_pool(self) -> None:
+        return None
+
+    def _resolve_tenant_strategy(self, strategy: Any) -> Any:
+        if strategy is True:
+
+            async def _noop(*_a: Any, **_kw: Any) -> None:
+                return None
+
+            return SimpleNamespace(checkout=_noop, checkin=_noop)
+        return strategy
+
+    def _provide_session_impl(self, *args: Any, **kwargs: Any) -> Any:
+        self.events.append(("provide_session", TenantContext.get_tenant_id()))
+        if self.failure_stage == "provide_session":
+            raise RuntimeError("provide_session failed")
+
+        @asynccontextmanager
+        async def _session() -> AsyncGenerator[str]:
+            self.events.append(("enter", TenantContext.get_tenant_id()))
+            if self.failure_stage == "enter":
+                raise RuntimeError("enter failed")
+            try:
+                yield "async-session"
+            finally:
+                self.events.append(("exit", TenantContext.get_tenant_id()))
+
+        return _session()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failure_stage", [None, "provide_session", "enter"])
+async def test_compiled_tenant_session_context_binds_and_cleans_up(
+    asynchronous: bool, failure_stage: str | None
+) -> None:
+    config: Any = (
+        _AsyncTenantStubConfig(failure_stage=failure_stage, driver_features={"tenant_strategy": True})
+        if asynchronous
+        else _SyncTenantStubConfig(failure_stage=failure_stage, driver_features={"tenant_strategy": True})
+    )
+    context: Any = config.provide_session(tenant="tenant-a")
+
+    with TenantContext.scope("outer") as outer:
+        if asynchronous:
+            assert isinstance(context, AsyncTenantSessionContext)
+            if failure_stage is None:
+                async with context as session:
+                    assert session == "async-session"
+                    assert TenantContext.get_tenant_id() == "tenant-a"
+                assert config.events == [("provide_session", "tenant-a"), ("enter", "tenant-a"), ("exit", "tenant-a")]
+            else:
+                with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+                    async with context:
+                        pytest.fail("failing enter must not yield")
+                expected_events = (
+                    [("provide_session", "tenant-a")]
+                    if failure_stage == "provide_session"
+                    else [("provide_session", "tenant-a"), ("enter", "tenant-a")]
+                )
+                assert config.events == expected_events
+        else:
+            assert isinstance(context, SyncTenantSessionContext)
+            if failure_stage is None:
+                with context as session:
+                    assert session == "sync-session"
+                    assert TenantContext.get_tenant_id() == "tenant-a"
+                assert config.events == [("provide_session", "tenant-a"), ("enter", "tenant-a"), ("exit", "tenant-a")]
+            else:
+                with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+                    with context:
+                        pytest.fail("failing enter must not yield")
+                expected_events = (
+                    [("provide_session", "tenant-a")]
+                    if failure_stage == "provide_session"
+                    else [("provide_session", "tenant-a"), ("enter", "tenant-a")]
+                )
+                assert config.events == expected_events
+        assert TenantContext.get() is outer
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_compiled_tenant_session_context_rejects_missing_strategy_on_enter(asynchronous: bool) -> None:
+    config: Any = _AsyncTenantStubConfig() if asynchronous else _SyncTenantStubConfig()
+    context: Any = config.provide_session(tenant="tenant-a")
+
+    with TenantContext.scope("outer") as outer:
+        if asynchronous:
+            assert isinstance(context, AsyncTenantSessionContext)
+            with pytest.raises(ImproperConfigurationError, match="tenant_strategy"):
+                async with context:
+                    pytest.fail("missing tenant_strategy must fail on enter")
+        else:
+            assert isinstance(context, SyncTenantSessionContext)
+            with pytest.raises(ImproperConfigurationError, match="tenant_strategy"):
+                with context:
+                    pytest.fail("missing tenant_strategy must fail on enter")
+        assert TenantContext.get() is outer
+        assert config.events == []

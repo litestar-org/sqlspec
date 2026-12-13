@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 import sqlspec.core._pipeline as pipeline_module
 from sqlspec.core import SQL, get_pipeline_metrics, reset_pipeline_registry
-from sqlspec.core._pipeline import StatementPipelineRegistry
+from sqlspec.core._pipeline import StatementPipelineRegistry, reset_statement_pipeline_cache, resolve_pipeline_processor
+from sqlspec.core.compiler import SQLProcessor
 from sqlspec.core.parameters import ParameterConverter, ParameterStyle, ParameterStyleConfig, ParameterValidator
 from sqlspec.core.statement import StatementConfig
 from tests.conftest import requires_interpreted, requires_patchable_internals
@@ -172,3 +173,60 @@ def test_pipeline_retains_strong_config_reference() -> None:
     pipeline = next(iter(registry._pipelines.values()))
     assert pipeline.config is config
     assert pipeline.config.parameter_config.output_transformer is transform
+
+
+def test_resolve_pipeline_processor_caches_and_resets() -> None:
+    reset_statement_pipeline_cache()
+    config = StatementConfig(dialect="sqlite")
+
+    first = resolve_pipeline_processor(config)
+    second = resolve_pipeline_processor(config)
+
+    assert isinstance(first, SQLProcessor)
+    assert first is second
+    assert config._cached_pipeline is not None
+    assert config._cached_pipeline_epoch > 0
+
+    reset_statement_pipeline_cache()
+    assert config._cached_pipeline is None
+    assert config._cached_pipeline_epoch == 0
+
+    third = resolve_pipeline_processor(config)
+    assert isinstance(third, SQLProcessor)
+    assert third is not first
+
+
+def test_resolve_processor_invalidates_on_lru_eviction() -> None:
+    registry = StatementPipelineRegistry(max_pipelines=1)
+    config_a = StatementConfig(dialect="sqlite")
+    config_a_alias = StatementConfig(dialect="sqlite")
+    config_b = StatementConfig(dialect="postgres")
+
+    proc_a1 = registry.resolve_processor(config_a)
+    proc_a_alias = registry.resolve_processor(config_a_alias)
+    assert proc_a1 is not None
+    assert proc_a_alias is proc_a1
+
+    proc_b = registry.resolve_processor(config_b)
+    assert proc_b is not None
+    assert proc_b is not proc_a1
+    assert config_a._cached_pipeline is None
+    assert config_a._cached_pipeline_epoch == 0
+
+    proc_a2 = registry.resolve_processor(config_a)
+    assert proc_a2 is not None
+    assert proc_a2 is not proc_a1
+
+    registry.resolve_processor(config_b)
+    proc_a_alias_after_evict = registry.resolve_processor(config_a_alias)
+    assert proc_a_alias_after_evict is not None
+    assert proc_a_alias_after_evict is not proc_a1
+
+
+@requires_patchable_internals
+def test_resolve_pipeline_processor_returns_none_when_metrics_enabled() -> None:
+    config = StatementConfig(dialect="sqlite")
+    with patch.object(pipeline_module, "_RECORD_PIPELINE_METRICS", True):
+        assert resolve_pipeline_processor(config) is None
+        registry = StatementPipelineRegistry()
+        assert registry.resolve_processor(config) is None

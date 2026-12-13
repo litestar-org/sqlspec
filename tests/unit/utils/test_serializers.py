@@ -6,7 +6,9 @@ Tests for the canonical JSON serialization surface and contract-level regression
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -20,10 +22,12 @@ from sqlspec.utils.serializers import (
     numpy_array_dec_hook,
     numpy_array_enc_hook,
     schema_dump,
+    serialize_collection,
     to_json,
 )
 from sqlspec.utils.serializers._numpy import numpy_array_predicate
 from sqlspec.utils.serializers._schema import reset_serializer_cache
+from tests.conftest import requires_patchable_internals
 
 
 def test_to_json_basic_types() -> None:
@@ -405,14 +409,17 @@ def test_module_all_exports() -> None:
         "SchemaSerializer",
         "TypeEncodersMap",
         "from_json",
+        "from_jsonl",
         "get_collection_serializer",
         "get_serializer_metrics",
+        "normalize_json_builtins",
         "numpy_array_dec_hook",
         "numpy_array_enc_hook",
         "reset_serializer_cache",
         "schema_dump",
         "serialize_collection",
         "to_json",
+        "to_jsonl",
     }
     assert set(__all__) == expected
 
@@ -611,11 +618,13 @@ def test_numpy_serialization_with_to_json() -> None:
     assert decoded_list == [1.0, 2.0, 3.0]
 
 
+@requires_patchable_internals
 def test_structural_encoder_resolution_is_cached_by_exact_type(monkeypatch: pytest.MonkeyPatch) -> None:
     """Structural probes should run once per concrete type."""
     from sqlspec.utils.serializers import _json as json_module
+    from sqlspec.utils.serializers._json import JSONTypeEncoder
 
-    json_module._STRUCTURAL_ENCODER_CACHE.clear()
+    JSONTypeEncoder.reset_structural_cache()
 
     @dataclass
     class _Payload:
@@ -630,12 +639,15 @@ def test_structural_encoder_resolution_is_cached_by_exact_type(monkeypatch: pyte
         return original_probe(value)
 
     monkeypatch.setattr(json_module, "is_dataclass_instance", count_probe)
-    assert json_module._structural_encoder(_Payload(id=1)) == {"id": 1}
-    assert json_module._structural_encoder(_Payload(id=2)) == {"id": 2}
-    assert call_count == 1
-    json_module._STRUCTURAL_ENCODER_CACHE.clear()
+    try:
+        assert JSONTypeEncoder._structural_encoder(_Payload(id=1)) == {"id": 1}
+        assert JSONTypeEncoder._structural_encoder(_Payload(id=2)) == {"id": 2}
+        assert call_count == 1
+    finally:
+        JSONTypeEncoder.reset_structural_cache()
 
 
+@requires_patchable_internals
 def test_schema_serializer_cache_is_lru_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Schema serializer cache should evict least-recently-used entries."""
     from sqlspec.utils.serializers import _schema as schema_module
@@ -789,7 +801,7 @@ def test_schema_dump_dataclass_fields_are_precomputed_per_serializer(monkeypatch
 
 
 def test_schema_dump_wire_format_opt_out_msgspec_dump_modes_use_one_parameterized_function() -> None:
-    """Flat msgspec dumps use msgspec.structs.asdict while other modes use _dump_msgspec_struct."""
+    """Flat msgspec dumps use msgspec.structs.asdict while other modes use MsgspecDumper."""
     import msgspec
 
     from sqlspec.utils.serializers import _schema as schema_module
@@ -800,13 +812,15 @@ def test_schema_dump_wire_format_opt_out_msgspec_dump_modes_use_one_parameterize
     class _Outer(msgspec.Struct):
         user: _User
 
-    dump_function = getattr(schema_module, "_dump_msgspec_struct")
+    assert not hasattr(schema_module, "_dump_msgspec_struct")
+    assert not hasattr(schema_module, "_MSGSPEC_FLAT_STRUCT_CACHE")
+
     flat_pipeline = get_collection_serializer(_User(user_id="first"), exclude_unset=False, wire_format=False)
     assert getattr(flat_pipeline, "_dump") is msgspec.structs.asdict
     nested_pipeline = get_collection_serializer(
         _Outer(user=_User(user_id="first")), exclude_unset=False, wire_format=False
     )
-    assert getattr(getattr(nested_pipeline, "_dump"), "func") is dump_function
+    assert isinstance(getattr(nested_pipeline, "_dump"), schema_module.MsgspecDumper)
     assert schema_dump(_Outer(user=_User(user_id="first")), exclude_unset=False, wire_format=False) == {
         "user": {"user_id": "first"}
     }
@@ -814,7 +828,7 @@ def test_schema_dump_wire_format_opt_out_msgspec_dump_modes_use_one_parameterize
         pipeline = get_collection_serializer(
             _User(user_id="first"), exclude_unset=exclude_unset, wire_format=wire_format
         )
-        assert getattr(getattr(pipeline, "_dump"), "func") is dump_function
+        assert isinstance(getattr(pipeline, "_dump"), schema_module.MsgspecDumper)
 
 
 def test_schema_dump_wire_format_opt_out_pydantic_unaffected_by_wire_format() -> None:
@@ -1059,13 +1073,14 @@ def test_msgspec_serializer_decode_error_avoids_double_parsing(monkeypatch: pyte
     import msgspec
 
     from sqlspec.utils.serializers import _json as json_module
-    from sqlspec.utils.serializers._json import MsgspecSerializer
+    from sqlspec.utils.serializers._json import BaseJSONSerializer, MsgspecSerializer
 
-    def fail_fallback() -> Any:
+    def fail_fallback(cls: type[Any]) -> Any:
         pytest.fail("Fallback serializer should not be called on DecodeError")
 
-    monkeypatch.setattr(json_module, "_orjson_fallback", fail_fallback)
-    monkeypatch.setattr(json_module, "_stdlib_fallback", fail_fallback)
+    assert not hasattr(json_module, "_orjson_fallback")
+    assert not hasattr(json_module, "_orjson_fallback_serializer")
+    monkeypatch.setattr(BaseJSONSerializer, "_stdlib_fallback", classmethod(fail_fallback))
 
     serializer = MsgspecSerializer()
     with pytest.raises(msgspec.DecodeError):
@@ -1080,8 +1095,8 @@ def test_msgspec_serializer_jsonl_encode_and_decode(monkeypatch: pytest.MonkeyPa
     """encode_jsonl, decode_jsonl, to_jsonl, and from_jsonl handle sequences, generators, and blanks."""
     import msgspec.json
 
-    from sqlspec.utils.serializers import _json as json_module
-    from sqlspec.utils.serializers._json import MsgspecSerializer, from_jsonl, to_jsonl
+    from sqlspec.utils.serializers import from_jsonl, to_jsonl
+    from sqlspec.utils.serializers._json import MsgspecSerializer
 
     rows = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
     encoded = to_jsonl(rows)
@@ -1101,7 +1116,7 @@ def test_msgspec_serializer_jsonl_encode_and_decode(monkeypatch: pytest.MonkeyPa
     assert serializer.decode_jsonl(encoded.decode("utf-8")) == rows
 
     monkeypatch.setattr(msgspec, "__version__", "0.22.0")
-    assert json_module._msgspec_supports_encode_lines(msgspec.json.Encoder) is False
+    assert MsgspecSerializer._msgspec_supports_encode_lines(msgspec.json.Encoder) is False
 
 
 def test_lazy_type_encoders_snapshot_and_enc_hook_exact_lookup() -> None:
@@ -1110,7 +1125,7 @@ def test_lazy_type_encoders_snapshot_and_enc_hook_exact_lookup() -> None:
     import uuid
     from pathlib import PurePosixPath
 
-    from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, _enc_hook, _LazyTypeEncoders
+    from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, JSONTypeEncoder, _LazyTypeEncoders
 
     class _Status(enum.IntEnum):
         OK = 200
@@ -1129,8 +1144,692 @@ def test_lazy_type_encoders_snapshot_and_enc_hook_exact_lookup() -> None:
     assert snap2 is not snap1
     assert _CustomBox in snap2
 
-    hook = _enc_hook(registry)
+    hook = JSONTypeEncoder(registry)
     assert hook(_CustomBox("v1")) == "v1"
     assert hook(_Status.OK) == 200
     assert hook(PurePosixPath("/tmp/file")) == "/tmp/file"
     assert hook(uuid.UUID("12345678-1234-5678-1234-567812345678")) == "12345678-1234-5678-1234-567812345678"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (pytest.param(19.99, 19.99, id="finite_float")),
+        (pytest.param(float("nan"), None, id="nan")),
+        (pytest.param(float("inf"), None, id="pos_inf")),
+        (pytest.param(float("-inf"), None, id="neg_inf")),
+    ],
+)
+def test_normalize_json_builtins_floats_match_round_trip(payload: Any, expected: Any) -> None:
+    """normalize_json_builtins normalizes finite and non-finite floats identically to from_json(to_json())."""
+    from sqlspec.utils.serializers import normalize_json_builtins
+
+    assert normalize_json_builtins(payload) == expected
+    assert normalize_json_builtins(payload) == from_json(to_json(payload))
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("use_msgspec", [True, False])
+def test_normalize_json_builtins_decimals_nested_and_rich_types(
+    monkeypatch: pytest.MonkeyPatch, use_msgspec: bool
+) -> None:
+    """normalize_json_builtins handles Decimal, Decimal subclasses, non-finite floats, UUID, and datetime."""
+    import datetime as dt
+    import uuid
+    from decimal import Decimal
+
+    from sqlspec.typing import MSGSPEC_INSTALLED
+    from sqlspec.utils.serializers import _json as json_module
+    from sqlspec.utils.serializers import normalize_json_builtins
+
+    if use_msgspec and not MSGSPEC_INSTALLED:
+        pytest.skip("msgspec not installed")
+
+    class _CurrencyDecimal(Decimal):
+        pass
+
+    monkeypatch.setattr(json_module, "MSGSPEC_INSTALLED", use_msgspec)
+    monkeypatch.setattr(json_module, "_default_serializer", None)
+
+    uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    ts = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
+    payload = {
+        "exact_decimal": Decimal("19.99"),
+        "zero_decimal": Decimal(0),
+        "nan_decimal": Decimal("NaN"),
+        "inf_decimal": Decimal("Infinity"),
+        "neg_inf_decimal": Decimal("-Infinity"),
+        "sub_decimal": _CurrencyDecimal("42.50"),
+        "nested_list": [float("nan"), float("inf"), float("-inf"), Decimal("1.25"), {"uid": uid, "ts": ts}],
+        "tuple_vals": (Decimal("3.5"), float("nan")),
+    }
+    expected = {
+        "exact_decimal": 19.99,
+        "zero_decimal": 0.0,
+        "nan_decimal": None,
+        "inf_decimal": None,
+        "neg_inf_decimal": None,
+        "sub_decimal": 42.5,
+        "nested_list": [None, None, None, 1.25, {"uid": str(uid), "ts": "2026-01-02T03:04:05Z"}],
+        "tuple_vals": [3.5, None],
+    }
+
+    normalized = normalize_json_builtins(payload)
+    assert normalized == expected
+    assert isinstance(normalized["exact_decimal"], float)
+    assert isinstance(normalized["sub_decimal"], float)
+    assert isinstance(payload["exact_decimal"], Decimal)
+
+    if use_msgspec:
+        assert normalize_json_builtins(Decimal("sNaN")) is None
+        assert normalize_json_builtins(Decimal("1e1000")) is None
+        assert normalized == from_json(to_json(payload))
+
+    with pytest.raises(TypeError, match="unsupported"):
+        normalize_json_builtins({"bad": object()})
+
+
+def test_normalize_json_builtins_preserves_custom_decimal_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS, normalize_json_builtins
+
+    monkeypatch.setitem(DEFAULT_TYPE_ENCODERS, Decimal, str)
+    assert normalize_json_builtins({"amount": Decimal("9007199254740993.00")}) == {"amount": "9007199254740993.00"}
+
+
+def test_normalize_json_builtins_invokes_decimal_subclass_custom_encoder() -> None:
+    """Decimal subclasses invoke registered custom encoders while exact Decimal converts to float."""
+    from decimal import Decimal
+
+    from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS, normalize_json_builtins
+
+    class _TaggedDecimal(Decimal):
+        pass
+
+    DEFAULT_TYPE_ENCODERS[_TaggedDecimal] = lambda value: f"tagged:{value}"
+    try:
+        payload = {"exact": Decimal("2.5"), "tagged": _TaggedDecimal("2.5")}
+        assert normalize_json_builtins(payload) == {"exact": 2.5, "tagged": "tagged:2.5"}
+    finally:
+        DEFAULT_TYPE_ENCODERS.pop(_TaggedDecimal, None)
+
+
+@pytest.mark.parametrize(("extra_encoders", "expected_exact"), [({}, 1.5), ({Decimal: str}, "1.5")])
+def test_msgspec_serializer_decimal_subclass_encoder_precedence(
+    extra_encoders: dict[type, Any], expected_exact: Any
+) -> None:
+    """MsgspecSerializer avoids native Decimal shortcutting when a Decimal subclass encoder is registered."""
+    from decimal import Decimal
+
+    from sqlspec.typing import MSGSPEC_INSTALLED
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    if not MSGSPEC_INSTALLED:
+        pytest.skip("msgspec not installed")
+
+    class _MoneyDecimal(Decimal):
+        pass
+
+    class _SubMoneyDecimal(_MoneyDecimal):
+        pass
+
+    encoders: dict[type, Any] = {**extra_encoders, _MoneyDecimal: lambda value: f"USD {value}"}
+    serializer = MsgspecSerializer(type_encoders=encoders)
+    assert serializer._resolve_decimal_format(encoders) is serializer._enc_hook
+
+    encoded = json.loads(
+        serializer.encode({"exact": Decimal("1.5"), "money": _MoneyDecimal("9.99"), "sub": _SubMoneyDecimal("4.25")})
+    )
+    assert encoded == {"exact": expected_exact, "money": "USD 9.99", "sub": "USD 4.25"}
+
+
+@requires_patchable_internals
+def test_msgspec_serializer_encode_lines_logs_fallback_once_per_instance(caplog: pytest.LogCaptureFixture) -> None:
+    """MsgspecSerializer.encode_jsonl emits at most one fallback log per serializer instance."""
+    import logging
+
+    from sqlspec.typing import MSGSPEC_INSTALLED
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    if not MSGSPEC_INSTALLED:
+        pytest.skip("msgspec not installed")
+
+    class FailingLinesEncoder:
+        def encode_lines(self, rows: Any) -> bytes:
+            msg = "encode_lines failure"
+            raise ValueError(msg)
+
+        def encode_into(self, row: Any, buffer: bytearray, offset: int) -> None:
+            msg = "encode_into failure"
+            raise ValueError(msg)
+
+    rows = [{"greeting": "café"}, {"rocket": "🚀"}]
+    serializer = MsgspecSerializer()
+    other_serializer = MsgspecSerializer()
+    object.__setattr__(serializer, "_encoder", FailingLinesEncoder())
+    object.__setattr__(serializer, "_use_encode_lines", True)
+    object.__setattr__(other_serializer, "_encoder", FailingLinesEncoder())
+    object.__setattr__(other_serializer, "_use_encode_lines", True)
+
+    with caplog.at_level(logging.DEBUG, logger="sqlspec.utils.serializers._json"):
+        first = serializer.encode_jsonl(rows)
+        second = serializer.encode_jsonl(rows)
+        third = other_serializer.encode_jsonl(rows)
+
+    assert "café".encode() in first
+    assert serializer.decode_jsonl(first) == rows
+    assert serializer.decode_jsonl(second) == rows
+    assert other_serializer.decode_jsonl(third) == rows
+
+    fallback_records = [
+        record
+        for record in caplog.records
+        if record.name == "sqlspec.utils.serializers._json" and "Msgspec JSON encode failed" in record.getMessage()
+    ]
+    assert len(fallback_records) == 2
+    assert all("encode_lines failure" in record.getMessage() for record in fallback_records)
+
+
+def test_json_type_encoder_structural_cache_partial_half_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """JSONTypeEncoder structural cache evicts only the older half when reaching max size."""
+    from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, JSONTypeEncoder
+
+    JSONTypeEncoder.reset_structural_cache()
+    monkeypatch.setattr(JSONTypeEncoder, "_structural_cache_max_size", 4)
+
+    @dataclass
+    class _Item0:
+        v: int
+
+    @dataclass
+    class _Item1:
+        v: int
+
+    @dataclass
+    class _Item2:
+        v: int
+
+    @dataclass
+    class _Item3:
+        v: int
+
+    @dataclass
+    class _Item4:
+        v: int
+
+    encoder = JSONTypeEncoder(DEFAULT_TYPE_ENCODERS)
+    try:
+        for cls in (_Item0, _Item1, _Item2, _Item3):
+            assert encoder(cls(v=1)) == {"v": 1}
+        assert len(JSONTypeEncoder._structural_cache) == 4
+
+        assert encoder(_Item4(v=2)) == {"v": 2}
+        cache = JSONTypeEncoder._structural_cache
+        assert len(cache) == 3
+        assert _Item0 not in cache
+        assert _Item1 not in cache
+        assert _Item2 in cache
+        assert _Item3 in cache
+        assert _Item4 in cache
+
+        JSONTypeEncoder.reset_structural_cache()
+        assert JSONTypeEncoder._structural_cache == {}
+    finally:
+        JSONTypeEncoder.reset_structural_cache()
+
+
+def test_lazy_type_encoders_concurrent_reads_use_atomic_snapshots() -> None:
+    """Concurrent readers iterating _LazyTypeEncoders never observe half-populated or mutating state."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlspec.utils.serializers._json import DEFAULT_TYPE_ENCODERS, _LazyTypeEncoders
+
+    registry = _LazyTypeEncoders({**DEFAULT_TYPE_ENCODERS})
+    dynamic_types = [type(f"_DynamicType{i}", (), {}) for i in range(64)]
+
+    def constant_encoder(index: int) -> "Callable[[Any], Any]":
+        def encode(_value: Any) -> Any:
+            return index
+
+        return encode
+
+    def writer() -> None:
+        for idx, dyn_type in enumerate(dynamic_types):
+            registry[dyn_type] = constant_encoder(idx)
+        for dyn_type in dynamic_types:
+            registry.pop(dyn_type, None)
+
+    def reader() -> int:
+        total = 0
+        for _ in range(100):
+            keys = list(registry)
+            items = list(registry.items())
+            total += len(keys) + len(items) + len(registry.copy())
+        return total
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(writer), *(executor.submit(reader) for _ in range(3))]
+        for future in futures:
+            future.result(timeout=10)
+
+
+def test_msgspec_dumper_unified_cache_eviction_and_reset_preserves_asdict_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MsgspecDumper stores (field_pairs, is_flat) together with partial eviction and full reset."""
+    import msgspec
+
+    from sqlspec.utils.serializers import _schema as schema_module
+    from sqlspec.utils.serializers._schema import MsgspecDumper
+
+    reset_serializer_cache()
+    assert not hasattr(schema_module, "_MSGSPEC_FLAT_STRUCT_CACHE")
+    for removed_name in (
+        "_dump_identity_dict",
+        "_dump_msgspec_nested",
+        "_dump_msgspec_struct",
+        "_dump_dataclass",
+        "_dump_pydantic",
+        "_dump_dict_attr",
+        "_dump_mapping",
+        "_dump_function",
+    ):
+        assert not hasattr(schema_module, removed_name)
+
+    monkeypatch.setattr(MsgspecDumper, "_cache_max_size", 4)
+    struct_types = [
+        msgspec.defstruct(f"_FlatEvict{idx}", [("user_id", str), ("count", int)], rename="camel") for idx in range(5)
+    ]
+
+    for idx in range(4):
+        pipeline = get_collection_serializer(
+            struct_types[idx](user_id=f"u{idx}", count=idx), exclude_unset=False, wire_format=False
+        )
+        assert getattr(pipeline, "_dump") is msgspec.structs.asdict
+
+    assert len(MsgspecDumper._plan_cache) == 4
+    fifth_pipeline = get_collection_serializer(
+        struct_types[4](user_id="u4", count=4), exclude_unset=False, wire_format=False
+    )
+    assert getattr(fifth_pipeline, "_dump") is msgspec.structs.asdict
+    assert len(MsgspecDumper._plan_cache) == 3
+    assert (struct_types[0], False) not in MsgspecDumper._plan_cache
+    assert (struct_types[1], False) not in MsgspecDumper._plan_cache
+    assert (struct_types[2], False) in MsgspecDumper._plan_cache
+    assert (struct_types[3], False) in MsgspecDumper._plan_cache
+    assert (struct_types[4], False) in MsgspecDumper._plan_cache
+
+    reused_pipeline = get_collection_serializer(
+        struct_types[0](user_id="u0", count=0), exclude_unset=False, wire_format=False
+    )
+    assert getattr(reused_pipeline, "_dump") is msgspec.structs.asdict
+
+    generation_before = schema_module._SERIALIZER_RESET_GENERATION
+    reset_serializer_cache()
+    assert schema_module._SERIALIZER_RESET_GENERATION == generation_before + 1
+    assert MsgspecDumper._plan_cache == {}
+
+    post_reset_pipeline = get_collection_serializer(
+        struct_types[2](user_id="u2", count=2), exclude_unset=False, wire_format=False
+    )
+    assert getattr(post_reset_pipeline, "_dump") is msgspec.structs.asdict
+    assert post_reset_pipeline.dump_one(struct_types[2](user_id="u2", count=2)) == {"user_id": "u2", "count": 2}
+
+
+@pytest.mark.parametrize("exclude_unset", [False, True])
+def test_pydantic_dumper_fast_path_batch_and_exclude_unset(exclude_unset: bool) -> None:
+    """PydanticDumper uses SchemaSerializer/TypeAdapter batch fast path only when exclude_unset is False."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    from sqlspec.utils.serializers._schema import PydanticDumper
+
+    class _Item(pydantic.BaseModel):
+        item_id: int
+        label: str = "default"
+
+    class _SubItem(_Item):
+        extra_tag: str = "sub"
+
+    reset_serializer_cache()
+    first = _Item(item_id=1)
+    second = _Item(item_id=2, label="custom")
+    pipeline = get_collection_serializer(first, exclude_unset=exclude_unset)
+    dumper = getattr(pipeline, "_dump")
+    assert isinstance(dumper, PydanticDumper)
+
+    expected: list[dict[str, Any]]
+    expected_mixed: list[dict[str, Any]]
+    if exclude_unset:
+        assert dumper._serializer is None
+        assert dumper._list_serializer is None
+        expected = [{"item_id": 1}, {"item_id": 2, "label": "custom"}]
+        expected_mixed = [{"item_id": 1}, {"item_id": 3}]
+    else:
+        assert type(dumper._serializer).__name__ == "SchemaSerializer"
+        assert type(dumper._list_serializer).__name__ == "SchemaSerializer"
+        expected = [{"item_id": 1, "label": "default"}, {"item_id": 2, "label": "custom"}]
+        expected_mixed = [{"item_id": 1, "label": "default"}, {"item_id": 3, "label": "default", "extra_tag": "sub"}]
+
+    assert schema_dump(first, exclude_unset=exclude_unset) == expected[0]
+    assert pipeline.dump_many([first, second]) == expected
+    assert pipeline.dump_many(item for item in (first, second)) == expected
+    assert serialize_collection([first, second], exclude_unset=exclude_unset) == expected
+    assert serialize_collection([first, _SubItem(item_id=3)], exclude_unset=exclude_unset) == expected_mixed
+    assert pipeline.dump_many([first, _SubItem(item_id=3)]) == expected_mixed
+
+
+def test_pydantic_dumper_defer_build_and_custom_model_dump_override() -> None:
+    """PydanticDumper never caches incomplete defer_build models and honors model_dump overrides."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    from sqlspec.utils.serializers._schema import PydanticDumper
+
+    class _Deferred(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(defer_build=True)
+        item_id: int
+        name: str
+
+    class _CustomDump(pydantic.BaseModel):
+        item_id: int
+        token: str = "test-token-placeholder"
+
+        def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+            base = super().model_dump(**kwargs)
+            base["custom"] = True
+            return base
+
+    reset_serializer_cache()
+    incomplete_instance = _Deferred.model_construct(item_id=1, name="alpha")
+    assert getattr(_Deferred, "__pydantic_complete__", False) is False
+    assert PydanticDumper.resolve_plan(_Deferred) is None
+    assert _Deferred not in PydanticDumper._plan_cache
+
+    assert schema_dump(incomplete_instance, exclude_unset=False) == {"item_id": 1, "name": "alpha"}
+    assert getattr(_Deferred, "__pydantic_complete__", False) is True
+
+    rebuilt_pipeline = get_collection_serializer(_Deferred(item_id=2, name="beta"), exclude_unset=False)
+    rebuilt_dumper = getattr(rebuilt_pipeline, "_dump")
+    assert isinstance(rebuilt_dumper, PydanticDumper)
+    assert type(rebuilt_dumper._serializer).__name__ == "SchemaSerializer"
+    assert type(rebuilt_dumper._list_serializer).__name__ == "SchemaSerializer"
+    assert serialize_collection(
+        [_Deferred(item_id=2, name="beta"), _Deferred(item_id=3, name="gamma")], exclude_unset=False
+    ) == [{"item_id": 2, "name": "beta"}, {"item_id": 3, "name": "gamma"}]
+
+    custom_a = _CustomDump(item_id=10)
+    custom_b = _CustomDump(item_id=20, token="test-token-placeholder")
+    custom_pipeline = get_collection_serializer(custom_a, exclude_unset=False)
+    custom_dumper = getattr(custom_pipeline, "_dump")
+    assert isinstance(custom_dumper, PydanticDumper)
+    assert custom_dumper._serializer is None
+    assert custom_dumper._list_serializer is None
+    assert schema_dump(custom_a, exclude_unset=False) == {
+        "item_id": 10,
+        "token": "test-token-placeholder",
+        "custom": True,
+    }
+    assert serialize_collection([custom_a, custom_b], exclude_unset=True) == [
+        {"item_id": 10, "custom": True},
+        {"item_id": 20, "token": "test-token-placeholder", "custom": True},
+    ]
+
+
+@pytest.mark.parametrize("field_count", [0, 1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("use_slots", [False, True])
+@pytest.mark.parametrize("exclude_unset", [False, True])
+def test_dataclass_dumper_flat_arities_and_slots(field_count: int, use_slots: bool, exclude_unset: bool) -> None:
+    """DataclassDumper supports 0..6 flat fields, slots=True, and exclude_unset modes."""
+    from dataclasses import make_dataclass
+
+    from sqlspec.utils.serializers._schema import DataclassDumper
+
+    field_defs = [(f"f{idx}", int) for idx in range(field_count)]
+    cls = make_dataclass(f"_Dc{field_count}_{int(use_slots)}", field_defs, slots=use_slots)
+    first_values = {f"f{idx}": idx for idx in range(field_count)}
+    second_values = {f"f{idx}": idx + 10 for idx in range(field_count)}
+    first = cls(**first_values)
+    second = cls(**second_values)
+
+    reset_serializer_cache()
+    pipeline = get_collection_serializer(first, exclude_unset=exclude_unset)
+    dumper = getattr(pipeline, "_dump")
+    assert isinstance(dumper, DataclassDumper)
+    assert dumper._is_flat is True
+    assert schema_dump(first, exclude_unset=exclude_unset) == first_values
+    assert pipeline.dump_many([first, second]) == [first_values, second_values]
+    assert serialize_collection([first, second], exclude_unset=exclude_unset) == [first_values, second_values]
+
+
+def test_dataclass_dumper_nested_containers_empty_and_partial_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DataclassDumper handles nested dataclasses, containers, Empty exclusion, and partial eviction."""
+    from dataclasses import make_dataclass
+
+    from sqlspec.typing import Empty
+    from sqlspec.utils.serializers._schema import DataclassDumper
+
+    @dataclass(slots=True)
+    class _Inner:
+        code: str
+        note: Any = Empty
+
+    @dataclass(slots=True)
+    class _Outer:
+        label: str
+        inner: _Inner
+        tags: list[str]
+        meta: dict[str, int]
+        optional: Any = Empty
+
+    reset_serializer_cache()
+    item = _Outer(label="root", inner=_Inner(code="ok"), tags=["a", "b"], meta={"x": 1})
+    assert schema_dump(item, exclude_unset=True) == {
+        "label": "root",
+        "inner": {"code": "ok"},
+        "tags": ["a", "b"],
+        "meta": {"x": 1},
+    }
+    assert schema_dump(item, exclude_unset=False) == {
+        "label": "root",
+        "inner": {"code": "ok", "note": Empty},
+        "tags": ["a", "b"],
+        "meta": {"x": 1},
+        "optional": Empty,
+    }
+
+    reset_serializer_cache()
+    monkeypatch.setattr(DataclassDumper, "_cache_max_size", 4)
+    dc_types = [make_dataclass(f"_EvictDc{idx}", [("v", int)]) for idx in range(5)]
+    for idx in range(4):
+        assert schema_dump(dc_types[idx](v=idx), exclude_unset=False) == {"v": idx}
+    assert len(DataclassDumper._plan_cache) == 4
+    assert schema_dump(dc_types[4](v=4), exclude_unset=False) == {"v": 4}
+    assert len(DataclassDumper._plan_cache) == 3
+    assert dc_types[0] not in DataclassDumper._plan_cache
+    assert dc_types[1] not in DataclassDumper._plan_cache
+    assert dc_types[4] in DataclassDumper._plan_cache
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_attrs_dumper_flat_direct_and_nested_fallback(monkeypatch: pytest.MonkeyPatch, use_slots: bool) -> None:
+    """AttrsDumper emits direct dicts for flat scalar classes and uses attrs.asdict for nested classes."""
+    pytest.importorskip("attrs")
+    from enum import Enum
+
+    import attrs
+
+    from sqlspec.utils.serializers._schema import AttrsDumper
+
+    class _Status(Enum):
+        ACTIVE = "active"
+
+    @attrs.define(slots=use_slots)  # type: ignore[literal-required]
+    class _FlatAttrs:
+        user_id: str = attrs.field(alias="userId")
+        count: int = 1
+        status: _Status = _Status.ACTIVE
+        computed: int = attrs.field(init=False, default=99)
+
+    @attrs.define(slots=use_slots)  # type: ignore[literal-required]
+    class _NestedAttrs:
+        name: str
+        child: _FlatAttrs
+        items: list[_FlatAttrs]
+
+    reset_serializer_cache()
+    flat_items = [_FlatAttrs(userId="u1", count=1), _FlatAttrs(userId="u2", count=2)]
+    flat_pipeline = get_collection_serializer(flat_items[0], exclude_unset=False)
+    flat_dumper = getattr(flat_pipeline, "_dump")
+    assert isinstance(flat_dumper, AttrsDumper)
+    assert flat_dumper._is_flat is True
+    assert flat_dumper._asdict_fn is None
+
+    monkeypatch.setattr(attrs, "asdict", pytest.fail)
+    assert schema_dump(flat_items[0], exclude_unset=False) == {
+        "user_id": "u1",
+        "count": 1,
+        "status": _Status.ACTIVE,
+        "computed": 99,
+    }
+    assert serialize_collection(flat_items, exclude_unset=False) == [
+        {"user_id": "u1", "count": 1, "status": _Status.ACTIVE, "computed": 99},
+        {"user_id": "u2", "count": 2, "status": _Status.ACTIVE, "computed": 99},
+    ]
+
+    monkeypatch.undo()
+    reset_serializer_cache()
+    nested = _NestedAttrs(name="grp", child=flat_items[0], items=flat_items)
+    nested_pipeline = get_collection_serializer(nested, exclude_unset=False)
+    nested_dumper = getattr(nested_pipeline, "_dump")
+    assert isinstance(nested_dumper, AttrsDumper)
+    assert nested_dumper._is_flat is False
+    assert nested_dumper._asdict_fn is not None
+    expected_nested = {
+        "name": "grp",
+        "child": {"user_id": "u1", "count": 1, "status": _Status.ACTIVE, "computed": 99},
+        "items": [
+            {"user_id": "u1", "count": 1, "status": _Status.ACTIVE, "computed": 99},
+            {"user_id": "u2", "count": 2, "status": _Status.ACTIVE, "computed": 99},
+        ],
+    }
+    assert schema_dump(nested, exclude_unset=False) == expected_nested
+    assert serialize_collection([nested], exclude_unset=False) == [expected_nested]
+
+
+@pytest.mark.parametrize(("exclude_unset", "wire_format"), [(False, False), (False, True), (True, False), (True, True)])
+def test_serialize_collection_mixed_empty_none_and_iterables(exclude_unset: bool, wire_format: bool) -> None:
+    """serialize_collection preserves exclude_unset and wire_format across mixed, empty, and None collections."""
+    from collections import OrderedDict
+    from types import MappingProxyType
+
+    pytest.importorskip("pydantic")
+    pytest.importorskip("attrs")
+    import attrs
+    import msgspec
+    import pydantic
+
+    class _StructItem(msgspec.Struct, rename="camel"):
+        user_id: str
+        note: str | msgspec.UnsetType = msgspec.UNSET
+
+    class _PydItem(pydantic.BaseModel):
+        user_id: str
+        role: str = "member"
+
+    @dataclass(slots=True)
+    class _DcItem:
+        user_id: str
+
+    @attrs.define
+    class _AttrsItem:
+        user_id: str
+
+    class _DictObj:
+        def __init__(self, user_id: str) -> None:
+            self.user_id = user_id
+
+    reset_serializer_cache()
+    assert serialize_collection([], exclude_unset=exclude_unset, wire_format=wire_format) == []
+    assert serialize_collection((), exclude_unset=exclude_unset, wire_format=wire_format) == []
+    assert serialize_collection([None, None], exclude_unset=exclude_unset, wire_format=wire_format) == [None, None]
+
+    mixed = [
+        _StructItem(user_id="s1"),
+        _StructItem(user_id="s2", note="hi"),
+        None,
+        {"plain": 1},
+        OrderedDict([("ordered", 2)]),
+        "primitive",
+        42,
+        _PydItem(user_id="p1"),
+        _PydItem(user_id="p2", role="admin"),
+        _DcItem(user_id="d1"),
+        _DcItem(user_id="d2"),
+        _AttrsItem(user_id="a1"),
+        _DictObj("o1"),
+        MappingProxyType({"mapped": True}),
+    ]
+
+    struct_key = "userId" if wire_format else "user_id"
+    expected_s1: dict[str, Any] = {struct_key: "s1"} if exclude_unset else {struct_key: "s1", "note": msgspec.UNSET}
+    expected_s2: dict[str, Any] = {struct_key: "s2", "note": "hi"}
+    expected_p1: dict[str, Any] = {"user_id": "p1"} if exclude_unset else {"user_id": "p1", "role": "member"}
+    expected_p2: dict[str, Any] = {"user_id": "p2", "role": "admin"}
+    expected = [
+        expected_s1,
+        expected_s2,
+        None,
+        {"plain": 1},
+        OrderedDict([("ordered", 2)]),
+        "primitive",
+        42,
+        expected_p1,
+        expected_p2,
+        {"user_id": "d1"},
+        {"user_id": "d2"},
+        {"user_id": "a1"},
+        {"user_id": "o1"},
+        {"mapped": True},
+    ]
+
+    assert serialize_collection(mixed, exclude_unset=exclude_unset, wire_format=wire_format) == expected
+    assert serialize_collection(iter(mixed), exclude_unset=exclude_unset, wire_format=wire_format) == expected
+
+
+def test_pydantic_and_attrs_dumpers_partial_half_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PydanticDumper and AttrsDumper evict only the older half when reaching max cache size."""
+    pytest.importorskip("attrs")
+    pytest.importorskip("pydantic")
+    import attrs
+    import pydantic
+
+    from sqlspec.utils.serializers._schema import AttrsDumper, PydanticDumper
+
+    reset_serializer_cache()
+    monkeypatch.setattr(PydanticDumper, "_cache_max_size", 4)
+    monkeypatch.setattr(AttrsDumper, "_cache_max_size", 4)
+
+    pyd_types = [pydantic.create_model(f"_EvictPyd{idx}", v=(int, ...)) for idx in range(5)]
+    attrs_types = [attrs.make_class(f"_EvictAttrs{idx}", {"v": attrs.field(type=int)}) for idx in range(5)]
+
+    for idx in range(4):
+        assert schema_dump(pyd_types[idx](v=idx), exclude_unset=False) == {"v": idx}
+        assert schema_dump(attrs_types[idx](v=idx), exclude_unset=False) == {"v": idx}
+    assert len(PydanticDumper._plan_cache) == 4
+    assert len(AttrsDumper._plan_cache) == 4
+
+    assert schema_dump(pyd_types[4](v=4), exclude_unset=False) == {"v": 4}
+    assert schema_dump(attrs_types[4](v=4), exclude_unset=False) == {"v": 4}
+    assert len(PydanticDumper._plan_cache) == 3
+    assert len(AttrsDumper._plan_cache) == 3
+    assert pyd_types[0] not in PydanticDumper._plan_cache
+    assert pyd_types[1] not in PydanticDumper._plan_cache
+    assert pyd_types[4] in PydanticDumper._plan_cache
+    assert attrs_types[0] not in AttrsDumper._plan_cache
+    assert attrs_types[1] not in AttrsDumper._plan_cache
+    assert attrs_types[4] in AttrsDumper._plan_cache
+
+    reset_serializer_cache()
+    assert PydanticDumper._plan_cache == {}
+    assert AttrsDumper._plan_cache == {}
+    assert AttrsDumper._asdict_cache is None

@@ -1516,3 +1516,43 @@ def test_litestar_commit_mode_redirect_and_manual_rollback_behavior(
     finally:
         reader.close()
     assert rows == ([("written",)] if expect_persisted else [])
+
+
+def test_handlers_lazy_begin_adapters_alias_matches_web_common() -> None:
+    """Litestar handlers._LAZY_BEGIN_ADAPTERS directly aliases _web_common.LAZY_BEGIN_ADAPTERS."""
+    from sqlspec.extensions import _web_common
+    from sqlspec.extensions.litestar import handlers
+
+    assert handlers._LAZY_BEGIN_ADAPTERS is _web_common.LAZY_BEGIN_ADAPTERS
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("commit", [True, False])
+async def test_finalize_request_transaction_handles_sync_and_async_sessions(
+    tmp_path: Path, is_async: bool, commit: bool
+) -> None:
+    """_finalize_request_transaction commits or rolls back real sync and async driver sessions."""
+    from sqlspec.extensions.litestar.handlers import _finalize_request_transaction
+
+    db_path = str(tmp_path / f"finalize_{is_async}_{commit}.db")
+    if is_async:
+        async_cfg = AiosqliteConfig(connection_config={"database": db_path})
+        pool = await async_cfg.create_pool()
+        try:
+            async with async_cfg.provide_connection(pool) as conn:
+                session = build_db_session(async_cfg, conn, "autocommit")
+                await session.execute("CREATE TABLE t (v TEXT)")
+                await _finalize_request_transaction(session, conn, commit=commit)
+        finally:
+            await async_cfg.close_pool()
+        return
+
+    sync_cfg = SqliteConfig(connection_config={"database": db_path})
+    sync_pool = sync_cfg.create_pool()
+    try:
+        with sync_cfg.provide_connection(sync_pool) as conn:
+            session = build_db_session(sync_cfg, conn, "autocommit")
+            session.execute("CREATE TABLE t (v TEXT)")
+            await _finalize_request_transaction(session, conn, commit=commit)
+    finally:
+        sync_cfg.close_pool()

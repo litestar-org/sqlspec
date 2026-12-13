@@ -6,10 +6,10 @@ from sync frameworks like Flask. Based on the portal pattern from Advanced Alche
 
 import asyncio
 import atexit
+import concurrent.futures
+import contextlib
 import contextvars
-import functools
 import os
-import queue
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar, cast
 
@@ -17,7 +17,6 @@ from sqlspec.exceptions import ImproperConfigurationError, with_cause
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    import concurrent.futures
     from collections.abc import Callable, Coroutine
 
 __all__ = ("Portal", "PortalManager", "PortalProvider", "get_global_portal")
@@ -34,13 +33,29 @@ class PortalProvider:
     from synchronous contexts (Flask routes, etc.).
     """
 
+    __slots__ = (
+        "_active_tasks",
+        "_loop",
+        "_loop_thread",
+        "_on_task_done_cb",
+        "_pending_futures",
+        "_pid",
+        "_ready_event",
+        "_stopping",
+        "_task_futures",
+    )
+
     def __init__(self) -> None:
         """Initialize the PortalProvider."""
-        self._request_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._ready_event: threading.Event = threading.Event()
         self._pid: int | None = None
+        self._stopping: bool = False
+        self._pending_futures: set[concurrent.futures.Future[Any]] = set()
+        self._active_tasks: dict[concurrent.futures.Future[Any], asyncio.Task[Any]] = {}
+        self._task_futures: dict[asyncio.Task[Any], concurrent.futures.Future[Any]] = {}
+        self._on_task_done_cb: Callable[[asyncio.Task[Any]], None] | None = None
 
     @property
     def portal(self) -> "Portal":
@@ -93,6 +108,11 @@ class PortalProvider:
             logger.debug("Portal provider already started")
             return
 
+        self._stopping = False
+        self._pending_futures.clear()
+        self._active_tasks.clear()
+        self._task_futures.clear()
+        self._on_task_done_cb = self._on_task_done
         self._loop_thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._loop_thread.start()
         self._ready_event.wait()
@@ -110,7 +130,9 @@ class PortalProvider:
             logger.debug("Portal provider not running")
             return
 
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._stopping = True
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(timeout=5)
 
         if self._loop_thread.is_alive():
@@ -122,6 +144,9 @@ class PortalProvider:
         self._loop_thread = None
         self._ready_event.clear()
         self._pid = None
+        self._on_task_done_cb = None
+        self._active_tasks.clear()
+        self._task_futures.clear()
         logger.debug("Portal provider stopped")
 
     def call(self, func: "Callable[..., Coroutine[Any, Any, _R]]", *args: Any, **kwargs: Any) -> _R:
@@ -142,33 +167,53 @@ class PortalProvider:
             ImproperConfigurationError: If portal provider not started, called from
                 within the portal event loop thread, or timeout reached.
         """
-        timeout: float = float(kwargs.pop("timeout", 300.0))
-        if self._loop is None or not self.is_running:
+        timeout = float(kwargs.pop("timeout")) if "timeout" in kwargs else 300.0
+        return self._call_with_args(func, args, kwargs, timeout=timeout)
+
+    def _call_with_args(
+        self,
+        func: "Callable[..., Coroutine[Any, Any, _R]]",
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        timeout: float = 300.0,
+    ) -> _R:
+        """Dispatch an async callable with explicit args/kwargs via a single Future."""
+        loop = self._loop
+        if loop is None or not self.is_running or self._stopping:
             msg = "Portal provider not running. Call start() first."
             raise ImproperConfigurationError(msg)
         if threading.current_thread() is self._loop_thread:
             msg = "Cannot call PortalProvider.call() from within the portal event loop thread"
             raise ImproperConfigurationError(msg)
 
-        local_result_queue: queue.Queue[tuple[_R | None, BaseException | None]] = queue.Queue()
-        future_holder: list[concurrent.futures.Future[Any]] = []
+        future: concurrent.futures.Future[_R] = concurrent.futures.Future()
         caller_context = contextvars.copy_context()
 
-        self._request_queue.put((func, args, kwargs, local_result_queue, future_holder, caller_context))
-
-        self._loop.call_soon_threadsafe(self._process_request)
+        self._pending_futures.add(future)
+        if self._stopping:
+            self._pending_futures.discard(future)
+            msg = "Portal provider stopped"
+            raise ImproperConfigurationError(msg)
 
         try:
-            result, exception = local_result_queue.get(timeout=timeout)
-        except queue.Empty:
-            if future_holder:
-                future_holder[0].cancel()
-            msg = f"Portal call timed out after {timeout} seconds"
+            loop.call_soon_threadsafe(self._dispatch_call, future, func, args, kwargs, context=caller_context)
+        except RuntimeError:
+            self._pending_futures.discard(future)
+            msg = "Portal provider stopped"
             raise with_cause(ImproperConfigurationError(msg), None) from None
 
-        if exception is not None:
-            raise exception
-        return result  # type: ignore[return-value]
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            if future.done() and not future.cancelled() and future.exception() is exc:
+                raise
+            future.cancel()
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._cancel_call, future)
+            msg = f"Portal call timed out after {timeout} seconds"
+            raise with_cause(ImproperConfigurationError(msg), None) from None
+        finally:
+            self._pending_futures.discard(future)
 
     def _run_event_loop(self) -> None:
         if self._loop is None:
@@ -180,76 +225,93 @@ class PortalProvider:
         try:
             loop.run_forever()
         finally:
+            self._stopping = True
             pending = asyncio.all_tasks(loop)
             for task in pending:
                 task.cancel()
             if pending:
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
+            self._active_tasks.clear()
+            self._task_futures.clear()
             while True:
                 try:
-                    request = self._request_queue.get_nowait()
-                except queue.Empty:
+                    pending_future = self._pending_futures.pop()
+                except KeyError:
                     break
-                result_queue = request[3]
-                result_queue.put((None, ImproperConfigurationError("Portal provider stopped")))
-            loop.close()
+                if not pending_future.done():
+                    with contextlib.suppress(concurrent.futures.InvalidStateError):
+                        pending_future.set_exception(ImproperConfigurationError("Portal provider stopped"))
 
-    @staticmethod
-    async def _async_caller(
-        func: "Callable[..., Coroutine[Any, Any, _R]]", args: "tuple[Any, ...]", kwargs: "dict[str, Any]"
-    ) -> _R:
-        result: _R = await func(*args, **kwargs)
-        return result
-
-    def _submit_coroutine(
-        self, func: "Callable[..., Coroutine[Any, Any, _R]]", args: "tuple[Any, ...]", kwargs: "dict[str, Any]"
-    ) -> "concurrent.futures.Future[_R]":
-        if self._loop is None:
-            msg = "Portal provider not started. Call start() first."
-            raise ImproperConfigurationError(msg)
-        return asyncio.run_coroutine_threadsafe(self._async_caller(func, args, kwargs), self._loop)
-
-    def _process_request(self) -> None:
-        """Process a request from the request queue in the event loop."""
-        if self._loop is None:
-            return
-
-        try:
-            request = self._request_queue.get_nowait()
-        except queue.Empty:
-            return
-
-        func, args, kwargs, local_result_queue, future_holder, caller_context = request
-        future = caller_context.run(self._submit_coroutine, func, args, kwargs)
-        future_holder.append(future)
-
-        future.add_done_callback(
-            functools.partial(self._handle_future_result, local_result_queue=local_result_queue)  # pyright: ignore[reportArgumentType]
-        )
-
-    @staticmethod
-    def _handle_future_result(
-        future: "asyncio.Future[Any]", local_result_queue: "queue.Queue[tuple[Any | None, BaseException | None]]"
+    def _dispatch_call(
+        self,
+        future: "concurrent.futures.Future[_R]",
+        func: "Callable[..., Coroutine[Any, Any, _R]]",
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
     ) -> None:
-        """Handle result or exception from completed future.
-
-        Args:
-            future: The completed future.
-            local_result_queue: Queue to put result in.
-        """
+        """Schedule the target coroutine directly on the portal event loop."""
+        loop = self._loop
+        if self._stopping or loop is None:
+            if not future.done():
+                with contextlib.suppress(concurrent.futures.InvalidStateError):
+                    future.set_exception(ImproperConfigurationError("Portal provider stopped"))
+            return
         if future.cancelled():
-            local_result_queue.put((None, asyncio.CancelledError()))
+            return
+
+        coro: Coroutine[Any, Any, _R] | None = None
+        try:
+            coro = func(*args, **kwargs)
+            task = loop.create_task(coro)
+        except BaseException as exc:
+            if coro is not None and hasattr(coro, "cr_frame"):
+                coro.close()
+            if not future.done():
+                with contextlib.suppress(concurrent.futures.InvalidStateError):
+                    future.set_exception(exc)
+            return
+
+        self._active_tasks[future] = task
+        self._task_futures[task] = future
+        cb = self._on_task_done_cb
+        task.add_done_callback(cb if cb is not None else self._on_task_done)
+
+    def _cancel_call(self, future: "concurrent.futures.Future[Any]") -> None:
+        """Cancel the in-flight task associated with a timed-out future."""
+        task = self._active_tasks.pop(future, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _on_task_done(self, task: "asyncio.Task[Any]") -> None:
+        """Resolve the waiting caller future when its portal task finishes."""
+        future = self._task_futures.pop(task, None)
+        if future is None:
+            return
+        self._active_tasks.pop(future, None)
+        if future.done():
             return
         try:
-            result = future.result()
-            local_result_queue.put((result, None))
-        except BaseException as exc:
-            local_result_queue.put((None, exc))
+            if task.cancelled():
+                if self._stopping:
+                    future.set_exception(ImproperConfigurationError("Portal provider stopped"))
+                else:
+                    future.set_exception(asyncio.CancelledError())
+                return
+            exc = task.exception()
+            if exc is not None:
+                future.set_exception(exc)
+            else:
+                future.set_result(task.result())
+        except concurrent.futures.InvalidStateError:
+            pass
 
 
 class Portal:
     """Portal for calling async functions using PortalProvider."""
+
+    __slots__ = ("_provider",)
 
     def __init__(self, provider: "PortalProvider") -> None:
         """Initialize Portal with provider.
@@ -270,7 +332,18 @@ class Portal:
         Returns:
             Result of the async function.
         """
-        return self._provider.call(func, *args, **kwargs)
+        timeout = float(kwargs.pop("timeout")) if "timeout" in kwargs else 300.0
+        return self._provider._call_with_args(func, args, kwargs, timeout=timeout)
+
+    def _call_with_args(
+        self,
+        func: "Callable[..., Coroutine[Any, Any, _R]]",
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        timeout: float = 300.0,
+    ) -> _R:
+        """Delegate direct args/kwargs dispatch to the backing PortalProvider."""
+        return self._provider._call_with_args(func, args, kwargs, timeout=timeout)
 
 
 class PortalManager:

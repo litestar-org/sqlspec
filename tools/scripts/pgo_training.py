@@ -29,8 +29,70 @@ _OPTIONAL_SDK_MODULES: frozenset[str] = frozenset({
     "aiosqlite",
     "anyio",
     "duckdb",
+    "librt",
+    "msgspec",
     "pyarrow",
 })
+
+
+def main(argv: "Sequence[str] | None" = None) -> None:
+    """Run all PGO training workloads.
+
+    A workload whose optional SDK is not installed is skipped, or fails the run with ``--strict``.
+    Every other import failure propagates.
+
+    Args:
+        argv: Command-line arguments, defaulting to ``sys.argv[1:]``.
+
+    Raises:
+        RuntimeError: If ``--strict`` is set and a workload's optional SDK is not installed.
+    """
+    parser = argparse.ArgumentParser(description="Run the PGO training workloads.")
+    parser.add_argument(
+        "--strict", action="store_true", help="Fail instead of skipping a workload whose optional SDK is not installed."
+    )
+    args = parser.parse_args(argv)
+    start = time.perf_counter()
+
+    workloads = [
+        ("text_transforms", _train_text_transforms),
+        ("schema_transforms", _train_schema_transforms),
+        ("type_dispatch", _train_type_dispatch),
+        ("query_cache", _train_query_cache),
+        ("hashable_keys", _train_hashable_keys),
+        ("serialization", _train_serialization),
+        ("msgspec_serialization", _train_msgspec_serialization),
+        ("filters_and_results", _train_filters_and_results),
+        ("param_fingerprinting", _train_parameter_fingerprinting),
+        ("param_parsing", _train_parameter_parsing),
+        ("builder_and_where", _train_builder_and_where),
+        ("sqlite_sync", _train_sqlite_sync),
+        ("duckdb_sync", _train_duckdb_sync),
+        ("aiosqlite_async", _train_aiosqlite_async),
+        ("routing_and_loader", _train_routing_and_loader),
+        ("splitters_hashing_storage_schemas", _train_splitters_hashing_storage_and_schemas),
+        ("adbc_sqlite", _train_adbc_sqlite),
+        ("librt_probe", _train_librt_probe),
+    ]
+
+    for name, fn in workloads:
+        t0 = time.perf_counter()
+        try:
+            fn()
+        except ImportError as exc:
+            missing = _missing_optional_sdk(exc)
+            if missing is None:
+                raise
+            if args.strict:
+                msg = f"workload {name} requires {missing}, which is not installed"
+                raise RuntimeError(msg) from exc
+            print(f"  {name}: skipped ({missing} not installed)")  # noqa: T201
+            continue
+        elapsed = time.perf_counter() - t0
+        print(f"  {name}: {elapsed:.2f}s")  # noqa: T201
+
+    total = time.perf_counter() - start
+    print(f"PGO training complete in {total:.2f}s")  # noqa: T201
 
 
 @dataclass(slots=True)
@@ -99,7 +161,6 @@ def _train_type_dispatch() -> None:
         (type(None), "null"),
     ))
 
-    # Mixed-type lookups to exercise cache hits and MRO resolution
     objects: list[object] = [42, 3.14, "hello", True, b"data", Decimal("1.5"), [1], {"k": 1}, (1,), None]
     for _ in range(50000):
         for obj in objects:
@@ -107,21 +168,23 @@ def _train_type_dispatch() -> None:
 
 
 def _train_query_cache() -> None:
-    """Exercise QueryCache LRU operations — cache hits, misses, and eviction."""
-    from sqlspec.core.cache import CachedQuery, QueryCache
+    """Exercise QueryCache, NamespacedCache, and LRUCache hits, misses, and evictions."""
+    from sqlspec.core.cache import CacheConfig, CachedQuery, CacheKey, LRUCache, NamespacedCache, QueryCache
     from sqlspec.core.compiler import OperationProfile
     from sqlspec.core.parameters._types import ParameterInfo, ParameterProfile, ParameterStyle
     from sqlspec.core.statement import ProcessedState
 
     cache = QueryCache(max_size=64)
+    lru_cache = LRUCache(max_size=64, ttl_seconds=None, namespace="pgo")
+    namespaced = NamespacedCache(config=CacheConfig(sql_cache_size=64, optimized_cache_size=64), ttl_seconds=None)
 
-    # Build dummy cached entries
     parameter_profile = ParameterProfile((
         ParameterInfo(name=None, style=ParameterStyle.QMARK, position=1, ordinal=1, placeholder_text="?"),
     ))
     operation_profile = OperationProfile(returns_rows=True, modifies_rows=False)
 
-    dummy_entries = []
+    dummy_entries: list[tuple[str, CachedQuery]] = []
+    lru_keys: list[CacheKey] = []
     for i in range(100):
         compiled_sql = f"SELECT * FROM t{i} WHERE id = ?"
         processed_state = ProcessedState(
@@ -151,18 +214,37 @@ def _train_query_cache() -> None:
             processed_state=processed_state,
         )
         dummy_entries.append((compiled_sql, entry))
+        lru_keys.append(CacheKey(("pgo", compiled_sql)))
 
-    # Exercise cache set (with eviction) and get (hits + misses)
-    for _ in range(5000):
+    for _ in range(2000):
         for sql, entry in dummy_entries:
             cache.set(sql, entry)
-        # Hit the most recent entries (in cache)
         for sql, _ in dummy_entries[-64:]:
             cache.get(sql)
-        # Miss on evicted entries
         for sql, _ in dummy_entries[:36]:
             cache.get(sql)
         cache.clear()
+
+    for _ in range(500):
+        for cache_key, (_, entry) in zip(lru_keys, dummy_entries, strict=True):
+            lru_cache.put(cache_key, entry)
+        for cache_key in lru_keys[-64:]:
+            lru_cache.get(cache_key)
+        for cache_key in lru_keys[:36]:
+            lru_cache.get(cache_key)
+        lru_cache.clear()
+
+    for _ in range(300):
+        for sql, entry in dummy_entries:
+            namespaced.put_statement(sql, entry, dialect="postgres")
+            namespaced.put_optimized(sql, entry, dialect="postgres")
+        for sql, _ in dummy_entries[-64:]:
+            namespaced.get_statement(sql, dialect="postgres")
+            namespaced.get_optimized(sql, dialect="postgres")
+        for sql, _ in dummy_entries[:36]:
+            namespaced.get_statement(sql, dialect="postgres")
+            namespaced.get_optimized(sql, dialect="postgres")
+        namespaced.clear()
 
 
 def _train_hashable_keys() -> None:
@@ -206,6 +288,116 @@ def _train_serialization() -> None:
         from_json(s3)
         convert_datetime_to_gmt_iso(now)
         convert_date_to_iso(today)
+
+
+def _train_msgspec_serialization() -> None:
+    """Exercise MsgspecSerializer and msgspec.Struct schema conversion hot paths."""
+    import msgspec
+
+    from sqlspec.utils.schema import to_schema
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+    from sqlspec.utils.serializers._schema import serialize_collection
+
+    class _PlainUser(msgspec.Struct):
+        id: int
+        name: str
+        active: bool
+        score: float
+
+    class _CamelUser(msgspec.Struct, rename="camel"):
+        user_id: int
+        display_name: str
+
+    serializer = MsgspecSerializer()
+    plain_dicts = [{"id": i, "name": f"u{i}", "active": True, "score": 1.5} for i in range(50)]
+    camel_dicts = [{"user_id": i, "display_name": f"u{i}"} for i in range(50)]
+    struct_rows = [_PlainUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
+    small_payload = {"key": "value", "num": 42, "active": True}
+
+    for _ in range(300):
+        encoded = serializer.encode(small_payload)
+        serializer.decode(encoded)
+        serializer.encode(plain_dicts)
+        serializer.encode(plain_dicts, as_bytes=True)
+        serializer.encode_jsonl(plain_dicts)
+        to_schema(plain_dicts, schema_type=_PlainUser)
+        to_schema(camel_dicts, schema_type=_CamelUser)
+        dumped = serialize_collection(struct_rows)
+        serializer.encode_jsonl(dumped)
+
+
+def _train_filters_and_results() -> None:
+    """Exercise SQLResult materialization, statement filters, DML/MERGE builders, and cursor codecs."""
+    from sqlspec.builder import Update
+    from sqlspec.builder._merge import Merge
+    from sqlspec.core._cursor import decode_cursor, encode_cursor, order_fingerprint
+    from sqlspec.core.filters import BooleanFilter, InCollectionFilter, LimitOffsetFilter, OrderByFilter, SearchFilter
+    from sqlspec.core.result import SQLResult
+    from sqlspec.core.statement import SQL
+
+    columns = ["id", "value"]
+    dict_rows = [{"id": i, "value": f"value_{i}"} for i in range(50)]
+    tuple_rows = [(i, f"value_{i}") for i in range(50)]
+    single_dict_row = [{"id": 1, "value": "value_1"}]
+    single_tuple_row = [(1, "value_1")]
+    base_stmt = SQL("SELECT id, value FROM test")
+
+    for _ in range(500):
+        dict_result = SQLResult(statement=base_stmt, data=dict_rows, column_names=columns, row_format="dict")
+        dict_result.get_first()
+        dict_result.get_first(schema_type=_TrainingRow)
+        dict_result.get_data()
+        dict_result.get_data(schema_type=_TrainingRow)
+        dict_result.all()
+
+        tuple_result = SQLResult(statement=base_stmt, data=tuple_rows, column_names=columns, row_format="tuple")
+        tuple_result.get_first()
+        tuple_result.get_first(schema_type=_TrainingRow)
+        tuple_result.get_data()
+        tuple_result.get_data(schema_type=_TrainingRow)
+        tuple_result.all()
+
+        scalar_dict = SQLResult(statement=base_stmt, data=single_dict_row, column_names=columns, row_format="dict")
+        scalar_dict.scalar()
+
+        scalar_tuple = SQLResult(statement=base_stmt, data=single_tuple_row, column_names=columns, row_format="tuple")
+        scalar_tuple.scalar()
+
+    filters = (
+        InCollectionFilter("id", [1, 2, 3, 4, 5]),
+        BooleanFilter("active", True),
+        SearchFilter("value", "alice", ignore_case=True),
+        OrderByFilter("id", sort_order="desc", nulls="last"),
+        LimitOffsetFilter(limit=25, offset=50),
+    )
+    for _ in range(400):
+        SQL("SELECT id, value, active FROM users", *filters).compile()
+
+    update_builder = Update().table("users").set(name="Bob", active=False).where("id = :id", id=1)
+    merge_builder = (
+        Merge()
+        .into("target_table")
+        .using("source_table", alias="s")
+        .on("target_table.id = s.id")
+        .when_matched_then_update(name="s.name", updated_at="NOW()")
+        .when_not_matched_then_insert(columns=["id", "name"], values=["s.id", "s.name"])
+    )
+    for _ in range(300):
+        update_builder.to_statement()
+        merge_builder.to_statement()
+
+    fingerprint = order_fingerprint((("id", "asc", None), ("value", "desc", "last")))
+    cursor_values: tuple[object, ...] = (42, "alice")
+    cursor_secret = b"pgo-training-cursor-secret"
+    for _ in range(1000):
+        unsigned_token = encode_cursor(cursor_values, fingerprint)
+        decode_cursor(unsigned_token, fingerprint, len(cursor_values))
+        signed_token = encode_cursor(cursor_values, fingerprint, secret=cursor_secret, ttl=60.0)
+        decode_cursor(signed_token, fingerprint, len(cursor_values), secret=cursor_secret, ttl=60.0)
+        encrypted_token = encode_cursor(
+            cursor_values, fingerprint, backward=True, secret=cursor_secret, ttl=60.0, encrypted=True
+        )
+        decode_cursor(encrypted_token, fingerprint, len(cursor_values), secret=cursor_secret, ttl=60.0, encrypted=True)
 
 
 def _train_parameter_fingerprinting() -> None:
@@ -480,7 +672,6 @@ def _train_builder_and_where() -> None:
     from sqlspec.builder import Delete, Insert, Select, Update
     from sqlspec.builder._merge import Merge
 
-    # SELECT with various WHERE patterns
     for _ in range(1000):
         q = Select("id", "name", "email").from_("users").where("id = :id", id=42).where("active = :active", active=True)
         q.build()
@@ -509,19 +700,15 @@ def _train_builder_and_where() -> None:
         q = Select("category", "COUNT(*) as cnt").from_("products").group_by("category").having("COUNT(*) > 5")
         q.build()
 
-    # INSERT builder
     for _ in range(1000):
         Insert().into("users").columns("name", "email", "active").values("Alice", "alice@test.com", True).build()
 
-    # UPDATE with WHERE
     for _ in range(1000):
         Update().table("users").set(name="Bob", active=False).where("id = :id", id=1).build()
 
-    # DELETE with WHERE
     for _ in range(1000):
         Delete().from_("sessions").where("expired = :expired", expired=True).build()
 
-    # MERGE (exercises TypeDispatcher for type inference)
     for _ in range(500):
         (
             Merge()
@@ -680,8 +867,6 @@ def _train_parameter_parsing() -> None:
 
 def _train_splitters_hashing_storage_and_schemas() -> None:
     """Exercise dual-mode scanners, AST hashing, DDL/MERGE builders, storage paths, and schema serializers."""
-    from dataclasses import dataclass
-
     import sqlglot
 
     from sqlspec import sql
@@ -699,7 +884,8 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
     from sqlspec.utils.serializers._schema import serialize_collection
     from sqlspec.utils.text import slugify, snake_case, split_qualified_identifier
 
-    msgspec_mod = import_optional("msgspec")
+    pydantic_mod = import_optional("pydantic")
+    attrs_mod = import_optional("attrs")
     pg8000_collect_rows = import_optional_attr("sqlspec.adapters.pg8000.core", "collect_rows")
 
     scripts = (
@@ -755,39 +941,49 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
         SQLFileLoader._parse_statements(loader_script, "pgo_train.sql")
 
     plain_dicts = [{"id": i, "name": f"u{i}", "active": True, "score": 1.5} for i in range(50)]
-    if msgspec_mod is not None:
 
-        class _PlainUser(msgspec_mod.Struct):
-            id: int
-            name: str
-            active: bool
-            score: float
+    @dataclass(slots=True)
+    class _DataclassUser:
+        id: int
+        name: str
+        active: bool
+        score: float
 
-        class _CamelUser(msgspec_mod.Struct, rename="camel"):
-            user_id: int
-            display_name: str
+    dc_rows = [_DataclassUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
+    for _ in range(300):
+        to_schema(plain_dicts, schema_type=_DataclassUser)
+        dumped = serialize_collection(dc_rows)
+        to_jsonl(dumped)
 
-        camel_dicts = [{"user_id": i, "display_name": f"u{i}"} for i in range(50)]
-        struct_rows = [_PlainUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
-        for _ in range(300):
-            to_schema(plain_dicts, schema_type=_PlainUser)
-            to_schema(camel_dicts, schema_type=_CamelUser)
-            dumped = serialize_collection(struct_rows)
-            to_jsonl(dumped)
-    else:
+    if pydantic_mod is not None:
+        create_model = getattr(pydantic_mod, "create_model", None)
+        if create_model is not None:
+            pydantic_user = create_model(
+                "_PydanticUser", id=(int, ...), name=(str, ...), active=(bool, ...), score=(float, ...)
+            )
+            pydantic_rows = to_schema(plain_dicts, schema_type=pydantic_user)
+            for _ in range(100):
+                to_schema(plain_dicts, schema_type=pydantic_user)
+                serialize_collection(pydantic_rows)
 
-        @dataclass(slots=True)
-        class _DataclassUser:
-            id: int
-            name: str
-            active: bool
-            score: float
-
-        dc_rows = [_DataclassUser(id=i, name=f"u{i}", active=True, score=1.5) for i in range(50)]
-        for _ in range(300):
-            to_schema(plain_dicts, schema_type=_DataclassUser)
-            dumped = serialize_collection(dc_rows)
-            to_jsonl(dumped)
+    if attrs_mod is not None:
+        make_class = getattr(attrs_mod, "make_class", None)
+        field_fn = getattr(attrs_mod, "field", None)
+        if make_class is not None and field_fn is not None:
+            attrs_user = make_class(
+                "_AttrsUser",
+                {
+                    "id": field_fn(type=int),
+                    "name": field_fn(type=str),
+                    "active": field_fn(type=bool),
+                    "score": field_fn(type=float),
+                },
+                slots=True,
+            )
+            attrs_rows = to_schema(plain_dicts, schema_type=attrs_user)
+            for _ in range(100):
+                to_schema(plain_dicts, schema_type=attrs_user)
+                serialize_collection(attrs_rows)
 
     camel_samples = ("getHTTPResponseCode", "user2FAEnabled", "already_snake_case", "foo-bar.baz@qux")
     for _ in range(1000):
@@ -817,6 +1013,13 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
         rows_to_dicts(tuple_rows, cols_5)
 
 
+def _train_librt_probe() -> None:
+    """Verify the optional librt runtime extension is importable during PGO training."""
+    import librt
+
+    _ = librt.__name__
+
+
 def _missing_optional_sdk(exc: ImportError) -> str | None:
     """Return the missing module name when an import failed because an optional SDK is absent.
 
@@ -826,63 +1029,6 @@ def _missing_optional_sdk(exc: ImportError) -> str | None:
     if not isinstance(exc, ModuleNotFoundError) or not exc.name:
         return None
     return exc.name if exc.name.partition(".")[0] in _OPTIONAL_SDK_MODULES else None
-
-
-def main(argv: "Sequence[str] | None" = None) -> None:
-    """Run all PGO training workloads.
-
-    A workload whose optional SDK is not installed is skipped, or fails the run with ``--strict``.
-    Every other import failure propagates.
-
-    Args:
-        argv: Command-line arguments, defaulting to ``sys.argv[1:]``.
-
-    Raises:
-        RuntimeError: If ``--strict`` is set and a workload's optional SDK is not installed.
-    """
-    parser = argparse.ArgumentParser(description="Run the PGO training workloads.")
-    parser.add_argument(
-        "--strict", action="store_true", help="Fail instead of skipping a workload whose optional SDK is not installed."
-    )
-    args = parser.parse_args(argv)
-    start = time.perf_counter()
-
-    workloads = [
-        ("text_transforms", _train_text_transforms),
-        ("schema_transforms", _train_schema_transforms),
-        ("type_dispatch", _train_type_dispatch),
-        ("query_cache", _train_query_cache),
-        ("hashable_keys", _train_hashable_keys),
-        ("serialization", _train_serialization),
-        ("param_fingerprinting", _train_parameter_fingerprinting),
-        ("param_parsing", _train_parameter_parsing),
-        ("builder_and_where", _train_builder_and_where),
-        ("sqlite_sync", _train_sqlite_sync),
-        ("duckdb_sync", _train_duckdb_sync),
-        ("aiosqlite_async", _train_aiosqlite_async),
-        ("routing_and_loader", _train_routing_and_loader),
-        ("splitters_hashing_storage_schemas", _train_splitters_hashing_storage_and_schemas),
-        ("adbc_sqlite", _train_adbc_sqlite),
-    ]
-
-    for name, fn in workloads:
-        t0 = time.perf_counter()
-        try:
-            fn()
-        except ImportError as exc:
-            missing = _missing_optional_sdk(exc)
-            if missing is None:
-                raise
-            if args.strict:
-                msg = f"workload {name} requires {missing}, which is not installed"
-                raise RuntimeError(msg) from exc
-            print(f"  {name}: skipped ({missing} not installed)")  # noqa: T201
-            continue
-        elapsed = time.perf_counter() - t0
-        print(f"  {name}: {elapsed:.2f}s")  # noqa: T201
-
-    total = time.perf_counter() - start
-    print(f"PGO training complete in {total:.2f}s")  # noqa: T201
 
 
 if __name__ == "__main__":

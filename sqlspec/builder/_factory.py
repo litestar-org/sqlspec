@@ -18,25 +18,6 @@ from sqlglot.errors import ParseError as SQLGlotParseError
 from sqlspec.builder._base import BuiltQuery, QueryBuilder
 from sqlspec.builder._column import Column, ColumnExpression, ColumnNamespace, FunctionColumn
 from sqlspec.builder._column import _convert_value as convert_column_value
-from sqlspec.builder._ddl import (
-    AlterTable,
-    CommentOn,
-    CreateIndex,
-    CreateMaterializedView,
-    CreateSchema,
-    CreateSequence,
-    CreateTable,
-    CreateTableAsSelect,
-    CreateView,
-    DropIndex,
-    DropMaterializedView,
-    DropSchema,
-    DropSequence,
-    DropTable,
-    DropView,
-    RenameTable,
-    Truncate,
-)
 from sqlspec.builder._delete import Delete
 from sqlspec.builder._explain import Explain
 from sqlspec.builder._expression_wrappers import (
@@ -75,6 +56,25 @@ from sqlspec.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from sqlspec.builder._ddl import (
+        AlterTable,
+        CommentOn,
+        CreateIndex,
+        CreateMaterializedView,
+        CreateSchema,
+        CreateSequence,
+        CreateTable,
+        CreateTableAsSelect,
+        CreateView,
+        DropIndex,
+        DropMaterializedView,
+        DropSchema,
+        DropSequence,
+        DropTable,
+        DropView,
+        RenameTable,
+        Truncate,
+    )
     from sqlspec.builder._expression_wrappers import ExpressionWrapper
     from sqlspec.protocols import SQLBuilderProtocol
 
@@ -558,6 +558,8 @@ class SQLFactory:
         Returns:
             CreateTable builder instance
         """
+        from sqlspec.builder._ddl import CreateTable
+
         return CreateTable(table_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def create_table_as_select(self, dialect: DialectType = None) -> "CreateTableAsSelect":
@@ -569,6 +571,8 @@ class SQLFactory:
         Returns:
             CreateTableAsSelect builder instance
         """
+        from sqlspec.builder._ddl import CreateTableAsSelect
+
         return CreateTableAsSelect(dialect=_resolve_dialect(dialect, self.dialect))
 
     def create_view(self, view_name: str, dialect: DialectType = None) -> "CreateView":
@@ -581,6 +585,8 @@ class SQLFactory:
         Returns:
             CreateView builder instance
         """
+        from sqlspec.builder._ddl import CreateView
+
         return CreateView(view_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def create_materialized_view(self, view_name: str, dialect: DialectType = None) -> "CreateMaterializedView":
@@ -593,6 +599,8 @@ class SQLFactory:
         Returns:
             CreateMaterializedView builder instance
         """
+        from sqlspec.builder._ddl import CreateMaterializedView
+
         return CreateMaterializedView(view_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def create_index(self, index_name: str, dialect: DialectType = None) -> "CreateIndex":
@@ -605,6 +613,8 @@ class SQLFactory:
         Returns:
             CreateIndex builder instance
         """
+        from sqlspec.builder._ddl import CreateIndex
+
         return CreateIndex(index_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def create_schema(self, schema_name: str, dialect: DialectType = None) -> "CreateSchema":
@@ -617,6 +627,8 @@ class SQLFactory:
         Returns:
             CreateSchema builder instance
         """
+        from sqlspec.builder._ddl import CreateSchema
+
         return CreateSchema(schema_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def create_sequence(
@@ -650,6 +662,8 @@ class SQLFactory:
         Returns:
             CreateSequence builder instance
         """
+        from sqlspec.builder._ddl import CreateSequence
+
         return CreateSequence(
             sequence_name,
             schema=schema,
@@ -673,6 +687,8 @@ class SQLFactory:
         Returns:
             DropTable builder instance
         """
+        from sqlspec.builder._ddl import DropTable
+
         return DropTable(table_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def drop_view(self, view_name: str, dialect: DialectType = None) -> "DropView":
@@ -685,6 +701,8 @@ class SQLFactory:
         Returns:
             DropView builder instance
         """
+        from sqlspec.builder._ddl import DropView
+
         return DropView(view_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def drop_materialized_view(self, view_name: str, dialect: DialectType = None) -> "DropMaterializedView":
@@ -697,6 +715,8 @@ class SQLFactory:
         Returns:
             DropMaterializedView builder instance
         """
+        from sqlspec.builder._ddl import DropMaterializedView
+
         return DropMaterializedView(view_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def drop_index(self, index_name: str, dialect: DialectType = None) -> "DropIndex":
@@ -709,6 +729,8 @@ class SQLFactory:
         Returns:
             DropIndex builder instance
         """
+        from sqlspec.builder._ddl import DropIndex
+
         return DropIndex(index_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def drop_schema(self, schema_name: str, dialect: DialectType = None) -> "DropSchema":
@@ -721,6 +743,8 @@ class SQLFactory:
         Returns:
             DropSchema builder instance
         """
+        from sqlspec.builder._ddl import DropSchema
+
         return DropSchema(schema_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def drop_sequence(
@@ -744,6 +768,8 @@ class SQLFactory:
         Returns:
             DropSequence builder instance
         """
+        from sqlspec.builder._ddl import DropSequence
+
         return DropSequence(
             sequence_name,
             schema=schema,
@@ -762,6 +788,8 @@ class SQLFactory:
         Returns:
             AlterTable builder instance
         """
+        from sqlspec.builder._ddl import AlterTable
+
         return AlterTable(table_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def rename_table(self, old_name: str, dialect: DialectType = None) -> "RenameTable":
@@ -774,6 +802,8 @@ class SQLFactory:
         Returns:
             RenameTable builder instance
         """
+        from sqlspec.builder._ddl import RenameTable
+
         return RenameTable(old_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     def comment_on(self, dialect: DialectType = None) -> "CommentOn":
@@ -785,6 +815,8 @@ class SQLFactory:
         Returns:
             CommentOn builder instance
         """
+        from sqlspec.builder._ddl import CommentOn
+
         return CommentOn(dialect=_resolve_dialect(dialect, self.dialect))
 
     def copy_from(
@@ -1489,6 +1521,8 @@ class SQLFactory:
         Returns:
             TruncateTable builder instance
         """
+        from sqlspec.builder._ddl import Truncate
+
         return Truncate(table_name, dialect=_resolve_dialect(dialect, self.dialect))
 
     @staticmethod

@@ -1,7 +1,10 @@
 # pyright: reportAttributeAccessIssue=false
 """Unit tests for SQL factory functionality including parameter binding fixes and new features."""
 
+import inspect
 import math
+import subprocess
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -1943,7 +1946,8 @@ def test_builder_cache_key_cache_key_does_not_render_expression_sql(monkeypatch:
 
     monkeypatch.setattr(exp.Expression, "sql", fail_sql_render)
     cache_key = query._cache_key()
-    assert cache_key.startswith("builder:")
+    assert isinstance(cache_key, tuple)
+    assert cache_key[0] in {"builder", "shape"}
 
 
 def test_native_layout_wave3_expression_wrappers_are_slotted_and_functional() -> None:
@@ -2396,3 +2400,62 @@ def test_copy_builders_reject_non_finite_numeric_option_values(bad_float: float)
     """COPY builders reject non-finite float option values."""
     with pytest.raises(SQLBuilderError, match="finite"):
         build_copy_from_statement("users", "s3://bucket/in.csv", options={"batch_size": bad_float})
+
+
+@pytest.mark.parametrize(
+    ("method_name", "call_args"),
+    [
+        pytest.param("truncate", ("users",), id="truncate"),
+        pytest.param("create_table", ("users",), id="create-table"),
+        pytest.param("drop_table", ("users",), id="drop-table"),
+        pytest.param("alter_table", ("users",), id="alter-table"),
+    ],
+)
+def test_factory_import_defers_ddl_module_until_ddl_method_called(method_name: str, call_args: tuple[str, ...]) -> None:
+    """Importing sqlspec.builder._factory does not import sqlspec.builder._ddl until a DDL method runs."""
+    script = (
+        "import sys; "
+        "import sqlspec.builder._factory as factory; "
+        "assert 'sqlspec.builder._ddl' not in sys.modules, 'sqlspec.builder._ddl imported eagerly'; "
+        f"builder = getattr(factory.sql, {method_name!r})(*{call_args!r}); "
+        "assert 'sqlspec.builder._ddl' in sys.modules, 'sqlspec.builder._ddl not loaded after DDL call'; "
+        "assert builder is not None"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("method_name", "call_args", "expected_cls_name"),
+    [
+        ("create_table", ("users",), "CreateTable"),
+        ("create_table_as_select", (), "CreateTableAsSelect"),
+        ("create_view", ("v_users",), "CreateView"),
+        ("create_materialized_view", ("mv_users",), "CreateMaterializedView"),
+        ("create_index", ("idx_users",), "CreateIndex"),
+        ("create_schema", ("app",), "CreateSchema"),
+        ("create_sequence", ("seq_users",), "CreateSequence"),
+        ("drop_table", ("users",), "DropTable"),
+        ("drop_view", ("v_users",), "DropView"),
+        ("drop_materialized_view", ("mv_users",), "DropMaterializedView"),
+        ("drop_index", ("idx_users",), "DropIndex"),
+        ("drop_schema", ("app",), "DropSchema"),
+        ("drop_sequence", ("seq_users",), "DropSequence"),
+        ("alter_table", ("users",), "AlterTable"),
+        ("rename_table", ("users",), "RenameTable"),
+        ("comment_on", (), "CommentOn"),
+        ("truncate", ("users",), "Truncate"),
+    ],
+)
+def test_factory_all_deferred_ddl_methods_instantiate_expected_builders(
+    method_name: str, call_args: tuple[str, ...], expected_cls_name: str
+) -> None:
+    """All 17 deferred DDL factory methods instantiate their corresponding DDL builder class."""
+    builder = getattr(sql, method_name)(*call_args)
+    assert type(builder).__name__ == expected_cls_name
+
+
+def test_factory_explain_signature_preserves_sql_builder_protocol() -> None:
+    """SQLFactory.explain retains SQLBuilderProtocol in its public statement annotation."""
+    annotation = inspect.signature(SQLFactory.explain).parameters["statement"].annotation
+    assert "SQLBuilderProtocol" in str(annotation)

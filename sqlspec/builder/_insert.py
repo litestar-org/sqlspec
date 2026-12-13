@@ -20,6 +20,8 @@ from sqlspec.utils.serializers._schema import schema_dump, serialize_collection
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from sqlglot.dialects.dialect import DialectType
+
 
 __all__ = ("ConflictBuilder", "Insert")
 
@@ -37,19 +39,41 @@ class Insert(
     Constructs SQL INSERT queries with parameter binding and validation.
     """
 
-    __slots__ = ("_columns", "_values_added_count")
+    __slots__ = ("_columns",)
 
-    def __init__(self, table: str | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        table: str | None = None,
+        dialect: "DialectType | None" = None,
+        *,
+        schema: dict[str, dict[str, str]] | None = None,
+        enable_optimization: bool = True,
+        optimize_joins: bool = True,
+        optimize_predicates: bool = True,
+        simplify_expressions: bool = False,
+    ) -> None:
         """Initialize INSERT with optional table.
 
         Args:
-            table: Target table name
-            **kwargs: Additional QueryBuilder arguments
+            table: Target table name.
+            dialect: Target SQL dialect.
+            schema: Optional schema mapping for optimization.
+            enable_optimization: Enable SQLGlot query optimization.
+            optimize_joins: Enable join optimization when optimization is enabled.
+            optimize_predicates: Enable predicate pushdown when optimization is enabled.
+            simplify_expressions: Enable expression simplification when optimization is enabled.
         """
-        self._init_query_builder(kwargs)
+        QueryBuilder.__init__(
+            self,
+            dialect=dialect,
+            schema=schema,
+            enable_optimization=enable_optimization,
+            optimize_joins=optimize_joins,
+            optimize_predicates=optimize_predicates,
+            simplify_expressions=simplify_expressions,
+        )
 
         self._columns: list[str] = []
-        self._values_added_count: int = 0
 
         self._initialize_expression()
 

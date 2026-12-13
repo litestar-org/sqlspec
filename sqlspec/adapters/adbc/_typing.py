@@ -8,7 +8,7 @@ import contextlib
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from adbc_driver_manager import AdbcStatusCode
-from adbc_driver_manager import Error as _AdbcNativeError
+from adbc_driver_manager import Error as AdbcNativeError
 from adbc_driver_manager import NotSupportedError as AdbcNotSupportedError
 from adbc_driver_manager import OperationalError as AdbcOperationalError
 from adbc_driver_manager import ProgrammingError as AdbcProgrammingError
@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 
 AdbcConnection: TypeAlias = Connection
 AdbcRawCursor: TypeAlias = _AdbcRawCursor
-AdbcNativeError: TypeAlias = _AdbcNativeError
 
 __all__ = (
     "AdbcConnection",

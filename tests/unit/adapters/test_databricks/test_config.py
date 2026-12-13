@@ -3,7 +3,6 @@
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,7 +33,6 @@ from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError, PermissionDeniedError
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.module_loader import reset_dependency_cache
 from tests.unit.adapters.test_databricks.conftest import DatabricksConnectionFake, ServerOperationError
 
 
@@ -717,13 +715,3 @@ def test_provide_session_with_tenant_switches_and_restores_schema() -> None:
         "USE SCHEMA `default`",
         "SELECT current_catalog(), current_schema()",
     ]
-
-
-@pytest.fixture(autouse=True)
-def _reset_databricks_dependency_cache() -> Iterator[None]:
-    """Invalidate cached optional databricks modules before and after each test."""
-    reset_dependency_cache("databricks.sql")
-    reset_dependency_cache("databricks.sql.exc")
-    yield
-    reset_dependency_cache("databricks.sql")
-    reset_dependency_cache("databricks.sql.exc")

@@ -309,21 +309,22 @@ jobs:
 
           CIBW_BEFORE_BUILD: 'pip install --require-hashes -r "{project}/.build-requirements/build.txt"'
 
-          CIBW_BEFORE_TEST: 'pip install --require-hashes -r "{project}/.build-requirements/runtime.txt" -r "{project}/.build-requirements/test.txt"'
+          CIBW_BEFORE_TEST: 'pip install --require-hashes -r "{project}/.build-requirements/runtime.txt" -r "{project}/.build-requirements/runtime-mypyc.txt" -r "{project}/.build-requirements/test.txt"'
           CIBW_TEST_COMMAND: 'python "{project}/tools/scripts/mypyc_smoke.py" --require-compiled'
 
-          # Linux PR validation exercises the same three-stage PGO path as publish.yml.
+          # Linux PR validation exercises the same three-stage PGO + LTO path as publish.yml.
           CIBW_BEFORE_BUILD_LINUX: >-
-            pip install --require-hashes -r "{project}/.build-requirements/build.txt" &&
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/build.txt" &&
             PGO_DIR=/tmp/sqlspec-pgo &&
             BUILD_DIR=/tmp/sqlspec-mypyc-build &&
+            rm -rf "$PGO_DIR" "$BUILD_DIR" &&
             mkdir -p "$PGO_DIR" "$BUILD_DIR" &&
-            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -fprofile-generate=$PGO_DIR"
+            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -fvisibility=hidden -fno-plt -fprofile-generate=$PGO_DIR"
             LDFLAGS="-Wl,-Bsymbolic-functions"
             HATCH_BUILD_HOOKS_ENABLE=1
             HATCH_MYPYC_BUILD_DIR="$BUILD_DIR"
             pip install --no-build-isolation --no-deps "{package}" &&
-            pip install --require-hashes -r "{project}/.build-requirements/pgo.txt" &&
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/pgo.txt" &&
             PYTHONSAFEPATH=1 python "{project}/tools/scripts/pgo_training.py" --strict &&
             test -n "$(find "$PGO_DIR" -name '*.gcda' -print -quit)" &&
             pip uninstall -y sqlspec &&
@@ -332,18 +333,42 @@ jobs:
           CIBW_ENVIRONMENT_LINUX: >-
             HATCH_BUILD_HOOKS_ENABLE=1
             HATCH_MYPYC_BUILD_DIR=/tmp/sqlspec-mypyc-build
-            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -flto=auto -fprofile-use=/tmp/sqlspec-pgo -fprofile-partial-training -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch"
+            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -fvisibility=hidden -fno-plt -flto=auto -fprofile-use=/tmp/sqlspec-pgo -fprofile-partial-training -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch"
             LDFLAGS="-Wl,-Bsymbolic-functions -flto=auto"
 
-          # macOS (Clang): mypyc with ThinLTO, no PGO; Windows (MSVC): plain mypyc.
+          # macOS (Apple Clang): PGO three-stage build + ThinLTO.
+          CIBW_BEFORE_BUILD_MACOS: >-
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/build.txt" &&
+            PGO_DIR=/tmp/sqlspec-pgo &&
+            BUILD_DIR=/tmp/sqlspec-mypyc-build &&
+            rm -rf "$PGO_DIR" "$BUILD_DIR" &&
+            mkdir -p "$PGO_DIR" "$BUILD_DIR" &&
+            CFLAGS="-DNDEBUG -fvisibility=hidden -fprofile-instr-generate=$PGO_DIR/default_%m_%p.profraw"
+            LDFLAGS="-fprofile-instr-generate"
+            HATCH_BUILD_HOOKS_ENABLE=1
+            HATCH_MYPYC_BUILD_DIR="$BUILD_DIR"
+            pip install --no-build-isolation --no-deps "{package}" &&
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/pgo.txt" &&
+            LLVM_PROFILE_FILE="$PGO_DIR/default_%m_%p.profraw"
+            PYTHONSAFEPATH=1
+            python "{project}/tools/scripts/pgo_training.py" --strict &&
+            test -n "$(find "$PGO_DIR" -name '*.profraw' -print -quit)" &&
+            xcrun llvm-profdata merge -output="$PGO_DIR/default.profdata" "$PGO_DIR"/*.profraw &&
+            pip uninstall -y sqlspec &&
+            rm -rf "$BUILD_DIR/build" "$BUILD_DIR/tmp"
+
           CIBW_ENVIRONMENT_MACOS: >-
             HATCH_BUILD_HOOKS_ENABLE=1
-            CFLAGS="-DNDEBUG -flto=thin"
-            LDFLAGS="-flto=thin"
+            HATCH_MYPYC_BUILD_DIR=/tmp/sqlspec-mypyc-build
+            CFLAGS="-DNDEBUG -fvisibility=hidden -flto=thin -fprofile-instr-use=/tmp/sqlspec-pgo/default.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            LDFLAGS="-flto=thin -Wl,-dead_strip"
 
+          # Windows (MSVC): /GL + /LTCG via _CL_ and LINK.
           CIBW_ENVIRONMENT_WINDOWS: >-
             HATCH_BUILD_HOOKS_ENABLE=1
             HATCH_MYPYC_BUILD_DIR=C:/b
+            _CL_="/GL /wd9025"
+            LINK="/LTCG"
 
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -396,7 +421,7 @@ jobs:
         shell: bash
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
-        run: uv run --no-project --python "$PYTHON_VERSION" python tools/scripts/export_hashed_requirements.py --profile runtime --profile smoke --profile drivers --profile drivers-db2 --profile drivers-pydrda --profile drivers-pydrda-build --profile drivers-sqlanywhere --profile drivers-sqlanywhere-build --output-dir .build-requirements
+        run: uv run --no-project --python "$PYTHON_VERSION" python tools/scripts/export_hashed_requirements.py --profile runtime --profile runtime-mypyc --profile smoke --profile drivers --profile drivers-db2 --profile drivers-pydrda --profile drivers-pydrda-build --profile drivers-sqlanywhere --profile drivers-sqlanywhere-build --output-dir .build-requirements
 
       - name: Download standard wheel artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -429,7 +454,7 @@ jobs:
         run: |
           uv venv test-mypyc --python "$PYTHON_VERSION"
           uv pip install --no-config --python test-mypyc --no-index --no-deps --find-links dist-mypyc/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
-          uv pip install --no-config --python test-mypyc --require-hashes -r .build-requirements/runtime.txt
+          uv pip install --no-config --python test-mypyc --require-hashes -r .build-requirements/runtime.txt -r .build-requirements/runtime-mypyc.txt
           uv run --no-project --python test-mypyc python -I -c "import sqlspec, os, sys; v=sqlspec.__version__; e=os.environ['SQLSPEC_EXPECTED_VERSION']; sys.exit(0 if v == e else (sys.stderr.write(f'version mismatch: got {v}, expected {e}\n') or 1))"
           grep -v '^[[:space:]]*--hash=' .build-requirements/smoke.txt | sed -e 's/[[:space:]]*\\$//' > .build-requirements/smoke-specs.txt
           if uv pip install --no-config --python test-mypyc --dry-run --only-binary :all: -r .build-requirements/smoke-specs.txt; then

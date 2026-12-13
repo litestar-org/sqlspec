@@ -8,13 +8,14 @@ or from calling ``with_`` with reversed arguments.
 """
 
 import re
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlglot import exp
 
 from sqlspec import sql
-from sqlspec.builder import Column
+from sqlspec.builder import Column, Delete, Update
+from sqlspec.core.cache import NamespacedCache
 from sqlspec.exceptions import SQLBuilderError
 
 
@@ -397,3 +398,251 @@ def test_tsql_aliased_dml_target_renders_valid_shape(factory: Any, expected: str
 def test_tsql_rejects_aliased_insert_target() -> None:
     with pytest.raises(SQLBuilderError, match="INSERT targets do not support aliases"):
         sql.insert("t AS u").columns("a").values(1).build(dialect="tsql")
+
+
+@pytest.mark.parametrize(
+    "apply_where",
+    [
+        pytest.param(lambda d: d.where("id = 1"), id="where"),
+        pytest.param(lambda d: d.where_eq("id", 1), id="where-eq"),
+        pytest.param(lambda d: d.where_neq("id", None), id="where-neq-none"),
+        pytest.param(lambda d: d.where_like("name", "a%"), id="where-like"),
+        pytest.param(lambda d: d.where_like("name", "a!%", escape="!"), id="where-like-escape"),
+        pytest.param(lambda d: d.where_in("id", [1, 2]), id="where-in"),
+        pytest.param(lambda d: d.where_between("age", 1, 10), id="where-between"),
+        pytest.param(lambda d: d.where_exists(sql.select("1").from_("other")), id="where-exists"),
+        pytest.param(lambda d: d.where_is_null("deleted_at"), id="where-is-null"),
+        pytest.param(lambda d: d.where_like_any("name", ["a%", "b%"]), id="where-like-any"),
+    ],
+)
+def test_delete_where_before_from_raises_builder_error(apply_where: Any) -> None:
+    """Calling where() or any where_* helper on Delete() before from_() raises SQLBuilderError."""
+    with pytest.raises(SQLBuilderError, match="WHERE clause requires a table to be set"):
+        apply_where(sql.delete())
+
+
+def test_insert_from_select_accepts_protocol_builder_and_merges_parameters() -> None:
+    """Insert.from_select accepts a SQLBuilderProtocol-compatible builder and merges parameters."""
+
+    class _ProtocolSelect:
+        parameters: dict[str, Any]
+
+        def __init__(self) -> None:
+            self.parameters = {"status": "active"}
+
+        def get_expression(self) -> exp.Expr:
+            return (
+                exp
+                .select(exp.column("id"))
+                .from_("source")
+                .where(exp.EQ(this=exp.column("status"), expression=exp.Placeholder(this="status")))
+            )
+
+    built = sql.insert("archive").columns("id").from_select(cast("Any", _ProtocolSelect())).build(dialect="postgres")
+    normalized = " ".join(built.sql.split())
+    assert 'INSERT INTO "archive" ( "id" )' in normalized
+    assert 'SELECT "source"."id" AS "id" FROM "source" AS "source"' in normalized
+    assert built.parameters == {"status": "active"}
+
+
+@pytest.mark.parametrize("method", ["build", "to_statement"], ids=["build", "to-statement"])
+@pytest.mark.parametrize("builder_kind", ["update", "delete"], ids=["update", "delete"])
+def test_dml_lazy_shape_warm_cache_hit_avoids_ast_allocation(
+    monkeypatch: pytest.MonkeyPatch, method: str, builder_kind: str
+) -> None:
+    """Warm Update and Delete fluent chains hit the builder cache with _raw_expr remaining None."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    builder_cls: type[Update | Delete] = Update if builder_kind == "update" else Delete
+    assert builder_cls._SUPPORTS_LAZY_SHAPE is True
+    assert "_SUPPORTS_LAZY_SHAPE" in builder_cls.__dict__
+    assert "_initialize_expression" in builder_cls.__dict__
+    assert "_materialize_expression" in builder_cls.__dict__
+
+    def make_builder(marker: str, row_id: int) -> Update | Delete:
+        if builder_kind == "update":
+            return sql.update("users").set(status=marker).where_eq("id", row_id)
+        return sql.delete("users").where_eq("status", marker).where_eq("id", row_id)
+
+    cold = make_builder("active", 1)
+    assert cold._raw_expr is None
+    assert cold._shape_valid is True
+
+    warm = make_builder("archived", 2)
+    expected_params = {"status": "archived", "id": 2}
+
+    def fail_materialize(self: Any) -> Any:
+        msg = "Warm cache hit must not materialize SQLGlot AST"
+        raise AssertionError(msg)
+
+    if method == "build":
+        cold_built = cold.build()
+        assert cold._raw_expr is None
+        assert cold._shape_valid is True
+        monkeypatch.setattr(builder_cls, "_materialize_expression", fail_materialize)
+        warm_built = warm.build()
+        assert warm_built.sql == cold_built.sql
+        assert warm_built.parameters == expected_params
+    else:
+        cold_stmt = cold.to_statement()
+        assert cold._raw_expr is None
+        assert cold._shape_valid is True
+        monkeypatch.setattr(builder_cls, "_materialize_expression", fail_materialize)
+        warm_stmt = warm.to_statement()
+        assert warm_stmt.sql == cold_stmt.sql
+        assert warm_stmt.named_parameters == expected_params
+
+    assert warm._raw_expr is None
+    assert warm._shape_valid is True
+    stats = cache._caches["builder"].get_stats()
+    assert (stats.misses, stats.hits) == (1, 1)
+
+
+@pytest.mark.parametrize("builder_kind", ["update", "delete"], ids=["update", "delete"])
+def test_dml_chaining_after_cold_build_keeps_lazy_shape_and_updates_sql(
+    monkeypatch: pytest.MonkeyPatch, builder_kind: str
+) -> None:
+    """Cold Update/Delete builds use _materialize_for_build() so subsequent chaining stays accurate."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    builder: Update | Delete = (
+        sql.update("users").set(status="active").where_eq("id", 1)
+        if builder_kind == "update"
+        else sql.delete("users").where_eq("id", 1)
+    )
+    first = builder.build()
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    builder.where_eq("tenant_id", 9)
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    second = builder.build()
+    assert second.sql != first.sql
+    assert "tenant_id" in second.sql
+    assert second.parameters["tenant_id"] == 9
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_fragment"),
+    [
+        pytest.param(lambda b: b.returning("id"), "RETURNING", id="returning"),
+        pytest.param(lambda b: b.join("profiles", on="users.id = profiles.user_id"), "JOIN", id="update-join"),
+        pytest.param(
+            lambda b: b.get_expression().where(
+                exp.EQ(this=exp.column("flag"), expression=exp.Literal.number(1)), copy=False
+            ),
+            "flag",
+            id="get-expression-mutate",
+        ),
+    ],
+)
+def test_update_materialization_triggers_invalidate_lazy_shape_immediately(
+    monkeypatch: pytest.MonkeyPatch, trigger: Any, expected_fragment: str
+) -> None:
+    """returning(), Update.join(), and get_expression() materialize _raw_expr and clear lazy shape state."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    builder = sql.update("users").set(status="active").where_eq("id", 1)
+    initial_sql = builder.build(dialect="postgres").sql
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    trigger(builder)
+    assert isinstance(builder._raw_expr, exp.Update)
+    assert builder._shape_valid is False
+    assert builder._shape_ops is None
+
+    updated_sql = builder.build(dialect="postgres").sql
+    assert updated_sql != initial_sql
+    assert expected_fragment in updated_sql
+
+
+def test_delete_returning_invalidates_lazy_shape_immediately(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Delete.returning() materializes _raw_expr, clears _shape_ops, and produces RETURNING SQL."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    builder = sql.delete("users").where_eq("id", 1)
+    initial_sql = builder.build(dialect="postgres").sql
+    assert builder._raw_expr is None
+    assert builder._shape_valid is True
+
+    builder.returning("id")
+    assert isinstance(builder._raw_expr, exp.Delete)
+    assert builder._shape_valid is False
+    assert builder._shape_ops is None
+
+    updated_sql = builder.build(dialect="postgres").sql
+    assert updated_sql != initial_sql
+    assert "RETURNING" in updated_sql
+
+
+@pytest.mark.parametrize("dialect", [None, "postgres", "tsql"], ids=["generic", "postgres", "tsql"])
+def test_update_table_alias_preserved_across_lazy_and_materialized_paths(dialect: str | None) -> None:
+    """Update.table(name, alias=...) preserves the alias identically on lazy and materialized paths."""
+    lazy_builder = Update().table("users", alias="u").set(status="active").where_eq("u.id", 1)
+    assert lazy_builder._raw_expr is None
+    assert lazy_builder._shape_valid is True
+    lazy_built = lazy_builder.build(dialect=dialect)
+
+    eager_builder = Update().table("users", alias="u").set(status="active").where_eq("u.id", 1)
+    assert isinstance(eager_builder.get_expression(), exp.Update)
+    assert eager_builder._shape_valid is False
+    eager_built = eager_builder.build(dialect=dialect)
+
+    assert lazy_built.sql == eager_built.sql
+    assert lazy_built.parameters == {"status": "active", "id": 1}
+    assert "u" in lazy_built.sql
+    if dialect == "tsql":
+        assert lazy_built.sql.startswith("UPDATE [u] SET")
+        assert "FROM [users] AS [u]" in lazy_built.sql
+
+
+@pytest.mark.parametrize(
+    "invalid_call",
+    [
+        pytest.param(lambda: Update().table("invalid table!"), id="update-invalid-table"),
+        pytest.param(lambda: Update().table("users; DROP TABLE x"), id="update-semicolon-table"),
+        pytest.param(lambda: Update().table("users", alias="as"), id="update-reserved-alias"),
+        pytest.param(lambda: Delete().from_("users; DROP TABLE x"), id="delete-semicolon-table"),
+        pytest.param(lambda: Delete().from_("invalid table!"), id="delete-invalid-table"),
+    ],
+)
+def test_dml_table_reference_validation_raises_eagerly(invalid_call: Any) -> None:
+    """Invalid UPDATE/DELETE table names and aliases raise SQLBuilderError at the fluent call site."""
+    with pytest.raises(SQLBuilderError):
+        invalid_call()
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected_message"),
+    [
+        pytest.param(lambda: Update(), "No table specified for UPDATE statement.", id="update-no-table"),
+        pytest.param(
+            lambda: Update("users"),
+            "At least one SET clause must be specified for UPDATE statement.",
+            id="update-no-set",
+        ),
+        pytest.param(
+            lambda: Delete(),
+            "DELETE requires a table to be specified. Use from\\(\\) to set the table.",
+            id="delete-no-table",
+        ),
+    ],
+)
+def test_incomplete_dml_builders_still_raise_expected_build_errors(
+    monkeypatch: pytest.MonkeyPatch, factory: Any, expected_message: str
+) -> None:
+    """Lazy Update and Delete builders preserve exact _prepare_expression_for_build validation errors."""
+    cache = NamespacedCache()
+    monkeypatch.setattr("sqlspec.builder._base.get_cache", lambda: cache)
+
+    for _ in range(2):
+        builder = factory()
+        with pytest.raises(SQLBuilderError, match=expected_message):
+            builder.build()

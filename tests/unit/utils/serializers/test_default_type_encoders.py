@@ -21,13 +21,13 @@ from typing import Any
 import pytest
 
 from sqlspec.typing import MSGSPEC_INSTALLED, NUMPY_INSTALLED, ORJSON_INSTALLED, PYDANTIC_INSTALLED
-from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS
+from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS, from_jsonl, normalize_json_builtins, to_jsonl
 from sqlspec.utils.serializers import _json as serializer_json
 from sqlspec.utils.serializers._json import (
+    JSONTypeEncoder,
     MsgspecSerializer,
     OrjsonSerializer,
     StandardLibSerializer,
-    _enc_hook,
     to_json,
 )
 
@@ -296,7 +296,7 @@ def test_enc_hook_walks_mro_for_intenum() -> None:
     class HttpStatus(enum.IntEnum):
         OK = 200
 
-    enc_hook = _enc_hook(DEFAULT_TYPE_ENCODERS)
+    enc_hook = JSONTypeEncoder(DEFAULT_TYPE_ENCODERS)
     assert enc_hook(HttpStatus.OK) == 200
 
 
@@ -306,20 +306,20 @@ def test_enc_hook_resolves_subclass_of_enum() -> None:
     class Currency(enum.Enum):
         USD = "USD"
 
-    enc_hook = _enc_hook(DEFAULT_TYPE_ENCODERS)
+    enc_hook = JSONTypeEncoder(DEFAULT_TYPE_ENCODERS)
     assert enc_hook(Currency.USD) == "USD"
 
 
 def test_enc_hook_user_override_wins() -> None:
     """A user-supplied registry entry takes precedence over the default."""
     overrides = {**DEFAULT_TYPE_ENCODERS, dt.datetime: lambda _: "OVERRIDE"}
-    enc_hook = _enc_hook(overrides)
+    enc_hook = JSONTypeEncoder(overrides)
     assert enc_hook(dt.datetime(2026, 1, 1)) == "OVERRIDE"
 
 
 def test_enc_hook_raises_on_unknown_type() -> None:
-    """Strict sqlspec semantics: no MRO match → TypeError mentioning 'unsupported'."""
-    enc_hook = _enc_hook(DEFAULT_TYPE_ENCODERS)
+    """Strict sqlspec semantics: no MRO match -> TypeError mentioning 'unsupported'."""
+    enc_hook = JSONTypeEncoder(DEFAULT_TYPE_ENCODERS)
     with pytest.raises(TypeError, match="unsupported"):
         enc_hook(object())
 
@@ -370,8 +370,52 @@ def test_offset_pagination_round_trip_via_dataclass_branch() -> None:
 
 def test_purepath_subclass_resolves_via_mro() -> None:
     """PurePosixPath instance must resolve via PurePath registration on its MRO."""
-    enc_hook = _enc_hook(DEFAULT_TYPE_ENCODERS)
+    enc_hook = JSONTypeEncoder(DEFAULT_TYPE_ENCODERS)
     assert enc_hook(PurePosixPath("/etc/hosts")) == "/etc/hosts"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (PurePosixPath("/var/log"), "/var/log"),
+        (uuid.UUID("12345678-1234-5678-1234-567812345678"), "12345678-1234-5678-1234-567812345678"),
+        (Decimal("2.5"), 2.5),
+    ],
+)
+def test_json_type_encoder_exact_and_mro_dispatch(value: Any, expected: Any) -> None:
+    """JSONTypeEncoder resolves exact matches before MRO base classes."""
+
+    class BaseItem:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    class SubItem(BaseItem):
+        pass
+
+    class LeafItem(SubItem):
+        pass
+
+    encoder = JSONTypeEncoder({
+        **DEFAULT_TYPE_ENCODERS,
+        BaseItem: lambda item: f"base:{item.label}",
+        SubItem: lambda item: f"sub:{item.label}",
+    })
+    assert encoder(value) == expected
+    assert encoder(BaseItem("a")) == "base:a"
+    assert encoder(SubItem("b")) == "sub:b"
+    assert encoder(LeafItem("c")) == "sub:c"
+
+
+def test_serializers_barrel_exports_jsonl_and_normalizer() -> None:
+    """sqlspec.utils.serializers exports from_jsonl, to_jsonl, and normalize_json_builtins."""
+    assert from_jsonl is serializer_json.from_jsonl
+    assert to_jsonl is serializer_json.to_jsonl
+    assert normalize_json_builtins is serializer_json.normalize_json_builtins
+
+    rows = [{"id": 1, "amount": Decimal("4.25")}, {"id": 2, "amount": Decimal("5.50")}]
+    encoded = to_jsonl(rows)
+    assert from_jsonl(encoded) == [{"id": 1, "amount": 4.25}, {"id": 2, "amount": 5.5}]
+    assert normalize_json_builtins(rows) == [{"id": 1, "amount": 4.25}, {"id": 2, "amount": 5.5}]
 
 
 def test_behavioural_equivalence_battery() -> None:

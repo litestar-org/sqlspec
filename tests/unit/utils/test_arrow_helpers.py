@@ -12,6 +12,7 @@ import pytest
 from sqlspec.core import SQL, create_arrow_result
 from sqlspec.exceptions import MissingDependencyError, SQLBuilderError
 from sqlspec.typing import PYARROW_INSTALLED
+from sqlspec.utils import arrow_helpers
 from sqlspec.utils.arrow_helpers import (
     arrow_batches_from_async_rows,
     arrow_batches_from_rows,
@@ -21,9 +22,11 @@ from sqlspec.utils.arrow_helpers import (
     coerce_arrow_table,
     convert_dict_to_arrow,
     convert_dict_to_arrow_with_schema,
+    encode_arrow_batch_pg_binary,
     sql_type_for_category,
     sql_type_from_arrow_type,
 )
+from sqlspec.utils.serializers import _json as serializers_json
 
 pytestmark = pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
 
@@ -1072,22 +1075,82 @@ def test_coerce_arrow_rejects_mixed_record_batch_collections() -> None:
         list(coerce_arrow_batches(iter([batch, {"id": 2}]))[1])
 
 
-def test_encode_json_bytes_caches_to_json_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_encode_json_bytes resolves to_json once via _get_to_json cache across repeated calls."""
-    from sqlspec.utils import arrow_helpers
+@pytest.mark.parametrize("is_jsonb", [False, True])
+def test_pgcopy_binary_serializer_override_is_not_pinned_by_stale_cache(
+    monkeypatch: pytest.MonkeyPatch, is_jsonb: bool
+) -> None:
+    """Monkeypatching sqlspec.utils.serializers._json.to_json takes effect immediately without _get_to_json cache."""
+    import pyarrow as pa
 
-    calls: list[tuple[str, str]] = []
-    real_import = arrow_helpers.import_optional_attr
+    assert not hasattr(arrow_helpers, "_get_to_json")
 
-    def spying_import(module_path: str, attr_name: str) -> Any:
-        calls.append((module_path, attr_name))
-        return real_import(module_path, attr_name)
+    struct_type = pa.struct([("k", pa.string()), ("n", pa.int64())])
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array([{"k": "a", "n": 1}, {"k": "b", "n": 2}], type=struct_type)], names=["meta"]
+    )
+    jsonb_columns = frozenset({"meta"}) if is_jsonb else frozenset()
 
-    arrow_helpers._get_to_json.cache_clear()
-    monkeypatch.setattr(arrow_helpers, "import_optional_attr", spying_import)
-    try:
-        assert arrow_helpers._encode_json_bytes({"a": 1}) == b'{"a":1}'
-        assert arrow_helpers._encode_json_bytes({"b": 2}) == b'{"b":2}'
-        assert calls == [("sqlspec.utils.serializers._json", "to_json")]
-    finally:
-        arrow_helpers._get_to_json.cache_clear()
+    default_payload = encode_arrow_batch_pg_binary(
+        batch, jsonb_columns=jsonb_columns, include_header=False, include_trailer=False
+    )
+    assert b'{"k":"a","n":1}' in default_payload
+
+    seen_values: list[Any] = []
+
+    def custom_to_json(value: Any, *, as_bytes: bool = False) -> str | bytes:
+        seen_values.append(value)
+        token = f'{{"override":"{value["k"]}"}}'
+        return token.encode("utf-8") if as_bytes else token
+
+    monkeypatch.setattr(serializers_json, "to_json", custom_to_json)
+
+    patched_payload = encode_arrow_batch_pg_binary(
+        batch, jsonb_columns=jsonb_columns, include_header=False, include_trailer=False
+    )
+    assert b'{"override":"a"}' in patched_payload
+    assert b'{"override":"b"}' in patched_payload
+    assert patched_payload != default_payload
+    assert len(seen_values) == 2
+
+    def second_to_json(value: Any, *, as_bytes: bool = False) -> str | bytes:
+        token = f'{{"second":"{value["n"]}"}}'
+        return token.encode("utf-8") if as_bytes else token
+
+    monkeypatch.setattr(serializers_json, "to_json", second_to_json)
+
+    second_payload = encode_arrow_batch_pg_binary(
+        batch, jsonb_columns=jsonb_columns, include_header=False, include_trailer=False
+    )
+    assert b'{"second":"1"}' in second_payload
+    assert b'{"second":"2"}' in second_payload
+    assert second_payload != patched_payload
+
+
+def test_pgcopy_binary_hoists_to_json_lookup_outside_row_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """to_json is resolved once per batch outside row loops across multiple rows and fallback columns."""
+    import pyarrow as pa
+
+    struct_type = pa.struct([("k", pa.string())])
+    batch = pa.RecordBatch.from_arrays(
+        [
+            pa.array([{"k": "r0"}, {"k": "r1"}, {"k": "r2"}, {"k": "r3"}], type=struct_type),
+            pa.array([{"k": "c0"}, None, {"k": "c2"}, {"k": "c3"}], type=struct_type),
+        ],
+        names=["meta_json", "meta_jsonb"],
+    )
+
+    import_calls: list[str] = []
+    real_import_module = arrow_helpers.importlib.import_module
+
+    def spying_import_module(name: str, package: str | None = None) -> Any:
+        import_calls.append(name)
+        return real_import_module(name, package=package)
+
+    monkeypatch.setattr(arrow_helpers.importlib, "import_module", spying_import_module)
+
+    payload = encode_arrow_batch_pg_binary(
+        batch, jsonb_columns=frozenset({"meta_jsonb"}), include_header=False, include_trailer=False
+    )
+    assert b'{"k":"r3"}' in payload
+    assert b'{"k":"c3"}' in payload
+    assert import_calls == ["sqlspec.utils.serializers._json"]
