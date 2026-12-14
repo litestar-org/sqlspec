@@ -77,6 +77,34 @@ class _DiagramNode:
 
 
 @dataclass(frozen=True, slots=True)
+class _HubItem:
+    """Compact item displayed inside a 3-column fan-in/fan-out architecture diagram."""
+
+    title: str
+    detail: str
+    accent: AccentName
+    mono_detail: bool = False
+    step_badge: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchitectureHubSpec:
+    """Configuration for a 3-column fan-in -> core hub -> fan-out architecture overview."""
+
+    aria_label: str
+    title: str
+    subtitle: str
+    width: int
+    height: int
+    left_label: str
+    center_label: str
+    right_label: str
+    inputs: tuple[_HubItem, _HubItem, _HubItem]
+    core_steps: tuple[_HubItem, _HubItem, _HubItem]
+    outputs: tuple[_HubItem, _HubItem, _HubItem]
+
+
+@dataclass(frozen=True, slots=True)
 class _PipelineSpec:
     """Configuration for a horizontal single-row pipeline diagram."""
 
@@ -243,48 +271,71 @@ _SERPENTINE_SPECS: Final[dict[str, _SerpentineSpec]] = {
     )
 }
 
-_PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
-    "execution-architecture": _PipelineSpec(
-        aria_label="SQLSpec query execution and compilation pipeline",
-        title="SQLSpec Compilation & Execution Architecture",
-        width=860,
-        height=224,
-        footer="Every query flows through SQLProcessor, driver-native session pools, and typed row or Arrow results.",
-        nodes=(
-            _DiagramNode(
-                title="Inputs",
-                subtitle="Raw SQL, Builder, .sql",
-                code_line="sql.select() / .sql",
-                detail_line="Optional bound args",
+_HUB_SPECS: Final[dict[str, _ArchitectureHubSpec]] = {
+    "execution-architecture": _ArchitectureHubSpec(
+        aria_label="How SQLSpec connects raw SQL, SQL files, and builders through compilation, caching, and 27 adapters to typed models, Arrow, and storage",
+        title="How SQLSpec Works",
+        subtitle="Write SQL in any style, compile once for your database dialect, and read typed models or Arrow batches.",
+        width=1200,
+        height=392,
+        left_label="WRITE SQL",
+        center_label="SQLSPEC ENGINE",
+        right_label="CONSUME RESULTS",
+        inputs=(
+            _HubItem(
+                title="Raw SQL Strings",
+                detail="SELECT * FROM users WHERE name = :name",
                 accent="blue",
-                step_badge="1",
+                mono_detail=True,
             ),
-            _DiagramNode(
-                title="Compile & Cache",
-                subtitle="SQLProcessor pipeline",
-                code_line="StatementCacheHolder",
-                detail_line="AST + placeholder plan",
-                accent="indigo",
-                step_badge="2",
+            _HubItem(
+                title="Named .sql Files",
+                detail="-- name: list_users  /  fragments & slots",
+                accent="blue",
+                mono_detail=True,
             ),
-            _DiagramNode(
-                title="Sync / Async Driver",
-                subtitle="27 Database Adapters",
-                code_line="provide_session()",
-                detail_line="Pools + transactions",
-                accent="gold",
-                step_badge="3",
-            ),
-            _DiagramNode(
-                title="Results",
-                subtitle="Typed Rows & Arrow",
-                code_line="SQLResult / Arrow",
-                detail_line="msgspec / Pydantic",
-                accent="emerald",
-                step_badge="4",
+            _HubItem(
+                title="Fluent Query Builder",
+                detail='sql.select("id", "name").from_("users")',
+                accent="blue",
+                mono_detail=True,
             ),
         ),
-    ),
+        core_steps=(
+            _HubItem(
+                title="Compile & Rewrite",
+                detail="Translate :name -> $1, ?, %s, @name + filters",
+                accent="indigo",
+                step_badge="1",
+            ),
+            _HubItem(
+                title="Cache Statement Plan",
+                detail="Compiled once per SQL shape; fast-path rebind",
+                accent="gold",
+                step_badge="2",
+            ),
+            _HubItem(
+                title="Run on 27 Adapters",
+                detail="Sync & async pools, transactions, tenant scopes",
+                accent="emerald",
+                step_badge="3",
+            ),
+        ),
+        outputs=(
+            _HubItem(
+                title="Typed Python Models", detail="msgspec, Pydantic, dataclass, TypedDict, dict", accent="emerald"
+            ),
+            _HubItem(title="Arrow & DataFrames", detail="PyArrow tables, Polars, pandas batches", accent="emerald"),
+            _HubItem(
+                title="Storage & Extensions",
+                detail="Parquet, obstore, Litestar, FastAPI, ADK, Events",
+                accent="emerald",
+            ),
+        ),
+    )
+}
+
+_PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
     "arrow-storage-flow": _PipelineSpec(
         aria_label="Apache Arrow and object storage bidirectional pipeline",
         title="Apache Arrow & Object Storage Data Flow",
@@ -324,7 +375,7 @@ _PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
                 accent="emerald",
             ),
         ),
-    ),
+    )
 }
 
 _SCOPED_LIFECYCLE_SPECS: Final[dict[str, _ScopedLifecycleSpec]] = {
@@ -574,6 +625,8 @@ def render_diagram(name: str, theme: ThemeName) -> str:
         msg = f"Unsupported diagram theme {theme!r}; expected 'light' or 'dark'."
         raise ValueError(msg)
     palette = _PALETTES[theme]
+    if name in _HUB_SPECS:
+        return _render_architecture_hub_diagram(_HUB_SPECS[name], palette)
     if name in _SERPENTINE_SPECS:
         return _render_serpentine_diagram(_SERPENTINE_SPECS[name], palette)
     if name in _PIPELINE_SPECS:
@@ -1069,6 +1122,166 @@ def _render_fanin_diagram(spec: _FaninSpec, palette: _ThemePalette) -> str:
     ])
 
     lines.extend(_render_footer(spec.width, spec.height, spec.footer, palette))
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def _render_hub_item(
+    item: _HubItem, *, x: int, y: int, width: int, height: int, palette: _ThemePalette, fill: str
+) -> list[str]:
+    """Render a clean, legible card inside the 3-column architecture overview diagram."""
+    accent_fg, accent_bg = palette.accent_pair(item.accent)
+    content_x = x + 18
+    title_y = y + 27
+    detail_y = y + 50
+    lines = [
+        (
+            f'  <rect x="{x}" y="{y}" width="{width}" height="{height}" rx="10" '
+            f'fill="{fill}" stroke="{palette.border}" stroke-width="1"/>'
+        ),
+        f'  <rect x="{x + 1}" y="{y + 10}" width="4" height="{height - 20}" rx="2" fill="{accent_fg}"/>',
+    ]
+
+    title_x = content_x
+    if item.step_badge is not None:
+        badge_cx = content_x + 11
+        badge_cy = title_y - 4.5
+        lines.extend([
+            f'  <circle cx="{badge_cx}" cy="{badge_cy}" r="10.5" fill="{accent_bg}"/>',
+            (
+                f'  <text x="{badge_cx}" y="{badge_cy + 4}" text-anchor="middle" font-family="{_SANS_FONT}" '
+                f'font-size="11" font-weight="700" fill="{accent_fg}">'
+                f"{html.escape(item.step_badge, quote=True)}</text>"
+            ),
+        ])
+        title_x = content_x + 29
+
+    lines.append(
+        f'  <text x="{title_x}" y="{title_y}" font-family="{_SANS_FONT}" font-size="14" '
+        f'font-weight="700" fill="{palette.text}">{html.escape(item.title, quote=True)}</text>'
+    )
+
+    if item.mono_detail:
+        lines.append(
+            f'  <text x="{content_x}" y="{detail_y}" font-family="{_MONO_FONT}" font-size="11.5" '
+            f'font-weight="600" fill="{accent_fg}">{html.escape(item.detail, quote=True)}</text>'
+        )
+    else:
+        lines.append(
+            f'  <text x="{content_x}" y="{detail_y}" font-family="{_SANS_FONT}" font-size="12" '
+            f'fill="{palette.muted}">{html.escape(item.detail, quote=True)}</text>'
+        )
+    return lines
+
+
+def _render_architecture_hub_diagram(spec: _ArchitectureHubSpec, palette: _ThemePalette) -> str:
+    """Render a 3-column fan-in -> core engine -> fan-out architecture overview diagram."""
+    lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
+    lines.append(
+        f'  <text x="26" y="55" font-family="{_SANS_FONT}" font-size="13" '
+        f'fill="{palette.muted}">{html.escape(spec.subtitle, quote=True)}</text>'
+    )
+
+    margin = 28
+    left_x = margin
+    side_w = 316
+    side_h = 68
+    side_gap = 16
+    side_ys = (112, 112 + side_h + side_gap, 112 + 2 * (side_h + side_gap))
+    mid_cy = side_ys[1] + side_h // 2
+
+    hub_w = 396
+    hub_x = (spec.width - hub_w) // 2
+    hub_y = 86
+    hub_h = 278
+    right_x = spec.width - margin - side_w
+
+    lines.extend([
+        (
+            f'  <text x="{left_x + 2}" y="99" font-family="{_SANS_FONT}" font-size="11" font-weight="700" '
+            f'letter-spacing="0.8" fill="{palette.blue_fg}">{html.escape(spec.left_label, quote=True)}</text>'
+        ),
+        (
+            f'  <text x="{right_x + 2}" y="99" font-family="{_SANS_FONT}" font-size="11" font-weight="700" '
+            f'letter-spacing="0.8" fill="{palette.emerald_fg}">{html.escape(spec.right_label, quote=True)}</text>'
+        ),
+        (
+            f'  <rect x="{hub_x}" y="{hub_y}" width="{hub_w}" height="{hub_h}" rx="14" '
+            f'fill="{palette.lane_bg}" stroke="#EDB641" stroke-opacity="0.75" stroke-width="1.5"/>'
+        ),
+        f'  <rect x="{hub_x + 16}" y="{hub_y + 13}" width="124" height="22" rx="5" fill="{palette.gold_bg}"/>',
+        (
+            f'  <text x="{hub_x + 78}" y="{hub_y + 28}" text-anchor="middle" font-family="{_SANS_FONT}" '
+            f'font-size="10.5" font-weight="700" letter-spacing="0.6" fill="{palette.gold_fg}">'
+            f"{html.escape(spec.center_label, quote=True)}</text>"
+        ),
+    ])
+
+    for item, y in zip(spec.inputs, side_ys, strict=True):
+        lines.extend(
+            _render_hub_item(item, x=left_x, y=y, width=side_w, height=side_h, palette=palette, fill=palette.surface)
+        )
+
+    step_x = hub_x + 16
+    step_w = hub_w - 32
+    step_h = 64
+    step_gap = 14
+    step_ys = (hub_y + 45, hub_y + 45 + step_h + step_gap, hub_y + 45 + 2 * (step_h + step_gap))
+    step_cx = step_x + step_w // 2
+    for idx, (step, y) in enumerate(zip(spec.core_steps, step_ys, strict=True)):
+        lines.extend(
+            _render_hub_item(step, x=step_x, y=y, width=step_w, height=step_h, palette=palette, fill=palette.canvas)
+        )
+        if idx < len(step_ys) - 1:
+            lines.append(_render_connector(step_cx, y + step_h + 2, step_cx, step_ys[idx + 1] - 4, palette))
+
+    for item, y in zip(spec.outputs, side_ys, strict=True):
+        lines.extend(
+            _render_hub_item(item, x=right_x, y=y, width=side_w, height=side_h, palette=palette, fill=palette.surface)
+        )
+
+    left_bus_x = (left_x + side_w + hub_x) // 2
+    top_cy = side_ys[0] + side_h // 2
+    bot_cy = side_ys[2] + side_h // 2
+    lines.extend([
+        (
+            f'  <path d="M {left_x + side_w + 2} {top_cy} H {left_bus_x - 7} '
+            f"Q {left_bus_x} {top_cy} {left_bus_x} {top_cy + 7} "
+            f'V {bot_cy - 7} Q {left_bus_x} {bot_cy} {left_bus_x - 7} {bot_cy} H {left_x + side_w + 2}" '
+            f'fill="none" stroke="{palette.arrow}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+        ),
+        (
+            f'  <line x1="{left_x + side_w + 2}" y1="{mid_cy}" x2="{left_bus_x}" y2="{mid_cy}" '
+            f'stroke="{palette.arrow}" stroke-width="1.6" stroke-linecap="round"/>'
+        ),
+        f'  <circle cx="{left_bus_x}" cy="{mid_cy}" r="3.5" fill="{palette.arrow}"/>',
+        _render_connector(left_bus_x + 3, mid_cy, hub_x - 5, mid_cy, palette),
+    ])
+
+    right_bus_x = (hub_x + hub_w + right_x) // 2
+    lines.extend([
+        (
+            f'  <line x1="{hub_x + hub_w + 2}" y1="{mid_cy}" x2="{right_bus_x}" y2="{mid_cy}" '
+            f'stroke="{palette.arrow}" stroke-width="1.6" stroke-linecap="round"/>'
+        ),
+        f'  <circle cx="{right_bus_x}" cy="{mid_cy}" r="3.5" fill="{palette.arrow}"/>',
+        _render_path_connector(
+            (
+                f"M {right_bus_x} {mid_cy} V {top_cy + 7} "
+                f"Q {right_bus_x} {top_cy} {right_bus_x + 7} {top_cy} H {right_x - 5}"
+            ),
+            palette,
+        ),
+        _render_connector(right_bus_x + 3, mid_cy, right_x - 5, mid_cy, palette),
+        _render_path_connector(
+            (
+                f"M {right_bus_x} {mid_cy} V {bot_cy - 7} "
+                f"Q {right_bus_x} {bot_cy} {right_bus_x + 7} {bot_cy} H {right_x - 5}"
+            ),
+            palette,
+        ),
+    ])
+
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 

@@ -146,7 +146,7 @@ For typed model results, see [Schema Mapping](https://sqlspec.dev/learn/schema-m
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/diagrams/execution-architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/diagrams/execution-architecture-light.svg">
-  <img alt="SQLSpec execution architecture" src="docs/assets/diagrams/execution-architecture-light.svg" width="840">
+  <img alt="SQLSpec execution architecture" src="docs/assets/diagrams/execution-architecture-light.svg" width="100%">
 </picture>
 </div>
 
