@@ -1,44 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 260" role="img" aria-label="SQLSpec 4-stage parameter compilation and dialect conversion pipeline">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="396" viewBox="0 0 860 396" role="img" aria-label="SQLSpec 4-stage parameter compilation and dialect conversion pipeline">
   <title>Parameter Compilation &amp; Dialect Conversion Pipeline</title>
   <defs>
-    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94a3b8"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="980" height="260" rx="12" fill="#0f172a"/>
-  <text x="490" y="28" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#f1f5f9">Parameter Compilation &amp; Dialect Conversion Pipeline</text>
-  <rect x="18" y="40" width="944" height="32" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
-  <text x="490" y="60" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#60a5fa">Input SQL: SELECT * FROM users WHERE name = :name AND status = :status</text>
-  <rect x="19" y="86" width="219" height="136" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="31" y="96" width="195" height="4" rx="2" fill="#60a5fa"/>
-  <text x="128" y="118" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">1. Parse Parameters</text>
-  <text x="128" y="135" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">ParameterValidator lexer</text>
-  <rect x="29" y="146" width="199" height="26" rx="6" fill="#172554" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="128" y="163" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#60a5fa">tokens: :name, :status</text>
-  <text x="128" y="207" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Skips strings, casts, comments</text>
-  <line x1="241" y1="154" x2="256" y2="154" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="260" y="86" width="219" height="136" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="272" y="96" width="195" height="4" rx="2" fill="#818cf8"/>
-  <text x="369" y="118" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">2. SQLGlot-Compatible</text>
-  <text x="369" y="135" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Canonical placeholders</text>
-  <rect x="270" y="146" width="199" height="26" rx="6" fill="#1e1b4b" stroke="#818cf8" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="369" y="163" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#818cf8">%s / ? / $1 -&gt; :param</text>
-  <text x="369" y="207" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Normalized for SQLGlot parser</text>
-  <line x1="482" y1="154" x2="497" y2="154" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="501" y="86" width="219" height="136" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="513" y="96" width="195" height="4" rx="2" fill="#fbbf24"/>
-  <text x="610" y="118" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11.0" font-weight="700" fill="#f1f5f9">3. Normalize &amp; Filter (SQLGlot)</text>
-  <text x="610" y="135" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">parse_one + StatementFilter</text>
-  <rect x="511" y="146" width="199" height="26" rx="6" fill="#451a03" stroke="#fbbf24" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="610" y="163" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="9.5" font-weight="600" fill="#fbbf24">... LIMIT :limit OFFSET :offset</text>
-  <text x="610" y="207" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">AST transpile + filters</text>
-  <line x1="723" y1="154" x2="738" y2="154" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="742" y="86" width="219" height="136" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="754" y="96" width="195" height="4" rx="2" fill="#34d399"/>
-  <text x="851" y="118" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11.0" font-weight="700" fill="#f1f5f9">4. Apply Parameter Transforms</text>
-  <text x="851" y="135" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Target style + coercion</text>
-  <rect x="752" y="146" width="199" height="26" rx="6" fill="#064e3b" stroke="#34d399" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="851" y="163" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.0" font-weight="600" fill="#34d399">$1 | ? | %s | :1 | @name</text>
-  <text x="851" y="207" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">+ coerced bound args</text>
-  <text x="490" y="246" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#94a3b8">String literals (&#x27;strings&#x27;), -- comments, and ::casts stay untouched; bound args stay separated from SQL.</text>
+  <rect x="0.5" y="0.5" width="859" height="395" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="32" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">Parameter Compilation &amp; Dialect Conversion Pipeline</text>
+  <rect x="26" y="48" width="808" height="34" rx="8" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="34" y="55" width="76" height="20" rx="5" fill="#172554"/>
+  <text x="72" y="68.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="9.5" font-weight="700" letter-spacing="0.4" fill="#60a5fa">INPUT SQL</text>
+  <text x="124" y="69" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="600" fill="#f1f5f9">SELECT * FROM users WHERE name = :name AND status = :status</text>
+  <line x1="72" y1="84" x2="72" y2="104" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="26" y="108" width="384" height="104" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="27" y="118" width="3.5" height="84" rx="1.75" fill="#60a5fa"/>
+  <text x="44" y="134" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#f1f5f9">1. Parse Parameters</text>
+  <text x="44" y="151" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">ParameterValidator lexer</text>
+  <rect x="40" y="161" width="356" height="25" rx="6" fill="#172554"/>
+  <text x="49" y="177.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#60a5fa">tokens: :name, :status</text>
+  <text x="44" y="199" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">Skips strings, casts, comments</text>
+  <rect x="450" y="108" width="384" height="104" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="451" y="118" width="3.5" height="84" rx="1.75" fill="#818cf8"/>
+  <text x="468" y="134" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#f1f5f9">2. SQLGlot-Compatible</text>
+  <text x="468" y="151" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">Canonical placeholders</text>
+  <rect x="464" y="161" width="356" height="25" rx="6" fill="#1e1b4b"/>
+  <text x="473" y="177.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#818cf8">%s / ? / $1  -&gt;  :param</text>
+  <text x="468" y="199" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">Normalized for SQLGlot parser</text>
+  <line x1="414" y1="160" x2="445" y2="160" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <path d="M 642 214 V 222 Q 642 230 634 230 H 226 Q 218 230 218 238 V 243" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-end)"/>
+  <rect x="26" y="248" width="384" height="104" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="27" y="258" width="3.5" height="84" rx="1.75" fill="#fbbf24"/>
+  <text x="44" y="274" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#f1f5f9">3. Normalize &amp; Filter (SQLGlot)</text>
+  <text x="44" y="291" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">parse_one + StatementFilter</text>
+  <rect x="40" y="301" width="356" height="25" rx="6" fill="#422006"/>
+  <text x="49" y="317.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#fbbf24">... LIMIT :limit OFFSET :offset</text>
+  <text x="44" y="339" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">AST transpile &amp; composable filters</text>
+  <rect x="450" y="248" width="384" height="104" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="451" y="258" width="3.5" height="84" rx="1.75" fill="#34d399"/>
+  <text x="468" y="274" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#f1f5f9">4. Apply Parameter Transforms</text>
+  <text x="468" y="291" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">Target wire style &amp; type coercion</text>
+  <rect x="464" y="301" width="356" height="25" rx="6" fill="#064e3b"/>
+  <text x="473" y="317.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#34d399">$1 | ? | %s | :1 | @name</text>
+  <text x="468" y="339" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">Wire SQL + coerced bound args</text>
+  <line x1="414" y1="300" x2="445" y2="300" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <text x="26" y="381" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#94a3b8">String literals (&#x27;strings&#x27;), -- comments, and ::casts stay untouched; bound args stay separated from SQL.</text>
 </svg>

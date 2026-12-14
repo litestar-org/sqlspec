@@ -10,11 +10,14 @@ html.dark .sqlspec-widget--commit,[data-md-color-scheme="slate"] .sqlspec-widget
 .sqlspec-widget--commit .swc-seg{display:flex;flex-wrap:wrap;gap:.35rem}
 .sqlspec-widget--commit .swc-btn{border:1px solid var(--d);background:var(--b2);color:var(--f);border-radius:6px;padding:.3rem .62rem;font-size:.75rem;cursor:pointer;font-family:var(--md-code-font-family,monospace)}
 .sqlspec-widget--commit .swc-btn[aria-pressed="true"]{background:var(--a);border-color:var(--a);color:#fff;font-weight:600}
-.sqlspec-widget--commit .swc-body{padding:.85rem 1rem;display:grid;gap:.75rem}
-.sqlspec-widget--commit .swc-steps{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.5rem}
-.sqlspec-widget--commit .swc-step{border:1px solid var(--d2);border-radius:8px;background:var(--b2);padding:.6rem .65rem;display:flex;flex-direction:column;gap:.3rem;min-width:0}
-.sqlspec-widget--commit .swc-step-t{font-size:.73rem;font-weight:700}
-.sqlspec-widget--commit .swc-step-d{font-size:.71rem;color:var(--f2);line-height:1.35}
+.sqlspec-widget--commit .swc-body{padding:.9rem 1rem;display:grid;gap:.8rem}
+.sqlspec-widget--commit .swc-steps{display:grid;gap:.45rem}
+.sqlspec-widget--commit .swc-step{border:1px solid var(--d2);border-radius:8px;background:var(--b2);padding:.55rem .75rem;display:grid;grid-template-columns:24px minmax(0,1fr);align-items:start;gap:.65rem}
+.sqlspec-widget--commit .swc-step-num{width:24px;height:24px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;background:var(--b);border:1px solid var(--d);color:var(--f2)}
+.sqlspec-widget--commit .swc-step-main{display:flex;flex-direction:column;gap:.24rem;min-width:0}
+.sqlspec-widget--commit .swc-step-top{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}
+.sqlspec-widget--commit .swc-step-t{font-size:.76rem;font-weight:700}
+.sqlspec-widget--commit .swc-step-d{font-size:.72rem;color:var(--f2);line-height:1.4}
 .sqlspec-widget--commit .swc-badge{display:inline-block;width:fit-content;font-family:var(--md-code-font-family,monospace);font-size:.68rem;font-weight:700;padding:.12rem .45rem;border-radius:999px;border:1px solid transparent}
 .sqlspec-widget--commit .swc-badge--ok{background:var(--ok-bg);border-color:var(--ok-bd);color:var(--ok-fg)}
 .sqlspec-widget--commit .swc-badge--no{background:var(--no-bg);border-color:var(--no-bd);color:var(--no-fg)}
@@ -101,9 +104,13 @@ html.dark .sqlspec-widget--commit,[data-md-color-scheme="slate"] .sqlspec-widget
     return n;
   };
 
-  const stepCard = (title, badgeTxt, badgeCls, desc) => {
+  const stepCard = (num, title, badgeTxt, badgeCls, desc) => {
     const c = el("div", "swc-step");
-    c.append(el("div", "swc-step-t", title), el("span", "swc-badge swc-badge--" + badgeCls, badgeTxt), el("div", "swc-step-d", desc));
+    const m = el("div", "swc-step-main");
+    const t = el("div", "swc-step-top");
+    t.append(el("span", "swc-step-t", title), el("span", "swc-badge swc-badge--" + badgeCls, badgeTxt));
+    m.append(t, el("div", "swc-step-d", desc));
+    c.append(el("span", "swc-step-num", num), m);
     return c;
   };
 
@@ -113,11 +120,11 @@ html.dark .sqlspec-widget--commit,[data-md-color-scheme="slate"] .sqlspec-widget
     const steps = el("div", "swc-steps");
     const isErr = state.status === "500";
     steps.append(
-      stepCard("1. Acquire Connection", "Pool borrow", "ok", "Connection acquired on first DB dependency injection."),
-      stepCard("2. BEGIN (Lazy on Write)", state.mode === "manual" ? "Explicit / Driver" : "Auto-armed", "ok", "LAZY_BEGIN_ADAPTERS defer BEGIN until the first write statement."),
-      stepCard("3. Execute Handler SQL", isErr ? "Exception raised" : "HTTP " + state.status, isErr ? "no" : "ok", isErr ? "record_request_exception stores the exception in ASGI scope state." : "Handler finishes and emits http.response.start with status " + state.status + "."),
-      stepCard("4. Finalize Transaction", out.action, out.cls, out.why),
-      stepCard("5. Release to Pool", "Connection clean", "ok", "Connection released on http.response.body after transaction finalization.")
+      stepCard("1", "Acquire Connection", "Pool borrow", "ok", "Connection acquired on first DB dependency injection."),
+      stepCard("2", "BEGIN (Lazy on Write)", state.mode === "manual" ? "Explicit / Driver" : "Auto-armed", "ok", "LAZY_BEGIN_ADAPTERS defer BEGIN until the first write statement."),
+      stepCard("3", "Execute Handler SQL", isErr ? "Exception raised" : "HTTP " + state.status, isErr ? "no" : "ok", isErr ? "record_request_exception stores the exception in ASGI scope state." : "Handler finishes and emits http.response.start with status " + state.status + "."),
+      stepCard("4", "Finalize Transaction", out.action, out.cls, out.why),
+      stepCard("5", "Release to Pool", "Connection clean", "ok", "Connection released on http.response.body after transaction finalization.")
     );
 
     const preview = el("div", "swc-cfg");

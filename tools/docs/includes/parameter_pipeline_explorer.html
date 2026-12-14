@@ -1,6 +1,6 @@
 <style>
-.sqlspec-widget--pipeline{--sw-bg:#fff;--sw-bg2:#f8fafc;--sw-bg3:#f1f5f9;--sw-bd:#cbd5e1;--sw-bd2:#e2e8f0;--sw-fg:#0f172a;--sw-fg2:#475569;--sw-acc:#1d4ed8;--sw-pbg:#eff6ff;--sw-pbd:#bfdbfe;--sw-pfg:#1d4ed8;border:1px solid var(--sw-bd);border-radius:12px;background:var(--sw-bg);color:var(--sw-fg);overflow:hidden;margin:1.25rem 0;box-shadow:0 4px 18px rgba(15,23,42,.05)}
-html.dark .sqlspec-widget--pipeline,[data-md-color-scheme="slate"] .sqlspec-widget--pipeline{--sw-bg:#0f172a;--sw-bg2:#0b1120;--sw-bg3:#1e293b;--sw-bd:#1e293b;--sw-bd2:#334155;--sw-fg:#f1f5f9;--sw-fg2:#94a3b8;--sw-acc:#2563eb;--sw-pbg:rgba(59,130,246,.16);--sw-pbd:rgba(96,165,250,.36);--sw-pfg:#93c5fd;box-shadow:0 8px 24px rgba(2,6,23,.45)}
+.sqlspec-widget--pipeline{--sw-bg:#fff;--sw-bg2:#f8fafc;--sw-bg3:#f1f5f9;--sw-bd:#cbd5e1;--sw-bd2:#e2e8f0;--sw-fg:#0f172a;--sw-fg2:#475569;--sw-acc:#1d4ed8;--sw-pbg:#eff6ff;--sw-pfg:#1d4ed8;--r1:#1d4ed8;--r2:#4338ca;--r3:#b45309;--r4:#047857;border:1px solid var(--sw-bd);border-radius:12px;background:var(--sw-bg);color:var(--sw-fg);overflow:hidden;margin:1.25rem 0;box-shadow:0 4px 18px rgba(15,23,42,.05)}
+html.dark .sqlspec-widget--pipeline,[data-md-color-scheme="slate"] .sqlspec-widget--pipeline{--sw-bg:#0f172a;--sw-bg2:#0b1120;--sw-bg3:#1e293b;--sw-bd:#1e293b;--sw-bd2:#334155;--sw-fg:#f1f5f9;--sw-fg2:#94a3b8;--sw-acc:#2563eb;--sw-pbg:rgba(59,130,246,.16);--sw-pfg:#93c5fd;--r1:#60a5fa;--r2:#818cf8;--r3:#fbbf24;--r4:#34d399;box-shadow:0 8px 24px rgba(2,6,23,.45)}
 .sqlspec-widget--pipeline .swp-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem;padding:.75rem 1rem;background:var(--sw-bg2);border-bottom:1px solid var(--sw-bd2)}
 .sqlspec-widget--pipeline .sqlspec-widget__title{font-size:.88rem;font-weight:700}
 .sqlspec-widget--pipeline .swp-sub{font-size:.74rem;color:var(--sw-fg2)}
@@ -11,12 +11,15 @@ html.dark .sqlspec-widget--pipeline,[data-md-color-scheme="slate"] .sqlspec-widg
 .sqlspec-widget--pipeline .swp-btn{border:1px solid var(--sw-bd);background:var(--sw-bg2);color:var(--sw-fg);border-radius:6px;padding:.3rem .6rem;font-size:.75rem;font-weight:500;cursor:pointer;font-family:var(--md-code-font-family,monospace)}
 .sqlspec-widget--pipeline .swp-btn[aria-pressed="true"]{background:var(--sw-acc);border-color:var(--sw-acc);color:#fff;font-weight:600}
 .sqlspec-widget--pipeline .swp-sel{border:1px solid var(--sw-bd);background:var(--sw-bg);color:var(--sw-fg);border-radius:6px;padding:.32rem .58rem;font-size:.77rem;font-weight:500}
-.sqlspec-widget--pipeline .swp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;padding:.85rem 1rem}
-.sqlspec-widget--pipeline .swp-st{border:1px solid var(--sw-bd2);border-radius:8px;background:var(--sw-bg2);padding:.68rem .78rem;display:flex;flex-direction:column;gap:.42rem;min-width:0}
+.sqlspec-widget--pipeline .swp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;padding:.9rem 1rem}
+.sqlspec-widget--pipeline .swp-st{border:1px solid var(--sw-bd2);border-left:3.5px solid var(--sw-r,var(--r1));border-radius:9px;background:var(--sw-bg2);padding:.7rem .85rem;display:flex;flex-direction:column;gap:.45rem;min-width:0}
+.sqlspec-widget--pipeline .swp-st:nth-child(2){--sw-r:var(--r2)}
+.sqlspec-widget--pipeline .swp-st:nth-child(3){--sw-r:var(--r3)}
+.sqlspec-widget--pipeline .swp-st:nth-child(4){--sw-r:var(--r4)}
 .sqlspec-widget--pipeline .swp-sh{display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap}
-.sqlspec-widget--pipeline .swp-st-t{font-size:.77rem;font-weight:700}
-.sqlspec-widget--pipeline .swp-pill{font-size:.67rem;font-weight:600;padding:.1rem .45rem;border-radius:999px;background:var(--sw-pbg);color:var(--sw-pfg);border:1px solid var(--sw-pbd);font-family:var(--md-code-font-family,monospace)}
-.sqlspec-widget--pipeline .swp-code{margin:0;padding:.52rem .62rem;border-radius:6px;border:1px solid var(--sw-bd2);background:var(--sw-bg);color:var(--sw-fg);font-family:var(--md-code-font-family,monospace);font-size:.73rem;line-height:1.42;white-space:pre-wrap;word-break:break-word}
+.sqlspec-widget--pipeline .swp-st-t{font-size:.78rem;font-weight:700}
+.sqlspec-widget--pipeline .swp-pill{font-size:.66rem;font-weight:600;padding:.1rem .45rem;border-radius:999px;background:var(--sw-pbg);color:var(--sw-pfg);font-family:var(--md-code-font-family,monospace)}
+.sqlspec-widget--pipeline .swp-code{margin:0;padding:.52rem .65rem;border-radius:6px;border:0;background:var(--sw-bg);color:var(--sw-fg);font-family:var(--md-code-font-family,monospace);font-size:.73rem;line-height:1.45;white-space:pre-wrap;word-break:break-word}
 .sqlspec-widget--pipeline .swp-note{font-size:.72rem;color:var(--sw-fg2);line-height:1.38}
 .sqlspec-widget--pipeline .swp-toks{display:flex;flex-wrap:wrap;gap:.28rem}
 .sqlspec-widget--pipeline .swp-tok{font-family:var(--md-code-font-family,monospace);font-size:.69rem;padding:.1rem .4rem;border-radius:4px;background:var(--sw-bg3);border:1px solid var(--sw-bd)}

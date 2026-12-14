@@ -26,14 +26,10 @@ DIAGRAM_NAMES: Final[tuple[str, ...]] = (
 _SANS_FONT: Final[str] = "Inter, system-ui, -apple-system, sans-serif"
 _MONO_FONT: Final[str] = "JetBrains Mono, ui-monospace, monospace"
 _LONG_TITLE_CHARS: Final[int] = 24
-_MED_TITLE_CHARS: Final[int] = 18
-_WIDE_CARD_THRESHOLD: Final[int] = 220
-_MED_CARD_THRESHOLD: Final[int] = 210
-_NARROW_CARD_THRESHOLD: Final[int] = 190
-_LONG_CODE_CHARS: Final[int] = 24
-_MED_CODE_CHARS: Final[int] = 22
-_COMPACT_CARD_HEIGHT: Final[int] = 96
-_FIVE_NODE_PIPELINE_COUNT: Final[int] = 5
+_LONG_CODE_CHARS: Final[int] = 26
+_WIDE_CARD_MIN: Final[int] = 260
+_MEDIUM_CARD_MIN: Final[int] = 210
+_COMPACT_CARD_HEIGHT: Final[int] = 94
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +37,9 @@ class _ThemePalette:
     """Color tokens aligned with docs/stylesheets/extra.css light and dark themes."""
 
     canvas: str
+    frame_border: str
     surface: str
+    lane_bg: str
     border: str
     text: str
     muted: str
@@ -75,6 +73,7 @@ class _DiagramNode:
     code_line: str
     detail_line: str
     accent: AccentName
+    step_badge: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,32 +84,62 @@ class _PipelineSpec:
     title: str
     width: int
     height: int
-    banner: str | None
     footer: str | None
     nodes: tuple[_DiagramNode, ...]
     bidirectional: bool = False
+    direction_top_label: str | None = None
+    direction_bottom_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class _TrackSpec:
-    """Configuration for one horizontal track inside a dual-track diagram."""
-
-    label: str
-    accent: AccentName
-    nodes: tuple[_DiagramNode, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _DualTrackSpec:
-    """Configuration for a two-row comparison or split-architecture diagram."""
+class _SerpentineSpec:
+    """Configuration for a spacious 2x2 stepped pipeline diagram with an input strip."""
 
     aria_label: str
     title: str
     width: int
     height: int
-    footer: str | None
-    top_track: _TrackSpec
-    bottom_track: _TrackSpec
+    input_tag: str
+    input_sql: str
+    footer: str
+    nodes: tuple[_DiagramNode, _DiagramNode, _DiagramNode, _DiagramNode]
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopedLifecycleSpec:
+    """Configuration for a 2-row lifecycle diagram with a dashed session boundary."""
+
+    aria_label: str
+    title: str
+    width: int
+    height: int
+    scope_label: str
+    footer: str
+    entry_nodes: tuple[_DiagramNode, _DiagramNode]
+    scoped_nodes: tuple[_DiagramNode, _DiagramNode, _DiagramNode]
+
+
+@dataclass(frozen=True, slots=True)
+class _LaneSpec:
+    """Configuration for one horizontal swimlane inside a dual-lane diagram."""
+
+    eyebrow: str
+    accent: AccentName
+    nodes: tuple[_DiagramNode, ...]
+    right_aligned: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _DualLaneSpec:
+    """Configuration for a two-lane stacked comparison or paired architecture diagram."""
+
+    aria_label: str
+    title: str
+    width: int
+    height: int
+    footer: str
+    top_lane: _LaneSpec
+    bottom_lane: _LaneSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +150,7 @@ class _FaninSpec:
     title: str
     width: int
     height: int
-    footer: str | None
+    footer: str
     top_input: _DiagramNode
     bottom_input: _DiagramNode
     middle_node: _DiagramNode
@@ -130,7 +159,9 @@ class _FaninSpec:
 
 _LIGHT_PALETTE: Final[_ThemePalette] = _ThemePalette(
     canvas="#ffffff",
+    frame_border="#e2e8f0",
     surface="#f8fafc",
+    lane_bg="#f8fafc",
     border="#cbd5e1",
     text="#0f172a",
     muted="#475569",
@@ -147,7 +178,9 @@ _LIGHT_PALETTE: Final[_ThemePalette] = _ThemePalette(
 
 _DARK_PALETTE: Final[_ThemePalette] = _ThemePalette(
     canvas="#0f172a",
-    surface="#1e293b",
+    frame_border="#1e293b",
+    surface="#162032",
+    lane_bg="#111c2e",
     border="#334155",
     text="#f1f5f9",
     muted="#94a3b8",
@@ -157,20 +190,21 @@ _DARK_PALETTE: Final[_ThemePalette] = _ThemePalette(
     indigo_fg="#818cf8",
     indigo_bg="#1e1b4b",
     gold_fg="#fbbf24",
-    gold_bg="#451a03",
+    gold_bg="#422006",
     emerald_fg="#34d399",
     emerald_bg="#064e3b",
 )
 
 _PALETTES: Final[dict[ThemeName, _ThemePalette]] = {"light": _LIGHT_PALETTE, "dark": _DARK_PALETTE}
 
-_PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
-    "parameter-pipeline": _PipelineSpec(
+_SERPENTINE_SPECS: Final[dict[str, _SerpentineSpec]] = {
+    "parameter-pipeline": _SerpentineSpec(
         aria_label="SQLSpec 4-stage parameter compilation and dialect conversion pipeline",
         title="Parameter Compilation & Dialect Conversion Pipeline",
-        width=980,
-        height=260,
-        banner="Input SQL: SELECT * FROM users WHERE name = :name AND status = :status",
+        width=860,
+        height=396,
+        input_tag="INPUT SQL",
+        input_sql="SELECT * FROM users WHERE name = :name AND status = :status",
         footer="String literals ('strings'), -- comments, and ::casts stay untouched; bound args stay separated from SQL.",
         nodes=(
             _DiagramNode(
@@ -179,44 +213,51 @@ _PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
                 code_line="tokens: :name, :status",
                 detail_line="Skips strings, casts, comments",
                 accent="blue",
+                step_badge="1",
             ),
             _DiagramNode(
                 title="2. SQLGlot-Compatible",
                 subtitle="Canonical placeholders",
-                code_line="%s / ? / $1 -> :param",
+                code_line="%s / ? / $1  ->  :param",
                 detail_line="Normalized for SQLGlot parser",
                 accent="indigo",
+                step_badge="2",
             ),
             _DiagramNode(
                 title="3. Normalize & Filter (SQLGlot)",
                 subtitle="parse_one + StatementFilter",
                 code_line="... LIMIT :limit OFFSET :offset",
-                detail_line="AST transpile + filters",
+                detail_line="AST transpile & composable filters",
                 accent="gold",
+                step_badge="3",
             ),
             _DiagramNode(
                 title="4. Apply Parameter Transforms",
-                subtitle="Target style + coercion",
+                subtitle="Target wire style & type coercion",
                 code_line="$1 | ? | %s | :1 | @name",
-                detail_line="+ coerced bound args",
+                detail_line="Wire SQL + coerced bound args",
                 accent="emerald",
+                step_badge="4",
             ),
         ),
-    ),
+    )
+}
+
+_PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
     "execution-architecture": _PipelineSpec(
         aria_label="SQLSpec query execution and compilation pipeline",
         title="SQLSpec Compilation & Execution Architecture",
-        width=960,
-        height=220,
-        banner=None,
-        footer="Every execution flows through SQLProcessor, driver-native session pools, and typed result mapping.",
+        width=860,
+        height=224,
+        footer="Every query flows through SQLProcessor, driver-native session pools, and typed row or Arrow results.",
         nodes=(
             _DiagramNode(
                 title="Inputs",
-                subtitle="Raw SQL / Builder / .sql",
-                code_line="sql.select(...) / .sql",
-                detail_line="Optional bound parameters",
+                subtitle="Raw SQL, Builder, .sql",
+                code_line="sql.select() / .sql",
+                detail_line="Optional bound args",
                 accent="blue",
+                step_badge="1",
             ),
             _DiagramNode(
                 title="Compile & Cache",
@@ -224,97 +265,110 @@ _PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
                 code_line="StatementCacheHolder",
                 detail_line="AST + placeholder plan",
                 accent="indigo",
+                step_badge="2",
             ),
             _DiagramNode(
                 title="Sync / Async Driver",
                 subtitle="27 Database Adapters",
                 code_line="provide_session()",
-                detail_line="Pooling + transactions",
+                detail_line="Pools + transactions",
                 accent="gold",
+                step_badge="3",
             ),
             _DiagramNode(
                 title="Results",
                 subtitle="Typed Rows & Arrow",
-                code_line="SQLResult / ArrowResult",
-                detail_line="msgspec / Pydantic / Arrow",
+                code_line="SQLResult / Arrow",
+                detail_line="msgspec / Pydantic",
                 accent="emerald",
+                step_badge="4",
             ),
         ),
     ),
     "arrow-storage-flow": _PipelineSpec(
         aria_label="Apache Arrow and object storage bidirectional pipeline",
         title="Apache Arrow & Object Storage Data Flow",
-        width=940,
-        height=220,
-        banner=None,
-        footer="Stream columnar batches between databases, StorageRegistry backends, and analytics frames.",
+        width=860,
+        height=252,
+        footer="Stream columnar batches bidirectionally between databases, StorageRegistry backends, and DataFrames.",
         bidirectional=True,
+        direction_top_label="Export & Stream \u2192",
+        direction_bottom_label="\u2190 Bulk Load & Ingest",
         nodes=(
             _DiagramNode(
                 title="Database",
                 subtitle="Native ADBC / DuckDB",
                 code_line="select_to_arrow()",
-                detail_line="Or row-to-Arrow fallback",
+                detail_line="Or row fallback",
                 accent="blue",
             ),
             _DiagramNode(
                 title="Arrow RecordBatch",
                 subtitle="PyArrow Table / Stream",
                 code_line="load_from_arrow()",
-                detail_line="Zero-copy columnar buffer",
+                detail_line="Zero-copy columnar",
                 accent="indigo",
             ),
             _DiagramNode(
                 title="StorageRegistry",
                 subtitle="local / obstore / fsspec",
-                code_line="read_arrow / write_arrow",
-                detail_line="Sync & async pipelines",
+                code_line="read / write_arrow",
+                detail_line="Sync & async pipes",
                 accent="gold",
             ),
             _DiagramNode(
                 title="Frames & Files",
-                subtitle="Polars / Pandas",
-                code_line="Parquet / JSONL / IPC",
+                subtitle="Polars / pandas",
+                code_line="Parquet / IPC / JSONL",
                 detail_line="S3, GCS, Azure, local",
                 accent="emerald",
             ),
         ),
     ),
-    "request-tenant-lifecycle": _PipelineSpec(
+}
+
+_SCOPED_LIFECYCLE_SPECS: Final[dict[str, _ScopedLifecycleSpec]] = {
+    "request-tenant-lifecycle": _ScopedLifecycleSpec(
         aria_label="Request-scoped multi-tenant connection lease lifecycle",
         title="Request-Scoped Tenant Isolation Lifecycle",
-        width=980,
-        height=220,
-        banner=None,
+        width=860,
+        height=376,
+        scope_label="DATABASE SESSION BOUNDARY",
         footer="Connections are leased per request, isolated at the database session boundary, and verified on checkin.",
-        nodes=(
+        entry_nodes=(
             _DiagramNode(
                 title="HTTP Request",
-                subtitle="Web framework route",
-                code_line="X-Tenant-ID / JWT",
-                detail_line="Middleware entry",
+                subtitle="Web framework route entry",
+                code_line="X-Tenant-ID / JWT claim",
+                detail_line="Middleware extracts tenant context",
                 accent="blue",
+                step_badge="1",
             ),
             _DiagramNode(
                 title="Auth Lookup",
                 subtitle="Unscoped pool read",
                 code_line="bypass_tenant()",
-                detail_line="Resolve tenant slug",
+                detail_line="Resolve verified tenant slug & schema",
                 accent="indigo",
+                step_badge="2",
             ),
+        ),
+        scoped_nodes=(
             _DiagramNode(
                 title="Tenant Lease",
                 subtitle="Checkout + session set",
                 code_line="SET LOCAL / USE",
                 detail_line="Request-scoped lease",
                 accent="gold",
+                step_badge="3",
             ),
             _DiagramNode(
                 title="Isolated SQL",
-                subtitle="Queries + Commit",
+                subtitle="Queries & commit",
                 code_line="Scoped execution",
                 detail_line="Zero cross-tenant leak",
                 accent="emerald",
+                step_badge="4",
             ),
             _DiagramNode(
                 title="Reset & Checkin",
@@ -322,20 +376,21 @@ _PIPELINE_SPECS: Final[dict[str, _PipelineSpec]] = {
                 code_line="RESET ALL / rollback",
                 detail_line="Return clean conn",
                 accent="blue",
+                step_badge="5",
             ),
         ),
-    ),
+    )
 }
 
-_DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
-    "cache-fast-path": _DualTrackSpec(
+_DUAL_LANE_SPECS: Final[dict[str, _DualLaneSpec]] = {
+    "cache-fast-path": _DualLaneSpec(
         aria_label="Statement cache miss compilation path versus cache hit fast path",
         title="Statement & Parameter Cache Fast Path",
-        width=920,
-        height=260,
-        footer="Repeat calls skip parameter extraction and SQLGlot AST parsing via per-driver MRU/LRU keys.",
-        top_track=_TrackSpec(
-            label="First Call (Cache Miss)",
+        width=860,
+        height=374,
+        footer="Repeat calls skip parameter extraction and SQLGlot AST parsing via per-driver MRU/LRU cache keys.",
+        top_lane=_LaneSpec(
+            eyebrow="FIRST CALL  ·  CACHE MISS",
             accent="gold",
             nodes=(
                 _DiagramNode(
@@ -346,17 +401,17 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                     accent="blue",
                 ),
                 _DiagramNode(
-                    title="SQLGlot AST + Filters",
-                    subtitle="Parse & transform",
+                    title="SQLGlot AST",
+                    subtitle="Parse & apply filters",
                     code_line="parse_one() + filter",
                     detail_line="Dialect rewrite",
                     accent="indigo",
                 ),
                 _DiagramNode(
-                    title="StatementCacheHolder",
+                    title="Cache Plan",
                     subtitle="Store compiled plan",
                     code_line="cache.put(key, plan)",
-                    detail_line="Bounded LRU/MRU",
+                    detail_line="Bounded LRU / MRU",
                     accent="gold",
                 ),
                 _DiagramNode(
@@ -368,15 +423,16 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                 ),
             ),
         ),
-        bottom_track=_TrackSpec(
-            label="Repeat Call (Cache Hit)",
+        bottom_lane=_LaneSpec(
+            eyebrow="REPEAT CALL  ·  CACHE HIT (SKIPS AST PARSE)",
             accent="emerald",
+            right_aligned=True,
             nodes=(
                 _DiagramNode(
-                    title="Lookup MRU / LRU Key",
+                    title="Lookup Cache Key",
                     subtitle="SQL + dialect + shape",
                     code_line="cache.get(key)",
-                    detail_line="O(1) key match",
+                    detail_line="O(1) MRU / LRU hit",
                     accent="emerald",
                 ),
                 _DiagramNode(
@@ -387,23 +443,23 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                     accent="emerald",
                 ),
                 _DiagramNode(
-                    title="Direct Cursor Execution",
+                    title="Execute Cursor",
                     subtitle="Precompiled SQL",
                     code_line="cursor.execute()",
-                    detail_line="Fast-path result",
+                    detail_line="Fast-path SQLResult",
                     accent="emerald",
                 ),
             ),
         ),
     ),
-    "adk-events-architecture": _DualTrackSpec(
+    "adk-events-architecture": _DualLaneSpec(
         aria_label="Google ADK persistence stores and Sync/AsyncEventChannel architecture",
         title="Google ADK Persistence & Event Channels",
-        width=960,
-        height=270,
+        width=860,
+        height=374,
         footer="Extension schemas converge automatically via ensure_schema_* reconcilers or versioned migrations.",
-        top_track=_TrackSpec(
-            label="Google ADK",
+        top_lane=_LaneSpec(
+            eyebrow="GOOGLE ADK PERSISTENCE",
             accent="blue",
             nodes=(
                 _DiagramNode(
@@ -421,14 +477,14 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                     accent="indigo",
                 ),
                 _DiagramNode(
-                    title="Adapter ADK Stores",
+                    title="Adapter Stores",
                     subtitle="Dialect-tuned SQL",
                     code_line="27 Adapter Stores",
                     detail_line="ensure_schema_adk",
                     accent="gold",
                 ),
                 _DiagramNode(
-                    title="DB + StorageRegistry",
+                    title="DB + Storage",
                     subtitle="Tables & binary blobs",
                     code_line="SQL + obstore/fsspec",
                     detail_line="Durable state",
@@ -436,8 +492,8 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                 ),
             ),
         ),
-        bottom_track=_TrackSpec(
-            label="Events",
+        bottom_lane=_LaneSpec(
+            eyebrow="TRANSACTIONAL EVENTS & QUEUES",
             accent="indigo",
             nodes=(
                 _DiagramNode(
@@ -455,7 +511,7 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                     accent="indigo",
                 ),
                 _DiagramNode(
-                    title="Transport Backends",
+                    title="Transports",
                     subtitle="Native or table queue",
                     code_line="notify / queue / aq",
                     detail_line="poll_queue fallback",
@@ -464,7 +520,7 @@ _DUAL_TRACK_SPECS: Final[dict[str, _DualTrackSpec]] = {
                 _DiagramNode(
                     title="Consumer",
                     subtitle="At-least-once delivery",
-                    code_line="listen() + ack / nack",
+                    code_line="listen() + ack/nack",
                     detail_line="Worker handler",
                     accent="emerald",
                 ),
@@ -477,8 +533,8 @@ _FANIN_SPECS: Final[dict[str, _FaninSpec]] = {
     "sql-files-composition": _FaninSpec(
         aria_label="SQLFileLoader composition from fragments and slots into a cached SQL statement",
         title="SQLFileLoader Composition & Caching",
-        width=920,
-        height=240,
+        width=860,
+        height=290,
         footer="Fragments and named slots resolve once at load time into cached, parameterized SQL statements.",
         top_input=_DiagramNode(
             title="Named Fragment",
@@ -518,10 +574,14 @@ def render_diagram(name: str, theme: ThemeName) -> str:
         msg = f"Unsupported diagram theme {theme!r}; expected 'light' or 'dark'."
         raise ValueError(msg)
     palette = _PALETTES[theme]
+    if name in _SERPENTINE_SPECS:
+        return _render_serpentine_diagram(_SERPENTINE_SPECS[name], palette)
     if name in _PIPELINE_SPECS:
         return _render_pipeline_diagram(_PIPELINE_SPECS[name], palette)
-    if name in _DUAL_TRACK_SPECS:
-        return _render_dual_track_diagram(_DUAL_TRACK_SPECS[name], palette)
+    if name in _SCOPED_LIFECYCLE_SPECS:
+        return _render_scoped_lifecycle_diagram(_SCOPED_LIFECYCLE_SPECS[name], palette)
+    if name in _DUAL_LANE_SPECS:
+        return _render_dual_lane_diagram(_DUAL_LANE_SPECS[name], palette)
     if name in _FANIN_SPECS:
         return _render_fanin_diagram(_FANIN_SPECS[name], palette)
     msg = f"Unknown diagram name {name!r}; expected one of {DIAGRAM_NAMES}."
@@ -595,85 +655,113 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _svg_header(width: int, height: int, aria_label: str, title: str, palette: _ThemePalette) -> list[str]:
-    """Build opening SVG element, title, arrowhead defs, and canvas background."""
+    """Build opening SVG element, title, arrowhead marker, and bordered canvas."""
     escaped_label = html.escape(aria_label, quote=True)
     escaped_title = html.escape(title, quote=True)
     return [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" aria-label="{escaped_label}">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}" role="img" aria-label="{escaped_label}">'
+        ),
         f"  <title>{escaped_title}</title>",
         "  <defs>",
         (
             '    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" '
-            'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+            'markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">'
         ),
         f'      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="{palette.arrow}"/>',
         "    </marker>",
         "  </defs>",
-        f'  <rect x="0" y="0" width="{width}" height="{height}" rx="12" fill="{palette.canvas}"/>',
+        (
+            f'  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="14" '
+            f'fill="{palette.canvas}" stroke="{palette.frame_border}" stroke-width="1"/>'
+        ),
+        (
+            f'  <text x="26" y="32" font-family="{_SANS_FONT}" font-size="14.5" font-weight="700" '
+            f'fill="{palette.text}">{escaped_title}</text>'
+        ),
     ]
 
 
 def _render_card(node: _DiagramNode, *, x: int, y: int, width: int, height: int, palette: _ThemePalette) -> list[str]:
-    """Render a rounded architecture node card with top accent bar, subtitle, mono pill, and detail."""
+    """Render a clean left-aligned architecture card with subtle accent rail and borderless code strip."""
     accent_fg, accent_bg = palette.accent_pair(node.accent)
-    center_x = x + width // 2
-    if len(node.title) > _LONG_TITLE_CHARS:
-        title_size = 10.5 if width < _MED_CARD_THRESHOLD else 11.0
-    elif len(node.title) > _MED_TITLE_CHARS and width < _NARROW_CARD_THRESHOLD:
+    pad_x = 14
+    content_x = x + pad_x + 4
+    strip_x = x + pad_x
+    strip_w = width - 2 * pad_x
+
+    if len(node.title) > _LONG_TITLE_CHARS and width < _WIDE_CARD_MIN:
         title_size = 11.5
+    elif width >= _WIDE_CARD_MIN:
+        title_size = 13.0
     else:
-        title_size = 12.5
-    if len(node.code_line) > _LONG_CODE_CHARS and width < _WIDE_CARD_THRESHOLD:
-        code_size = 9.5
-    elif len(node.code_line) > _MED_CODE_CHARS:
-        code_size = 10.0
-    else:
-        code_size = 11.0
-    pill_x = x + 10
-    pill_w = width - 20
+        title_size = 12.2
 
-    if height <= _COMPACT_CARD_HEIGHT:
-        bar_y, bar_h = y + 7, 3
-        title_y = y + 23
-        sub_y = y + 37
-        pill_y, pill_h, pill_text_dy = y + 44, 20, 14
-        detail_y = y + height - 8
+    if len(node.code_line) > _LONG_CODE_CHARS and width < _WIDE_CARD_MIN:
+        code_size = 10.2
+    elif width >= _WIDE_CARD_MIN:
+        code_size = 11.5
+    elif width >= _MEDIUM_CARD_MIN:
+        code_size = 10.8
     else:
-        bar_y, bar_h = y + 10, 4
-        title_y = y + 32
-        sub_y = y + 49
-        pill_y, pill_h, pill_text_dy = y + 60, 26, 17
-        detail_y = y + height - 15
+        code_size = 10.3
 
-    return [
+    compact = height <= _COMPACT_CARD_HEIGHT
+    if compact:
+        title_y = y + 21
+        sub_y = y + 36
+        strip_y, strip_h, strip_text_dy = y + 44, 22, 15.0
+        detail_y = y + height - 9
+    else:
+        title_y = y + 26
+        sub_y = y + 43
+        strip_y, strip_h, strip_text_dy = y + 53, 25, 16.5
+        detail_y = y + height - 13
+
+    lines = [
         (
             f'  <rect x="{x}" y="{y}" width="{width}" height="{height}" rx="10" '
-            f'fill="{palette.surface}" stroke="{palette.border}" stroke-width="1.25"/>'
+            f'fill="{palette.surface}" stroke="{palette.border}" stroke-width="1"/>'
         ),
-        f'  <rect x="{x + 12}" y="{bar_y}" width="{width - 24}" height="{bar_h}" rx="2" fill="{accent_fg}"/>',
+        (f'  <rect x="{x + 1}" y="{y + 10}" width="3.5" height="{height - 20}" rx="1.75" fill="{accent_fg}"/>'),
+    ]
+
+    title_x = content_x
+    if node.step_badge is not None and not node.title[0].isdigit():
+        badge_cx = content_x + 9
+        badge_cy = title_y - 4
+        lines.extend([
+            f'  <circle cx="{badge_cx}" cy="{badge_cy}" r="9" fill="{accent_bg}"/>',
+            (
+                f'  <text x="{badge_cx}" y="{badge_cy + 3.5}" text-anchor="middle" font-family="{_SANS_FONT}" '
+                f'font-size="10" font-weight="700" fill="{accent_fg}">{html.escape(node.step_badge, quote=True)}</text>'
+            ),
+        ])
+        title_x = content_x + 24
+
+    lines.extend([
         (
-            f'  <text x="{center_x}" y="{title_y}" text-anchor="middle" font-family="{_SANS_FONT}" '
+            f'  <text x="{title_x}" y="{title_y}" font-family="{_SANS_FONT}" '
             f'font-size="{title_size}" font-weight="700" fill="{palette.text}">'
             f"{html.escape(node.title, quote=True)}</text>"
         ),
         (
-            f'  <text x="{center_x}" y="{sub_y}" text-anchor="middle" font-family="{_SANS_FONT}" '
-            f'font-size="10" fill="{palette.muted}">{html.escape(node.subtitle, quote=True)}</text>'
+            f'  <text x="{content_x}" y="{sub_y}" font-family="{_SANS_FONT}" '
+            f'font-size="10.5" fill="{palette.muted}">{html.escape(node.subtitle, quote=True)}</text>'
         ),
+        f'  <rect x="{strip_x}" y="{strip_y}" width="{strip_w}" height="{strip_h}" rx="6" fill="{accent_bg}"/>',
         (
-            f'  <rect x="{pill_x}" y="{pill_y}" width="{pill_w}" height="{pill_h}" rx="6" '
-            f'fill="{accent_bg}" stroke="{accent_fg}" stroke-opacity="0.35" stroke-width="1"/>'
-        ),
-        (
-            f'  <text x="{center_x}" y="{pill_y + pill_text_dy}" text-anchor="middle" font-family="{_MONO_FONT}" '
+            f'  <text x="{strip_x + 9}" y="{strip_y + strip_text_dy}" font-family="{_MONO_FONT}" '
             f'font-size="{code_size}" font-weight="600" fill="{accent_fg}">'
             f"{html.escape(node.code_line, quote=True)}</text>"
         ),
         (
-            f'  <text x="{center_x}" y="{detail_y}" text-anchor="middle" font-family="{_SANS_FONT}" '
-            f'font-size="10" fill="{palette.muted}">{html.escape(node.detail_line, quote=True)}</text>'
+            f'  <text x="{content_x}" y="{detail_y}" font-family="{_SANS_FONT}" '
+            f'font-size="10.2" fill="{palette.muted}">{html.escape(node.detail_line, quote=True)}</text>'
         ),
-    ]
+    ])
+    return lines
 
 
 def _render_connector(
@@ -683,155 +771,304 @@ def _render_connector(
     start_attr = ' marker-start="url(#arrow-end)"' if bidirectional else ""
     return (
         f'  <line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" '
-        f'stroke="{palette.arrow}" stroke-width="1.75" stroke-linecap="round"'
+        f'stroke="{palette.arrow}" stroke-width="1.6" stroke-linecap="round"'
         f'{start_attr} marker-end="url(#arrow-end)"/>'
     )
 
 
-def _render_pipeline_diagram(spec: _PipelineSpec, palette: _ThemePalette) -> str:
-    """Render a single-row pipeline diagram with optional top SQL banner and footer note."""
-    lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
-    lines.append(
-        f'  <text x="{spec.width // 2}" y="28" text-anchor="middle" font-family="{_SANS_FONT}" '
-        f'font-size="14" font-weight="700" fill="{palette.text}">{html.escape(spec.title, quote=True)}</text>'
+def _render_path_connector(path_d: str, palette: _ThemePalette) -> str:
+    """Render a smooth orthogonal SVG path connector with an end arrowhead."""
+    return (
+        f'  <path d="{path_d}" fill="none" stroke="{palette.arrow}" stroke-width="1.6" '
+        f'stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-end)"/>'
     )
 
-    if spec.banner is not None:
-        banner_x = 18
-        banner_w = spec.width - 36
-        lines.extend([
-            (
-                f'  <rect x="{banner_x}" y="40" width="{banner_w}" height="32" rx="8" '
-                f'fill="{palette.surface}" stroke="{palette.border}" stroke-width="1"/>'
-            ),
-            (
-                f'  <text x="{spec.width // 2}" y="60" text-anchor="middle" font-family="{_MONO_FONT}" '
-                f'font-size="11.5" font-weight="600" fill="{palette.blue_fg}">'
-                f"{html.escape(spec.banner, quote=True)}</text>"
-            ),
-        ])
-        card_y = 86
-        card_h = 136
-    else:
-        card_y = 46
-        card_h = 134
 
-    count = len(spec.nodes)
-    margin = 18
-    gap = 18 if count >= _FIVE_NODE_PIPELINE_COUNT else 22
-    usable_width = spec.width - 2 * margin - (count - 1) * gap
-    card_w = usable_width // count
-    total_row_w = count * card_w + (count - 1) * gap
-    start_x = (spec.width - total_row_w) // 2
-    arrow_y = card_y + card_h // 2
-
-    for idx, node in enumerate(spec.nodes):
-        card_x = start_x + idx * (card_w + gap)
-        lines.extend(_render_card(node, x=card_x, y=card_y, width=card_w, height=card_h, palette=palette))
-        if idx < count - 1:
-            x1 = card_x + card_w + 3
-            x2 = card_x + card_w + gap - 4
-            lines.append(_render_connector(x1, arrow_y, x2, arrow_y, palette, bidirectional=spec.bidirectional))
-
-    if spec.footer is not None:
-        lines.append(
-            f'  <text x="{spec.width // 2}" y="{spec.height - 14}" text-anchor="middle" font-family="{_SANS_FONT}" '
-            f'font-size="11" fill="{palette.muted}">{html.escape(spec.footer, quote=True)}</text>'
+def _render_footer(width: int, height: int, footer: str | None, palette: _ThemePalette) -> list[str]:
+    """Render an optional muted caption along the bottom edge."""
+    if footer is None:
+        return []
+    return [
+        (
+            f'  <text x="26" y="{height - 15}" font-family="{_SANS_FONT}" font-size="11" '
+            f'fill="{palette.muted}">{html.escape(footer, quote=True)}</text>'
         )
+    ]
 
+
+def _render_serpentine_diagram(spec: _SerpentineSpec, palette: _ThemePalette) -> str:
+    """Render a spacious 2x2 stepped pipeline diagram with an input SQL header strip."""
+    lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
+    margin = 26
+    inner_w = spec.width - 2 * margin
+    banner_y = 48
+    banner_h = 34
+    lines.extend([
+        (
+            f'  <rect x="{margin}" y="{banner_y}" width="{inner_w}" height="{banner_h}" rx="8" '
+            f'fill="{palette.surface}" stroke="{palette.border}" stroke-width="1"/>'
+        ),
+        f'  <rect x="{margin + 8}" y="{banner_y + 7}" width="76" height="20" rx="5" fill="{palette.blue_bg}"/>',
+        (
+            f'  <text x="{margin + 46}" y="{banner_y + 20.5}" text-anchor="middle" font-family="{_SANS_FONT}" '
+            f'font-size="9.5" font-weight="700" letter-spacing="0.4" fill="{palette.blue_fg}">'
+            f"{html.escape(spec.input_tag, quote=True)}</text>"
+        ),
+        (
+            f'  <text x="{margin + 98}" y="{banner_y + 21}" font-family="{_MONO_FONT}" font-size="12" '
+            f'font-weight="600" fill="{palette.text}">{html.escape(spec.input_sql, quote=True)}</text>'
+        ),
+    ])
+
+    col_gap = 40
+    card_w = (inner_w - col_gap) // 2
+    card_h = 104
+    row1_y = 108
+    row2_y = 248
+    left_x = margin
+    right_x = margin + card_w + col_gap
+
+    lines.append(_render_connector(left_x + 46, banner_y + banner_h + 2, left_x + 46, row1_y - 4, palette))
+
+    lines.extend(_render_card(spec.nodes[0], x=left_x, y=row1_y, width=card_w, height=card_h, palette=palette))
+    lines.extend(_render_card(spec.nodes[1], x=right_x, y=row1_y, width=card_w, height=card_h, palette=palette))
+    row1_mid_y = row1_y + card_h // 2
+    lines.append(_render_connector(left_x + card_w + 4, row1_mid_y, right_x - 5, row1_mid_y, palette))
+
+    turn_y = row1_y + card_h + (row2_y - (row1_y + card_h)) // 2
+    r2_start_x = right_x + card_w // 2
+    l2_target_x = left_x + card_w // 2
+    lines.append(
+        _render_path_connector(
+            (
+                f"M {r2_start_x} {row1_y + card_h + 2} "
+                f"V {turn_y - 8} Q {r2_start_x} {turn_y} {r2_start_x - 8} {turn_y} "
+                f"H {l2_target_x + 8} Q {l2_target_x} {turn_y} {l2_target_x} {turn_y + 8} "
+                f"V {row2_y - 5}"
+            ),
+            palette,
+        )
+    )
+
+    lines.extend(_render_card(spec.nodes[2], x=left_x, y=row2_y, width=card_w, height=card_h, palette=palette))
+    lines.extend(_render_card(spec.nodes[3], x=right_x, y=row2_y, width=card_w, height=card_h, palette=palette))
+    row2_mid_y = row2_y + card_h // 2
+    lines.append(_render_connector(left_x + card_w + 4, row2_mid_y, right_x - 5, row2_mid_y, palette))
+
+    lines.extend(_render_footer(spec.width, spec.height, spec.footer, palette))
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
-def _render_dual_track_diagram(spec: _DualTrackSpec, palette: _ThemePalette) -> str:
-    """Render a two-row track diagram comparing or pairing parallel architecture flows."""
+def _render_pipeline_diagram(spec: _PipelineSpec, palette: _ThemePalette) -> str:
+    """Render a clean single-row pipeline diagram with optional bidirectional rail labels."""
     lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
+    margin = 26
+    gap = 26 if spec.bidirectional else 20
+    count = len(spec.nodes)
+    inner_w = spec.width - 2 * margin
+    card_w = (inner_w - (count - 1) * gap) // count
+    total_w = count * card_w + (count - 1) * gap
+    start_x = (spec.width - total_w) // 2
+
+    if spec.direction_top_label is not None:
+        card_y = 74
+        card_h = 114
+        lines.append(
+            f'  <text x="{spec.width // 2}" y="58" text-anchor="middle" font-family="{_SANS_FONT}" '
+            f'font-size="11" font-weight="600" fill="{palette.blue_fg}">'
+            f"{html.escape(spec.direction_top_label, quote=True)}</text>"
+        )
+    else:
+        card_y = 52
+        card_h = 122
+
+    arrow_y = card_y + card_h // 2
+    for idx, node in enumerate(spec.nodes):
+        card_x = start_x + idx * (card_w + gap)
+        lines.extend(_render_card(node, x=card_x, y=card_y, width=card_w, height=card_h, palette=palette))
+        if idx < count - 1:
+            x_left = card_x + card_w + 3
+            x_right = card_x + card_w + gap - 4
+            if spec.bidirectional:
+                lines.append(_render_connector(x_left, arrow_y - 7, x_right, arrow_y - 7, palette))
+                lines.append(_render_connector(x_right, arrow_y + 7, x_left, arrow_y + 7, palette))
+            else:
+                lines.append(_render_connector(x_left, arrow_y, x_right, arrow_y, palette))
+
+    if spec.direction_bottom_label is not None:
+        lines.append(
+            f'  <text x="{spec.width // 2}" y="{card_y + card_h + 22}" text-anchor="middle" '
+            f'font-family="{_SANS_FONT}" font-size="11" font-weight="600" fill="{palette.emerald_fg}">'
+            f"{html.escape(spec.direction_bottom_label, quote=True)}</text>"
+        )
+
+    lines.extend(_render_footer(spec.width, spec.height, spec.footer, palette))
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def _render_scoped_lifecycle_diagram(spec: _ScopedLifecycleSpec, palette: _ThemePalette) -> str:
+    """Render a two-row lifecycle diagram separating request entry from the dashed DB session scope."""
+    lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
+    margin = 26
+    inner_w = spec.width - 2 * margin
+    entry_gap = 40
+    entry_w = (inner_w - entry_gap) // 2
+    entry_h = 104
+    row1_y = 50
+
+    left_x = margin
+    right_x = margin + entry_w + entry_gap
+    lines.extend(_render_card(spec.entry_nodes[0], x=left_x, y=row1_y, width=entry_w, height=entry_h, palette=palette))
+    lines.extend(_render_card(spec.entry_nodes[1], x=right_x, y=row1_y, width=entry_w, height=entry_h, palette=palette))
+    row1_mid_y = row1_y + entry_h // 2
+    lines.append(_render_connector(left_x + entry_w + 4, row1_mid_y, right_x - 5, row1_mid_y, palette))
+
+    scope_y = 186
+    scope_h = 148
+    scope_pad = 16
+    scoped_gap = 20
+    scoped_w = (inner_w - 2 * scope_pad - 2 * scoped_gap) // 3
+    scoped_h = 102
+    scoped_y = scope_y + 32
+
+    badge_w = int(len(spec.scope_label) * 6.2 + 18)
+    badge_x = margin + inner_w - scope_pad - badge_w
+    lines.extend([
+        (
+            f'  <rect x="{margin}" y="{scope_y}" width="{inner_w}" height="{scope_h}" rx="12" '
+            f'fill="{palette.lane_bg}" stroke="{palette.gold_fg}" stroke-opacity="0.45" '
+            f'stroke-width="1.25" stroke-dasharray="5 4"/>'
+        ),
+        f'  <rect x="{badge_x}" y="{scope_y + 8}" width="{badge_w}" height="18" rx="4" fill="{palette.gold_bg}"/>',
+        (
+            f'  <text x="{badge_x + badge_w // 2}" y="{scope_y + 20.5}" text-anchor="middle" '
+            f'font-family="{_SANS_FONT}" font-size="9.5" font-weight="700" letter-spacing="0.5" '
+            f'fill="{palette.gold_fg}">{html.escape(spec.scope_label, quote=True)}</text>'
+        ),
+    ])
+
+    turn_y = row1_y + entry_h + 16
+    src_x = right_x + entry_w // 2
+    first_scoped_x = margin + scope_pad
+    dst_x = first_scoped_x + scoped_w // 2
     lines.append(
-        f'  <text x="{spec.width // 2}" y="26" text-anchor="middle" font-family="{_SANS_FONT}" '
-        f'font-size="14" font-weight="700" fill="{palette.text}">{html.escape(spec.title, quote=True)}</text>'
+        _render_path_connector(
+            (
+                f"M {src_x} {row1_y + entry_h + 2} "
+                f"V {turn_y - 6} Q {src_x} {turn_y} {src_x - 6} {turn_y} "
+                f"H {dst_x + 6} Q {dst_x} {turn_y} {dst_x} {turn_y + 6} "
+                f"V {scoped_y - 5}"
+            ),
+            palette,
+        )
     )
 
-    tracks = ((40, spec.top_track), (144, spec.bottom_track))
-    label_w = 152
-    left_margin = 16
-    right_margin = 16
-    nodes_start_x = left_margin + label_w + 14
-    available_w = spec.width - nodes_start_x - right_margin
+    scoped_mid_y = scoped_y + scoped_h // 2
+    for idx, node in enumerate(spec.scoped_nodes):
+        card_x = first_scoped_x + idx * (scoped_w + scoped_gap)
+        lines.extend(_render_card(node, x=card_x, y=scoped_y, width=scoped_w, height=scoped_h, palette=palette))
+        if idx < len(spec.scoped_nodes) - 1:
+            lines.append(
+                _render_connector(
+                    card_x + scoped_w + 3, scoped_mid_y, card_x + scoped_w + scoped_gap - 4, scoped_mid_y, palette
+                )
+            )
+
+    lines.extend(_render_footer(spec.width, spec.height, spec.footer, palette))
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def _render_dual_lane_diagram(spec: _DualLaneSpec, palette: _ThemePalette) -> str:
+    """Render two cleanly framed horizontal swimlanes with top-left eyebrow labels."""
+    lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
+    margin = 26
+    lane_w = spec.width - 2 * margin
+    lane_pad = 14
+    lane_h = 136
     card_h = 92
     gap = 18
+    lanes = ((48, spec.top_lane), (200, spec.bottom_lane))
 
-    for row_y, track in tracks:
-        accent_fg, accent_bg = palette.accent_pair(track.accent)
+    for lane_y, lane in lanes:
+        accent_fg, accent_bg = palette.accent_pair(lane.accent)
         lines.extend([
             (
-                f'  <rect x="{left_margin}" y="{row_y + 18}" width="{label_w}" height="52" rx="8" '
-                f'fill="{accent_bg}" stroke="{accent_fg}" stroke-opacity="0.45" stroke-width="1"/>'
+                f'  <rect x="{margin}" y="{lane_y}" width="{lane_w}" height="{lane_h}" rx="12" '
+                f'fill="{palette.lane_bg}" stroke="{accent_fg}" stroke-opacity="0.32" stroke-width="1"/>'
             ),
             (
-                f'  <text x="{left_margin + label_w // 2}" y="{row_y + 48}" text-anchor="middle" '
-                f'font-family="{_SANS_FONT}" font-size="11" font-weight="700" fill="{accent_fg}">'
-                f"{html.escape(track.label, quote=True)}</text>"
+                f'  <rect x="{margin + lane_pad}" y="{lane_y + 10}" width="{min(len(lane.eyebrow) * 6.1 + 18, lane_w - 28):.0f}" '
+                f'height="18" rx="4" fill="{accent_bg}"/>'
+            ),
+            (
+                f'  <text x="{margin + lane_pad + 9}" y="{lane_y + 22.5}" font-family="{_SANS_FONT}" '
+                f'font-size="9.5" font-weight="700" letter-spacing="0.5" fill="{accent_fg}">'
+                f"{html.escape(lane.eyebrow, quote=True)}</text>"
             ),
         ])
-        count = len(track.nodes)
-        card_w = (available_w - (count - 1) * gap) // count
-        arrow_y = row_y + card_h // 2
-        for idx, node in enumerate(track.nodes):
-            card_x = nodes_start_x + idx * (card_w + gap)
-            lines.extend(_render_card(node, x=card_x, y=row_y, width=card_w, height=card_h, palette=palette))
+
+        count = len(lane.nodes)
+        inner_lane_w = lane_w - 2 * lane_pad
+        card_w = (inner_lane_w - (count - 1) * gap) // count
+        card_y = lane_y + 34
+        arrow_y = card_y + card_h // 2
+        row_total_w = count * card_w + (count - 1) * gap
+        row_start_x = margin + lane_w - lane_pad - row_total_w if lane.right_aligned else margin + lane_pad
+
+        for idx, node in enumerate(lane.nodes):
+            card_x = row_start_x + idx * (card_w + gap)
+            lines.extend(_render_card(node, x=card_x, y=card_y, width=card_w, height=card_h, palette=palette))
             if idx < count - 1:
                 lines.append(
                     _render_connector(card_x + card_w + 3, arrow_y, card_x + card_w + gap - 4, arrow_y, palette)
                 )
 
-    if spec.footer is not None:
-        lines.append(
-            f'  <text x="{spec.width // 2}" y="{spec.height - 12}" text-anchor="middle" font-family="{_SANS_FONT}" '
-            f'font-size="11" fill="{palette.muted}">{html.escape(spec.footer, quote=True)}</text>'
-        )
-
+    lines.extend(_render_footer(spec.width, spec.height, spec.footer, palette))
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
 def _render_fanin_diagram(spec: _FaninSpec, palette: _ThemePalette) -> str:
-    """Render a two-input fan-in diagram converging into a loader and output statement."""
+    """Render a two-input fan-in diagram with clean orthogonal bus connectors."""
     lines = _svg_header(spec.width, spec.height, spec.aria_label, spec.title, palette)
-    lines.append(
-        f'  <text x="{spec.width // 2}" y="26" text-anchor="middle" font-family="{_SANS_FONT}" '
-        f'font-size="14" font-weight="700" fill="{palette.text}">{html.escape(spec.title, quote=True)}</text>'
-    )
+    margin = 26
+    left_w = 262
+    left_h = 90
+    top_y = 50
+    bottom_y = 158
+    mid_x = 342
+    mid_w = 224
+    mid_h = 114
+    mid_y = 92
+    out_x = 610
+    out_w = spec.width - out_x - margin
+    out_h = 114
+    out_y = 92
 
-    col_w = 248
-    gap = 44
-    start_x = (spec.width - (3 * col_w + 2 * gap)) // 2
-    col1_x = start_x
-    col2_x = col1_x + col_w + gap
-    col3_x = col2_x + col_w + gap
+    lines.extend(_render_card(spec.top_input, x=margin, y=top_y, width=left_w, height=left_h, palette=palette))
+    lines.extend(_render_card(spec.bottom_input, x=margin, y=bottom_y, width=left_w, height=left_h, palette=palette))
+    lines.extend(_render_card(spec.middle_node, x=mid_x, y=mid_y, width=mid_w, height=mid_h, palette=palette))
+    lines.extend(_render_card(spec.output_node, x=out_x, y=out_y, width=out_w, height=out_h, palette=palette))
 
-    in_h = 86
-    top_y = 38
-    bot_y = 132
-    mid_y = 76
-    mid_h = 104
+    bus_x = margin + left_w + 26
+    top_cy = top_y + left_h // 2
+    bottom_cy = bottom_y + left_h // 2
+    mid_cy = mid_y + mid_h // 2
+    lines.extend([
+        (
+            f'  <path d="M {margin + left_w + 2} {top_cy} H {bus_x - 6} Q {bus_x} {top_cy} {bus_x} {top_cy + 6} '
+            f'V {bottom_cy - 6} Q {bus_x} {bottom_cy} {bus_x - 6} {bottom_cy} H {margin + left_w + 2}" '
+            f'fill="none" stroke="{palette.arrow}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+        ),
+        f'  <circle cx="{bus_x}" cy="{mid_cy}" r="3.5" fill="{palette.arrow}"/>',
+        _render_connector(bus_x + 3, mid_cy, mid_x - 5, mid_cy, palette),
+        _render_connector(mid_x + mid_w + 4, mid_cy, out_x - 5, mid_cy, palette),
+    ])
 
-    lines.extend(_render_card(spec.top_input, x=col1_x, y=top_y, width=col_w, height=in_h, palette=palette))
-    lines.extend(_render_card(spec.bottom_input, x=col1_x, y=bot_y, width=col_w, height=in_h, palette=palette))
-    lines.extend(_render_card(spec.middle_node, x=col2_x, y=mid_y, width=col_w, height=mid_h, palette=palette))
-    lines.extend(_render_card(spec.output_node, x=col3_x, y=mid_y, width=col_w, height=mid_h, palette=palette))
-
-    mid_in_x = col2_x - 4
-    mid_center_y = mid_y + mid_h // 2
-    lines.append(_render_connector(col1_x + col_w + 3, top_y + in_h // 2, mid_in_x, mid_center_y - 14, palette))
-    lines.append(_render_connector(col1_x + col_w + 3, bot_y + in_h // 2, mid_in_x, mid_center_y + 14, palette))
-    lines.append(_render_connector(col2_x + col_w + 3, mid_center_y, col3_x - 4, mid_center_y, palette))
-
-    if spec.footer is not None:
-        lines.append(
-            f'  <text x="{spec.width // 2}" y="{spec.height - 8}" text-anchor="middle" font-family="{_SANS_FONT}" '
-            f'font-size="11" fill="{palette.muted}">{html.escape(spec.footer, quote=True)}</text>'
-        )
-
+    lines.extend(_render_footer(spec.width, spec.height, spec.footer, palette))
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 

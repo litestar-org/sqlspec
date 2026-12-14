@@ -68,153 +68,152 @@ Run live SQLite queries directly in your browser in the [Interactive Playground]
 
 === "Databases"
 
-    <div class="sqlspec-logo-grid">
+    <div class="sqlspec-logo-grid sqlspec-logo-grid--cols-6">
       <a class="sqlspec-logo-card" href="databases/postgres/">
-        <img src="assets/logos/databases/postgresql.svg" alt="PostgreSQL" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">PostgreSQL</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/postgresql.svg" alt="PostgreSQL" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">PostgreSQL</span><span class="sqlspec-logo-card__meta">4 drivers</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/cockroachdb/">
-        <img src="assets/logos/databases/cockroachdb.svg" alt="CockroachDB" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">CockroachDB</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/cockroachdb.svg" alt="CockroachDB" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">CockroachDB</span><span class="sqlspec-logo-card__meta">2 drivers</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/sqlite/">
-        <img src="assets/logos/databases/sqlite.svg" alt="SQLite" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">SQLite</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/sqlite.svg" alt="SQLite" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SQLite</span><span class="sqlspec-logo-card__meta">Sync &amp; Async</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/mysql/">
-        <img src="assets/logos/databases/mysql.svg" alt="MySQL" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">MySQL</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/mysql.svg" alt="MySQL" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">MySQL</span><span class="sqlspec-logo-card__meta">4 drivers</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/mysql/">
-        <img src="assets/logos/databases/mariadb.svg" alt="MariaDB" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">MariaDB</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/mariadb.svg" alt="MariaDB" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">MariaDB</span><span class="sqlspec-logo-card__meta">4 drivers</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/oracledb/">
-        <img src="assets/logos/databases/oracle.svg" alt="Oracle" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Oracle</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/oracle.svg" alt="Oracle" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Oracle</span><span class="sqlspec-logo-card__meta">Sync &amp; Async</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/mssql/">
-        <img src="assets/logos/databases/mssql.svg" alt="SQL Server" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">SQL Server</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/mssql.svg" alt="SQL Server" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SQL Server</span><span class="sqlspec-logo-card__meta">2 drivers</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/sybase/">
-        <img src="assets/logos/databases/sybase.svg" alt="Sybase ASE" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Sybase ASE</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/sybase.svg" alt="Sybase ASE" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SAP ASE</span><span class="sqlspec-logo-card__meta">FreeTDS</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/sqlanywhere/">
-        <img src="assets/logos/databases/sqlanywhere.svg" alt="SQL Anywhere" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">SQL Anywhere</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/sqlanywhere.svg" alt="SQL Anywhere" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SQL Anywhere</span><span class="sqlspec-logo-card__meta">sqlanydb</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/teradata/">
-        <img src="assets/logos/databases/teradata.svg" alt="Teradata Vantage" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Teradata</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/teradata.svg" alt="Teradata Vantage" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Teradata</span><span class="sqlspec-logo-card__meta">Vantage</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/db2/">
-        <img src="assets/logos/databases/db2.svg" alt="IBM Db2" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">IBM Db2</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/db2.svg" alt="IBM Db2" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">IBM Db2</span><span class="sqlspec-logo-card__meta">2 drivers</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/duckdb/">
-        <img src="assets/logos/databases/duckdb.svg" alt="DuckDB" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">DuckDB</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/duckdb.svg" alt="DuckDB" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">DuckDB</span><span class="sqlspec-logo-card__meta">In-process</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/snowflake/">
-        <img src="assets/logos/databases/snowflake.svg" alt="Snowflake" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Snowflake</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/snowflake.svg" alt="Snowflake" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Snowflake</span><span class="sqlspec-logo-card__meta">Cloud DW</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/databricks/">
-        <img src="assets/logos/databases/databricks.svg" alt="Databricks" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Databricks</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/databricks.svg" alt="Databricks" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Databricks</span><span class="sqlspec-logo-card__meta">SQL Warehouse</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/bigquery/">
-        <img src="assets/logos/databases/bigquery.svg" alt="BigQuery" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">BigQuery</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/bigquery.svg" alt="BigQuery" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">BigQuery</span><span class="sqlspec-logo-card__meta">Storage API</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/spanner/">
-        <img src="assets/logos/databases/spanner.svg" alt="Cloud Spanner" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Cloud Spanner</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/spanner.svg" alt="Cloud Spanner" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Spanner</span><span class="sqlspec-logo-card__meta">Sync &amp; Async</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/adbc/">
-        <img src="assets/logos/databases/adbc.svg" alt="ADBC" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">ADBC</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/adbc.svg" alt="ADBC" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Arrow ADBC</span><span class="sqlspec-logo-card__meta">C Data Stream</span></span>
       </a>
       <a class="sqlspec-logo-card" href="databases/arrow-odbc/">
-        <img src="assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Arrow ODBC</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Arrow ODBC</span><span class="sqlspec-logo-card__meta">Rust ODBC</span></span>
       </a>
     </div>
 
 === "Frameworks & AI"
 
-    <div class="sqlspec-logo-grid">
+    <div class="sqlspec-logo-grid sqlspec-logo-grid--cols-5">
       <a class="sqlspec-logo-card" href="integrations/litestar/">
-        <img src="assets/logos/frameworks/litestar.svg" alt="Litestar" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Litestar</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/litestar.svg" alt="Litestar" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Litestar</span><span class="sqlspec-logo-card__meta">ASGI &amp; Stores</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/fastapi/">
-        <img src="assets/logos/frameworks/fastapi.svg" alt="FastAPI" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">FastAPI</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/fastapi.svg" alt="FastAPI" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">FastAPI</span><span class="sqlspec-logo-card__meta">ASGI &amp; Filters</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/starlette/">
-        <img src="assets/logos/frameworks/starlette-dark.svg#only-light" alt="Starlette" width="36" height="36" loading="lazy" />
-        <img src="assets/logos/frameworks/starlette-light.svg#only-dark" alt="Starlette" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Starlette</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/starlette-dark.svg#only-light" alt="Starlette" loading="lazy" /><img src="assets/logos/frameworks/starlette-light.svg#only-dark" alt="Starlette" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Starlette</span><span class="sqlspec-logo-card__meta">ASGI Plugin</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/flask/">
-        <img src="assets/logos/frameworks/flask.svg" alt="Flask" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Flask</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/flask.svg" alt="Flask" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Flask</span><span class="sqlspec-logo-card__meta">WSGI Extension</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/sanic/">
-        <img src="assets/logos/frameworks/sanic.svg" alt="Sanic" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Sanic</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/sanic.svg" alt="Sanic" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Sanic</span><span class="sqlspec-logo-card__meta">ASGI Plugin</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/dishka/">
-        <img src="assets/logos/frameworks/dishka.svg" alt="Dishka" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Dishka</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/dishka.svg" alt="Dishka" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Dishka</span><span class="sqlspec-logo-card__meta">IoC Container</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/adk/">
-        <img src="assets/logos/frameworks/google-adk.svg" alt="Google ADK" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Google ADK</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/google-adk.svg" alt="Google ADK" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Google ADK</span><span class="sqlspec-logo-card__meta">Agent Stores</span></span>
       </a>
       <a class="sqlspec-logo-card" href="integrations/events/">
-        <img src="assets/logos/frameworks/events.svg" alt="Events" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Events</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/frameworks/events.svg" alt="Events" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Events</span><span class="sqlspec-logo-card__meta">Pub/Sub &amp; Queue</span></span>
       </a>
       <a class="sqlspec-logo-card" href="learn/observability/">
-        <img src="assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">OpenTelemetry</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">OpenTelemetry</span><span class="sqlspec-logo-card__meta">Tracing Spans</span></span>
       </a>
       <a class="sqlspec-logo-card" href="learn/observability/">
-        <img src="assets/logos/observability/prometheus.svg" alt="Prometheus" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Prometheus</span>
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/observability/prometheus.svg" alt="Prometheus" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Prometheus</span><span class="sqlspec-logo-card__meta">Query Metrics</span></span>
       </a>
     </div>
 
 === "Analytics & Storage"
 
-    <div class="sqlspec-logo-grid">
-      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
-        <img src="assets/logos/storage/apache-arrow.svg" alt="Apache Arrow" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Apache Arrow</span>
+    <div class="sqlspec-logo-grid sqlspec-logo-grid--cols-6">
+      <a class="sqlspec-logo-card" href="learn/arrow-analytics/">
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/storage/apache-arrow.svg" alt="Apache Arrow" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Apache Arrow</span><span class="sqlspec-logo-card__meta">Zero-copy</span></span>
       </a>
-      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
-        <img src="assets/logos/storage/polars.svg" alt="Polars" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Polars</span>
+      <a class="sqlspec-logo-card" href="learn/arrow-analytics/">
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/storage/polars.svg" alt="Polars" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Polars</span><span class="sqlspec-logo-card__meta">DataFrames</span></span>
       </a>
-      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
-        <img src="assets/logos/storage/pandas.svg" alt="pandas" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">pandas</span>
+      <a class="sqlspec-logo-card" href="learn/arrow-analytics/">
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/storage/pandas.svg" alt="pandas" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">pandas</span><span class="sqlspec-logo-card__meta">DataFrames</span></span>
       </a>
-      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
-        <img src="assets/logos/storage/parquet.svg" alt="Parquet" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Parquet</span>
+      <a class="sqlspec-logo-card" href="learn/arrow-analytics/">
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/storage/parquet.svg" alt="Parquet" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Parquet</span><span class="sqlspec-logo-card__meta">Columnar I/O</span></span>
       </a>
-      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
-        <img src="assets/logos/storage/obstore.svg" alt="Obstore" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">Obstore</span>
+      <a class="sqlspec-logo-card" href="learn/storage-pipelines/">
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/storage/obstore.svg" alt="Obstore" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Obstore</span><span class="sqlspec-logo-card__meta">S3 / GCS / Azure</span></span>
       </a>
-      <a class="sqlspec-logo-card" href="learn/arrow-and-storage/">
-        <img src="assets/logos/storage/fsspec.svg" alt="fsspec" width="36" height="36" loading="lazy" />
-        <span class="sqlspec-logo-card__label">fsspec</span>
+      <a class="sqlspec-logo-card" href="learn/storage-pipelines/">
+        <span class="sqlspec-logo-card__icon"><img src="assets/logos/storage/fsspec.svg" alt="fsspec" loading="lazy" /></span>
+        <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">fsspec</span><span class="sqlspec-logo-card__meta">Virtual FS</span></span>
       </a>
     </div>
 

@@ -76,28 +76,28 @@ For typed model results, see [Schema Mapping](https://sqlspec.dev/learn/schema-m
 <div align="center">
 <table>
   <tr>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/postgres/"><img src="docs/assets/logos/databases/postgresql.svg" alt="PostgreSQL" width="40" height="40"><br><sub>PostgreSQL</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/cockroachdb/"><img src="docs/assets/logos/databases/cockroachdb.svg" alt="CockroachDB" width="40" height="40"><br><sub>CockroachDB</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/sqlite/"><img src="docs/assets/logos/databases/sqlite.svg" alt="SQLite" width="40" height="40"><br><sub>SQLite</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/mysql/"><img src="docs/assets/logos/databases/mysql.svg" alt="MySQL" width="40" height="40"><br><sub>MySQL</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/mysql/"><img src="docs/assets/logos/databases/mariadb.svg" alt="MariaDB" width="40" height="40"><br><sub>MariaDB</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/oracledb/"><img src="docs/assets/logos/databases/oracle.svg" alt="Oracle" width="40" height="40"><br><sub>Oracle</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/postgres/"><img src="docs/assets/logos/databases/postgresql.svg" alt="PostgreSQL" height="32"><br><sub>PostgreSQL</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/cockroachdb/"><img src="docs/assets/logos/databases/cockroachdb.svg" alt="CockroachDB" height="32"><br><sub>CockroachDB</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/sqlite/"><img src="docs/assets/logos/databases/sqlite.svg" alt="SQLite" height="32"><br><sub>SQLite</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/mysql/"><img src="docs/assets/logos/databases/mysql.svg" alt="MySQL" height="32"><br><sub>MySQL</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/mysql/"><img src="docs/assets/logos/databases/mariadb.svg" alt="MariaDB" height="32"><br><sub>MariaDB</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/oracledb/"><img src="docs/assets/logos/databases/oracle.svg" alt="Oracle" height="24"><br><sub>Oracle</sub></a></td>
   </tr>
   <tr>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/mssql/"><img src="docs/assets/logos/databases/mssql.svg" alt="SQL Server" width="40" height="40"><br><sub>SQL Server</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/sybase/"><img src="docs/assets/logos/databases/sybase.svg" alt="Sybase ASE" width="40" height="40"><br><sub>Sybase ASE</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/sqlanywhere/"><img src="docs/assets/logos/databases/sqlanywhere.svg" alt="SQL Anywhere" width="40" height="40"><br><sub>SQL Anywhere</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/teradata/"><img src="docs/assets/logos/databases/teradata.svg" alt="Teradata Vantage" width="40" height="40"><br><sub>Teradata</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/db2/"><img src="docs/assets/logos/databases/db2.svg" alt="IBM Db2" width="40" height="40"><br><sub>IBM Db2</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/duckdb/"><img src="docs/assets/logos/databases/duckdb.svg" alt="DuckDB" width="40" height="40"><br><sub>DuckDB</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/mssql/"><img src="docs/assets/logos/databases/mssql.svg" alt="SQL Server" height="32"><br><sub>SQL Server</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/sybase/"><img src="docs/assets/logos/databases/sybase.svg" alt="SAP ASE" height="28"><br><sub>SAP ASE</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/sqlanywhere/"><img src="docs/assets/logos/databases/sqlanywhere.svg" alt="SQL Anywhere" height="32"><br><sub>SQL Anywhere</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/teradata/"><img src="docs/assets/logos/databases/teradata.svg" alt="Teradata Vantage" height="32"><br><sub>Teradata</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/db2/"><img src="docs/assets/logos/databases/db2.svg" alt="IBM Db2" height="24"><br><sub>IBM Db2</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/duckdb/"><img src="docs/assets/logos/databases/duckdb.svg" alt="DuckDB" height="32"><br><sub>DuckDB</sub></a></td>
   </tr>
   <tr>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/snowflake/"><img src="docs/assets/logos/databases/snowflake.svg" alt="Snowflake" width="40" height="40"><br><sub>Snowflake</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/databricks/"><img src="docs/assets/logos/databases/databricks.svg" alt="Databricks" width="40" height="40"><br><sub>Databricks</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/bigquery/"><img src="docs/assets/logos/databases/bigquery.svg" alt="BigQuery" width="40" height="40"><br><sub>BigQuery</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/spanner/"><img src="docs/assets/logos/databases/spanner.svg" alt="Cloud Spanner" width="40" height="40"><br><sub>Cloud Spanner</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/adbc/"><img src="docs/assets/logos/databases/adbc.svg" alt="ADBC" width="40" height="40"><br><sub>ADBC</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/databases/arrow-odbc/"><img src="docs/assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" width="40" height="40"><br><sub>Arrow ODBC</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/snowflake/"><img src="docs/assets/logos/databases/snowflake.svg" alt="Snowflake" height="32"><br><sub>Snowflake</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/databricks/"><img src="docs/assets/logos/databases/databricks.svg" alt="Databricks" height="32"><br><sub>Databricks</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/bigquery/"><img src="docs/assets/logos/databases/bigquery.svg" alt="BigQuery" height="32"><br><sub>BigQuery</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/spanner/"><img src="docs/assets/logos/databases/spanner.svg" alt="Cloud Spanner" height="32"><br><sub>Cloud Spanner</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/adbc/"><img src="docs/assets/logos/databases/adbc.svg" alt="ADBC" height="32"><br><sub>Arrow ADBC</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/databases/arrow-odbc/"><img src="docs/assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" height="32"><br><sub>Arrow ODBC</sub></a></td>
   </tr>
 </table>
 </div>
@@ -107,18 +107,18 @@ For typed model results, see [Schema Mapping](https://sqlspec.dev/learn/schema-m
 <div align="center">
 <table>
   <tr>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/litestar/"><img src="docs/assets/logos/frameworks/litestar.svg" alt="Litestar" width="40" height="40"><br><sub>Litestar</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/fastapi/"><img src="docs/assets/logos/frameworks/fastapi.svg" alt="FastAPI" width="40" height="40"><br><sub>FastAPI</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/starlette/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/frameworks/starlette-light.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/logos/frameworks/starlette-dark.svg"><img src="docs/assets/logos/frameworks/starlette-dark.svg" alt="Starlette" width="40" height="40"></picture><br><sub>Starlette</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/flask/"><img src="docs/assets/logos/frameworks/flask.svg" alt="Flask" width="40" height="40"><br><sub>Flask</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/sanic/"><img src="docs/assets/logos/frameworks/sanic.svg" alt="Sanic" width="40" height="40"><br><sub>Sanic</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/litestar/"><img src="docs/assets/logos/frameworks/litestar.svg" alt="Litestar" height="32"><br><sub>Litestar</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/fastapi/"><img src="docs/assets/logos/frameworks/fastapi.svg" alt="FastAPI" height="32"><br><sub>FastAPI</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/starlette/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/frameworks/starlette-light.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/logos/frameworks/starlette-dark.svg"><img src="docs/assets/logos/frameworks/starlette-dark.svg" alt="Starlette" height="28"></picture><br><sub>Starlette</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/flask/"><img src="docs/assets/logos/frameworks/flask.svg" alt="Flask" height="32"><br><sub>Flask</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/sanic/"><img src="docs/assets/logos/frameworks/sanic.svg" alt="Sanic" height="32"><br><sub>Sanic</sub></a></td>
   </tr>
   <tr>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/dishka/"><img src="docs/assets/logos/frameworks/dishka.svg" alt="Dishka" width="40" height="40"><br><sub>Dishka</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/adk/"><img src="docs/assets/logos/frameworks/google-adk.svg" alt="Google ADK" width="40" height="40"><br><sub>Google ADK</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/integrations/events/"><img src="docs/assets/logos/frameworks/events.svg" alt="Events" width="40" height="40"><br><sub>Events</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/learn/observability/"><img src="docs/assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" width="40" height="40"><br><sub>OpenTelemetry</sub></a></td>
-    <td align="center" width="144"><a href="https://sqlspec.dev/learn/observability/"><img src="docs/assets/logos/observability/prometheus.svg" alt="Prometheus" width="40" height="40"><br><sub>Prometheus</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/dishka/"><img src="docs/assets/logos/frameworks/dishka.svg" alt="Dishka" height="32"><br><sub>Dishka</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/adk/"><img src="docs/assets/logos/frameworks/google-adk.svg" alt="Google ADK" height="32"><br><sub>Google ADK</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/integrations/events/"><img src="docs/assets/logos/frameworks/events.svg" alt="Events" height="32"><br><sub>Events</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/learn/observability/"><img src="docs/assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" height="32"><br><sub>OpenTelemetry</sub></a></td>
+    <td align="center" width="156"><a href="https://sqlspec.dev/learn/observability/"><img src="docs/assets/logos/observability/prometheus.svg" alt="Prometheus" height="32"><br><sub>Prometheus</sub></a></td>
   </tr>
 </table>
 </div>
@@ -128,12 +128,12 @@ For typed model results, see [Schema Mapping](https://sqlspec.dev/learn/schema-m
 <div align="center">
 <table>
   <tr>
-    <td align="center" width="120"><a href="https://sqlspec.dev/learn/arrow-and-storage/"><img src="docs/assets/logos/storage/apache-arrow.svg" alt="Apache Arrow" width="40" height="40"><br><sub>Apache Arrow</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/learn/arrow-and-storage/"><img src="docs/assets/logos/storage/polars.svg" alt="Polars" width="40" height="40"><br><sub>Polars</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/learn/arrow-and-storage/"><img src="docs/assets/logos/storage/pandas.svg" alt="pandas" width="40" height="40"><br><sub>pandas</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/learn/arrow-and-storage/"><img src="docs/assets/logos/storage/parquet.svg" alt="Parquet" width="40" height="40"><br><sub>Parquet</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/learn/arrow-and-storage/"><img src="docs/assets/logos/storage/obstore.svg" alt="Obstore" width="40" height="40"><br><sub>Obstore</sub></a></td>
-    <td align="center" width="120"><a href="https://sqlspec.dev/learn/arrow-and-storage/"><img src="docs/assets/logos/storage/fsspec.svg" alt="fsspec" width="40" height="40"><br><sub>fsspec</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/learn/arrow-analytics/"><img src="docs/assets/logos/storage/apache-arrow.svg" alt="Apache Arrow" height="32"><br><sub>Apache Arrow</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/learn/arrow-analytics/"><img src="docs/assets/logos/storage/polars.svg" alt="Polars" height="32"><br><sub>Polars</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/learn/arrow-analytics/"><img src="docs/assets/logos/storage/pandas.svg" alt="pandas" height="32"><br><sub>pandas</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/learn/arrow-analytics/"><img src="docs/assets/logos/storage/parquet.svg" alt="Parquet" height="32"><br><sub>Parquet</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/learn/storage-pipelines/"><img src="docs/assets/logos/storage/obstore.svg" alt="Obstore" height="32"><br><sub>Obstore</sub></a></td>
+    <td align="center" width="130"><a href="https://sqlspec.dev/learn/storage-pipelines/"><img src="docs/assets/logos/storage/fsspec.svg" alt="fsspec" height="32"><br><sub>fsspec</sub></a></td>
   </tr>
 </table>
 </div>
