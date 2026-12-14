@@ -2,78 +2,90 @@
 
 SQLSpec supports `27` synchronous and asynchronous **database adapters** across `17` database and bridge guides spanning embedded engines, relational OLTP servers, enterprise mainframes, distributed SQL clusters, and cloud analytical warehouses. Every adapter exposes the same `provide_session()` lifecycle, parameter compiler, migration runner, data dictionary, Litestar store, Events queue store, and Google ADK persistence stores.
 
-<div class="sqlspec-logo-grid" aria-label="Supported databases and bridges">
+<p class="sqlspec-logo-group-label">Relational &amp; Embedded</p>
+
+<div class="sqlspec-logo-grid" aria-label="Relational and embedded databases">
   <a class="sqlspec-logo-card" href="postgres/">
-    <img src="../assets/logos/databases/postgresql.svg" alt="PostgreSQL" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">PostgreSQL</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/postgresql.svg" alt="PostgreSQL" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">PostgreSQL</span><span class="sqlspec-logo-card__meta">4 drivers · Sync &amp; Async</span></span>
   </a>
   <a class="sqlspec-logo-card" href="cockroachdb/">
-    <img src="../assets/logos/databases/cockroachdb.svg" alt="CockroachDB" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">CockroachDB</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/cockroachdb.svg" alt="CockroachDB" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">CockroachDB</span><span class="sqlspec-logo-card__meta">asyncpg · psycopg</span></span>
   </a>
   <a class="sqlspec-logo-card" href="sqlite/">
-    <img src="../assets/logos/databases/sqlite.svg" alt="SQLite" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">SQLite</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/sqlite.svg" alt="SQLite" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SQLite</span><span class="sqlspec-logo-card__meta">sqlite3 · aiosqlite</span></span>
   </a>
   <a class="sqlspec-logo-card" href="mysql/">
-    <img src="../assets/logos/databases/mysql.svg" alt="MySQL" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">MySQL</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/mysql.svg" alt="MySQL" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">MySQL</span><span class="sqlspec-logo-card__meta">4 drivers · Sync &amp; Async</span></span>
   </a>
   <a class="sqlspec-logo-card" href="mysql/">
-    <img src="../assets/logos/databases/mariadb.svg" alt="MariaDB" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">MariaDB</span>
-  </a>
-  <a class="sqlspec-logo-card" href="oracledb/">
-    <img src="../assets/logos/databases/oracle.svg" alt="Oracle Database" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Oracle</span>
-  </a>
-  <a class="sqlspec-logo-card" href="mssql/">
-    <img src="../assets/logos/databases/mssql.svg" alt="Microsoft SQL Server" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">SQL Server</span>
-  </a>
-  <a class="sqlspec-logo-card" href="sybase/">
-    <img src="../assets/logos/databases/sybase.svg" alt="SAP ASE (Sybase)" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">SAP ASE</span>
-  </a>
-  <a class="sqlspec-logo-card" href="sqlanywhere/">
-    <img src="../assets/logos/databases/sqlanywhere.svg" alt="SAP SQL Anywhere" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">SQL Anywhere</span>
-  </a>
-  <a class="sqlspec-logo-card" href="teradata/">
-    <img src="../assets/logos/databases/teradata.svg" alt="Teradata Vantage" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Teradata</span>
-  </a>
-  <a class="sqlspec-logo-card" href="db2/">
-    <img src="../assets/logos/databases/db2.svg" alt="IBM Db2" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">IBM Db2</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/mariadb.svg" alt="MariaDB" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">MariaDB</span><span class="sqlspec-logo-card__meta">4 MySQL wire drivers</span></span>
   </a>
   <a class="sqlspec-logo-card" href="duckdb/">
-    <img src="../assets/logos/databases/duckdb.svg" alt="DuckDB" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">DuckDB</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/duckdb.svg" alt="DuckDB" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">DuckDB</span><span class="sqlspec-logo-card__meta">In-process OLAP · Arrow</span></span>
   </a>
+</div>
+
+<p class="sqlspec-logo-group-label">Enterprise RDBMS</p>
+
+<div class="sqlspec-logo-grid" aria-label="Enterprise relational databases">
+  <a class="sqlspec-logo-card" href="oracledb/">
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/oracle.svg" alt="Oracle Database" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Oracle</span><span class="sqlspec-logo-card__meta">oracledb · Sync &amp; Async</span></span>
+  </a>
+  <a class="sqlspec-logo-card" href="mssql/">
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/mssql.svg" alt="Microsoft SQL Server" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SQL Server</span><span class="sqlspec-logo-card__meta">mssql-python · pymssql</span></span>
+  </a>
+  <a class="sqlspec-logo-card" href="sybase/">
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/sybase.svg" alt="SAP ASE (Sybase)" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SAP ASE</span><span class="sqlspec-logo-card__meta">FreeTDS · TDS 5.0</span></span>
+  </a>
+  <a class="sqlspec-logo-card" href="sqlanywhere/">
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/sqlanywhere.svg" alt="SAP SQL Anywhere" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">SQL Anywhere</span><span class="sqlspec-logo-card__meta">sqlanydb · Sync</span></span>
+  </a>
+  <a class="sqlspec-logo-card" href="db2/">
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/db2.svg" alt="IBM Db2" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">IBM Db2</span><span class="sqlspec-logo-card__meta">ibm_db · pydrda</span></span>
+  </a>
+  <a class="sqlspec-logo-card" href="teradata/">
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/teradata.svg" alt="Teradata Vantage" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Teradata</span><span class="sqlspec-logo-card__meta">teradatasql · Vantage</span></span>
+  </a>
+</div>
+
+<p class="sqlspec-logo-group-label">Cloud Warehouses &amp; Arrow Bridges</p>
+
+<div class="sqlspec-logo-grid" aria-label="Cloud warehouses and Arrow bridges">
   <a class="sqlspec-logo-card" href="snowflake/">
-    <img src="../assets/logos/databases/snowflake.svg" alt="Snowflake" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Snowflake</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/snowflake.svg" alt="Snowflake" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Snowflake</span><span class="sqlspec-logo-card__meta">Native Arrow · Stage</span></span>
   </a>
   <a class="sqlspec-logo-card" href="databricks/">
-    <img src="../assets/logos/databases/databricks.svg" alt="Databricks" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Databricks</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/databricks.svg" alt="Databricks" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Databricks</span><span class="sqlspec-logo-card__meta">Cloud Fetch · UC</span></span>
   </a>
   <a class="sqlspec-logo-card" href="bigquery/">
-    <img src="../assets/logos/databases/bigquery.svg" alt="Google BigQuery" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">BigQuery</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/bigquery.svg" alt="Google BigQuery" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">BigQuery</span><span class="sqlspec-logo-card__meta">Storage API · Arrow</span></span>
   </a>
   <a class="sqlspec-logo-card" href="spanner/">
-    <img src="../assets/logos/databases/spanner.svg" alt="Google Cloud Spanner" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Spanner</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/spanner.svg" alt="Google Cloud Spanner" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Spanner</span><span class="sqlspec-logo-card__meta">Sync &amp; Async pools</span></span>
   </a>
   <a class="sqlspec-logo-card" href="adbc/">
-    <img src="../assets/logos/databases/adbc.svg" alt="Apache Arrow ADBC" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Arrow ADBC</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/adbc.svg" alt="Apache Arrow ADBC" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Arrow ADBC</span><span class="sqlspec-logo-card__meta">Zero-copy C Stream</span></span>
   </a>
   <a class="sqlspec-logo-card" href="arrow-odbc/">
-    <img src="../assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" width="36" height="36" loading="lazy">
-    <span class="sqlspec-logo-card__label">Arrow ODBC</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/databases/arrow-odbc.svg" alt="Arrow ODBC" loading="lazy"></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Arrow ODBC</span><span class="sqlspec-logo-card__meta">Rust ODBC batches</span></span>
   </a>
 </div>
 

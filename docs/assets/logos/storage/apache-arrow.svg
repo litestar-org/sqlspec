@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Apache Arrow">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="120 120 1110 940" role="img" aria-label="Apache Arrow">
   <title>Apache Arrow</title>
-  <polyline points="10,20 26,32 10,44" fill="none" stroke="#2563EB" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
-  <polyline points="24,20 40,32 24,44" fill="none" stroke="#3B82F6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
-  <polyline points="38,20 54,32 38,44" fill="none" stroke="#F97316" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="168.75,168.75 590.62,590.62 168.75,1012.50 168.75,843.75 421.88,590.62 168.75,337.50" fill="#1D4ED8"/>
+  <polygon points="464.06,168.75 885.94,590.62 464.06,1012.50 464.06,843.75 717.19,590.62 464.06,337.50" fill="#3B82F6"/>
+  <polygon points="759.38,168.75 1181.25,590.62 759.38,1012.50 759.38,843.75 1012.50,590.62 759.38,337.50" fill="#38BDF8"/>
 </svg>

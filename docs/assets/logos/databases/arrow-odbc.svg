@@ -1,7 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Arrow ODBC">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Arrow ODBC">
   <title>Arrow ODBC</title>
-  <rect x="8" y="10" width="48" height="44" rx="10" fill="#4338CA" stroke="#818CF8" stroke-width="2"/>
-  <polyline points="17,22 27,32 17,42" fill="none" stroke="#FBBF24" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <ellipse cx="41" cy="24" rx="8" ry="3.5" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
-  <path d="M33 24V40C33 42 36.5 43.5 41 43.5C45.5 43.5 49 42 49 40V24" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
+  <path d="M10 18L24 32L10 46" stroke="#F59E0B" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22 32H34" stroke="#F59E0B" stroke-width="4.5" stroke-linecap="round"/>
+  <ellipse cx="45" cy="20" rx="11" ry="4.5" stroke="#6366F1" stroke-width="3.4"/>
+  <path d="M34 20V44C34 46.5 39 48.5 45 48.5C51 48.5 56 46.5 56 44V20" stroke="#6366F1" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M34 32C34 34.5 39 36.5 45 36.5C51 36.5 56 34.5 56 32" stroke="#6366F1" stroke-width="3.2" stroke-linecap="round"/>
 </svg>

@@ -1,50 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 220" role="img" aria-label="Request-scoped multi-tenant connection lease lifecycle">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="376" viewBox="0 0 860 376" role="img" aria-label="Request-scoped multi-tenant connection lease lifecycle">
   <title>Request-Scoped Tenant Isolation Lifecycle</title>
   <defs>
-    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="980" height="220" rx="12" fill="#ffffff"/>
-  <text x="490" y="28" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Request-Scoped Tenant Isolation Lifecycle</text>
-  <rect x="19" y="46" width="174" height="134" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
-  <rect x="31" y="56" width="150" height="4" rx="2" fill="#1d4ed8"/>
-  <text x="106" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">HTTP Request</text>
-  <text x="106" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Web framework route</text>
-  <rect x="29" y="106" width="154" height="26" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="106" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#1d4ed8">X-Tenant-ID / JWT</text>
-  <text x="106" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Middleware entry</text>
-  <line x1="196" y1="113" x2="207" y2="113" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="211" y="46" width="174" height="134" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
-  <rect x="223" y="56" width="150" height="4" rx="2" fill="#4338ca"/>
-  <text x="298" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Auth Lookup</text>
-  <text x="298" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Unscoped pool read</text>
-  <rect x="221" y="106" width="154" height="26" rx="6" fill="#eef2ff" stroke="#4338ca" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="298" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#4338ca">bypass_tenant()</text>
-  <text x="298" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Resolve tenant slug</text>
-  <line x1="388" y1="113" x2="399" y2="113" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="403" y="46" width="174" height="134" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
-  <rect x="415" y="56" width="150" height="4" rx="2" fill="#b45309"/>
-  <text x="490" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Tenant Lease</text>
-  <text x="490" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Checkout + session set</text>
-  <rect x="413" y="106" width="154" height="26" rx="6" fill="#fffbeb" stroke="#b45309" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="490" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#b45309">SET LOCAL / USE</text>
-  <text x="490" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Request-scoped lease</text>
-  <line x1="580" y1="113" x2="591" y2="113" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="595" y="46" width="174" height="134" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
-  <rect x="607" y="56" width="150" height="4" rx="2" fill="#047857"/>
-  <text x="682" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Isolated SQL</text>
-  <text x="682" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Queries + Commit</text>
-  <rect x="605" y="106" width="154" height="26" rx="6" fill="#ecfdf5" stroke="#047857" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="682" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#047857">Scoped execution</text>
-  <text x="682" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Zero cross-tenant leak</text>
-  <line x1="772" y1="113" x2="783" y2="113" stroke="#64748b" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <rect x="787" y="46" width="174" height="134" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25"/>
-  <rect x="799" y="56" width="150" height="4" rx="2" fill="#1d4ed8"/>
-  <text x="874" y="78" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Reset &amp; Checkin</text>
-  <text x="874" y="95" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Verified cleanup</text>
-  <rect x="797" y="106" width="154" height="26" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="874" y="123" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#1d4ed8">RESET ALL / rollback</text>
-  <text x="874" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#475569">Return clean conn</text>
-  <text x="490" y="206" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#475569">Connections are leased per request, isolated at the database session boundary, and verified on checkin.</text>
+  <rect x="0.5" y="0.5" width="859" height="375" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="26" y="32" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#0f172a">Request-Scoped Tenant Isolation Lifecycle</text>
+  <rect x="26" y="50" width="384" height="104" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="27" y="60" width="3.5" height="84" rx="1.75" fill="#1d4ed8"/>
+  <circle cx="53" cy="72" r="9" fill="#eff6ff"/>
+  <text x="53" y="75.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700" fill="#1d4ed8">1</text>
+  <text x="68" y="76" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#0f172a">HTTP Request</text>
+  <text x="44" y="93" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#475569">Web framework route entry</text>
+  <rect x="40" y="103" width="356" height="25" rx="6" fill="#eff6ff"/>
+  <text x="49" y="119.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#1d4ed8">X-Tenant-ID / JWT claim</text>
+  <text x="44" y="141" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#475569">Middleware extracts tenant context</text>
+  <rect x="450" y="50" width="384" height="104" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="451" y="60" width="3.5" height="84" rx="1.75" fill="#4338ca"/>
+  <circle cx="477" cy="72" r="9" fill="#eef2ff"/>
+  <text x="477" y="75.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700" fill="#4338ca">2</text>
+  <text x="492" y="76" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#0f172a">Auth Lookup</text>
+  <text x="468" y="93" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#475569">Unscoped pool read</text>
+  <rect x="464" y="103" width="356" height="25" rx="6" fill="#eef2ff"/>
+  <text x="473" y="119.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#4338ca">bypass_tenant()</text>
+  <text x="468" y="141" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#475569">Resolve verified tenant slug &amp; schema</text>
+  <line x1="414" y1="102" x2="445" y2="102" stroke="#64748b" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="26" y="186" width="808" height="148" rx="12" fill="#f8fafc" stroke="#b45309" stroke-opacity="0.45" stroke-width="1.25" stroke-dasharray="5 4"/>
+  <rect x="645" y="194" width="173" height="18" rx="4" fill="#fffbeb"/>
+  <text x="731" y="206.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="9.5" font-weight="700" letter-spacing="0.5" fill="#b45309">DATABASE SESSION BOUNDARY</text>
+  <path d="M 642 156 V 164 Q 642 170 636 170 H 170 Q 164 170 164 176 V 213" fill="none" stroke="#64748b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-end)"/>
+  <rect x="42" y="218" width="245" height="102" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="43" y="228" width="3.5" height="82" rx="1.75" fill="#b45309"/>
+  <circle cx="69" cy="240" r="9" fill="#fffbeb"/>
+  <text x="69" y="243.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700" fill="#b45309">3</text>
+  <text x="84" y="244" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.2" font-weight="700" fill="#0f172a">Tenant Lease</text>
+  <text x="60" y="261" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#475569">Checkout + session set</text>
+  <rect x="56" y="271" width="217" height="25" rx="6" fill="#fffbeb"/>
+  <text x="65" y="287.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#b45309">SET LOCAL / USE</text>
+  <text x="60" y="307" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#475569">Request-scoped lease</text>
+  <line x1="290" y1="269" x2="303" y2="269" stroke="#64748b" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="307" y="218" width="245" height="102" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="308" y="228" width="3.5" height="82" rx="1.75" fill="#047857"/>
+  <circle cx="334" cy="240" r="9" fill="#ecfdf5"/>
+  <text x="334" y="243.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700" fill="#047857">4</text>
+  <text x="349" y="244" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.2" font-weight="700" fill="#0f172a">Isolated SQL</text>
+  <text x="325" y="261" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#475569">Queries &amp; commit</text>
+  <rect x="321" y="271" width="217" height="25" rx="6" fill="#ecfdf5"/>
+  <text x="330" y="287.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#047857">Scoped execution</text>
+  <text x="325" y="307" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#475569">Zero cross-tenant leak</text>
+  <line x1="555" y1="269" x2="568" y2="269" stroke="#64748b" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <rect x="572" y="218" width="245" height="102" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="573" y="228" width="3.5" height="82" rx="1.75" fill="#1d4ed8"/>
+  <circle cx="599" cy="240" r="9" fill="#eff6ff"/>
+  <text x="599" y="243.5" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700" fill="#1d4ed8">5</text>
+  <text x="614" y="244" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.2" font-weight="700" fill="#0f172a">Reset &amp; Checkin</text>
+  <text x="590" y="261" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#475569">Verified cleanup</text>
+  <rect x="586" y="271" width="217" height="25" rx="6" fill="#eff6ff"/>
+  <text x="595" y="287.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1d4ed8">RESET ALL / rollback</text>
+  <text x="590" y="307" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#475569">Return clean conn</text>
+  <text x="26" y="361" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#475569">Connections are leased per request, isolated at the database session boundary, and verified on checkin.</text>
 </svg>

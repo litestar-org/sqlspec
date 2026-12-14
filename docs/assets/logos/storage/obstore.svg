@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Obstore">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Obstore">
   <title>Obstore</title>
-  <path d="M14 18H50L45 52H19L14 18Z" fill="#EA580C" stroke="#FB923C" stroke-width="2.5" stroke-linejoin="round"/>
-  <ellipse cx="32" cy="18" rx="18" ry="5" fill="#F97316" stroke="#FED7AA" stroke-width="2"/>
-  <path d="M24 34H38M33 29L39 34L33 39" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M13 18H51L46 53H18L13 18Z" fill="#EA580C" fill-opacity="0.16" stroke="#EA580C" stroke-width="3.8" stroke-linejoin="round"/>
+  <ellipse cx="32" cy="18" rx="19" ry="5.5" fill="#F97316" stroke="#EA580C" stroke-width="3"/>
+  <path d="M23 36H39M34 30L40 36L34 42" stroke="#EA580C" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

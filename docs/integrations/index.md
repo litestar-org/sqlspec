@@ -2,47 +2,53 @@
 
 SQLSpec ships first-party framework plugins and ecosystem extensions under `sqlspec.extensions.*` plus native Dishka dependency-injection patterns. Every integration manages connection pools at application startup/shutdown and provides request- or task-scoped driver sessions with configurable transaction commit behavior.
 
-<div class="sqlspec-logo-grid">
+<p class="sqlspec-logo-group-label">Web Frameworks &amp; Dependency Injection</p>
+
+<div class="sqlspec-logo-grid" aria-label="Web frameworks and dependency injection">
   <a class="sqlspec-logo-card" href="litestar/">
-    <img src="../assets/logos/frameworks/litestar.svg" alt="Litestar" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Litestar</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/litestar.svg" alt="Litestar" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Litestar</span><span class="sqlspec-logo-card__meta">ASGI · Stores · CLI</span></span>
   </a>
   <a class="sqlspec-logo-card" href="fastapi/">
-    <img src="../assets/logos/frameworks/fastapi.svg" alt="FastAPI" loading="lazy" />
-    <span class="sqlspec-logo-card__label">FastAPI</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/fastapi.svg" alt="FastAPI" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">FastAPI</span><span class="sqlspec-logo-card__meta">Depends · Filters</span></span>
   </a>
   <a class="sqlspec-logo-card" href="starlette/">
-    <img src="../assets/logos/frameworks/starlette-dark.svg#only-light" alt="Starlette" loading="lazy" />
-    <img src="../assets/logos/frameworks/starlette-light.svg#only-dark" alt="Starlette" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Starlette</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/starlette-dark.svg#only-light" alt="Starlette" loading="lazy" /><img src="../assets/logos/frameworks/starlette-light.svg#only-dark" alt="Starlette" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Starlette</span><span class="sqlspec-logo-card__meta">ASGI Middleware</span></span>
   </a>
   <a class="sqlspec-logo-card" href="flask/">
-    <img src="../assets/logos/frameworks/flask.svg" alt="Flask" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Flask</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/flask.svg" alt="Flask" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Flask</span><span class="sqlspec-logo-card__meta">WSGI · g-scoped</span></span>
   </a>
   <a class="sqlspec-logo-card" href="sanic/">
-    <img src="../assets/logos/frameworks/sanic.svg" alt="Sanic" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Sanic</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/sanic.svg" alt="Sanic" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Sanic</span><span class="sqlspec-logo-card__meta">ASGI · request.ctx</span></span>
   </a>
   <a class="sqlspec-logo-card" href="dishka/">
-    <img src="../assets/logos/frameworks/dishka.svg" alt="Dishka" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Dishka</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/dishka.svg" alt="Dishka" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Dishka</span><span class="sqlspec-logo-card__meta">IoC Container</span></span>
   </a>
+</div>
+
+<p class="sqlspec-logo-group-label">AI Agents, Events &amp; Observability</p>
+
+<div class="sqlspec-logo-grid sqlspec-logo-grid--cols-2" aria-label="AI agents, events, and observability">
   <a class="sqlspec-logo-card" href="adk/">
-    <img src="../assets/logos/frameworks/google-adk.svg" alt="Google ADK" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Google ADK</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/google-adk.svg" alt="Google ADK" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Google ADK</span><span class="sqlspec-logo-card__meta">Sessions · Memory · Artifacts</span></span>
   </a>
   <a class="sqlspec-logo-card" href="events/">
-    <img src="../assets/logos/frameworks/events.svg" alt="Events and Queues" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Events &amp; Queues</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/events.svg" alt="Events and Queues" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Events &amp; Queues</span><span class="sqlspec-logo-card__meta">Pub/Sub · Competing Consumers</span></span>
   </a>
   <a class="sqlspec-logo-card" href="../learn/observability/">
-    <img src="../assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" loading="lazy" />
-    <span class="sqlspec-logo-card__label">OpenTelemetry</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/observability/opentelemetry.svg" alt="OpenTelemetry" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">OpenTelemetry</span><span class="sqlspec-logo-card__meta">Distributed Tracing Spans</span></span>
   </a>
   <a class="sqlspec-logo-card" href="../learn/observability/">
-    <img src="../assets/logos/observability/prometheus.svg" alt="Prometheus" loading="lazy" />
-    <span class="sqlspec-logo-card__label">Prometheus</span>
+    <span class="sqlspec-logo-card__icon"><img src="../assets/logos/observability/prometheus.svg" alt="Prometheus" loading="lazy" /></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Prometheus</span><span class="sqlspec-logo-card__meta">Counters &amp; Duration Histograms</span></span>
   </a>
 </div>
 

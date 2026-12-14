@@ -1,42 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 240" role="img" aria-label="SQLFileLoader composition from fragments and slots into a cached SQL statement">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="290" viewBox="0 0 860 290" role="img" aria-label="SQLFileLoader composition from fragments and slots into a cached SQL statement">
   <title>SQLFileLoader Composition &amp; Caching</title>
   <defs>
-    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94a3b8"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="920" height="240" rx="12" fill="#0f172a"/>
-  <text x="460" y="26" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#f1f5f9">SQLFileLoader Composition &amp; Caching</text>
-  <rect x="44" y="38" width="248" height="86" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="56" y="45" width="224" height="3" rx="2" fill="#60a5fa"/>
-  <text x="168" y="61" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Named Fragment</text>
-  <text x="168" y="75" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Reusable SQL partial</text>
-  <rect x="54" y="82" width="228" height="20" rx="6" fill="#172554" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="168" y="96" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.0" font-weight="600" fill="#60a5fa">-- fragment: active_users</text>
-  <text x="168" y="116" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">/* include: active_users */</text>
-  <rect x="44" y="132" width="248" height="86" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="56" y="139" width="224" height="3" rx="2" fill="#818cf8"/>
-  <text x="168" y="155" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Parameterized Slot</text>
-  <text x="168" y="169" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Safe default or override</text>
-  <rect x="54" y="176" width="228" height="20" rx="6" fill="#1e1b4b" stroke="#818cf8" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="168" y="190" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.0" font-weight="600" fill="#818cf8">-- slot: order_col = id</text>
-  <text x="168" y="210" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">/* slot: order_col */</text>
-  <rect x="336" y="76" width="248" height="104" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="348" y="86" width="224" height="4" rx="2" fill="#fbbf24"/>
-  <text x="460" y="108" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">SQLFileLoader</text>
-  <text x="460" y="125" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Parse named queries</text>
-  <rect x="346" y="136" width="228" height="26" rx="6" fill="#451a03" stroke="#fbbf24" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="460" y="153" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#fbbf24">loader.get_sql(name)</text>
-  <text x="460" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Resolve includes &amp; slots</text>
-  <rect x="628" y="76" width="248" height="104" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.25"/>
-  <rect x="640" y="86" width="224" height="4" rx="2" fill="#34d399"/>
-  <text x="752" y="108" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Cached SQL Statement</text>
-  <text x="752" y="125" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Ready for driver execution</text>
-  <rect x="638" y="136" width="228" height="26" rx="6" fill="#064e3b" stroke="#34d399" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="752" y="153" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.0" font-weight="600" fill="#34d399">SQL(composed_sql)</text>
-  <text x="752" y="165" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">Shared StatementCache</text>
-  <line x1="295" y1="81" x2="332" y2="114" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <line x1="295" y1="175" x2="332" y2="142" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <line x1="587" y1="128" x2="624" y2="128" stroke="#94a3b8" stroke-width="1.75" stroke-linecap="round" marker-end="url(#arrow-end)"/>
-  <text x="460" y="232" text-anchor="middle" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#94a3b8">Fragments and named slots resolve once at load time into cached, parameterized SQL statements.</text>
+  <rect x="0.5" y="0.5" width="859" height="289" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="32" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">SQLFileLoader Composition &amp; Caching</text>
+  <rect x="26" y="50" width="262" height="90" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="27" y="60" width="3.5" height="70" rx="1.75" fill="#60a5fa"/>
+  <text x="44" y="71" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#f1f5f9">Named Fragment</text>
+  <text x="44" y="86" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">Reusable SQL partial</text>
+  <rect x="40" y="94" width="234" height="22" rx="6" fill="#172554"/>
+  <text x="49" y="109.0" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#60a5fa">-- fragment: active_users</text>
+  <text x="44" y="131" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">/* include: active_users */</text>
+  <rect x="26" y="158" width="262" height="90" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="27" y="168" width="3.5" height="70" rx="1.75" fill="#818cf8"/>
+  <text x="44" y="179" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.0" font-weight="700" fill="#f1f5f9">Parameterized Slot</text>
+  <text x="44" y="194" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">Safe default or override</text>
+  <rect x="40" y="202" width="234" height="22" rx="6" fill="#1e1b4b"/>
+  <text x="49" y="217.0" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#818cf8">-- slot: order_col = id</text>
+  <text x="44" y="239" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">/* slot: order_col */</text>
+  <rect x="342" y="92" width="224" height="114" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="343" y="102" width="3.5" height="94" rx="1.75" fill="#fbbf24"/>
+  <text x="360" y="118" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.2" font-weight="700" fill="#f1f5f9">SQLFileLoader</text>
+  <text x="360" y="135" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">Parse named queries</text>
+  <rect x="356" y="145" width="196" height="25" rx="6" fill="#422006"/>
+  <text x="365" y="161.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#fbbf24">loader.get_sql(name)</text>
+  <text x="360" y="193" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">Resolve includes &amp; slots</text>
+  <rect x="610" y="92" width="224" height="114" rx="10" fill="#162032" stroke="#334155" stroke-width="1"/>
+  <rect x="611" y="102" width="3.5" height="94" rx="1.75" fill="#34d399"/>
+  <text x="628" y="118" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.2" font-weight="700" fill="#f1f5f9">Cached SQL Statement</text>
+  <text x="628" y="135" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#94a3b8">Ready for driver execution</text>
+  <rect x="624" y="145" width="196" height="25" rx="6" fill="#064e3b"/>
+  <text x="633" y="161.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#34d399">SQL(composed_sql)</text>
+  <text x="628" y="193" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.2" fill="#94a3b8">Shared StatementCache</text>
+  <path d="M 290 95 H 308 Q 314 95 314 101 V 197 Q 314 203 308 203 H 290" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="314" cy="149" r="3.5" fill="#94a3b8"/>
+  <line x1="317" y1="149" x2="337" y2="149" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <line x1="570" y1="149" x2="605" y2="149" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow-end)"/>
+  <text x="26" y="275" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="11" fill="#94a3b8">Fragments and named slots resolve once at load time into cached, parameterized SQL statements.</text>
 </svg>

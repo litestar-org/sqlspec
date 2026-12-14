@@ -1,8 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="SAP SQL Anywhere">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="SAP SQL Anywhere">
   <title>SAP SQL Anywhere</title>
-  <rect x="8" y="12" width="48" height="40" rx="10" fill="#0284C7" stroke="#38BDF8" stroke-width="2"/>
-  <ellipse cx="26" cy="24" rx="10" ry="4" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
-  <path d="M16 24V40C16 42.5 20.5 44 26 44C31.5 44 36 42.5 36 40V24" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
-  <circle cx="44" cy="36" r="8" fill="#FBBF24"/>
-  <path d="M44 31L47 36L44 41L41 36Z" fill="#0F172A"/>
+  <ellipse cx="26" cy="18" rx="15" ry="6" stroke="#008FD3" stroke-width="4"/>
+  <path d="M11 18V44C11 47.3 17.7 50 26 50C28.8 50 31.4 49.7 33.7 49.1" stroke="#008FD3" stroke-width="4" stroke-linecap="round"/>
+  <path d="M41 18V29" stroke="#008FD3" stroke-width="4" stroke-linecap="round"/>
+  <path d="M11 31C11 34.3 17.7 37 26 37C28.4 37 30.7 36.8 32.8 36.3" stroke="#008FD3" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="44" cy="43" r="12" fill="#008FD3" fill-opacity="0.16" stroke="#008FD3" stroke-width="3.5"/>
+  <polygon points="44,35 48,43 44,51 40,43" fill="#EDB641"/>
 </svg>

@@ -1,7 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="SQLSpec Events">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="SQLSpec Events">
   <title>SQLSpec Events</title>
-  <rect x="8" y="8" width="48" height="48" rx="12" fill="#0F766E" stroke="#2DD4BF" stroke-width="2.5"/>
-  <path d="M35 16L22 34H32L29 48L42 30H32L35 16Z" fill="#FBBF24"/>
-  <path d="M16 20C13.5 23.5 13.5 40.5 16 44" fill="none" stroke="#99F6E4" stroke-width="2.5" stroke-linecap="round"/>
-  <path d="M48 20C50.5 23.5 50.5 40.5 48 44" fill="none" stroke="#99F6E4" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M36 10L19 35H31L28 54L45 29H33L36 10Z" fill="#EDB641"/>
+  <path d="M14 19C9.5 25.5 9.5 38.5 14 45" stroke="#0D9488" stroke-width="4" stroke-linecap="round"/>
+  <path d="M50 19C54.5 25.5 54.5 38.5 50 45" stroke="#0D9488" stroke-width="4" stroke-linecap="round"/>
 </svg>
