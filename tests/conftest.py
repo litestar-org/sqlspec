@@ -34,6 +34,24 @@ COMPILED_EXTENSION_SUFFIXES: tuple[str, ...] = tuple(
     dict.fromkeys((*importlib.machinery.EXTENSION_SUFFIXES, ".so", ".pyd"))
 )
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_BACKEND_MARKERS: frozenset[str] = frozenset({
+    "postgres",
+    "cockroach",
+    "mysql",
+    "oracle",
+    "mssql",
+    "db2",
+    "sqlite",
+    "duckdb",
+    "bigquery",
+    "spanner",
+    "snowflake",
+    "gizmosql",
+    "databricks",
+    "sqlanywhere",
+    "sybase",
+    "teradata",
+})
 
 
 def is_compiled() -> bool:
@@ -86,8 +104,8 @@ requires_interpreted_sqlglot = pytest.mark.skipif(
 
 
 def should_run_optional_cloud_suite(cli_enabled: bool, env_var: str) -> bool:
-    """Return True when an optional cloud emulator suite is enabled via CI, CLI flag, or env var."""
-    return os.getenv("CI") == "true" or bool(cli_enabled) or _env_flag_enabled(env_var)
+    """Return True when an optional suite is enabled via explicit CLI flag or env var."""
+    return bool(cli_enabled) or _env_flag_enabled(env_var)
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
@@ -109,13 +127,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--run-bigquery-tests",
         action="store_true",
         default=False,
-        help="Run BigQuery integration tests locally (enabled by default in CI; local runs accept --run-bigquery-tests or SQLSPEC_ENABLE_BIGQUERY_TESTS=1)",
+        help="Run BigQuery integration tests (also accepts SQLSPEC_ENABLE_BIGQUERY_TESTS=1)",
     )
     parser.addoption(
         "--run-spanner-tests",
         action="store_true",
         default=False,
-        help="Run Spanner integration tests locally (enabled by default in CI; local runs accept --run-spanner-tests or SQLSPEC_ENABLE_SPANNER_TESTS=1)",
+        help="Run Spanner integration tests (also accepts SQLSPEC_ENABLE_SPANNER_TESTS=1)",
+    )
+    parser.addoption(
+        "--run-niche-containers",
+        action="store_true",
+        default=False,
+        help="Run integration tests requiring secondary containers (also accepts SQLSPEC_ENABLE_NICHE_CONTAINERS=1)",
+    )
+    parser.addoption(
+        "--only-backends",
+        action="store",
+        default="",
+        help="Comma-separated database backend markers to keep when filtering multi-backend test files",
     )
     parser.addoption(
         "--run-compiled-adbc",
@@ -126,18 +156,39 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Apply environment-sensitive collection skips."""
+    """Apply environment-sensitive collection skips and optional backend filtering."""
+    raw_backends = str(config.getoption("--only-backends", default="") or "").strip()
+    if raw_backends:
+        allowed_backends = {name.strip().lower() for name in raw_backends.split(",") if name.strip()}
+        retained: list[pytest.Item] = []
+        deselected: list[pytest.Item] = []
+        for item in items:
+            item_backends = {mark.name for mark in item.iter_markers() if mark.name in _BACKEND_MARKERS}
+            if not item_backends or (item_backends & allowed_backends):
+                retained.append(item)
+            else:
+                deselected.append(item)
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = retained
+
     bigquery_enabled = should_run_optional_cloud_suite(
         bool(config.getoption("--run-bigquery-tests", default=False)), "SQLSPEC_ENABLE_BIGQUERY_TESTS"
     )
     spanner_enabled = should_run_optional_cloud_suite(
         bool(config.getoption("--run-spanner-tests", default=False)), "SQLSPEC_ENABLE_SPANNER_TESTS"
     )
+    niche_enabled = should_run_optional_cloud_suite(
+        bool(config.getoption("--run-niche-containers", default=False)), "SQLSPEC_ENABLE_NICHE_CONTAINERS"
+    )
     skip_bigquery = pytest.mark.skip(
-        reason="BigQuery integration tests run by default in CI; local runs accept --run-bigquery-tests or SQLSPEC_ENABLE_BIGQUERY_TESTS=1"
+        reason="BigQuery integration tests require --run-bigquery-tests or SQLSPEC_ENABLE_BIGQUERY_TESTS=1"
     )
     skip_spanner = pytest.mark.skip(
-        reason="Spanner integration tests run by default in CI; local runs accept --run-spanner-tests or SQLSPEC_ENABLE_SPANNER_TESTS=1"
+        reason="Spanner integration tests require --run-spanner-tests or SQLSPEC_ENABLE_SPANNER_TESTS=1"
+    )
+    skip_niche = pytest.mark.skip(
+        reason="Secondary container integration tests require --run-niche-containers or SQLSPEC_ENABLE_NICHE_CONTAINERS=1"
     )
     for item in items:
         item_path = str(getattr(item, "path", getattr(item, "fspath", "")))
@@ -149,6 +200,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip_bigquery)
         if is_spanner and not spanner_enabled:
             item.add_marker(skip_spanner)
+        if item.get_closest_marker("niche_container") is not None and not niche_enabled:
+            item.add_marker(skip_niche)
 
     if not is_compiled() or config.getoption("--run-compiled-adbc", default=False):
         return

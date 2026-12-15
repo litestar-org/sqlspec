@@ -1,0 +1,257 @@
+name: Full CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_niche_containers:
+        description: "Include secondary containers (Oracle ADB, Oracle 18c, AlloyDB Omni, MariaDB)"
+        required: false
+        default: true
+        type: boolean
+      run_builds:
+        description: "Run the full 3-OS PGO+LTO wheel build check"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-unit:
+    name: "full-ci-unit (${{ matrix.python-version }})"
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.python-version == '3.15' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: uv python install "$PYTHON_VERSION"
+
+      - name: Cache uv-managed virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .venv
+          key: venv-test-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            venv-test-${{ runner.os }}-py${{ matrix.python-version }}-
+
+      - name: Install dependencies
+        id: install-deps
+        continue-on-error: ${{ matrix.python-version == '3.15' }}
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          if [ "$PYTHON_VERSION" = "3.15" ]; then
+            uv sync --all-extras --no-default-groups --group test --group extras || uv sync --all-extras --no-extra mssql-python --no-default-groups --group test --group extras
+          else
+            uv sync --all-extras --no-default-groups --group test --group extras
+          fi
+
+      - name: Run unit tests
+        if: steps.install-deps.outcome == 'success'
+        continue-on-error: ${{ matrix.python-version == '3.15' }}
+        run: uv run pytest tests/unit -n auto --dist=loadgroup
+
+      - name: Run embedded integration tests
+        if: steps.install-deps.outcome == 'success'
+        continue-on-error: ${{ matrix.python-version == '3.15' }}
+        run: >-
+          uv run pytest
+          tests/integration/adapters/sqlite
+          tests/integration/adapters/duckdb
+          tests/integration/cli
+          tests/integration/builder
+          tests/integration/migrations
+          tests/integration/adapters/test_collection_groups.py
+          tests/integration/extensions/test_adbc_reconcile.py
+          --ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py
+          --only-backends=sqlite,duckdb
+          -n auto --dist=loadgroup
+
+  test-integration:
+    name: "full-ci-integration (${{ matrix.python-version }}, ${{ matrix.shard }})"
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.python-version == '3.15' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        shard:
+          - postgres-cockroach
+          - mysql-mariadb
+          - oracle
+          - mssql-db2
+          - cloud-adbc-storage
+        include:
+          - shard: postgres-cockroach
+            install_odbc: false
+            images: "postgres:18 pgvector/pgvector:pg18 paradedb/paradedb:latest-pg18 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest"
+            niche_images: "gcr.io/alloydb-omni/alloydbomni:18"
+            pytest_targets: "tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py"
+            extra_pytest_flags: "--only-backends=postgres,cockroach"
+          - shard: mysql-mariadb
+            install_odbc: false
+            images: "mysql:8.4"
+            niche_images: "mariadb:11.8"
+            pytest_targets: "tests/integration/adapters/mysql"
+            extra_pytest_flags: "--only-backends=mysql"
+          - shard: oracle
+            install_odbc: false
+            images: "gvenzl/oracle-free:23-slim-faststart"
+            niche_images: "gvenzl/oracle-xe:18-slim-faststart container-registry.oracle.com/database/adb-free:latest-26ai"
+            pytest_targets: "tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py"
+            extra_pytest_flags: "--only-backends=oracle"
+          - shard: mssql-db2
+            install_odbc: true
+            images: "mcr.microsoft.com/mssql/server:2022-latest icr.io/db2_community/db2:11.5.9.0"
+            niche_images: ""
+            pytest_targets: "tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py"
+            extra_pytest_flags: "--only-backends=mssql,db2"
+          - shard: cloud-adbc-storage
+            install_odbc: false
+            images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.12.0 floci/floci:2.4.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2"
+            niche_images: ""
+            pytest_targets: "tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py"
+            extra_pytest_flags: "--run-bigquery-tests --run-spanner-tests --only-backends=bigquery,spanner,gizmosql,snowflake"
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: uv python install "$PYTHON_VERSION"
+
+      - name: Cache uv-managed virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .venv
+          key: venv-test-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            venv-test-${{ runner.os }}-py${{ matrix.python-version }}-
+
+      - name: Install dependencies
+        id: install-deps
+        continue-on-error: ${{ matrix.python-version == '3.15' }}
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          if [ "$PYTHON_VERSION" = "3.15" ]; then
+            uv sync --all-extras --no-default-groups --group test --group extras || uv sync --all-extras --no-extra mssql-python --no-default-groups --group test --group extras
+          else
+            uv sync --all-extras --no-default-groups --group test --group extras
+          fi
+
+      - name: Install SQL Server ODBC driver
+        if: steps.install-deps.outcome == 'success' && matrix.install_odbc
+        run: |
+          set -eu
+          key_url="https://packages.microsoft.com/keys/microsoft.asc"
+          key_file="microsoft.asc"
+          keyring_file="microsoft-prod.gpg"
+          trap 'rm -f microsoft.asc microsoft-prod.gpg' EXIT
+
+          for attempt in 1 2 3 4 5; do
+            rm -f "${key_file}"
+            if curl --fail --location --show-error --silent --output "${key_file}" "${key_url}" && gpg --show-keys "${key_file}" >/dev/null 2>&1; then
+              break
+            fi
+            if [ "${attempt}" -eq 5 ]; then
+              echo "Failed to download a valid Microsoft signing key" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          gpg --dearmor --yes --output "${keyring_file}" "${key_file}"
+          sudo install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d
+          sudo install -m 0644 "${keyring_file}" /usr/share/keyrings/microsoft-prod.gpg
+          echo "deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" | sudo tee /etc/apt/sources.list.d/microsoft-prod.list >/dev/null
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
+
+      - name: Pre-pull docker images
+        if: steps.install-deps.outcome == 'success'
+        env:
+          SHARD_IMAGES: ${{ matrix.images }}
+          NICHE_IMAGES: ${{ matrix.niche_images }}
+          RUN_NICHE: ${{ inputs.run_niche_containers }}
+        run: |
+          set -eu
+          all_images="$SHARD_IMAGES"
+          if [ "$RUN_NICHE" = "true" ] && [ -n "$NICHE_IMAGES" ]; then
+            all_images="$all_images $NICHE_IMAGES"
+          fi
+          read -r -a images <<< "$all_images"
+          printf '%s\n' "${images[@]}" | xargs -P 4 -I{} bash -c '
+            for attempt in 1 2 3; do
+              if docker pull "$1"; then
+                exit 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((attempt * 2))"
+              fi
+            done
+            exit 1
+          ' _ {}
+
+      - name: Test
+        if: steps.install-deps.outcome == 'success'
+        continue-on-error: ${{ matrix.python-version == '3.15' }}
+        env:
+          PYTHONFAULTHANDLER: "1"
+          PYTEST_ADDOPTS: "--max-worker-restart=0"
+          PYTEST_TARGETS: ${{ matrix.pytest_targets }}
+          EXTRA_PYTEST_FLAGS: ${{ matrix.extra_pytest_flags }}
+          RUN_NICHE: ${{ inputs.run_niche_containers }}
+        run: |
+          set -euo pipefail
+          read -r -a targets <<< "$PYTEST_TARGETS"
+          extra_flags=()
+          if [ -n "$EXTRA_PYTEST_FLAGS" ]; then
+            read -r -a extra_flags <<< "$EXTRA_PYTEST_FLAGS"
+          fi
+          if [ "$RUN_NICHE" = "true" ]; then
+            extra_flags+=(--run-niche-containers)
+          fi
+          uv run pytest "${targets[@]}" "${extra_flags[@]}" -n 2 --dist=loadgroup
+
+  test-build:
+    name: "full-ci-build (3-OS PGO+LTO)"
+    if: inputs.run_builds
+    uses: $/.github/workflows/test-build.yml
+    with:
+      test_matrix: full
+      python_version: "3.14"

@@ -22,12 +22,18 @@ _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
 _SHA_PIN_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 _WHEEL_WORKFLOW_JOBS: tuple[tuple[str, str], ...] = (
+    ("publish.yml", "build-wheels-canary"),
     ("publish.yml", "build-wheels-mypyc"),
+    ("publish.yml", "build-wheels-mypyc-macos"),
+    ("test-build.yml", "build-wheels-canary"),
     ("test-build.yml", "build-wheels-mypyc"),
     ("pgo-validate.yml", "validate-pgo"),
 )
 
-_TEST_WHEELS_WORKFLOWS: tuple[str, ...] = ("publish.yml", "test-build.yml")
+_FOLDED_WHEEL_TEST_WORKFLOWS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("publish.yml", ("build-wheels-canary", "build-wheels-mypyc", "build-wheels-mypyc-macos")),
+    ("test-build.yml", ("build-wheels-canary", "build-wheels-mypyc")),
+)
 
 
 @pytest.mark.parametrize(("workflow_name", "job_id"), _WHEEL_WORKFLOW_JOBS)
@@ -185,25 +191,33 @@ def test_pgo_validate_three_os_matrix_and_windows_guards() -> None:
     assert "ls -la wheelhouse/" in str(list_step["run"])
 
 
-@pytest.mark.parametrize("workflow_name", _TEST_WHEELS_WORKFLOWS)
-def test_wheel_install_steps_isolate_runtime_mypyc(workflow_name: str) -> None:
-    """test-wheels installs runtime-mypyc.txt only for MyPyC wheels and never for pure-Python standard wheels."""
+@pytest.mark.parametrize(("workflow_name", "mypyc_job_ids"), _FOLDED_WHEEL_TEST_WORKFLOWS)
+def test_wheel_install_steps_isolate_runtime_mypyc(workflow_name: str, mypyc_job_ids: tuple[str, ...]) -> None:
+    """Folded wheel verification installs runtime-mypyc.txt only for MyPyC wheels, never pure-Python wheels."""
     workflow = _load_workflow(workflow_name)
-    job = workflow["jobs"]["test-wheels"]
+    assert "test-wheels" not in workflow["jobs"]
 
-    export_step = _get_step(job, "Export hashed requirements from uv.lock")
-    assert "--profile runtime-mypyc" in str(export_step["run"])
+    standard_job = workflow["jobs"]["build-wheels-standard"]
+    standard_export = _get_step(standard_job, "Export hashed requirements from uv.lock")
+    assert "--profile runtime" in str(standard_export["run"])
+    assert "runtime-mypyc" not in str(standard_export["run"])
 
-    standard_step = _get_step(job, "Test standard wheel installation")
+    standard_step = _get_step(standard_job, "Test standard wheel installation")
     standard_run = str(standard_step["run"])
     assert ".build-requirements/runtime.txt" in standard_run
     assert "runtime-mypyc.txt" not in standard_run
     assert "librt" not in standard_run
 
-    mypyc_step = _get_step(job, "Test mypyc wheel installation")
-    mypyc_run = str(mypyc_step["run"])
-    assert ".build-requirements/runtime.txt" in mypyc_run
-    assert ".build-requirements/runtime-mypyc.txt" in mypyc_run
+    for job_id in mypyc_job_ids:
+        mypyc_job = workflow["jobs"][job_id]
+        export_step = _get_step(mypyc_job, "Export hashed requirements from uv.lock")
+        export_run = str(export_step["run"])
+        assert "--all" in export_run or "--profile runtime-mypyc" in export_run
+
+        mypyc_step = _get_step(mypyc_job, "Test mypyc wheel installation")
+        mypyc_run = str(mypyc_step["run"])
+        assert ".build-requirements/runtime.txt" in mypyc_run
+        assert ".build-requirements/runtime-mypyc.txt" in mypyc_run
 
 
 @pytest.mark.parametrize(("workflow_name", "_job_id"), _WHEEL_WORKFLOW_JOBS)

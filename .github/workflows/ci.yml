@@ -5,6 +5,13 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      full_ci:
+        description: "Run the full multi-Python integration matrix and niche containers"
+        required: false
+        default: false
+        type: boolean
 
 # Cancel in-flight runs of this workflow on the same ref when a newer
 # commit lands. Saves runner minutes during a churn of PR pushes. Not
@@ -22,6 +29,13 @@ jobs:
     outputs:
       ci_required: ${{ steps.scope.outputs.ci_required }}
       docs_required: ${{ steps.scope.outputs.docs_required }}
+      full_ci: ${{ steps.scope.outputs.full_ci }}
+      run_mypyc_check: ${{ steps.scope.outputs.run_mypyc_check }}
+      run_sqlglot_c: ${{ steps.scope.outputs.run_sqlglot_c }}
+      run_niche_containers: ${{ steps.scope.outputs.run_niche_containers }}
+      run_integration: ${{ steps.scope.outputs.run_integration }}
+      integration_matrix: ${{ steps.scope.outputs.integration_matrix }}
+      integration_pythons: ${{ steps.scope.outputs.integration_pythons }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,27 +50,65 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HAS_FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          DISPATCH_FULL_CI: ${{ github.event.inputs.full_ci }}
         shell: bash
         run: |
           set -euo pipefail
 
+          enable_all_shards() {
+            run_postgres=true
+            run_mysql=true
+            run_oracle=true
+            run_mssql_db2=true
+            run_cloud=true
+          }
+
           ci_required=true
           docs_required=true
-          base_sha=""
+          full_ci=false
+          run_mypyc_check=true
+          run_sqlglot_c=true
+          run_niche_containers=false
+          enable_all_shards
 
+          if { [ "$EVENT_NAME" = "pull_request" ] && [ "$HAS_FULL_CI_LABEL" = "true" ]; } || \
+             { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_FULL_CI" = "true" ]; }; then
+            full_ci=true
+            run_niche_containers=true
+          fi
+
+          base_sha=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             base_sha="$PR_BASE_SHA"
           elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [[ ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
             base_sha="$PUSH_BEFORE_SHA"
           fi
 
-          if [ -n "$base_sha" ] && git cat-file -e "$base_sha^{commit}" && git cat-file -e "$HEAD_SHA^{commit}"; then
+          if [ "$full_ci" = "false" ] && [ -n "$base_sha" ] && \
+             git cat-file -e "$base_sha^{commit}" && git cat-file -e "$HEAD_SHA^{commit}"; then
             changed_files="$(git diff --name-only "$base_sha" "$HEAD_SHA")"
             if [ -n "$changed_files" ]; then
               ci_required=false
               docs_required=false
+              run_mypyc_check=false
+              run_sqlglot_c=false
+              run_niche_containers=false
+              run_postgres=false
+              run_mysql=false
+              run_oracle=false
+              run_mssql_db2=false
+              run_cloud=false
+
               while IFS= read -r path; do
                 [ -z "$path" ] && continue
+
+                case "$path" in
+                  *adb_wallet*|*wallet*|*alloydb*|*mariadb*|*test_json_storage_modes.py*)
+                    run_niche_containers=true
+                    ;;
+                esac
+
                 case "$path" in
                   docs/examples|docs/examples/*)
                     ci_required=true
@@ -65,9 +117,117 @@ jobs:
                   docs/*|zensical.toml|CONTRIBUTING.md|tools/docs/*|.github/workflows/docs.yml)
                     docs_required=true
                     ;;
-                  sqlspec/*|pyproject.toml|uv.lock|Makefile|.github/workflows/ci.yml)
+                  pyproject.toml|uv.lock|Makefile|.github/workflows/ci.yml)
                     ci_required=true
                     docs_required=true
+                    run_mypyc_check=true
+                    run_sqlglot_c=true
+                    enable_all_shards
+                    ;;
+                  tools/hatch_build.py|tools/scripts/pgo_training.py|tools/scripts/mypyc_smoke.py|tools/scripts/export_hashed_requirements.py)
+                    ci_required=true
+                    run_mypyc_check=true
+                    ;;
+                  sqlspec/*)
+                    ci_required=true
+                    docs_required=true
+                    case "$path" in
+                      *.py)
+                        run_mypyc_check=true
+                        ;;
+                    esac
+                    case "$path" in
+                      sqlspec/adapters/asyncpg/*|sqlspec/adapters/psycopg/*|sqlspec/adapters/psqlpy/*|sqlspec/adapters/pg8000/*|sqlspec/adapters/cockroach_asyncpg/*|sqlspec/adapters/cockroach_psycopg/*|sqlspec/observability/*)
+                        run_postgres=true
+                        ;;
+                      sqlspec/adapters/aiomysql/*|sqlspec/adapters/asyncmy/*|sqlspec/adapters/mysqlconnector/*|sqlspec/adapters/pymysql/*)
+                        run_mysql=true
+                        ;;
+                      sqlspec/adapters/oracledb/*)
+                        run_oracle=true
+                        ;;
+                      sqlspec/adapters/mssql_python/*|sqlspec/adapters/pymssql/*|sqlspec/adapters/arrow_odbc/*|sqlspec/adapters/db2/*|sqlspec/adapters/pydrda/*)
+                        run_mssql_db2=true
+                        ;;
+                      sqlspec/adapters/bigquery/*|sqlspec/adapters/spanner/*|sqlspec/adapters/snowflake/*)
+                        run_cloud=true
+                        ;;
+                      sqlspec/adapters/duckdb/*)
+                        run_cloud=true
+                        ;;
+                      sqlspec/storage/*)
+                        run_cloud=true
+                        run_postgres=true
+                        ;;
+                      sqlspec/adapters/sqlite/*|sqlspec/adapters/aiosqlite/*|sqlspec/cli.py)
+                        ;;
+                      sqlspec/adapters/databricks/*|sqlspec/adapters/sqlanywhere/*|sqlspec/adapters/sybase/*|sqlspec/adapters/teradata/*)
+                        ;;
+                      sqlspec/dialects/*|sqlspec/builder/*|sqlspec/core/*)
+                        run_sqlglot_c=true
+                        enable_all_shards
+                        ;;
+                      *)
+                        enable_all_shards
+                        ;;
+                    esac
+                    ;;
+                  tests/unit/dialects/*|tests/unit/builder/*)
+                    ci_required=true
+                    run_sqlglot_c=true
+                    ;;
+                  tests/unit/*)
+                    ci_required=true
+                    ;;
+                  tests/integration/adapters/_shared/*|tests/integration/fixtures/*|tests/integration/conftest.py|tests/integration/adapters/conftest.py|tests/conftest.py)
+                    ci_required=true
+                    enable_all_shards
+                    ;;
+                  tests/integration/adapters/postgres/*|tests/integration/adapters/cockroach/*|tests/integration/observability/*|tests/integration/migrations/*_postgres.py)
+                    ci_required=true
+                    run_postgres=true
+                    ;;
+                  tests/integration/adapters/mysql/*)
+                    ci_required=true
+                    run_mysql=true
+                    ;;
+                  tests/integration/adapters/oracle/*)
+                    ci_required=true
+                    run_oracle=true
+                    ;;
+                  tests/integration/adapters/mssql/*|tests/integration/adapters/db2/*|tests/integration/adapters/pydrda/*)
+                    ci_required=true
+                    run_mssql_db2=true
+                    ;;
+                  tests/integration/adapters/bigquery/*|tests/integration/adapters/spanner/*|tests/integration/adapters/gizmosql/*|tests/integration/adapters/snowflake/*|tests/integration/storage/*|tests/integration/adapters/duckdb/duckdb/test_native_storage.py)
+                    ci_required=true
+                    run_cloud=true
+                    ;;
+                  tests/integration/adapters/sqlite/*|tests/integration/adapters/duckdb/*|tests/integration/cli/*|tests/integration/builder/*|tests/integration/adapters/test_collection_groups.py)
+                    ci_required=true
+                    ;;
+                  tests/integration/migrations/test_lease_lock_backends.py)
+                    ci_required=true
+                    run_postgres=true
+                    run_oracle=true
+                    ;;
+                  tests/integration/migrations/*)
+                    ci_required=true
+                    ;;
+                  tests/integration/extensions/test_adbc_reconcile.py)
+                    ci_required=true
+                    enable_all_shards
+                    ;;
+                  tests/integration/extensions/*)
+                    ci_required=true
+                    run_postgres=true
+                    ;;
+                  tests/integration/adapters/test_tenant_commit_semantics.py)
+                    ci_required=true
+                    run_postgres=true
+                    run_oracle=true
+                    run_mssql_db2=true
+                    run_cloud=true
                     ;;
                   *.md)
                     case "$path" in
@@ -84,9 +244,89 @@ jobs:
             fi
           fi
 
-          echo "ci_required=$ci_required" >> "$GITHUB_OUTPUT"
-          echo "docs_required=$docs_required" >> "$GITHUB_OUTPUT"
-          echo "ci_required=$ci_required docs_required=$docs_required"
+          pg_images="postgres:18 pgvector/pgvector:pg18 paradedb/paradedb:latest-pg18 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest"
+          mysql_images="mysql:8.4"
+          oracle_images="gvenzl/oracle-free:23-slim-faststart"
+          niche_flag=""
+          if [ "$run_niche_containers" = "true" ]; then
+            pg_images="$pg_images gcr.io/alloydb-omni/alloydbomni:18"
+            mysql_images="$mysql_images mariadb:11.8"
+            oracle_images="$oracle_images gvenzl/oracle-xe:18-slim-faststart container-registry.oracle.com/database/adb-free:latest-26ai"
+            niche_flag=" --run-niche-containers"
+          fi
+
+          matrix="$(jq -cn \
+            --argjson run_postgres "$run_postgres" \
+            --argjson run_mysql "$run_mysql" \
+            --argjson run_oracle "$run_oracle" \
+            --argjson run_mssql_db2 "$run_mssql_db2" \
+            --argjson run_cloud "$run_cloud" \
+            --arg pg_images "$pg_images" \
+            --arg mysql_images "$mysql_images" \
+            --arg oracle_images "$oracle_images" \
+            --arg niche_flag "$niche_flag" \
+            '[
+              (if $run_postgres then {
+                shard: "postgres-cockroach",
+                install_odbc: false,
+                images: $pg_images,
+                pytest_targets: "tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py",
+                extra_pytest_flags: ("--only-backends=postgres,cockroach" + $niche_flag)
+              } else empty end),
+              (if $run_mysql then {
+                shard: "mysql-mariadb",
+                install_odbc: false,
+                images: $mysql_images,
+                pytest_targets: "tests/integration/adapters/mysql",
+                extra_pytest_flags: ("--only-backends=mysql" + $niche_flag)
+              } else empty end),
+              (if $run_oracle then {
+                shard: "oracle",
+                install_odbc: false,
+                images: $oracle_images,
+                pytest_targets: "tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py",
+                extra_pytest_flags: ("--only-backends=oracle" + $niche_flag)
+              } else empty end),
+              (if $run_mssql_db2 then {
+                shard: "mssql-db2",
+                install_odbc: true,
+                images: "mcr.microsoft.com/mssql/server:2022-latest icr.io/db2_community/db2:11.5.9.0",
+                pytest_targets: "tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py",
+                extra_pytest_flags: "--only-backends=mssql,db2"
+              } else empty end),
+              (if $run_cloud then {
+                shard: "cloud-adbc-storage",
+                install_odbc: false,
+                images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.12.0 floci/floci:2.4.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2",
+                pytest_targets: "tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py",
+                extra_pytest_flags: "--run-bigquery-tests --run-spanner-tests --only-backends=bigquery,spanner,gizmosql,snowflake"
+              } else empty end)
+            ]')"
+
+          shard_count="$(jq 'length' <<< "$matrix")"
+          run_integration=false
+          if [ "$ci_required" = "true" ] && [ "$shard_count" -gt 0 ]; then
+            run_integration=true
+          fi
+
+          integration_pythons='["3.14"]'
+          if [ "$full_ci" = "true" ]; then
+            integration_pythons='["3.11","3.12","3.13","3.14"]'
+          fi
+
+          {
+            echo "ci_required=$ci_required"
+            echo "docs_required=$docs_required"
+            echo "full_ci=$full_ci"
+            echo "run_mypyc_check=$run_mypyc_check"
+            echo "run_sqlglot_c=$run_sqlglot_c"
+            echo "run_niche_containers=$run_niche_containers"
+            echo "run_integration=$run_integration"
+            echo "integration_matrix=$matrix"
+            echo "integration_pythons=$integration_pythons"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "ci_required=$ci_required docs_required=$docs_required full_ci=$full_ci mypyc=$run_mypyc_check sqlglot_c=$run_sqlglot_c niche=$run_niche_containers shards=$shard_count"
 
   quality:
     needs: [ci-scope]
@@ -116,7 +356,7 @@ jobs:
             venv-quality-${{ runner.os }}-py3.11-
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --all-extras --no-default-groups --group lint --group test --group extras
 
       - name: Load cached Prek dependencies
         id: cached-prek-dependencies
@@ -127,8 +367,7 @@ jobs:
 
       # Each subsequent step uses `if: always()` so a failing earlier step
       # does not stop the others — a single failed run still reports every
-      # tool's output, matching the parallel-jobs behavior of the old
-      # validate/mypy/pyright/slotscheck split.
+      # tool's output.
       - name: Execute Prek
         id: prek
         run: uv run prek run --show-diff-on-failure --color=always --all-files
@@ -154,19 +393,138 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: uv run zizmor --strict-collection .github/workflows
 
-  # test-unit: fast tier — no Docker, runs tests/unit only.
-  # Acts as a gate for test-integration: a broken unit test cancels the
-  # entire matrix (fail-fast: true) AND prevents integration jobs from
-  # ever starting via `needs:` below.
-  test-unit:
+  # Stage 1 canary: Python 3.14 unit tests (with sys.monitoring coverage) plus
+  # containerless integration suites. Blocks the wider unit and Docker fan-out.
+  test-canary:
+    name: "test-canary (3.14)"
     needs: [ci-scope]
     if: needs.ci-scope.outputs.ci_required == 'true'
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.python-version == '3.15' }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Cache uv-managed virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .venv
+          key: venv-test-${{ runner.os }}-py3.14-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            venv-test-${{ runner.os }}-py3.14-
+
+      - name: Install dependencies
+        run: uv sync --all-extras --no-default-groups --group test --group extras
+
+      - name: Run unit tests
+        id: pytest-unit
+        # covdefaults sets fail_under=100 globally; override to 0 here because
+        # Codecov merges the combined unit and integration reports server-side.
+        run: >-
+          uv run pytest tests/unit
+          -n auto --dist=loadgroup
+          --cov=sqlspec --cov-report= --cov-fail-under=0
+
+      - name: Run embedded integration tests
+        id: pytest-embedded
+        run: >-
+          uv run pytest
+          tests/integration/adapters/sqlite
+          tests/integration/adapters/duckdb
+          tests/integration/cli
+          tests/integration/builder
+          tests/integration/migrations
+          tests/integration/adapters/test_collection_groups.py
+          tests/integration/extensions/test_adbc_reconcile.py
+          --ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py
+          --only-backends=sqlite,duckdb
+          -n auto --dist=loadgroup
+          --cov=sqlspec --cov-append --cov-report=xml:coverage-canary.xml --cov-report=term-missing
+          --cov-fail-under=0
+
+      - name: Upload coverage to Codecov
+        if: always() && steps.pytest-embedded.outcome == 'success'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage-canary.xml
+          flags: unit,embedded,py3.14
+          name: test-canary-3.14
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  # Single-pass Linux MyPyC compilation check (no PGO, no LTO) run after quality
+  # whenever compiled Python or build-hook files change. Catches compile errors,
+  # ABI mismatches, and pgo_training.py failures before heavy Docker fan-out.
+  canary-mypyc:
+    name: "canary-mypyc (linux py3.14)"
+    needs: [ci-scope, quality]
+    if: needs.ci-scope.outputs.ci_required == 'true' && needs.ci-scope.outputs.run_mypyc_check == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Export hashed requirements from uv.lock
+        run: python tools/scripts/export_hashed_requirements.py --profile cli --profile runtime --profile runtime-mypyc --profile build --profile pgo --profile test --output-dir .build-requirements
+
+      - name: Cache pip downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py3.14-${{ hashFiles('.build-requirements/*.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py3.14-
+
+      - name: Install cibuildwheel
+        run: python -m pip install --require-hashes -r .build-requirements/cli.txt
+
+      - name: Build and verify single-pass MyPyC wheel
+        run: python -m cibuildwheel --output-dir wheelhouse
+        env:
+          CIBW_BUILD: "cp314-*"
+          CIBW_BUILD_VERBOSITY: 1
+          CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
+          CIBW_ARCHS_LINUX: "x86_64"
+          CIBW_SKIP: "*-musllinux*"
+          CIBW_BEFORE_BUILD: 'pip install --require-hashes -r "{project}/.build-requirements/build.txt"'
+          CIBW_ENVIRONMENT_LINUX: "HATCH_BUILD_HOOKS_ENABLE=1"
+          CIBW_BEFORE_TEST: 'pip install --require-hashes -r "{project}/.build-requirements/runtime.txt" -r "{project}/.build-requirements/runtime-mypyc.txt" -r "{project}/.build-requirements/pgo.txt" -r "{project}/.build-requirements/test.txt"'
+          CIBW_TEST_COMMAND: 'python "{project}/tools/scripts/mypyc_smoke.py" --require-compiled && PYTHONSAFEPATH=1 python "{project}/tools/scripts/pgo_training.py" --strict'
+
+  test-unit-matrix:
+    name: "test-unit (${{ matrix.python-version }})"
+    needs: [ci-scope, quality, test-canary, canary-mypyc]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.ci-scope.outputs.ci_required == 'true' &&
+      needs.quality.result == 'success' &&
+      needs.test-canary.result == 'success' &&
+      (needs.canary-mypyc.result == 'success' || (needs.ci-scope.outputs.run_mypyc_check != 'true' && needs.canary-mypyc.result == 'skipped'))
+    runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.11", "3.12", "3.13"]
     timeout-minutes: 15
     steps:
       - name: Check out repository
@@ -181,58 +539,30 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Set up Python
-        run: uv python install ${{ matrix.python-version }}
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: uv python install "$PYTHON_VERSION"
 
       - name: Cache uv-managed virtualenv
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .venv
-          key: venv-unit-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: venv-test-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
           restore-keys: |
-            venv-unit-${{ runner.os }}-py${{ matrix.python-version }}-
+            venv-test-${{ runner.os }}-py${{ matrix.python-version }}-
 
       - name: Install dependencies
-        id: install-deps
-        continue-on-error: ${{ matrix.python-version == '3.15' }}
-        # tests/unit/ imports every adapter module, so the install set is
-        # the same as integration. Speed comes from skipping Docker
-        # pre-pull and running only tests/unit/, not from a lighter sync.
-        run: |
-          if [ "${{ matrix.python-version }}" = "3.15" ]; then
-            uv sync --all-extras --dev || uv sync --all-extras --no-extra mssql-python --dev
-          else
-            uv sync --all-extras --dev
-          fi
+        run: uv sync --all-extras --no-default-groups --group test --group extras
 
       - name: Test
-        id: pytest
-        if: steps.install-deps.outcome == 'success'
-        continue-on-error: ${{ matrix.python-version == '3.15' }}
-        # covdefaults sets fail_under=100 globally; the per-tier run only
-        # covers a slice of sqlspec, so override to 0 here. The combined
-        # view in Codecov is the source of truth.
-        run: >-
-          uv run pytest tests/unit
-          -n auto --dist=loadgroup
-          --cov=sqlspec --cov-report=xml:coverage-unit.xml --cov-report=term-missing
-          --cov-fail-under=0
-
-      - name: Upload coverage to Codecov
-        if: always() && steps.pytest.outcome == 'success'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: coverage-unit.xml
-          flags: unit,py${{ matrix.python-version }}
-          name: test-unit-${{ matrix.python-version }}
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+        run: uv run pytest tests/unit -m "not repo_meta" -n auto --dist=loadgroup
 
   test-sqlglot-c:
     # The custom dialects extend sqlglot through TRANSFORMS/FACTOR patching and
     # parser method hooks whose constraints only surface under the compiled
     # sqlglotc overlay (sqlglot[c]). Run the dialect-adjacent unit tests with it.
-    needs: [ci-scope]
-    if: needs.ci-scope.outputs.ci_required == 'true'
+    needs: [ci-scope, test-canary]
+    if: needs.ci-scope.outputs.ci_required == 'true' && needs.ci-scope.outputs.run_sqlglot_c == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -248,10 +578,18 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Set up Python
-        run: uv python install 3.13
+        run: uv python install 3.14
+
+      - name: Cache uv-managed virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .venv
+          key: venv-test-${{ runner.os }}-py3.14-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            venv-test-${{ runner.os }}-py3.14-
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --all-extras --no-default-groups --group test --group extras
 
       - name: Test against compiled sqlglot
         run: >-
@@ -260,48 +598,23 @@ jobs:
           -n auto --dist=loadgroup -p no:cacheprovider
 
   test-integration:
-    name: "test-integration (${{ matrix.python-version }}, ${{ matrix.shard }})"
-    needs: [ci-scope, test-unit]
-    if: needs.ci-scope.outputs.ci_required == 'true'
+    name: "test-integration (${{ matrix.python-version }}, ${{ matrix.shard.shard }})"
+    needs: [ci-scope, quality, test-canary, canary-mypyc]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.ci-scope.outputs.run_integration == 'true' &&
+      needs.quality.result == 'success' &&
+      needs.test-canary.result == 'success' &&
+      (needs.canary-mypyc.result == 'success' || (needs.ci-scope.outputs.run_mypyc_check != 'true' && needs.canary-mypyc.result == 'skipped'))
     runs-on: ubuntu-24.04
-    continue-on-error: ${{ matrix.python-version == '3.15' }}
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard:
-          - postgres-cockroach
-          - mysql-mariadb-embedded
-          - oracle
-          - mssql-db2
-          - cloud-adbc-storage
-        include:
-          - shard: postgres-cockroach
-            install_odbc: false
-            images: "postgres:18 pgvector/pgvector:pg18 paradedb/paradedb:latest-pg18 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest gcr.io/alloydb-omni/alloydbomni:18"
-            pytest_targets: "tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability"
-            extra_pytest_flags: ""
-          - shard: mysql-mariadb-embedded
-            install_odbc: false
-            images: "mysql:8.4 rustfs/rustfs:latest rustfs/rc:latest mariadb:11.8"
-            pytest_targets: "tests/integration/adapters/mysql tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/migrations tests/integration/builder tests/integration/adapters/test_collection_groups.py"
-            extra_pytest_flags: ""
-          - shard: oracle
-            install_odbc: false
-            images: "gvenzl/oracle-xe:18-slim-faststart gvenzl/oracle-free:23-slim-faststart container-registry.oracle.com/database/adb-free:latest-26ai"
-            pytest_targets: "tests/integration/adapters/oracle"
-            extra_pytest_flags: ""
-          - shard: mssql-db2
-            install_odbc: true
-            images: "mcr.microsoft.com/mssql/server:2022-latest icr.io/db2_community/db2:11.5.9.0"
-            pytest_targets: "tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda"
-            extra_pytest_flags: ""
-          - shard: cloud-adbc-storage
-            install_odbc: false
-            images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.12.0 floci/floci:2.4.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2"
-            pytest_targets: "tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake"
-            extra_pytest_flags: "--run-bigquery-tests --run-spanner-tests"
-    timeout-minutes: 45
+        python-version: ${{ fromJSON(needs.ci-scope.outputs.integration_pythons) }}
+        shard: ${{ fromJSON(needs.ci-scope.outputs.integration_matrix) }}
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -315,52 +628,23 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Set up Python
-        run: uv python install ${{ matrix.python-version }}
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: uv python install "$PYTHON_VERSION"
 
       - name: Cache uv-managed virtualenv
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .venv
-          key: venv-integration-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: venv-test-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
           restore-keys: |
-            venv-integration-${{ runner.os }}-py${{ matrix.python-version }}-
+            venv-test-${{ runner.os }}-py${{ matrix.python-version }}-
 
       - name: Install dependencies
-        id: install-deps
-        continue-on-error: ${{ matrix.python-version == '3.15' }}
-        run: |
-          if [ "${{ matrix.python-version }}" = "3.15" ]; then
-            uv sync --all-extras --dev || uv sync --all-extras --no-extra mssql-python --dev
-          else
-            uv sync --all-extras --dev
-          fi
-
-      - name: Free runner disk before docker work
-        if: steps.install-deps.outcome == 'success'
-        run: |
-          set -eu
-          df -h /
-          sudo rm -rf \
-            /opt/az \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /opt/microsoft \
-            /usr/lib/jvm \
-            /usr/local/.ghcup \
-            /usr/local/lib/android \
-            /usr/local/lib/node_modules \
-            /usr/local/share/boost \
-            /usr/local/share/chromium \
-            /usr/local/share/powershell \
-            /usr/share/dotnet \
-            /usr/share/miniconda \
-            /usr/share/swift
-          docker system prune -af || true
-          sudo apt-get clean
-          df -h /
+        run: uv sync --all-extras --no-default-groups --group test --group extras
 
       - name: Install SQL Server ODBC driver
-        if: steps.install-deps.outcome == 'success' && matrix.install_odbc
+        if: matrix.shard.install_odbc
         run: |
           set -eu
           key_url="https://packages.microsoft.com/keys/microsoft.asc"
@@ -393,24 +677,9 @@ jobs:
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
 
-      - name: Cache docker images
-        id: docker-image-cache
-        if: steps.install-deps.outcome == 'success'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: /tmp/docker-images
-          key: docker-images-${{ matrix.shard }}-v2-${{ hashFiles('.github/workflows/ci.yml') }}
-
-      - name: Load cached docker images
-        if: steps.install-deps.outcome == 'success' && steps.docker-image-cache.outputs.cache-hit == 'true'
-        run: |
-          docker load -i /tmp/docker-images/sqlspec-test-images.tar
-          rm -f /tmp/docker-images/sqlspec-test-images.tar
-
       - name: Pre-pull docker images
-        if: steps.install-deps.outcome == 'success' && steps.docker-image-cache.outputs.cache-hit != 'true'
         env:
-          SHARD_IMAGES: ${{ matrix.images }}
+          SHARD_IMAGES: ${{ matrix.shard.images }}
         run: |
           set -eu
           read -r -a images <<< "$SHARD_IMAGES"
@@ -425,22 +694,19 @@ jobs:
             done
             exit 1
           ' _ {}
-          mkdir -p /tmp/docker-images
-          docker save "${images[@]}" -o /tmp/docker-images/sqlspec-test-images.tar
 
       - name: Test
         id: pytest
-        if: steps.install-deps.outcome == 'success'
-        continue-on-error: ${{ matrix.python-version == '3.15' }}
         env:
           PYTHONFAULTHANDLER: "1"
           PYTEST_ADDOPTS: "--max-worker-restart=0"
-          SHARD_NAME: ${{ matrix.shard }}
-          PYTEST_TARGETS: ${{ matrix.pytest_targets }}
-          EXTRA_PYTEST_FLAGS: ${{ matrix.extra_pytest_flags }}
-        # At 22min, signal the pytest process group with SIGABRT so faulthandler
-        # dumps thread stacks to stderr, with bounded escalation to SIGTERM and SIGKILL.
-        # Background watchdog is trapped and reaped reliably on any exit.
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          SHARD_NAME: ${{ matrix.shard.shard }}
+          PYTEST_TARGETS: ${{ matrix.shard.pytest_targets }}
+          EXTRA_PYTEST_FLAGS: ${{ matrix.shard.extra_pytest_flags }}
+        # At 25 minutes, signal the pytest process group with SIGABRT so
+        # faulthandler dumps thread stacks to stderr, with bounded escalation
+        # to SIGTERM and SIGKILL. The watchdog is trapped and reaped on exit.
         run: |
           set -m
           pytest_pgid=""
@@ -470,20 +736,19 @@ jobs:
             read -r -a extra_flags <<< "$EXTRA_PYTEST_FLAGS"
           fi
 
-          # covdefaults sets fail_under=100 globally; per-tier coverage
-          # only covers a slice, so override to 0. Codecov merges the
-          # tiers server-side.
-          uv run pytest "${targets[@]}" "${extra_flags[@]}" -n 2 --dist=loadgroup \
-            --cov=sqlspec --cov-report="xml:coverage-integration-${SHARD_NAME}.xml" --cov-report=term-missing \
-            --cov-fail-under=0 &
+          cov_flags=()
+          if [ "$PYTHON_VERSION" = "3.14" ]; then
+            cov_flags=(--cov=sqlspec "--cov-report=xml:coverage-integration-${SHARD_NAME}.xml" --cov-report=term-missing --cov-fail-under=0)
+          fi
+
+          uv run pytest "${targets[@]}" "${extra_flags[@]}" -n 2 --dist=loadgroup "${cov_flags[@]}" &
           pytest_pid=$!
-          # Job control makes the background job leader its process-group leader.
           pytest_pgid=$pytest_pid
 
           (
-            sleep 2100
+            sleep 1500
             if kill -0 -"$pytest_pgid" 2>/dev/null; then
-              echo "::group::Hang detected after 35 minutes - SIGABRT to pytest process group $pytest_pgid"
+              echo "::group::Hang detected after 25 minutes - SIGABRT to pytest process group $pytest_pgid"
               kill -ABRT -"$pytest_pgid" 2>/dev/null || true
               sleep 15
               if kill -0 -"$pytest_pgid" 2>/dev/null; then
@@ -501,12 +766,12 @@ jobs:
           exit $rc
 
       - name: Upload coverage to Codecov
-        if: always() && steps.pytest.outcome == 'success'
+        if: always() && steps.pytest.outcome == 'success' && matrix.python-version == '3.14'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          files: coverage-integration-${{ matrix.shard }}.xml
-          flags: integration,py${{ matrix.python-version }},${{ matrix.shard }}
-          name: test-integration-${{ matrix.python-version }}-${{ matrix.shard }}
+          files: coverage-integration-${{ matrix.shard.shard }}.xml
+          flags: integration,py3.14,${{ matrix.shard.shard }}
+          name: test-integration-3.14-${{ matrix.shard.shard }}
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
 
@@ -557,8 +822,11 @@ jobs:
     needs:
       - ci-scope
       - quality
-      - test-unit
+      - test-canary
+      - canary-mypyc
+      - test-unit-matrix
       - test-integration
+      - test-sqlglot-c
       - build-docs
     if: always()
     runs-on: ubuntu-latest
@@ -568,9 +836,15 @@ jobs:
           SCOPE_RESULT: ${{ needs.ci-scope.result }}
           CI_REQUIRED: ${{ needs.ci-scope.outputs.ci_required }}
           DOCS_REQUIRED: ${{ needs.ci-scope.outputs.docs_required }}
+          RUN_MYPYC_CHECK: ${{ needs.ci-scope.outputs.run_mypyc_check }}
+          RUN_INTEGRATION: ${{ needs.ci-scope.outputs.run_integration }}
+          RUN_SQLGLOT_C: ${{ needs.ci-scope.outputs.run_sqlglot_c }}
           QUALITY_RESULT: ${{ needs.quality.result }}
-          UNIT_RESULT: ${{ needs.test-unit.result }}
+          CANARY_RESULT: ${{ needs.test-canary.result }}
+          CANARY_MYPYC_RESULT: ${{ needs.canary-mypyc.result }}
+          UNIT_MATRIX_RESULT: ${{ needs.test-unit-matrix.result }}
           INTEGRATION_RESULT: ${{ needs.test-integration.result }}
+          SQLGLOT_C_RESULT: ${{ needs.test-sqlglot-c.result }}
           DOCS_RESULT: ${{ needs.build-docs.result }}
           EVENT_NAME: ${{ github.event_name }}
         shell: bash
@@ -599,12 +873,27 @@ jobs:
             exit 1
           fi
 
-          for check in QUALITY_RESULT UNIT_RESULT INTEGRATION_RESULT; do
+          for check in QUALITY_RESULT CANARY_RESULT UNIT_MATRIX_RESULT; do
             result="${!check}"
             if [ "$result" != "success" ]; then
               echo "::error::$check was $result"
               failed=1
             fi
           done
+
+          if [ "$RUN_MYPYC_CHECK" = "true" ] && [ "$CANARY_MYPYC_RESULT" != "success" ]; then
+            echo "::error::CANARY_MYPYC_RESULT was $CANARY_MYPYC_RESULT"
+            failed=1
+          fi
+
+          if [ "$RUN_INTEGRATION" = "true" ] && [ "$INTEGRATION_RESULT" != "success" ]; then
+            echo "::error::INTEGRATION_RESULT was $INTEGRATION_RESULT"
+            failed=1
+          fi
+
+          if [ "$RUN_SQLGLOT_C" = "true" ] && [ "$SQLGLOT_C_RESULT" != "success" ]; then
+            echo "::error::SQLGLOT_C_RESULT was $SQLGLOT_C_RESULT"
+            failed=1
+          fi
 
           exit "$failed"

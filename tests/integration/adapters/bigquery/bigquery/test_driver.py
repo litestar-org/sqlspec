@@ -1,7 +1,6 @@
 """Integration tests for BigQuery driver implementation."""
 
 import operator
-import os
 
 import pytest
 from pytest_databases.docker.bigquery import BigQueryService
@@ -10,15 +9,7 @@ from sqlspec import SQLResult, StatementStack, sql
 from sqlspec.adapters.bigquery import BigQueryDriver
 from sqlspec.exceptions import SQLBuilderError
 
-BIGQUERY_ENABLED = os.environ.get("CI") == "true" or os.environ.get("SQLSPEC_ENABLE_BIGQUERY_TESTS") == "1"
-
-pytestmark = [
-    pytest.mark.xdist_group("bigquery"),
-    pytest.mark.skipif(
-        not BIGQUERY_ENABLED,
-        reason="BigQuery emulator is optional locally; set SQLSPEC_ENABLE_BIGQUERY_TESTS=1 to enable",
-    ),
-]
+pytestmark = [pytest.mark.bigquery, pytest.mark.xdist_group("bigquery")]
 
 
 @pytest.fixture(scope="session")

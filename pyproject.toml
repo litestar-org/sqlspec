@@ -512,9 +512,13 @@ filterwarnings = [
 ]
 markers = [
   "xdist_group: pin tests sharing state to the same xdist worker (registered to silence PytestUnknownMarkWarning when xdist isn't actively loaded)",
+  "repo_meta: marks static repository metadata, AST, and import-isolation checks run once on the canary Python",
+  "niche_container: marks integration tests that require slow or secondary database containers",
   "integration: marks tests that require an external database",
   "postgres: marks tests specific to PostgreSQL",
+  "cockroach: marks tests specific to CockroachDB",
   "duckdb: marks tests specific to DuckDB",
+  "gizmosql: marks tests specific to GizmoSQL",
   "sqlite: marks tests specific to SQLite",
   "bigquery: marks tests specific to Google BigQuery",
   "mysql: marks tests specific to MySQL",

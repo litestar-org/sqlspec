@@ -152,7 +152,7 @@ def _drop_tables_best_effort(config: AdbcConfig, backend: str, tables: tuple[str
     [
         pytest.param("postgresql", "litestar", marks=[pytest.mark.postgres, pytest.mark.xdist_group("postgres")]),
         pytest.param("duckdb", "litestar", marks=[pytest.mark.duckdb, pytest.mark.xdist_group("duckdb")]),
-        pytest.param("gizmosql", "litestar", marks=[pytest.mark.xdist_group("gizmosql")]),
+        pytest.param("gizmosql", "litestar", marks=[pytest.mark.gizmosql, pytest.mark.xdist_group("gizmosql")]),
         pytest.param("db2", "adk", marks=[pytest.mark.db2, pytest.mark.xdist_group("db2")]),
         pytest.param("oracle", "adk", marks=[pytest.mark.oracle, pytest.mark.xdist_group("oracle")]),
         pytest.param("snowflake", "none", marks=[pytest.mark.snowflake, pytest.mark.xdist_group("snowflake")]),

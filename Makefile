@@ -18,11 +18,13 @@ endif
 MYPY_WORKERS ?= 2
 UNIT_WORKERS ?= 4
 INTEGRATION_WORKERS ?= 2
-SHARD_POSTGRES_COCKROACH := tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability
-SHARD_MYSQL_MARIADB_EMBEDDED := tests/integration/adapters/mysql tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/migrations tests/integration/builder tests/integration/adapters/test_collection_groups.py
-SHARD_ORACLE := tests/integration/adapters/oracle
-SHARD_MSSQL_DB2 := tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda
-SHARD_CLOUD_ADBC_STORAGE := tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake
+SHARD_EMBEDDED := tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/builder tests/integration/migrations tests/integration/adapters/test_collection_groups.py tests/integration/extensions/test_adbc_reconcile.py
+SHARD_POSTGRES_COCKROACH := tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py
+SHARD_MYSQL_MARIADB := tests/integration/adapters/mysql
+SHARD_MYSQL_MARIADB_EMBEDDED := $(SHARD_MYSQL_MARIADB) $(SHARD_EMBEDDED)
+SHARD_ORACLE := tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py
+SHARD_MSSQL_DB2 := tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py
+SHARD_CLOUD_ADBC_STORAGE := tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py
 
 # -----------------------------------------------------------------------------
 # Display Formatting and Colors
@@ -193,37 +195,46 @@ test-unit:                                          ## Run unit tests
 	@echo "${OK} Unit tests complete ✨"
 
 .PHONY: test-integration
-test-integration: test-integration-postgres-cockroach test-integration-mysql-mariadb-embedded test-integration-oracle test-integration-mssql-db2 test-integration-cloud-adbc-storage ## Run integration tests shard by shard
+test-integration: test-integration-embedded test-integration-postgres-cockroach test-integration-mysql-mariadb test-integration-oracle test-integration-mssql-db2 test-integration-cloud-adbc-storage ## Run integration tests shard by shard
 	@echo "${OK} Integration tests complete ✨"
+
+.PHONY: test-integration-embedded
+test-integration-embedded:                          ## Run containerless embedded integration shard
+	@echo "${INFO} Running embedded integration shard... 🧪"
+	@uv run pytest -n $(UNIT_WORKERS) --dist=loadgroup --ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py --only-backends=sqlite,duckdb $(SHARD_EMBEDDED)
+	@echo "${OK} embedded integration shard complete ✨"
 
 .PHONY: test-integration-postgres-cockroach
 test-integration-postgres-cockroach:                ## Run Postgres and CockroachDB integration shard
 	@echo "${INFO} Running postgres-cockroach integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup $(SHARD_POSTGRES_COCKROACH)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=postgres,cockroach $(SHARD_POSTGRES_COCKROACH)
 	@echo "${OK} postgres-cockroach integration shard complete ✨"
 
+.PHONY: test-integration-mysql-mariadb
+test-integration-mysql-mariadb:                     ## Run MySQL and MariaDB integration shard
+	@echo "${INFO} Running mysql-mariadb integration shard... 🧪"
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=mysql $(SHARD_MYSQL_MARIADB)
+	@echo "${OK} mysql-mariadb integration shard complete ✨"
+
 .PHONY: test-integration-mysql-mariadb-embedded
-test-integration-mysql-mariadb-embedded:            ## Run MySQL, MariaDB, and embedded integration shard
-	@echo "${INFO} Running mysql-mariadb-embedded integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup $(SHARD_MYSQL_MARIADB_EMBEDDED)
-	@echo "${OK} mysql-mariadb-embedded integration shard complete ✨"
+test-integration-mysql-mariadb-embedded: test-integration-mysql-mariadb test-integration-embedded ## Run MySQL, MariaDB, and embedded integration shards
 
 .PHONY: test-integration-oracle
 test-integration-oracle:                            ## Run Oracle integration shard
 	@echo "${INFO} Running oracle integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup $(SHARD_ORACLE)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=oracle $(SHARD_ORACLE)
 	@echo "${OK} oracle integration shard complete ✨"
 
 .PHONY: test-integration-mssql-db2
 test-integration-mssql-db2:                         ## Run SQL Server and Db2 integration shard
 	@echo "${INFO} Running mssql-db2 integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup $(SHARD_MSSQL_DB2)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=mssql,db2 $(SHARD_MSSQL_DB2)
 	@echo "${OK} mssql-db2 integration shard complete ✨"
 
 .PHONY: test-integration-cloud-adbc-storage
 test-integration-cloud-adbc-storage:                ## Run BigQuery, Spanner, GizmoSQL, Snowflake, and storage shard
 	@echo "${INFO} Running cloud-adbc-storage integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-bigquery-tests --run-spanner-tests $(SHARD_CLOUD_ADBC_STORAGE)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-bigquery-tests --run-spanner-tests --only-backends=bigquery,spanner,gizmosql,snowflake $(SHARD_CLOUD_ADBC_STORAGE)
 	@echo "${OK} cloud-adbc-storage integration shard complete ✨"
 
 .PHONY: test-all
@@ -236,16 +247,18 @@ coverage:                                           ## Run tests with coverage r
 	@uv run coverage erase
 	@uv run pytest --cov --cov-report= --cov-fail-under=0 -n $(UNIT_WORKERS) --dist=loadgroup --quiet \
 		tests/unit
+	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(UNIT_WORKERS) --dist=loadgroup --quiet \
+		--ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py --only-backends=sqlite,duckdb $(SHARD_EMBEDDED)
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
-		$(SHARD_POSTGRES_COCKROACH)
+		--only-backends=postgres,cockroach $(SHARD_POSTGRES_COCKROACH)
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
-		$(SHARD_MYSQL_MARIADB_EMBEDDED)
+		--only-backends=mysql $(SHARD_MYSQL_MARIADB)
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
-		$(SHARD_ORACLE)
+		--only-backends=oracle $(SHARD_ORACLE)
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
-		$(SHARD_MSSQL_DB2)
+		--only-backends=mssql,db2 $(SHARD_MSSQL_DB2)
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-bigquery-tests --run-spanner-tests --quiet \
-		$(SHARD_CLOUD_ADBC_STORAGE)
+		--only-backends=bigquery,spanner,gizmosql,snowflake $(SHARD_CLOUD_ADBC_STORAGE)
 	@uv run coverage report --fail-under=0
 	@uv run coverage html --fail-under=0 >/dev/null 2>&1
 	@uv run coverage xml --fail-under=0 >/dev/null 2>&1

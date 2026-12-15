@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 pytestmark = [
     pytest.mark.oracle,
     pytest.mark.integration,
+    pytest.mark.niche_container,
     pytest.mark.xdist_group("oracle_adb"),
     pytest.mark.timeout(600),
 ]

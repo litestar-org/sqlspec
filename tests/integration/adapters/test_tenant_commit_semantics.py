@@ -122,11 +122,11 @@ def _snowflake_live(service: Any, tenant: bool) -> Any:
 
 
 _DB2_SETUP = ("CREATE OR REPLACE VARIABLE APP.CURRENT_TENANT_ID VARCHAR(256) DEFAULT NULL",)
-_DB2 = pytest.mark.xdist_group("db2")
-_POSTGRES = pytest.mark.xdist_group("postgres")
-_COCKROACH = pytest.mark.xdist_group("cockroachdb")
-_ORACLE = pytest.mark.xdist_group("oracle")
-_MSSQL = pytest.mark.xdist_group("mssql")
+_DB2 = (pytest.mark.db2, pytest.mark.xdist_group("db2"))
+_POSTGRES = (pytest.mark.postgres, pytest.mark.xdist_group("postgres"))
+_COCKROACH = (pytest.mark.cockroach, pytest.mark.xdist_group("cockroachdb"))
+_ORACLE = (pytest.mark.oracle, pytest.mark.xdist_group("oracle"))
+_MSSQL = (pytest.mark.mssql, pytest.mark.xdist_group("mssql"))
 _SNOWFLAKE_LIVE = (pytest.mark.snowflake, pytest.mark.xdist_group("snowflake"))
 
 CASES = [

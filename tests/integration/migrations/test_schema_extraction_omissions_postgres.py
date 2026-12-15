@@ -9,7 +9,7 @@ from pytest_databases.docker.postgres import PostgresService
 from sqlspec.adapters.psycopg import PsycopgSyncConfig
 from sqlspec.migrations.commands import SyncMigrationCommands
 
-pytestmark = pytest.mark.xdist_group("postgres")
+pytestmark = [pytest.mark.postgres, pytest.mark.xdist_group("postgres")]
 
 
 def test_pg_extraction_warns_for_function_trigger_domain_grant(
