@@ -251,32 +251,52 @@ def _sample_serializer(value: object) -> str:
     return repr(value)
 
 
-def _build_wrapper_pair(wrapper_kind: str) -> tuple[object, object]:
+def _alternate_serializer(value: object) -> str:
+    return str(value)
+
+
+def _build_wrapper_samples(wrapper_kind: str) -> tuple[object, object, object]:
     if wrapper_kind == "tuple_adapter":
-        return _TupleAdapter(_sample_serializer, True), _TupleAdapter(_sample_serializer, True)
+        return (
+            _TupleAdapter(_sample_serializer, True),
+            _TupleAdapter(_sample_serializer, True),
+            _TupleAdapter(_sample_serializer, False),
+        )
     if wrapper_kind == "null_pruning":
-        return build_null_pruning_transform(dialect="postgres"), build_null_pruning_transform(dialect="postgres")
+        first = build_null_pruning_transform(dialect="postgres")
+        return first, copy.deepcopy(first), build_null_pruning_transform(dialect="sqlite")
     if wrapper_kind == "literal_inlining":
         return (
             build_literal_inlining_transform(json_serializer=_sample_serializer),
             build_literal_inlining_transform(json_serializer=_sample_serializer),
+            build_literal_inlining_transform(json_serializer=_alternate_serializer),
         )
     if wrapper_kind == "json_list":
         return (
             build_json_list_converter(_sample_serializer, preserve_arrays=True),
             build_json_list_converter(_sample_serializer, preserve_arrays=True),
+            build_json_list_converter(_sample_serializer, preserve_arrays=False),
         )
     if wrapper_kind == "json_tuple":
         return (
             build_json_tuple_converter(_sample_serializer, preserve_arrays=False),
             build_json_tuple_converter(_sample_serializer, preserve_arrays=False),
+            build_json_tuple_converter(_sample_serializer, preserve_arrays=True),
         )
     if wrapper_kind == "decimal_normalizer":
-        return build_nested_decimal_normalizer(mode="string"), build_nested_decimal_normalizer(mode="string")
+        return (
+            build_nested_decimal_normalizer(mode="string"),
+            build_nested_decimal_normalizer(mode="string"),
+            build_nested_decimal_normalizer(mode="float"),
+        )
     pytest.importorskip("snowflake.connector")
     from sqlspec.adapters.snowflake.core import _SnowflakeTupleConverter
 
-    return _SnowflakeTupleConverter(_sample_serializer), _SnowflakeTupleConverter(_sample_serializer)
+    return (
+        _SnowflakeTupleConverter(_sample_serializer),
+        _SnowflakeTupleConverter(_sample_serializer),
+        _SnowflakeTupleConverter(_alternate_serializer),
+    )
 
 
 @pytest.mark.parametrize(
@@ -293,10 +313,13 @@ def _build_wrapper_pair(wrapper_kind: str) -> tuple[object, object]:
 )
 def test_callable_wrappers_support_value_equality_hashing_and_pickle(wrapper_kind: str) -> None:
     """All 7 parameter callable wrappers implement value equality, hashing, and pickle/deepcopy."""
-    first, second = _build_wrapper_pair(wrapper_kind)
+    first, second, different = _build_wrapper_samples(wrapper_kind)
 
+    assert first is not second
     assert first == second
     assert hash(first) == hash(second)
+    assert first != different
+    assert first != object()
     assert copy.deepcopy(first) == first
     assert pickle.loads(pickle.dumps(first)) == first
 
@@ -304,7 +327,8 @@ def test_callable_wrappers_support_value_equality_hashing_and_pickle(wrapper_kin
 def test_parameter_style_config_equality_and_ast_transformer_bypass() -> None:
     """Equivalent ParameterStyleConfigs share one pipeline while ast_transformer bypasses L1 QueryCache."""
     ast_a = build_null_pruning_transform(dialect="postgres")
-    ast_b = build_null_pruning_transform(dialect="postgres")
+    ast_b = copy.deepcopy(ast_a)
+    assert ast_a is not ast_b
     param_a = ParameterStyleConfig(ParameterStyle.NUMERIC, ast_transformer=ast_a).with_json_serializers(
         _sample_serializer
     )
@@ -429,6 +453,7 @@ def test_all_adapters_share_pipeline_for_repeated_config_creation(
 )
 def test_adbc_all_dialects_share_pipeline_across_configs(adbc_dialect: str) -> None:
     """Every ADBC dialect produces repeatable hashes and shares one _StatementPipeline."""
+    pytest.importorskip("adbc_driver_manager")
     from sqlspec.adapters.adbc.core import apply_driver_features, get_statement_config
 
     cfg_a, _ = apply_driver_features(get_statement_config(adbc_dialect), {"json_serializer": _sample_serializer})

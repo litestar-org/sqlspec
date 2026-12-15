@@ -1475,7 +1475,9 @@ class SQL:
         mixed = self._resolve_mixed_parameter_inputs()
         params = mixed[1] if mixed is not None else self._named_parameters or self._positional_parameters
         if self._rebind_processor is None:
-            self._rebind_processor = SQL._get_rebind_processor(self._statement_config)
+            self._rebind_processor = get_rebind_processor(
+                self._statement_config.parameter_converter, self._statement_config.parameter_validator
+            )
         processor = self._rebind_processor
         rebound_params = processor.transform_cached_parameters(
             params,
@@ -1831,11 +1833,6 @@ class SQL:
         return wrap_as_subquery(current_expr).where(condition_expr, copy=False)
 
     @staticmethod
-    def _get_rebind_processor(config: "StatementConfig") -> ParameterProcessor:
-        """Return a shared stateless ParameterProcessor for cached-statement rebinding."""
-        return get_rebind_processor(config.parameter_converter, config.parameter_validator)
-
-    @staticmethod
     def _parse_order_item(order_item: str, dialect: "str | None", enable_parsing: bool) -> exp.Expr:
         """Parse a single ORDER BY item string into a SQLGlot expression."""
         if "\x00" in order_item or contains_statement_terminator(order_item, dialect):
@@ -2128,7 +2125,7 @@ class StatementConfig:
         if not isinstance(other, type(self)):
             return False
 
-        if not self._compare_parameter_configs(self.parameter_config, other.parameter_config):
+        if self.parameter_config != other.parameter_config:
             return False
 
         return (
@@ -2235,28 +2232,6 @@ class StatementConfig:
             derived.freeze()
             self._script_variant = derived
         return derived
-
-    def _compare_parameter_configs(self, config1: Any, config2: Any) -> bool:
-        """Compare parameter configs."""
-        if isinstance(config1, ParameterStyleConfig) and isinstance(config2, ParameterStyleConfig):
-            return config1 == config2
-        return bool(
-            config1.default_parameter_style == config2.default_parameter_style
-            and config1.supported_parameter_styles == config2.supported_parameter_styles
-            and config1.supported_execution_parameter_styles == config2.supported_execution_parameter_styles
-            and config1.default_execution_parameter_style == config2.default_execution_parameter_style
-            and config1.type_coercion_map == config2.type_coercion_map
-            and config1.has_native_list_expansion == config2.has_native_list_expansion
-            and config1.needs_static_script_compilation == config2.needs_static_script_compilation
-            and config1.allow_mixed_parameter_styles == config2.allow_mixed_parameter_styles
-            and config1.preserve_parameter_format == config2.preserve_parameter_format
-            and config1.preserve_original_params_for_many == config2.preserve_original_params_for_many
-            and config1.output_transformer == config2.output_transformer
-            and config1.ast_transformer == config2.ast_transformer
-            and config1.json_serializer == config2.json_serializer
-            and config1.json_deserializer == config2.json_deserializer
-            and config1.strict_named_parameters == config2.strict_named_parameters
-        )
 
     @staticmethod
     def _config_has_uncacheable_transformers(

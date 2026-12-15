@@ -27,6 +27,7 @@ from sqlspec.utils.type_guards import get_value_attribute
 __all__ = (
     "build_literal_inlining_transform",
     "build_null_pruning_transform",
+    "clear_null_pruning_transform_cache",
     "replace_null_parameters_with_literals",
     "replace_placeholders_with_literals",
 )
@@ -48,6 +49,11 @@ def build_null_pruning_transform(
     if len(_NULL_PRUNING_TRANSFORMS) < _NULL_PRUNING_TRANSFORM_CACHE_MAX_SIZE:
         return _NULL_PRUNING_TRANSFORMS.setdefault(dialect, transform)
     return transform
+
+
+def clear_null_pruning_transform_cache() -> None:
+    """Clear cached NULL-pruning AST transformer instances."""
+    _NULL_PRUNING_TRANSFORMS.clear()
 
 
 def build_literal_inlining_transform(

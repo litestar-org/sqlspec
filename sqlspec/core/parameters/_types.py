@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.utils.type_converters import hash_callable
+
 if TYPE_CHECKING:
     from sqlspec.utils.dispatch import TypeDispatcher
 
@@ -762,14 +764,6 @@ def wrap_with_type(value: Any, semantic_name: "str | None" = None) -> Any:
     if isinstance(value, bytes):
         return TypedParameter(value, bytes, semantic_name)
     return value
-
-
-def hash_callable(value: Any) -> int:
-    """Return a hash for a callable or converter, falling back to object identity."""
-    try:
-        return hash(value)
-    except TypeError:
-        return id(value)
 
 
 @final

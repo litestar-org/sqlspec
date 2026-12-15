@@ -26,6 +26,7 @@ from sqlspec.core.parameters._processor import (
     clear_rebind_processor_cache,
     clear_type_coercion_caches,
 )
+from sqlspec.core.parameters._transformers import clear_null_pruning_transform_cache
 from sqlspec.core.parameters._types import ParameterStyle
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import has_field_name, has_filter_attributes
@@ -460,6 +461,7 @@ def clear_all_caches() -> None:
     reset_statement_pipeline_cache()
     clear_rebind_processor_cache()
     clear_type_coercion_caches()
+    clear_null_pruning_transform_cache()
     with _holders_lock:
         handles = list(_statement_cache_holders.values())
     for handle in handles:

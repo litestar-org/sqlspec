@@ -27,6 +27,7 @@ __all__ = (
     "build_json_tuple_converter",
     "build_nested_decimal_normalizer",
     "build_uuid_coercions",
+    "hash_callable",
     "should_json_encode_sequence",
     "time_iso_convert",
 )
@@ -58,13 +59,21 @@ class _DecimalNormalizer:
         return self._decimal_converter == other._decimal_converter
 
     def __hash__(self) -> int:
-        return hash((_DecimalNormalizer, _hash_callable(self._decimal_converter)))
+        return hash((_DecimalNormalizer, hash_callable(self._decimal_converter)))
 
     def __reduce__(self) -> "tuple[Any, ...]":
         return (_DecimalNormalizer, (self._decimal_converter,))
 
     def convert_decimal(self, value: "decimal.Decimal") -> Any:
         return self._decimal_converter(value)
+
+
+def hash_callable(value: Any) -> int:
+    """Return a hash for a callable or converter, falling back to object identity."""
+    try:
+        return hash(value)
+    except TypeError:
+        return id(value)
 
 
 def time_iso_convert(value: "dt.date | dt.datetime | dt.time") -> str:
@@ -158,7 +167,7 @@ class _JsonListConverter:
         return self._serializer == other._serializer and self._preserve_arrays == other._preserve_arrays
 
     def __hash__(self) -> int:
-        return hash((_JsonListConverter, _hash_callable(self._serializer), self._preserve_arrays))
+        return hash((_JsonListConverter, hash_callable(self._serializer), self._preserve_arrays))
 
     def __reduce__(self) -> "tuple[Any, ...]":
         return (_JsonListConverter, (self._serializer, self._preserve_arrays))
@@ -187,13 +196,6 @@ class _JsonTupleConverter:
 
     def __reduce__(self) -> "tuple[Any, ...]":
         return (_JsonTupleConverter, (self._list_converter,))
-
-
-def _hash_callable(value: Any) -> int:
-    try:
-        return hash(value)
-    except TypeError:
-        return id(value)
 
 
 def _normalize_decimal_value(normalizer: "_DecimalNormalizer", value: Any) -> Any:

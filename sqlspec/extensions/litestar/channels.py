@@ -152,22 +152,22 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         await self._event_channel.publish_many(events)
 
     async def subscribe(self, channels: "Iterable[str]") -> None:
-        pending: list[tuple[str, _ChannelReadyState]] = []
+        pending: list[_ChannelReadyState] = []
         for channel in channels:
             if channel in self._tasks:
                 existing = self._ready_states.get(channel)
                 if existing is not None and not existing.ready.is_set():
-                    pending.append((channel, existing))
+                    pending.append(existing)
                 continue
             db_channel = self._db_channel_name(channel)
             state = _ChannelReadyState()
             self._ready_states[channel] = state
             task = asyncio.create_task(self._stream_channel(channel, db_channel, state))
             self._tasks[channel] = task
-            pending.append((channel, state))
+            pending.append(state)
         if pending:
-            await asyncio.gather(*(state.ready.wait() for _, state in pending))
-            for _, state in pending:
+            await asyncio.gather(*(state.ready.wait() for state in pending))
+            for state in pending:
                 if state.error is not None:
                     self._cleanup_channel_mappings()
                     raise state.error
@@ -236,8 +236,6 @@ class SQLSpecChannelsBackend(ChannelsBackend):
                     subscribe_result = subscribe_fn(db_channel)
                     if inspect.isawaitable(subscribe_result):
                         await subscribe_result
-                except asyncio.CancelledError:
-                    raise
                 except Exception as error:
                     if ready_state is not None:
                         ready_state.error = error

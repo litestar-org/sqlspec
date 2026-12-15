@@ -90,7 +90,7 @@ class PsycopgAsyncListenerHub:
             self._queues[channel] = queues
             try:
                 await connection.execute(_listen_statement(channel))
-            except Exception:
+            except BaseException:
                 self._queues.pop(channel, None)
                 raise
 

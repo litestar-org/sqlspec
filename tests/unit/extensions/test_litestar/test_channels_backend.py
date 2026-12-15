@@ -106,7 +106,6 @@ class _GatedEventChannel:
         self.release_subscribe = asyncio.Event()
         self.subscribe_calls: list[str] = []
         self.subscribe_error = subscribe_error
-        self.shutdown_calls = 0
 
     async def subscribe(self, channel: str) -> None:
         self.subscribe_calls.append(channel)
@@ -125,7 +124,7 @@ class _GatedEventChannel:
         return None
 
     async def shutdown(self) -> None:
-        self.shutdown_calls += 1
+        return None
 
     def metrics_snapshot(self) -> "dict[str, float]":
         return {}
@@ -136,7 +135,6 @@ class _MemoryAsyncpgNotifyConnection:
 
     def __init__(self) -> None:
         self.callbacks: dict[str, Any] = {}
-        self.executed: list[str] = []
         self.listened: set[str] = set()
         self.closed = False
 
@@ -167,7 +165,6 @@ class _MemoryAsyncpgNotifyConnection:
 
     async def execute(self, statement: Any) -> None:
         raw_sql = statement.sql if hasattr(statement, "sql") else str(statement)
-        self.executed.append(raw_sql)
         if raw_sql.startswith("LISTEN "):
             self.listened.add(raw_sql.removeprefix("LISTEN ").strip().strip('"'))
             return

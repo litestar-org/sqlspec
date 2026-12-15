@@ -2,8 +2,7 @@
 
 import gc
 from collections.abc import Generator
-from typing import Any
-from unittest.mock import MagicMock
+from typing import Any, cast
 
 import pytest
 
@@ -255,20 +254,26 @@ def test_adbc_derive_pool_refreshes_statement_cache_holder() -> None:
     assert holder.statement_config is derived.statement_config
 
 
+class _InfoConnection:
+    def __init__(self, vendor_name: str) -> None:
+        self._vendor_name = vendor_name
+
+    def adbc_get_info(self) -> "dict[str, str]":
+        return {"vendor_name": self._vendor_name}
+
+
 def test_adbc_driver_preserves_mssql_tsql_holder_and_standalone_defaults() -> None:
     """MSSQL tsql sessions reuse the config holder while standalone drivers still populate defaults."""
     mssql_cfg, mssql_features = apply_driver_features(get_statement_config("mssql"), {})
     mssql_holder = cache_module.StatementCacheHolder(mssql_cfg)
     session_features = {**mssql_features, "_statement_cache_holder": mssql_holder}
-    mock_conn = MagicMock()
-    mock_conn.adbc_get_info.return_value = {"vendor_name": "Microsoft SQL Server"}
+    mssql_conn = _InfoConnection("Microsoft SQL Server")
 
-    reused_driver = AdbcDriver(mock_conn, statement_config=mssql_cfg, driver_features=session_features)
+    reused_driver = AdbcDriver(cast("Any", mssql_conn), statement_config=mssql_cfg, driver_features=session_features)
     assert reused_driver.statement_config is mssql_cfg
     assert reused_driver._cache_holder is mssql_holder
 
-    snowflake_conn = MagicMock()
-    snowflake_conn.adbc_get_info.return_value = {"vendor_name": "Snowflake"}
-    standalone_driver = AdbcDriver(snowflake_conn, dialect="snowflake")
+    snowflake_conn = _InfoConnection("Snowflake")
+    standalone_driver = AdbcDriver(cast("Any", snowflake_conn), dialect="snowflake")
     assert standalone_driver.driver_features["enable_lowercase_column_names"] is True
     assert "json_serializer" in standalone_driver.driver_features
