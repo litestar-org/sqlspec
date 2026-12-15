@@ -97,18 +97,13 @@ jobs:
           path: dist/*.whl
           retention-days: 35
 
-  # Stage 1 release canary: verify py3.14 PGO+LTO/ThinLTO/LTCG across all three
-  # desktop OSes before fanning out to the remaining 17 release builds.
+  # Stage 1 release canary: verify Linux py3.14 PGO+LTO before spending Windows,
+  # ARM, or 10x macOS runner minutes.
   build-wheels-canary:
-    name: Build MyPyC canary (${{ matrix.os }} py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Build MyPyC canary (ubuntu-latest py3.14)
+    needs: [build-source, build-wheels-standard]
+    runs-on: ubuntu-latest
     timeout-minutes: 120
-    strategy:
-      fail-fast: true
-      max-parallel: 3
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.14"]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,26 +123,13 @@ jobs:
       - name: Export hashed requirements from uv.lock
         run: python tools/scripts/export_hashed_requirements.py --all --output-dir .build-requirements
 
-      - name: Pre-warm Windows Defender exclusions
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          Remove-Item -Recurse -Force "C:\b" -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force "C:\b" | Out-Null
-          Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\pypa\cibuildwheel" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "$env:TEMP" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "C:\b" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\wheelhouse" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionProcess "python.exe" -ErrorAction SilentlyContinue
-
       - name: Install cibuildwheel
         run: python -m pip install --require-hashes -r .build-requirements/cli.txt
 
       - name: Build wheels with cibuildwheel
         run: python -m cibuildwheel --output-dir wheelhouse
         env:
-          CIBW_BUILD: "cp${{ matrix.python-version == '3.11' && '311' || matrix.python-version == '3.12' && '312' || matrix.python-version == '3.13' && '313' || matrix.python-version == '3.14' && '314' || matrix.python-version == '3.15' && '315' }}-*"
+          CIBW_BUILD: "cp314-*"
           CIBW_BUILD_VERBOSITY: 1
           CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
           CIBW_ARCHS_LINUX: "x86_64"
@@ -227,7 +209,7 @@ jobs:
       - name: Test mypyc wheel installation
         shell: bash
         env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHON_VERSION: "3.14"
         run: |
           set -euo pipefail
           uv python install "$PYTHON_VERSION"
@@ -262,27 +244,25 @@ jobs:
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheels-mypyc-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: wheels-mypyc-ubuntu-latest-py3.14
           path: wheelhouse/*.whl
           retention-days: 35
 
-  # Stage 2: remaining Linux (x86_64/aarch64) and Windows release wheels.
+  # Stage 2: remaining Linux (x86_64/aarch64) and all Windows release wheels.
   build-wheels-mypyc:
     name: Build MyPyC wheels (${{ matrix.os }} py${{ matrix.python-version }})
-    needs: [build-wheels-canary]
+    needs: [build-source, build-wheels-standard, build-wheels-canary]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     continue-on-error: ${{ matrix.python-version == '3.15' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       max-parallel: 6
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         exclude:
           - os: ubuntu-latest
-            python-version: "3.14"
-          - os: windows-latest
             python-version: "3.14"
     steps:
       - name: Check out repository
@@ -441,19 +421,19 @@ jobs:
           path: wheelhouse/*.whl
           retention-days: 35
 
-  # Stage 2 (macOS): capped at 2 concurrent runners so releases never saturate
-  # the organization macOS pool (paired with max-parallel: 6 above = 8 total).
+  # Stage 3 (macOS): run all Apple Silicon builds last, only after every Linux
+  # and Windows wheel passes, capped at 2 concurrent runners.
   build-wheels-mypyc-macos:
     name: Build MyPyC wheels (macos-latest py${{ matrix.python-version }})
-    needs: [build-wheels-canary]
+    needs: [build-source, build-wheels-standard, build-wheels-canary, build-wheels-mypyc]
     runs-on: macos-latest
     timeout-minutes: 120
     continue-on-error: ${{ matrix.python-version == '3.15' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       max-parallel: 2
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.15"]
+        python-version: ["3.14", "3.11", "3.12", "3.13", "3.15"]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

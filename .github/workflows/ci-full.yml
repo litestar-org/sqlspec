@@ -289,6 +289,7 @@ jobs:
 
   test-build:
     name: "full-ci-build (3-OS PGO+LTO)"
+    needs: [test-unit, test-integration]
     if: inputs.run_builds
     uses: $/.github/workflows/test-build.yml
     with:

@@ -92,9 +92,32 @@ jobs:
             reason="default"
             if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
               changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" || true)
-              if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/(test-build|pgo-validate|publish)\.yml|pyproject\.toml|tools/hatch_build\.py|tools/scripts/(pgo_training|mypyc_smoke|export_hashed_requirements)\.py)$'; then
+              if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/(test-build|pgo-validate|publish)\.yml|tools/hatch_build\.py|tools/scripts/(pgo_training|mypyc_smoke|export_hashed_requirements)\.py)$'; then
                 mode=full
                 reason="PR touches build-matrix infra"
+              elif printf '%s\n' "$changed" | grep -qE '^pyproject\.toml$'; then
+                if python3 - "$BASE_SHA" "$HEAD_SHA" <<'PY'
+          import subprocess
+          import sys
+          import tomllib
+
+          def load_build_sections(rev: str) -> dict[str, object]:
+              raw = subprocess.check_output(["git", "show", f"{rev}:pyproject.toml"])
+              data = tomllib.loads(raw.decode("utf-8"))
+              project = data.get("project", {})
+              return {
+                  "build-system": data.get("build-system"),
+                  "requires-python": project.get("requires-python"),
+                  "dependencies": project.get("dependencies"),
+                  "hatch": data.get("tool", {}).get("hatch"),
+              }
+
+          sys.exit(0 if load_build_sections(sys.argv[1]) != load_build_sections(sys.argv[2]) else 1)
+          PY
+                then
+                  mode=full
+                  reason="PR modifies build/packaging config in pyproject.toml"
+                fi
               fi
             fi
           fi
@@ -187,12 +210,12 @@ jobs:
           path: dist/*.whl
           retention-days: 14
 
-  # Stage 1: verify Linux full PGO+LTO before spinning up macOS and Windows.
+  # Stage 1: verify Linux full PGO+LTO before spinning up Windows or macOS.
   build-wheels-canary:
     name: Build MyPyC wheels (ubuntu-latest py${{ needs.detect-mode.outputs.python_version }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    needs: [detect-mode]
+    needs: [detect-mode, build-source, build-wheels-standard]
     continue-on-error: ${{ needs.detect-mode.outputs.python_version == '3.15' }}
     steps:
       - name: Check out repository
@@ -342,20 +365,14 @@ jobs:
           path: wheelhouse/*.whl
           retention-days: 14
 
-  # Stage 2: macOS and Windows PGO/LTCG builds run only in full mode after Linux passes.
+  # Stage 2: Windows LTCG build runs in full mode only after Linux passes.
   build-wheels-mypyc:
-    name: Build MyPyC wheels (${{ matrix.os }} py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Build MyPyC wheels (windows-latest py${{ needs.detect-mode.outputs.python_version }})
+    runs-on: windows-latest
     timeout-minutes: 120
-    needs: [detect-mode, build-wheels-canary]
+    needs: [detect-mode, build-source, build-wheels-standard, build-wheels-canary]
     if: needs.detect-mode.outputs.matrix_mode == 'full'
-    continue-on-error: ${{ matrix.python-version == '3.15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-        python-version:
-          - ${{ needs.detect-mode.outputs.python_version }}
+    continue-on-error: ${{ needs.detect-mode.outputs.python_version == '3.15' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -379,16 +396,12 @@ jobs:
       - name: Cache pip downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: |
-            ~/.cache/pip
-            ~/Library/Caches/pip
-            ~\AppData\Local\pip\Cache
-          key: pip-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('.build-requirements/*.txt') }}
+          path: ~\AppData\Local\pip\Cache
+          key: pip-${{ runner.os }}-py${{ needs.detect-mode.outputs.python_version }}-${{ hashFiles('.build-requirements/*.txt') }}
           restore-keys: |
-            pip-${{ runner.os }}-py${{ matrix.python-version }}-
+            pip-${{ runner.os }}-py${{ needs.detect-mode.outputs.python_version }}-
 
       - name: Pre-warm Windows Defender exclusions
-        if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           Remove-Item -Recurse -Force "C:\b" -ErrorAction SilentlyContinue
@@ -406,7 +419,7 @@ jobs:
       - name: Build wheels with cibuildwheel
         run: python -m cibuildwheel --output-dir wheelhouse
         env:
-          CIBW_BUILD: "cp${{ matrix.python-version == '3.11' && '311' || matrix.python-version == '3.12' && '312' || matrix.python-version == '3.13' && '313' || matrix.python-version == '3.14' && '314' || matrix.python-version == '3.15' && '315' }}-*"
+          CIBW_BUILD: "cp${{ needs.detect-mode.outputs.python_version == '3.11' && '311' || needs.detect-mode.outputs.python_version == '3.12' && '312' || needs.detect-mode.outputs.python_version == '3.13' && '313' || needs.detect-mode.outputs.python_version == '3.14' && '314' || needs.detect-mode.outputs.python_version == '3.15' && '315' }}-*"
           CIBW_BUILD_VERBOSITY: 1
           CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
           CIBW_ARCHS_LINUX: "x86_64"
@@ -481,7 +494,7 @@ jobs:
       - name: Test mypyc wheel installation
         shell: bash
         env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHON_VERSION: ${{ needs.detect-mode.outputs.python_version }}
         run: |
           set -euo pipefail
           uv python install "$PYTHON_VERSION"
@@ -500,20 +513,163 @@ jobs:
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheels-mypyc-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: wheels-mypyc-windows-latest-py${{ needs.detect-mode.outputs.python_version }}
+          path: wheelhouse/*.whl
+          retention-days: 14
+
+  # Stage 3: macOS PGO+ThinLTO runs last in full mode, only after Linux and Windows pass.
+  build-wheels-mypyc-macos:
+    name: Build MyPyC wheels (macos-latest py${{ needs.detect-mode.outputs.python_version }})
+    runs-on: macos-latest
+    timeout-minutes: 120
+    needs: [detect-mode, build-source, build-wheels-standard, build-wheels-canary, build-wheels-mypyc]
+    if: needs.detect-mode.outputs.matrix_mode == 'full'
+    continue-on-error: ${{ needs.detect-mode.outputs.python_version == '3.15' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Export hashed requirements from uv.lock
+        run: python tools/scripts/export_hashed_requirements.py --all --output-dir .build-requirements
+
+      - name: Cache pip downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/Library/Caches/pip
+          key: pip-${{ runner.os }}-py${{ needs.detect-mode.outputs.python_version }}-${{ hashFiles('.build-requirements/*.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ needs.detect-mode.outputs.python_version }}-
+
+      - name: Install cibuildwheel
+        run: python -m pip install --require-hashes -r .build-requirements/cli.txt
+
+      - name: Build wheels with cibuildwheel
+        run: python -m cibuildwheel --output-dir wheelhouse
+        env:
+          CIBW_BUILD: "cp${{ needs.detect-mode.outputs.python_version == '3.11' && '311' || needs.detect-mode.outputs.python_version == '3.12' && '312' || needs.detect-mode.outputs.python_version == '3.13' && '313' || needs.detect-mode.outputs.python_version == '3.14' && '314' || needs.detect-mode.outputs.python_version == '3.15' && '315' }}-*"
+          CIBW_BUILD_VERBOSITY: 1
+          CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
+          CIBW_ARCHS_LINUX: "x86_64"
+          CIBW_ARCHS_MACOS: "arm64"
+          CIBW_ARCHS_WINDOWS: "AMD64"
+          CIBW_SKIP: "*-musllinux*"
+          CIBW_BEFORE_BUILD: 'pip install --require-hashes -r "{project}/.build-requirements/build.txt"'
+          CIBW_BEFORE_TEST: 'pip install --require-hashes -r "{project}/.build-requirements/runtime.txt" -r "{project}/.build-requirements/runtime-mypyc.txt" -r "{project}/.build-requirements/test.txt"'
+          CIBW_TEST_COMMAND: 'python "{project}/tools/scripts/mypyc_smoke.py" --require-compiled'
+
+          CIBW_BEFORE_BUILD_LINUX: >-
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/build.txt" &&
+            PGO_DIR=/tmp/sqlspec-pgo &&
+            BUILD_DIR=/tmp/sqlspec-mypyc-build &&
+            rm -rf "$PGO_DIR" "$BUILD_DIR" &&
+            mkdir -p "$PGO_DIR" "$BUILD_DIR" &&
+            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -fvisibility=hidden -fno-plt -fprofile-generate=$PGO_DIR"
+            LDFLAGS="-Wl,-Bsymbolic-functions"
+            HATCH_BUILD_HOOKS_ENABLE=1
+            HATCH_MYPYC_BUILD_DIR="$BUILD_DIR"
+            pip install --no-build-isolation --no-deps "{package}" &&
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/pgo.txt" &&
+            PYTHONSAFEPATH=1 python "{project}/tools/scripts/pgo_training.py" --strict &&
+            test -n "$(find "$PGO_DIR" -name '*.gcda' -print -quit)" &&
+            pip uninstall -y sqlspec &&
+            rm -rf "$BUILD_DIR/build" "$BUILD_DIR/tmp"
+
+          CIBW_ENVIRONMENT_LINUX: >-
+            HATCH_BUILD_HOOKS_ENABLE=1
+            HATCH_MYPYC_BUILD_DIR=/tmp/sqlspec-mypyc-build
+            CFLAGS="-DNDEBUG -fno-strict-overflow -fno-semantic-interposition -fvisibility=hidden -fno-plt -flto=auto -fprofile-use=/tmp/sqlspec-pgo -fprofile-partial-training -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch"
+            LDFLAGS="-Wl,-Bsymbolic-functions -flto=auto"
+
+          CIBW_BEFORE_BUILD_MACOS: >-
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/build.txt" &&
+            PGO_DIR=/tmp/sqlspec-pgo &&
+            BUILD_DIR=/tmp/sqlspec-mypyc-build &&
+            rm -rf "$PGO_DIR" "$BUILD_DIR" &&
+            mkdir -p "$PGO_DIR" "$BUILD_DIR" &&
+            CFLAGS="-DNDEBUG -fvisibility=hidden -fprofile-instr-generate=$PGO_DIR/default_%m_%p.profraw"
+            LDFLAGS="-fprofile-instr-generate"
+            HATCH_BUILD_HOOKS_ENABLE=1
+            HATCH_MYPYC_BUILD_DIR="$BUILD_DIR"
+            pip install --no-build-isolation --no-deps "{package}" &&
+            CFLAGS="" LDFLAGS="" pip install --require-hashes -r "{project}/.build-requirements/pgo.txt" &&
+            LLVM_PROFILE_FILE="$PGO_DIR/default_%m_%p.profraw"
+            PYTHONSAFEPATH=1
+            python "{project}/tools/scripts/pgo_training.py" --strict &&
+            test -n "$(find "$PGO_DIR" -name '*.profraw' -print -quit)" &&
+            xcrun llvm-profdata merge -output="$PGO_DIR/default.profdata" "$PGO_DIR"/*.profraw &&
+            pip uninstall -y sqlspec &&
+            rm -rf "$BUILD_DIR/build" "$BUILD_DIR/tmp"
+
+          CIBW_ENVIRONMENT_MACOS: >-
+            HATCH_BUILD_HOOKS_ENABLE=1
+            HATCH_MYPYC_BUILD_DIR=/tmp/sqlspec-mypyc-build
+            CFLAGS="-DNDEBUG -fvisibility=hidden -flto=thin -fprofile-instr-use=/tmp/sqlspec-pgo/default.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            LDFLAGS="-flto=thin -Wl,-dead_strip"
+
+          CIBW_ENVIRONMENT_WINDOWS: >-
+            HATCH_BUILD_HOOKS_ENABLE=1
+            HATCH_MYPYC_BUILD_DIR=C:/b
+            _CL_="/GL /wd9025"
+            LINK="/LTCG"
+
+      - name: Resolve expected version
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/version = "(.*)"/\1/')
+          echo "SQLSPEC_EXPECTED_VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Test mypyc wheel installation
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ needs.detect-mode.outputs.python_version }}
+        run: |
+          set -euo pipefail
+          uv python install "$PYTHON_VERSION"
+          uv venv test-mypyc --python "$PYTHON_VERSION"
+          uv pip install --no-config --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
+          uv pip install --no-config --python test-mypyc --require-hashes -r .build-requirements/runtime.txt -r .build-requirements/runtime-mypyc.txt
+          uv run --no-project --python test-mypyc python -I -c "import sqlspec, os, sys; v=sqlspec.__version__; e=os.environ['SQLSPEC_EXPECTED_VERSION']; sys.exit(0 if v == e else (sys.stderr.write(f'version mismatch: got {v}, expected {e}\n') or 1))"
+          grep -v '^[[:space:]]*--hash=' .build-requirements/smoke.txt | sed -e 's/[[:space:]]*\\$//' > .build-requirements/smoke-specs.txt
+          if uv pip install --no-config --python test-mypyc --dry-run --only-binary :all: -r .build-requirements/smoke-specs.txt; then
+            uv pip install --no-config --python test-mypyc --require-hashes --only-binary :all: -r .build-requirements/smoke.txt
+          else
+            echo "::warning::obstore or pyarrow binary wheel unavailable for Python ${PYTHON_VERSION}; the obstore smoke check will be skipped"
+          fi
+          uv run --no-project --python test-mypyc python -I tools/scripts/mypyc_smoke.py --require-compiled
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-mypyc-macos-latest-py${{ needs.detect-mode.outputs.python_version }}
           path: wheelhouse/*.whl
           retention-days: 14
 
   verify-packages:
     name: Verify package integrity
-    needs: [detect-mode, build-source, build-wheels-standard, build-wheels-canary, build-wheels-mypyc]
+    needs: [detect-mode, build-source, build-wheels-standard, build-wheels-canary, build-wheels-mypyc, build-wheels-mypyc-macos]
     if: >-
       always() &&
       !cancelled() &&
       needs.build-source.result == 'success' &&
       needs.build-wheels-standard.result == 'success' &&
       needs.build-wheels-canary.result == 'success' &&
-      (needs.build-wheels-mypyc.result == 'success' || (needs.detect-mode.outputs.matrix_mode != 'full' && needs.build-wheels-mypyc.result == 'skipped'))
+      (
+        (needs.detect-mode.outputs.matrix_mode == 'full' && needs.build-wheels-mypyc.result == 'success' && needs.build-wheels-mypyc-macos.result == 'success') ||
+        (needs.detect-mode.outputs.matrix_mode != 'full' && needs.build-wheels-mypyc.result == 'skipped' && needs.build-wheels-mypyc-macos.result == 'skipped')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

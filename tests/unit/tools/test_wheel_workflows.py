@@ -14,6 +14,7 @@ __all__ = (
     "test_cibw_windows_ltcg_and_before_test_contract",
     "test_pgo_validate_three_os_matrix_and_windows_guards",
     "test_wheel_install_steps_isolate_runtime_mypyc",
+    "test_wheel_workflows_defer_macos_until_linux_and_windows_pass",
     "test_workflow_security_pinning_and_permissions",
 )
 
@@ -27,12 +28,13 @@ _WHEEL_WORKFLOW_JOBS: tuple[tuple[str, str], ...] = (
     ("publish.yml", "build-wheels-mypyc-macos"),
     ("test-build.yml", "build-wheels-canary"),
     ("test-build.yml", "build-wheels-mypyc"),
+    ("test-build.yml", "build-wheels-mypyc-macos"),
     ("pgo-validate.yml", "validate-pgo"),
 )
 
 _FOLDED_WHEEL_TEST_WORKFLOWS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("publish.yml", ("build-wheels-canary", "build-wheels-mypyc", "build-wheels-mypyc-macos")),
-    ("test-build.yml", ("build-wheels-canary", "build-wheels-mypyc")),
+    ("test-build.yml", ("build-wheels-canary", "build-wheels-mypyc", "build-wheels-mypyc-macos")),
 )
 
 
@@ -218,6 +220,40 @@ def test_wheel_install_steps_isolate_runtime_mypyc(workflow_name: str, mypyc_job
         mypyc_run = str(mypyc_step["run"])
         assert ".build-requirements/runtime.txt" in mypyc_run
         assert ".build-requirements/runtime-mypyc.txt" in mypyc_run
+
+
+@pytest.mark.parametrize("workflow_name", ("publish.yml", "test-build.yml"))
+def test_wheel_workflows_defer_macos_until_linux_and_windows_pass(workflow_name: str) -> None:
+    """MyPyC workflows build Linux canary first, non-macOS second, and macOS last."""
+    workflow = _load_workflow(workflow_name)
+    jobs = workflow["jobs"]
+
+    canary = jobs["build-wheels-canary"]
+    assert canary["runs-on"] == "ubuntu-latest"
+    assert "strategy" not in canary
+    assert "build-source" in canary["needs"]
+    assert "build-wheels-standard" in canary["needs"]
+
+    stage2 = jobs["build-wheels-mypyc"]
+    assert "build-wheels-canary" in stage2["needs"]
+    if workflow_name == "publish.yml":
+        assert stage2["strategy"]["fail-fast"] is True
+        assert stage2["strategy"]["matrix"]["os"] == ["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]
+        assert stage2["strategy"]["matrix"]["exclude"] == [{"os": "ubuntu-latest", "python-version": "3.14"}]
+    else:
+        assert stage2["runs-on"] == "windows-latest"
+
+    macos = jobs["build-wheels-mypyc-macos"]
+    assert macos["runs-on"] == "macos-latest"
+    assert "build-wheels-canary" in macos["needs"]
+    assert "build-wheels-mypyc" in macos["needs"]
+    if workflow_name == "publish.yml":
+        assert macos["strategy"]["fail-fast"] is True
+        assert macos["strategy"]["max-parallel"] == 2
+        assert macos["strategy"]["matrix"]["python-version"] == ["3.14", "3.11", "3.12", "3.13", "3.15"]
+
+    full_ci = _load_workflow("ci-full.yml")
+    assert full_ci["jobs"]["test-build"]["needs"] == ["test-unit", "test-integration"]
 
 
 @pytest.mark.parametrize(("workflow_name", "_job_id"), _WHEEL_WORKFLOW_JOBS)
