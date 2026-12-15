@@ -169,6 +169,9 @@ class OracleAsyncAQEventBackend:
         self._runtime.increment_metric("events.publish.native")
         return event_id
 
+    async def subscribe(self, channel: str) -> None:
+        await self._ensure_hub().subscribe(channel)
+
     async def dequeue(self, channel: str, poll_interval: float) -> "EventMessage | None":
         hub = self._ensure_hub()
         payload = await hub.dequeue(channel, poll_interval)

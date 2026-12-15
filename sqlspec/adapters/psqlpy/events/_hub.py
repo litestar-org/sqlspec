@@ -112,9 +112,13 @@ class PsqlpyListenerHub:
             if self._shutting_down:
                 msg = "PsqlpyListenerHub is shutting down"
                 raise RuntimeError(msg)
+            task = asyncio.current_task()
+            await self._ensure_listener_locked()
             if channel in self._queues:
+                if task is not None:
+                    self._get_consumer_queue(channel, task=task)
                 return
-            await self._subscribe_locked(channel)
+            await self._subscribe_locked(channel, consumer_task=task)
 
     async def unsubscribe(self, channel: str) -> None:
         async with self._lock:

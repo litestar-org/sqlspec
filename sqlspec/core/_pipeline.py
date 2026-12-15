@@ -214,12 +214,9 @@ class StatementPipelineRegistry:
                 pass
 
         config_hash = hash(config)
-        param_config = config.parameter_config
         converter_type = type(config.parameter_converter) if config.parameter_converter else None
         validator_type = type(config.parameter_validator) if config.parameter_validator else None
-        param_output_transformer_id = id(param_config.output_transformer) if param_config.output_transformer else None
-        param_ast_transformer_id = id(param_config.ast_transformer) if param_config.ast_transformer else None
-        supplement = (converter_type, validator_type, param_output_transformer_id, param_ast_transformer_id)
+        supplement = (converter_type, validator_type)
         fingerprint = hashlib.blake2b(repr((config_hash, supplement)).encode(), digest_size=8).hexdigest()
         full_fingerprint = f"pipeline::{fingerprint}"
 
@@ -235,15 +232,9 @@ class StatementPipelineRegistry:
             return True
         if cached_config != config:
             return False
-        cached_params = cached_config.parameter_config
-        target_params = config.parameter_config
-        return (
-            type(cached_config.parameter_converter) is type(config.parameter_converter)
-            and type(cached_config.parameter_validator) is type(config.parameter_validator)
-            and cached_params.output_transformer is target_params.output_transformer
-            and cached_params.ast_transformer is target_params.ast_transformer
-            and cached_config.output_transformer is config.output_transformer
-        )
+        return type(cached_config.parameter_converter) is type(config.parameter_converter) and type(
+            cached_config.parameter_validator
+        ) is type(config.parameter_validator)
 
 
 def compile_with_pipeline(

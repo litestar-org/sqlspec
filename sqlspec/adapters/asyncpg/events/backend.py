@@ -94,6 +94,9 @@ class AsyncpgHybridEventsBackend:
         self._runtime.increment_metric("events.publish.native", len(records))
         return event_ids
 
+    async def subscribe(self, channel: str) -> None:
+        await self._ensure_hub().subscribe(channel)
+
     async def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         if self._marker_state.take(channel):
             return await self._dequeue_hinted(channel)
@@ -257,6 +260,9 @@ class AsyncpgEventsBackend:
         self._runtime.increment_metric("events.publisher.statement")
         self._runtime.increment_metric("events.publish.native", len(parameters))
         return event_ids
+
+    async def subscribe(self, channel: str) -> None:
+        await self._ensure_hub().subscribe(channel)
 
     async def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         hub = self._ensure_hub()

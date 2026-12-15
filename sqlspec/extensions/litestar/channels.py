@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import inspect
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +57,7 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         self._dropped_message_count = 0
         self._shutdown = asyncio.Event()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._ready_states: dict[str, _ChannelReadyState] = {}
         self._to_db_channel: dict[str, str] = {}
         self._to_litestar_channel: dict[str, str] = {}
 
@@ -85,6 +87,9 @@ class SQLSpecChannelsBackend(ChannelsBackend):
 
     async def on_shutdown(self) -> None:
         self._shutdown.set()
+        for state in self._ready_states.values():
+            state.ready.set()
+        self._ready_states.clear()
         tasks = list(self._tasks.values())
         self._tasks.clear()
         for task in tasks:
@@ -147,16 +152,32 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         await self._event_channel.publish_many(events)
 
     async def subscribe(self, channels: "Iterable[str]") -> None:
+        pending: list[_ChannelReadyState] = []
         for channel in channels:
             if channel in self._tasks:
+                existing = self._ready_states.get(channel)
+                if existing is not None and not existing.ready.is_set():
+                    pending.append(existing)
                 continue
             db_channel = self._db_channel_name(channel)
-            task = asyncio.create_task(self._stream_channel(channel, db_channel))
+            state = _ChannelReadyState()
+            self._ready_states[channel] = state
+            task = asyncio.create_task(self._stream_channel(channel, db_channel, state))
             self._tasks[channel] = task
+            pending.append(state)
+        if pending:
+            await asyncio.gather(*(state.ready.wait() for state in pending))
+            for state in pending:
+                if state.error is not None:
+                    self._cleanup_channel_mappings()
+                    raise state.error
 
     async def unsubscribe(self, channels: "Iterable[str]") -> None:
         cancelled: list[asyncio.Task[None]] = []
         for channel in channels:
+            state = self._ready_states.pop(channel, None)
+            if state is not None:
+                state.ready.set()
             task = self._tasks.pop(channel, None)
             if task is None:
                 continue
@@ -205,8 +226,26 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         self._to_litestar_channel[db_channel] = channel
         return db_channel
 
-    async def _stream_channel(self, channel: str, db_channel: str) -> None:
+    async def _stream_channel(
+        self, channel: str, db_channel: str, ready_state: "_ChannelReadyState | None" = None
+    ) -> None:
         try:
+            subscribe_fn = getattr(self._event_channel, "subscribe", None)
+            if callable(subscribe_fn):
+                try:
+                    subscribe_result = subscribe_fn(db_channel)
+                    if inspect.isawaitable(subscribe_result):
+                        await subscribe_result
+                except Exception as error:
+                    if ready_state is not None:
+                        ready_state.error = error
+                        ready_state.ready.set()
+                        return
+                    raise
+            if ready_state is not None:
+                ready_state.ready.set()
+            if self._shutdown.is_set():
+                return
             async for message in self._event_channel.iter_events(db_channel, poll_interval=self._poll_interval):
                 if self._shutdown.is_set():
                     return
@@ -227,9 +266,12 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         except Exception as error:  # pragma: no cover
             logger.warning("litestar channel %s stream worker error: %s", channel, error)
         finally:
+            if ready_state is not None and not ready_state.ready.is_set():
+                ready_state.ready.set()
             current_task = asyncio.current_task()
             if self._tasks.get(channel) is current_task:
                 self._tasks.pop(channel, None)
+                self._ready_states.pop(channel, None)
 
     @staticmethod
     def _wrap_payload(data: bytes) -> "dict[str, Any]":
@@ -247,3 +289,11 @@ class SQLSpecChannelsBackend(ChannelsBackend):
             return base64.b64decode(encoded.encode("ascii"))
         except (ValueError, UnicodeEncodeError):
             return None
+
+
+class _ChannelReadyState:
+    __slots__ = ("error", "ready")
+
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+        self.error: BaseException | None = None

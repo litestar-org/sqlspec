@@ -1,14 +1,29 @@
 # pyright: reportPrivateUsage = false
 """Unit tests for the shared statement pipeline registry."""
 
+import copy
+import importlib
+import pickle
+from typing import Any, cast
 from unittest.mock import patch
 
+import pytest
+
 import sqlspec.core._pipeline as pipeline_module
-from sqlspec.core import SQL, get_pipeline_metrics, reset_pipeline_registry
+import sqlspec.core.parameters._processor as processor_module
+from sqlspec.core import SQL, clear_all_caches, get_pipeline_metrics, reset_pipeline_registry
 from sqlspec.core._pipeline import StatementPipelineRegistry, reset_statement_pipeline_cache, resolve_pipeline_processor
 from sqlspec.core.compiler import SQLProcessor
 from sqlspec.core.parameters import ParameterConverter, ParameterStyle, ParameterStyleConfig, ParameterValidator
+from sqlspec.core.parameters._transformers import build_literal_inlining_transform, build_null_pruning_transform
+from sqlspec.core.parameters._types import _TupleAdapter
 from sqlspec.core.statement import StatementConfig
+from sqlspec.exceptions import MissingDependencyError
+from sqlspec.utils.type_converters import (
+    build_json_list_converter,
+    build_json_tuple_converter,
+    build_nested_decimal_normalizer,
+)
 from tests.conftest import requires_interpreted, requires_patchable_internals
 
 
@@ -230,3 +245,222 @@ def test_resolve_pipeline_processor_returns_none_when_metrics_enabled() -> None:
         assert resolve_pipeline_processor(config) is None
         registry = StatementPipelineRegistry()
         assert registry.resolve_processor(config) is None
+
+
+def _sample_serializer(value: object) -> str:
+    return repr(value)
+
+
+def _alternate_serializer(value: object) -> str:
+    return str(value)
+
+
+def _build_wrapper_samples(wrapper_kind: str) -> tuple[object, object, object]:
+    if wrapper_kind == "tuple_adapter":
+        return (
+            _TupleAdapter(_sample_serializer, True),
+            _TupleAdapter(_sample_serializer, True),
+            _TupleAdapter(_sample_serializer, False),
+        )
+    if wrapper_kind == "null_pruning":
+        first = build_null_pruning_transform(dialect="postgres")
+        return first, copy.deepcopy(first), build_null_pruning_transform(dialect="sqlite")
+    if wrapper_kind == "literal_inlining":
+        return (
+            build_literal_inlining_transform(json_serializer=_sample_serializer),
+            build_literal_inlining_transform(json_serializer=_sample_serializer),
+            build_literal_inlining_transform(json_serializer=_alternate_serializer),
+        )
+    if wrapper_kind == "json_list":
+        return (
+            build_json_list_converter(_sample_serializer, preserve_arrays=True),
+            build_json_list_converter(_sample_serializer, preserve_arrays=True),
+            build_json_list_converter(_sample_serializer, preserve_arrays=False),
+        )
+    if wrapper_kind == "json_tuple":
+        return (
+            build_json_tuple_converter(_sample_serializer, preserve_arrays=False),
+            build_json_tuple_converter(_sample_serializer, preserve_arrays=False),
+            build_json_tuple_converter(_sample_serializer, preserve_arrays=True),
+        )
+    if wrapper_kind == "decimal_normalizer":
+        return (
+            build_nested_decimal_normalizer(mode="string"),
+            build_nested_decimal_normalizer(mode="string"),
+            build_nested_decimal_normalizer(mode="float"),
+        )
+    pytest.importorskip("snowflake.connector")
+    from sqlspec.adapters.snowflake.core import _SnowflakeTupleConverter
+
+    return (
+        _SnowflakeTupleConverter(_sample_serializer),
+        _SnowflakeTupleConverter(_sample_serializer),
+        _SnowflakeTupleConverter(_alternate_serializer),
+    )
+
+
+@pytest.mark.parametrize(
+    "wrapper_kind",
+    [
+        "tuple_adapter",
+        "null_pruning",
+        "literal_inlining",
+        "json_list",
+        "json_tuple",
+        "decimal_normalizer",
+        "snowflake_tuple",
+    ],
+)
+def test_callable_wrappers_support_value_equality_hashing_and_pickle(wrapper_kind: str) -> None:
+    """All 7 parameter callable wrappers implement value equality, hashing, and pickle/deepcopy."""
+    first, second, different = _build_wrapper_samples(wrapper_kind)
+
+    assert first is not second
+    assert first == second
+    assert hash(first) == hash(second)
+    assert first != different
+    assert first != object()
+    assert copy.deepcopy(first) == first
+    assert pickle.loads(pickle.dumps(first)) == first
+
+
+def test_parameter_style_config_equality_and_ast_transformer_bypass() -> None:
+    """Equivalent ParameterStyleConfigs share one pipeline while ast_transformer bypasses L1 QueryCache."""
+    ast_a = build_null_pruning_transform(dialect="postgres")
+    ast_b = copy.deepcopy(ast_a)
+    assert ast_a is not ast_b
+    param_a = ParameterStyleConfig(ParameterStyle.NUMERIC, ast_transformer=ast_a).with_json_serializers(
+        _sample_serializer
+    )
+    param_b = ParameterStyleConfig(ParameterStyle.NUMERIC, ast_transformer=ast_b).with_json_serializers(
+        _sample_serializer
+    )
+    cfg_a = StatementConfig(dialect="postgres", parameter_config=param_a)
+    cfg_b = StatementConfig(dialect="postgres", parameter_config=param_b)
+
+    assert param_a == param_b
+    assert hash(param_a) == hash(param_b)
+    assert cfg_a == cfg_b
+    assert hash(cfg_a) == hash(cfg_b)
+    assert cfg_a._has_uncacheable_transformers is True
+
+    registry = StatementPipelineRegistry()
+    registry.compile(cfg_a, "SELECT $1", [1])
+    registry.compile(cfg_b, "SELECT $1", [2])
+    assert len(registry._pipelines) == 1
+
+
+def test_type_coercion_dispatcher_shared_for_equivalent_wrappers() -> None:
+    """_TYPE_COERCION_DISPATCHERS reuses a single dispatcher across equivalent callable wrapper maps."""
+    clear_all_caches()
+    fallbacks_a = processor_module.type_coercion_fallbacks({
+        list: build_json_list_converter(_sample_serializer),
+        tuple: build_json_tuple_converter(_sample_serializer),
+    })
+    fallbacks_b = processor_module.type_coercion_fallbacks({
+        list: build_json_list_converter(_sample_serializer),
+        tuple: build_json_tuple_converter(_sample_serializer),
+    })
+
+    dispatcher_a = processor_module.type_coercion_dispatcher(fallbacks_a)
+    dispatcher_b = processor_module.type_coercion_dispatcher(fallbacks_b)
+
+    assert dispatcher_a is dispatcher_b
+    assert len(processor_module._TYPE_COERCION_DISPATCHERS) == 1
+
+
+_ALL_ADAPTER_NAMES: tuple[str, ...] = (
+    "adbc",
+    "aiomysql",
+    "aiosqlite",
+    "arrow_odbc",
+    "asyncmy",
+    "asyncpg",
+    "bigquery",
+    "cockroach_asyncpg",
+    "cockroach_psycopg",
+    "databricks",
+    "db2",
+    "duckdb",
+    "mssql_python",
+    "mysqlconnector",
+    "oracledb",
+    "pg8000",
+    "psqlpy",
+    "psycopg",
+    "pydrda",
+    "pymssql",
+    "pymysql",
+    "snowflake",
+    "spanner",
+    "sqlanywhere",
+    "sqlite",
+    "sybase",
+    "teradata",
+)
+
+
+@pytest.mark.parametrize("adapter_name", _ALL_ADAPTER_NAMES)
+@pytest.mark.parametrize("use_custom_serializer", [False, True], ids=["default", "custom_json"])
+def test_all_adapters_share_pipeline_for_repeated_config_creation(
+    adapter_name: str, use_custom_serializer: bool
+) -> None:
+    """Every adapter produces value-equal configs that resolve to a single _StatementPipeline."""
+    try:
+        core_mod = importlib.import_module(f"sqlspec.adapters.{adapter_name}.core")
+    except (ImportError, MissingDependencyError) as exc:
+        pytest.skip(f"{adapter_name} driver unavailable: {exc}")
+
+    base_config = getattr(core_mod, "default_statement_config", None)
+    if base_config is None:
+        base_factory = cast(
+            "Any", getattr(core_mod, "get_statement_config", None) or getattr(core_mod, "build_statement_config", None)
+        )
+        assert callable(base_factory)
+        base_config = base_factory("sqlite") if adapter_name == "adbc" else base_factory()
+    resolved_base = cast("StatementConfig", base_config)
+
+    apply_fn: Any = getattr(core_mod, "apply_driver_features", None)
+    features = {"json_serializer": _sample_serializer} if use_custom_serializer else {}
+    if callable(apply_fn):
+        res_a = cast("tuple[StatementConfig, Any]", apply_fn(resolved_base, features))
+        res_b = cast("tuple[StatementConfig, Any]", apply_fn(resolved_base, features))
+        cfg_a = res_a[0]
+        cfg_b = res_b[0]
+    elif use_custom_serializer:
+        cfg_a = resolved_base.replace(
+            parameter_config=resolved_base.parameter_config.with_json_serializers(_sample_serializer)
+        )
+        cfg_b = resolved_base.replace(
+            parameter_config=resolved_base.parameter_config.with_json_serializers(_sample_serializer)
+        )
+    else:
+        cfg_a = resolved_base.replace()
+        cfg_b = resolved_base.replace()
+
+    assert cfg_a == cfg_b
+    assert hash(cfg_a) == hash(cfg_b)
+    registry = StatementPipelineRegistry()
+    assert registry._fingerprint_config(cfg_a) == registry._fingerprint_config(cfg_b)
+    proc_a = registry.resolve_processor(cfg_a)
+    proc_b = registry.resolve_processor(cfg_b)
+    assert proc_a is proc_b
+    assert len(registry._pipelines) == 1
+
+
+@pytest.mark.parametrize(
+    "adbc_dialect", ["duckdb", "postgres", "sqlite", "snowflake", "mssql", "oracle", "db2", "teradata"]
+)
+def test_adbc_all_dialects_share_pipeline_across_configs(adbc_dialect: str) -> None:
+    """Every ADBC dialect produces repeatable hashes and shares one _StatementPipeline."""
+    pytest.importorskip("adbc_driver_manager")
+    from sqlspec.adapters.adbc.core import apply_driver_features, get_statement_config
+
+    cfg_a, _ = apply_driver_features(get_statement_config(adbc_dialect), {"json_serializer": _sample_serializer})
+    cfg_b, _ = apply_driver_features(get_statement_config(adbc_dialect), {"json_serializer": _sample_serializer})
+
+    assert cfg_a == cfg_b
+    assert hash(cfg_a) == hash(cfg_b)
+    registry = StatementPipelineRegistry()
+    assert registry.resolve_processor(cfg_a) is registry.resolve_processor(cfg_b)
+    assert len(registry._pipelines) == 1

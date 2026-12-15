@@ -65,9 +65,12 @@ class AsyncpgListenerHub:
             if self._shutting_down:
                 msg = "AsyncpgListenerHub is shutting down"
                 raise RuntimeError(msg)
-            if channel in self._queues:
-                return
+            task = asyncio.current_task()
             await self._ensure_connection_locked()
+            if channel in self._queues:
+                if task is not None:
+                    self._get_consumer_queue(channel)
+                return
             validated = normalize_event_channel_name(channel)
             connection = self._connection
             assert connection is not None
@@ -75,15 +78,23 @@ class AsyncpgListenerHub:
             def _callback(_conn: Any, _pid: int, notified_channel: str, payload: str) -> None:
                 self._dispatch(notified_channel, payload)
 
-            self._queues[channel] = WeakKeyDictionary()
+            queues: WeakKeyDictionary[asyncio.Task[Any], asyncio.Queue[str]] = WeakKeyDictionary()
+            if task is not None:
+                queues[task] = asyncio.Queue(maxsize=self._listener_queue_capacity or 0)
+            self._queues[channel] = queues
             self._callbacks[channel] = _callback
+            subscribe_error: BaseException | None = None
             try:
-                await connection.execute(f"LISTEN {_quote_channel_identifier(validated)}")
                 await connection.add_listener(channel, _callback)
-            except Exception:
+                await connection.execute(f"LISTEN {_quote_channel_identifier(validated)}")
+            except BaseException as exc:
+                subscribe_error = exc
+            if subscribe_error is not None:
                 self._queues.pop(channel, None)
                 self._callbacks.pop(channel, None)
-                raise
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await connection.remove_listener(channel, _callback)
+                raise subscribe_error
 
     async def unsubscribe(self, channel: str) -> None:
         async with self._lock:
@@ -217,18 +228,18 @@ class AsyncpgListenerHub:
         self._connection_cm = connection_cm
         self._connection = connection
         listener_connection = cast("Any", connection)
-        listen_error: Exception | None = None
+        listen_error: BaseException | None = None
         try:
             for channel, callback in self._callbacks.items():
                 validated = normalize_event_channel_name(channel)
-                await listener_connection.execute(f"LISTEN {_quote_channel_identifier(validated)}")
                 await listener_connection.add_listener(channel, callback)
-        except Exception as exc:
+                await listener_connection.execute(f"LISTEN {_quote_channel_identifier(validated)}")
+        except BaseException as exc:
             listen_error = exc
         if listen_error is not None:
             self._connection = None
             self._connection_cm = None
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await connection_cm.__aexit__(None, None, None)
             raise listen_error
         _record_listener_lifecycle(self._config, self._backend_name, "acquire")

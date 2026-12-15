@@ -16,6 +16,7 @@ import pytest
 from sqlspec.adapters.asyncpg.events._hub import AsyncpgListenerHub
 from sqlspec.adapters.asyncpg.events.backend import AsyncpgEventsBackend, AsyncpgHybridEventsBackend
 from sqlspec.adapters.oracledb.events import _hub as oracle_hub
+from sqlspec.adapters.oracledb.events.backend import OracleAsyncAQEventBackend
 from sqlspec.adapters.psqlpy.events._hub import PsqlpyListenerHub
 from sqlspec.adapters.psqlpy.events.backend import PsqlpyEventsBackend, PsqlpyHybridEventsBackend
 from sqlspec.adapters.psycopg.events._hub import PsycopgAsyncListenerHub, PsycopgSyncListenerHub
@@ -1215,3 +1216,152 @@ async def test_oracle_aq_hubs_set_deqoptions_correlation_to_normalized_channel(i
 
     assert payload == {"channel": "OrderEvents", "payload": {"id": 1}}
     assert queue_handle.deqoptions.correlation == "OrderEvents"
+
+
+@pytest.mark.parametrize("hub_kind", ["asyncpg", "psycopg", "psqlpy"])
+async def test_async_hub_subscribe_registers_caller_queue_immediately(hub_kind: str) -> None:
+    """subscribe() pre-registers the calling task's consumer queue before dequeue() runs."""
+    if hub_kind == "asyncpg":
+        hub: Any = AsyncpgListenerHub(_AsyncpgConfig(_AsyncpgConnection()))  # type: ignore[arg-type]
+    elif hub_kind == "psycopg":
+        hub = PsycopgAsyncListenerHub(_PsycopgAsyncConfig(_PsycopgAsyncConnection()))  # type: ignore[arg-type]
+    else:
+        hub = PsqlpyListenerHub(_PsqlpyConfig())  # type: ignore[arg-type]
+
+    await hub.subscribe("alerts")
+    hub._dispatch("alerts", "immediate-payload")
+
+    assert await hub.dequeue("alerts", 0.01) == "immediate-payload"
+    await hub.shutdown()
+
+
+class _SpyAsyncHub:
+    def __init__(self) -> None:
+        self.subscribed: list[str] = []
+
+    async def subscribe(self, channel: str) -> None:
+        self.subscribed.append(channel)
+
+
+@pytest.mark.parametrize(
+    "backend_kind",
+    [
+        "asyncpg_native",
+        "asyncpg_hybrid",
+        "psycopg_native",
+        "psycopg_hybrid",
+        "psqlpy_native",
+        "psqlpy_hybrid",
+        "oracle_aq",
+    ],
+)
+async def test_async_event_backends_delegate_subscribe_to_hub(backend_kind: str) -> None:
+    """Native, hybrid, and AQ async event backends forward subscribe() to their underlying hub."""
+    backend: Any
+    if backend_kind == "asyncpg_native":
+        backend = AsyncpgEventsBackend(_HybridConfig())  # type: ignore[arg-type]
+    elif backend_kind == "asyncpg_hybrid":
+        backend = AsyncpgHybridEventsBackend(_HybridConfig(), _QueueFallback())  # type: ignore[arg-type]
+    elif backend_kind == "psycopg_native":
+        backend = PsycopgAsyncEventsBackend(_PsycopgNativeConfig())  # type: ignore[arg-type]
+    elif backend_kind == "psycopg_hybrid":
+        backend = PsycopgAsyncHybridEventsBackend(_PsycopgHybridConfig(), _QueueFallback())  # type: ignore[arg-type]
+    elif backend_kind == "psqlpy_native":
+        backend = PsqlpyEventsBackend(_PsqlpyNativeConfig())  # type: ignore[arg-type]
+    elif backend_kind == "psqlpy_hybrid":
+        backend = PsqlpyHybridEventsBackend(_PsqlpyHybridConfig(), _QueueFallback())  # type: ignore[arg-type]
+    else:
+        oracle_cfg_cls = type(
+            "_OracleNativeConfig", (_HybridConfig,), {"__module__": "sqlspec.adapters.oracledb.config"}
+        )
+        oracle_cfg = oracle_cfg_cls()
+        backend = OracleAsyncAQEventBackend(oracle_cfg)  # type: ignore[arg-type]
+
+    spy = _SpyAsyncHub()
+    backend._hub = spy
+    await backend.subscribe("alerts")
+
+    assert spy.subscribed == ["alerts"]
+
+
+class _CancellableAsyncpgConnection(_AsyncpgConnection):
+    def __init__(self) -> None:
+        super().__init__()
+        self.listen_started = asyncio.Event()
+        self.block_first_listen = True
+        self.removed_channels: list[str] = []
+        self.events: list[str] = []
+
+    async def add_listener(self, channel: str, callback: Any) -> None:
+        self.events.append(f"add_listener:{channel}")
+        await super().add_listener(channel, callback)
+
+    async def remove_listener(self, channel: str, callback: Any) -> None:
+        self.removed_channels.append(channel)
+        await super().remove_listener(channel, callback)
+
+    async def execute(self, statement: str) -> None:
+        self.events.append(f"execute:{statement}")
+        if statement.startswith("LISTEN ") and self.block_first_listen:
+            self.block_first_listen = False
+            self.listen_started.set()
+            await asyncio.Future()
+        await super().execute(statement)
+
+
+class _CancellablePsycopgAsyncConnection(_PsycopgAsyncConnection):
+    def __init__(self) -> None:
+        super().__init__()
+        self.listen_started = asyncio.Event()
+        self.block_first_listen = True
+
+    async def execute(self, statement: Any) -> None:
+        if self.block_first_listen:
+            self.block_first_listen = False
+            self.listen_started.set()
+            await asyncio.Future()
+        await super().execute(statement)
+
+
+@pytest.mark.parametrize("hub_kind", ["asyncpg", "psycopg"])
+async def test_async_hub_subscribe_cancellation_rolls_back_registration(hub_kind: str) -> None:
+    """Cancelling an in-flight subscribe() cleans up hub state so a retry issues LISTEN."""
+    if hub_kind == "asyncpg":
+        conn: Any = _CancellableAsyncpgConnection()
+        hub: Any = AsyncpgListenerHub(_AsyncpgConfig(conn))  # type: ignore[arg-type]
+    else:
+        conn = _CancellablePsycopgAsyncConnection()
+        hub = PsycopgAsyncListenerHub(_PsycopgAsyncConfig(conn))  # type: ignore[arg-type]
+
+    task = asyncio.create_task(hub.subscribe("alerts"))
+    await conn.listen_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert "alerts" not in hub._queues
+    if hub_kind == "asyncpg":
+        assert "alerts" not in hub._callbacks
+        assert conn.removed_channels == ["alerts"]
+
+    await hub.subscribe("alerts")
+    assert "alerts" in hub._queues
+    assert any("LISTEN" in stmt for stmt in conn.executed)
+    await hub.shutdown()
+
+
+async def test_asyncpg_hub_reconnect_registers_listener_before_listen() -> None:
+    """Reconnect re-subscription calls add_listener before LISTEN to avoid dropping notifications."""
+    first_conn = _CancellableAsyncpgConnection()
+    first_conn.block_first_listen = False
+    second_conn = _CancellableAsyncpgConnection()
+    second_conn.block_first_listen = False
+    hub = AsyncpgListenerHub(_AsyncpgConfig(first_conn, second_conn))  # type: ignore[arg-type]
+
+    await hub.subscribe("alerts")
+    first_conn.closed = True
+    async with hub._lock:
+        await hub._ensure_connection_locked()
+
+    assert second_conn.events == ["add_listener:alerts", 'execute:LISTEN "alerts"']
+    await hub.shutdown()

@@ -2275,8 +2275,16 @@ def _apply_adbc_json_serializer(
         Updated statement configuration.
     """
     parameter_config = statement_config.parameter_config
+    previous_dict_converter = parameter_config.type_coercion_map.get(dict)
     previous_list_converter = parameter_config.type_coercion_map.get(list)
     previous_tuple_converter = parameter_config.type_coercion_map.get(tuple)
+    if (
+        parameter_config.json_serializer == json_serializer
+        and previous_dict_converter == json_serializer
+        and previous_list_converter is not None
+        and previous_tuple_converter is not None
+    ):
+        return statement_config
 
     updated_parameter_config = parameter_config.with_json_serializers(json_serializer)
     updated_map = dict(updated_parameter_config.type_coercion_map)

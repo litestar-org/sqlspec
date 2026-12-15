@@ -31,6 +31,7 @@ from sqlspec.adapters.adbc.driver import AdbcDriver, AdbcExceptionHandler
 from sqlspec.adapters.adbc.pool import AdbcConnectionPool
 from sqlspec.config import ExtensionConfigs, SyncDatabaseConfig
 from sqlspec.core import StatementConfig
+from sqlspec.core.cache import StatementCacheHolder, resolve_statement_cache_size
 from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.core.config_runtime import (
     build_postgres_extension_probe_names,
@@ -570,6 +571,10 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
                     get_statement_config(derived._resolved_dialect), derived.driver_features
                 )
                 derived.driver_features.update(features)
+                if isinstance(derived.driver_features.get("_statement_cache_holder"), StatementCacheHolder):
+                    derived.driver_features["_statement_cache_holder"] = StatementCacheHolder(
+                        derived.statement_config, resolve_statement_cache_size(derived.driver_features)
+                    )
         derived._pool_config = cast("AdbcPoolConfig", dict(pool_config)) if pool_config is not None else None
         derived._validate_pool_settings(None)
         return derived

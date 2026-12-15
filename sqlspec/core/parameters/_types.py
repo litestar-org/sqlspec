@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.utils.type_converters import hash_callable
+
 if TYPE_CHECKING:
     from sqlspec.utils.dispatch import TypeDispatcher
 
@@ -27,6 +29,7 @@ __all__ = (
     "ParameterStyleConfig",
     "PositionalParameterOutput",
     "TypedParameter",
+    "hash_callable",
     "is_iterable_parameters",
     "wrap_with_type",
 )
@@ -310,17 +313,12 @@ class ParameterStyleConfig:
 
     def __hash__(self) -> int:
         if self._hash_cache is None:
-            coercion_items: tuple[tuple[type, Any], ...] | None = None
+            coercion_items: tuple[tuple[type, int], ...] | None = None
             if self.type_coercion_map:
-                items: list[tuple[type, Any]] = []
-                for key, value in sorted(self.type_coercion_map.items(), key=_coercion_item_sort_key):
-                    try:
-                        hash(value)
-                    except TypeError:
-                        items.append((key, id(value)))
-                    else:
-                        items.append((key, value))
-                coercion_items = tuple(items)
+                coercion_items = tuple(
+                    (key, hash_callable(value))
+                    for key, value in sorted(self.type_coercion_map.items(), key=_coercion_item_sort_key)
+                )
             hash_components = (
                 self.default_parameter_style.value,
                 frozenset(style.value for style in self.supported_parameter_styles),
@@ -333,17 +331,40 @@ class ParameterStyleConfig:
                 coercion_items,
                 self.has_native_list_expansion,
                 self.preserve_original_params_for_many,
-                id(self.output_transformer) if self.output_transformer else None,
+                hash_callable(self.output_transformer) if self.output_transformer is not None else None,
                 self.needs_static_script_compilation,
                 self.allow_mixed_parameter_styles,
                 self.preserve_parameter_format,
                 self.strict_named_parameters,
-                id(self.ast_transformer) if self.ast_transformer else None,
-                self.json_serializer,
-                self.json_deserializer,
+                hash_callable(self.ast_transformer) if self.ast_transformer is not None else None,
+                hash_callable(self.json_serializer) if self.json_serializer is not None else None,
+                hash_callable(self.json_deserializer) if self.json_deserializer is not None else None,
             )
             self._hash_cache = hash(hash_components)
         return self._hash_cache
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not ParameterStyleConfig:
+            return NotImplemented
+        if self is other:
+            return True
+        return (
+            self.default_parameter_style == other.default_parameter_style
+            and self.supported_parameter_styles == other.supported_parameter_styles
+            and self.supported_execution_parameter_styles == other.supported_execution_parameter_styles
+            and self.default_execution_parameter_style == other.default_execution_parameter_style
+            and self.type_coercion_map == other.type_coercion_map
+            and self.has_native_list_expansion == other.has_native_list_expansion
+            and self.needs_static_script_compilation == other.needs_static_script_compilation
+            and self.allow_mixed_parameter_styles == other.allow_mixed_parameter_styles
+            and self.preserve_parameter_format == other.preserve_parameter_format
+            and self.preserve_original_params_for_many == other.preserve_original_params_for_many
+            and self.output_transformer == other.output_transformer
+            and self.ast_transformer == other.ast_transformer
+            and self.json_serializer == other.json_serializer
+            and self.json_deserializer == other.json_deserializer
+            and self.strict_named_parameters == other.strict_named_parameters
+        )
 
     def __reduce__(self) -> "tuple[Any, ...]":
         """Reconstruct via the public ctor so copy/pickle work on mypyc native classes."""
@@ -745,6 +766,8 @@ def wrap_with_type(value: Any, semantic_name: "str | None" = None) -> Any:
     return value
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _TupleAdapter:
     __slots__ = ("_as_list", "_serializer")
 
@@ -756,6 +779,17 @@ class _TupleAdapter:
         if self._as_list:
             return self._serializer(list(value))
         return self._serializer(value)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _TupleAdapter:
+            return NotImplemented
+        return self._serializer == other._serializer and self._as_list == other._as_list
+
+    def __hash__(self) -> int:
+        return hash((_TupleAdapter, hash_callable(self._serializer), self._as_list))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_TupleAdapter, (self._serializer, self._as_list))
 
 
 def _coercion_item_sort_key(item: "tuple[type, Callable[[Any], Any]]") -> str:

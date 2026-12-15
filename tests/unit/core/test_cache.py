@@ -16,9 +16,11 @@ TTL-based expiration, and statistics tracking for monitoring
 across the entire SQLSpec system.
 """
 
+import gc
 import logging
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from typing import Any
 from unittest.mock import MagicMock
@@ -28,6 +30,8 @@ import pytest
 import sqlspec.core._pipeline as pipeline_module
 import sqlspec.core.cache as cache_module
 import sqlspec.core.hashing as hashing_module
+import sqlspec.core.parameters._processor as processor_module
+import sqlspec.core.parameters._transformers as transformers_module
 from sqlspec.core import (
     CacheConfig,
     CacheKey,
@@ -1518,3 +1522,112 @@ def _make_cached_query(sql: str) -> cache_module.CachedQuery:
         param_count=0,
         processed_state=ProcessedState(compiled_sql=sql, execution_parameters=[], operation_type="SELECT"),
     )
+
+
+def test_statement_cache_holder_weak_registry_releases_on_gc() -> None:
+    """Dead StatementCacheHolder instances are automatically released from _statement_cache_holders."""
+    clear_all_caches()
+    gc.collect()
+    baseline = len(cache_module._statement_cache_holders)
+
+    def _create_token_weakref() -> "weakref.ref[object]":
+        holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=4)
+        holder.query_cache.set("SELECT 1", _make_cached_query("SELECT 1"))
+        assert len(cache_module._statement_cache_holders) == baseline + 1
+        return weakref.ref(holder._registry_token)
+
+    token_ref = _create_token_weakref()
+    gc.collect()
+
+    assert token_ref() is None
+    assert len(cache_module._statement_cache_holders) == baseline
+
+
+def test_statement_cache_holder_weak_registry_keeps_over_128_live_holders() -> None:
+    """More than 128 live holders remain tracked and are all cleared by clear_all_caches."""
+    clear_all_caches()
+    gc.collect()
+    baseline = len(cache_module._statement_cache_holders)
+
+    def _build_holders() -> "list[cache_module.StatementCacheHolder]":
+        holders = [cache_module.StatementCacheHolder(StatementConfig(), max_size=2) for _ in range(160)]
+        for item in holders:
+            item.query_cache.set("SELECT 1", _make_cached_query("SELECT 1"))
+        return holders
+
+    live_holders = _build_holders()
+    assert len(cache_module._statement_cache_holders) == baseline + 160
+
+    clear_all_caches()
+
+    assert all(len(item.query_cache) == 0 for item in live_holders)
+    live_holders.clear()
+    gc.collect()
+    assert len(cache_module._statement_cache_holders) == baseline
+
+
+def test_statement_cache_holder_gc_during_global_cache_ops_safe() -> None:
+    """Concurrent garbage collection during global cache operations does not deadlock."""
+    clear_all_caches()
+    gc.collect()
+    baseline = len(cache_module._statement_cache_holders)
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+
+    def _churn_holders() -> None:
+        try:
+            for _ in range(40):
+                batch = [cache_module.StatementCacheHolder(StatementConfig(), max_size=2) for _ in range(8)]
+                for holder in batch:
+                    holder.query_cache.set("SELECT 1", _make_cached_query("SELECT 1"))
+                batch.clear()
+                gc.collect()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop_event.set()
+
+    worker = threading.Thread(target=_churn_holders)
+    worker.start()
+    iteration = 0
+    while not stop_event.is_set() or iteration < 12:
+        mode = iteration % 3
+        if mode == 0:
+            clear_all_caches()
+        elif mode == 1:
+            reset_stats_only()
+        else:
+            stats = get_cache_statistics()
+            assert "query" in stats
+        iteration += 1
+        if stop_event.is_set() and iteration >= 12:
+            break
+
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    assert errors == []
+    gc.collect()
+    assert len(cache_module._statement_cache_holders) == baseline
+
+
+def test_clear_all_caches_clears_rebind_and_type_coercion_caches() -> None:
+    """clear_all_caches also clears _REBIND_PROCESSORS, type coercion, and NULL-pruning caches."""
+    cfg = StatementConfig()
+    processor_module.get_rebind_processor(cfg.parameter_converter, cfg.parameter_validator)
+    fallbacks = processor_module.type_coercion_fallbacks({dict: str})
+    processor_module.type_coercion_dispatcher(fallbacks)
+    transformers_module.build_null_pruning_transform(dialect="postgres")
+
+    assert len(processor_module._REBIND_PROCESSORS) >= 1
+    assert len(processor_module._TYPE_COERCION_FALLBACKS_CACHE) >= 1
+    assert len(processor_module._TYPE_COERCION_DISPATCHERS) >= 1
+    assert len(processor_module._TYPE_COERCION_DISPATCHERS_BY_ID) >= 1
+    assert len(transformers_module._NULL_PRUNING_TRANSFORMS) >= 1
+
+    clear_all_caches()
+
+    assert len(processor_module._REBIND_PROCESSORS) == 0
+    assert len(processor_module._TYPE_COERCION_FALLBACKS_CACHE) == 0
+    assert len(processor_module._TYPE_COERCION_DISPATCHERS) == 0
+    assert len(processor_module._TYPE_COERCION_DISPATCHERS_BY_ID) == 0
+    assert len(transformers_module._NULL_PRUNING_TRANSFORMS) == 0

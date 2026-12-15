@@ -1,18 +1,19 @@
 """Unit tests for the Litestar channels backend payload budget and metrics."""
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import pytest
 
 from sqlspec.exceptions import EventChannelError
-from sqlspec.extensions.events import MAX_NOTIFY_BYTES, encode_notify_payload
+from sqlspec.extensions.events import MAX_NOTIFY_BYTES, AsyncEventChannel, encode_notify_payload
 from sqlspec.extensions.litestar.channels import SQLSpecChannelsBackend
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from sqlspec.extensions.events import AsyncEventChannel
 
 
 class _StubEventChannel:
@@ -94,3 +95,210 @@ def test_invalid_channel_prefix_rejected(channel_prefix: str) -> None:
     """Channel prefixes must be plain identifiers, including no trailing newline."""
     with pytest.raises(ValueError, match="channel_prefix"):
         SQLSpecChannelsBackend(cast("AsyncEventChannel", _StubEventChannel("notify")), channel_prefix=channel_prefix)
+
+
+class _GatedEventChannel:
+    """Event channel stub with controllable async subscribe readiness gate."""
+
+    def __init__(self, *, subscribe_error: "Exception | None" = None) -> None:
+        self.backend_name = "notify"
+        self.subscribe_started = asyncio.Event()
+        self.release_subscribe = asyncio.Event()
+        self.subscribe_calls: list[str] = []
+        self.subscribe_error = subscribe_error
+
+    async def subscribe(self, channel: str) -> None:
+        self.subscribe_calls.append(channel)
+        self.subscribe_started.set()
+        await self.release_subscribe.wait()
+        if self.subscribe_error is not None:
+            raise self.subscribe_error
+
+    async def iter_events(self, _channel: str, *, poll_interval: float) -> "Any":
+        _ = poll_interval
+        await asyncio.sleep(3600)
+        if False:
+            yield None
+
+    async def ack(self, _event_id: str) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+    def metrics_snapshot(self) -> "dict[str, float]":
+        return {}
+
+
+class _MemoryAsyncpgNotifyConnection:
+    """In-memory connection matching asyncpg LISTEN/NOTIFY drop-before-listen behavior."""
+
+    def __init__(self) -> None:
+        self.callbacks: dict[str, Any] = {}
+        self.listened: set[str] = set()
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def add_listener(self, channel: str, callback: Any) -> None:
+        self.callbacks[channel] = callback
+
+    async def remove_listener(self, channel: str, _callback: Any) -> None:
+        self.callbacks.pop(channel, None)
+
+    async def begin(self) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+    async def execute_many(self, raw_sql: str, parameter_sets: "list[tuple[str, str]]") -> None:
+        if raw_sql.startswith("SELECT pg_notify("):
+            for channel, payload in parameter_sets:
+                callback = self.callbacks.get(channel)
+                if callback is not None and channel in self.listened:
+                    callback(self, 1, channel, payload)
+
+    async def execute(self, statement: Any) -> None:
+        raw_sql = statement.sql if hasattr(statement, "sql") else str(statement)
+        if raw_sql.startswith("LISTEN "):
+            self.listened.add(raw_sql.removeprefix("LISTEN ").strip().strip('"'))
+            return
+        if raw_sql.startswith("UNLISTEN "):
+            self.listened.discard(raw_sql.removeprefix("UNLISTEN ").strip().strip('"'))
+            return
+        if raw_sql.startswith("SELECT pg_notify(") and hasattr(statement, "positional_parameters"):
+            channel, payload = statement.positional_parameters
+            callback = self.callbacks.get(channel)
+            if callback is not None and channel in self.listened:
+                callback(self, 1, channel, payload)
+
+
+class _NoSubscribeEventChannel:
+    """Stub lacking subscribe() to verify polling or custom backend compatibility."""
+
+    def __init__(self) -> None:
+        self.backend_name = "poll_queue"
+        self.yielded = False
+
+    async def iter_events(self, _channel: str, *, poll_interval: float) -> "Any":
+        _ = poll_interval
+        if not self.yielded:
+            self.yielded = True
+            yield type("_Msg", (), {"event_id": "1", "payload": {"data_b64": "Zmlyc3Q="}})()
+        await asyncio.sleep(0)
+
+    async def ack(self, _event_id: str) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+    def metrics_snapshot(self) -> "dict[str, float]":
+        return {}
+
+
+async def test_subscribe_awaits_event_channel_subscribe_before_returning() -> None:
+    """subscribe() waits until the background worker completes listener setup."""
+    stub = _GatedEventChannel()
+    backend = SQLSpecChannelsBackend(cast("AsyncEventChannel", stub))
+    await backend.on_startup()
+
+    sub_task = asyncio.create_task(backend.subscribe(["chat"]))
+    await stub.subscribe_started.wait()
+    await asyncio.sleep(0)
+
+    assert not sub_task.done()
+    stub.release_subscribe.set()
+    await sub_task
+    assert len(stub.subscribe_calls) == 1
+
+    await backend.on_shutdown()
+
+
+async def test_subscribe_concurrent_callers_wait_until_listener_ready() -> None:
+    """Concurrent subscribe() calls for the same channel both block until listener setup finishes."""
+    stub = _GatedEventChannel()
+    backend = SQLSpecChannelsBackend(cast("AsyncEventChannel", stub))
+    await backend.on_startup()
+
+    first_task = asyncio.create_task(backend.subscribe(["chat"]))
+    await stub.subscribe_started.wait()
+    second_task = asyncio.create_task(backend.subscribe(["chat"]))
+    await asyncio.sleep(0)
+
+    assert not first_task.done()
+    assert not second_task.done()
+    stub.release_subscribe.set()
+    await asyncio.gather(first_task, second_task)
+    assert len(stub.subscribe_calls) == 1
+
+    await backend.on_shutdown()
+
+
+async def test_subscribe_delivers_immediate_publish_without_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Messages published immediately after subscribe() arrive via native AsyncpgListenerHub without sleep."""
+    pytest.importorskip("asyncpg")
+    from sqlspec.adapters.asyncpg import AsyncpgConfig
+
+    conn = _MemoryAsyncpgNotifyConnection()
+    config = AsyncpgConfig(
+        connection_config={"dsn": "postgresql://localhost/test"}, extension_config={"events": {"backend": "notify"}}
+    )
+
+    @asynccontextmanager
+    async def _provide_connection(*_args: Any, **_kwargs: Any) -> AsyncIterator[_MemoryAsyncpgNotifyConnection]:
+        yield conn
+
+    @asynccontextmanager
+    async def _provide_session(*_args: Any, **_kwargs: Any) -> AsyncIterator[_MemoryAsyncpgNotifyConnection]:
+        yield conn
+
+    monkeypatch.setattr(config, "provide_connection", _provide_connection)
+    monkeypatch.setattr(config, "provide_session", _provide_session)
+
+    backend = SQLSpecChannelsBackend(AsyncEventChannel(config), poll_interval=0.2)
+    await backend.on_startup()
+    stream = backend.stream_events()
+
+    await backend.subscribe(["chat"])
+    await backend.publish(b"hello", ["chat"])
+    channel, payload = await asyncio.wait_for(anext(stream), timeout=1.0)
+
+    assert (channel, payload) == ("chat", b"hello")
+    await backend.on_shutdown()
+
+
+async def test_subscribe_propagates_startup_error_and_cleans_up() -> None:
+    """Listener startup errors surface directly from subscribe() and leave no active task mappings."""
+    stub = _GatedEventChannel(subscribe_error=RuntimeError("listen failed"))
+    stub.release_subscribe.set()
+    backend = SQLSpecChannelsBackend(cast("AsyncEventChannel", stub))
+    await backend.on_startup()
+
+    with pytest.raises(RuntimeError, match="listen failed"):
+        await backend.subscribe(["chat"])
+
+    assert backend._tasks == {}
+    assert backend._ready_states == {}
+    assert backend._to_db_channel == {}
+    assert backend._to_litestar_channel == {}
+    await backend.on_shutdown()
+
+
+async def test_subscribe_works_with_stub_lacking_subscribe_method() -> None:
+    """Backends or stubs without subscribe() remain compatible with SQLSpecChannelsBackend.subscribe()."""
+    stub = _NoSubscribeEventChannel()
+    backend = SQLSpecChannelsBackend(cast("AsyncEventChannel", stub), poll_interval=0.05)
+    await backend.on_startup()
+    stream = backend.stream_events()
+
+    await backend.subscribe(["chat"])
+    channel, payload = await asyncio.wait_for(anext(stream), timeout=1.0)
+
+    assert (channel, payload) == ("chat", b"first")
+    await backend.on_shutdown()

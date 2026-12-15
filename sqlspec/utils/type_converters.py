@@ -4,6 +4,8 @@ import decimal
 from typing import TYPE_CHECKING, Any, Protocol, final
 from uuid import UUID
 
+from mypy_extensions import mypyc_attr
+
 from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.module_loader import import_optional_attr
 from sqlspec.utils.uuids import uuid_from_int
@@ -25,6 +27,7 @@ __all__ = (
     "build_json_tuple_converter",
     "build_nested_decimal_normalizer",
     "build_uuid_coercions",
+    "hash_callable",
     "should_json_encode_sequence",
     "time_iso_convert",
 )
@@ -37,6 +40,7 @@ _DECIMAL_NORMALIZER_DISPATCHER = TypeDispatcher["Callable[['_DecimalNormalizer',
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _DecimalNormalizer:
     __slots__ = ("_decimal_converter",)
 
@@ -49,8 +53,27 @@ class _DecimalNormalizer:
             return value
         return handler(self, value)
 
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _DecimalNormalizer:
+            return NotImplemented
+        return self._decimal_converter == other._decimal_converter
+
+    def __hash__(self) -> int:
+        return hash((_DecimalNormalizer, hash_callable(self._decimal_converter)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_DecimalNormalizer, (self._decimal_converter,))
+
     def convert_decimal(self, value: "decimal.Decimal") -> Any:
         return self._decimal_converter(value)
+
+
+def hash_callable(value: Any) -> int:
+    """Return a hash for a callable or converter, falling back to object identity."""
+    try:
+        return hash(value)
+    except TypeError:
+        return id(value)
 
 
 def time_iso_convert(value: "dt.date | dt.datetime | dt.time") -> str:
@@ -123,6 +146,7 @@ def build_uuid_coercions(*, native: bool = False) -> "dict[type[Any], Callable[[
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonListConverter:
     __slots__ = ("_preserve_arrays", "_serializer")
 
@@ -137,8 +161,20 @@ class _JsonListConverter:
             return value
         return self._serializer(value)
 
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _JsonListConverter:
+            return NotImplemented
+        return self._serializer == other._serializer and self._preserve_arrays == other._preserve_arrays
+
+    def __hash__(self) -> int:
+        return hash((_JsonListConverter, hash_callable(self._serializer), self._preserve_arrays))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_JsonListConverter, (self._serializer, self._preserve_arrays))
+
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _JsonTupleConverter:
     __slots__ = ("_list_converter",)
 
@@ -149,6 +185,17 @@ class _JsonTupleConverter:
         if not value:
             return value
         return self._list_converter(list(value))
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _JsonTupleConverter:
+            return NotImplemented
+        return self._list_converter == other._list_converter
+
+    def __hash__(self) -> int:
+        return hash((_JsonTupleConverter, hash(self._list_converter)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_JsonTupleConverter, (self._list_converter,))
 
 
 def _normalize_decimal_value(normalizer: "_DecimalNormalizer", value: Any) -> Any:
