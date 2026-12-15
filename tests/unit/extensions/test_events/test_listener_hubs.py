@@ -16,6 +16,7 @@ import pytest
 from sqlspec.adapters.asyncpg.events._hub import AsyncpgListenerHub
 from sqlspec.adapters.asyncpg.events.backend import AsyncpgEventsBackend, AsyncpgHybridEventsBackend
 from sqlspec.adapters.oracledb.events import _hub as oracle_hub
+from sqlspec.adapters.oracledb.events.backend import OracleAsyncAQEventBackend
 from sqlspec.adapters.psqlpy.events._hub import PsqlpyListenerHub
 from sqlspec.adapters.psqlpy.events.backend import PsqlpyEventsBackend, PsqlpyHybridEventsBackend
 from sqlspec.adapters.psycopg.events._hub import PsycopgAsyncListenerHub, PsycopgSyncListenerHub
@@ -1215,3 +1216,70 @@ async def test_oracle_aq_hubs_set_deqoptions_correlation_to_normalized_channel(i
 
     assert payload == {"channel": "OrderEvents", "payload": {"id": 1}}
     assert queue_handle.deqoptions.correlation == "OrderEvents"
+
+
+@pytest.mark.parametrize("hub_kind", ["asyncpg", "psycopg", "psqlpy"])
+async def test_async_hub_subscribe_registers_caller_queue_immediately(hub_kind: str) -> None:
+    """subscribe() pre-registers the calling task's consumer queue before dequeue() runs."""
+    if hub_kind == "asyncpg":
+        hub: Any = AsyncpgListenerHub(_AsyncpgConfig(_AsyncpgConnection()))  # type: ignore[arg-type]
+    elif hub_kind == "psycopg":
+        hub = PsycopgAsyncListenerHub(_PsycopgAsyncConfig(_PsycopgAsyncConnection()))  # type: ignore[arg-type]
+    else:
+        hub = PsqlpyListenerHub(_PsqlpyConfig())  # type: ignore[arg-type]
+
+    await hub.subscribe("alerts")
+    hub._dispatch("alerts", "immediate-payload")
+
+    assert await hub.dequeue("alerts", 0.01) == "immediate-payload"
+    await hub.shutdown()
+
+
+class _SpyAsyncHub:
+    def __init__(self) -> None:
+        self.subscribed: list[str] = []
+
+    async def subscribe(self, channel: str) -> None:
+        self.subscribed.append(channel)
+
+
+@pytest.mark.parametrize(
+    "backend_kind",
+    [
+        "asyncpg_native",
+        "asyncpg_hybrid",
+        "psycopg_native",
+        "psycopg_hybrid",
+        "psqlpy_native",
+        "psqlpy_hybrid",
+        "oracle_aq",
+    ],
+)
+async def test_async_event_backends_delegate_subscribe_to_hub(backend_kind: str) -> None:
+    """Native, hybrid, and AQ async event backends forward subscribe() to their underlying hub."""
+    backend: Any
+    if backend_kind == "asyncpg_native":
+        backend = AsyncpgEventsBackend(_HybridConfig())  # type: ignore[arg-type]
+    elif backend_kind == "asyncpg_hybrid":
+        backend = AsyncpgHybridEventsBackend(_HybridConfig(), _QueueFallback())  # type: ignore[arg-type]
+    elif backend_kind == "psycopg_native":
+        backend = PsycopgAsyncEventsBackend(_PsycopgNativeConfig())  # type: ignore[arg-type]
+    elif backend_kind == "psycopg_hybrid":
+        backend = PsycopgAsyncHybridEventsBackend(_PsycopgHybridConfig(), _QueueFallback())  # type: ignore[arg-type]
+    elif backend_kind == "psqlpy_native":
+        backend = PsqlpyEventsBackend(_PsqlpyNativeConfig())  # type: ignore[arg-type]
+    elif backend_kind == "psqlpy_hybrid":
+        backend = PsqlpyHybridEventsBackend(_PsqlpyHybridConfig(), _QueueFallback())  # type: ignore[arg-type]
+    else:
+        oracle_cfg = _HybridConfig()
+        oracle_cfg_cls = type(
+            "_OracleNativeConfig", (_HybridConfig,), {"__module__": "sqlspec.adapters.oracledb.config"}
+        )
+        oracle_cfg = oracle_cfg_cls()
+        backend = OracleAsyncAQEventBackend(oracle_cfg)  # type: ignore[arg-type]
+
+    spy = _SpyAsyncHub()
+    backend._hub = spy
+    await backend.subscribe("alerts")
+
+    assert spy.subscribed == ["alerts"]

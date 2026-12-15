@@ -17,6 +17,7 @@ else:
     from arrow_odbc import Error as ArrowOdbcError
 
 import sqlspec.adapters.arrow_odbc.config as arrow_odbc_config
+import sqlspec.core.cache as cache_module
 from sqlspec.adapters.arrow_odbc import (
     ArrowOdbcConfig,
     ArrowOdbcDriver,
@@ -678,3 +679,29 @@ def test_server_takes_precedence_over_host_alias(params: dict[str, Any], dialect
     connection_string, _ = build_connection_config(params, dialect=dialect)
 
     assert connection_string == expected
+
+
+def test_arrow_odbc_session_reuses_config_statement_config_and_holder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated ArrowOdbcConfig.provide_session calls reuse statement_config and StatementCacheHolder."""
+    monkeypatch.setattr(arrow_odbc_config, "arrow_odbc_connect", lambda *_a, **_kw: _RecordingConnection())
+    config = ArrowOdbcConfig(connection_config={"driver": "ODBC Driver 18 for SQL Server", "server": "localhost"})
+    expected_holder = config.driver_features["_statement_cache_holder"]
+
+    with config.provide_session() as driver_a:
+        assert driver_a.statement_config is config.statement_config
+        assert driver_a._cache_holder is expected_holder
+
+    with config.provide_session() as driver_b:
+        assert driver_b.statement_config is config.statement_config
+        assert driver_b._cache_holder is expected_holder
+
+
+def test_arrow_odbc_derive_pool_preserves_storage_capabilities_and_holder() -> None:
+    """ArrowOdbcConfig.derive_pool preserves storage_capabilities and attaches a matching holder."""
+    config = ArrowOdbcConfig(connection_config={"dsn": "analytics"})
+    derived = config.derive_pool()
+    holder = derived.driver_features.get("_statement_cache_holder")
+
+    assert "storage_capabilities" in derived.driver_features
+    assert isinstance(holder, cache_module.StatementCacheHolder)
+    assert holder.statement_config is derived.statement_config

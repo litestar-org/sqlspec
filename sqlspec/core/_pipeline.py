@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, cast, final
 from mypy_extensions import mypyc_attr
 
 from sqlspec.core.compiler import CompiledSQL, SQLProcessor
+from sqlspec.core.parameters._types import hash_callable
 
 if TYPE_CHECKING:
     import sqlglot.expressions as exp
@@ -217,9 +218,13 @@ class StatementPipelineRegistry:
         param_config = config.parameter_config
         converter_type = type(config.parameter_converter) if config.parameter_converter else None
         validator_type = type(config.parameter_validator) if config.parameter_validator else None
-        param_output_transformer_id = id(param_config.output_transformer) if param_config.output_transformer else None
-        param_ast_transformer_id = id(param_config.ast_transformer) if param_config.ast_transformer else None
-        supplement = (converter_type, validator_type, param_output_transformer_id, param_ast_transformer_id)
+        param_output_transformer_hash = (
+            hash_callable(param_config.output_transformer) if param_config.output_transformer is not None else None
+        )
+        param_ast_transformer_hash = (
+            hash_callable(param_config.ast_transformer) if param_config.ast_transformer is not None else None
+        )
+        supplement = (converter_type, validator_type, param_output_transformer_hash, param_ast_transformer_hash)
         fingerprint = hashlib.blake2b(repr((config_hash, supplement)).encode(), digest_size=8).hexdigest()
         full_fingerprint = f"pipeline::{fingerprint}"
 
@@ -240,9 +245,9 @@ class StatementPipelineRegistry:
         return (
             type(cached_config.parameter_converter) is type(config.parameter_converter)
             and type(cached_config.parameter_validator) is type(config.parameter_validator)
-            and cached_params.output_transformer is target_params.output_transformer
-            and cached_params.ast_transformer is target_params.ast_transformer
-            and cached_config.output_transformer is config.output_transformer
+            and bool(cached_params.output_transformer == target_params.output_transformer)
+            and bool(cached_params.ast_transformer == target_params.ast_transformer)
+            and bool(cached_config.output_transformer == config.output_transformer)
         )
 
 

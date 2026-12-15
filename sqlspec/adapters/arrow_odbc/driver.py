@@ -178,7 +178,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
             statement_config = build_statement_config(dialect=statement_dialect).replace(
                 enable_caching=get_cache_config().compiled_cache_enabled
             )
-        else:
+        elif statement_config.dialect != statement_dialect:
             statement_config = statement_config.replace(dialect=statement_dialect)
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=features)

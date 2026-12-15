@@ -1,13 +1,17 @@
 """Unit tests for the ADBC compiled cache-hit executor."""
 
+import gc
 from collections.abc import Generator
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
+import sqlspec.core._pipeline as pipeline_module
+import sqlspec.core.cache as cache_module
 from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver
-from sqlspec.adapters.adbc.core import execute_cache_hit
-from sqlspec.core.cache import CachedQuery
+from sqlspec.adapters.adbc.core import apply_driver_features, execute_cache_hit, get_statement_config
+from sqlspec.core.cache import CachedQuery, clear_all_caches
 from sqlspec.exceptions import DataError, UniqueViolationError
 from sqlspec.utils.correlation import CorrelationContext
 
@@ -197,3 +201,74 @@ def test_cache_hit_tags_snowflake_cursors_with_query_tag_and_correlation(session
         {"adbc_stmt_kwargs": {"adbc.snowflake.statement.query_tag": "etl:req-1"}},
         {"adbc_stmt_kwargs": {"adbc.snowflake.statement.query_tag": "etl"}},
     ]
+
+
+def test_adbc_repeated_sessions_share_cache_holder_and_pipeline() -> None:
+    """Repeated AdbcConfig.provide_session calls reuse one StatementCacheHolder and one _StatementPipeline."""
+    pytest.importorskip("adbc_driver_sqlite")
+    clear_all_caches()
+    config = AdbcConfig(connection_config={"driver_name": "adbc_driver_sqlite", "uri": ":memory:"})
+    expected_holder = config.driver_features["_statement_cache_holder"]
+
+    with config.provide_session() as driver_a:
+        assert driver_a.statement_config is config.statement_config
+        assert driver_a._cache_holder is expected_holder
+        assert driver_a.select_value("SELECT 1") == 1
+
+    with config.provide_session() as driver_b:
+        assert driver_b.statement_config is config.statement_config
+        assert driver_b._cache_holder is expected_holder
+        assert driver_b.select_value("SELECT 1") == 1
+        assert driver_b._cache_holder.query_cache.get_stats().hits >= 1
+
+    assert len(pipeline_module._PIPELINE_REGISTRY._pipelines) == 1
+
+
+def test_adbc_ephemeral_configs_release_holders_and_share_one_pipeline() -> None:
+    """Short-lived AdbcConfig instances release cache holders on GC while sharing one pipeline."""
+    pytest.importorskip("adbc_driver_sqlite")
+    clear_all_caches()
+    gc.collect()
+    baseline_holders = len(cache_module._statement_cache_holders)
+
+    def _run_ephemeral() -> None:
+        cfg = AdbcConfig(connection_config={"driver_name": "adbc_driver_sqlite", "uri": ":memory:"})
+        with cfg.provide_session() as driver:
+            assert driver.select_value("SELECT 1") == 1
+
+    for _ in range(3):
+        _run_ephemeral()
+
+    gc.collect()
+    assert len(cache_module._statement_cache_holders) == baseline_holders
+    assert len(pipeline_module._PIPELINE_REGISTRY._pipelines) == 1
+
+
+def test_adbc_derive_pool_refreshes_statement_cache_holder() -> None:
+    """AdbcConfig.derive_pool attaches a StatementCacheHolder bound to derived.statement_config."""
+    pytest.importorskip("adbc_driver_sqlite")
+    config = AdbcConfig(connection_config={"driver_name": "adbc_driver_sqlite", "uri": ":memory:"})
+    derived = config.derive_pool(connection_config_overrides={"driver_name": "adbc_driver_sqlite", "uri": ":memory:"})
+    holder = derived.driver_features.get("_statement_cache_holder")
+
+    assert isinstance(holder, cache_module.StatementCacheHolder)
+    assert holder.statement_config is derived.statement_config
+
+
+def test_adbc_driver_preserves_mssql_tsql_holder_and_standalone_defaults() -> None:
+    """MSSQL tsql sessions reuse the config holder while standalone drivers still populate defaults."""
+    mssql_cfg, mssql_features = apply_driver_features(get_statement_config("mssql"), {})
+    mssql_holder = cache_module.StatementCacheHolder(mssql_cfg)
+    session_features = {**mssql_features, "_statement_cache_holder": mssql_holder}
+    mock_conn = MagicMock()
+    mock_conn.adbc_get_info.return_value = {"vendor_name": "Microsoft SQL Server"}
+
+    reused_driver = AdbcDriver(mock_conn, statement_config=mssql_cfg, driver_features=session_features)
+    assert reused_driver.statement_config is mssql_cfg
+    assert reused_driver._cache_holder is mssql_holder
+
+    snowflake_conn = MagicMock()
+    snowflake_conn.adbc_get_info.return_value = {"vendor_name": "Snowflake"}
+    standalone_driver = AdbcDriver(snowflake_conn, dialect="snowflake")
+    assert standalone_driver.driver_features["enable_lowercase_column_names"] is True
+    assert "json_serializer" in standalone_driver.driver_features

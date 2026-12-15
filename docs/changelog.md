@@ -7,6 +7,13 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.76.2 - Cache holder weak references, adapter config reuse, and channels subscribe readiness
+
+**Fixed:**
+
+* Fixed ephemeral `StatementCacheHolder` retention and per-session `StatementPipelineRegistry` misses: switched `_statement_cache_holders` in `sqlspec.core.cache` to weak token references on native holders, cleared rebind and type-coercion fallback caches in `clear_all_caches()`, bounded `StatementConfig._dialect_variants`, implemented value-based `__eq__`, `__hash__`, and `__reduce__` across parameter callable wrappers (`_TupleAdapter`, `_NullPruningTransform`, `_LiteralInliningTransform`, `_JsonListConverter`, `_JsonTupleConverter`, `_DecimalNormalizer`, `_SnowflakeTupleConverter`), aligned `ParameterStyleConfig` and `StatementPipelineRegistry` callable hashing and equality, and preserved `StatementConfig` identity and `derive_pool()` holder sync in `AdbcDriver`, `AdbcConfig`, `ArrowOdbcDriver`, and `ArrowOdbcConfig`. ([#1028](https://github.com/litestar-org/sqlspec/issues/1028))
+* Fixed `SQLSpecChannelsBackend.subscribe()` returning before listener subscriptions were ready: awaited per-task listener registration across `AsyncEventChannel.subscribe()`, `AsyncpgListenerHub`, `PsycopgAsyncListenerHub`, `PsqlpyListenerHub`, and `OracleAsyncAQHub` on the stream worker task before resolving `subscribe()`, and propagated startup errors cleanly. ([#1027](https://github.com/litestar-org/sqlspec/issues/1027))
+
 ### v0.76.1 - Compiled hot-path optimizations, unified tuple hydration, msgspec alignment, and adapter fixes
 
 **Added:**

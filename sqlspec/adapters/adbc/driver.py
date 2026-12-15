@@ -43,7 +43,7 @@ from sqlspec.adapters.adbc.core import (
     resolve_rowcount,
 )
 from sqlspec.adapters.adbc.data_dictionary import AdbcDataDictionary
-from sqlspec.core.cache import get_cache_config
+from sqlspec.core.cache import StatementCacheHolder, get_cache_config
 from sqlspec.core.parameters._registry import register_driver_profile
 from sqlspec.core.parameters._validator import ParameterValidator
 from sqlspec.core.result._base import DMLResult, build_arrow_result_from_reader, build_arrow_result_from_table
@@ -281,29 +281,44 @@ class AdbcDriver(SyncDriverAdapterBase):
         fallback_dialect = dialect or configured_dialect
         self._detected_dialect = detect_dialect(connection, logger, fallback_dialect=fallback_dialect)
         self._is_flightsql = self._detect_flightsql_connection(connection)
+        statement_config_replaced = False
 
         if statement_config is None:
             base_config = get_statement_config(self._detected_dialect)
             statement_config = base_config.replace(enable_caching=get_cache_config().compiled_cache_enabled)
+            statement_config_replaced = True
         elif (
             dialect is None
             and configured_dialect
             and self._detected_dialect != configured_dialect
             and not (self._detected_dialect == "postgres" and is_postgres_dialect(configured_dialect))
+            and not (self._detected_dialect == "mssql" and configured_dialect == "tsql")
         ):
             base_config = get_statement_config(self._detected_dialect)
             statement_config = base_config.replace(enable_caching=statement_config.enable_caching)
+            statement_config_replaced = True
 
-        explicit_lowercase = bool(driver_features and "enable_lowercase_column_names" in driver_features)
-        statement_config, normalized_features = apply_driver_features(statement_config, driver_features)
-        if not explicit_lowercase and (dialect or self._detected_dialect) in {
-            "oracle",
-            "db2",
-            "snowflake",
-            "teradata",
-            "vantage",
-        }:
-            normalized_features["enable_lowercase_column_names"] = True
+        shared_holder = driver_features.get("_statement_cache_holder") if driver_features else None
+        if (
+            not statement_config_replaced
+            and driver_features is not None
+            and isinstance(shared_holder, StatementCacheHolder)
+            and shared_holder.statement_config is statement_config
+            and "json_serializer" in driver_features
+            and "enable_lowercase_column_names" in driver_features
+        ):
+            normalized_features = driver_features
+        else:
+            explicit_lowercase = bool(driver_features and "enable_lowercase_column_names" in driver_features)
+            statement_config, normalized_features = apply_driver_features(statement_config, driver_features)
+            if not explicit_lowercase and (dialect or self._detected_dialect) in {
+                "oracle",
+                "db2",
+                "snowflake",
+                "teradata",
+                "vantage",
+            }:
+                normalized_features["enable_lowercase_column_names"] = True
         super().__init__(connection=connection, statement_config=statement_config, driver_features=normalized_features)
         self.dialect = statement_config.dialect
         self._dialect_name = dialect or resolve_dialect_name(self.dialect)

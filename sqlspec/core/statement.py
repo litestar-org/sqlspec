@@ -31,7 +31,7 @@ from sqlspec.core.compiler import PROCESSED_STATE_SLOTS, OperationProfile, Opera
 from sqlspec.core.explain import ExplainFormat, ExplainOptions
 from sqlspec.core.hashing import hash_filters
 from sqlspec.core.parameters._converter import ParameterConverter
-from sqlspec.core.parameters._processor import ParameterProcessor, structural_fingerprint
+from sqlspec.core.parameters._processor import ParameterProcessor, get_rebind_processor, structural_fingerprint
 from sqlspec.core.parameters._types import ParameterProfile, ParameterStyle, ParameterStyleConfig
 from sqlspec.core.parameters._validator import ParameterValidator, unescape_qmark_operator
 from sqlspec.core.query_modifiers import (
@@ -1833,17 +1833,7 @@ class SQL:
     @staticmethod
     def _get_rebind_processor(config: "StatementConfig") -> ParameterProcessor:
         """Return a shared stateless ParameterProcessor for cached-statement rebinding."""
-        converter = config.parameter_converter
-        validator = config.parameter_validator
-        key = (id(converter), id(validator))
-        cached = _REBIND_PROCESSORS.get(key)
-        if cached is not None and cached[0] is converter and cached[1] is validator:
-            return cached[2]
-        if len(_REBIND_PROCESSORS) >= _REBIND_PROCESSOR_CACHE_MAX_SIZE:
-            _REBIND_PROCESSORS.clear()
-        processor = ParameterProcessor(converter=converter, validator=validator, cache_max_size=0)
-        _REBIND_PROCESSORS[key] = (converter, validator, processor)
-        return processor
+        return get_rebind_processor(config.parameter_converter, config.parameter_validator)
 
     @staticmethod
     def _parse_order_item(order_item: str, dialect: "str | None", enable_parsing: bool) -> exp.Expr:
@@ -2222,7 +2212,8 @@ class StatementConfig:
         if derived is None:
             derived = self.replace(dialect=dialect)
             derived.freeze()
-            variants[dialect] = derived
+            if len(variants) < _DIALECT_VARIANT_CACHE_MAX_SIZE:
+                variants[dialect] = derived
         return derived
 
     def _with_script_mode(self) -> "StatementConfig":
@@ -2247,6 +2238,8 @@ class StatementConfig:
 
     def _compare_parameter_configs(self, config1: Any, config2: Any) -> bool:
         """Compare parameter configs."""
+        if isinstance(config1, ParameterStyleConfig) and isinstance(config2, ParameterStyleConfig):
+            return config1 == config2
         return bool(
             config1.default_parameter_style == config2.default_parameter_style
             and config1.supported_parameter_styles == config2.supported_parameter_styles
@@ -2277,8 +2270,7 @@ class StatementConfig:
 
 
 _DEFAULT_CONFIG: "StatementConfig | None" = None
-_REBIND_PROCESSORS: "dict[tuple[int, int], tuple[Any, Any, ParameterProcessor]]" = {}
-_REBIND_PROCESSOR_CACHE_MAX_SIZE: Final[int] = 256
+_DIALECT_VARIANT_CACHE_MAX_SIZE: Final[int] = 32
 
 
 def get_default_config() -> StatementConfig:

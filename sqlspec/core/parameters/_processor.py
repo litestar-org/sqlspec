@@ -36,6 +36,9 @@ from sqlspec.utils.dispatch import _NO_MATCH, TypeDispatcher
 __all__ = (
     "ParameterProcessor",
     "apply_type_coercion",
+    "clear_rebind_processor_cache",
+    "clear_type_coercion_caches",
+    "get_rebind_processor",
     "structural_fingerprint",
     "type_coercion_dispatcher",
     "type_coercion_fallbacks",
@@ -49,10 +52,12 @@ _MruEntry: TypeAlias = tuple[
 
 _DOLLAR_PARSE_STYLES: "frozenset[ParameterStyle]" = frozenset({ParameterStyle.NUMERIC, ParameterStyle.NAMED_DOLLAR})
 _FALLBACK_CACHE_MAX_SIZE: Final[int] = 256
+_REBIND_PROCESSOR_CACHE_MAX_SIZE: Final[int] = 256
 _MANY_MIN_ROWS: Final[int] = 2
 _NONE_TYPE: Final[type] = type(None)
 _WRAPPABLE_TYPES: Final[tuple[type, ...]] = (bool, Decimal, datetime, date, time, bytes)
 
+_REBIND_PROCESSORS: Final[dict[tuple[int, int], tuple[Any, Any, "ParameterProcessor"]]] = {}
 _TYPE_COERCION_DISPATCHERS: Final[dict[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]] = {}
 _TYPE_COERCION_DISPATCHERS_BY_ID: Final[
     dict[int, tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]]
@@ -2173,6 +2178,31 @@ def executes_qmark(config: "ParameterStyleConfig") -> bool:
         return True
     supported = config.supported_execution_parameter_styles
     return supported is not None and ParameterStyle.QMARK in supported
+
+
+def get_rebind_processor(converter: "ParameterConverter", validator: "ParameterValidator") -> ParameterProcessor:
+    """Return a shared stateless ParameterProcessor for cached-statement rebinding."""
+    key = (id(converter), id(validator))
+    cached = _REBIND_PROCESSORS.get(key)
+    if cached is not None and cached[0] is converter and cached[1] is validator:
+        return cached[2]
+    if len(_REBIND_PROCESSORS) >= _REBIND_PROCESSOR_CACHE_MAX_SIZE:
+        _REBIND_PROCESSORS.clear()
+    processor = ParameterProcessor(converter=converter, validator=validator, cache_max_size=0)
+    _REBIND_PROCESSORS[key] = (converter, validator, processor)
+    return processor
+
+
+def clear_rebind_processor_cache() -> None:
+    """Clear the cached rebind parameter processor lookup table."""
+    _REBIND_PROCESSORS.clear()
+
+
+def clear_type_coercion_caches() -> None:
+    """Clear process-wide type coercion fallback and dispatcher caches."""
+    _TYPE_COERCION_DISPATCHERS.clear()
+    _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
+    _TYPE_COERCION_FALLBACKS_CACHE.clear()
 
 
 def _make_cache_key_tuple(

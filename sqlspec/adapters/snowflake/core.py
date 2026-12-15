@@ -13,7 +13,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.snowflake.type_converter import SnowflakeOutputConverter
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
-from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
+from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, hash_callable
 from sqlspec.core.statement import StatementConfig
 from sqlspec.data_dictionary.dialects.snowflake.config import format_snowflake_identifier
 from sqlspec.exceptions import (
@@ -674,6 +674,17 @@ class _SnowflakeTupleConverter:
         ):
             return value
         return self._serializer(list(value))
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _SnowflakeTupleConverter:
+            return NotImplemented
+        return self._serializer == other._serializer
+
+    def __hash__(self) -> int:
+        return hash((_SnowflakeTupleConverter, hash_callable(self._serializer)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_SnowflakeTupleConverter, (self._serializer,))
 
 
 def _with_server_tuple_bindings(statement_config: StatementConfig, serializer: Callable[[Any], str]) -> StatementConfig:

@@ -139,6 +139,9 @@ class PsqlpyEventsBackend:
         self._runtime.increment_metric("events.publish.native", len(parameters))
         return event_ids
 
+    async def subscribe(self, channel: str) -> None:
+        await self._ensure_hub().subscribe(channel)
+
     async def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         hub = self._ensure_hub()
         payload = await hub.dequeue(channel, poll_interval)
@@ -231,6 +234,9 @@ class PsqlpyHybridEventsBackend:
         self._runtime.increment_metric("events.publisher.statement", 2)
         self._runtime.increment_metric("events.publish.native", len(records))
         return event_ids
+
+    async def subscribe(self, channel: str) -> None:
+        await self._ensure_hub().subscribe(channel)
 
     async def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         if self._marker_state.take(channel):

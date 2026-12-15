@@ -22,7 +22,9 @@ from sqlspec.adapters.arrow_odbc.core import (
 )
 from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcDriver
 from sqlspec.config import ExtensionConfigs, NoPoolSyncConfig
+from sqlspec.core.cache import StatementCacheHolder, resolve_statement_cache_size
 from sqlspec.core.capabilities import TypeCoercionCapabilities
+from sqlspec.core.config_runtime import seed_runtime_driver_features
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventRuntimeHints
@@ -248,7 +250,11 @@ class ArrowOdbcConfig(NoPoolSyncConfig[ArrowOdbcConnection, ArrowOdbcDriver]):
             derived.connection_config, explicit_statement, explicit_features
         )
         derived._user_connection_hook = features.pop("on_connection_create", self._user_connection_hook)
-        derived.driver_features = features
+        derived_features = seed_runtime_driver_features(features, derived.storage_capabilities())
+        derived_features["_statement_cache_holder"] = StatementCacheHolder(
+            derived.statement_config, resolve_statement_cache_size(derived_features)
+        )
+        derived.driver_features = derived_features
         return derived
 
     def create_connection(self) -> "ArrowOdbcConnection":

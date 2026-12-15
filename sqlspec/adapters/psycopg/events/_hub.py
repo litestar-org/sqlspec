@@ -76,12 +76,18 @@ class PsycopgAsyncListenerHub:
             if self._shutting_down:
                 msg = "PsycopgAsyncListenerHub is shutting down"
                 raise RuntimeError(msg)
-            if channel in self._queues:
-                return
+            task = asyncio.current_task()
             await self._ensure_connection_locked()
+            if channel in self._queues:
+                if task is not None:
+                    self._get_consumer_queue(channel)
+                return
             connection = self._connection
             assert connection is not None
-            self._queues[channel] = WeakKeyDictionary()
+            queues: WeakKeyDictionary[asyncio.Task[Any], asyncio.Queue[str]] = WeakKeyDictionary()
+            if task is not None:
+                queues[task] = asyncio.Queue(maxsize=self._listener_queue_capacity or 0)
+            self._queues[channel] = queues
             try:
                 await connection.execute(_listen_statement(channel))
             except Exception:

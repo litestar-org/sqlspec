@@ -2,7 +2,7 @@
 
 import bisect
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Final, cast
+from typing import Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp as _exp
@@ -20,6 +20,7 @@ from sqlspec.core.parameters._types import (
     ParameterMapping,
     ParameterPayload,
     ParameterProfile,
+    hash_callable,
 )
 from sqlspec.utils.type_guards import get_value_attribute
 
@@ -32,13 +33,21 @@ __all__ = (
 
 
 _MISSING_PARAMETER: Final = object()
+_NULL_PRUNING_TRANSFORM_CACHE_MAX_SIZE: Final[int] = 64
+_NULL_PRUNING_TRANSFORMS: Final[dict[str, "_NullPruningTransform"]] = {}
 
 
 def build_null_pruning_transform(
     *, dialect: str = "postgres"
 ) -> "Callable[[Any, ParameterPayload, ParameterProfile, bool], tuple[Any, ConvertedParameters]]":
     """Return a callable that prunes NULL placeholders from an expression."""
-    return _NullPruningTransform(dialect)
+    cached = _NULL_PRUNING_TRANSFORMS.get(dialect)
+    if cached is not None:
+        return cached
+    transform = _NullPruningTransform(dialect)
+    if len(_NULL_PRUNING_TRANSFORMS) < _NULL_PRUNING_TRANSFORM_CACHE_MAX_SIZE:
+        return _NULL_PRUNING_TRANSFORMS.setdefault(dialect, transform)
+    return transform
 
 
 def build_literal_inlining_transform(
@@ -130,6 +139,7 @@ def replace_placeholders_with_literals(
     return expression.transform(transformer)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _NullPruningTransform:
     __slots__ = ("_dialect",)
@@ -148,7 +158,19 @@ class _NullPruningTransform:
             expression, parameters, dialect=self._dialect, parameter_profile=parameter_profile, is_many=is_many
         )
 
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _NullPruningTransform:
+            return NotImplemented
+        return self._dialect == other._dialect
 
+    def __hash__(self) -> int:
+        return hash((_NullPruningTransform, self._dialect))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_NullPruningTransform, (self._dialect,))
+
+
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LiteralInliningTransform:
     __slots__ = ("_json_serializer",)
@@ -163,6 +185,17 @@ class _LiteralInliningTransform:
             expression, parameters, json_serializer=self._json_serializer
         )
         return literal_expression, parameters
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _LiteralInliningTransform:
+            return NotImplemented
+        return self._json_serializer == other._json_serializer
+
+    def __hash__(self) -> int:
+        return hash((_LiteralInliningTransform, hash_callable(self._json_serializer)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_LiteralInliningTransform, (self._json_serializer,))
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)

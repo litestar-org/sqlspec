@@ -659,6 +659,18 @@ class AsyncEventChannel:
         )
         return event_ids
 
+    async def subscribe(self, channel: str) -> None:
+        """Activate listener subscription and per-task consumer state for ``channel``."""
+        channel = normalize_event_channel_name(channel)
+        if not self._backend.supports_async:
+            msg = "Current events backend does not support async consumption"
+            raise ImproperConfigurationError(msg)
+        subscribe_fn = getattr(cast("Any", self._backend), "subscribe", None)
+        if callable(subscribe_fn):
+            result = subscribe_fn(channel)
+            if inspect.isawaitable(result):
+                await result
+
     def iter_events(
         self, channel: str, *, event_poll_interval: float | None = None, poll_interval: float | None = None
     ) -> AsyncIterator[EventMessage]:
