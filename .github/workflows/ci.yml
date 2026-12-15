@@ -483,6 +483,12 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
       - name: Export hashed requirements from uv.lock
         run: python tools/scripts/export_hashed_requirements.py --profile cli --profile runtime --profile runtime-mypyc --profile build --profile pgo --profile test --output-dir .build-requirements
 
