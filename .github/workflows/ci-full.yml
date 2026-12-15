@@ -3,8 +3,23 @@ name: Full CI
 on:
   workflow_dispatch:
     inputs:
-      run_niche_containers:
-        description: "Include secondary containers (Oracle ADB, Oracle 18c, AlloyDB Omni, MariaDB)"
+      run_mariadb:
+        description: "Include MariaDB 11.8 integration tests"
+        required: false
+        default: true
+        type: boolean
+      run_alloydb:
+        description: "Include AlloyDB Omni 18 integration tests"
+        required: false
+        default: true
+        type: boolean
+      run_oracle_18c:
+        description: "Include Oracle 18c XE integration tests"
+        required: false
+        default: true
+        type: boolean
+      run_oracle_adb:
+        description: "Include Oracle Autonomous Database Free 26ai integration tests"
         required: false
         default: true
         type: boolean
@@ -109,31 +124,26 @@ jobs:
           - shard: postgres-cockroach
             install_odbc: false
             images: "postgres:18 pgvector/pgvector:pg18 paradedb/paradedb:latest-pg18 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest"
-            niche_images: "gcr.io/alloydb-omni/alloydbomni:18"
             pytest_targets: "tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py"
             extra_pytest_flags: "--only-backends=postgres,cockroach"
           - shard: mysql-mariadb
             install_odbc: false
             images: "mysql:8.4"
-            niche_images: "mariadb:11.8"
             pytest_targets: "tests/integration/adapters/mysql"
             extra_pytest_flags: "--only-backends=mysql"
           - shard: oracle
             install_odbc: false
             images: "gvenzl/oracle-free:23-slim-faststart"
-            niche_images: "gvenzl/oracle-xe:18-slim-faststart container-registry.oracle.com/database/adb-free:latest-26ai"
             pytest_targets: "tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py"
             extra_pytest_flags: "--only-backends=oracle"
           - shard: mssql-db2
             install_odbc: true
             images: "mcr.microsoft.com/mssql/server:2022-latest icr.io/db2_community/db2:11.5.9.0"
-            niche_images: ""
             pytest_targets: "tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py"
             extra_pytest_flags: "--only-backends=mssql,db2"
           - shard: cloud-adbc-storage
             install_odbc: false
             images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.12.0 floci/floci:2.4.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2"
-            niche_images: ""
             pytest_targets: "tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py"
             extra_pytest_flags: "--run-bigquery-tests --run-spanner-tests --only-backends=bigquery,spanner,gizmosql,snowflake"
     timeout-minutes: 45
@@ -205,14 +215,28 @@ jobs:
       - name: Pre-pull docker images
         if: steps.install-deps.outcome == 'success'
         env:
+          SHARD_NAME: ${{ matrix.shard }}
           SHARD_IMAGES: ${{ matrix.images }}
-          NICHE_IMAGES: ${{ matrix.niche_images }}
-          RUN_NICHE: ${{ inputs.run_niche_containers }}
+          RUN_MARIADB: ${{ inputs.run_mariadb }}
+          RUN_ALLOYDB: ${{ inputs.run_alloydb }}
+          RUN_ORACLE_18C: ${{ inputs.run_oracle_18c }}
+          RUN_ORACLE_ADB: ${{ inputs.run_oracle_adb }}
         run: |
           set -eu
           all_images="$SHARD_IMAGES"
-          if [ "$RUN_NICHE" = "true" ] && [ -n "$NICHE_IMAGES" ]; then
-            all_images="$all_images $NICHE_IMAGES"
+          if [ "$SHARD_NAME" = "postgres-cockroach" ] && [ "$RUN_ALLOYDB" = "true" ]; then
+            all_images="$all_images gcr.io/alloydb-omni/alloydbomni:18"
+          fi
+          if [ "$SHARD_NAME" = "mysql-mariadb" ] && [ "$RUN_MARIADB" = "true" ]; then
+            all_images="$all_images mariadb:11.8"
+          fi
+          if [ "$SHARD_NAME" = "oracle" ]; then
+            if [ "$RUN_ORACLE_18C" = "true" ]; then
+              all_images="$all_images gvenzl/oracle-xe:18-slim-faststart"
+            fi
+            if [ "$RUN_ORACLE_ADB" = "true" ]; then
+              all_images="$all_images container-registry.oracle.com/database/adb-free:latest-26ai"
+            fi
           fi
           read -r -a images <<< "$all_images"
           printf '%s\n' "${images[@]}" | xargs -P 4 -I{} bash -c '
@@ -233,9 +257,13 @@ jobs:
         env:
           PYTHONFAULTHANDLER: "1"
           PYTEST_ADDOPTS: "--max-worker-restart=0"
+          SHARD_NAME: ${{ matrix.shard }}
           PYTEST_TARGETS: ${{ matrix.pytest_targets }}
           EXTRA_PYTEST_FLAGS: ${{ matrix.extra_pytest_flags }}
-          RUN_NICHE: ${{ inputs.run_niche_containers }}
+          RUN_MARIADB: ${{ inputs.run_mariadb }}
+          RUN_ALLOYDB: ${{ inputs.run_alloydb }}
+          RUN_ORACLE_18C: ${{ inputs.run_oracle_18c }}
+          RUN_ORACLE_ADB: ${{ inputs.run_oracle_adb }}
         run: |
           set -euo pipefail
           read -r -a targets <<< "$PYTEST_TARGETS"
@@ -243,8 +271,19 @@ jobs:
           if [ -n "$EXTRA_PYTEST_FLAGS" ]; then
             read -r -a extra_flags <<< "$EXTRA_PYTEST_FLAGS"
           fi
-          if [ "$RUN_NICHE" = "true" ]; then
-            extra_flags+=(--run-niche-containers)
+          if [ "$SHARD_NAME" = "postgres-cockroach" ] && [ "$RUN_ALLOYDB" = "true" ]; then
+            extra_flags+=(--run-alloydb-tests)
+          fi
+          if [ "$SHARD_NAME" = "mysql-mariadb" ] && [ "$RUN_MARIADB" = "true" ]; then
+            extra_flags+=(--run-mariadb-tests)
+          fi
+          if [ "$SHARD_NAME" = "oracle" ]; then
+            if [ "$RUN_ORACLE_18C" = "true" ]; then
+              extra_flags+=(--run-oracle-18c-tests)
+            fi
+            if [ "$RUN_ORACLE_ADB" = "true" ]; then
+              extra_flags+=(--run-oracle-adb-tests)
+            fi
           fi
           uv run pytest "${targets[@]}" "${extra_flags[@]}" -n 2 --dist=loadgroup
 

@@ -7,12 +7,7 @@ import pytest
 if TYPE_CHECKING:
     from tests.integration.fixtures.postgres import AlloydbOmniHarness
 
-pytestmark = [
-    pytest.mark.postgres,
-    pytest.mark.integration,
-    pytest.mark.niche_container,
-    pytest.mark.xdist_group("alloydb"),
-]
+pytestmark = [pytest.mark.postgres, pytest.mark.alloydb, pytest.mark.integration, pytest.mark.xdist_group("alloydb")]
 
 
 async def test_alloydb_omni_session_columnar_guc_and_crud(alloydb_omni_harness: "AlloydbOmniHarness") -> None:

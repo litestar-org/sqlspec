@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       full_ci:
-        description: "Run the full multi-Python integration matrix and niche containers"
+        description: "Run the full multi-Python integration matrix including MariaDB, AlloyDB Omni, Oracle 18c, and Oracle ADB"
         required: false
         default: false
         type: boolean
@@ -32,7 +32,10 @@ jobs:
       full_ci: ${{ steps.scope.outputs.full_ci }}
       run_mypyc_check: ${{ steps.scope.outputs.run_mypyc_check }}
       run_sqlglot_c: ${{ steps.scope.outputs.run_sqlglot_c }}
-      run_niche_containers: ${{ steps.scope.outputs.run_niche_containers }}
+      run_mariadb: ${{ steps.scope.outputs.run_mariadb }}
+      run_alloydb: ${{ steps.scope.outputs.run_alloydb }}
+      run_oracle_18c: ${{ steps.scope.outputs.run_oracle_18c }}
+      run_oracle_adb: ${{ steps.scope.outputs.run_oracle_adb }}
       run_integration: ${{ steps.scope.outputs.run_integration }}
       integration_matrix: ${{ steps.scope.outputs.integration_matrix }}
       integration_pythons: ${{ steps.scope.outputs.integration_pythons }}
@@ -69,13 +72,19 @@ jobs:
           full_ci=false
           run_mypyc_check=true
           run_sqlglot_c=true
-          run_niche_containers=false
+          run_mariadb=false
+          run_alloydb=false
+          run_oracle_18c=false
+          run_oracle_adb=false
           enable_all_shards
 
           if { [ "$EVENT_NAME" = "pull_request" ] && [ "$HAS_FULL_CI_LABEL" = "true" ]; } || \
              { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_FULL_CI" = "true" ]; }; then
             full_ci=true
-            run_niche_containers=true
+            run_mariadb=true
+            run_alloydb=true
+            run_oracle_18c=true
+            run_oracle_adb=true
           fi
 
           base_sha=""
@@ -93,7 +102,10 @@ jobs:
               docs_required=false
               run_mypyc_check=false
               run_sqlglot_c=false
-              run_niche_containers=false
+              run_mariadb=false
+              run_alloydb=false
+              run_oracle_18c=false
+              run_oracle_adb=false
               run_postgres=false
               run_mysql=false
               run_oracle=false
@@ -104,8 +116,23 @@ jobs:
                 [ -z "$path" ] && continue
 
                 case "$path" in
-                  *adb_wallet*|*wallet*|*alloydb*|*mariadb*|*test_json_storage_modes.py*)
-                    run_niche_containers=true
+                  *mariadb*)
+                    run_mariadb=true
+                    ;;
+                esac
+                case "$path" in
+                  *alloydb*)
+                    run_alloydb=true
+                    ;;
+                esac
+                case "$path" in
+                  *oracle_18c*|*test_json_storage_modes.py*)
+                    run_oracle_18c=true
+                    ;;
+                esac
+                case "$path" in
+                  *adb_wallet*|*wallet*|*oracle_adb*)
+                    run_oracle_adb=true
                     ;;
                 esac
 
@@ -245,14 +272,28 @@ jobs:
           fi
 
           pg_images="postgres:18 pgvector/pgvector:pg18 paradedb/paradedb:latest-pg18 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest"
-          mysql_images="mysql:8.4"
-          oracle_images="gvenzl/oracle-free:23-slim-faststart"
-          niche_flag=""
-          if [ "$run_niche_containers" = "true" ]; then
+          pg_flags="--only-backends=postgres,cockroach"
+          if [ "$run_alloydb" = "true" ]; then
             pg_images="$pg_images gcr.io/alloydb-omni/alloydbomni:18"
+            pg_flags="$pg_flags --run-alloydb-tests"
+          fi
+
+          mysql_images="mysql:8.4"
+          mysql_flags="--only-backends=mysql"
+          if [ "$run_mariadb" = "true" ]; then
             mysql_images="$mysql_images mariadb:11.8"
-            oracle_images="$oracle_images gvenzl/oracle-xe:18-slim-faststart container-registry.oracle.com/database/adb-free:latest-26ai"
-            niche_flag=" --run-niche-containers"
+            mysql_flags="$mysql_flags --run-mariadb-tests"
+          fi
+
+          oracle_images="gvenzl/oracle-free:23-slim-faststart"
+          oracle_flags="--only-backends=oracle"
+          if [ "$run_oracle_18c" = "true" ]; then
+            oracle_images="$oracle_images gvenzl/oracle-xe:18-slim-faststart"
+            oracle_flags="$oracle_flags --run-oracle-18c-tests"
+          fi
+          if [ "$run_oracle_adb" = "true" ]; then
+            oracle_images="$oracle_images container-registry.oracle.com/database/adb-free:latest-26ai"
+            oracle_flags="$oracle_flags --run-oracle-adb-tests"
           fi
 
           matrix="$(jq -cn \
@@ -262,30 +303,32 @@ jobs:
             --argjson run_mssql_db2 "$run_mssql_db2" \
             --argjson run_cloud "$run_cloud" \
             --arg pg_images "$pg_images" \
+            --arg pg_flags "$pg_flags" \
             --arg mysql_images "$mysql_images" \
+            --arg mysql_flags "$mysql_flags" \
             --arg oracle_images "$oracle_images" \
-            --arg niche_flag "$niche_flag" \
+            --arg oracle_flags "$oracle_flags" \
             '[
               (if $run_postgres then {
                 shard: "postgres-cockroach",
                 install_odbc: false,
                 images: $pg_images,
                 pytest_targets: "tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py",
-                extra_pytest_flags: ("--only-backends=postgres,cockroach" + $niche_flag)
+                extra_pytest_flags: $pg_flags
               } else empty end),
               (if $run_mysql then {
                 shard: "mysql-mariadb",
                 install_odbc: false,
                 images: $mysql_images,
                 pytest_targets: "tests/integration/adapters/mysql",
-                extra_pytest_flags: ("--only-backends=mysql" + $niche_flag)
+                extra_pytest_flags: $mysql_flags
               } else empty end),
               (if $run_oracle then {
                 shard: "oracle",
                 install_odbc: false,
                 images: $oracle_images,
                 pytest_targets: "tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py",
-                extra_pytest_flags: ("--only-backends=oracle" + $niche_flag)
+                extra_pytest_flags: $oracle_flags
               } else empty end),
               (if $run_mssql_db2 then {
                 shard: "mssql-db2",
@@ -320,13 +363,16 @@ jobs:
             echo "full_ci=$full_ci"
             echo "run_mypyc_check=$run_mypyc_check"
             echo "run_sqlglot_c=$run_sqlglot_c"
-            echo "run_niche_containers=$run_niche_containers"
+            echo "run_mariadb=$run_mariadb"
+            echo "run_alloydb=$run_alloydb"
+            echo "run_oracle_18c=$run_oracle_18c"
+            echo "run_oracle_adb=$run_oracle_adb"
             echo "run_integration=$run_integration"
             echo "integration_matrix=$matrix"
             echo "integration_pythons=$integration_pythons"
           } >> "$GITHUB_OUTPUT"
 
-          echo "ci_required=$ci_required docs_required=$docs_required full_ci=$full_ci mypyc=$run_mypyc_check sqlglot_c=$run_sqlglot_c niche=$run_niche_containers shards=$shard_count"
+          echo "ci_required=$ci_required docs_required=$docs_required full_ci=$full_ci mypyc=$run_mypyc_check sqlglot_c=$run_sqlglot_c mariadb=$run_mariadb alloydb=$run_alloydb oracle_18c=$run_oracle_18c oracle_adb=$run_oracle_adb shards=$shard_count"
 
   quality:
     needs: [ci-scope]

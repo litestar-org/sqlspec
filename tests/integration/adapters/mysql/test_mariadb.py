@@ -9,12 +9,7 @@ from sqlspec.utils.serializers import from_json
 if TYPE_CHECKING:
     from tests.integration.fixtures.mysql import MariadbDriverSession
 
-pytestmark = [
-    pytest.mark.mysql,
-    pytest.mark.integration,
-    pytest.mark.niche_container,
-    pytest.mark.xdist_group("mariadb"),
-]
+pytestmark = [pytest.mark.mysql, pytest.mark.mariadb, pytest.mark.integration, pytest.mark.xdist_group("mariadb")]
 
 
 async def test_mariadb_118_version_and_parameterized_crud(mariadb_driver_session: "MariadbDriverSession") -> None:

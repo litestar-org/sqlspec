@@ -10,7 +10,7 @@ from sqlspec.utils.serializers import to_json
 pytestmark = pytest.mark.xdist_group("oracle")
 
 
-@pytest.mark.niche_container
+@pytest.mark.oracle_18c
 @pytest.mark.xdist_group("oracle_18c")
 async def test_non_native_json_session_uses_oracle_18c(oracle_18c_async_session: "OracleAsyncDriver") -> None:
     """The non-native JSON lane must run against the real Oracle 18c service."""
@@ -51,7 +51,7 @@ async def test_native_json_round_trip_matrix(oracle_async_session: "OracleAsyncD
         await _drop_table(oracle_async_session, table_name)
 
 
-@pytest.mark.niche_container
+@pytest.mark.oracle_18c
 @pytest.mark.xdist_group("oracle_18c")
 async def test_blob_is_json_round_trip_on_oracle_18c(oracle_18c_async_session: "OracleAsyncDriver") -> None:
     """Oracle 18c routes single and array-DML Python JSON through BLOB IS JSON storage."""
@@ -83,7 +83,7 @@ async def test_blob_is_json_round_trip_on_oracle_18c(oracle_18c_async_session: "
         await _drop_table(oracle_18c_async_session, table_name)
 
 
-@pytest.mark.niche_container
+@pytest.mark.oracle_18c
 @pytest.mark.xdist_group("oracle_18c")
 async def test_clob_is_json_round_trip_on_oracle_18c(oracle_18c_async_session: "OracleAsyncDriver") -> None:
     """Explicit CLOB storage still receives metadata-driven JSON decoding."""

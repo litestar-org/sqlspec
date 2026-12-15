@@ -222,7 +222,7 @@ async def test_transaction_priority_checkout_and_driver(mode: str, oracle_26ai_s
         await _invoke(config.close_pool)
 
 
-@pytest.mark.niche_container
+@pytest.mark.oracle_18c
 async def test_opentelemetry_trace_context_26ai_supported_vs_18c_unsupported(
     oracle_async_config: OracleAsyncConfig, oracle_18c_async_session: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
