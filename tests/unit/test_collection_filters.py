@@ -16,6 +16,7 @@ __all__ = (
 )
 
 _SUITE_IDS = [suite[0] for suite in _OPTIONAL_ENGINE_SUITES]
+_MISSPELLED_BACKEND = "postgress"  # codespell:ignore postgress
 
 
 @pytest.mark.parametrize(
@@ -44,9 +45,9 @@ def test_only_backends_keeps_unmarked_and_matching_items(
 
 def test_only_backends_rejects_unknown_names(request: pytest.FixtureRequest) -> None:
     """A misspelled backend fails the run instead of deselecting every backend-marked item."""
-    config = _StubConfig({"--only-backends": "postgress"})
+    config = _StubConfig({"--only-backends": _MISSPELLED_BACKEND})
 
-    with pytest.raises(pytest.UsageError, match="postgress"):
+    with pytest.raises(pytest.UsageError, match=_MISSPELLED_BACKEND):
         pytest_collection_modifyitems(cast("pytest.Config", config), [_item(request, ("postgres",))])
 
 
