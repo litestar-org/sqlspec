@@ -51,8 +51,10 @@ permissions:
 # Cancel in-flight runs of this workflow on the same ref when a newer
 # commit lands. Saves runner minutes during a churn of PR pushes. Not
 # applied to publish.yml — releases must never be cancelled mid-upload.
+# The group carries its own prefix because github.workflow is the caller's name
+# under workflow_call, and sharing a group with the caller cancels the run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: test-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -105,10 +107,13 @@ jobs:
               raw = subprocess.check_output(["git", "show", f"{rev}:pyproject.toml"])
               data = tomllib.loads(raw.decode("utf-8"))
               project = data.get("project", {})
+              extras = project.get("optional-dependencies", {})
               return {
                   "build-system": data.get("build-system"),
                   "requires-python": project.get("requires-python"),
                   "dependencies": project.get("dependencies"),
+                  "compiled-extras": {name: extras.get(name) for name in ("mypyc", "performance")},
+                  "build-group": data.get("dependency-groups", {}).get("build"),
                   "hatch": data.get("tool", {}).get("hatch"),
               }
 

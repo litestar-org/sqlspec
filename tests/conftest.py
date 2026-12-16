@@ -163,6 +163,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     raw_backends = str(config.getoption("--only-backends", default="") or "").strip()
     if raw_backends:
         allowed_backends = {name.strip().lower() for name in raw_backends.split(",") if name.strip()}
+        unknown_backends = allowed_backends - _BACKEND_MARKERS
+        if unknown_backends:
+            msg = f"Unknown --only-backends value(s): {', '.join(sorted(unknown_backends))}"
+            raise pytest.UsageError(msg)
         retained: list[pytest.Item] = []
         deselected: list[pytest.Item] = []
         for item in items:

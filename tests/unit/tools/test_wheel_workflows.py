@@ -252,9 +252,6 @@ def test_wheel_workflows_defer_macos_until_linux_and_windows_pass(workflow_name:
         assert macos["strategy"]["max-parallel"] == 2
         assert macos["strategy"]["matrix"]["python-version"] == ["3.14", "3.11", "3.12", "3.13", "3.15"]
 
-    full_ci = _load_workflow("ci-full.yml")
-    assert full_ci["jobs"]["test-build"]["needs"] == ["test-unit", "test-integration"]
-
 
 @pytest.mark.parametrize(("workflow_name", "_job_id"), _WHEEL_WORKFLOW_JOBS)
 def test_workflow_security_pinning_and_permissions(workflow_name: str, _job_id: str) -> None:

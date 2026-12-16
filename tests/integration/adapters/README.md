@@ -244,7 +244,6 @@ These suites belong to no `make test-integration-*` target and no CI shard. Run 
 | `teradata/` | `TERADATA_HOST`, or a licensed image named by `TERADATA_TEST_IMAGE`. |
 | `adbc/test_teradata_adbc.py` | `SQLSPEC_TERADATA_ADBC_URI` (native Columnar Teradata ADBC) or `SQLSPEC_TERADATA_FLIGHTSQL_URI` (Teradata Flight SQL). |
 | `databricks/` | `DATABRICKS_SERVER_HOSTNAME`, `DATABRICKS_HTTP_PATH`, and `DATABRICKS_ACCESS_TOKEN` or OAuth credentials (`DATABRICKS_CLIENT_ID`/`DATABRICKS_CLIENT_SECRET` or `DATABRICKS_AUTH_TYPE`). |
-| `test_tenant_commit_semantics.py` | Mixes six database families in one file; run with `-k <family>` against the matching container or live service. |
 
 ## Running
 
@@ -255,9 +254,10 @@ uv run pytest tests/integration/adapters/sqlite
 # All shared family cases (service containers start through clientless pytest-databases)
 uv run pytest -n 2 --dist=loadgroup tests/integration/adapters/*/test_shared.py
 
-# Service-group integration shards (matching CI test-integration matrix)
+# Containerless shard (matching the CI canary) and service-group shards (matching the CI test-integration matrix)
+make test-integration-embedded
 make test-integration-postgres-cockroach
-make test-integration-mysql-mariadb-embedded
+make test-integration-mysql-mariadb
 make test-integration-oracle
 make test-integration-mssql-db2
 make test-integration-cloud-adbc-storage
@@ -273,6 +273,23 @@ collected item to a single `xdist_group`: items carrying a dedicated secondary-c
 `oracle_adb`, `paradedb`, `pgvector`, `snowflake`) keep that container group, while all other items
 group under their database family.
 
-BigQuery and Spanner emulator suites run automatically in CI (`CI=true`). Local runs opt in with
-either `--run-bigquery-tests` or `SQLSPEC_ENABLE_BIGQUERY_TESTS=1` for BigQuery, and either
-`--run-spanner-tests` or `SQLSPEC_ENABLE_SPANNER_TESTS=1` for Spanner.
+Files that cover several database families (`test_tenant_commit_semantics.py`,
+`extensions/test_adbc_reconcile.py`, `migrations/test_lease_lock_backends.py`) are listed in every
+shard that owns one of their backends. Each shard passes `--only-backends=<markers>`, which keeps
+unmarked tests and tests marked for one of the named backends and deselects the rest.
+
+Six suites are opt-in everywhere, including CI. Each one runs only with its flag or environment
+variable:
+
+| Suite | Flag | Environment variable |
+| --- | --- | --- |
+| BigQuery emulator | `--run-bigquery-tests` | `SQLSPEC_ENABLE_BIGQUERY_TESTS=1` |
+| Spanner emulator | `--run-spanner-tests` | `SQLSPEC_ENABLE_SPANNER_TESTS=1` |
+| MariaDB | `--run-mariadb-tests` | `SQLSPEC_ENABLE_MARIADB_TESTS=1` |
+| AlloyDB Omni | `--run-alloydb-tests` | `SQLSPEC_ENABLE_ALLOYDB_TESTS=1` |
+| Oracle 18c | `--run-oracle-18c-tests` | `SQLSPEC_ENABLE_ORACLE_18C_TESTS=1` |
+| Oracle Autonomous Database | `--run-oracle-adb-tests` | `SQLSPEC_ENABLE_ORACLE_ADB_TESTS=1` |
+
+The `make test-integration-*` targets pass the flags for their own shard. Pull request CI passes
+the MariaDB, AlloyDB Omni, Oracle 18c, and Oracle Autonomous Database flags only when a matching
+path changes or the `full-ci` label is set; the manual Full CI workflow passes all of them.

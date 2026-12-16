@@ -21,7 +21,6 @@ INTEGRATION_WORKERS ?= 2
 SHARD_EMBEDDED := tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/builder tests/integration/migrations tests/integration/adapters/test_collection_groups.py tests/integration/extensions/test_adbc_reconcile.py
 SHARD_POSTGRES_COCKROACH := tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py
 SHARD_MYSQL_MARIADB := tests/integration/adapters/mysql
-SHARD_MYSQL_MARIADB_EMBEDDED := $(SHARD_MYSQL_MARIADB) $(SHARD_EMBEDDED)
 SHARD_ORACLE := tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py
 SHARD_MSSQL_DB2 := tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py
 SHARD_CLOUD_ADBC_STORAGE := tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py
@@ -207,13 +206,13 @@ test-integration-embedded:                          ## Run containerless embedde
 .PHONY: test-integration-postgres-cockroach
 test-integration-postgres-cockroach:                ## Run Postgres and CockroachDB integration shard
 	@echo "${INFO} Running postgres-cockroach integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=postgres,cockroach $(SHARD_POSTGRES_COCKROACH)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-alloydb-tests --only-backends=postgres,cockroach $(SHARD_POSTGRES_COCKROACH)
 	@echo "${OK} postgres-cockroach integration shard complete ✨"
 
 .PHONY: test-integration-mysql-mariadb
 test-integration-mysql-mariadb:                     ## Run MySQL and MariaDB integration shard
 	@echo "${INFO} Running mysql-mariadb integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=mysql $(SHARD_MYSQL_MARIADB)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-mariadb-tests --only-backends=mysql $(SHARD_MYSQL_MARIADB)
 	@echo "${OK} mysql-mariadb integration shard complete ✨"
 
 .PHONY: test-integration-mysql-mariadb-embedded
@@ -222,7 +221,7 @@ test-integration-mysql-mariadb-embedded: test-integration-mysql-mariadb test-int
 .PHONY: test-integration-oracle
 test-integration-oracle:                            ## Run Oracle integration shard
 	@echo "${INFO} Running oracle integration shard... 🧪"
-	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --only-backends=oracle $(SHARD_ORACLE)
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-oracle-18c-tests --run-oracle-adb-tests --only-backends=oracle $(SHARD_ORACLE)
 	@echo "${OK} oracle integration shard complete ✨"
 
 .PHONY: test-integration-mssql-db2
@@ -249,11 +248,11 @@ coverage:                                           ## Run tests with coverage r
 		tests/unit
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(UNIT_WORKERS) --dist=loadgroup --quiet \
 		--ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py --only-backends=sqlite,duckdb $(SHARD_EMBEDDED)
-	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
+	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-alloydb-tests --quiet \
 		--only-backends=postgres,cockroach $(SHARD_POSTGRES_COCKROACH)
-	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
+	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-mariadb-tests --quiet \
 		--only-backends=mysql $(SHARD_MYSQL_MARIADB)
-	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
+	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-oracle-18c-tests --run-oracle-adb-tests --quiet \
 		--only-backends=oracle $(SHARD_ORACLE)
 	@uv run pytest --cov --cov-append --cov-report= --cov-fail-under=0 -n $(INTEGRATION_WORKERS) --dist=loadgroup --quiet \
 		--only-backends=mssql,db2 $(SHARD_MSSQL_DB2)

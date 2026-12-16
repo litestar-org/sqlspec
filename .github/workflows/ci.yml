@@ -131,7 +131,7 @@ jobs:
                     ;;
                 esac
                 case "$path" in
-                  *adb_wallet*|*wallet*|*oracle_adb*)
+                  *wallet*|*oracle_adb*)
                     run_oracle_adb=true
                     ;;
                 esac
@@ -181,12 +181,16 @@ jobs:
                         ;;
                       sqlspec/adapters/duckdb/*)
                         run_cloud=true
+                        run_postgres=true
                         ;;
                       sqlspec/storage/*)
                         run_cloud=true
                         run_postgres=true
                         ;;
-                      sqlspec/adapters/sqlite/*|sqlspec/adapters/aiosqlite/*|sqlspec/cli.py)
+                      sqlspec/adapters/sqlite/*|sqlspec/adapters/aiosqlite/*)
+                        run_postgres=true
+                        ;;
+                      sqlspec/cli.py)
                         ;;
                       sqlspec/adapters/databricks/*|sqlspec/adapters/sqlanywhere/*|sqlspec/adapters/sybase/*|sqlspec/adapters/teradata/*)
                         ;;
