@@ -22,7 +22,21 @@ else:
         "sqlspec.adapters.cockroach_psycopg", "CockroachPsycopgSyncConfig"
     )
 
-__all__ = ("cockroach_asyncpg_config", "cockroach_psycopg_async_config", "cockroach_psycopg_sync_config")
+__all__ = (
+    "cockroach_asyncpg_config",
+    "cockroach_psycopg_async_config",
+    "cockroach_psycopg_sync_config",
+    "cockroachdb_command",
+)
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_command() -> str:
+    """Run the single-node CockroachDB test cluster on an in-memory store.
+
+    Test data is discarded with the container, so skipping disk writes only removes fsync cost.
+    """
+    return "start-single-node --insecure --store=type=mem,size=2GiB"
 
 
 @pytest.fixture(scope="session")

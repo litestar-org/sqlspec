@@ -26,13 +26,11 @@ def pymysql_infile_config(mysql_service: "MySQLService") -> "Generator[PyMysqlCo
         },
         driver_features={"enable_local_infile_bulk_load": True},
     )
-    with config.provide_session() as driver:
-        driver.execute("SET GLOBAL local_infile = 1")
-    yield config
-    with config.provide_session() as driver:
-        driver.execute("SET GLOBAL local_infile = 0")
-    if config.connection_instance:
-        config.close_pool()
+    try:
+        yield config
+    finally:
+        if config.connection_instance:
+            config.close_pool()
 
 
 def test_pymysql_load_from_arrow_local_infile(pymysql_infile_config: "PyMysqlConfig") -> None:

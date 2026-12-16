@@ -48,6 +48,7 @@ __all__ = (
     "pgvector_config_asyncpg",
     "pgvector_config_psqlpy",
     "pgvector_config_psycopg",
+    "postgres_gucs",
     "psqlpy_config",
     "psqlpy_driver",
     "psqlpy_session",
@@ -139,6 +140,15 @@ class AlloydbOmniHarness(msgspec.Struct, frozen=True, gc=False):
             ext_name = driver.select_value(ext_sql, ("vector",))
             distance = driver.select_value(dist_sql)
             return str(ext_name), float(distance)
+
+
+@pytest.fixture(scope="session")
+def postgres_gucs() -> dict[str, str]:
+    """Disable durability settings on PostgreSQL test containers.
+
+    Test data is discarded with the container, so WAL syncs and full-page writes only add latency.
+    """
+    return {"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}
 
 
 @pytest.fixture(scope="session")

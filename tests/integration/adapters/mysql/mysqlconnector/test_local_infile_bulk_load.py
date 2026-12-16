@@ -29,11 +29,11 @@ def mysqlconnector_sync_infile_config(
         },
         driver_features={"enable_local_infile_bulk_load": True},
     )
-    with config.provide_session() as driver:
-        driver.execute("SET GLOBAL local_infile = 1")
-    yield config
-    with config.provide_session() as driver:
-        driver.execute("SET GLOBAL local_infile = 0")
+    try:
+        yield config
+    finally:
+        if config.connection_instance:
+            config.close_pool()
 
 
 @pytest.fixture
@@ -53,11 +53,11 @@ async def mysqlconnector_async_infile_config(
         },
         driver_features={"enable_local_infile_bulk_load": True},
     )
-    async with config.provide_session() as driver:
-        await driver.execute("SET GLOBAL local_infile = 1")
-    yield config
-    async with config.provide_session() as driver:
-        await driver.execute("SET GLOBAL local_infile = 0")
+    try:
+        yield config
+    finally:
+        if config.connection_instance:
+            await config.close_pool()
 
 
 def test_mysqlconnector_sync_load_from_arrow_local_infile(

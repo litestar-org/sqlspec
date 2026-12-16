@@ -726,13 +726,11 @@ async def test_floci_aws_s3_obstore_operations(floci_aws_s3_obstore: "ObjectStor
     await _assert_cloud_backend_operations(floci_aws_s3_obstore, "floci_aws_s3_obstore")
 
 
-@pytest.mark.xdist_group("azure_blob")
 async def test_azurite_obstore_operations(azurite_obstore: "ObjectStoreProtocol") -> None:
     """Verify sync/async object lifecycle and Arrow operations on Azurite via ObStoreBackend."""
     await _assert_cloud_backend_operations(azurite_obstore, "azurite_obstore")
 
 
-@pytest.mark.xdist_group("azure_blob")
 async def test_azurite_fsspec_operations(azurite_fsspec: "ObjectStoreProtocol") -> None:
     """Verify sync/async object lifecycle and Arrow operations on Azurite via FSSpecBackend."""
     await _assert_cloud_backend_operations(azurite_fsspec, "azurite_fsspec")

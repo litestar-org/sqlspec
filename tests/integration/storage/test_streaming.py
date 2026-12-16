@@ -241,7 +241,6 @@ async def test_floci_gcs_fsspec_streaming(floci_gcs_fsspec: "ObjectStoreProtocol
             assert loaded.to_pylist() == tbl.to_pylist()
 
 
-@pytest.mark.xdist_group("azure_blob")
 async def test_azurite_obstore_streaming_and_pipeline(
     azure_blob_service: "AzureBlobService",
     azure_blob_default_container_name: str,
@@ -277,20 +276,17 @@ async def test_azurite_obstore_streaming_and_pipeline(
     )
 
 
-@pytest.mark.xdist_group("azure_blob")
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
 async def test_azurite_obstore_create_only_stream(azurite_obstore: "ObjectStoreProtocol") -> None:
     """Verify ObStoreBackend staged 12 MiB create-only stream publish and conflict on Azurite."""
     await _assert_obstore_create_only_stream(cast("ObStoreBackend", azurite_obstore), "streaming/azurite_obstore_once")
 
 
-@pytest.mark.xdist_group("azure_blob")
 async def test_azurite_fsspec_streaming(azurite_fsspec: "ObjectStoreProtocol") -> None:
     """Verify FSSpecBackend streaming and Arrow round-trips on Azurite."""
     await _assert_backend_streaming_and_arrow(azurite_fsspec, "streaming/azurite_fsspec")
 
 
-@pytest.mark.xdist_group("azure_blob")
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
 async def test_azurite_fsspec_direct_stream_abort_and_create_only(
     azurite_fsspec: "ObjectStoreProtocol", monkeypatch: pytest.MonkeyPatch

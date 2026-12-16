@@ -26,13 +26,11 @@ async def aiomysql_infile_config(mysql_service: "MySQLService") -> "AsyncGenerat
         },
         driver_features={"enable_local_infile_bulk_load": True},
     )
-    async with config.provide_session() as driver:
-        await driver.execute("SET GLOBAL local_infile = 1")
-    yield config
-    async with config.provide_session() as driver:
-        await driver.execute("SET GLOBAL local_infile = 0")
-    if config.connection_instance:
-        await config.close_pool()
+    try:
+        yield config
+    finally:
+        if config.connection_instance:
+            await config.close_pool()
 
 
 async def test_aiomysql_load_from_arrow_local_infile(aiomysql_infile_config: "AiomysqlConfig") -> None:

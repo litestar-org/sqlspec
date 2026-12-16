@@ -275,7 +275,7 @@ jobs:
             fi
           fi
 
-          pg_images="postgres:18 pgvector/pgvector:pg18 paradedb/paradedb:latest-pg18 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest"
+          pg_images="postgres:19 pgvector/pgvector:pg19 paradedb/paradedb:latest-pg19 cockroachdb/cockroach:latest rustfs/rustfs:latest rustfs/rc:latest"
           pg_flags="--only-backends=postgres,cockroach"
           if [ "$run_alloydb" = "true" ]; then
             pg_images="$pg_images gcr.io/alloydb-omni/alloydbomni:18"
@@ -344,7 +344,7 @@ jobs:
               (if $run_cloud then {
                 shard: "cloud-adbc-storage",
                 install_odbc: false,
-                images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.12.0 floci/floci:2.4.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2",
+                images: "ghcr.io/goccy/bigquery-emulator:0.8.1 gcr.io/cloud-spanner-emulator/emulator:latest gizmodata/gizmosql:latest rustfs/rustfs:latest rustfs/rc:latest floci/floci-gcp:0.15.0 floci/floci:2.7.0 mcr.microsoft.com/azure-storage/azurite:latest embucket/embucket:0.2.2",
                 pytest_targets: "tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py",
                 extra_pytest_flags: "--run-bigquery-tests --run-spanner-tests --only-backends=bigquery,spanner,gizmosql,snowflake"
               } else empty end)

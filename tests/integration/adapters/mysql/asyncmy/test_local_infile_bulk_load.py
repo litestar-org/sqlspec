@@ -31,11 +31,8 @@ async def asyncmy_infile_config(
             "allow_local_infile": True,
         }
     )
-    original = 0
     try:
         async with config.provide_session() as driver:
-            original = await driver.select_value("SELECT @@GLOBAL.local_infile")
-            await driver.execute("SET GLOBAL local_infile = 1")
             await driver.execute("DROP TABLE IF EXISTS asyncmy_native_infile")
             await driver.execute(
                 "CREATE TABLE asyncmy_native_infile (id INT PRIMARY KEY, text_value LONGTEXT, flag BOOLEAN) "
@@ -46,7 +43,6 @@ async def asyncmy_infile_config(
         try:
             async with config.provide_session() as driver:
                 await driver.execute("DROP TABLE IF EXISTS asyncmy_native_infile")
-                await driver.execute("SET GLOBAL local_infile = 1" if original else "SET GLOBAL local_infile = 0")
         finally:
             await config.close_pool()
 

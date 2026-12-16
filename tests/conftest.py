@@ -205,15 +205,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip_adbc)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def disable_spanner_builtin_metrics() -> Generator[None, None, None]:
-    """Apply and restore the upstream Spanner emulator client guards."""
-    from pytest_databases.docker.spanner import configure_spanner_emulator_client_guards
-
-    with configure_spanner_emulator_client_guards():
-        yield
-
-
 @pytest.fixture(scope="session")
 def anyio_backend() -> str:
     """Session-scoped asyncio-only anyio backend.
