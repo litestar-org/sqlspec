@@ -141,6 +141,8 @@ class DeferredAsyncSession:
         raise ImproperConfigurationError(msg)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _MethodProxy:
     """Bound method of a deferred session that defers the call until the connection is open."""
 

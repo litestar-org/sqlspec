@@ -704,7 +704,7 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
     },
     "sqlspec/driver/_wire.py": {
         "classification": "compile_now",
-        "reason": "Pure stdlib big-endian binary row frame encoder compiled on the bulk-copy hot path.",
+        "reason": "Big-endian binary row frame encoder using optional librt.strings and centralized JSON serialization on the bulk-copy hot path.",
     },
     "sqlspec/utils/schema/_attrs.py": {
         "classification": "compile_now",

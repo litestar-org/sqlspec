@@ -1305,15 +1305,15 @@ class QueryCache:
 class StatementCacheHolder:
     """Shared per-config holder for statement caches, rebind processor, and execution hints."""
 
-    statement_config: "StatementConfig"
-    max_size: int
-    query_cache: QueryCache
-    rebind_processor: ParameterProcessor
-    passthrough_types: "set[type]"
-    _statement_cache: "OrderedDict[str, SQL]"
-    _row_count_hints: "OrderedDict[str, int]"
-    _bulk_insert_sql: "OrderedDict[str, tuple[str, str]]"
-    _lock: "_LibrtLock | _StdLockType"
+    statement_config: "Final[StatementConfig]"
+    max_size: "Final[int]"
+    query_cache: "Final[QueryCache]"
+    rebind_processor: "Final[ParameterProcessor]"
+    passthrough_types: "Final[set[type]]"
+    _statement_cache: "Final[OrderedDict[str, SQL]]"
+    _row_count_hints: "Final[OrderedDict[str, int]]"
+    _bulk_insert_sql: "Final[OrderedDict[str, tuple[str, str]]]"
+    _lock: "Final[_LibrtLock | _StdLockType]"
 
     __slots__ = (
         "__weakref__",
@@ -1342,7 +1342,31 @@ class StatementCacheHolder:
         self._row_count_hints = OrderedDict()
         self._bulk_insert_sql = OrderedDict()
         self._lock = _Lock()
-        self._register_statement_cache_holder()
+        with _holders_lock:
+            _statement_cache_holders.add(self)
+
+    @staticmethod
+    def _seed_passthrough_types(type_coercion_map: "dict[type, Any] | None") -> "set[type]":
+        """Build the initial set of parameter types proven safe to pass without conversion."""
+        if not type_coercion_map:
+            return set(_DEFAULT_PASSTHROUGH_TYPES)
+        seeded: set[type] = set()
+        map_keys = tuple(type_coercion_map.keys())
+        for candidate in _DEFAULT_PASSTHROUGH_TYPES:
+            if candidate in type_coercion_map:
+                continue
+            overridden = False
+            for key in map_keys:
+                if isinstance(key, type):
+                    try:
+                        if issubclass(candidate, key):
+                            overridden = True
+                            break
+                    except TypeError:
+                        continue
+            if not overridden:
+                seeded.add(candidate)
+        return seeded
 
     def get_statement(self, sql: str) -> "SQL | None":
         """Retrieve a cached SQL object without locking, eliding LRU promotion below capacity."""
@@ -1425,34 +1449,6 @@ class StatementCacheHolder:
             self._statement_cache.clear()
             self._row_count_hints.clear()
             self._bulk_insert_sql.clear()
-
-    def _register_statement_cache_holder(self) -> None:
-        """Register this StatementCacheHolder weakly in the global cache registry."""
-        with _holders_lock:
-            _statement_cache_holders.add(self)
-
-    @staticmethod
-    def _seed_passthrough_types(type_coercion_map: "dict[type, Any] | None") -> "set[type]":
-        """Build the initial set of parameter types proven safe to pass without conversion."""
-        if not type_coercion_map:
-            return set(_DEFAULT_PASSTHROUGH_TYPES)
-        seeded: set[type] = set()
-        map_keys = tuple(type_coercion_map.keys())
-        for candidate in _DEFAULT_PASSTHROUGH_TYPES:
-            if candidate in type_coercion_map:
-                continue
-            overridden = False
-            for key in map_keys:
-                if isinstance(key, type):
-                    try:
-                        if issubclass(candidate, key):
-                            overridden = True
-                            break
-                    except TypeError:
-                        continue
-            if not overridden:
-                seeded.add(candidate)
-        return seeded
 
 
 def resolve_statement_cache_size(driver_features: "Mapping[str, object] | None") -> int:

@@ -55,6 +55,7 @@ def test_pg_binary_copy_constants() -> None:
     assert PG_BINARY_COPY_HEADER[11:15] == b"\x00\x00\x00\x00"
     assert PG_BINARY_COPY_HEADER[15:19] == b"\x00\x00\x00\x00"
     assert PG_BINARY_COPY_TRAILER == b"\xff\xff"
+    assert BINARY_NULL_MARKER == b"\xff\xff\xff\xff"
 
 
 def test_encode_arrow_batch_pg_binary_fast_path_1_fixed_width_and_pgvector() -> None:
@@ -655,6 +656,7 @@ def test_pgcopy_binary_writer_handles_buffer_views_append_byte_and_columns(use_l
     writer.write_row_header(4)
     writer.write_null()
     writer.write_field(memoryview(b"test-token-placeholder"))
+    writer.write_prefixed_field(b"raw")
     writer.write_prefixed_field(bytearray(b'{"k":1}'), prefix_byte=1)
     writer.write_raw(memoryview(struct.pack(">i", 1)))
     writer.append_byte(0x2A)
@@ -663,6 +665,7 @@ def test_pgcopy_binary_writer_handles_buffer_views_append_byte_and_columns(use_l
         struct.pack(">h", 4),
         BINARY_NULL_MARKER,
         struct.pack(">i22s", 22, b"test-token-placeholder"),
+        struct.pack(">i3s", 3, b"raw"),
         struct.pack(">iB7s", 8, 1, b'{"k":1}'),
         struct.pack(">iB", 1, 0x2A),
     ])
@@ -676,9 +679,43 @@ def test_binary_row_writer_rejects_out_of_range_column_count(use_librt: bool, ba
     writer = BinaryRowWriter(_use_librt=use_librt)
     with pytest.raises(ValueError, match="signed 16-bit header"):
         writer.write_row_header(bad_count)
+    assert writer.getvalue() == b""
 
 
-def test_encode_pg_binary_rows_direct_parity_and_empty_inputs() -> None:
+@pytest.mark.parametrize("use_librt", [True, False])
+@pytest.mark.parametrize("bad_prefix", [-2, 256])
+def test_binary_row_writer_rejects_invalid_prefix_byte_without_corrupting_buffer(
+    use_librt: bool, bad_prefix: int
+) -> None:
+    """Invalid prefix_byte raises ValueError before any bytes are written to the stream."""
+    writer = BinaryRowWriter(_use_librt=use_librt)
+    writer.write_row_header(1)
+    before = writer.getvalue()
+    with pytest.raises(ValueError, match="prefix_byte"):
+        writer.write_prefixed_field(b"abc", prefix_byte=bad_prefix)
+    assert writer.getvalue() == before
+
+
+@pytest.mark.parametrize("bad_prefix", [-2, 256])
+def test_wire_columns_reject_invalid_prefix_byte(bad_prefix: int) -> None:
+    """VarlenWireColumn and FallbackWireColumn validate prefix_byte on construction."""
+    with pytest.raises(ValueError, match="prefix_byte"):
+        VarlenWireColumn(headers=b"", header_stride=4, offsets=[0], data=b"", prefix_byte=bad_prefix)
+    with pytest.raises(ValueError, match="prefix_byte"):
+        FallbackWireColumn(values=[], prefix_byte=bad_prefix)
+
+
+@pytest.mark.parametrize("use_librt", [True, False])
+def test_binary_row_writer_write_rows_rejects_out_of_range_column_count(use_librt: bool) -> None:
+    """write_rows validates signed 16-bit column counts before emitting bytes."""
+    writer = BinaryRowWriter(_use_librt=use_librt)
+    col = FixedWireColumn(data=b"", stride=0)
+    with pytest.raises(ValueError, match="signed 16-bit header"):
+        writer.write_rows(1, [col] * 32768)
+    assert writer.getvalue() == b""
+
+
+def test_encode_binary_rows_direct_parity_and_empty_inputs() -> None:
     """encode_binary_rows handles empty inputs and produces identical output across both backends."""
     fixed_col = FixedWireColumn(data=struct.pack(">iqiq", 8, 11, 8, 22), stride=12, null_mask=b"\x00\x01")
     varlen_col = VarlenWireColumn(

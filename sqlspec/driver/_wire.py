@@ -35,6 +35,8 @@ __all__ = (
 BINARY_NULL_MARKER: Final[bytes] = b"\xff\xff\xff\xff"
 _I16_MIN: Final[int] = -32768
 _I16_MAX: Final[int] = 32767
+_I32_MAX: Final[int] = 2_147_483_647
+_BYTE_MAX: Final[int] = 255
 _PACK_I16_BE: Final[Callable[[int], bytes]] = struct.Struct(">h").pack
 _PACK_I32_BE: Final[Callable[[int], bytes]] = struct.Struct(">i").pack
 
@@ -69,6 +71,7 @@ class VarlenWireColumn:
         null_mask: "bytes | None" = None,
         prefix_byte: int = -1,
     ) -> None:
+        _validate_prefix_byte(prefix_byte)
         self.headers: Final[bytes] = headers
         self.header_stride: Final[int] = header_stride
         self.offsets: Final[list[int]] = offsets
@@ -87,6 +90,7 @@ class FallbackWireColumn:
     def __init__(
         self, values: "list[Any]", *, json_encoder: "Callable[[Any], bytes] | None" = None, prefix_byte: int = -1
     ) -> None:
+        _validate_prefix_byte(prefix_byte)
         self.values: Final[list[Any]] = values
         self.json_encoder: Final[Callable[[Any], bytes]] = (
             json_encoder if json_encoder is not None else _default_json_bytes_encoder
@@ -105,7 +109,7 @@ class BinaryRowWriter:
     __slots__ = ("_buffer", "_writer")
 
     def __init__(self, *, _use_librt: bool = True) -> None:
-        if _use_librt and BytesWriter is not None:
+        if _use_librt and BytesWriter is not None and write_i16_be is not None and write_i32_be is not None:
             self._writer: _LibrtBytesWriter | None = BytesWriter()
             self._buffer: bytearray | None = None
         else:
@@ -139,20 +143,22 @@ class BinaryRowWriter:
             msg = f"Column count out of range for signed 16-bit header: {num_columns}"
             raise ValueError(msg)
         writer = self._writer
-        if writer is not None and write_i16_be is not None:
+        if writer is not None:
+            if write_i16_be is None:
+                msg = "librt.strings.write_i16_be is unavailable"
+                raise RuntimeError(msg)
             write_i16_be(writer, i16(num_columns))
-        elif writer is not None:
-            writer.write(_PACK_I16_BE(num_columns))
         elif self._buffer is not None:
             self._buffer.extend(_PACK_I16_BE(num_columns))
 
     def write_null(self) -> None:
         """Write the 4-byte big-endian ``NULL`` marker (``-1`` as ``>i``)."""
         writer = self._writer
-        if writer is not None and write_i32_be is not None:
+        if writer is not None:
+            if write_i32_be is None:
+                msg = "librt.strings.write_i32_be is unavailable"
+                raise RuntimeError(msg)
             write_i32_be(writer, i32(-1))
-        elif writer is not None:
-            writer.write(BINARY_NULL_MARKER)
         elif self._buffer is not None:
             self._buffer.extend(BINARY_NULL_MARKER)
 
@@ -162,15 +168,17 @@ class BinaryRowWriter:
 
     def write_prefixed_field(self, payload: "bytes | bytearray | memoryview", prefix_byte: int = -1) -> None:
         """Write a length-prefixed field with an optional leading single-byte format tag."""
+        _validate_prefix_byte(prefix_byte)
         has_prefix = prefix_byte >= 0
         raw_len = len(payload) + (1 if has_prefix else 0)
+        _validate_i32_length(raw_len)
         writer = self._writer
         if writer is not None:
+            if write_i32_be is None:
+                msg = "librt.strings.write_i32_be is unavailable"
+                raise RuntimeError(msg)
             raw = _to_librt_buffer(payload)
-            if write_i32_be is not None:
-                write_i32_be(writer, i32(raw_len))
-            else:
-                writer.write(_PACK_I32_BE(raw_len))
+            write_i32_be(writer, i32(raw_len))
             if has_prefix:
                 writer.append(prefix_byte)
             if raw:
@@ -216,6 +224,18 @@ def encode_binary_rows(num_rows: int, columns: "Sequence[WireColumn]", *, _use_l
     return writer.getvalue()
 
 
+def _validate_prefix_byte(prefix_byte: int) -> None:
+    if prefix_byte != -1 and not 0 <= prefix_byte <= _BYTE_MAX:
+        msg = f"prefix_byte must be -1 or in range 0..{_BYTE_MAX}: {prefix_byte}"
+        raise ValueError(msg)
+
+
+def _validate_i32_length(length: int) -> None:
+    if not 0 <= length <= _I32_MAX:
+        msg = f"Field length out of range for signed 32-bit header: {length}"
+        raise ValueError(msg)
+
+
 def _to_librt_buffer(data: "bytes | bytearray | memoryview") -> "bytes | bytearray":
     exact_type = type(data)
     if exact_type is bytes or exact_type is bytearray:
@@ -223,19 +243,9 @@ def _to_librt_buffer(data: "bytes | bytearray | memoryview") -> "bytes | bytearr
     return bytes(data)
 
 
-def _to_exact_bytes(data: "bytes | bytearray | memoryview") -> bytes:
-    if type(data) is bytes:
-        return data
-    return bytes(data)
-
-
 def _default_json_bytes_encoder(value: Any) -> bytes:
-    encoded = _serializers_json.to_json(value, as_bytes=True)
-    if type(encoded) is bytes:
-        return encoded
-    if isinstance(encoded, (bytes, bytearray, memoryview)):
-        return bytes(encoded)
-    return str(encoded).encode("utf-8")
+    encoded: Any = _serializers_json.to_json(value, as_bytes=True)
+    return encoded if type(encoded) is bytes else bytes(encoded)
 
 
 def _encode_fallback_value(val: Any, json_encoder: "Callable[[Any], bytes]") -> bytes:
@@ -246,31 +256,23 @@ def _encode_fallback_value(val: Any, json_encoder: "Callable[[Any], bytes]") -> 
     if isinstance(val, str):
         return val.encode("utf-8")
     if isinstance(val, (dict, list, tuple)):
-        return _to_exact_bytes(json_encoder(val))
+        encoded = json_encoder(val)
+        return encoded if type(encoded) is bytes else bytes(encoded)
     return str(val).encode("utf-8")
 
 
 def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list[WireColumn]") -> None:
+    if write_i16_be is None or write_i32_be is None:
+        msg = "librt.strings integer writers are unavailable"
+        raise RuntimeError(msg)
     col_count = i16(len(columns))
-    null_marker = BINARY_NULL_MARKER
-    pack_i16 = _PACK_I16_BE
-    pack_i32 = _PACK_I32_BE
-    fast_i16 = write_i16_be
-    fast_i32 = write_i32_be
-    row_header = pack_i16(len(columns)) if fast_i16 is None else b""
     for row_idx in range(num_rows):
-        if fast_i16 is not None:
-            fast_i16(writer, col_count)
-        else:
-            writer.write(row_header)
+        write_i16_be(writer, col_count)
         for col in columns:
             if isinstance(col, FixedWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
-                    if fast_i32 is not None:
-                        fast_i32(writer, i32(-1))
-                    else:
-                        writer.write(null_marker)
+                    write_i32_be(writer, i32(-1))
                 else:
                     stride = col.stride
                     start = row_idx * stride
@@ -278,10 +280,7 @@ def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list
             elif isinstance(col, VarlenWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
-                    if fast_i32 is not None:
-                        fast_i32(writer, i32(-1))
-                    else:
-                        writer.write(null_marker)
+                    write_i32_be(writer, i32(-1))
                 else:
                     header_stride = col.header_stride
                     hdr_start = row_idx * header_stride
@@ -295,18 +294,13 @@ def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list
             else:
                 val = col.values[row_idx]
                 if val is None:
-                    if fast_i32 is not None:
-                        fast_i32(writer, i32(-1))
-                    else:
-                        writer.write(null_marker)
+                    write_i32_be(writer, i32(-1))
                 else:
                     raw = _encode_fallback_value(val, col.json_encoder)
                     has_prefix = col.prefix_byte >= 0
                     field_len = len(raw) + (1 if has_prefix else 0)
-                    if fast_i32 is not None:
-                        fast_i32(writer, i32(field_len))
-                    else:
-                        writer.write(pack_i32(field_len))
+                    _validate_i32_length(field_len)
+                    write_i32_be(writer, i32(field_len))
                     if has_prefix:
                         writer.append(col.prefix_byte)
                     if raw:
@@ -315,15 +309,13 @@ def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list
 
 def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireColumn]") -> None:
     row_header = _PACK_I16_BE(len(columns))
-    null_marker = BINARY_NULL_MARKER
-    pack_i32 = _PACK_I32_BE
     for row_idx in range(num_rows):
         buffer.extend(row_header)
         for col in columns:
             if isinstance(col, FixedWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
-                    buffer.extend(null_marker)
+                    buffer.extend(BINARY_NULL_MARKER)
                 else:
                     stride = col.stride
                     start = row_idx * stride
@@ -331,7 +323,7 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireC
             elif isinstance(col, VarlenWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
-                    buffer.extend(null_marker)
+                    buffer.extend(BINARY_NULL_MARKER)
                 else:
                     header_stride = col.header_stride
                     hdr_start = row_idx * header_stride
@@ -345,11 +337,13 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireC
             else:
                 val = col.values[row_idx]
                 if val is None:
-                    buffer.extend(null_marker)
+                    buffer.extend(BINARY_NULL_MARKER)
                 else:
                     raw = _encode_fallback_value(val, col.json_encoder)
                     has_prefix = col.prefix_byte >= 0
-                    buffer.extend(pack_i32(len(raw) + (1 if has_prefix else 0)))
+                    field_len = len(raw) + (1 if has_prefix else 0)
+                    _validate_i32_length(field_len)
+                    buffer.extend(_PACK_I32_BE(field_len))
                     if has_prefix:
                         buffer.append(col.prefix_byte)
                     if raw:

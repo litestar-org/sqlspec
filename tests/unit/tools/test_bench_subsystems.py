@@ -39,47 +39,27 @@ def test_verify_ancestor_valid_passes_end_of_options_and_timeout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ancestor_ref: str
 ) -> None:
     """Valid ancestors pass and invoke git with --end-of-options before the ref and a finite timeout."""
+    commit_cmd = (
+        "git",
+        "-c",
+        "user.name=Test User",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+    )
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test User",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
-    parent_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
-    ).stdout.strip()
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test User",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "second",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
-    ancestor = "HEAD" if ancestor_ref == "HEAD" else parent_sha
+    subprocess.run([*commit_cmd, "initial"], cwd=tmp_path, check=True)
+    ancestor = "HEAD"
+    if ancestor_ref == "parent":
+        ancestor = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run([*commit_cmd, "second"], cwd=tmp_path, check=True)
 
     real_run = subprocess.run
     captured_calls: list[tuple[list[str], dict[str, Any]]] = []

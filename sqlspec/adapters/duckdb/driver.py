@@ -1185,6 +1185,7 @@ class _ProfilePathGuard:
     __slots__ = ("__weakref__",)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _DuckDBFetchManyBatch:
     __slots__ = ("_rows",)
@@ -1196,6 +1197,7 @@ class _DuckDBFetchManyBatch:
         return self._rows
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _DuckDBFetchManyReader:
     __slots__ = ("_chunk_size", "_close_callback", "_column_names", "_description", "_target")
