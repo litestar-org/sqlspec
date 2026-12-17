@@ -131,7 +131,11 @@ class AsyncmyCursor:
 
 @contextlib.contextmanager
 def asyncmy_local_infile(connection: "AsyncmyConnection", filename: str) -> "Generator[None, None, None]":
-    """Scope the asyncmy 0.2.13/0.2.14 filename handoff fix to one native load.
+    """Scope the asyncmy LOCAL INFILE filename handoff fix to one native load.
+
+    Accepts the ``as_dicts`` keyword argument added to buffered
+    ``Connection._read_query_result`` calls in ``asyncmy`` 0.3.0; ``LOAD DATA
+    LOCAL INFILE`` only reads an OK packet, so row formatting does not apply.
 
     Args:
         connection: Physical connection exclusively held by this operation.
@@ -144,7 +148,8 @@ def asyncmy_local_infile(connection: "AsyncmyConnection", filename: str) -> "Gen
     missing = object()
     previous = raw.__dict__.get("_read_query_result", missing)
 
-    async def read_result(unbuffered: bool = False) -> None:
+    async def read_result(unbuffered: bool = False, as_dicts: bool = False) -> None:
+        del as_dicts
         raw._result = None
         result: Any = _AsyncmyLocalInfileResult(raw, filename)
         if unbuffered:

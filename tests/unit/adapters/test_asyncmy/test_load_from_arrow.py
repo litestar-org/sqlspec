@@ -59,7 +59,7 @@ class _FakeConnection:
     def close(self) -> None:
         self.closed = True
 
-    async def _read_query_result(self, unbuffered: bool = False) -> None:
+    async def _read_query_result(self, unbuffered: bool = False, as_dicts: bool = False) -> None:
         pass
 
     def cursor(self, *_args: Any, **_kwargs: Any) -> _FakeCursor:
@@ -285,11 +285,11 @@ async def test_local_infile_preparation_failure_removes_private_directory(
     assert not conn.closed
 
 
-@pytest.mark.parametrize("unbuffered", [False, True])
+@pytest.mark.parametrize(("unbuffered", "as_dicts"), [(False, None), (False, False), (False, True), (True, None)])
 @pytest.mark.parametrize("existing_hook", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "unexpected_filename", "invalid_ack", "sender_error", "cancelled"])
 async def test_local_infile_native_handoff_and_hook_restoration(
-    outcome: str, existing_hook: bool, unbuffered: bool, monkeypatch: pytest.MonkeyPatch
+    outcome: str, existing_hook: bool, unbuffered: bool, as_dicts: bool | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -321,9 +321,12 @@ async def test_local_infile_native_handoff_and_hook_restoration(
         return result
 
     monkeypatch.setattr(native, "_AsyncmyLocalInfileResult", capture_result)
+    call_kwargs: dict[str, Any] = {"unbuffered": unbuffered}
+    if as_dicts is not None:
+        call_kwargs["as_dicts"] = as_dicts
     if outcome == "success":
         with native.asyncmy_local_infile(connection, "/tmp/payload"):
-            await connection._read_query_result(unbuffered=unbuffered)
+            await connection._read_query_result(**call_kwargs)
         assert connection._affected_rows == 1
         assert connection.server_status == 2
         assert connection.connected
@@ -333,7 +336,7 @@ async def test_local_infile_native_handoff_and_hook_restoration(
         error_type = type(failure) if outcome in {"sender_error", "cancelled"} else SQLSpecError
         with pytest.raises(error_type):
             with native.asyncmy_local_infile(connection, "/tmp/payload"):
-                await connection._read_query_result(unbuffered=unbuffered)
+                await connection._read_query_result(**call_kwargs)
         assert not connection.connected
         if unbuffered:
             assert len(results) == 1
