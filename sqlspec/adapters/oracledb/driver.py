@@ -41,6 +41,7 @@ from sqlspec.adapters.oracledb.core import (
     coerce_large_parameters_sync,
     coerce_many_parameters_async,
     coerce_many_parameters_sync,
+    coerce_oracle_df_to_arrow_table,
     coerce_pipeline_rows_async,
     collect_async_rows,
     collect_sync_rows,
@@ -91,7 +92,6 @@ from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError, with_cause
 from sqlspec.storage._utils import import_pyarrow
-from sqlspec.utils.arrow_helpers import coerce_oracle_df_to_arrow_table
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.sync_tools import exit_async_context

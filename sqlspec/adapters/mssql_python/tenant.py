@@ -5,10 +5,10 @@ from typing import TYPE_CHECKING, Any
 from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.mssql_python._typing import MssqlPythonConnection, MssqlPythonCursor
+from sqlspec.core.tenant._mssql import MssqlTenantSettings, read_batch_result
 from sqlspec.core.tenant.base import TenantLeaseState, with_cause
 from sqlspec.driver._tenant import SyncTenantLease
 from sqlspec.exceptions import TenantCleanupError, TenantContextError
-from sqlspec.utils.tenant._mssql import MssqlTenantSettings, read_batch_result
 
 if TYPE_CHECKING:
     from sqlspec.core.tenant.base import SyncTenantStrategy

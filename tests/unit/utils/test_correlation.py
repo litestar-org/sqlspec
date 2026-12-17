@@ -484,3 +484,23 @@ def test_correlation_context_with_generated_id() -> None:
         assert CorrelationContext.get() == correlation_id
         uuid.UUID(correlation_id)
     assert CorrelationContext.get() is None
+
+
+def test_correlation_scope_reentry_raises_and_defers_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Entering an active scope raises RuntimeError and generation waits until __enter__."""
+    calls: list[int] = []
+    real_generate = CorrelationContext.generate
+
+    def fake_generate() -> str:
+        calls.append(1)
+        return real_generate()
+
+    monkeypatch.setattr(CorrelationContext, "generate", classmethod(lambda _cls: fake_generate()))
+    scope = CorrelationContext.context()
+    assert calls == []
+    with scope as active_id:
+        assert len(calls) == 1
+        assert CorrelationContext.get() == active_id
+        with pytest.raises(RuntimeError, match="already active"), scope:
+            pass
+    assert CorrelationContext.get() is None

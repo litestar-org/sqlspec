@@ -5,8 +5,8 @@ from decimal import Decimal
 
 import pytest
 
+from sqlspec.core.type_converter import _uuid_to_string, build_nested_decimal_normalizer, build_uuid_coercions
 from sqlspec.typing import UUID_UTILS_INSTALLED
-from sqlspec.utils.type_converters import _uuid_to_string, build_nested_decimal_normalizer, build_uuid_coercions
 
 
 def test_nested_decimal_normalizer_preserves_identity_when_unchanged() -> None:

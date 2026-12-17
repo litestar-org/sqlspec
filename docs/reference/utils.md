@@ -4,10 +4,8 @@
 from sqlspec.utils.arrow_helpers import (
     coerce_arrow_batches,
     coerce_arrow_table,
-    encode_arrow_batch_pg_binary,
-    iter_pgcopy_binary_chunks,
 )
-from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.env import get_env
 from sqlspec.utils.fixtures import (
@@ -105,7 +103,7 @@ For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).
       separate_signature: false
       show_docstring_parameters: false
 
-## Arrow Coercion & Binary Helpers
+## Arrow Coercion
 
 ::: sqlspec.utils.arrow_helpers.coerce_arrow_table
     options:
@@ -114,18 +112,6 @@ For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).
       show_docstring_parameters: false
 
 ::: sqlspec.utils.arrow_helpers.coerce_arrow_batches
-    options:
-      heading_level: 4
-      separate_signature: false
-      show_docstring_parameters: false
-
-::: sqlspec.utils.arrow_helpers.encode_arrow_batch_pg_binary
-    options:
-      heading_level: 4
-      separate_signature: false
-      show_docstring_parameters: false
-
-::: sqlspec.utils.arrow_helpers.iter_pgcopy_binary_chunks
     options:
       heading_level: 4
       separate_signature: false
@@ -212,6 +198,11 @@ For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).
       show_docstring_parameters: false
 
 ::: sqlspec.utils.correlation.CorrelationContext
+    options:
+      heading_level: 4
+      members: false
+
+::: sqlspec.utils.correlation.CorrelationExtractor
     options:
       heading_level: 4
       members: false

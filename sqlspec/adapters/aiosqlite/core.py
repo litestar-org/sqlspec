@@ -17,6 +17,7 @@ from sqlspec.adapters.aiosqlite._typing import aiosqlite_sqlite_module as sqlite
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
+from sqlspec.core.type_converter import build_decimal_converter, build_uuid_coercions, time_iso_convert
 from sqlspec.driver._stream import rows_to_dicts
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -38,7 +39,6 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
-from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions, time_iso_convert
 from sqlspec.utils.type_guards import has_rowcount, has_sqlite_error, resolve_row_format
 
 if TYPE_CHECKING:

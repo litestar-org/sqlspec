@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from sqlspec.core import CorrelationExtractor
+from sqlspec.utils.correlation import CorrelationExtractor
 
 
 def test_correlation_extractor_defaults_default_headers_tuple() -> None:

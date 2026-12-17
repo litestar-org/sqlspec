@@ -9,7 +9,6 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast, overload
 
 from sqlspec.base import SQLSpec, coerce_sqlspec
-from sqlspec.core import CorrelationExtractor
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
@@ -27,7 +26,7 @@ from sqlspec.extensions.sanic._utils import (
     set_request_tenant,
 )
 from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
-from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.routing import RoutingContext, RoutingContextPayload, RoutingEntry, apply_request_routing_hints
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload, TenantRequestBinding, is_tenant_bypass_route

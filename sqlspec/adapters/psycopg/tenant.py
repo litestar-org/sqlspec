@@ -7,11 +7,11 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.psycopg._typing import psycopg_pq as pq
 from sqlspec.adapters.psycopg._typing import psycopg_tuple_row as tuple_row
+from sqlspec.core.tenant._postgres import PostgresTenantSettings, pyformat_binds, pyformat_query
 from sqlspec.core.tenant.base import TenantLeaseState, require_session_pooler, with_cause
 from sqlspec.driver._tenant import AsyncTenantLease, SyncTenantLease
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
 from sqlspec.utils.sync_tools import exit_async_context
-from sqlspec.utils.tenant._postgres import PostgresTenantSettings, pyformat_binds, pyformat_query
 
 if TYPE_CHECKING:
     from sqlspec.adapters.psycopg._typing import PsycopgAsyncConnection, PsycopgSyncConnection

@@ -11,7 +11,7 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.asyncpg import AsyncpgConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.base import SQLSpec
-from sqlspec.core import CorrelationExtractor, StatementConfig
+from sqlspec.core import StatementConfig
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions._web_common import (
     TENANT_RECEIPT_KEY,
@@ -21,7 +21,7 @@ from sqlspec.extensions._web_common import (
     uses_request_routing,
 )
 from sqlspec.extensions.sanic import SanicConfigState, SQLSpecPlugin
-from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 
 
 def test_config_state_creation() -> None:

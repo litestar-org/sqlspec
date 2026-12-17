@@ -25,6 +25,7 @@ from sqlspec.adapters.pg8000.type_converter import resolve_column_types
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
+from sqlspec.core.type_converter import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
 from sqlspec.driver._stream import rows_to_dicts
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -53,7 +54,6 @@ from sqlspec.exceptions import (
 from sqlspec.typing import PGVECTOR_INSTALLED
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.serializers._json import from_json, to_json
-from sqlspec.utils.type_converters import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
 from sqlspec.utils.type_guards import has_rowcount, resolve_row_format
 
 if TYPE_CHECKING:

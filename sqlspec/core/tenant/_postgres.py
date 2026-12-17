@@ -21,31 +21,6 @@ _SCHEMA_NAME: Final = re.compile(r"[a-z_][a-z0-9_]*")
 _NUMERIC_PLACEHOLDER: Final = re.compile(r"\$(\d+)")
 
 
-@lru_cache(maxsize=64)
-def build_setting_query(count: int, *, restore: bool = False) -> str:
-    """Build one management statement with an explicit evaluation dependency."""
-    if restore:
-        applied = ", ".join(f"set_config(${2 * i + 1}, ${2 * i + 2}, false) AS v{i}" for i in range(count))
-        output = ", ".join(
-            f"applied.v{i}, current_setting(${2 * i + 1} || substring(applied.v{i}, 1, 0), true)" for i in range(count)
-        )
-        return f"WITH applied AS MATERIALIZED (SELECT {applied}) SELECT {output} FROM applied"
-    captured = ", ".join(f"current_setting(${2 * i + 1}, true) AS b{i}" for i in range(count))
-    output = ", ".join(f"captured.b{i}, set_config(${2 * i + 1}, ${2 * i + 2}, false)" for i in range(count))
-    return f"WITH captured AS MATERIALIZED (SELECT {captured}) SELECT {output} FROM captured"
-
-
-@lru_cache(maxsize=64)
-def pyformat_query(sql: str) -> bytes:
-    """Translate numeric management placeholders to named pyformat placeholders."""
-    return _NUMERIC_PLACEHOLDER.sub(r"%(p\1)s", sql).encode("ascii")
-
-
-def pyformat_binds(params: Sequence[str]) -> dict[str, str]:
-    """Name positional management values for a pyformat statement."""
-    return {f"p{i}": value for i, value in enumerate(params, 1)}
-
-
 @mypyc_attr(allow_interpreted_subclasses=True)
 class PostgresTenantSettings:
     """Validate owned settings and prepare bound management statements."""
@@ -140,3 +115,28 @@ class PostgresTenantSettings:
         ):
             msg = "Tenant session restoration could not be verified"
             raise TenantCleanupError(msg)
+
+
+@lru_cache(maxsize=64)
+def build_setting_query(count: int, *, restore: bool = False) -> str:
+    """Build one management statement with an explicit evaluation dependency."""
+    if restore:
+        applied = ", ".join(f"set_config(${2 * i + 1}, ${2 * i + 2}, false) AS v{i}" for i in range(count))
+        output = ", ".join(
+            f"applied.v{i}, current_setting(${2 * i + 1} || substring(applied.v{i}, 1, 0), true)" for i in range(count)
+        )
+        return f"WITH applied AS MATERIALIZED (SELECT {applied}) SELECT {output} FROM applied"
+    captured = ", ".join(f"current_setting(${2 * i + 1}, true) AS b{i}" for i in range(count))
+    output = ", ".join(f"captured.b{i}, set_config(${2 * i + 1}, ${2 * i + 2}, false)" for i in range(count))
+    return f"WITH captured AS MATERIALIZED (SELECT {captured}) SELECT {output} FROM captured"
+
+
+@lru_cache(maxsize=64)
+def pyformat_query(sql: str) -> bytes:
+    """Translate numeric management placeholders to named pyformat placeholders."""
+    return _NUMERIC_PLACEHOLDER.sub(r"%(p\1)s", sql).encode("ascii")
+
+
+def pyformat_binds(params: Sequence[str]) -> dict[str, str]:
+    """Name positional management values for a pyformat statement."""
+    return {f"p{i}": value for i, value in enumerate(params, 1)}

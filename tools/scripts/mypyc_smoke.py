@@ -171,8 +171,8 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("tenant_context", "sqlspec.utils.tenant._context", "TenantContext", True),
     SmokeImport("tenant_cursor", "sqlspec.utils.tenant._cursor", "resolve_cursor_tenant_identity", True),
     SmokeImport("core_cursor", "sqlspec.core._cursor", "resolve_plugin_cursor_settings", True),
-    SmokeImport("tenant_mssql_batches", "sqlspec.utils.tenant._mssql", "MssqlTenantSettings", True),
-    SmokeImport("tenant_postgres_settings", "sqlspec.utils.tenant._postgres", "PostgresTenantSettings", True),
+    SmokeImport("tenant_mssql_batches", "sqlspec.core.tenant._mssql", "MssqlTenantSettings", True),
+    SmokeImport("tenant_postgres_settings", "sqlspec.core.tenant._postgres", "PostgresTenantSettings", True),
     *(
         SmokeImport(f"{adapter}_tenant", f"sqlspec.adapters.{adapter}.tenant", None, True, dependency)
         for adapter, dependency in (

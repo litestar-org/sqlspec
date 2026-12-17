@@ -98,6 +98,11 @@ from sqlspec.data_dictionary._types import (
     VersionInfo,
 )
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, SyncRowStream
+from sqlspec.driver._wire_arrow import (
+    encode_arrow_batch_pg_binary,
+    iter_pgcopy_binary_chunks,
+    iter_pgcopy_binary_chunks_async,
+)
 from sqlspec.exceptions import (
     ImproperConfigurationError,
     NotFoundError,
@@ -123,9 +128,6 @@ from sqlspec.utils.arrow_helpers import (
     build_ingest_telemetry,
     coerce_arrow_batches,
     coerce_arrow_table,
-    encode_arrow_batch_pg_binary,
-    iter_pgcopy_binary_chunks,
-    iter_pgcopy_binary_chunks_async,
     records_to_arrow_table,
 )
 from sqlspec.utils.logging import get_logger, log_with_context

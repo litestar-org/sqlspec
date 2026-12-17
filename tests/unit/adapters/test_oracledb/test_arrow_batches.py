@@ -7,14 +7,14 @@ import oracledb
 import pyarrow as pa
 import pytest
 
-from sqlspec.adapters.oracledb.core import build_arrow_fetch_kwargs
-from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
-from sqlspec.exceptions import SQLParsingError
-from sqlspec.utils.arrow_helpers import (
+from sqlspec.adapters.oracledb.core import (
+    build_arrow_fetch_kwargs,
     coerce_oracle_df_to_arrow_batches,
     coerce_oracle_df_to_arrow_table,
     oracle_df_to_arrow_table,
 )
+from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
+from sqlspec.exceptions import SQLParsingError
 
 if TYPE_CHECKING:
     from sqlspec.adapters.oracledb._typing import OracleAsyncConnection, OracleSyncConnection

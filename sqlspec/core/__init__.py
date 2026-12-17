@@ -67,7 +67,6 @@ if TYPE_CHECKING:
         is_copy_operation,
         is_copy_to_operation,
     )
-    from sqlspec.core.correlation import CorrelationExtractor
     from sqlspec.core.explain import ExplainFormat, ExplainOptions
     from sqlspec.core.filters import (
         AnyCollectionFilter,
@@ -214,7 +213,6 @@ __all__ = (
     "ChoicesFilter",
     "CompiledSQL",
     "ConditionFactory",
-    "CorrelationExtractor",
     "CursorFilter",
     "CursorKey",
     "CursorKeys",
@@ -372,7 +370,6 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "ChoicesFilter": ("sqlspec.core.filters", "ChoicesFilter"),
     "CompiledSQL": ("sqlspec.core.compiler", "CompiledSQL"),
     "ConditionFactory": ("sqlspec.core.query_modifiers", "ConditionFactory"),
-    "CorrelationExtractor": ("sqlspec.core.correlation", "CorrelationExtractor"),
     "CursorFilter": ("sqlspec.core.filters", "CursorFilter"),
     "CursorKey": ("sqlspec.core.filters", "CursorKey"),
     "CursorKeys": ("sqlspec.core.filters", "CursorKeys"),

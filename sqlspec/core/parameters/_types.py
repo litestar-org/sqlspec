@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.utils.type_converters import hash_callable
+from sqlspec.core.type_converter import hash_callable
 
 if TYPE_CHECKING:
     from sqlspec.utils.dispatch import TypeDispatcher

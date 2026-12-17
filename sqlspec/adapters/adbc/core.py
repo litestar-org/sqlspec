@@ -28,6 +28,7 @@ from sqlspec.core.parameters._transformers import build_null_pruning_transform
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
 from sqlspec.core.statement import StatementConfig
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.data_dictionary._registry import normalize_dialect_name
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -58,7 +59,6 @@ from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import import_optional, import_string
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import normalize_identifier, split_qualified_identifier
-from sqlspec.utils.type_converters import build_uuid_coercions
 from sqlspec.utils.type_guards import has_rowcount, has_sqlstate, resolve_row_format
 from sqlspec.utils.uuids import uuid_from_string
 

@@ -1337,11 +1337,13 @@ class StatementCacheHolder:
             validator=statement_config.parameter_validator,
             cache_max_size=0,
         )
-        self.passthrough_types = self._seed_passthrough_types(statement_config.parameter_config.type_coercion_map)
         self._statement_cache = OrderedDict()
         self._row_count_hints = OrderedDict()
         self._bulk_insert_sql = OrderedDict()
         self._lock = _Lock()
+        self.passthrough_types = StatementCacheHolder._seed_passthrough_types(
+            statement_config.parameter_config.type_coercion_map
+        )
         with _holders_lock:
             _statement_cache_holders.add(self)
 

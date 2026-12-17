@@ -19,6 +19,7 @@ from sqlspec.adapters.cockroach_psycopg._typing import cockroach_psycopg_errors 
 from sqlspec.adapters.cockroach_psycopg._typing import cockroach_psycopg_module as psycopg
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
+from sqlspec.core.type_converter import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -47,7 +48,6 @@ from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
-from sqlspec.utils.type_converters import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
 from sqlspec.utils.type_guards import has_sqlstate
 
 if TYPE_CHECKING:

@@ -3,7 +3,6 @@
 ```python
 from sqlspec.core import (
     CompiledSQL,
-    CorrelationExtractor,
     OperationProfile,
     OperationType,
     SQLProcessor,
@@ -14,7 +13,7 @@ from sqlspec.core import (
 )
 ```
 
-SQLGlot AST compilation, dialect translation, operation classification (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DDL`, `COPY`, `COMMAND`), comment correlation extraction, and dialect-aware multi-statement script splitting.
+SQLGlot AST compilation, dialect translation, operation classification (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DDL`, `COPY`, `COMMAND`), and dialect-aware multi-statement script splitting.
 
 ## SQL Processor & Compiled Output
 
@@ -37,10 +36,6 @@ SQLGlot AST compilation, dialect translation, operation classification (`SELECT`
 ## Script Splitting & Operation Helpers
 
 ::: sqlspec.core.splitter.split_sql_script
-    options:
-      heading_level: 3
-
-::: sqlspec.core.correlation.CorrelationExtractor
     options:
       heading_level: 3
 

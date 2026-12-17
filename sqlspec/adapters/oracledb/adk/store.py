@@ -19,6 +19,7 @@ from sqlspec.adapters.oracledb.core import (
 from sqlspec.adapters.oracledb.data_dictionary import JSONStorageType, OracleVersionInfo, storage_type_from_version
 from sqlspec.builder._vector_distance import build_oracle_hnsw_subquery, build_oracle_hybrid_rrf_sql
 from sqlspec.config import ADKConfig
+from sqlspec.core.type_converter import build_nested_decimal_normalizer
 from sqlspec.data_dictionary.dialects.oracle import parse_oracle_version_components
 from sqlspec.exceptions import ImproperConfigurationError, SerializationConflictError
 from sqlspec.extensions.adk import (
@@ -34,7 +35,6 @@ from sqlspec.extensions.adk.store import adk_primary_read_scope
 from sqlspec.migrations.schema import metadata_has_index
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers import from_json, to_json
-from sqlspec.utils.type_converters import build_nested_decimal_normalizer
 from sqlspec.utils.type_guards import is_async_readable, is_readable
 
 if TYPE_CHECKING:

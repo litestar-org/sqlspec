@@ -12,7 +12,7 @@ from mypy_extensions import mypyc_attr
 from sqlglot import Dialect, exp
 from sqlglot.errors import ParseError, TokenError
 
-import sqlspec.core._operators  # noqa: F401 - register SQLGlot operator rendering before any SQL is generated
+import sqlspec.core._sqlglot_transforms  # noqa: F401 - register SQLGlot transforms before any SQL is generated
 import sqlspec.exceptions
 from sqlspec.core import _pipeline as pipeline
 from sqlspec.core._ordering import (

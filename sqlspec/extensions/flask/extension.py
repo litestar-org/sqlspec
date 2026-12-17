@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast, overload
 
 from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
-from sqlspec.core import CorrelationExtractor
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions._web_common import has_tenant_strategy
@@ -16,7 +15,7 @@ from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_con
 from sqlspec.extensions.flask._state import FlaskConfigState
 from sqlspec.extensions.flask._utils import get_or_create_db_session, get_request_tenant, set_request_tenant
 from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
-from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.portal import PortalProvider
 from sqlspec.utils.routing import RoutingContext, RoutingContextPayload, RoutingEntry, apply_request_routing_hints

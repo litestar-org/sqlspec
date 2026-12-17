@@ -15,6 +15,7 @@ from sqlspec.adapters.snowflake.type_converter import SnowflakeOutputConverter
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, hash_callable
 from sqlspec.core.statement import StatementConfig
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.data_dictionary.dialects.snowflake.config import format_snowflake_identifier
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -36,7 +37,6 @@ from sqlspec.exceptions import (
 )
 from sqlspec.typing import import_optional
 from sqlspec.utils.serializers._json import from_json, to_json
-from sqlspec.utils.type_converters import build_uuid_coercions
 
 if TYPE_CHECKING:
     from sqlspec.core.parameters._validator import ParameterValidator
