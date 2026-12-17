@@ -12,7 +12,7 @@ Components:
 import logging
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Final, final
-from weakref import WeakKeyDictionary
+from weakref import WeakSet
 
 from mypy_extensions import mypyc_attr
 
@@ -412,7 +412,7 @@ class LRUCache:
 
 _default_cache: LRUCache | None = None
 _cache_lock = _Lock()
-_statement_cache_holders: "WeakKeyDictionary[_CacheHolderToken, _StatementCacheHandle]" = WeakKeyDictionary()
+_statement_cache_holders: "WeakSet[StatementCacheHolder]" = WeakSet()
 _holders_lock = _Lock()
 
 
@@ -463,9 +463,9 @@ def clear_all_caches() -> None:
     clear_type_coercion_caches()
     clear_null_pruning_transform_cache()
     with _holders_lock:
-        handles = list(_statement_cache_holders.values())
-    for handle in handles:
-        handle.clear()
+        holders = list(_statement_cache_holders)
+    for holder in holders:
+        holder.clear()
 
 
 def reset_stats_only() -> None:
@@ -476,9 +476,9 @@ def reset_stats_only() -> None:
         for cache in _namespaced_cache._caches.values():
             cache.get_stats().reset()
     with _holders_lock:
-        handles = list(_statement_cache_holders.values())
-    for handle in handles:
-        handle.query_cache.reset_stats()
+        holders = list(_statement_cache_holders)
+    for holder in holders:
+        holder.query_cache.reset_stats()
 
 
 def get_cache_statistics() -> "dict[str, CacheStats]":
@@ -493,9 +493,9 @@ def get_cache_statistics() -> "dict[str, CacheStats]":
     }
     query_stats = CacheStats()
     with _holders_lock:
-        handles = list(_statement_cache_holders.values())
-    for handle in handles:
-        holder_stats = handle.query_cache.get_stats()
+        holders = list(_statement_cache_holders)
+    for holder in holders:
+        holder_stats = holder.query_cache.get_stats()
         query_stats.hits += holder_stats.hits
         query_stats.misses += holder_stats.misses
         query_stats.evictions += holder_stats.evictions
@@ -590,9 +590,9 @@ def update_cache_config(config: CacheConfig) -> None:
     _default_cache = None
     _namespaced_cache = None
     with _holders_lock:
-        handles = list(_statement_cache_holders.values())
-    for handle in handles:
-        handle.clear()
+        holders = list(_statement_cache_holders)
+    for holder in holders:
+        holder.clear()
 
     log_with_context(
         logger,
@@ -1301,7 +1301,7 @@ class QueryCache:
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False)
+@mypyc_attr(allow_interpreted_subclasses=False, weakrefs=True)
 class StatementCacheHolder:
     """Shared per-config holder for statement caches, rebind processor, and execution hints."""
 
@@ -1314,12 +1314,11 @@ class StatementCacheHolder:
     _row_count_hints: "OrderedDict[str, int]"
     _bulk_insert_sql: "OrderedDict[str, tuple[str, str]]"
     _lock: "_LibrtLock | _StdLockType"
-    _registry_token: "_CacheHolderToken"
 
     __slots__ = (
+        "__weakref__",
         "_bulk_insert_sql",
         "_lock",
-        "_registry_token",
         "_row_count_hints",
         "_statement_cache",
         "max_size",
@@ -1343,7 +1342,6 @@ class StatementCacheHolder:
         self._row_count_hints = OrderedDict()
         self._bulk_insert_sql = OrderedDict()
         self._lock = _Lock()
-        self._registry_token = _CacheHolderToken()
         self._register_statement_cache_holder()
 
     def get_statement(self, sql: str) -> "SQL | None":
@@ -1429,12 +1427,9 @@ class StatementCacheHolder:
             self._bulk_insert_sql.clear()
 
     def _register_statement_cache_holder(self) -> None:
-        """Register this StatementCacheHolder's non-cyclic cache handle via weak token."""
-        handle = _StatementCacheHandle(
-            self.query_cache, self._statement_cache, self._row_count_hints, self._bulk_insert_sql, self._lock
-        )
+        """Register this StatementCacheHolder weakly in the global cache registry."""
         with _holders_lock:
-            _statement_cache_holders[self._registry_token] = handle
+            _statement_cache_holders.add(self)
 
     @staticmethod
     def _seed_passthrough_types(type_coercion_map: "dict[type, Any] | None") -> "set[type]":
@@ -1483,45 +1478,3 @@ def _configure_pipeline_cache(config: "CacheConfig") -> None:
     configure_statement_pipeline_cache(
         cache_size=cache_size, parse_cache_size=parse_cache_size, cache_enabled=compiled_cache_enabled
     )
-
-
-@mypyc_attr(native_class=False)
-class _CacheHolderToken:
-    """Weakly-referenceable sentinel linking a native StatementCacheHolder to the global registry."""
-
-    __slots__ = ("__weakref__",)
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _StatementCacheHandle:
-    """Non-cyclic handle to a StatementCacheHolder's clearable containers."""
-
-    query_cache: QueryCache
-    _statement_cache: "OrderedDict[str, SQL]"
-    _row_count_hints: "OrderedDict[str, int]"
-    _bulk_insert_sql: "OrderedDict[str, tuple[str, str]]"
-    _lock: "_LibrtLock | _StdLockType"
-
-    __slots__ = ("_bulk_insert_sql", "_lock", "_row_count_hints", "_statement_cache", "query_cache")
-
-    def __init__(
-        self,
-        query_cache: QueryCache,
-        statement_cache: "OrderedDict[str, SQL]",
-        row_count_hints: "OrderedDict[str, int]",
-        bulk_insert_sql: "OrderedDict[str, tuple[str, str]]",
-        lock: "_LibrtLock | _StdLockType",
-    ) -> None:
-        self.query_cache = query_cache
-        self._statement_cache = statement_cache
-        self._row_count_hints = row_count_hints
-        self._bulk_insert_sql = bulk_insert_sql
-        self._lock = lock
-
-    def clear(self) -> None:
-        self.query_cache.clear()
-        with self._lock:
-            self._statement_cache.clear()
-            self._row_count_hints.clear()
-            self._bulk_insert_sql.clear()

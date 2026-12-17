@@ -1530,16 +1530,16 @@ def test_statement_cache_holder_weak_registry_releases_on_gc() -> None:
     gc.collect()
     baseline = len(cache_module._statement_cache_holders)
 
-    def _create_token_weakref() -> "weakref.ref[object]":
+    def _create_holder_weakref() -> "weakref.ref[object]":
         holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=4)
         holder.query_cache.set("SELECT 1", _make_cached_query("SELECT 1"))
         assert len(cache_module._statement_cache_holders) == baseline + 1
-        return weakref.ref(holder._registry_token)
+        return weakref.ref(holder)
 
-    token_ref = _create_token_weakref()
+    holder_ref = _create_holder_weakref()
     gc.collect()
 
-    assert token_ref() is None
+    assert holder_ref() is None
     assert len(cache_module._statement_cache_holders) == baseline
 
 

@@ -1,5 +1,7 @@
 """Deferred async session behavior after the request connection is marked closed."""
 
+import inspect
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -86,4 +88,27 @@ async def test_deferred_async_session_serves_dialect_before_connection_opens(tar
         assert deferred.dialect == "sqlite"
         assert opened is False
     finally:
+        await config.close_pool()
+
+
+async def test_deferred_call_preserves_coroutine_protocol_without_dict() -> None:
+    """Deferred calls satisfy Coroutine and awaitable checks without inheriting ABCMeta or __dict__."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+
+    async def open_session() -> Any:
+        return None
+
+    deferred = DeferredAsyncSession(
+        config=config,
+        open_session=open_session,
+        current_session=lambda: None,
+        accessor="await plugin.get_session_async(request)",
+    )
+    call = deferred.select_value("SELECT 1")
+    try:
+        assert isinstance(call, Coroutine)
+        assert inspect.isawaitable(call)
+        assert not hasattr(call, "__dict__")
+    finally:
+        call.close()
         await config.close_pool()

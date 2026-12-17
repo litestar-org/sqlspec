@@ -34,7 +34,7 @@ from sqlspec.utils.routing import validate_routing_middleware_settings
 from sqlspec.utils.sync_tools import ensure_async_
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from starlette.applications import Starlette
     from starlette.requests import Request
@@ -212,7 +212,7 @@ class SQLSpecPlugin:
         """
         for config_state in self._config_states:
             if config_state.config.supports_connection_pooling:
-                pool = await ensure_async_(config_state.config.create_pool)()
+                pool = await ensure_async_(cast("Callable[[], Any]", config_state.config.create_pool))()
                 setattr(app.state, config_state.pool_key, pool)
                 if config_state.config.has_replicas:
                     setattr(

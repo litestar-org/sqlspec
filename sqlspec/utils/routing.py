@@ -1,6 +1,5 @@
 """Request-scoped routing directives and framework-independent ASGI middleware."""
 
-import base64
 import hashlib
 import hmac
 import time
@@ -17,6 +16,13 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError, RoutingContextError
 from sqlspec.utils.logging import get_logger
+
+try:
+    from librt.base64 import urlsafe_b64decode as _urlsafe_b64decode
+    from librt.base64 import urlsafe_b64encode as _urlsafe_b64encode
+except ImportError:
+    from base64 import urlsafe_b64decode as _urlsafe_b64decode
+    from base64 import urlsafe_b64encode as _urlsafe_b64encode
 
 __all__ = (
     "DEFAULT_BIND_KEY",
@@ -572,13 +578,13 @@ def _normalize_secret(secret: Any) -> bytes:
 
 
 def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    return _urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _b64url_decode(value: str) -> bytes | None:
     padding = "=" * ((-len(value)) % 4)
     try:
-        return base64.urlsafe_b64decode((value + padding).encode("ascii"))
+        return _urlsafe_b64decode((value + padding).encode("ascii"))
     except (ValueError, UnicodeEncodeError):
         return None
 

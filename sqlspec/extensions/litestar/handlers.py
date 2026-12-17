@@ -370,7 +370,7 @@ def lifespan_handler_maker(
         db_pool: Any = (
             await cast("Awaitable[Any]", config.create_pool())
             if config_is_async
-            else await ensure_async_(config.create_pool)()
+            else await ensure_async_(cast("Callable[[], Any]", config.create_pool))()
         )
         app.state.update({pool_key: db_pool})
         if replica_pool_key is not None and config.has_replicas:

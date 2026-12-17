@@ -7,7 +7,7 @@ import threading
 import time
 import weakref
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from mypy_extensions import mypyc_attr
@@ -747,7 +747,8 @@ class _TaskConnectionHolder:
         self.owner_thread: threading.Thread = threading.current_thread()
 
 
-@mypyc_attr(native_class=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, weakrefs=True, acyclic=True)
 class _ConnectionIdentity:
     """Weakref-capable identity token bound to the lifetime of one pooled connection."""
 

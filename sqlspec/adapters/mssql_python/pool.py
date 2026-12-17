@@ -4,7 +4,7 @@ import contextlib
 import threading
 import warnings
 import weakref
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -34,7 +34,8 @@ _ACTIVE_ENABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.We
 _ACTIVE_DISABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.WeakSet()
 
 
-@mypyc_attr(native_class=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, weakrefs=True)
 class MssqlPythonConnectionPool:
     """Small SQLSpec pool facade over mssql-python's driver-level pooling."""
 

@@ -702,9 +702,9 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Typed environment parsing utility is pure runtime logic and feeds compiled async bridge configuration.",
     },
-    "sqlspec/utils/_pgcopy_binary.py": {
+    "sqlspec/driver/_wire.py": {
         "classification": "compile_now",
-        "reason": "Pure stdlib PostgreSQL COPY binary frame encoder compiled on the bulk-copy hot path.",
+        "reason": "Pure stdlib big-endian binary row frame encoder compiled on the bulk-copy hot path.",
     },
     "sqlspec/utils/schema/_attrs.py": {
         "classification": "compile_now",

@@ -1,45 +1,48 @@
-"""Compiled PostgreSQL COPY BINARY row interleaving and binary wire writer.
+"""Compiled row-major binary wire framing and column interleaving writer.
 
 Provides a MyPyC-ready wire-format writer backed by ``librt.strings.BytesWriter``
 with a byte-identical ``bytearray`` fallback when ``librt`` is unavailable.
 """
 
-import json
 import struct
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Final, final
 
-from mypy_extensions import mypyc_attr
+from mypy_extensions import i16, i32, mypyc_attr
+
+from sqlspec.utils.serializers import _json as _serializers_json
 
 if TYPE_CHECKING:
     from librt.strings import BytesWriter as _LibrtBytesWriter
 
 try:
-    from librt.strings import BytesWriter
+    from librt.strings import BytesWriter, write_i16_be, write_i32_be
 except ImportError:
     BytesWriter = None  # type: ignore[assignment,misc]
+    write_i16_be = None  # type: ignore[assignment]
+    write_i32_be = None  # type: ignore[assignment]
 
 __all__ = (
-    "PG_BINARY_NULL_MARKER",
-    "PG_JSONB_VERSION_BYTE",
-    "PgCopyBinaryWriter",
-    "PgCopyColumn",
-    "PgCopyFallbackColumn",
-    "PgCopyFixedColumn",
-    "PgCopyVarlenColumn",
-    "encode_pg_binary_rows",
+    "BINARY_NULL_MARKER",
+    "BinaryRowWriter",
+    "FallbackWireColumn",
+    "FixedWireColumn",
+    "VarlenWireColumn",
+    "WireColumn",
+    "encode_binary_rows",
 )
 
-PG_BINARY_NULL_MARKER: Final[bytes] = b"\xff\xff\xff\xff"
-PG_JSONB_VERSION_BYTE: Final[int] = 1
+BINARY_NULL_MARKER: Final[bytes] = b"\xff\xff\xff\xff"
+_I16_MIN: Final[int] = -32768
+_I16_MAX: Final[int] = 32767
 _PACK_I16_BE: Final[Callable[[int], bytes]] = struct.Struct(">h").pack
 _PACK_I32_BE: Final[Callable[[int], bytes]] = struct.Struct(">i").pack
 
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class PgCopyFixedColumn:
-    """Descriptor for a pre-packed fixed-stride PostgreSQL COPY BINARY column."""
+class FixedWireColumn:
+    """Descriptor for a pre-packed fixed-stride binary wire column."""
 
     __slots__ = ("data", "null_mask", "stride")
 
@@ -51,10 +54,10 @@ class PgCopyFixedColumn:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class PgCopyVarlenColumn:
-    """Descriptor for a variable-length or variable-dimension PostgreSQL COPY BINARY column."""
+class VarlenWireColumn:
+    """Descriptor for a variable-length or variable-dimension binary wire column."""
 
-    __slots__ = ("data", "header_stride", "headers", "is_jsonb", "null_mask", "offsets")
+    __slots__ = ("data", "header_stride", "headers", "null_mask", "offsets", "prefix_byte")
 
     def __init__(
         self,
@@ -64,40 +67,40 @@ class PgCopyVarlenColumn:
         data: bytes,
         *,
         null_mask: "bytes | None" = None,
-        is_jsonb: bool = False,
+        prefix_byte: int = -1,
     ) -> None:
         self.headers: Final[bytes] = headers
         self.header_stride: Final[int] = header_stride
         self.offsets: Final[list[int]] = offsets
         self.data: Final[bytes] = data
         self.null_mask: Final[bytes | None] = null_mask
-        self.is_jsonb: Final[bool] = is_jsonb
+        self.prefix_byte: Final[int] = prefix_byte
 
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class PgCopyFallbackColumn:
-    """Descriptor for a Python-object fallback PostgreSQL COPY BINARY column."""
+class FallbackWireColumn:
+    """Descriptor for a Python-object fallback binary wire column."""
 
-    __slots__ = ("is_jsonb", "json_encoder", "values")
+    __slots__ = ("json_encoder", "prefix_byte", "values")
 
     def __init__(
-        self, values: "list[Any]", *, json_encoder: "Callable[[Any], bytes] | None" = None, is_jsonb: bool = False
+        self, values: "list[Any]", *, json_encoder: "Callable[[Any], bytes] | None" = None, prefix_byte: int = -1
     ) -> None:
         self.values: Final[list[Any]] = values
         self.json_encoder: Final[Callable[[Any], bytes]] = (
             json_encoder if json_encoder is not None else _default_json_bytes_encoder
         )
-        self.is_jsonb: Final[bool] = is_jsonb
+        self.prefix_byte: Final[int] = prefix_byte
 
 
-PgCopyColumn = PgCopyFixedColumn | PgCopyVarlenColumn | PgCopyFallbackColumn
+WireColumn = FixedWireColumn | VarlenWireColumn | FallbackWireColumn
 
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class PgCopyBinaryWriter:
-    """PostgreSQL COPY BINARY wire-format writer with ``BytesWriter`` and ``bytearray`` backends."""
+class BinaryRowWriter:
+    """Big-endian binary row-frame writer with ``BytesWriter`` and ``bytearray`` backends."""
 
     __slots__ = ("_buffer", "_writer")
 
@@ -115,10 +118,10 @@ class PgCopyBinaryWriter:
         return self._writer is not None
 
     def write_raw(self, data: "bytes | bytearray | memoryview") -> None:
-        """Append pre-encoded wire bytes, converting non-``bytes`` buffers before ``BytesWriter.write``."""
+        """Append pre-encoded wire bytes, copying only ``memoryview`` or buffer subclasses."""
         writer = self._writer
         if writer is not None:
-            writer.write(_to_exact_bytes(data))
+            writer.write(_to_librt_buffer(data))
         elif self._buffer is not None:
             self._buffer.extend(data)
 
@@ -131,46 +134,63 @@ class PgCopyBinaryWriter:
             self._buffer.append(byte_value)
 
     def write_row_header(self, num_columns: int) -> None:
-        """Write the 2-byte big-endian PostgreSQL COPY BINARY column count header (``>h``)."""
-        self.write_raw(_PACK_I16_BE(num_columns))
+        """Write the 2-byte big-endian column count header (``>h``)."""
+        if not _I16_MIN <= num_columns <= _I16_MAX:
+            msg = f"Column count out of range for signed 16-bit header: {num_columns}"
+            raise ValueError(msg)
+        writer = self._writer
+        if writer is not None and write_i16_be is not None:
+            write_i16_be(writer, i16(num_columns))
+        elif writer is not None:
+            writer.write(_PACK_I16_BE(num_columns))
+        elif self._buffer is not None:
+            self._buffer.extend(_PACK_I16_BE(num_columns))
 
     def write_null(self) -> None:
-        """Write the 4-byte big-endian PostgreSQL COPY BINARY ``NULL`` marker (``-1`` as ``>i``)."""
-        self.write_raw(PG_BINARY_NULL_MARKER)
+        """Write the 4-byte big-endian ``NULL`` marker (``-1`` as ``>i``)."""
+        writer = self._writer
+        if writer is not None and write_i32_be is not None:
+            write_i32_be(writer, i32(-1))
+        elif writer is not None:
+            writer.write(BINARY_NULL_MARKER)
+        elif self._buffer is not None:
+            self._buffer.extend(BINARY_NULL_MARKER)
 
     def write_field(self, payload: "bytes | bytearray | memoryview") -> None:
         """Write a 4-byte big-endian length prefix (``>i``) followed by raw field payload bytes."""
-        raw = _to_exact_bytes(payload)
+        self.write_prefixed_field(payload, -1)
+
+    def write_prefixed_field(self, payload: "bytes | bytearray | memoryview", prefix_byte: int = -1) -> None:
+        """Write a length-prefixed field with an optional leading single-byte format tag."""
+        has_prefix = prefix_byte >= 0
+        raw_len = len(payload) + (1 if has_prefix else 0)
         writer = self._writer
         if writer is not None:
-            writer.write(_PACK_I32_BE(len(raw)))
+            raw = _to_librt_buffer(payload)
+            if write_i32_be is not None:
+                write_i32_be(writer, i32(raw_len))
+            else:
+                writer.write(_PACK_I32_BE(raw_len))
+            if has_prefix:
+                writer.append(prefix_byte)
             if raw:
                 writer.write(raw)
         elif self._buffer is not None:
-            self._buffer.extend(_PACK_I32_BE(len(raw)))
-            if raw:
-                self._buffer.extend(raw)
+            self._buffer.extend(_PACK_I32_BE(raw_len))
+            if has_prefix:
+                self._buffer.append(prefix_byte)
+            if payload:
+                self._buffer.extend(payload)
 
-    def write_jsonb_field(self, payload: "bytes | bytearray | memoryview") -> None:
-        """Write a JSONB field with length prefix (``len + 1`` as ``>i``), version byte ``0x01``, and UTF-8 bytes."""
-        raw = _to_exact_bytes(payload)
-        writer = self._writer
-        if writer is not None:
-            writer.write(_PACK_I32_BE(len(raw) + 1))
-            writer.append(PG_JSONB_VERSION_BYTE)
-            if raw:
-                writer.write(raw)
-        elif self._buffer is not None:
-            self._buffer.extend(_PACK_I32_BE(len(raw) + 1))
-            self._buffer.append(PG_JSONB_VERSION_BYTE)
-            if raw:
-                self._buffer.extend(raw)
-
-    def write_rows(self, num_rows: int, columns: "Sequence[PgCopyColumn]") -> None:
+    def write_rows(self, num_rows: int, columns: "Sequence[WireColumn]") -> None:
         """Interleave ``num_rows`` rows across ``columns`` into this writer."""
         if num_rows <= 0 or not columns:
             return
         col_list = columns if isinstance(columns, list) else list(columns)
+        col_count = len(col_list)
+        if not _I16_MIN <= col_count <= _I16_MAX:
+            msg = f"Column count out of range for signed 16-bit header: {col_count}"
+            raise ValueError(msg)
         writer = self._writer
         if writer is not None:
             _write_rows_librt(writer, num_rows, col_list)
@@ -178,7 +198,7 @@ class PgCopyBinaryWriter:
             _write_rows_bytearray(self._buffer, num_rows, col_list)
 
     def getvalue(self) -> bytes:
-        """Return the assembled PostgreSQL COPY BINARY payload bytes."""
+        """Return the assembled binary wire payload bytes."""
         writer = self._writer
         if writer is not None:
             return writer.getvalue()
@@ -187,64 +207,87 @@ class PgCopyBinaryWriter:
         return b""
 
 
-def encode_pg_binary_rows(num_rows: int, columns: "Sequence[PgCopyColumn]", *, _use_librt: bool = True) -> bytes:
-    """Interleave pre-extracted PostgreSQL COPY BINARY column descriptors into row-major wire bytes."""
+def encode_binary_rows(num_rows: int, columns: "Sequence[WireColumn]", *, _use_librt: bool = True) -> bytes:
+    """Interleave pre-extracted wire column descriptors into row-major big-endian bytes."""
     if num_rows <= 0 or not columns:
         return b""
-    writer = PgCopyBinaryWriter(_use_librt=_use_librt)
+    writer = BinaryRowWriter(_use_librt=_use_librt)
     writer.write_rows(num_rows, columns)
     return writer.getvalue()
 
 
+def _to_librt_buffer(data: "bytes | bytearray | memoryview") -> "bytes | bytearray":
+    exact_type = type(data)
+    if exact_type is bytes or exact_type is bytearray:
+        return data  # type: ignore[return-value]
+    return bytes(data)
+
+
 def _to_exact_bytes(data: "bytes | bytearray | memoryview") -> bytes:
-    if isinstance(data, bytes) and type(data) is bytes:
+    if type(data) is bytes:
         return data
     return bytes(data)
 
 
 def _default_json_bytes_encoder(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+    encoded = _serializers_json.to_json(value, as_bytes=True)
+    if type(encoded) is bytes:
+        return encoded
+    if isinstance(encoded, (bytes, bytearray, memoryview)):
+        return bytes(encoded)
+    return str(encoded).encode("utf-8")
 
 
 def _encode_fallback_value(val: Any, json_encoder: "Callable[[Any], bytes]") -> bytes:
-    if isinstance(val, bytes) and type(val) is bytes:
+    if type(val) is bytes:
         return val
     if isinstance(val, (bytes, bytearray, memoryview)):
         return bytes(val)
     if isinstance(val, str):
         return val.encode("utf-8")
     if isinstance(val, (dict, list, tuple)):
-        encoded = json_encoder(val)
-        return _to_exact_bytes(encoded)
+        return _to_exact_bytes(json_encoder(val))
     return str(val).encode("utf-8")
 
 
-def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list[PgCopyColumn]") -> None:
-    row_header = _PACK_I16_BE(len(columns))
-    null_marker = PG_BINARY_NULL_MARKER
-    jsonb_version = PG_JSONB_VERSION_BYTE
+def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list[WireColumn]") -> None:
+    col_count = i16(len(columns))
+    null_marker = BINARY_NULL_MARKER
+    pack_i16 = _PACK_I16_BE
     pack_i32 = _PACK_I32_BE
+    fast_i16 = write_i16_be
+    fast_i32 = write_i32_be
+    row_header = pack_i16(len(columns)) if fast_i16 is None else b""
     for row_idx in range(num_rows):
-        writer.write(row_header)
+        if fast_i16 is not None:
+            fast_i16(writer, col_count)
+        else:
+            writer.write(row_header)
         for col in columns:
-            if isinstance(col, PgCopyFixedColumn):
+            if isinstance(col, FixedWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
-                    writer.write(null_marker)
+                    if fast_i32 is not None:
+                        fast_i32(writer, i32(-1))
+                    else:
+                        writer.write(null_marker)
                 else:
                     stride = col.stride
                     start = row_idx * stride
                     writer.write(col.data[start : start + stride])
-            elif isinstance(col, PgCopyVarlenColumn):
+            elif isinstance(col, VarlenWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
-                    writer.write(null_marker)
+                    if fast_i32 is not None:
+                        fast_i32(writer, i32(-1))
+                    else:
+                        writer.write(null_marker)
                 else:
                     header_stride = col.header_stride
                     hdr_start = row_idx * header_stride
                     writer.write(col.headers[hdr_start : hdr_start + header_stride])
-                    if col.is_jsonb:
-                        writer.append(jsonb_version)
+                    if col.prefix_byte >= 0:
+                        writer.append(col.prefix_byte)
                     start = col.offsets[row_idx]
                     end = col.offsets[row_idx + 1]
                     if end > start:
@@ -252,27 +295,32 @@ def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list
             else:
                 val = col.values[row_idx]
                 if val is None:
-                    writer.write(null_marker)
+                    if fast_i32 is not None:
+                        fast_i32(writer, i32(-1))
+                    else:
+                        writer.write(null_marker)
                 else:
                     raw = _encode_fallback_value(val, col.json_encoder)
-                    if col.is_jsonb:
-                        writer.write(pack_i32(len(raw) + 1))
-                        writer.append(jsonb_version)
+                    has_prefix = col.prefix_byte >= 0
+                    field_len = len(raw) + (1 if has_prefix else 0)
+                    if fast_i32 is not None:
+                        fast_i32(writer, i32(field_len))
                     else:
-                        writer.write(pack_i32(len(raw)))
+                        writer.write(pack_i32(field_len))
+                    if has_prefix:
+                        writer.append(col.prefix_byte)
                     if raw:
                         writer.write(raw)
 
 
-def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[PgCopyColumn]") -> None:
+def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireColumn]") -> None:
     row_header = _PACK_I16_BE(len(columns))
-    null_marker = PG_BINARY_NULL_MARKER
-    jsonb_version = PG_JSONB_VERSION_BYTE
+    null_marker = BINARY_NULL_MARKER
     pack_i32 = _PACK_I32_BE
     for row_idx in range(num_rows):
         buffer.extend(row_header)
         for col in columns:
-            if isinstance(col, PgCopyFixedColumn):
+            if isinstance(col, FixedWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
                     buffer.extend(null_marker)
@@ -280,7 +328,7 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[PgCop
                     stride = col.stride
                     start = row_idx * stride
                     buffer.extend(col.data[start : start + stride])
-            elif isinstance(col, PgCopyVarlenColumn):
+            elif isinstance(col, VarlenWireColumn):
                 null_mask = col.null_mask
                 if null_mask is not None and null_mask[row_idx]:
                     buffer.extend(null_marker)
@@ -288,8 +336,8 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[PgCop
                     header_stride = col.header_stride
                     hdr_start = row_idx * header_stride
                     buffer.extend(col.headers[hdr_start : hdr_start + header_stride])
-                    if col.is_jsonb:
-                        buffer.append(jsonb_version)
+                    if col.prefix_byte >= 0:
+                        buffer.append(col.prefix_byte)
                     start = col.offsets[row_idx]
                     end = col.offsets[row_idx + 1]
                     if end > start:
@@ -300,10 +348,9 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[PgCop
                     buffer.extend(null_marker)
                 else:
                     raw = _encode_fallback_value(val, col.json_encoder)
-                    if col.is_jsonb:
-                        buffer.extend(pack_i32(len(raw) + 1))
-                        buffer.append(jsonb_version)
-                    else:
-                        buffer.extend(pack_i32(len(raw)))
+                    has_prefix = col.prefix_byte >= 0
+                    buffer.extend(pack_i32(len(raw) + (1 if has_prefix else 0)))
+                    if has_prefix:
+                        buffer.append(col.prefix_byte)
                     if raw:
                         buffer.extend(raw)

@@ -15,13 +15,6 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlspec.exceptions import ImproperConfigurationError, SQLBuilderError
-from sqlspec.utils._pgcopy_binary import (
-    PgCopyColumn,
-    PgCopyFallbackColumn,
-    PgCopyFixedColumn,
-    PgCopyVarlenColumn,
-    encode_pg_binary_rows,
-)
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import (
     ensure_pandas,
@@ -36,6 +29,7 @@ from sqlspec.utils.uuids import uuid_from_bytes
 if TYPE_CHECKING:
     from sqlspec.core.result import ArrowResult
     from sqlspec.data_dictionary import DialectConfig
+    from sqlspec.driver._wire import FixedWireColumn, WireColumn
     from sqlspec.storage import StorageTelemetry
     from sqlspec.typing import ArrowRecordBatch, ArrowRecordBatchReader, ArrowTable, PandasDataFrame, PolarsDataFrame
 
@@ -78,6 +72,7 @@ __all__ = (
 logger = get_logger("sqlspec.utils.arrow_helpers")
 PG_BINARY_COPY_HEADER: Final[bytes] = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 PG_BINARY_COPY_TRAILER: Final[bytes] = b"\xff\xff"
+_PG_JSONB_VERSION_BYTE: Final[int] = 1
 _PG_DATE_EPOCH_DAYS: Final[int] = 10957
 _PG_EPOCH_OFFSET_US: Final[int] = 946_684_800_000_000
 _DEFERRED_CLOSE_READER_CLS: "type[Any] | None" = None
@@ -1272,10 +1267,12 @@ def _encode_pg_binary_fast_path_1(
 
 def _build_pg_fixed_column_spec(
     col: Any, field_type: Any, num_rows: int, null_mask: "bytes | None"
-) -> "PgCopyFixedColumn | None":
+) -> "FixedWireColumn | None":
     """Build a compiled fixed-stride PGCOPY column descriptor for scalar or FixedSizeList vector columns."""
     import numpy as np
     import pyarrow as pa
+
+    from sqlspec.driver._wire import FixedWireColumn
 
     fixed_info = _extract_pg_fixed_column_array(col, field_type, num_rows)
     if fixed_info is not None:
@@ -1301,7 +1298,7 @@ def _build_pg_fixed_column_spec(
         stride = 8 + elem_size * dim
     else:
         return None
-    return PgCopyFixedColumn(packed.tobytes(), stride, null_mask)
+    return FixedWireColumn(packed.tobytes(), stride, null_mask)
 
 
 def _resolve_json_bytes_encoder() -> "Callable[[Any], bytes]":
@@ -1336,10 +1333,12 @@ def _build_pg_column_spec(
     vector_columns: frozenset[str],
     jsonb_columns: frozenset[str],
     json_encoder: "Callable[[Any], bytes] | None",
-) -> "tuple[PgCopyColumn, Callable[[Any], bytes] | None]":
+) -> "tuple[WireColumn, Callable[[Any], bytes] | None]":
     """Build a compiled PGCOPY column descriptor for a single Arrow column."""
     import numpy as np
     import pyarrow as pa
+
+    from sqlspec.driver._wire import FallbackWireColumn, VarlenWireColumn
 
     if isinstance(col, pa.ChunkedArray):
         col = col.combine_chunks()
@@ -1368,13 +1367,13 @@ def _build_pg_column_spec(
         diffs = np.diff(offsets)
         lengths_bytes = (diffs + (1 if is_jsonb else 0)).astype(">i4").tobytes()
         return (
-            PgCopyVarlenColumn(
+            VarlenWireColumn(
                 headers=lengths_bytes,
                 header_stride=4,
                 offsets=offsets.tolist(),
                 data=data_bytes,
                 null_mask=null_mask,
-                is_jsonb=is_jsonb,
+                prefix_byte=_PG_JSONB_VERSION_BYTE if is_jsonb else -1,
             ),
             json_encoder,
         )
@@ -1396,13 +1395,13 @@ def _build_pg_column_spec(
         headers["unused"] = 0
         byte_offsets = (offsets.astype(np.int64, copy=False) * elem_size).tolist()
         return (
-            PgCopyVarlenColumn(
+            VarlenWireColumn(
                 headers=headers.tobytes(),
                 header_stride=8,
                 offsets=byte_offsets,
                 data=flat_bytes,
                 null_mask=null_mask,
-                is_jsonb=False,
+                prefix_byte=-1,
             ),
             json_encoder,
         )
@@ -1411,7 +1410,12 @@ def _build_pg_column_spec(
         json_encoder = _resolve_json_bytes_encoder()
     py_values = col.to_pylist()
     is_jsonb = col_name in jsonb_columns
-    return PgCopyFallbackColumn(py_values, json_encoder=json_encoder, is_jsonb=is_jsonb), json_encoder
+    return (
+        FallbackWireColumn(
+            py_values, json_encoder=json_encoder, prefix_byte=_PG_JSONB_VERSION_BYTE if is_jsonb else -1
+        ),
+        json_encoder,
+    )
 
 
 def _encode_pg_binary_fast_path_2(
@@ -1422,16 +1426,18 @@ def _encode_pg_binary_fast_path_2(
     *,
     _use_librt: bool = True,
 ) -> bytes:
-    """Encode variable-width and nullable columns by delegating row interleaving to ``_pgcopy_binary``."""
+    """Encode variable-width and nullable columns by delegating row interleaving to ``sqlspec.driver._wire``."""
+    from sqlspec.driver._wire import encode_binary_rows
+
     num_rows = int(batch.num_rows)
-    col_specs: list[PgCopyColumn] = []
+    col_specs: list[WireColumn] = []
     json_encoder: Callable[[Any], bytes] | None = None
     for col_name in columns:
         spec, json_encoder = _build_pg_column_spec(
             batch.column(col_name), col_name, num_rows, vector_columns, jsonb_columns, json_encoder
         )
         col_specs.append(spec)
-    return encode_pg_binary_rows(num_rows, col_specs, _use_librt=_use_librt)
+    return encode_binary_rows(num_rows, col_specs, _use_librt=_use_librt)
 
 
 @lru_cache(maxsize=_ARROW_SCHEMA_DECISION_CACHE_SIZE)
