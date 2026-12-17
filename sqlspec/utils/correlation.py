@@ -19,7 +19,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from contextvars import Token
 
-__all__ = ("CorrelationContext", "CorrelationExtractor", "correlation_context", "get_correlation_adapter")
+__all__ = (
+    "CorrelationContext",
+    "CorrelationExtractor",
+    "CorrelationScope",
+    "correlation_context",
+    "get_correlation_adapter",
+)
 
 correlation_id_var: Final[ContextVar[str | None]] = ContextVar("sqlspec_correlation_id", default=None)
 _CORRELATION_VALUE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:/=;+-]+$")
@@ -62,7 +68,7 @@ class CorrelationContext:
         return str(uuid4())
 
     @classmethod
-    def context(cls, correlation_id: str | None = None) -> "_CorrelationScope":
+    def context(cls, correlation_id: str | None = None) -> "CorrelationScope":
         """Create a context manager for a correlation ID scope.
 
         Args:
@@ -71,7 +77,7 @@ class CorrelationContext:
         Returns:
             A context manager yielding the active correlation ID.
         """
-        return _CorrelationScope(correlation_id, cls._correlation_id)
+        return CorrelationScope(correlation_id, cls._correlation_id)
 
     @classmethod
     def clear(cls) -> None:
@@ -194,35 +200,9 @@ class CorrelationExtractor:
         return CorrelationContext.generate()
 
 
-def correlation_context(correlation_id: "str | None" = None) -> "_CorrelationScope":
-    """Convenience context manager for correlation ID tracking.
-
-    Args:
-        correlation_id: Optional correlation ID. If None, generates a new one.
-
-    Returns:
-        A context manager yielding the active correlation ID.
-
-    Example:
-        .. code-block:: python
-
-            with correlation_context() as correlation_id:
-                logger.info(
-                    "Processing request",
-                    extra={"correlation_id": correlation_id},
-                )
-    """
-    return _CorrelationScope(correlation_id)
-
-
-def get_correlation_adapter(logger: Logger | LoggerAdapter) -> LoggerAdapter:  # pyright: ignore
-    """Get a logger adapter that automatically includes correlation ID."""
-    return _CorrelationAdapter(logger, {})
-
-
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _CorrelationScope:
+class CorrelationScope:
     """Native context manager that binds and restores a correlation ID."""
 
     __slots__ = ("_correlation_id", "_token", "_var")
@@ -247,6 +227,32 @@ class _CorrelationScope:
         self._token = None
         if token is not None:
             self._var.reset(token)
+
+
+def correlation_context(correlation_id: "str | None" = None) -> CorrelationScope:
+    """Convenience context manager for correlation ID tracking.
+
+    Args:
+        correlation_id: Optional correlation ID. If None, generates a new one.
+
+    Returns:
+        A context manager yielding the active correlation ID.
+
+    Example:
+        .. code-block:: python
+
+            with correlation_context() as correlation_id:
+                logger.info(
+                    "Processing request",
+                    extra={"correlation_id": correlation_id},
+                )
+    """
+    return CorrelationScope(correlation_id)
+
+
+def get_correlation_adapter(logger: Logger | LoggerAdapter) -> LoggerAdapter:  # pyright: ignore
+    """Get a logger adapter that automatically includes correlation ID."""
+    return _CorrelationAdapter(logger, {})
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

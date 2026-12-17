@@ -37,6 +37,7 @@ from sqlspec.driver._wire_arrow import (
     encode_arrow_batch_pg_binary,
     iter_pgcopy_binary_chunks,
 )
+from tests.conftest import is_compiled
 
 _CAPS: dict[str, Any] = {
     "arrow_export_enabled": True,
@@ -640,11 +641,13 @@ def test_pgcopy_binary_librt_and_bytearray_paths_are_byte_identical(
     assert public_bytes == expected
     assert _decode_pgcopy_rows(librt_bytes) == _decode_pgcopy_rows(bytearray_bytes)
 
-    monkeypatch.setattr(_wire, "_HAS_LIBRT_STRINGS", False)
-    fallback_when_unavailable = encode_arrow_batch_pg_binary(
-        batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
-    )
-    assert fallback_when_unavailable == expected
+    if not is_compiled():
+        monkeypatch.setattr(_wire, "_HAS_LIBRT_STRINGS", False)
+        assert not BinaryRowWriter().uses_librt
+        fallback_when_unavailable = encode_arrow_batch_pg_binary(
+            batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
+        )
+        assert fallback_when_unavailable == expected
 
 
 @pytest.mark.parametrize("use_librt", [True, False])

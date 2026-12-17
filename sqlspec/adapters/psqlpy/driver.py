@@ -46,6 +46,7 @@ from sqlspec.driver._async import AsyncDriverAdapterBase
 from sqlspec.driver._common import cache_hit_hooks_unchanged
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream
+from sqlspec.driver._wire_arrow import encode_arrow_batch_pg_binary
 from sqlspec.exceptions import with_cause
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -434,7 +435,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
                     for batch in all_batches:
                         metrics["rows_processed"] += int(batch.num_rows)
                         metrics["bytes_processed"] += int(batch.nbytes)
-                        payload = self._encode_arrow_batch_pg_binary(
+                        payload = encode_arrow_batch_pg_binary(
                             batch, columns=columns, include_header=True, include_trailer=True
                         )
                         await self._run_with_exception_handler(

@@ -1082,8 +1082,6 @@ def test_pgcopy_binary_serializer_override_is_not_pinned_by_stale_cache(
     """Monkeypatching sqlspec.utils.serializers._json.to_json takes effect immediately without _get_to_json cache."""
     import pyarrow as pa
 
-    assert not hasattr(_wire_arrow, "_get_to_json")
-
     struct_type = pa.struct([("k", pa.string()), ("n", pa.int64())])
     batch = pa.RecordBatch.from_arrays(
         [pa.array([{"k": "a", "n": 1}, {"k": "b", "n": 2}], type=struct_type)], names=["meta"]

@@ -6,7 +6,7 @@ and NumPy buffers directly; row-major interleaving delegates to the compiled
 """
 
 import importlib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlspec.driver._wire import FallbackWireColumn, FixedWireColumn, VarlenWireColumn, WireColumn, encode_binary_rows
@@ -139,7 +139,7 @@ def iter_pgcopy_binary_chunks(
     yield bytes(buffer)
 
 
-def iter_pgcopy_binary_chunks_async(
+async def iter_pgcopy_binary_chunks_async(
     source: "ArrowResult | Any",
     *,
     columns: "Sequence[str] | None" = None,
@@ -148,37 +148,18 @@ def iter_pgcopy_binary_chunks_async(
     vector_columns: frozenset[str] = frozenset(),
     jsonb_columns: frozenset[str] = frozenset(),
     metrics: "dict[str, int] | None" = None,
-) -> Any:
-    """Return an async byte-chunk iterator of PostgreSQL COPY BINARY payloads."""
-    return _AsyncBytesIterator(
-        iter_pgcopy_binary_chunks(
-            source,
-            columns=columns,
-            batch_size=batch_size,
-            chunk_bytes=chunk_bytes,
-            vector_columns=vector_columns,
-            jsonb_columns=jsonb_columns,
-            metrics=metrics,
-        )
-    )
-
-
-class _AsyncBytesIterator:
-    """Wrap a synchronous byte-chunk iterator as an async iterator."""
-
-    __slots__ = ("_iterator",)
-
-    def __init__(self, iterator: "Iterator[bytes]") -> None:
-        self._iterator = iterator
-
-    def __aiter__(self) -> "_AsyncBytesIterator":
-        return self
-
-    async def __anext__(self) -> bytes:
-        try:
-            return next(self._iterator)
-        except StopIteration as exc:
-            raise StopAsyncIteration from exc
+) -> "AsyncIterator[bytes]":
+    """Yield PostgreSQL COPY BINARY byte chunks asynchronously from an Arrow source."""
+    for chunk in iter_pgcopy_binary_chunks(
+        source,
+        columns=columns,
+        batch_size=batch_size,
+        chunk_bytes=chunk_bytes,
+        vector_columns=vector_columns,
+        jsonb_columns=jsonb_columns,
+        metrics=metrics,
+    ):
+        yield chunk
 
 
 def _extract_pg_fixed_column_array(col: Any, dtype: Any, num_rows: int) -> "tuple[int, str, Any] | None":
@@ -410,8 +391,7 @@ def _build_pg_column_spec(
         is_f16 = pa.types.is_float16(field_type.value_type)
         elem_dtype = ">f2" if is_f16 else ">f4"
         elem_size = 2 if is_f16 else 4
-        values_attr = "values"
-        flat_bytes = getattr(col, values_attr).to_numpy(zero_copy_only=False).astype(elem_dtype, copy=False).tobytes()
+        flat_bytes = col.values.to_numpy(zero_copy_only=False).astype(elem_dtype, copy=False).tobytes()
         dims = np.diff(offsets)
         headers = np.empty(num_rows, dtype=np.dtype([("len", ">i4"), ("dim", ">u2"), ("unused", ">u2")]))
         headers["len"] = 4 + elem_size * dims

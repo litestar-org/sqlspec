@@ -15,6 +15,8 @@ from sqlspec.driver import (
     SyncCachedStatementExecutor,
     SyncExceptionHandler,
     convert_to_dialect,
+    encode_arrow_batch_pg_binary,
+    iter_pgcopy_binary_chunks,
     rows_to_dicts,
     validate_savepoint_name,
 )

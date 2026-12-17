@@ -61,9 +61,10 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.observability._common import get_trace_context, get_w3c_trace_context
+from sqlspec.storage._utils import import_pyarrow
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils.correlation import CorrelationContext
-from sqlspec.utils.module_loader import ensure_pyarrow, import_optional
+from sqlspec.utils.module_loader import import_optional
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
 from sqlspec.utils.type_guards import has_rowcount, is_async_readable, is_readable
@@ -1325,21 +1326,8 @@ def supports_df_batches(connection: object) -> bool:
 
 def oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
     """Convert an Oracle DataFrame to a PyArrow Table using the zero-copy Arrow C Stream interface when supported."""
-    if pa_module is None:
-        ensure_pyarrow()
-        pa_module = import_optional("pyarrow")
-
-    if hasattr(oracle_df, "__arrow_c_stream__"):
-        reader = (
-            pa_module.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
-            if arrow_schema is not None
-            else pa_module.RecordBatchReader.from_stream(oracle_df)
-        )
-        return cast("ArrowTable", reader.read_all())
-    table = pa_module.table(oracle_df)
-    if arrow_schema is not None:
-        table = table.cast(arrow_schema)
-    return cast("ArrowTable", table)
+    is_stream, value = _coerce_oracle_df(oracle_df, pa_module, arrow_schema)
+    return cast("ArrowTable", value.read_all() if is_stream else value)
 
 
 def coerce_oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
@@ -1351,41 +1339,23 @@ def coerce_oracle_df_to_arrow_batches(
     oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None
 ) -> "list[ArrowRecordBatch]":
     """Convert an Oracle DataFrame batch into PyArrow RecordBatches via the Arrow C Stream interface when supported."""
-    if pa_module is None:
-        ensure_pyarrow()
-        pa_module = import_optional("pyarrow")
-
-    if hasattr(oracle_df, "__arrow_c_stream__"):
-        reader = (
-            pa_module.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
-            if arrow_schema is not None
-            else pa_module.RecordBatchReader.from_stream(oracle_df)
-        )
-        return cast("list[ArrowRecordBatch]", list(reader))
-    table = pa_module.table(oracle_df)
-    if arrow_schema is not None:
-        table = table.cast(arrow_schema)
-    return cast("list[ArrowRecordBatch]", table.to_batches())
+    is_stream, value = _coerce_oracle_df(oracle_df, pa_module, arrow_schema)
+    return cast("list[ArrowRecordBatch]", list(value) if is_stream else value.to_batches())
 
 
 def oracle_df_batches_to_arrow_reader(
     batches: "Iterable[Any]", schema: Any = None, pa_module: Any = None
 ) -> "ArrowRecordBatchReader":
     """Convert an iterable of Oracle DataFrame batches into a PyArrow RecordBatchReader."""
-    if pa_module is None:
-        ensure_pyarrow()
-        pa_module = import_optional("pyarrow")
-
+    pa = pa_module if pa_module is not None else import_pyarrow()
     collected_batches: list[Any] = []
     for df_batch in batches:
-        collected_batches.extend(coerce_oracle_df_to_arrow_batches(df_batch, pa_module=pa_module, arrow_schema=schema))
+        collected_batches.extend(coerce_oracle_df_to_arrow_batches(df_batch, pa_module=pa, arrow_schema=schema))
     if collected_batches:
         resolved_schema = schema if schema is not None else collected_batches[0].schema
-        return cast(
-            "ArrowRecordBatchReader", pa_module.RecordBatchReader.from_batches(resolved_schema, collected_batches)
-        )
-    resolved_schema = schema if schema is not None else pa_module.schema([])
-    return cast("ArrowRecordBatchReader", pa_module.RecordBatchReader.from_batches(resolved_schema, []))
+        return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(resolved_schema, collected_batches))
+    resolved_schema = schema if schema is not None else pa.schema([])
+    return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(resolved_schema, []))
 
 
 _FETCH_KWARGS_CACHE: dict[tuple[object, object], dict[str, object]] = {}
@@ -5469,3 +5439,18 @@ def _resolve_transaction_priority_value(value: Any, priority_type: Any) -> Any:
     if isinstance(value, priority_type):
         return value
     return None
+
+
+def _coerce_oracle_df(oracle_df: Any, pa_module: Any, arrow_schema: Any) -> "tuple[bool, Any]":
+    pa = pa_module if pa_module is not None else import_pyarrow()
+    if hasattr(oracle_df, "__arrow_c_stream__"):
+        reader = (
+            pa.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
+            if arrow_schema is not None
+            else pa.RecordBatchReader.from_stream(oracle_df)
+        )
+        return True, reader
+    table = pa.table(oracle_df)
+    if arrow_schema is not None:
+        table = table.cast(arrow_schema)
+    return False, table

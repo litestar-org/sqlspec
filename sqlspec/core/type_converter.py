@@ -8,7 +8,6 @@ from uuid import UUID
 from mypy_extensions import mypyc_attr
 
 from sqlspec._typing import msgspec_json_decode
-from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.module_loader import import_optional_attr
 from sqlspec.utils.uuids import uuid_from_int, uuid_from_string
 
@@ -37,7 +36,6 @@ __all__ = (
 
 JSON_NESTED_TYPES: Final[tuple[type[Any], ...]] = (dict, list, tuple)
 DEFAULT_DECIMAL_MODE: Final[str] = "preserve"
-_DECIMAL_NORMALIZER_DISPATCHER: Final = TypeDispatcher["Callable[['_DecimalNormalizer', Any], Any]"]()
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -204,9 +202,9 @@ def build_decimal_converter(*, mode: str = DEFAULT_DECIMAL_MODE) -> "Callable[[D
     if mode == "preserve":
         return _decimal_identity
     if mode == "string":
-        return _decimal_to_string
+        return str
     if mode == "float":
-        return _decimal_to_float
+        return float
 
     msg = f"Unsupported decimal converter mode: {mode}"
     raise ValueError(msg)
@@ -233,11 +231,11 @@ def build_uuid_coercions(*, native: bool = False) -> "dict[type[Any], Callable[[
     coercions: dict[type[Any], Callable[[Any], Any]] = {}
 
     if not native:
-        coercions[UUID] = _uuid_to_string
+        coercions[UUID] = str
 
     uuid_utils_uuid = import_optional_attr("uuid_utils", "UUID")
     if uuid_utils_uuid is not None:
-        coercions[uuid_utils_uuid] = _uuid_utils_to_stdlib if native else _uuid_to_string
+        coercions[uuid_utils_uuid] = _uuid_utils_to_stdlib if native else str
 
     return coercions
 
@@ -257,10 +255,31 @@ class _DecimalNormalizer:
         self._decimal_converter = decimal_converter
 
     def __call__(self, value: Any) -> Any:
-        handler = _DECIMAL_NORMALIZER_DISPATCHER.get(value)
-        if handler is None:
-            return value
-        return handler(self, value)
+        if isinstance(value, Decimal):
+            return self._decimal_converter(value)
+        if isinstance(value, (list, tuple)):
+            normalized: list[Any] | None = None
+            for index, item in enumerate(value):
+                normalized_item = self(item)
+                if normalized is None:
+                    if normalized_item is item:
+                        continue
+                    normalized = list(value[:index])
+                normalized.append(normalized_item)
+            if normalized is None:
+                return value
+            return tuple(normalized) if isinstance(value, tuple) else normalized
+        if isinstance(value, dict):
+            normalized_dict: dict[Any, Any] | None = None
+            for key, item in value.items():
+                normalized_item = self(item)
+                if normalized_dict is None:
+                    if normalized_item is item:
+                        continue
+                    normalized_dict = dict(value)
+                normalized_dict[key] = normalized_item
+            return value if normalized_dict is None else normalized_dict
+        return value
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not _DecimalNormalizer:
@@ -272,9 +291,6 @@ class _DecimalNormalizer:
 
     def __reduce__(self) -> "tuple[Any, ...]":
         return (_DecimalNormalizer, (self._decimal_converter,))
-
-    def convert_decimal(self, value: "Decimal") -> Any:
-        return self._decimal_converter(value)
 
 
 @final
@@ -330,56 +346,8 @@ class _JsonTupleConverter:
         return (_JsonTupleConverter, (self._list_converter,))
 
 
-def _normalize_decimal_value(normalizer: "_DecimalNormalizer", value: Any) -> Any:
-    return normalizer.convert_decimal(value)
-
-
-def _normalize_decimal_sequence(normalizer: "_DecimalNormalizer", value: Any) -> Any:
-    normalized: list[Any] | None = None
-    for index, item in enumerate(value):
-        normalized_item = normalizer(item)
-        if normalized is None:
-            if normalized_item is item:
-                continue
-            normalized = list(value[:index])
-        normalized.append(normalized_item)
-    if normalized is None:
-        return value
-    return tuple(normalized) if isinstance(value, tuple) else normalized
-
-
-def _normalize_decimal_dict(normalizer: "_DecimalNormalizer", value: Any) -> Any:
-    normalized_dict: dict[Any, Any] | None = None
-    for key, item in value.items():
-        normalized_item = normalizer(item)
-        if normalized_dict is None:
-            if normalized_item is item:
-                continue
-            normalized_dict = dict(value)
-        normalized_dict[key] = normalized_item
-    return value if normalized_dict is None else normalized_dict
-
-
-_DECIMAL_NORMALIZER_DISPATCHER.register(Decimal, _normalize_decimal_value)
-_DECIMAL_NORMALIZER_DISPATCHER.register(list, _normalize_decimal_sequence)
-_DECIMAL_NORMALIZER_DISPATCHER.register(tuple, _normalize_decimal_sequence)
-_DECIMAL_NORMALIZER_DISPATCHER.register(dict, _normalize_decimal_dict)
-
-
 def _decimal_identity(value: "Decimal") -> "Decimal":
     return value
-
-
-def _decimal_to_string(value: "Decimal") -> str:
-    return str(value)
-
-
-def _decimal_to_float(value: "Decimal") -> float:
-    return float(value)
-
-
-def _uuid_to_string(value: object) -> str:
-    return str(value)
 
 
 def _uuid_utils_to_stdlib(value: _UUIDLike) -> UUID:

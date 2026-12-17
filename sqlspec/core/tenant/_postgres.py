@@ -12,7 +12,7 @@ from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, T
 from sqlspec.utils.tenant._context import TenantContextPayload
 from sqlspec.utils.text import quote_identifier
 
-__all__ = ("PostgresTenantSettings", "build_setting_query", "pyformat_binds", "pyformat_query")
+__all__ = ("PostgresTenantSettings", "pyformat_binds", "pyformat_query")
 
 
 DEFAULT_TENANT_KEY: Final = "app.current_tenant_id"
@@ -56,7 +56,7 @@ class PostgresTenantSettings:
             targets.add(normalized)
         self._sorted_variable_keys = tuple(sorted(self._variable_keys))
         self._schema_resolver = schema_resolver
-        self._default_checkout_sql = build_setting_query(
+        self._default_checkout_sql = _build_setting_query(
             1 + len(self._variable_keys) + int(schema_resolver is not None)
         )
 
@@ -80,7 +80,7 @@ class PostgresTenantSettings:
         sql = (
             self._default_checkout_sql
             if len(payload.variables) == len(self._variable_keys)
-            else build_setting_query(len(pairs))
+            else _build_setting_query(len(pairs))
         )
         return sql, tuple(part for pair in pairs for part in pair)
 
@@ -104,7 +104,7 @@ class PostgresTenantSettings:
             )
             for key, value in state.baseline.items()
         ]
-        return build_setting_query(len(pairs), restore=True), tuple(part for pair in pairs for part in pair)
+        return _build_setting_query(len(pairs), restore=True), tuple(part for pair in pairs for part in pair)
 
     def verify_checkin(self, params: Sequence[str], row: Sequence[str | None] | None) -> None:
         """Require actual session read-back after the materialized restoration."""
@@ -118,8 +118,18 @@ class PostgresTenantSettings:
 
 
 @lru_cache(maxsize=64)
-def build_setting_query(count: int, *, restore: bool = False) -> str:
-    """Build one management statement with an explicit evaluation dependency."""
+def pyformat_query(sql: str) -> bytes:
+    """Translate numeric management placeholders to named pyformat placeholders."""
+    return _NUMERIC_PLACEHOLDER.sub(r"%(p\1)s", sql).encode("ascii")
+
+
+def pyformat_binds(params: Sequence[str]) -> dict[str, str]:
+    """Name positional management values for a pyformat statement."""
+    return {f"p{i}": value for i, value in enumerate(params, 1)}
+
+
+@lru_cache(maxsize=64)
+def _build_setting_query(count: int, *, restore: bool = False) -> str:
     if restore:
         applied = ", ".join(f"set_config(${2 * i + 1}, ${2 * i + 2}, false) AS v{i}" for i in range(count))
         output = ", ".join(
@@ -129,14 +139,3 @@ def build_setting_query(count: int, *, restore: bool = False) -> str:
     captured = ", ".join(f"current_setting(${2 * i + 1}, true) AS b{i}" for i in range(count))
     output = ", ".join(f"captured.b{i}, set_config(${2 * i + 1}, ${2 * i + 2}, false)" for i in range(count))
     return f"WITH captured AS MATERIALIZED (SELECT {captured}) SELECT {output} FROM captured"
-
-
-@lru_cache(maxsize=64)
-def pyformat_query(sql: str) -> bytes:
-    """Translate numeric management placeholders to named pyformat placeholders."""
-    return _NUMERIC_PLACEHOLDER.sub(r"%(p\1)s", sql).encode("ascii")
-
-
-def pyformat_binds(params: Sequence[str]) -> dict[str, str]:
-    """Name positional management values for a pyformat statement."""
-    return {f"p{i}": value for i, value in enumerate(params, 1)}

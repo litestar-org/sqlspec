@@ -11,17 +11,10 @@ from sqlspec.core.tenant.base import TenantLeaseState
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
 from sqlspec.utils.tenant._context import TenantContextPayload
 
-__all__ = (
-    "DEFAULT_MSSQL_TENANT_KEY",
-    "MssqlTenantSettings",
-    "build_checkin_sql",
-    "build_checkout_sql",
-    "read_batch_result",
-    "validate_session_key",
-)
+__all__ = ("MssqlTenantSettings", "read_batch_result")
 
 
-DEFAULT_MSSQL_TENANT_KEY: Final = "tenant_id"
+_DEFAULT_MSSQL_TENANT_KEY: Final = "tenant_id"
 _MAX_SESSION_KEY_LENGTH: Final = 128
 _SESSION_KEY: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -33,12 +26,12 @@ class MssqlTenantSettings:
     __slots__ = ("_sorted_variable_keys", "_tenant_key", "_variable_keys")
 
     def __init__(
-        self, *, tenant_key: object = DEFAULT_MSSQL_TENANT_KEY, variable_keys: Mapping[str, str] | None = None
+        self, *, tenant_key: object = _DEFAULT_MSSQL_TENANT_KEY, variable_keys: Mapping[str, str] | None = None
     ) -> None:
-        self._tenant_key = validate_session_key(tenant_key)
+        self._tenant_key = _validate_session_key(tenant_key)
         self._variable_keys = dict(variable_keys or {})
         keys = cast("Mapping[str, object]", self._variable_keys)
-        targets = [self._tenant_key, *(validate_session_key(key) for key in keys.values())]
+        targets = [self._tenant_key, *(_validate_session_key(key) for key in keys.values())]
         if len(set(targets)) != len(targets):
             msg = "Tenant session keys must be distinct"
             raise ImproperConfigurationError(msg)
@@ -66,7 +59,7 @@ class MssqlTenantSettings:
         columns = tuple(f"sqlspec_prior_{i}" for i in range(count)) + tuple(
             f"sqlspec_current_{i}" for i in range(count)
         )
-        return build_checkout_sql(count, placeholder), params, columns
+        return _build_checkout_sql(count, placeholder), params, columns
 
     def capture(
         self, payload: TenantContextPayload, params: tuple[str, ...], row: tuple[str | None, ...]
@@ -91,7 +84,7 @@ class MssqlTenantSettings:
         keys = tuple(key for key, _ in pairs)
         params = tuple(value for pair in pairs for value in pair) + keys
         columns = tuple(f"sqlspec_current_{i}" for i in range(len(keys)))
-        return build_checkin_sql(len(keys), placeholder), params, columns
+        return _build_checkin_sql(len(keys), placeholder), params, columns
 
     def verify_checkin(self, state: TenantLeaseState, restored: tuple[str | None, ...]) -> None:
         """Require the server to report every captured value after restoration.
@@ -102,36 +95,6 @@ class MssqlTenantSettings:
         if restored != tuple(state.baseline.values()):
             msg = "Tenant session context restore verification failed"
             raise TenantCleanupError(msg)
-
-
-@lru_cache(maxsize=64)
-def build_checkout_sql(count: int, placeholder: str) -> str:
-    """Build the SQL Server checkout batch for reading and setting session context keys."""
-    prior = [
-        f"DECLARE @sqlspec_prior_raw_{i} SQL_VARIANT = SESSION_CONTEXT(CAST({placeholder} AS NVARCHAR(128))); "
-        f"DECLARE @sqlspec_prior_{i} NVARCHAR(MAX) = " + _session_text(f"@sqlspec_prior_raw_{i}") + ";"
-        for i in range(count)
-    ]
-    columns = [f"@sqlspec_prior_{i} AS sqlspec_prior_{i}" for i in range(count)] + [
-        _session_text(f"@sqlspec_current_raw_{i}") + f" AS sqlspec_current_{i}" for i in range(count)
-    ]
-    return "\n".join([
-        *prior,
-        *_assignments(count, placeholder),
-        *_current_values(count, placeholder),
-        "SELECT " + ", ".join(columns) + ";",
-    ])
-
-
-@lru_cache(maxsize=64)
-def build_checkin_sql(count: int, placeholder: str) -> str:
-    """Build the SQL Server restore batch for resetting session context keys."""
-    columns = [_session_text(f"@sqlspec_current_raw_{i}") + f" AS sqlspec_current_{i}" for i in range(count)]
-    return "\n".join([
-        *_assignments(count, placeholder),
-        *_current_values(count, placeholder),
-        "SELECT " + ", ".join(columns) + ";",
-    ])
 
 
 def read_batch_result(cursor: Any, columns: tuple[str, ...]) -> tuple[str | None, ...]:
@@ -157,8 +120,35 @@ def read_batch_result(cursor: Any, columns: tuple[str, ...]) -> tuple[str | None
     return tuple(row)
 
 
-def validate_session_key(value: object) -> str:
-    """Validate that a SQL Server session-context key is a safe identifier within 128 chars."""
+@lru_cache(maxsize=64)
+def _build_checkout_sql(count: int, placeholder: str) -> str:
+    prior = [
+        f"DECLARE @sqlspec_prior_raw_{i} SQL_VARIANT = SESSION_CONTEXT(CAST({placeholder} AS NVARCHAR(128))); "
+        f"DECLARE @sqlspec_prior_{i} NVARCHAR(MAX) = " + _session_text(f"@sqlspec_prior_raw_{i}") + ";"
+        for i in range(count)
+    ]
+    columns = [f"@sqlspec_prior_{i} AS sqlspec_prior_{i}" for i in range(count)] + [
+        _session_text(f"@sqlspec_current_raw_{i}") + f" AS sqlspec_current_{i}" for i in range(count)
+    ]
+    return "\n".join([
+        *prior,
+        *_assignments(count, placeholder),
+        *_current_values(count, placeholder),
+        "SELECT " + ", ".join(columns) + ";",
+    ])
+
+
+@lru_cache(maxsize=64)
+def _build_checkin_sql(count: int, placeholder: str) -> str:
+    columns = [_session_text(f"@sqlspec_current_raw_{i}") + f" AS sqlspec_current_{i}" for i in range(count)]
+    return "\n".join([
+        *_assignments(count, placeholder),
+        *_current_values(count, placeholder),
+        "SELECT " + ", ".join(columns) + ";",
+    ])
+
+
+def _validate_session_key(value: object) -> str:
     if not isinstance(value, str) or len(value) > _MAX_SESSION_KEY_LENGTH or _SESSION_KEY.fullmatch(value) is None:
         msg = "SQL Server tenant keys must match [A-Za-z_][A-Za-z0-9_]* and contain at most 128 characters"
         raise ImproperConfigurationError(msg)

@@ -43,6 +43,11 @@ if TYPE_CHECKING:
         SyncPoolSessionFactory,
     )
     from sqlspec.driver._tenant import AsyncTenantLease, SyncTenantLease
+    from sqlspec.driver._wire_arrow import (
+        encode_arrow_batch_pg_binary,
+        iter_pgcopy_binary_chunks,
+        iter_pgcopy_binary_chunks_async,
+    )
 
     DriverAdapterProtocol: TypeAlias = SyncDriverAdapterBase | AsyncDriverAdapterBase
 
@@ -79,7 +84,10 @@ __all__ = (
     "SyncTenantLease",
     "convert_to_dialect",
     "describe_stack_statement",
+    "encode_arrow_batch_pg_binary",
     "hash_stack_operations",
+    "iter_pgcopy_binary_chunks",
+    "iter_pgcopy_binary_chunks_async",
     "parameter_value_needs_processing",
     "parameter_values_need_processing",
     "raise_async_connection_required",
@@ -120,7 +128,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SyncTenantLease": ("sqlspec.driver._tenant", "SyncTenantLease"),
     "convert_to_dialect": ("sqlspec.driver._sql_helpers", "convert_to_dialect"),
     "describe_stack_statement": ("sqlspec.driver._common", "describe_stack_statement"),
+    "encode_arrow_batch_pg_binary": ("sqlspec.driver._wire_arrow", "encode_arrow_batch_pg_binary"),
     "hash_stack_operations": ("sqlspec.driver._common", "hash_stack_operations"),
+    "iter_pgcopy_binary_chunks": ("sqlspec.driver._wire_arrow", "iter_pgcopy_binary_chunks"),
+    "iter_pgcopy_binary_chunks_async": ("sqlspec.driver._wire_arrow", "iter_pgcopy_binary_chunks_async"),
     "parameter_value_needs_processing": ("sqlspec.driver._common", "parameter_value_needs_processing"),
     "parameter_values_need_processing": ("sqlspec.driver._common", "parameter_values_need_processing"),
     "raise_async_connection_required": ("sqlspec.driver._deferred", "raise_async_connection_required"),
