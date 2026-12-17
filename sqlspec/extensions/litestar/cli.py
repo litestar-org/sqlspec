@@ -24,7 +24,7 @@ def _safe_group(*, aliases: "list[str] | None" = None, **kwargs: Any) -> Callabl
     if aliases is None:
         return cast("Callable[[Callable[..., Any]], Any]", click.group(**kwargs))
     try:
-        return cast("Callable[[Callable[..., Any]], Any]", click.group(aliases=aliases, **kwargs))
+        return click.group(aliases=aliases, **kwargs)
     except TypeError:
         return cast("Callable[[Callable[..., Any]], Any]", click.group(**kwargs))
 

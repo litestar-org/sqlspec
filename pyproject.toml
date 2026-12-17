@@ -89,7 +89,7 @@ uuid = ["uuid-utils>=0.17.0"]
 
 [dependency-groups]
 benchmarks = ["sqlalchemy[asyncio]", "psutil", "types-psutil", "duckdb-engine>=0.17.0"]
-build = ["bump-my-version", "cibuildwheel", "hatch-mypyc", "hatchling", "mypy>=2.0.0"]
+build = ["bump-my-version", "cibuildwheel", "hatch-mypyc", "hatchling", "mypy>=2.5.0"]
 dev = [
   { include-group = "extras" },
   { include-group = "lint" },
@@ -125,7 +125,7 @@ extras = [
   "sqlanydb>=1.0.14",
 ]
 lint = [
-  "mypy>=2.0.0",
+  "mypy>=2.5.0",
   "prek>=0.4.11",
   "pyright>=1.1.386",
   "ruff>=0.16.0",
@@ -202,6 +202,7 @@ litestar-queues = false
 litestar-saq = false
 litestar-security = false
 litestar-vite = false
+mypy = false
 mypy-extensions = false
 polyfactory = false
 pytest-databases = false
@@ -229,7 +230,7 @@ enable-by-default = false
 path = "tools/hatch_build.py"
 
 [tool.hatch.build.targets.wheel.hooks.mypyc]
-dependencies = ["hatch-mypyc", "mypy>=2.0.0"]
+dependencies = ["hatch-mypyc", "mypy>=2.5.0"]
 enable-by-default = false
 exclude = [
   "tests/**",                               # Test files
@@ -339,7 +340,6 @@ include = [
   "sqlspec/adapters/oracledb/_uuid_handlers.py",   # UUID ↔ RAW(16) inputtypehandler / outputtypehandler chain
   "sqlspec/adapters/oracledb/_vector_handlers.py", # DB_TYPE_VECTOR inputtypehandler / outputtypehandler dispatch
   "sqlspec/adapters/oracledb/_storage.py",         # Pure extension-table storage capability and DDL gates
-  "sqlspec/utils/_pgcopy_binary.py",               # Compiled PostgreSQL COPY binary encoder
   "sqlspec/utils/text.py",                         # Text utilities
   "sqlspec/utils/adapters.py",                     # Adapter and extension store resolution helpers
   "sqlspec/utils/sync_tools.py",                   # Synchronous utility functions

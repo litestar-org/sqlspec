@@ -3,7 +3,7 @@
 import contextlib
 import weakref
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, final
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -1177,13 +1177,15 @@ class DuckDBDriver(SyncDriverAdapterBase):
 register_driver_profile("duckdb", driver_profile)
 
 
-@mypyc_attr(native_class=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, weakrefs=True, acyclic=True)
 class _ProfilePathGuard:
     """Weakref-capable guard anchoring temporary DuckDB profile file cleanup."""
 
     __slots__ = ("__weakref__",)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _DuckDBFetchManyBatch:
     __slots__ = ("_rows",)
@@ -1195,6 +1197,7 @@ class _DuckDBFetchManyBatch:
         return self._rows
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _DuckDBFetchManyReader:
     __slots__ = ("_chunk_size", "_close_callback", "_column_names", "_description", "_target")

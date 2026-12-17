@@ -21,15 +21,14 @@ from sqlspec.adapters.psqlpy import default_statement_config as psqlpy_statement
 from sqlspec.adapters.psycopg import PsycopgAsyncDriver, PsycopgSyncDriver
 from sqlspec.adapters.psycopg import default_statement_config as psycopg_statement_config
 from sqlspec.adapters.psycopg.core import build_copy_from_command as pg_build_copy_from_command
-from sqlspec.utils import _pgcopy_binary
-from sqlspec.utils._pgcopy_binary import (
-    PG_BINARY_NULL_MARKER,
-    PG_JSONB_VERSION_BYTE,
-    PgCopyBinaryWriter,
-    PgCopyFallbackColumn,
-    PgCopyFixedColumn,
-    PgCopyVarlenColumn,
-    encode_pg_binary_rows,
+from sqlspec.driver import _wire
+from sqlspec.driver._wire import (
+    BINARY_NULL_MARKER,
+    BinaryRowWriter,
+    FallbackWireColumn,
+    FixedWireColumn,
+    VarlenWireColumn,
+    encode_binary_rows,
 )
 from sqlspec.utils.arrow_helpers import (
     PG_BINARY_COPY_HEADER,
@@ -46,6 +45,7 @@ _CAPS: dict[str, Any] = {
     "parquet_import_enabled": True,
     "partition_strategies": ["fixed"],
 }
+PG_JSONB_VERSION_BYTE = 1
 
 
 def test_pg_binary_copy_constants() -> None:
@@ -55,6 +55,7 @@ def test_pg_binary_copy_constants() -> None:
     assert PG_BINARY_COPY_HEADER[11:15] == b"\x00\x00\x00\x00"
     assert PG_BINARY_COPY_HEADER[15:19] == b"\x00\x00\x00\x00"
     assert PG_BINARY_COPY_TRAILER == b"\xff\xff"
+    assert BINARY_NULL_MARKER == b"\xff\xff\xff\xff"
 
 
 def test_encode_arrow_batch_pg_binary_fast_path_1_fixed_width_and_pgvector() -> None:
@@ -477,20 +478,20 @@ def _build_pgcopy_parity_case(case_name: str) -> tuple[pa.RecordBatch, frozenset
         )
         expected = b"".join([
             struct.pack(">h", 4),
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">ii", 4, 100),
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">h", 4),
             struct.pack(">ih", 2, -12),
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">h", 4),
             struct.pack(">ih", 2, 34),
             struct.pack(">ii", 4, -200),
             struct.pack(">iq", 8, 9_000_000_000),
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
         ])
         return batch, frozenset(), frozenset(), expected
 
@@ -508,19 +509,19 @@ def _build_pgcopy_parity_case(case_name: str) -> tuple[pa.RecordBatch, frozenset
         expected = b"".join([
             struct.pack(">h", 4),
             struct.pack(">if", 4, 1.25),
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">i", 0),
             struct.pack(">i2s", 2, b"\x00\x01"),
             struct.pack(">h", 4),
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">id", 8, 6.5),
             struct.pack(">i", len(utf8_hello)),
             utf8_hello,
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">h", 4),
             struct.pack(">if", 4, -3.5),
             struct.pack(">id", 8, 0.0),
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">i", 0),
         ])
         return batch, frozenset(), frozenset(), expected
@@ -542,10 +543,10 @@ def _build_pgcopy_parity_case(case_name: str) -> tuple[pa.RecordBatch, frozenset
             struct.pack(">iB15s", 16, PG_JSONB_VERSION_BYTE, b'{"k":"x","n":9}'),
             struct.pack(">h", 3),
             struct.pack(">iB", 1, PG_JSONB_VERSION_BYTE),
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">h", 3),
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">i15s", 15, b'{"k":"b","n":2}'),
             struct.pack(">iB16s", 17, PG_JSONB_VERSION_BYTE, b'{"k":"y","n":10}'),
         ])
@@ -568,9 +569,9 @@ def _build_pgcopy_parity_case(case_name: str) -> tuple[pa.RecordBatch, frozenset
             struct.pack(">iHH2f", 12, 2, 0, 0.5, 1.5),
             struct.pack(">iHH1e", 6, 1, 0, 1.0),
             struct.pack(">h", 3),
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">h", 3),
             struct.pack(">iHH2f", 12, 2, 0, 3.0, 4.0),
             struct.pack(">iHH1f", 8, 1, 0, 2.5),
@@ -594,9 +595,9 @@ def _build_pgcopy_parity_case(case_name: str) -> tuple[pa.RecordBatch, frozenset
             struct.pack(">i4s", 4, b"keep"),
             struct.pack(">iHH2f", 12, 2, 0, 1.0, 2.0),
             struct.pack(">h", 3),
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
-            PG_BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
+            BINARY_NULL_MARKER,
             struct.pack(">h", 3),
             struct.pack(">iq", 8, 30),
             struct.pack(">i4s", 4, b"tail"),
@@ -639,7 +640,7 @@ def test_pgcopy_binary_librt_and_bytearray_paths_are_byte_identical(
     assert public_bytes == expected
     assert _decode_pgcopy_rows(librt_bytes) == _decode_pgcopy_rows(bytearray_bytes)
 
-    monkeypatch.setattr(_pgcopy_binary, "BytesWriter", None)
+    monkeypatch.setattr(_wire, "BytesWriter", None)
     fallback_when_unavailable = encode_arrow_batch_pg_binary(
         batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
     )
@@ -648,46 +649,91 @@ def test_pgcopy_binary_librt_and_bytearray_paths_are_byte_identical(
 
 @pytest.mark.parametrize("use_librt", [True, False])
 def test_pgcopy_binary_writer_handles_buffer_views_append_byte_and_columns(use_librt: bool) -> None:
-    """PgCopyBinaryWriter converts memoryview/bytearray before BytesWriter.write and uses append for single bytes."""
-    writer = PgCopyBinaryWriter(_use_librt=use_librt)
-    assert writer.uses_librt is (use_librt and _pgcopy_binary.BytesWriter is not None)
+    """BinaryRowWriter handles buffer views, single bytes, and optional prefix bytes across backends."""
+    writer = BinaryRowWriter(_use_librt=use_librt)
+    assert writer.uses_librt is (use_librt and _wire.BytesWriter is not None)
 
     writer.write_row_header(4)
     writer.write_null()
     writer.write_field(memoryview(b"test-token-placeholder"))
-    writer.write_jsonb_field(bytearray(b'{"k":1}'))
+    writer.write_prefixed_field(b"raw")
+    writer.write_prefixed_field(bytearray(b'{"k":1}'), prefix_byte=1)
     writer.write_raw(memoryview(struct.pack(">i", 1)))
     writer.append_byte(0x2A)
 
     expected = b"".join([
         struct.pack(">h", 4),
-        PG_BINARY_NULL_MARKER,
+        BINARY_NULL_MARKER,
         struct.pack(">i22s", 22, b"test-token-placeholder"),
-        struct.pack(">iB7s", 8, PG_JSONB_VERSION_BYTE, b'{"k":1}'),
+        struct.pack(">i3s", 3, b"raw"),
+        struct.pack(">iB7s", 8, 1, b'{"k":1}'),
         struct.pack(">iB", 1, 0x2A),
     ])
     assert writer.getvalue() == expected
 
 
-def test_encode_pg_binary_rows_direct_parity_and_empty_inputs() -> None:
-    """encode_pg_binary_rows handles empty inputs and produces identical output across both backends."""
-    fixed_col = PgCopyFixedColumn(data=struct.pack(">iqiq", 8, 11, 8, 22), stride=12, null_mask=b"\x00\x01")
-    varlen_col = PgCopyVarlenColumn(
+@pytest.mark.parametrize("use_librt", [True, False])
+@pytest.mark.parametrize("bad_count", [-32769, 32768])
+def test_binary_row_writer_rejects_out_of_range_column_count(use_librt: bool, bad_count: int) -> None:
+    """Both writer backends raise ValueError for column counts outside signed 16-bit range."""
+    writer = BinaryRowWriter(_use_librt=use_librt)
+    with pytest.raises(ValueError, match="signed 16-bit header"):
+        writer.write_row_header(bad_count)
+    assert writer.getvalue() == b""
+
+
+@pytest.mark.parametrize("use_librt", [True, False])
+@pytest.mark.parametrize("bad_prefix", [-2, 256])
+def test_binary_row_writer_rejects_invalid_prefix_byte_without_corrupting_buffer(
+    use_librt: bool, bad_prefix: int
+) -> None:
+    """Invalid prefix_byte raises ValueError before any bytes are written to the stream."""
+    writer = BinaryRowWriter(_use_librt=use_librt)
+    writer.write_row_header(1)
+    before = writer.getvalue()
+    with pytest.raises(ValueError, match="prefix_byte"):
+        writer.write_prefixed_field(b"abc", prefix_byte=bad_prefix)
+    assert writer.getvalue() == before
+
+
+@pytest.mark.parametrize("bad_prefix", [-2, 256])
+def test_wire_columns_reject_invalid_prefix_byte(bad_prefix: int) -> None:
+    """VarlenWireColumn and FallbackWireColumn validate prefix_byte on construction."""
+    with pytest.raises(ValueError, match="prefix_byte"):
+        VarlenWireColumn(headers=b"", header_stride=4, offsets=[0], data=b"", prefix_byte=bad_prefix)
+    with pytest.raises(ValueError, match="prefix_byte"):
+        FallbackWireColumn(values=[], prefix_byte=bad_prefix)
+
+
+@pytest.mark.parametrize("use_librt", [True, False])
+def test_binary_row_writer_write_rows_rejects_out_of_range_column_count(use_librt: bool) -> None:
+    """write_rows validates signed 16-bit column counts before emitting bytes."""
+    writer = BinaryRowWriter(_use_librt=use_librt)
+    col = FixedWireColumn(data=b"", stride=0)
+    with pytest.raises(ValueError, match="signed 16-bit header"):
+        writer.write_rows(1, [col] * 32768)
+    assert writer.getvalue() == b""
+
+
+def test_encode_binary_rows_direct_parity_and_empty_inputs() -> None:
+    """encode_binary_rows handles empty inputs and produces identical output across both backends."""
+    fixed_col = FixedWireColumn(data=struct.pack(">iqiq", 8, 11, 8, 22), stride=12, null_mask=b"\x00\x01")
+    varlen_col = VarlenWireColumn(
         headers=struct.pack(">ii", 4, 1),
         header_stride=4,
         offsets=[0, 3, 3],
         data=b"abc",
         null_mask=b"\x00\x00",
-        is_jsonb=True,
+        prefix_byte=1,
     )
-    fallback_col = PgCopyFallbackColumn(values=[memoryview(b"mv"), bytearray(b"ba")], json_encoder=None, is_jsonb=False)
+    fallback_col = FallbackWireColumn(values=[memoryview(b"mv"), bytearray(b"ba")], json_encoder=None, prefix_byte=-1)
 
-    assert encode_pg_binary_rows(0, [fixed_col], _use_librt=True) == b""
-    assert encode_pg_binary_rows(2, [], _use_librt=True) == b""
-    assert encode_pg_binary_rows(0, [fixed_col], _use_librt=False) == b""
+    assert encode_binary_rows(0, [fixed_col], _use_librt=True) == b""
+    assert encode_binary_rows(2, [], _use_librt=True) == b""
+    assert encode_binary_rows(0, [fixed_col], _use_librt=False) == b""
 
-    librt_payload = encode_pg_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=True)
-    bytearray_payload = encode_pg_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=False)
+    librt_payload = encode_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=True)
+    bytearray_payload = encode_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=False)
     assert librt_payload == bytearray_payload
 
     rows = _decode_pgcopy_rows(librt_payload)

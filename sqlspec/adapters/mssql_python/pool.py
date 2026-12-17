@@ -34,7 +34,7 @@ _ACTIVE_ENABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.We
 _ACTIVE_DISABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.WeakSet()
 
 
-@mypyc_attr(native_class=False)
+@mypyc_attr(allow_interpreted_subclasses=True, weakrefs=True)
 class MssqlPythonConnectionPool:
     """Small SQLSpec pool facade over mssql-python's driver-level pooling."""
 

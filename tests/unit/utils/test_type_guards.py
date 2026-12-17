@@ -10,7 +10,7 @@ import sys
 import typing
 import warnings
 from collections import UserDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Generic, TypeVar, cast
@@ -809,14 +809,17 @@ def test_serializer_pipeline_arrow_conversion() -> None:
     assert table.column(0).to_pylist() == [1, 2]
 
 
+_TYPE_GUARD_PERF_CASES: tuple[tuple[Callable[[Any], bool], Any, bool], ...] = (
+    (cast("Callable[[Any], bool]", is_dict), {}, True),
+    (cast("Callable[[Any], bool]", is_dict), [], False),
+    (cast("Callable[[Any], bool]", is_dataclass_instance), SampleDataclass("test", 25), True),
+    (cast("Callable[[Any], bool]", is_dataclass_instance), {}, False),
+)
+
+
 @pytest.mark.parametrize(
     "guard_func,test_obj,expected",
-    [
-        (is_dict, {}, True),
-        (is_dict, [], False),
-        (is_dataclass_instance, SampleDataclass("test", 25), True),
-        (is_dataclass_instance, {}, False),
-    ],
+    _TYPE_GUARD_PERF_CASES,
     ids=["dict_true", "dict_false", "dataclass_true", "dataclass_false"],
 )
 def test_type_guard_performance(guard_func: Any, test_obj: Any, expected: bool) -> None:

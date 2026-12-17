@@ -7,11 +7,15 @@ resolution and commit or rollback bookkeeping are the same as for the asynchrono
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine, Generator
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE
 from sqlspec.exceptions import ImproperConfigurationError, with_cause
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine, Generator
 
 __all__ = ("DeferredAsyncSession", "raise_async_connection_required")
 
@@ -137,6 +141,8 @@ class DeferredAsyncSession:
         raise ImproperConfigurationError(msg)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _MethodProxy:
     """Bound method of a deferred session that defers the call until the connection is open."""
 
@@ -153,7 +159,9 @@ class _MethodProxy:
         return f"<deferred method {self._name}>"
 
 
-class _DeferredCall(Coroutine[Any, Any, Any]):
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _DeferredCall:
     """Pending driver call usable as a coroutine, an async iterator, or an async context manager."""
 
     __slots__ = ("_args", "_coroutine", "_kwargs", "_name", "_session", "_target")

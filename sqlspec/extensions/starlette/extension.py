@@ -34,7 +34,7 @@ from sqlspec.utils.routing import validate_routing_middleware_settings
 from sqlspec.utils.sync_tools import ensure_async_
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from starlette.applications import Starlette
     from starlette.requests import Request
@@ -210,52 +210,52 @@ class SQLSpecPlugin:
         Yields:
             None
         """
-        for config_state in self._config_states:
-            if config_state.config.supports_connection_pooling:
-                pool = await ensure_async_(config_state.config.create_pool)()
-                setattr(app.state, config_state.pool_key, pool)
-                if config_state.config.has_replicas:
-                    setattr(
-                        app.state,
-                        config_state.replica_pool_key,
-                        config_state.config.replica_groups.get("default", config_state.config.replica_groups),
-                    )
-                log_with_context(
-                    logger,
-                    logging.DEBUG,
-                    "session.create",
-                    framework="starlette",
-                    session_key=config_state.session_key,
-                    pool_key=config_state.pool_key,
-                )
-
+        opened_configs: list[SQLSpecConfigState] = []
         try:
-            yield
-        finally:
             for config_state in self._config_states:
                 if config_state.config.supports_connection_pooling:
-                    try:
-                        await ensure_async_(config_state.config.close_pool)()
-                    except Exception as exc:
-                        log_with_context(
-                            logger,
-                            logging.ERROR,
-                            "session.close",
-                            framework="starlette",
-                            session_key=config_state.session_key,
-                            pool_key=config_state.pool_key,
-                            status="failed",
-                            error_type=type(exc).__name__,
+                    pool = await ensure_async_(cast("Callable[[], Any]", config_state.config.create_pool))()
+                    opened_configs.append(config_state)
+                    setattr(app.state, config_state.pool_key, pool)
+                    if config_state.config.has_replicas:
+                        setattr(
+                            app.state,
+                            config_state.replica_pool_key,
+                            config_state.config.replica_groups.get("default", config_state.config.replica_groups),
                         )
-                    else:
-                        log_with_context(
-                            logger,
-                            logging.DEBUG,
-                            "session.close",
-                            framework="starlette",
-                            session_key=config_state.session_key,
-                            pool_key=config_state.pool_key,
-                        )
+                    log_with_context(
+                        logger,
+                        logging.DEBUG,
+                        "session.create",
+                        framework="starlette",
+                        session_key=config_state.session_key,
+                        pool_key=config_state.pool_key,
+                    )
+            yield
+        finally:
+            for config_state in opened_configs:
+                try:
+                    await ensure_async_(config_state.config.close_pool)()
+                except Exception as exc:
+                    log_with_context(
+                        logger,
+                        logging.ERROR,
+                        "session.close",
+                        framework="starlette",
+                        session_key=config_state.session_key,
+                        pool_key=config_state.pool_key,
+                        status="failed",
+                        error_type=type(exc).__name__,
+                    )
+                else:
+                    log_with_context(
+                        logger,
+                        logging.DEBUG,
+                        "session.close",
+                        framework="starlette",
+                        session_key=config_state.session_key,
+                        pool_key=config_state.pool_key,
+                    )
 
     @overload
     def get_config(self, name: None = None) -> "DatabaseConfigProtocol[Any, Any, Any]": ...

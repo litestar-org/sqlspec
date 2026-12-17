@@ -213,8 +213,8 @@ def register_spanner_property_parsers() -> None:
         parser_class.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
         parser_class.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
         parser_class.FUNCTIONS["SEARCH"] = _build_search
-        parser_class.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = _parse_get_next_sequence_value
-        parser_class.FUNCTION_PARSERS["GRAPH_TABLE"] = _parse_graph_table
+        parser_class.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = cast("Any", _parse_get_next_sequence_value)
+        parser_class.FUNCTION_PARSERS["GRAPH_TABLE"] = cast("Any", _parse_graph_table)
         if parser_class is BigQueryParser:
             BigQueryParser.CONSTRAINT_PARSERS["HIDDEN"] = _parse_hidden_column_constraint
             BigQueryParser.STATEMENT_PARSERS[TokenType.CREATE] = _bq_parse_create

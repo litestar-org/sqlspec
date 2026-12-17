@@ -476,7 +476,7 @@ class AsyncmyDriver(AsyncDriverAdapterBase):
                 self._check_pending_exception(exc_handler)
             except BaseException as exc:
                 load_error = exc
-        cleanup = asyncio.create_task(asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True))
+        cleanup = asyncio.create_task(asyncio.to_thread(_remove_asyncmy_temp_dir, directory))
         while not cleanup.done():
             try:
                 await asyncio.shield(cleanup)
@@ -508,10 +508,15 @@ def _write_asyncmy_local_infile_payload(records: "list[tuple[Any, ...]]") -> tup
             payload.write(encode_records_for_local_infile(records))
             filename = payload.name
     except BaseException:
-        shutil.rmtree(directory, ignore_errors=True)
+        _remove_asyncmy_temp_dir(directory)
         raise
     else:
         return directory, filename
+
+
+def _remove_asyncmy_temp_dir(directory: str) -> None:
+    """Remove temporary LOCAL INFILE directory, ignoring cleanup errors."""
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 register_driver_profile("asyncmy", driver_profile)

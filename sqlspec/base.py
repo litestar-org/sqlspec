@@ -56,7 +56,7 @@ logger = get_logger()
 ContextValueT = TypeVar("ContextValueT")
 
 
-@mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
+@mypyc_attr(allow_interpreted_subclasses=True, weakrefs=True)
 class SQLSpec:
     """Configuration manager and registry for database connections and pools."""
 

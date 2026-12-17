@@ -34,13 +34,32 @@ _SCRIPT_PATH = _REPO_ROOT / "tools" / "scripts" / "bench_subsystems.py"
 _ALLOWED_COMMENT_PREFIXES = ("# type: ignore", "# pyright: ignore", "# noqa", "# pragma: no cover")
 
 
-@pytest.mark.parametrize("ancestor", ["HEAD", "5f3b7057"])
+@pytest.mark.parametrize("ancestor_ref", ["HEAD", "parent"])
 def test_verify_ancestor_valid_passes_end_of_options_and_timeout(
-    monkeypatch: pytest.MonkeyPatch, ancestor: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ancestor_ref: str
 ) -> None:
     """Valid ancestors pass and invoke git with --end-of-options before the ref and a finite timeout."""
-    if ancestor != "HEAD" and not _commit_exists(ancestor):
-        pytest.skip(f"Commit {ancestor} not present in shallow checkout")
+    commit_cmd = (
+        "git",
+        "-c",
+        "user.name=Test User",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run([*commit_cmd, "initial"], cwd=tmp_path, check=True)
+    ancestor = "HEAD"
+    if ancestor_ref == "parent":
+        ancestor = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run([*commit_cmd, "second"], cwd=tmp_path, check=True)
 
     real_run = subprocess.run
     captured_calls: list[tuple[list[str], dict[str, Any]]] = []
@@ -51,7 +70,7 @@ def test_verify_ancestor_valid_passes_end_of_options_and_timeout(
 
     monkeypatch.setattr(bench_subsystems.subprocess, "run", recording_run)
 
-    bench_subsystems._verify_ancestor(ancestor, _REPO_ROOT)
+    bench_subsystems._verify_ancestor(ancestor, tmp_path)
 
     assert len(captured_calls) == 1
     cmd, kwargs = captured_calls[0]
@@ -332,11 +351,3 @@ def test_bench_subsystems_has_no_inline_comments() -> None:
     ]
 
     assert disallowed == []
-
-
-def _commit_exists(commit: str) -> bool:
-    """Return True when commit resolves inside the repository."""
-    proc = subprocess.run(
-        ["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=_REPO_ROOT, check=False, capture_output=True, text=True
-    )
-    return proc.returncode == 0
