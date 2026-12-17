@@ -222,15 +222,13 @@ async def test_transaction_priority_checkout_and_driver(mode: str, oracle_26ai_s
         await _invoke(config.close_pool)
 
 
-async def test_opentelemetry_trace_context_26ai_supported_vs_18c_unsupported(
-    oracle_async_config: OracleAsyncConfig, oracle_18c_async_session: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from opentelemetry import trace
+def _span_runtime() -> tuple[Any, Any, Any]:
+    """Build a tracer provider, its in-memory exporter, and a span-enabled observability runtime."""
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime, TelemetryConfig, get_w3c_trace_context
+    from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime, TelemetryConfig
 
     provider = TracerProvider()
     exported = InMemorySpanExporter()
@@ -238,6 +236,32 @@ async def test_opentelemetry_trace_context_26ai_supported_vs_18c_unsupported(
     runtime = ObservabilityRuntime(
         ObservabilityConfig(telemetry=TelemetryConfig(enable_spans=True, provider_factory=lambda: provider))
     )
+    return provider, exported, runtime
+
+
+@pytest.mark.oracle_18c
+@pytest.mark.xdist_group("oracle_18c")
+async def test_opentelemetry_trace_context_unsupported_on_18c(oracle_18c_async_session: Any) -> None:
+    """Oracle 18c reports no native trace-context support and still executes under an active span."""
+    provider, _, runtime = _span_runtime()
+    try:
+        with provider.get_tracer(__name__).start_as_current_span("oracle-acceptance"):
+            oracle_18c_async_session.attach_observability(runtime)
+            assert oracle_18c_async_session.connection.supports_opentelemetry_tracing is False
+            assert await oracle_18c_async_session.select_value("SELECT 1 FROM DUAL") == 1
+    finally:
+        provider.shutdown()
+
+
+async def test_opentelemetry_trace_context_propagates_on_26ai(
+    oracle_async_config: OracleAsyncConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oracle 26ai receives the active W3C trace context and clears it after the statement."""
+    from opentelemetry import trace
+
+    from sqlspec.observability import get_w3c_trace_context
+
+    provider, exported, runtime = _span_runtime()
     config = oracle_async_config
     calls: list[tuple[str | None, str]] = []
     native_setter = oracledb.AsyncConnection.set_opentelemetry_trace_context
@@ -255,9 +279,6 @@ async def test_opentelemetry_trace_context_26ai_supported_vs_18c_unsupported(
             expected = get_w3c_trace_context()
             parent_context = trace.get_current_span().get_span_context()
             assert expected[0] is not None
-            oracle_18c_async_session.attach_observability(runtime)
-            assert oracle_18c_async_session.connection.supports_opentelemetry_tracing is False
-            assert await oracle_18c_async_session.select_value("SELECT 1 FROM DUAL") == 1
             async with _session(config) as session:
                 session.attach_observability(runtime)
                 supported = session.connection.supports_opentelemetry_tracing

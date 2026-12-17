@@ -5399,16 +5399,16 @@ wheels = [
 
 [[package]]
 name = "pytest-databases"
-version = "0.21.0"
+version = "0.22.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "docker" },
     { name = "filelock" },
     { name = "pytest" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/49/9daece8bfaa0276670ec80c7f1b268805165fd4a3a233bbd96b7366eea62/pytest_databases-0.21.0.tar.gz", hash = "sha256:868fe2d238ee11e9d3aa1d0448250889c60333226cd1894f84b869e1b19ad402", size = 691128, upload-time = "2026-12-08T22:27:03.645Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/51/d6cd17e62afb6543890bf111501d1ad1032e0d1f8703a6716243c867ff87/pytest_databases-0.22.0.tar.gz", hash = "sha256:c8799bdac6990043024bc440f506bcf89d6165c0623b00570a31938245695846", size = 835570, upload-time = "2026-12-16T22:01:24.621Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/a5/36273f58dc9907d1407218982e0d1a2153e8c947fb87193017ff9f6b25fc/pytest_databases-0.21.0-py3-none-any.whl", hash = "sha256:521e9edf79311890ba6861fc0c10c8431d76ca575914b8d329fb88bcb16b6582", size = 223048, upload-time = "2026-12-08T22:27:02.29Z" },
+    { url = "https://files.pythonhosted.org/packages/db/10/c24a9eda0cfae7969bda9655093bb1ae7b44e495437ab130bbe0f684f8fd/pytest_databases-0.22.0-py3-none-any.whl", hash = "sha256:06b0e0edafb59f593063fe033b0c20c28b65fc4f977cae9c52c5020acace2196", size = 273017, upload-time = "2026-12-16T22:01:23.037Z" },
 ]
 
 [[package]]

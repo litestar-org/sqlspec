@@ -72,6 +72,7 @@ __all__ = (
     "asyncmy_driver",
     "mariadb_driver_session",
     "mysql_adk_store_harness",
+    "mysql_command",
     "mysqlconnector_async_config",
     "mysqlconnector_async_driver",
     "mysqlconnector_clean_async_driver",
@@ -92,6 +93,17 @@ _MYSQL_ADK_DRIVER_PACKAGES: dict[str, str] = {
     "mysqlconnector-sync": "mysql.connector",
     "pymysql": "pymysql",
 }
+
+
+@pytest.fixture(scope="session")
+def mysql_command() -> list[str]:
+    """Start MySQL with LOCAL INFILE enabled and relaxed durability.
+
+    Enabling ``local_infile`` at startup lets bulk-load tests run on any xdist worker without
+    toggling a server-wide variable. Test data is discarded with the container, so redo-log and
+    binlog syncs are skipped.
+    """
+    return ["--local-infile=1", "--innodb-flush-log-at-trx-commit=0", "--sync-binlog=0"]
 
 
 class MysqlAdkStoreHarness(msgspec.Struct, frozen=True, gc=False):

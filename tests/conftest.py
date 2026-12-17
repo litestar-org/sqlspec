@@ -33,7 +33,39 @@ here = Path(__file__).parent
 COMPILED_EXTENSION_SUFFIXES: tuple[str, ...] = tuple(
     dict.fromkeys((*importlib.machinery.EXTENSION_SUFFIXES, ".so", ".pyd"))
 )
+_OPTIONAL_ENGINE_SUITES: tuple[tuple[str, str, str, str, str | None], ...] = (
+    (
+        "bigquery",
+        "--run-bigquery-tests",
+        "SQLSPEC_ENABLE_BIGQUERY_TESTS",
+        "BigQuery",
+        "tests/integration/adapters/bigquery",
+    ),
+    ("spanner", "--run-spanner-tests", "SQLSPEC_ENABLE_SPANNER_TESTS", "Spanner", "tests/integration/adapters/spanner"),
+    ("mariadb", "--run-mariadb-tests", "SQLSPEC_ENABLE_MARIADB_TESTS", "MariaDB", None),
+    ("alloydb", "--run-alloydb-tests", "SQLSPEC_ENABLE_ALLOYDB_TESTS", "AlloyDB Omni", None),
+    ("oracle_18c", "--run-oracle-18c-tests", "SQLSPEC_ENABLE_ORACLE_18C_TESTS", "Oracle 18c", None),
+    ("oracle_adb", "--run-oracle-adb-tests", "SQLSPEC_ENABLE_ORACLE_ADB_TESTS", "Oracle ADB", None),
+)
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_BACKEND_MARKERS: frozenset[str] = frozenset({
+    "postgres",
+    "cockroach",
+    "mysql",
+    "oracle",
+    "mssql",
+    "db2",
+    "sqlite",
+    "duckdb",
+    "bigquery",
+    "spanner",
+    "snowflake",
+    "gizmosql",
+    "databricks",
+    "sqlanywhere",
+    "sybase",
+    "teradata",
+})
 
 
 def is_compiled() -> bool:
@@ -86,8 +118,8 @@ requires_interpreted_sqlglot = pytest.mark.skipif(
 
 
 def should_run_optional_cloud_suite(cli_enabled: bool, env_var: str) -> bool:
-    """Return True when an optional cloud emulator suite is enabled via CI, CLI flag, or env var."""
-    return os.getenv("CI") == "true" or bool(cli_enabled) or _env_flag_enabled(env_var)
+    """Return True when an optional suite is enabled via explicit CLI flag or env var."""
+    return bool(cli_enabled) or _env_flag_enabled(env_var)
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
@@ -105,17 +137,18 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Add custom pytest command line options."""
+    for _, cli_flag, env_var, label, _ in _OPTIONAL_ENGINE_SUITES:
+        parser.addoption(
+            cli_flag,
+            action="store_true",
+            default=False,
+            help=f"Run {label} integration tests (also accepts {env_var}=1)",
+        )
     parser.addoption(
-        "--run-bigquery-tests",
-        action="store_true",
-        default=False,
-        help="Run BigQuery integration tests locally (enabled by default in CI; local runs accept --run-bigquery-tests or SQLSPEC_ENABLE_BIGQUERY_TESTS=1)",
-    )
-    parser.addoption(
-        "--run-spanner-tests",
-        action="store_true",
-        default=False,
-        help="Run Spanner integration tests locally (enabled by default in CI; local runs accept --run-spanner-tests or SQLSPEC_ENABLE_SPANNER_TESTS=1)",
+        "--only-backends",
+        action="store",
+        default="",
+        help="Comma-separated database backend markers to keep when filtering multi-backend test files",
     )
     parser.addoption(
         "--run-compiled-adbc",
@@ -126,29 +159,42 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Apply environment-sensitive collection skips."""
-    bigquery_enabled = should_run_optional_cloud_suite(
-        bool(config.getoption("--run-bigquery-tests", default=False)), "SQLSPEC_ENABLE_BIGQUERY_TESTS"
-    )
-    spanner_enabled = should_run_optional_cloud_suite(
-        bool(config.getoption("--run-spanner-tests", default=False)), "SQLSPEC_ENABLE_SPANNER_TESTS"
-    )
-    skip_bigquery = pytest.mark.skip(
-        reason="BigQuery integration tests run by default in CI; local runs accept --run-bigquery-tests or SQLSPEC_ENABLE_BIGQUERY_TESTS=1"
-    )
-    skip_spanner = pytest.mark.skip(
-        reason="Spanner integration tests run by default in CI; local runs accept --run-spanner-tests or SQLSPEC_ENABLE_SPANNER_TESTS=1"
-    )
-    for item in items:
-        item_path = str(getattr(item, "path", getattr(item, "fspath", "")))
-        is_bigquery = (
-            "tests/integration/adapters/bigquery" in item_path or item.get_closest_marker("bigquery") is not None
-        )
-        is_spanner = "tests/integration/adapters/spanner" in item_path or item.get_closest_marker("spanner") is not None
-        if is_bigquery and not bigquery_enabled:
-            item.add_marker(skip_bigquery)
-        if is_spanner and not spanner_enabled:
-            item.add_marker(skip_spanner)
+    """Apply environment-sensitive collection skips and optional backend filtering."""
+    raw_backends = str(config.getoption("--only-backends", default="") or "").strip()
+    if raw_backends:
+        allowed_backends = {name.strip().lower() for name in raw_backends.split(",") if name.strip()}
+        unknown_backends = allowed_backends - _BACKEND_MARKERS
+        if unknown_backends:
+            msg = f"Unknown --only-backends value(s): {', '.join(sorted(unknown_backends))}"
+            raise pytest.UsageError(msg)
+        retained: list[pytest.Item] = []
+        deselected: list[pytest.Item] = []
+        for item in items:
+            item_backends = {mark.name for mark in item.iter_markers() if mark.name in _BACKEND_MARKERS}
+            if not item_backends or (item_backends & allowed_backends):
+                retained.append(item)
+            else:
+                deselected.append(item)
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = retained
+
+    disabled_suites: list[tuple[str, str | None, pytest.MarkDecorator]] = []
+    for marker_name, cli_flag, env_var, label, path_fragment in _OPTIONAL_ENGINE_SUITES:
+        if not should_run_optional_cloud_suite(bool(config.getoption(cli_flag, default=False)), env_var):
+            disabled_suites.append((
+                marker_name,
+                path_fragment,
+                pytest.mark.skip(reason=f"{label} integration tests require {cli_flag} or {env_var}=1"),
+            ))
+
+    if disabled_suites:
+        for item in items:
+            item_path = str(getattr(item, "path", getattr(item, "fspath", "")))
+            for marker_name, path_fragment, skip_marker in disabled_suites:
+                matches_path = path_fragment is not None and path_fragment in item_path
+                if matches_path or item.get_closest_marker(marker_name) is not None:
+                    item.add_marker(skip_marker)
 
     if not is_compiled() or config.getoption("--run-compiled-adbc", default=False):
         return
@@ -157,15 +203,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("adbc") is not None:
             item.add_marker(skip_adbc)
-
-
-@pytest.fixture(scope="session", autouse=True)
-def disable_spanner_builtin_metrics() -> Generator[None, None, None]:
-    """Apply and restore the upstream Spanner emulator client guards."""
-    from pytest_databases.docker.spanner import configure_spanner_emulator_client_guards
-
-    with configure_spanner_emulator_client_guards():
-        yield
 
 
 @pytest.fixture(scope="session")

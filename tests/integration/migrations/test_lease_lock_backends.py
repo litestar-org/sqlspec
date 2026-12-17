@@ -51,6 +51,7 @@ def _upgrade_concurrently(make_config: Any, migrations_dir: Path, version_table:
         return list(pool.map(run, range(2)))
 
 
+@pytest.mark.cockroach
 def test_cockroach_concurrent_upgrades_apply_once(tmp_path: Path, cockroachdb_service: CockroachDBService) -> None:
     suffix = uuid4().hex[:8]
     table, version_table = f"lease_items_{suffix}", f"lease_versions_{suffix}"
@@ -75,6 +76,7 @@ def test_cockroach_concurrent_upgrades_apply_once(tmp_path: Path, cockroachdb_se
     assert [row["version_num"] for row in rows] == ["0001"]
 
 
+@pytest.mark.oracle
 def test_oracle_concurrent_upgrades_apply_once(tmp_path: Path, oracle_26ai_service: OracleService) -> None:
     suffix = uuid4().hex[:8]
     table, version_table = f"LEASE_ITEMS_{suffix}", f"lease_versions_{suffix}"
