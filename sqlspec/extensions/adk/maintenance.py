@@ -1,5 +1,8 @@
 """Retention helpers for ADK stores.
 
+Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0 along with
+the rest of ``sqlspec.extensions.adk``.
+
 Standalone functions to prune aged sessions, purge expired events, sweep scoped
 memories, and prune aged artifact versions, decoupled from any framework worker
 so retention can run from a cron job, a CLI, or a task queue.
@@ -16,7 +19,7 @@ from typing import Any, Literal
 
 from typing_extensions import TypedDict
 
-from sqlspec.extensions.adk._config_utils import resolve_adk_store_class
+from sqlspec.extensions.adk._config_utils import _warn_adk_deprecated, resolve_adk_store_class
 from sqlspec.utils.sync_tools import await_
 
 __all__ = (
@@ -59,6 +62,7 @@ async def prune_sessions(target: Any, *, idle_days: int = 30, app_name: str | No
     Raises:
         ValueError: If ``idle_days`` is not a positive integer.
     """
+    _warn_adk_deprecated("prune_sessions", "function")
     retention_days = _ensure_positive_days(idle_days, "idle_days")
     start = time.perf_counter()
     store = _resolve_session_store(target)
@@ -83,6 +87,7 @@ async def prune_events(target: Any, *, older_than_days: int = 90, app_name: str 
     Raises:
         ValueError: If ``older_than_days`` is not a positive integer.
     """
+    _warn_adk_deprecated("prune_events", "function")
     retention_days = _ensure_positive_days(older_than_days, "older_than_days")
     start = time.perf_counter()
     store = _resolve_session_store(target)
@@ -114,6 +119,7 @@ async def prune_memory(
     Raises:
         ValueError: If ``older_than_days`` is not a positive integer.
     """
+    _warn_adk_deprecated("prune_memory", "function")
     retention_days = _ensure_positive_days(older_than_days, "older_than_days")
     start = time.perf_counter()
     store = _resolve_memory_store(target)
@@ -140,6 +146,7 @@ async def prune_user_state(target: Any, *, idle_days: int = 180, app_name: str |
     Raises:
         ValueError: If ``idle_days`` is not a positive integer.
     """
+    _warn_adk_deprecated("prune_user_state", "function")
     retention_days = _ensure_positive_days(idle_days, "idle_days")
     start = time.perf_counter()
     store = _resolve_session_store(target)
@@ -171,6 +178,7 @@ async def prune_artifacts(target: Any, *, older_than_days: int = 90, app_name: s
     Raises:
         ValueError: If ``older_than_days`` is not a positive integer.
     """
+    _warn_adk_deprecated("prune_artifacts", "function")
     retention_days = _ensure_positive_days(older_than_days, "older_than_days")
     start = time.perf_counter()
     service = _resolve_artifact_service(target)

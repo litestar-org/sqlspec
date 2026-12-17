@@ -1,5 +1,14 @@
 # Google ADK Integration
 
+!!! warning "Deprecated in SQLSpec 0.77.0"
+    `sqlspec.extensions.adk`, the `sqlspec[adk]` extra, adapter `*ADKStore` / `*ADKMemoryStore` / `*ADKArtifactStore` classes, `extension_config["adk"]`, and `sqlspec adk` CLI commands are deprecated in SQLSpec `0.77.0` and will be removed in `0.78.0`.
+
+    Migrate to `google-adk`'s built-in persistence services:
+
+    - **Sessions**: `google.adk.sessions.DatabaseSessionService` (PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, Spanner) or `google.adk.sessions.SqliteSessionService`.
+    - **Memory**: `google.adk.memory.SqliteMemoryService`, `FirestoreMemoryService`, `MongoDbMemoryService`, Vertex AI memory services, or a custom `BaseMemoryService` backed by SQLSpec queries.
+    - **Artifacts**: `google.adk.artifacts.GcsArtifactService`, `FileArtifactService`, or `google.adk.integrations.fsspec.FsspecArtifactService`.
+
 `sqlspec.extensions.adk` integrates SQLSpec with [Google Agent Development Kit (`google-adk >= 2.14.1`)](https://google.github.io/adk-docs/), providing persistent database-backed implementations of ADK's `BaseSessionService` (`SQLSpecSessionService`), `BaseMemoryService` (`SQLSpecMemoryService`), and `BaseArtifactService` (`SQLSpecArtifactService`) across supported database adapters.
 
 ## Installation
@@ -82,8 +91,8 @@ When wiring an ADK `Runner`, pass `SQLSpecSessionService(store)`, `SQLSpecMemory
 
 1. **Simple (`simple`)**: Portable case-insensitive substring matching across all ADK-enabled adapters.
 2. **Full-Text (`fts`)**: Native lexical ranking (`FTS5` on `sqlite`, `aiosqlite`, and local SQLite `adbc` with one-time index rebuild when enabled on an existing table, `tsvector` or `pg_textsearch` BM25 on PostgreSQL, Oracle Text `CONTAINS` with `"AND"`, `"OR"`, `"ACCUM"`, and `"NEAR"` operators, `MATCH ... AGAINST` on MySQL, and `TOKENIZE_FULLTEXT`/`SEARCH` on Spanner). Remote Flight SQL, gRPC, and GizmoSQL ADBC endpoints use substring `LIKE` search because the client cannot detect the server engine's search features.
-3. **Vector (`vector`)**: Cosine or inner-product similarity search on `asyncpg`, `psycopg`, `psqlpy`, `adbc` (`pgvector`), `oracledb` (Oracle 26ai HNSW `FETCH APPROX FIRST` or exact top-K), `spanner` (`APPROX_COSINE_DISTANCE`), and `duckdb` (`array_cosine_similarity`).
-4. **Hybrid RRF (`hybrid`)**: Single-round-trip Reciprocal Rank Fusion (`1 / (k + rank)`) combining vector distance and full-text rank in one SQL CTE on PostgreSQL (`asyncpg`, `psycopg`, `psqlpy`, `adbc`), Oracle 26ai (`oracledb`), Cloud Spanner (`spanner`), and DuckDB (`duckdb`).
+3. **Vector (`vector`)**: Cosine or inner-product similarity search on `asyncpg`, `psycopg`, `psqlpy`, `adbc` (`pgvector`), `oracledb` (Oracle 26ai HNSW `FETCH APPROX FIRST` or exact top-K), and `spanner` (`APPROX_COSINE_DISTANCE`).
+4. **Hybrid RRF (`hybrid`)**: Single-round-trip Reciprocal Rank Fusion (`1 / (k + rank)`) combining vector distance and full-text rank in one SQL CTE on PostgreSQL (`asyncpg`, `psycopg`, `psqlpy`, `adbc`), Oracle 26ai (`oracledb`), and Spanner (`spanner`).
 
 ```python
 --8<-- "docs/examples/extensions/adk/tool_integration.py:example"

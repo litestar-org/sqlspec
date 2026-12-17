@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from google.adk.memory.base_memory_service import BaseMemoryService, SearchMemoryResponse
 
+from sqlspec.extensions.adk._config_utils import _warn_adk_deprecated
 from sqlspec.extensions.adk.memory.converters import (
     _UNKNOWN_SESSION_ID,
     event_to_memory_record,
@@ -33,6 +34,10 @@ logger = get_logger("sqlspec.extensions.adk.memory.service")
 class SQLSpecMemoryService(BaseMemoryService):
     """SQLSpec-backed implementation of BaseMemoryService.
 
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    ``google.adk.memory.SqliteMemoryService`` or a custom ``BaseMemoryService``
+    implementation instead.
+
     Provides memory entry storage using SQLSpec database adapters.
     Delegates all database operations to a store implementation.
 
@@ -50,6 +55,11 @@ class SQLSpecMemoryService(BaseMemoryService):
         Args:
             store: Database store implementation.
         """
+        _warn_adk_deprecated(
+            "SQLSpecMemoryService",
+            "class",
+            info="Use google-adk's built-in SqliteMemoryService or a custom BaseMemoryService instead",
+        )
         self._store = store
 
     @property
@@ -267,6 +277,10 @@ class SQLSpecMemoryService(BaseMemoryService):
 class SQLSpecSyncMemoryService:
     """Synchronous SQLSpec-backed memory service.
 
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    ``google.adk.memory.SqliteMemoryService`` or a custom ``BaseMemoryService``
+    implementation instead.
+
     Provides memory entry storage using SQLSpec sync database adapters.
     This is a sync-compatible version for use with sync drivers like SQLite.
 
@@ -283,6 +297,11 @@ class SQLSpecSyncMemoryService:
         Args:
             store: Sync database store implementation.
         """
+        _warn_adk_deprecated(
+            "SQLSpecSyncMemoryService",
+            "class",
+            info="Use google-adk's built-in SqliteMemoryService or a custom BaseMemoryService instead",
+        )
         self._store = store
 
     @property

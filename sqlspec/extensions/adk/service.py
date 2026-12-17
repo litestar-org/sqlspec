@@ -14,6 +14,7 @@ from google.adk.errors.session_not_found_error import SessionNotFoundError
 from google.adk.sessions.base_session_service import BaseSessionService, GetSessionConfig, ListSessionsResponse
 
 from sqlspec.exceptions import IntegrityError, UniqueViolationError
+from sqlspec.extensions.adk._config_utils import _warn_adk_deprecated
 from sqlspec.extensions.adk.converters import (
     compute_update_marker,
     event_to_record,
@@ -51,6 +52,10 @@ _STALE_SESSION_MESSAGE = (
 class SQLSpecSessionService(BaseSessionService):
     """SQLSpec-backed implementation of BaseSessionService.
 
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    ``google.adk.sessions.DatabaseSessionService`` or
+    ``google.adk.sessions.SqliteSessionService`` instead.
+
     Provides session and event storage using SQLSpec database adapters.
     Delegates all database operations to a store implementation.
 
@@ -64,6 +69,11 @@ class SQLSpecSessionService(BaseSessionService):
         Args:
             store: Database store implementation.
         """
+        _warn_adk_deprecated(
+            "SQLSpecSessionService",
+            "class",
+            info="Use google-adk's built-in DatabaseSessionService or SqliteSessionService instead",
+        )
         self._store = store
         self._session_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._session_lock_ref_count: dict[tuple[str, str, str], int] = {}

@@ -2,15 +2,19 @@
 
 import importlib
 from collections.abc import Mapping
-from typing import Any, NoReturn, NotRequired, Protocol, cast
+from typing import Any, Final, NoReturn, NotRequired, Protocol, cast
 
 from typing_extensions import TypedDict
 
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
+from sqlspec.utils.deprecation import DeprecatedKind, warn_deprecation
 from sqlspec.utils.module_loader import import_string
 
 __all__ = (
+    "ADK_DEPRECATION_INFO",
+    "ADK_DEPRECATION_VERSION",
+    "ADK_REMOVAL_VERSION",
     "_ADKArtifactStoreConfig",
     "_ADKMemoryStoreConfig",
     "_ADKSessionStoreConfig",
@@ -19,12 +23,20 @@ __all__ = (
     "_adk_memory_store_config",
     "_adk_session_store_config",
     "_ensure_adk_store_registration",
+    "_warn_adk_deprecated",
     "adk_memory_migration_enabled",
     "adk_sessions_migration_enabled",
     "resolve_adk_artifact_store_class",
     "resolve_adk_config",
     "resolve_adk_memory_store_class",
     "resolve_adk_store_class",
+)
+
+ADK_DEPRECATION_VERSION: Final[str] = "0.77.0"
+ADK_REMOVAL_VERSION: Final[str] = "0.78.0"
+ADK_DEPRECATION_INFO: Final[str] = (
+    "Use google-adk's built-in DatabaseSessionService, SqliteSessionService, "
+    "SqliteMemoryService, or FsspecArtifactService/GcsArtifactService/FileArtifactService instead"
 )
 
 
@@ -450,3 +462,14 @@ def _raise_unsupported_config(config_type: str) -> NoReturn:
 def _raise_store_import_failed(store_path: str, error: ImportError) -> NoReturn:
     msg = f"Failed to import ADK store class from {store_path}: {error}"
     raise SQLSpecError(msg) from error
+
+
+def _warn_adk_deprecated(deprecated_name: str, kind: DeprecatedKind, *, info: str | None = None) -> None:
+    """Emit the standard SQLSpec deprecation warning for an ADK surface."""
+    warn_deprecation(
+        version=ADK_DEPRECATION_VERSION,
+        deprecated_name=deprecated_name,
+        kind=kind,
+        removal_in=ADK_REMOVAL_VERSION,
+        info=info or ADK_DEPRECATION_INFO,
+    )

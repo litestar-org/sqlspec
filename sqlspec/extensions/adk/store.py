@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, TypeVar, cast
 
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.adk._config_utils import _adk_session_store_config, resolve_adk_config
+from sqlspec.extensions.adk._config_utils import _adk_session_store_config, _warn_adk_deprecated, resolve_adk_config
 from sqlspec.extensions.adk._table_utils import (
     ensure_table_name,
     owner_id_column_name,
@@ -73,6 +73,7 @@ class _ADKBaseStoreCommon(Generic[ConfigT]):
             config: SQLSpec database configuration.
             read_config: Optional compatible configuration for pure reads.
         """
+        _warn_adk_deprecated(type(self).__name__, "class")
         self._config = config
         self._read_config = read_config
         self._enable_replica_reads, self._default_replica_group = _resolve_adk_read_settings(config, read_config)

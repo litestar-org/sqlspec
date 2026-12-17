@@ -283,3 +283,27 @@ def test_invalid_target_resolution() -> None:
 
     with pytest.raises(TypeError, match="Cannot resolve ADK memory store"):
         prune_memory_sync("invalid_target_string")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("helper", "target_factory", "expected_name"),
+    [
+        pytest.param(prune_sessions, MockSessionStore, "prune_sessions", id="sessions"),
+        pytest.param(prune_events, MockSessionStore, "prune_events", id="events"),
+        pytest.param(prune_memory, MockMemoryStore, "prune_memory", id="memory"),
+        pytest.param(prune_user_state, MockSessionStore, "prune_user_state", id="user_state"),
+        pytest.param(prune_artifacts, MockArtifactService, "prune_artifacts", id="artifacts"),
+    ],
+)
+async def test_adk_maintenance_helpers_emit_deprecation_warning(
+    helper: Any, target_factory: Any, expected_name: str
+) -> None:
+    """Calling ADK maintenance pruning helpers emits a DeprecationWarning for 0.78.0 removal."""
+    with pytest.warns(DeprecationWarning, match=expected_name) as record:
+        await helper(target_factory())
+
+    assert any(
+        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.78.0" in str(item.message)
+        for item in record
+    )

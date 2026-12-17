@@ -872,3 +872,28 @@ def test_adk_memory_verify_accepts_none_extension_settings(tmp_path: Path, monke
 
     assert result.exit_code == 0, result.output
     assert "adk_none: memory table reachable" in _strip_ansi(result.output)
+
+
+def test_adk_cli_emits_deprecation_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """sqlspec adk commands emit a DeprecationWarning and console notice targeting 0.78.0."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "adk_dep_config.py").write_text(
+        "from sqlspec.adapters.sqlite import SqliteConfig\n"
+        "def get_configs():\n"
+        "    return [SqliteConfig(bind_key='plain', connection_config={'database': ':memory:'})]\n",
+        encoding="utf-8",
+    )
+
+    with pytest.warns(DeprecationWarning, match="sqlspec adk") as record:
+        result = CliRunner().invoke(
+            add_migration_commands(), ["--config", "adk_dep_config.get_configs", "adk", "memory", "verify"]
+        )
+
+    assert result.exit_code == 0, result.output
+    cleaned = _strip_ansi(result.output)
+    assert "deprecated in SQLSpec 0.77.0" in cleaned
+    assert "removed in 0.78.0" in cleaned
+    assert any(
+        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.78.0" in str(item.message)
+        for item in record
+    )

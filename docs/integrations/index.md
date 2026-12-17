@@ -36,7 +36,7 @@ SQLSpec ships first-party framework plugins and ecosystem extensions under `sqls
 <div class="sqlspec-logo-grid sqlspec-logo-grid--cols-2" aria-label="AI agents, events, and observability">
   <a class="sqlspec-logo-card" href="adk/">
     <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/google-adk.svg" alt="Google ADK" loading="lazy" /></span>
-    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Google ADK</span><span class="sqlspec-logo-card__meta">Sessions · Memory · Artifacts</span></span>
+    <span class="sqlspec-logo-card__body"><span class="sqlspec-logo-card__label">Google ADK (Deprecated)</span><span class="sqlspec-logo-card__meta">Removed in 0.78.0</span></span>
   </a>
   <a class="sqlspec-logo-card" href="events/">
     <span class="sqlspec-logo-card__icon"><img src="../assets/logos/frameworks/events.svg" alt="Events and Queues" loading="lazy" /></span>
@@ -57,7 +57,7 @@ SQLSpec ships first-party framework plugins and ecosystem extensions under `sqls
 | Integration | Module / Package | Install Extra | Request DI / Entrypoint | Commit Modes | Server-Side Stores / Backends | Filter Providers | CLI Integration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **[Litestar](litestar.md)** | `sqlspec.extensions.litestar` | `sqlspec[litestar]` | `Provide` (`db_session`, `db_connection`, `db_pool`), `provide_db_session*` | `autocommit` (default), `autocommit_include_redirect`, `manual` | `Store`, `SQLSpecChannelsBackend` | `FilterConfig` (`create_filter_dependencies`) | `litestar db ...`, `litestar sessions delete-expired` |
-| **[Google ADK](adk.md)** | `sqlspec.extensions.adk` | `sqlspec[adk]` | Runner / Agent services | Atomic store operations | `SQLSpecSessionService`, `SQLSpecMemoryService`, `SQLSpecArtifactService` | Vector, FTS, and Hybrid RRF memory search | `sqlspec adk memory ...` |
+| **[Google ADK](adk.md)** *(Deprecated)* | `sqlspec.extensions.adk` | `sqlspec[adk]` | Runner / Agent services (removed in `0.78.0`) | Atomic store operations | `SQLSpecSessionService`, `SQLSpecMemoryService`, `SQLSpecArtifactService` | Vector, FTS, and Hybrid RRF memory search | `sqlspec adk memory ...` |
 | **[Events & Queues](events.md)** | `sqlspec.extensions.events` | Built-in (`sqlspec`) | `SyncEventChannel` / `AsyncEventChannel` | Transactional publish / ack | `notify`, `notify_queue`, `poll_queue`, Oracle `aq` / `txeventq` | Channel + metadata envelope filtering | Schema provisioning via `MigrationCommands` |
 | **[FastAPI](fastapi.md)** | `sqlspec.extensions.fastapi` | `sqlspec[fastapi]` | `Depends(db_ext.provide_session())` | `autocommit` (default), `autocommit_include_redirect`, `manual` | — | `FilterConfig` (`db_ext.provide_filters(...)` / `provide_filters(...)`) | `sqlspec` CLI |
 | **[Starlette](starlette.md)** | `sqlspec.extensions.starlette` | `sqlspec[starlette]` | `db_plugin.get_session(request)` | `autocommit` (default), `autocommit_include_redirect`, `manual` | — | — | `sqlspec` CLI |
@@ -97,6 +97,6 @@ config = AsyncpgConfig(
 
 - **ASGI & WSGI Web Frameworks**: Use [Litestar](litestar.md), [FastAPI](fastapi.md), [Starlette](starlette.md), [Flask](flask.md), or [Sanic](sanic.md) when you want automatic pool lifecycle hooks (`lifespan` / `on_startup` / `teardown_appcontext`), per-request session cleanup, correlation ID middleware, and HTTP status-aware transaction commit modes.
 - **Multi-Entrypoint IoC Containers**: Use [Dishka](dishka.md) when HTTP handlers, background workers, and CLI commands share a single `Provider` graph with `Scope.APP` pools and `Scope.REQUEST` driver sessions.
-- **AI Agents & Long-Term Memory**: Use [Google ADK](adk.md) to persist agent conversation sessions, events, versioned artifacts, and full-text or vector/hybrid RRF memories across SQLite, PostgreSQL (`pgvector` / `pg_textsearch`), Oracle 26ai, Cloud Spanner, DuckDB, MySQL, SQL Server, and IBM Db2.
+- **AI Agents & Long-Term Memory (Deprecated in 0.77.0, removed in 0.78.0)**: [Google ADK](adk.md) is deprecated in favor of `google-adk`'s built-in session, memory, and artifact services.
 - **Transactional Pub/Sub & Competing Consumers**: Use [Events & Queues](events.md) for PostgreSQL `LISTEN`/`NOTIFY`, durable `notify_queue` wakeups, Oracle Advanced Queuing (`aq` / `txeventq`), or portable table-backed queues (`poll_queue`).
 - **Observability & Metrics**: Use OpenTelemetry (`sqlspec.extensions.otel.enable_tracing`) and Prometheus (`sqlspec.extensions.prometheus.enable_metrics`) for distributed tracing spans and query duration histograms; see [Observability & Telemetry](../learn/observability.md) and the [Extensions Reference](../reference/extensions/index.md).

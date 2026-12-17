@@ -1,5 +1,10 @@
 """Google ADK session, memory, and artifact backend extension for SQLSpec.
 
+Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+``google-adk``'s built-in ``DatabaseSessionService``, ``SqliteSessionService``,
+``SqliteMemoryService``, and ``FsspecArtifactService`` / ``GcsArtifactService``
+/ ``FileArtifactService`` instead.
+
 Provides session, event, memory, and artifact storage for Google Agent Development Kit
 using SQLSpec database adapters.
 
@@ -31,6 +36,8 @@ Public API exports:
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
+
+from sqlspec.extensions.adk._config_utils import _warn_adk_deprecated
 
 if TYPE_CHECKING:
     from sqlspec.config import ADKConfig
@@ -151,6 +158,7 @@ def __getattr__(name: str) -> Any:
     if name not in _EXPORTS:
         msg = f"module {__name__!r} has no attribute {name!r}"
         raise AttributeError(msg)
+    _warn_adk_deprecated(f"sqlspec.extensions.adk.{name}", "import")
     module_path, attr_name = _EXPORTS[name]
     module = import_module(module_path)
     value = getattr(module, attr_name)
