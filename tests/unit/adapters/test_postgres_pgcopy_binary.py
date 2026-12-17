@@ -30,13 +30,14 @@ from sqlspec.driver._wire import (
     VarlenWireColumn,
     encode_binary_rows,
 )
-from sqlspec.utils.arrow_helpers import (
+from sqlspec.driver._wire_arrow import (
     PG_BINARY_COPY_HEADER,
     PG_BINARY_COPY_TRAILER,
     _encode_pg_binary_fast_path_2,
     encode_arrow_batch_pg_binary,
     iter_pgcopy_binary_chunks,
 )
+from tests.conftest import is_compiled
 
 _CAPS: dict[str, Any] = {
     "arrow_export_enabled": True,
@@ -640,18 +641,20 @@ def test_pgcopy_binary_librt_and_bytearray_paths_are_byte_identical(
     assert public_bytes == expected
     assert _decode_pgcopy_rows(librt_bytes) == _decode_pgcopy_rows(bytearray_bytes)
 
-    monkeypatch.setattr(_wire, "BytesWriter", None)
-    fallback_when_unavailable = encode_arrow_batch_pg_binary(
-        batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
-    )
-    assert fallback_when_unavailable == expected
+    if not is_compiled():
+        monkeypatch.setattr(_wire, "_HAS_LIBRT_STRINGS", False)
+        assert not BinaryRowWriter().uses_librt
+        fallback_when_unavailable = encode_arrow_batch_pg_binary(
+            batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
+        )
+        assert fallback_when_unavailable == expected
 
 
 @pytest.mark.parametrize("use_librt", [True, False])
 def test_pgcopy_binary_writer_handles_buffer_views_append_byte_and_columns(use_librt: bool) -> None:
     """BinaryRowWriter handles buffer views, single bytes, and optional prefix bytes across backends."""
     writer = BinaryRowWriter(_use_librt=use_librt)
-    assert writer.uses_librt is (use_librt and _wire.BytesWriter is not None)
+    assert writer.uses_librt is (use_librt and _wire._HAS_LIBRT_STRINGS)
 
     writer.write_row_header(4)
     writer.write_null()

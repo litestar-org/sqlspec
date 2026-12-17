@@ -9,6 +9,7 @@ from sqlglot import exp
 
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.exceptions import (
     CheckViolationError,
     DatabaseConnectionError,
@@ -30,7 +31,6 @@ from sqlspec.exceptions import (
 from sqlspec.typing import ArrowException
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.serializers._json import from_json, to_json
-from sqlspec.utils.type_converters import build_uuid_coercions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping

@@ -17,7 +17,7 @@ from typing import Any, Final
 
 from sqlglot import exp
 
-from sqlspec.core._operators import _outer_order
+from sqlspec.core._sqlglot_transforms import _outer_order
 from sqlspec.exceptions import SQLSpecError
 
 __all__ = (

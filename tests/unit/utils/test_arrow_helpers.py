@@ -10,9 +10,10 @@ from typing import Any, Literal
 import pytest
 
 from sqlspec.core import SQL, create_arrow_result
+from sqlspec.driver import _wire_arrow
+from sqlspec.driver._wire_arrow import encode_arrow_batch_pg_binary
 from sqlspec.exceptions import MissingDependencyError, SQLBuilderError
 from sqlspec.typing import PYARROW_INSTALLED
-from sqlspec.utils import arrow_helpers
 from sqlspec.utils.arrow_helpers import (
     arrow_batches_from_async_rows,
     arrow_batches_from_rows,
@@ -22,7 +23,6 @@ from sqlspec.utils.arrow_helpers import (
     coerce_arrow_table,
     convert_dict_to_arrow,
     convert_dict_to_arrow_with_schema,
-    encode_arrow_batch_pg_binary,
     sql_type_for_category,
     sql_type_from_arrow_type,
 )
@@ -1082,8 +1082,6 @@ def test_pgcopy_binary_serializer_override_is_not_pinned_by_stale_cache(
     """Monkeypatching sqlspec.utils.serializers._json.to_json takes effect immediately without _get_to_json cache."""
     import pyarrow as pa
 
-    assert not hasattr(arrow_helpers, "_get_to_json")
-
     struct_type = pa.struct([("k", pa.string()), ("n", pa.int64())])
     batch = pa.RecordBatch.from_arrays(
         [pa.array([{"k": "a", "n": 1}, {"k": "b", "n": 2}], type=struct_type)], names=["meta"]
@@ -1140,13 +1138,13 @@ def test_pgcopy_binary_hoists_to_json_lookup_outside_row_loop(monkeypatch: pytes
     )
 
     import_calls: list[str] = []
-    real_import_module = arrow_helpers.importlib.import_module
+    real_import_module = _wire_arrow.importlib.import_module
 
     def spying_import_module(name: str, package: str | None = None) -> Any:
         import_calls.append(name)
         return real_import_module(name, package=package)
 
-    monkeypatch.setattr(arrow_helpers.importlib, "import_module", spying_import_module)
+    monkeypatch.setattr(_wire_arrow.importlib, "import_module", spying_import_module)
 
     payload = encode_arrow_batch_pg_binary(
         batch, jsonb_columns=frozenset({"meta_jsonb"}), include_header=False, include_trailer=False

@@ -145,6 +145,7 @@ def test_mypyc_mypy_args_and_options() -> None:
         ("sqlspec/utils/schema/_pydantic.py", "compiled"),
         ("sqlspec/utils/schema/__init__.py", "interpreted"),
         ("sqlspec/driver/_wire.py", "compiled"),
+        ("sqlspec/driver/_wire_arrow.py", "interpreted"),
         ("sqlspec/extensions/_web_common.py", "compiled"),
         ("sqlspec/extensions/_filter_providers.py", "compiled"),
         ("sqlspec/core/config_runtime.py", "compiled"),

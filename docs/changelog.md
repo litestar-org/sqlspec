@@ -7,6 +7,21 @@ important operational fixes.
 
 ## Recent Updates
 
+### Unreleased
+
+**Breaking changes:**
+
+* Relocated and consolidated internal and utility modules without compatibility re-exports. Update imports when upgrading from v0.76.2:
+
+    | Removed or relocated | Use instead |
+    | --- | --- |
+    | `sqlspec.core.CorrelationExtractor`, `sqlspec.core.correlation` | `sqlspec.utils.correlation.CorrelationExtractor` |
+    | `sqlspec.utils.type_converters` | `sqlspec.core.type_converter` |
+    | `sqlspec.core.parameters._types.hash_callable` | `sqlspec.core.type_converter.hash_callable` |
+    | `sqlspec.utils.arrow_helpers.encode_arrow_batch_pg_binary`, `iter_pgcopy_binary_chunks`, `iter_pgcopy_binary_chunks_async` | `sqlspec.driver` (or `sqlspec.driver._wire_arrow`) |
+    | `sqlspec.utils.arrow_helpers.PG_BINARY_COPY_HEADER`, `PG_BINARY_COPY_TRAILER` | `sqlspec.driver._wire_arrow` |
+    | `sqlspec.utils.arrow_helpers.oracle_df_to_arrow_table`, `coerce_oracle_df_to_arrow_table`, `coerce_oracle_df_to_arrow_batches`, `oracle_df_batches_to_arrow_reader` | `sqlspec.adapters.oracledb` (or `sqlspec.adapters.oracledb.core`) |
+
 ### v0.76.2 - Cache holder weak references, adapter config reuse, and channels subscribe readiness
 
 **Fixed:**

@@ -15,6 +15,8 @@ from sqlspec.driver import (
     SyncCachedStatementExecutor,
     SyncExceptionHandler,
     convert_to_dialect,
+    encode_arrow_batch_pg_binary,
+    iter_pgcopy_binary_chunks,
     rows_to_dicts,
     validate_savepoint_name,
 )
@@ -100,6 +102,18 @@ Shared driver execution results, exception handler protocols and base classes, m
 ::: sqlspec.driver._stream.rows_to_dicts
     options:
       heading_level: 4
+
+::: sqlspec.driver._wire_arrow.encode_arrow_batch_pg_binary
+    options:
+      heading_level: 4
+      separate_signature: false
+      show_docstring_parameters: false
+
+::: sqlspec.driver._wire_arrow.iter_pgcopy_binary_chunks
+    options:
+      heading_level: 4
+      separate_signature: false
+      show_docstring_parameters: false
 
 ::: sqlspec.driver._common.validate_savepoint_name
     options:

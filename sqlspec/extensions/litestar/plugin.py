@@ -29,7 +29,7 @@ from sqlspec.config import (
     SyncConfigT,
     SyncDatabaseConfig,
 )
-from sqlspec.core import CorrelationExtractor, OffsetPagination
+from sqlspec.core import OffsetPagination
 from sqlspec.core._cursor import resolve_plugin_cursor_settings
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
@@ -79,7 +79,7 @@ from sqlspec.extensions.litestar.tenant import (
 )
 from sqlspec.typing import NUMPY_INSTALLED, ConnectionT, PoolT, SchemaT, import_optional_attr
 from sqlspec.utils.config_tools import resolve_extension_commit_mode
-from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.routing import (

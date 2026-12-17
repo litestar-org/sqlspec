@@ -39,6 +39,7 @@ from sqlspec.driver._common import (
 )
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream
+from sqlspec.driver._wire_arrow import iter_pgcopy_binary_chunks_async
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError, with_cause
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import exit_async_context
@@ -514,7 +515,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
             use_binary = bool(self.driver_features.get("enable_pgcopy_binary", False))
             try:
                 if use_binary:
-                    async_chunks = self._iter_pgcopy_binary_chunks_async(all_batches, columns=columns, metrics=metrics)
+                    async_chunks = iter_pgcopy_binary_chunks_async(all_batches, columns=columns, metrics=metrics)
                     await self.connection.copy_to_table(
                         table_name, source=async_chunks, columns=columns, schema_name=schema_name, format="binary"
                     )

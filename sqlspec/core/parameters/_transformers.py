@@ -20,8 +20,8 @@ from sqlspec.core.parameters._types import (
     ParameterMapping,
     ParameterPayload,
     ParameterProfile,
-    hash_callable,
 )
+from sqlspec.core.type_converter import hash_callable
 from sqlspec.utils.type_guards import get_value_attribute
 
 __all__ = (

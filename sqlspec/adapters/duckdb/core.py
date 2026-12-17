@@ -43,6 +43,7 @@ from sqlspec.core.parameters._registry import build_statement_config_from_profil
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
 from sqlspec.core.statement import StatementConfig
+from sqlspec.core.type_converter import build_decimal_converter, build_uuid_coercions, time_iso_convert
 from sqlspec.exceptions import (
     CheckViolationError,
     DatabaseConnectionError,
@@ -69,7 +70,6 @@ from sqlspec.typing import PYARROW_INSTALLED
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
-from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions, time_iso_convert
 from sqlspec.utils.type_guards import has_rowcount
 from sqlspec.utils.uuids import uuid_from_string
 

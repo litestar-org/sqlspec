@@ -10,6 +10,7 @@ from sqlspec.adapters.aiomysql._typing import AiomysqlPymysqlError, AiomysqlSSCu
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.driver._stream import rows_to_dicts
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -34,7 +35,6 @@ from sqlspec.utils.config_tools import parse_mysql_dsn
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_backtick_identifier, split_qualified_identifier
-from sqlspec.utils.type_converters import build_uuid_coercions
 from sqlspec.utils.type_guards import has_lastrowid, has_rowcount, has_sqlstate, has_type_code, resolve_row_format
 
 if TYPE_CHECKING:

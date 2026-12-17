@@ -7,14 +7,15 @@ import oracledb
 import pyarrow as pa
 import pytest
 
-from sqlspec.adapters.oracledb.core import build_arrow_fetch_kwargs
-from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
-from sqlspec.exceptions import SQLParsingError
-from sqlspec.utils.arrow_helpers import (
+from sqlspec.adapters.oracledb.core import (
+    build_arrow_fetch_kwargs,
     coerce_oracle_df_to_arrow_batches,
     coerce_oracle_df_to_arrow_table,
+    oracle_df_batches_to_arrow_reader,
     oracle_df_to_arrow_table,
 )
+from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
+from sqlspec.exceptions import SQLParsingError
 
 if TYPE_CHECKING:
     from sqlspec.adapters.oracledb._typing import OracleAsyncConnection, OracleSyncConnection
@@ -263,6 +264,29 @@ def test_oracle_df_to_arrow_table_lazy_pyarrow_resolution() -> None:
     stream_df = _StreamOnlyOracleDataFrame(raw_table)
     table = oracle_df_to_arrow_table(stream_df, pa_module=None)
     assert table.num_rows == 2
+
+
+@pytest.mark.parametrize(
+    ("raw_batches", "explicit_schema", "expected_rows", "expected_cols"),
+    [
+        ([], None, 0, []),
+        ([], pa.schema([("ID", pa.int64())]), 0, ["ID"]),
+        ([pa.table({"ID": [1, 2]}), pa.table({"ID": [3]})], None, 3, ["ID"]),
+        ([pa.table({"ID": [1]})], pa.schema([("ID", pa.int32())]), 1, ["ID"]),
+    ],
+)
+def test_oracle_df_batches_to_arrow_reader(
+    raw_batches: list[pa.Table], explicit_schema: pa.Schema | None, expected_rows: int, expected_cols: list[str]
+) -> None:
+    """oracle_df_batches_to_arrow_reader handles empty and non-empty stream batches with optional schema."""
+    reader = oracle_df_batches_to_arrow_reader(
+        [_StreamOnlyOracleDataFrame(table) for table in raw_batches], schema=explicit_schema
+    )
+    result = reader.read_all()
+    assert result.num_rows == expected_rows
+    assert result.column_names == expected_cols
+    if explicit_schema is not None:
+        assert result.schema == explicit_schema
 
 
 def test_select_to_arrow_maps_native_database_error() -> None:

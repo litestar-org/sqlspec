@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Any, Final
 from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.pg8000._typing import Pg8000Cursor
+from sqlspec.core.tenant._postgres import PostgresTenantSettings
 from sqlspec.core.tenant.base import TenantLeaseState, require_session_pooler, with_cause
 from sqlspec.driver._tenant import SyncTenantLease
 from sqlspec.exceptions import TenantCleanupError, TenantContextError
-from sqlspec.utils.tenant._postgres import PostgresTenantSettings
 
 if TYPE_CHECKING:
     from sqlspec.adapters.pg8000._typing import Pg8000Connection

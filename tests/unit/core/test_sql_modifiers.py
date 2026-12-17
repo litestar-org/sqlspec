@@ -527,7 +527,7 @@ from sqlglot.generator import Generator
 query = exp.select('id').from_('a').union(exp.select('id').from_('b'), distinct=False).limit(10).offset(20)
 generic_before = query.sql()
 assert 'sqlglot.dialects.tsql' not in sys.modules
-import sqlspec.core._operators
+import sqlspec.core._sqlglot_transforms
 assert 'sqlglot.dialects.tsql' not in sys.modules
 assert query.sql() == generic_before
 assert 'ORDER BY (SELECT NULL) OFFSET 20 ROWS FETCH FIRST 10 ROWS ONLY' in query.sql(dialect='tsql')
@@ -544,7 +544,7 @@ def test_set_operation_transform_invalidates_loaded_tsql_dispatch() -> None:
 from sqlglot import exp
 query = exp.select('id').from_('a').union(exp.select('id').from_('b'), distinct=False).limit(10).offset(20)
 query.sql(dialect='tsql')
-import sqlspec.core._operators
+import sqlspec.core._sqlglot_transforms
 assert 'ORDER BY (SELECT NULL) OFFSET 20 ROWS FETCH FIRST 10 ROWS ONLY' in query.sql(dialect='tsql')
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)

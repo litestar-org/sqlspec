@@ -10,7 +10,6 @@ from anyio import CancelScope
 from starlette.datastructures import MutableHeaders
 from starlette.requests import HTTPConnection, Request
 
-from sqlspec.core import CorrelationExtractor
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
@@ -25,7 +24,7 @@ from sqlspec.extensions.starlette._utils import (
     pop_state_value,
     set_state_value,
 )
-from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.routing import (
     RoutingContext,
     RoutingContextPayload,

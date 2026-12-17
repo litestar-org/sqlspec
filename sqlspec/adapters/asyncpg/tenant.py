@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.asyncpg._typing import AsyncpgInterfaceError
+from sqlspec.core.tenant._postgres import PostgresTenantSettings
 from sqlspec.core.tenant.base import (
     TenantLeaseState,
     require_session_pooler,
@@ -20,7 +21,6 @@ from sqlspec.driver._tenant import (
     await_owned_release,
 )
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
-from sqlspec.utils.tenant._postgres import PostgresTenantSettings
 
 if TYPE_CHECKING:
     from sqlspec.adapters.asyncpg._typing import AsyncpgConnection

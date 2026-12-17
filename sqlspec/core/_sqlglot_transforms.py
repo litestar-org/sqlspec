@@ -1,18 +1,17 @@
-"""Preserve explicit JSONB operator spelling through SQLGlot round trips."""
+"""Register SQLGlot generator transforms for JSONB top-key spelling and T-SQL set-operation pagination."""
 
-from typing import Any
+from typing import Any, Final
 
 from sqlglot import exp
 from sqlglot.generator import Generator
 
 __all__ = ()
 
+_SET_OPERATION_TYPES: Final = (exp.Union, exp.Intersect, exp.Except)
+
 
 def _jsonb_top_key(generator: Generator, expression: exp.Binary) -> str:
     return generator.binary(expression, "??")
-
-
-_SET_OPERATION_TYPES = (exp.Union, exp.Intersect, exp.Except)
 
 
 def _trailing_branch_order(expression: exp.SetOperation) -> exp.Expr | None:

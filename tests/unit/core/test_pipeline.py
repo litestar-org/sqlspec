@@ -18,12 +18,12 @@ from sqlspec.core.parameters import ParameterConverter, ParameterStyle, Paramete
 from sqlspec.core.parameters._transformers import build_literal_inlining_transform, build_null_pruning_transform
 from sqlspec.core.parameters._types import _TupleAdapter
 from sqlspec.core.statement import StatementConfig
-from sqlspec.exceptions import MissingDependencyError
-from sqlspec.utils.type_converters import (
+from sqlspec.core.type_converter import (
     build_json_list_converter,
     build_json_tuple_converter,
     build_nested_decimal_normalizer,
 )
+from sqlspec.exceptions import MissingDependencyError
 from tests.conftest import requires_interpreted, requires_patchable_internals
 
 

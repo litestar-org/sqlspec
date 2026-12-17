@@ -55,6 +55,7 @@ from sqlspec.driver._common import StackExecutionObserver, cache_hit_hooks_uncha
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
+from sqlspec.driver._wire_arrow import iter_pgcopy_binary_chunks
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError, with_cause
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import exit_async_context
@@ -666,7 +667,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
     ) -> None:
         with self.with_cursor(self.connection) as cursor, cursor.copy(copy_sql) as copy_ctx:
             if use_binary:
-                for chunk in self._iter_pgcopy_binary_chunks(batches, columns=columns, metrics=metrics):
+                for chunk in iter_pgcopy_binary_chunks(batches, columns=columns, metrics=metrics):
                     copy_ctx.write(chunk)
             else:
                 for batch in batches:
@@ -1327,7 +1328,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             copy_error: BaseException | None = None
             try:
                 if use_binary:
-                    for chunk in self._iter_pgcopy_binary_chunks(batches, columns=columns, metrics=metrics):
+                    for chunk in iter_pgcopy_binary_chunks(batches, columns=columns, metrics=metrics):
                         await copy_ctx.write(chunk)
                 else:
                     for batch in batches:

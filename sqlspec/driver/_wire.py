@@ -6,21 +6,21 @@ with a byte-identical ``bytearray`` fallback when ``librt`` is unavailable.
 
 import struct
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Final, final
+from typing import TYPE_CHECKING, Any, Final, NoReturn, final
 
 from mypy_extensions import i16, i32, mypyc_attr
 
 from sqlspec.utils.serializers import _json as _serializers_json
 
 if TYPE_CHECKING:
-    from librt.strings import BytesWriter as _LibrtBytesWriter
+    from librt.strings import BytesWriter, write_i16_be, write_i32_be
 
 try:
     from librt.strings import BytesWriter, write_i16_be, write_i32_be
+
+    _HAS_LIBRT_STRINGS = True
 except ImportError:
-    BytesWriter = None  # type: ignore[assignment,misc]
-    write_i16_be = None  # type: ignore[assignment]
-    write_i32_be = None  # type: ignore[assignment]
+    _HAS_LIBRT_STRINGS = False
 
 __all__ = (
     "BINARY_NULL_MARKER",
@@ -109,8 +109,8 @@ class BinaryRowWriter:
     __slots__ = ("_buffer", "_writer")
 
     def __init__(self, *, _use_librt: bool = True) -> None:
-        if _use_librt and BytesWriter is not None and write_i16_be is not None and write_i32_be is not None:
-            self._writer: _LibrtBytesWriter | None = BytesWriter()
+        if _use_librt and _HAS_LIBRT_STRINGS:
+            self._writer: BytesWriter | None = BytesWriter()
             self._buffer: bytearray | None = None
         else:
             self._writer = None
@@ -144,9 +144,6 @@ class BinaryRowWriter:
             raise ValueError(msg)
         writer = self._writer
         if writer is not None:
-            if write_i16_be is None:
-                msg = "librt.strings.write_i16_be is unavailable"
-                raise RuntimeError(msg)
             write_i16_be(writer, i16(num_columns))
         elif self._buffer is not None:
             self._buffer.extend(_PACK_I16_BE(num_columns))
@@ -155,9 +152,6 @@ class BinaryRowWriter:
         """Write the 4-byte big-endian ``NULL`` marker (``-1`` as ``>i``)."""
         writer = self._writer
         if writer is not None:
-            if write_i32_be is None:
-                msg = "librt.strings.write_i32_be is unavailable"
-                raise RuntimeError(msg)
             write_i32_be(writer, i32(-1))
         elif self._buffer is not None:
             self._buffer.extend(BINARY_NULL_MARKER)
@@ -171,12 +165,10 @@ class BinaryRowWriter:
         _validate_prefix_byte(prefix_byte)
         has_prefix = prefix_byte >= 0
         raw_len = len(payload) + (1 if has_prefix else 0)
-        _validate_i32_length(raw_len)
+        if raw_len > _I32_MAX:
+            _raise_i32_length_error(raw_len)
         writer = self._writer
         if writer is not None:
-            if write_i32_be is None:
-                msg = "librt.strings.write_i32_be is unavailable"
-                raise RuntimeError(msg)
             raw = _to_librt_buffer(payload)
             write_i32_be(writer, i32(raw_len))
             if has_prefix:
@@ -230,10 +222,9 @@ def _validate_prefix_byte(prefix_byte: int) -> None:
         raise ValueError(msg)
 
 
-def _validate_i32_length(length: int) -> None:
-    if not 0 <= length <= _I32_MAX:
-        msg = f"Field length out of range for signed 32-bit header: {length}"
-        raise ValueError(msg)
+def _raise_i32_length_error(length: int) -> NoReturn:
+    msg = f"Field length out of range for signed 32-bit header: {length}"
+    raise ValueError(msg)
 
 
 def _to_librt_buffer(data: "bytes | bytearray | memoryview") -> "bytes | bytearray":
@@ -261,10 +252,7 @@ def _encode_fallback_value(val: Any, json_encoder: "Callable[[Any], bytes]") -> 
     return str(val).encode("utf-8")
 
 
-def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list[WireColumn]") -> None:
-    if write_i16_be is None or write_i32_be is None:
-        msg = "librt.strings integer writers are unavailable"
-        raise RuntimeError(msg)
+def _write_rows_librt(writer: "BytesWriter", num_rows: int, columns: "list[WireColumn]") -> None:
     col_count = i16(len(columns))
     for row_idx in range(num_rows):
         write_i16_be(writer, col_count)
@@ -285,8 +273,9 @@ def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list
                     header_stride = col.header_stride
                     hdr_start = row_idx * header_stride
                     writer.write(col.headers[hdr_start : hdr_start + header_stride])
-                    if col.prefix_byte >= 0:
-                        writer.append(col.prefix_byte)
+                    prefix_byte = col.prefix_byte
+                    if prefix_byte >= 0:
+                        writer.append(prefix_byte)
                     start = col.offsets[row_idx]
                     end = col.offsets[row_idx + 1]
                     if end > start:
@@ -297,12 +286,14 @@ def _write_rows_librt(writer: "_LibrtBytesWriter", num_rows: int, columns: "list
                     write_i32_be(writer, i32(-1))
                 else:
                     raw = _encode_fallback_value(val, col.json_encoder)
-                    has_prefix = col.prefix_byte >= 0
+                    prefix_byte = col.prefix_byte
+                    has_prefix = prefix_byte >= 0
                     field_len = len(raw) + (1 if has_prefix else 0)
-                    _validate_i32_length(field_len)
+                    if field_len > _I32_MAX:
+                        _raise_i32_length_error(field_len)
                     write_i32_be(writer, i32(field_len))
                     if has_prefix:
-                        writer.append(col.prefix_byte)
+                        writer.append(prefix_byte)
                     if raw:
                         writer.write(raw)
 
@@ -328,8 +319,9 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireC
                     header_stride = col.header_stride
                     hdr_start = row_idx * header_stride
                     buffer.extend(col.headers[hdr_start : hdr_start + header_stride])
-                    if col.prefix_byte >= 0:
-                        buffer.append(col.prefix_byte)
+                    prefix_byte = col.prefix_byte
+                    if prefix_byte >= 0:
+                        buffer.append(prefix_byte)
                     start = col.offsets[row_idx]
                     end = col.offsets[row_idx + 1]
                     if end > start:
@@ -340,11 +332,13 @@ def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireC
                     buffer.extend(BINARY_NULL_MARKER)
                 else:
                     raw = _encode_fallback_value(val, col.json_encoder)
-                    has_prefix = col.prefix_byte >= 0
+                    prefix_byte = col.prefix_byte
+                    has_prefix = prefix_byte >= 0
                     field_len = len(raw) + (1 if has_prefix else 0)
-                    _validate_i32_length(field_len)
+                    if field_len > _I32_MAX:
+                        _raise_i32_length_error(field_len)
                     buffer.extend(_PACK_I32_BE(field_len))
                     if has_prefix:
-                        buffer.append(col.prefix_byte)
+                        buffer.append(prefix_byte)
                     if raw:
                         buffer.extend(raw)

@@ -171,8 +171,8 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("tenant_context", "sqlspec.utils.tenant._context", "TenantContext", True),
     SmokeImport("tenant_cursor", "sqlspec.utils.tenant._cursor", "resolve_cursor_tenant_identity", True),
     SmokeImport("core_cursor", "sqlspec.core._cursor", "resolve_plugin_cursor_settings", True),
-    SmokeImport("tenant_mssql_batches", "sqlspec.utils.tenant._mssql", "MssqlTenantSettings", True),
-    SmokeImport("tenant_postgres_settings", "sqlspec.utils.tenant._postgres", "PostgresTenantSettings", True),
+    SmokeImport("tenant_mssql_batches", "sqlspec.core.tenant._mssql", "MssqlTenantSettings", True),
+    SmokeImport("tenant_postgres_settings", "sqlspec.core.tenant._postgres", "PostgresTenantSettings", True),
     *(
         SmokeImport(f"{adapter}_tenant", f"sqlspec.adapters.{adapter}.tenant", None, True, dependency)
         for adapter, dependency in (
@@ -2586,6 +2586,22 @@ def _check_oracle_26ai_boundary(*, require_compiled: bool = False) -> dict[str, 
         assert options == core.OracleAcquireOptions(sharding_key=["tenant"], purity="SELF")
         assert core.synthesize_session_state_tag(core.OracleSessionContextConfig(time_zone="UTC")) == "TIME_ZONE=UTC"
         assert common.get_w3c_trace_context() == (None, "")
+        if importlib.util.find_spec("pyarrow") is not None:
+            pa = importlib.import_module("pyarrow")
+
+            class _SmokeArrowStream:
+                def __init__(self, table: Any) -> None:
+                    self._table = table
+
+                def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+                    return self._table.__arrow_c_stream__(requested_schema=requested_schema)
+
+            sample_table = pa.table({"id": [1, 2]})
+            assert core.oracle_df_to_arrow_table(_SmokeArrowStream(sample_table)).to_pydict() == {"id": [1, 2]}
+            assert core.oracle_df_to_arrow_table({"id": [3]}, pa_module=pa).to_pydict() == {"id": [3]}
+            assert len(core.coerce_oracle_df_to_arrow_batches(_SmokeArrowStream(sample_table))) == 1
+            reader = core.oracle_df_batches_to_arrow_reader([_SmokeArrowStream(sample_table), {"id": [3]}])
+            assert reader.read_all().to_pydict() == {"id": [1, 2, 3]}
         if importlib.util.find_spec("opentelemetry") is not None:
             from opentelemetry import trace
             from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags

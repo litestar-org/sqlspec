@@ -734,10 +734,6 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Pydantic model schema coercion and conversion helpers compiled on the schema transformation path.",
     },
-    "sqlspec/utils/type_converters.py": {
-        "classification": "compile_now",
-        "reason": "Compiled adapter coercion helpers are on the hot path.",
-    },
     "sqlspec/extensions/litestar/_tenant_resolution.py": {
         "classification": "compile_now",
         "reason": "Per-request tenant resolution is pure scope and mapping traversal with no Litestar runtime imports.",
@@ -746,11 +742,11 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Tenant payload validation, context scopes, and ASGI binding run on every tenant acquisition.",
     },
-    "sqlspec/utils/tenant/_mssql.py": {
+    "sqlspec/core/tenant/_mssql.py": {
         "classification": "compile_now",
         "reason": "Typed SQL Server batch generation and result validation are shared by both tenant strategies.",
     },
-    "sqlspec/utils/tenant/_postgres.py": {
+    "sqlspec/core/tenant/_postgres.py": {
         "classification": "compile_now",
         "reason": "Shared PostgreSQL-family batch construction and validation with interpreted subclass support.",
     },
@@ -770,6 +766,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Backend defers obstore imports until construction and is admitted through installed-wheel import smoke.",
     },
+    "sqlspec/driver/_wire_arrow.py": {
+        "classification": "hard_block",
+        "reason": "Direct PyArrow and NumPy framing boundary for PostgreSQL COPY BINARY.",
+    },
     "sqlspec/utils/arrow_helpers.py": {
         "classification": "hard_block",
         "reason": "Direct PyArrow boundary with historical mypyc segfault risk.",
@@ -783,6 +783,7 @@ PRESERVED_EXCLUSIONS: frozenset[str] = frozenset({
     "sqlspec/dialects/spanner/_expressions.py",
     "sqlspec/dialects/spanner/_spangres.py",
     "sqlspec/dialects/spanner/_spanner.py",
+    "sqlspec/driver/_wire_arrow.py",
     "sqlspec/utils/arrow_helpers.py",
     "sqlspec/storage/_arrow_payload.py",
     "sqlspec/adapters/**/data_dictionary.py",

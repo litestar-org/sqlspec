@@ -31,7 +31,6 @@ import sqlspec.core._pipeline as pipeline_module
 from sqlspec.core import (
     SQL,
     CompiledSQL,
-    CorrelationExtractor,
     OperationProfile,
     OperationType,
     ParameterProfile,
@@ -64,6 +63,7 @@ from sqlspec.core.stack import StackOperation, StatementStack
 from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, TableMetadata, VersionInfo
 from sqlspec.exceptions import SQLParsingError, SQLSpecError
 from sqlspec.typing import Empty
+from sqlspec.utils.correlation import CorrelationExtractor
 from tests.conftest import is_compiled, requires_interpreted, requires_patchable_internals
 
 DEFAULT_PARAMETER_CONFIG = ParameterStyleConfig(

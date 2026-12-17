@@ -69,13 +69,13 @@ class SQLSpec:
         self, *, loader: "SQLFileLoader | None" = None, observability_config: "ObservabilityConfig | None" = None
     ) -> None:
         self._configs: dict[int, DatabaseConfigProtocol[Any, Any, Any]] = {}
+        self._observability_config = observability_config
+        self._loader_runtime: ObservabilityRuntime | None = None
+        self._loader = loader
         SQLSpec._live_instances.add(self)
         if not SQLSpec._atexit_registered:
             atexit.register(SQLSpec._cleanup_all_sync_pools)
             SQLSpec._atexit_registered = True
-        self._observability_config = observability_config
-        self._loader_runtime: ObservabilityRuntime | None = None
-        self._loader = loader
         if self._loader is not None:
             self._loader.set_observability_runtime(self._ensure_loader_runtime())
 

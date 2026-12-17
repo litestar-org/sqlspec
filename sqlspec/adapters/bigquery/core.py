@@ -25,6 +25,7 @@ from sqlspec.core.parameters._registry import build_statement_config_from_profil
 from sqlspec.core.parameters._transformers import build_null_pruning_transform
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterProfile, ParameterStyle, TypedParameter
 from sqlspec.core.statement import StatementConfig
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.exceptions import (
     DataError,
     ImproperConfigurationError,
@@ -44,7 +45,6 @@ from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
 from sqlspec.typing import PYARROW_INSTALLED
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, normalize_json_builtins, to_json
-from sqlspec.utils.type_converters import build_uuid_coercions
 from sqlspec.utils.type_guards import has_errors
 
 if TYPE_CHECKING:
