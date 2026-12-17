@@ -7,7 +7,7 @@ API reference for SQLSpec's framework plugins, Google ADK stores, real-time even
 | Public Import Path | Reference Page | Summary |
 | --- | --- | --- |
 | `sqlspec.extensions.litestar` | [Litestar Extension](litestar.md) | `SQLSpecPlugin`, `CommitMode`, `CorrelationMiddleware`, `BaseSQLSpecStore`, and `SQLSpecChannelsBackend`. |
-| `sqlspec.extensions.adk` | [Google ADK Extension](adk.md) | `SQLSpecSessionService`, `SQLSpecMemoryService`, `SQLSpecArtifactService`, base stores, and maintenance helpers. |
+| `sqlspec.extensions.adk` | [Google ADK Extension](adk.md) *(Deprecated)* | `SQLSpecSessionService`, `SQLSpecMemoryService`, `SQLSpecArtifactService`, base stores, and maintenance helpers (deprecated in `0.77.0`, removed in `0.78.0`). |
 | `sqlspec.extensions.events` | [Events & Channels Extension](events.md) | `SyncEventChannel`, `AsyncEventChannel`, `EventMessage`, `SyncTableEventQueue`, `AsyncTableEventQueue`, and `BaseEventQueueStore`. |
 | `sqlspec.extensions.fastapi` | [FastAPI Extension](fastapi.md) | `SQLSpecPlugin`, `provide_filters`, `FilterConfig`, and `DependencyDefaults`. |
 | `sqlspec.extensions.starlette` | [Starlette Extension](starlette.md) | `SQLSpecPlugin`, `SQLSpecTransactionMiddleware`, and request session helpers. |

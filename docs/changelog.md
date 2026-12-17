@@ -9,6 +9,10 @@ important operational fixes.
 
 ### Unreleased
 
+**Deprecated:**
+
+* Deprecated the Google ADK extension (`sqlspec.extensions.adk`, `sqlspec[adk]`, `ADKConfig`, `extension_config["adk"]`, adapter `*ADKStore`/`*ADKMemoryStore`/`*ADKArtifactStore` classes, `sqlspec.extensions.adk.maintenance` pruning helpers, and `sqlspec adk` CLI commands) in SQLSpec `0.77.0` for removal in `0.78.0`. Use `google-adk`'s built-in `DatabaseSessionService`, `SqliteSessionService`, `SqliteMemoryService`, `GcsArtifactService`, `FileArtifactService`, and `FsspecArtifactService` instead.
+
 **Breaking changes:**
 
 * Relocated and consolidated internal and utility modules without compatibility re-exports. Update imports when upgrading from v0.76.2:

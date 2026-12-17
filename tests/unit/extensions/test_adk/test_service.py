@@ -11,6 +11,7 @@ The store is mocked — no database required.
 
 import importlib.util
 import inspect
+import warnings
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -27,9 +28,14 @@ from google.adk.events.event_actions import EventActions
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
 
+import sqlspec.extensions.adk as adk_extension
+from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec.adapters.sqlite.adk.store import SqliteADKMemoryStore, SqliteADKStore
 from sqlspec.exceptions import UniqueViolationError
 from sqlspec.extensions.adk._types import StoredEvent, StoredSession
+from sqlspec.extensions.adk.artifact.service import SQLSpecArtifactService
 from sqlspec.extensions.adk.converters import merge_scoped_state
+from sqlspec.extensions.adk.memory.service import SQLSpecMemoryService, SQLSpecSyncMemoryService
 from sqlspec.extensions.adk.service import SQLSpecSessionService
 from sqlspec.extensions.adk.store import BaseAsyncADKStore, BaseSyncADKStore
 
@@ -1024,3 +1030,81 @@ async def test_session_service_context_manager_and_lock_cleanup() -> None:
         assert service._session_lock_ref_count == {}
 
     assert store.closed is True
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected_name"),
+    [
+        pytest.param(lambda: SQLSpecSessionService(cast("Any", MockStore())), "SQLSpecSessionService", id="session"),
+        pytest.param(lambda: SQLSpecMemoryService(cast("Any", MockStore())), "SQLSpecMemoryService", id="memory"),
+        pytest.param(
+            lambda: SQLSpecSyncMemoryService(cast("Any", MockStore())), "SQLSpecSyncMemoryService", id="sync_memory"
+        ),
+        pytest.param(
+            lambda: SQLSpecArtifactService(cast("Any", MockStore()), "file:///tmp/adk-artifacts"),
+            "SQLSpecArtifactService",
+            id="artifact",
+        ),
+    ],
+)
+def test_adk_services_emit_deprecation_warning(factory: Any, expected_name: str) -> None:
+    """Instantiating ADK services emits a DeprecationWarning targeting removal in 0.78.0."""
+    with pytest.warns(DeprecationWarning, match=expected_name) as record:
+        factory()
+
+    messages = [str(item.message) for item in record]
+    assert any("Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.78.0" in msg for msg in messages)
+
+
+@pytest.mark.parametrize(
+    ("store_cls", "expected_name"),
+    [
+        pytest.param(SqliteADKStore, "SqliteADKStore", id="session_store"),
+        pytest.param(SqliteADKMemoryStore, "SqliteADKMemoryStore", id="memory_store"),
+    ],
+)
+def test_adk_stores_emit_deprecation_warning(store_cls: Any, expected_name: str) -> None:
+    """Instantiating any ADK adapter store emits a DeprecationWarning via _ADKBaseStoreCommon."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    with pytest.warns(DeprecationWarning, match=expected_name) as record:
+        store_cls(config)
+
+    messages = [str(item.message) for item in record]
+    assert any("Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.78.0" in msg for msg in messages)
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "expected_fragment"),
+    [
+        pytest.param({"extension_config": {"adk": {}}}, 'extension_config["adk"]', id="extension_config"),
+        pytest.param(
+            {"migration_config": {"include_extensions": ["adk"]}},
+            'migration_config["include_extensions"]["adk"]',
+            id="include_extensions",
+        ),
+    ],
+)
+def test_adk_config_options_emit_deprecation_warning(config_kwargs: dict[str, Any], expected_fragment: str) -> None:
+    """Configuring ADK on a database config emits a DeprecationWarning targeting 0.78.0."""
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always", DeprecationWarning)
+        SqliteConfig(connection_config={"database": ":memory:"}, **config_kwargs)
+
+    messages = [str(item.message) for item in record if item.category is DeprecationWarning]
+    assert any(
+        expected_fragment in msg and "Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.78.0" in msg
+        for msg in messages
+    )
+
+
+def test_adk_lazy_package_export_emits_deprecation_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lazy attribute resolution on sqlspec.extensions.adk emits a DeprecationWarning."""
+    monkeypatch.delattr(adk_extension, "StoredSession", raising=False)
+    with pytest.warns(DeprecationWarning, match=r"sqlspec\.extensions\.adk\.StoredSession") as record:
+        resolved = adk_extension.__getattr__("StoredSession")
+
+    assert resolved is StoredSession
+    assert any(
+        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.78.0" in str(item.message)
+        for item in record
+    )

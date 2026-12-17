@@ -64,6 +64,7 @@ from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTrack
 from sqlspec.migrations.utils import ExtensionMigrationMode, resolve_extension_migration_mode
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 from sqlspec.typing import ConnectionT, PoolT
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.tenant import TenantContextPayload
@@ -755,6 +756,11 @@ class SanicConfig(TypedDict):
 
 class ADKConfig(TypedDict):
     """Configuration options for ADK session and memory store extension.
+
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    ``google-adk``'s built-in ``DatabaseSessionService``, ``SqliteSessionService``,
+    ``SqliteMemoryService``, and ``FsspecArtifactService`` / ``GcsArtifactService``
+    / ``FileArtifactService`` instead.
 
     All fields are optional with sensible defaults. Use in extension_config["adk"]:
 
@@ -1791,11 +1797,37 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             extensions_to_add.append("litestar")
 
         adk_settings = extension_settings.get("adk")
-        if adk_settings is not None and "adk" not in exclude_extensions:
-            from sqlspec.extensions.adk._config_utils import _ensure_adk_store_registration
+        adk_warned = False
+        if adk_settings is not None:
+            warn_deprecation(
+                version="0.77.0",
+                deprecated_name='extension_config["adk"]',
+                kind="parameter",
+                removal_in="0.78.0",
+                info=(
+                    "Use google-adk's built-in DatabaseSessionService, SqliteSessionService, "
+                    "SqliteMemoryService, or FsspecArtifactService/GcsArtifactService/FileArtifactService instead"
+                ),
+            )
+            adk_warned = True
+            if "adk" not in exclude_extensions:
+                from sqlspec.extensions.adk._config_utils import _ensure_adk_store_registration
 
-            _ensure_adk_store_registration(self)
-            extensions_to_add.append("adk")
+                _ensure_adk_store_registration(self)
+                extensions_to_add.append("adk")
+
+        include_extensions = migration_config.get("include_extensions")
+        if not adk_warned and include_extensions and "adk" in include_extensions and "adk" not in exclude_extensions:
+            warn_deprecation(
+                version="0.77.0",
+                deprecated_name='migration_config["include_extensions"]["adk"]',
+                kind="parameter",
+                removal_in="0.78.0",
+                info=(
+                    "Use google-adk's built-in DatabaseSessionService, SqliteSessionService, "
+                    "SqliteMemoryService, or FsspecArtifactService/GcsArtifactService/FileArtifactService instead"
+                ),
+            )
 
         events_settings = extension_settings.get("events")
         if events_settings is not None and "events" not in exclude_extensions:
@@ -1810,7 +1842,6 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         if not extensions_to_add:
             return
 
-        include_extensions = migration_config.get("include_extensions")
         include_list = list(include_extensions) if include_extensions else []
         for ext in extensions_to_add:
             if ext not in include_list:

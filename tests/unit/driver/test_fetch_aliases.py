@@ -322,18 +322,22 @@ _FETCH_SCHEMA_MAP: dict[str, type[Any]] = {
 def test_sync_fetch_aliases_warm_schema_parity(library: str) -> None:
     """Sync fetch aliases preserve schema hydration parity across warm cache hits."""
     schema_type = _FETCH_SCHEMA_MAP[library]
-    with SqliteConfig(connection_config={"database": ":memory:"}).provide_session() as driver:
-        driver.execute("CREATE TABLE alias_users (id INTEGER PRIMARY KEY, name TEXT)")
-        driver.execute("INSERT INTO alias_users (id, name) VALUES (1, 'Ada'), (2, 'Lin')")
-        sql_all = "SELECT id, name FROM alias_users ORDER BY id"
-        sql_one = "SELECT id, name FROM alias_users WHERE id = ?"
-        assert driver.select(sql_all, schema_type=schema_type) == driver.fetch(sql_all, schema_type=schema_type)
-        assert driver.select_one(sql_one, 1, schema_type=schema_type) == driver.fetch_one(
-            sql_one, 1, schema_type=schema_type
-        )
-        assert driver.select_one_or_none(sql_one, 2, schema_type=schema_type) == driver.fetch_one_or_none(
-            sql_one, 2, schema_type=schema_type
-        )
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        with config.provide_session() as driver:
+            driver.execute("CREATE TABLE alias_users (id INTEGER PRIMARY KEY, name TEXT)")
+            driver.execute("INSERT INTO alias_users (id, name) VALUES (1, 'Ada'), (2, 'Lin')")
+            sql_all = "SELECT id, name FROM alias_users ORDER BY id"
+            sql_one = "SELECT id, name FROM alias_users WHERE id = ?"
+            assert driver.select(sql_all, schema_type=schema_type) == driver.fetch(sql_all, schema_type=schema_type)
+            assert driver.select_one(sql_one, 1, schema_type=schema_type) == driver.fetch_one(
+                sql_one, 1, schema_type=schema_type
+            )
+            assert driver.select_one_or_none(sql_one, 2, schema_type=schema_type) == driver.fetch_one_or_none(
+                sql_one, 2, schema_type=schema_type
+            )
+    finally:
+        config.close_pool()
 
 
 @pytest.mark.anyio
@@ -341,17 +345,21 @@ def test_sync_fetch_aliases_warm_schema_parity(library: str) -> None:
 async def test_async_fetch_aliases_warm_schema_parity(library: str) -> None:
     """Async fetch aliases preserve schema hydration parity across warm cache hits."""
     schema_type = _FETCH_SCHEMA_MAP[library]
-    async with AiosqliteConfig(connection_config={"database": ":memory:"}).provide_session() as driver:
-        await driver.execute("CREATE TABLE alias_users (id INTEGER PRIMARY KEY, name TEXT)")
-        await driver.execute("INSERT INTO alias_users (id, name) VALUES (1, 'Ada'), (2, 'Lin')")
-        sql_all = "SELECT id, name FROM alias_users ORDER BY id"
-        sql_one = "SELECT id, name FROM alias_users WHERE id = ?"
-        assert await driver.select(sql_all, schema_type=schema_type) == await driver.fetch(
-            sql_all, schema_type=schema_type
-        )
-        assert await driver.select_one(sql_one, 1, schema_type=schema_type) == await driver.fetch_one(
-            sql_one, 1, schema_type=schema_type
-        )
-        assert await driver.select_one_or_none(sql_one, 2, schema_type=schema_type) == await driver.fetch_one_or_none(
-            sql_one, 2, schema_type=schema_type
-        )
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        async with config.provide_session() as driver:
+            await driver.execute("CREATE TABLE alias_users (id INTEGER PRIMARY KEY, name TEXT)")
+            await driver.execute("INSERT INTO alias_users (id, name) VALUES (1, 'Ada'), (2, 'Lin')")
+            sql_all = "SELECT id, name FROM alias_users ORDER BY id"
+            sql_one = "SELECT id, name FROM alias_users WHERE id = ?"
+            assert await driver.select(sql_all, schema_type=schema_type) == await driver.fetch(
+                sql_all, schema_type=schema_type
+            )
+            assert await driver.select_one(sql_one, 1, schema_type=schema_type) == await driver.fetch_one(
+                sql_one, 1, schema_type=schema_type
+            )
+            assert await driver.select_one_or_none(
+                sql_one, 2, schema_type=schema_type
+            ) == await driver.fetch_one_or_none(sql_one, 2, schema_type=schema_type)
+    finally:
+        await config.close_pool()

@@ -1,5 +1,8 @@
 # Google ADK Extension
 
+!!! warning "Deprecated in SQLSpec 0.77.0"
+    `sqlspec.extensions.adk`, the `sqlspec[adk]` extra, adapter ADK stores, `ADKConfig` (`extension_config["adk"]`), and `sqlspec adk` CLI commands are deprecated in SQLSpec `0.77.0` and will be removed in `0.78.0`. Use `google-adk`'s built-in `DatabaseSessionService`, `SqliteSessionService`, `SqliteMemoryService`, `GcsArtifactService`, `FileArtifactService`, and `FsspecArtifactService` instead.
+
 ```python
 from sqlspec.extensions.adk import (
     ADKConfig,

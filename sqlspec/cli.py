@@ -20,6 +20,7 @@ from sqlspec.migrations import commands as migration_commands_module
 from sqlspec.migrations.squash import parse_version_range
 from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.config_tools import discover_config_from_pyproject, resolve_config_sync
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.serializers import to_json
 from sqlspec.utils.sync_tools import run_
 
@@ -240,7 +241,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     def _get_memory_store_class(
         config: "AnyDatabaseConfig",
     ) -> "type[BaseAsyncADKMemoryStore[Any] | BaseSyncADKMemoryStore[Any]] | None":
-        from sqlspec.extensions.adk import resolve_adk_memory_store_class
+        from sqlspec.extensions.adk._config_utils import resolve_adk_memory_store_class
 
         try:
             return cast(
@@ -1325,11 +1326,21 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         console.print(table)
         console.print(f"[blue]Found {len(migration_configs)} configuration(s) with migrations enabled.[/]")
 
-    @database_group.group(name="adk", help="ADK extension commands")
+    @database_group.group(name="adk", help="[Deprecated] ADK extension commands")
     def adk_group() -> None:  # pyright: ignore[reportUnusedFunction]
-        """ADK extension commands."""
+        """ADK extension commands (deprecated in SQLSpec 0.77.0, removed in 0.78.0)."""
+        warn_deprecation(
+            version="0.77.0",
+            deprecated_name="sqlspec adk",
+            kind="function",
+            removal_in="0.78.0",
+            info="The Google ADK CLI commands are deprecated in SQLSpec.",
+        )
+        console.print(
+            "[yellow]Warning: 'sqlspec adk' commands are deprecated in SQLSpec 0.77.0 and will be removed in 0.78.0.[/]"
+        )
 
-    @adk_group.group(name="memory", help="ADK memory store commands")
+    @adk_group.group(name="memory", help="[Deprecated] ADK memory store commands")
     def adk_memory_group() -> None:  # pyright: ignore[reportUnusedFunction]
         """ADK memory store commands."""
 

@@ -23,6 +23,7 @@ from google.adk.errors.input_validation_error import InputValidationError
 from google.genai import types
 from pydantic import BaseModel
 
+from sqlspec.extensions.adk._config_utils import _warn_adk_deprecated
 from sqlspec.extensions.adk.artifact._types import StoredArtifact
 from sqlspec.extensions.adk.converters import _PydanticModelCodec
 from sqlspec.storage.registry import StorageRegistry, storage_registry
@@ -55,6 +56,10 @@ _UNSAFE_PATH_CHARS: Final[re.Pattern[str]] = re.compile(r"[/\\\x00*?\[\]]")
 class SQLSpecArtifactService(BaseArtifactService):
     """SQLSpec-backed implementation of BaseArtifactService.
 
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    ``google.adk.artifacts.GcsArtifactService``, ``FileArtifactService``, or
+    ``google.adk.integrations.fsspec.FsspecArtifactService`` instead.
+
     Composes SQL metadata storage with ``sqlspec/storage/`` content backends
     to provide versioned artifact management for Google ADK.
 
@@ -76,6 +81,11 @@ class SQLSpecArtifactService(BaseArtifactService):
         artifact_storage_uri: str,
         registry: "StorageRegistry | None" = None,
     ) -> None:
+        _warn_adk_deprecated(
+            "SQLSpecArtifactService",
+            "class",
+            info="Use google-adk's built-in GcsArtifactService, FileArtifactService, or FsspecArtifactService instead",
+        )
         self._store = store
         self._artifact_storage_uri = artifact_storage_uri.rstrip("/")
         self._storage_prefix = _extract_cloud_prefix(self._artifact_storage_uri)

@@ -362,10 +362,13 @@ def test_arrow_odbc_db2_extension_reconcile_restores_chunk_table_and_indexes(req
     result = db2_service.container.exec_run(
         [*command, "-c", _RECONCILE_SCRIPT],
         environment={**environment, "SQLSPEC_DB2_ODBC_CONFIG": json.dumps(parameters)},
+        demux=True,
     )
-    output = exec_output_to_bytes(result.output).decode("utf-8", errors="replace")
+    stdout_bytes, stderr_bytes = result.output if isinstance(result.output, tuple) else (result.output, b"")
+    stdout = exec_output_to_bytes(stdout_bytes).decode("utf-8", errors="replace")
+    stderr = exec_output_to_bytes(stderr_bytes).decode("utf-8", errors="replace")
     if result.exit_code:
-        diagnostic = output.replace(password, "<redacted>")
+        diagnostic = "\n".join(part for part in (stdout, stderr) if part).replace(password, "<redacted>")
         pytest.fail(f"Native Arrow-ODBC Db2 extension reconcile failed (exit {result.exit_code}):\n{diagnostic}")
-    parsed = json.loads(output)
+    parsed = json.loads(stdout)
     assert parsed["reconciled"] is True
