@@ -7,15 +7,11 @@ important operational fixes.
 
 ## Recent Updates
 
-### Unreleased
-
-**Deprecated:**
-
-* Deprecated the Google ADK extension (`sqlspec.extensions.adk`, `sqlspec[adk]`, `ADKConfig`, `extension_config["adk"]`, adapter `*ADKStore`/`*ADKMemoryStore`/`*ADKArtifactStore` classes, `sqlspec.extensions.adk.maintenance` pruning helpers, and `sqlspec adk` CLI commands) in SQLSpec `0.77.0` for removal in `0.78.0`. Use `google-adk`'s built-in `DatabaseSessionService`, `SqliteSessionService`, `SqliteMemoryService`, `GcsArtifactService`, `FileArtifactService`, and `FsspecArtifactService` instead.
+### v0.77.0 - ADK deprecation, module relocations, mypy 2.5.0, and CI canary funnel
 
 **Breaking changes:**
 
-* Relocated and consolidated internal and utility modules without compatibility re-exports. Update imports when upgrading from v0.76.2:
+* Relocated and consolidated internal and utility modules without compatibility re-exports. Update imports when upgrading from v0.76.2: ([#1037](https://github.com/litestar-org/sqlspec/pull/1037))
 
     | Removed or relocated | Use instead |
     | --- | --- |
@@ -25,6 +21,28 @@ important operational fixes.
     | `sqlspec.utils.arrow_helpers.encode_arrow_batch_pg_binary`, `iter_pgcopy_binary_chunks`, `iter_pgcopy_binary_chunks_async` | `sqlspec.driver` (or `sqlspec.driver._wire_arrow`) |
     | `sqlspec.utils.arrow_helpers.PG_BINARY_COPY_HEADER`, `PG_BINARY_COPY_TRAILER` | `sqlspec.driver._wire_arrow` |
     | `sqlspec.utils.arrow_helpers.oracle_df_to_arrow_table`, `coerce_oracle_df_to_arrow_table`, `coerce_oracle_df_to_arrow_batches`, `oracle_df_batches_to_arrow_reader` | `sqlspec.adapters.oracledb` (or `sqlspec.adapters.oracledb.core`) |
+
+**Deprecated:**
+
+* Deprecated the Google ADK extension (`sqlspec.extensions.adk`, `sqlspec[adk]`, `ADKConfig`, `extension_config["adk"]`, adapter `*ADKStore`/`*ADKMemoryStore`/`*ADKArtifactStore` classes, `sqlspec.extensions.adk.maintenance` pruning helpers, and `sqlspec adk` CLI commands) in SQLSpec `0.77.0` for removal in `0.78.0`. Entry points now emit `DeprecationWarning`, `sqlspec adk` and `sqlspec adk memory` help text is prefixed with `[Deprecated]`, and running `sqlspec adk` prints a deprecation notice. Use `google-adk`'s built-in `DatabaseSessionService`, `SqliteSessionService`, `SqliteMemoryService`, `GcsArtifactService`, `FileArtifactService`, and `FsspecArtifactService` instead. ([#1039](https://github.com/litestar-org/sqlspec/pull/1039))
+
+**Changed:**
+
+* Moved compiled PostgreSQL binary row-frame encoding from `sqlspec/utils/_pgcopy_binary.py` to `sqlspec/driver/_wire.py` (`BinaryRowWriter`, `FixedWireColumn`, `VarlenWireColumn`, `FallbackWireColumn`, `encode_binary_rows`). It now uses `librt.strings.write_i16_be` and `write_i32_be`, centralized `to_json()` encoding, and `prefix_byte` and signed 32-bit length checks. ([#1036](https://github.com/litestar-org/sqlspec/pull/1036))
+* Switched compiled weakref-only classes (`SQLSpec`, `MssqlPythonConnectionPool`, `_ConnectionIdentity`, `_ProfilePathGuard`, `StatementCacheHolder`) from `native_class=False` to `weakrefs=True` and moved `sqlspec.core.cache` from `WeakKeyDictionary` to `WeakSet`. Dropped the `Coroutine` base from `_DeferredCall`, marked `_DeferredCall`, `_MethodProxy`, `_DuckDBFetchManyBatch`, and `_DuckDBFetchManyReader` as `@final`, and enabled `librt.base64` with a `base64` fallback in `sqlspec.utils.routing`. ([#1036](https://github.com/litestar-org/sqlspec/pull/1036))
+* Moved `sqlspec/utils/tenant/_postgres.py` and `_mssql.py` into `sqlspec/core/tenant/`, and renamed `sqlspec/core/_operators.py` to `sqlspec/core/_sqlglot_transforms.py`. Replaced `@contextmanager` on `CorrelationContext.context()` and `correlation_context()` with the native `@final` `CorrelationScope` class in `sqlspec.utils.correlation`. Replaced `TypeDispatcher` lookup in `_DecimalNormalizer.__call__` with direct `isinstance` checks, and moved Oracle DataFrame-to-Arrow helpers into `sqlspec/adapters/oracledb/core.py` while keeping all four exports on `sqlspec.adapters.oracledb`. ([#1037](https://github.com/litestar-org/sqlspec/pull/1037))
+* Kept PostgreSQL COPY binary Arrow framing interpreted in `sqlspec/driver/_wire_arrow.py` with lazy exports on `sqlspec.driver` (`encode_arrow_batch_pg_binary`, `iter_pgcopy_binary_chunks`, `iter_pgcopy_binary_chunks_async`). Removed the private pass-through wrappers from `CommonDriverAttributesMixin`, replaced `_AsyncBytesIterator` with an async generator in `iter_pgcopy_binary_chunks_async`, and hoisted `prefix_byte` out of inner row loops in `sqlspec/driver/_wire.py`. ([#1037](https://github.com/litestar-org/sqlspec/pull/1037))
+* Removed inaccurate DuckDB vector and hybrid RRF entries from `docs/integrations/adk.md` and added deprecation and migration notices across the ADK integration and reference docs. ([#1039](https://github.com/litestar-org/sqlspec/pull/1039))
+* Restructured GitHub Actions workflows (`.github/workflows/ci.yml`, `test-build.yml`, `publish.yml`) with a Python 3.14 `test-canary` and Linux `canary-mypyc` funnel, path-scoped integration shards, and staged MyPyC wheel builds (Linux, then Windows, then macOS) with folded wheel smoke checks. Added the manual `ci-full.yml` workflow, removed Docker image save/load caching, and unified `.venv` cache keys. ([#1030](https://github.com/litestar-org/sqlspec/issues/1030), [#1034](https://github.com/litestar-org/sqlspec/pull/1034))
+* Registered `repo_meta`, `alloydb`, `cockroach`, `gizmosql`, `mariadb`, `oracle_18c`, and `oracle_adb` pytest markers and added `--only-backends`, `--run-mariadb-tests`, `--run-alloydb-tests`, `--run-oracle-18c-tests`, and `--run-oracle-adb-tests` CLI flags. BigQuery and Spanner now require explicit flags or env vars instead of `CI=true`. Aligned `Makefile` `SHARD_*` targets and `coverage` with `ci.yml`, and upgraded `pytest-databases` from `0.21.0` to `0.22.0` with PostgreSQL 19 default images and relaxed container durability settings. ([#1030](https://github.com/litestar-org/sqlspec/issues/1030), [#1034](https://github.com/litestar-org/sqlspec/pull/1034))
+* Raised the `mypy` floor to `>=2.5.0` in `pyproject.toml`, excluded `mypy` from `exclude-newer`, and upgraded locked dependencies (`mypy` 2.5.0, `asyncmy` 0.3.0, `cibuildwheel` 4.4.0, `cryptography` 51.0.1, `databricks-sql-connector` 4.11.0, `fastapi` 0.166.0, `filelock` 4.4.1, `google-api-core` 2.46.0, `google-auth` 2.63.4, `google-cloud-core` 2.9.0, `google-cloud-storage` 3.18.0, `google-genai` 3.9.0, `msal` 1.40.0, `prek` 0.6.1, `psycopg` 3.3.10, `psycopg-pool` 3.3.4, `snowflake-connector-python` 5.3.0, `uvicorn` 0.56.0, `uvloop` 0.24.0, `zensical` 0.1.6, and companion packages). ([#1036](https://github.com/litestar-org/sqlspec/pull/1036))
+
+**Fixed:**
+
+* Fixed partial startup pool cleanup in Starlette `SQLSpecPlugin.lifespan` by moving pool creation inside the `try` block and closing only already-opened configs on failure. ([#1036](https://github.com/litestar-org/sqlspec/pull/1036))
+* Exported `db_replica_connection_provider_maker`, `db_replica_pool_provider_maker`, `db_replica_session_provider_maker`, and `db_routing_session_provider_maker` in `sqlspec.extensions.litestar.handlers.__all__`. ([#1036](https://github.com/litestar-org/sqlspec/pull/1036))
+* Resolved `mypy` 2.5.0 diagnostics across `sqlspec/dialects/spanner/_parsers.py`, `sqlspec/extensions/litestar/cli.py`, `sqlspec/extensions/litestar/handlers.py`, `sqlspec/extensions/starlette/extension.py`, and `sqlspec/adapters/asyncmy/driver.py`, extracting `_remove_asyncmy_temp_dir` for Python 3.12-3.15 `shutil.rmtree` stubs. ([#1036](https://github.com/litestar-org/sqlspec/pull/1036))
+* Assigned all container attributes on `StatementCacheHolder` and `SQLSpec` before seeding passthrough types, registering in `_live_instances`, or attaching the `atexit` hook so neither instance escapes half-initialized. ([#1037](https://github.com/litestar-org/sqlspec/pull/1037))
 
 ### v0.76.2 - Cache holder weak references, adapter config reuse, and channels subscribe readiness
 
