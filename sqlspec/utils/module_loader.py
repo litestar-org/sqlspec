@@ -58,7 +58,9 @@ def module_available(module_name: str) -> bool:
 
     The result is cached per interpreter session. Call
     :func:`reset_dependency_cache` to invalidate cached entries when
-    tests manipulate ``sys.path``.
+    tests manipulate ``sys.path``. Native shared-library load errors
+    (``OSError``, such as failed ``dlopen`` while probing a package)
+    are treated as unavailable optional dependencies.
 
     Args:
         module_name: Dotted module path to check.
@@ -73,7 +75,7 @@ def module_available(module_name: str) -> bool:
 
     try:
         is_available = find_spec(module_name) is not None
-    except ModuleNotFoundError:
+    except (ImportError, OSError):
         is_available = False
 
     _dependency_cache[module_name] = is_available
@@ -104,7 +106,8 @@ def import_optional(module_name: str) -> "ModuleType | None":
 
     Silent-fallback twin of the :func:`ensure_pyarrow`-style helpers: use it
     when the caller has a working fallback (e.g. stdlib ``uuid``) and must not
-    raise on a missing optional dependency. The resolved module (or ``None``)
+    raise on a missing optional dependency or a native extension whose shared
+    library fails ``dlopen`` (``OSError``). The resolved module (or ``None``)
     is cached per interpreter session; call :func:`reset_dependency_cache` to
     invalidate it.
 
@@ -112,7 +115,8 @@ def import_optional(module_name: str) -> "ModuleType | None":
         module_name: Dotted module path to import.
 
     Returns:
-        The imported module, or ``None`` when it is not installed.
+        The imported module, or ``None`` when it is not installed or its
+        native library cannot be loaded.
     """
 
     if module_name in _optional_module_cache:
@@ -120,7 +124,7 @@ def import_optional(module_name: str) -> "ModuleType | None":
 
     try:
         module = importlib.import_module(module_name)
-    except ImportError:
+    except (ImportError, OSError):
         module = None
 
     _optional_module_cache[module_name] = module

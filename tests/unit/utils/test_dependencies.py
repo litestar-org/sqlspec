@@ -74,18 +74,22 @@ def test_dependency_detection_recomputes_after_cache_reset(tmp_path, monkeypatch
     """Ensure module availability reflects runtime environment changes."""
 
     module_name = "sqlspec_optional_dummy_pkg"
-    dependencies.reset_dependency_cache(module_name)
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
-    assert dependencies.module_available(module_name) is False
+    try:
+        dependencies.reset_dependency_cache(module_name)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        assert dependencies.module_available(module_name) is False
 
-    _write_dummy_package(tmp_path, module_name)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    dependencies.reset_dependency_cache(module_name)
-    assert dependencies.module_available(module_name) is True
+        _write_dummy_package(tmp_path, module_name)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        dependencies.reset_dependency_cache(module_name)
+        assert dependencies.module_available(module_name) is True
 
-    flag = dependencies.dependency_flag(module_name)
-    dependencies.reset_dependency_cache(module_name)
-    assert bool(flag) is True
+        flag = dependencies.dependency_flag(module_name)
+        dependencies.reset_dependency_cache(module_name)
+        assert bool(flag) is True
+    finally:
+        sys.modules.pop(module_name, None)
+        dependencies.reset_dependency_cache(module_name)
 
 
 @pytest.mark.usefixtures("monkeypatch")
@@ -93,21 +97,24 @@ def test_dependency_flag_handles_module_removal(tmp_path, monkeypatch) -> None:
     """OptionalDependencyFlag should respond to missing modules after cache reset."""
 
     module_name = "sqlspec_optional_dummy_pkg_removed"
-    dependencies.reset_dependency_cache(module_name)
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    try:
+        dependencies.reset_dependency_cache(module_name)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
 
-    _write_dummy_package(tmp_path, module_name)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    dependencies.reset_dependency_cache(module_name)
-    flag = dependencies.dependency_flag(module_name)
-    assert bool(flag) is True
+        _write_dummy_package(tmp_path, module_name)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        dependencies.reset_dependency_cache(module_name)
+        flag = dependencies.dependency_flag(module_name)
+        assert bool(flag) is True
 
-    # Remove package and ensure detection flips back to False once cache clears.
-    dependencies.reset_dependency_cache(module_name)
-    shutil.rmtree(tmp_path / module_name, ignore_errors=True)
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
-    dependencies.reset_dependency_cache(module_name)
-    assert bool(flag) is False
+        dependencies.reset_dependency_cache(module_name)
+        shutil.rmtree(tmp_path / module_name, ignore_errors=True)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        dependencies.reset_dependency_cache(module_name)
+        assert bool(flag) is False
+    finally:
+        sys.modules.pop(module_name, None)
+        dependencies.reset_dependency_cache(module_name)
 
 
 def test_facade_re_exports_import_optional() -> None:
@@ -145,39 +152,45 @@ def monkeypatch_free_delete(module_name: str) -> None:
 def test_import_optional_recomputes_after_cache_reset(tmp_path, monkeypatch) -> None:
     """import_optional reflects environment changes once its cache is reset."""
     module_name = "sqlspec_optional_import_dummy_pkg"
-    dependencies.reset_dependency_cache(module_name)
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
-    assert dependencies.import_optional(module_name) is None
+    try:
+        dependencies.reset_dependency_cache(module_name)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        assert dependencies.import_optional(module_name) is None
 
-    _write_dummy_package(tmp_path, module_name)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    dependencies.reset_dependency_cache(module_name)
-    resolved = dependencies.import_optional(module_name)
-    assert resolved is not None
-    assert resolved.__name__ == module_name
+        _write_dummy_package(tmp_path, module_name)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        dependencies.reset_dependency_cache(module_name)
+        resolved = dependencies.import_optional(module_name)
+        assert resolved is not None
+        assert resolved.__name__ == module_name
+    finally:
+        sys.modules.pop(module_name, None)
+        dependencies.reset_dependency_cache(module_name)
 
 
 @pytest.mark.usefixtures("monkeypatch")
 def test_import_optional_caches_resolved_module(tmp_path, monkeypatch) -> None:
     """import_optional caches the resolved module until the cache is cleared."""
     module_name = "sqlspec_optional_import_cached_pkg"
-    dependencies.reset_dependency_cache(module_name)
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    try:
+        dependencies.reset_dependency_cache(module_name)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
 
-    _write_dummy_package(tmp_path, module_name)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    dependencies.reset_dependency_cache(module_name)
-    first = dependencies.import_optional(module_name)
-    assert first is not None
+        _write_dummy_package(tmp_path, module_name)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        dependencies.reset_dependency_cache(module_name)
+        first = dependencies.import_optional(module_name)
+        assert first is not None
 
-    # Removing the package from disk must NOT change the cached result.
-    shutil.rmtree(tmp_path / module_name, ignore_errors=True)
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
-    assert dependencies.import_optional(module_name) is first
+        shutil.rmtree(tmp_path / module_name, ignore_errors=True)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        assert dependencies.import_optional(module_name) is first
 
-    # After an explicit reset, detection flips back to None.
-    dependencies.reset_dependency_cache(module_name)
-    assert dependencies.import_optional(module_name) is None
+        dependencies.reset_dependency_cache(module_name)
+        assert dependencies.import_optional(module_name) is None
+    finally:
+        sys.modules.pop(module_name, None)
+        dependencies.reset_dependency_cache(module_name)
 
 
 def test_import_optional_attr_returns_attribute_when_present() -> None:
@@ -301,3 +314,100 @@ def test_complex_module_import_scenarios() -> None:
 
     path_instance = path_class("/tmp")
     assert isinstance(path_instance, Path)
+
+
+def _write_raising_package(root: Path, package_name: str, body: str) -> None:
+    pkg_path = root / package_name
+    pkg_path.mkdir()
+    (pkg_path / "__init__.py").write_text(body, encoding="utf-8")
+
+
+def test_import_optional_handles_dlopen_oserror_and_resets_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """import_optional treats native shared-library OSError as unavailable and honors cache resets."""
+    module_name = "sqlspec_dlopen_fail_pkg"
+    _write_raising_package(tmp_path, module_name, "raise OSError('dlopen failed: libodbc.2.dylib')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        dependencies.reset_dependency_cache(module_name)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+
+        assert dependencies.import_optional(module_name) is None
+        assert dependencies.import_optional_attr(module_name, "Connection") is None
+        fallback = object()
+        assert dependencies.resolve_optional_attr(module_name, "Connection", fallback) is fallback
+
+        (tmp_path / module_name / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+        assert dependencies.import_optional(module_name) is None
+
+        dependencies.reset_dependency_cache(module_name)
+        recovered = dependencies.import_optional(module_name)
+        assert recovered is not None
+        assert getattr(recovered, "VALUE", None) == 42
+    finally:
+        sys.modules.pop(module_name, None)
+        dependencies.reset_dependency_cache(module_name)
+
+
+def test_module_available_and_require_dependency_handle_dlopen_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """module_available, OptionalDependencyFlag, and _require_dependency convert dlopen OSError cleanly."""
+    parent_name = "sqlspec_dlopen_parent_pkg"
+    child_name = f"{parent_name}.sub"
+    _write_raising_package(tmp_path, parent_name, "raise OSError('dlopen failed: libodbc.2.dylib')\n")
+    (tmp_path / parent_name / "sub.py").write_text("READY = True\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        dependencies.reset_dependency_cache(child_name)
+        monkeypatch.delitem(sys.modules, parent_name, raising=False)
+        monkeypatch.delitem(sys.modules, child_name, raising=False)
+
+        flag = dependencies.dependency_flag(child_name)
+        assert dependencies.module_available(child_name) is False
+        assert bool(flag) is False
+        with pytest.raises(MissingDependencyError, match=child_name):
+            dependencies._require_dependency(child_name)
+
+        (tmp_path / parent_name / "__init__.py").write_text("__all__ = ()\n", encoding="utf-8")
+        sys.modules.pop(parent_name, None)
+        dependencies.reset_dependency_cache(child_name)
+        assert dependencies.module_available(child_name) is True
+        assert bool(flag) is True
+        dependencies._require_dependency(child_name)
+    finally:
+        sys.modules.pop(child_name, None)
+        sys.modules.pop(parent_name, None)
+        dependencies.reset_dependency_cache(child_name)
+
+
+def test_import_optional_does_not_swallow_non_import_errors_or_caller_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-import RuntimeError inside imported code and caller OSError after import still propagate."""
+    broken_module = "sqlspec_broken_runtime_pkg"
+    _write_raising_package(tmp_path, broken_module, "raise RuntimeError('unexpected init bug')\n")
+    ok_module = "sqlspec_ok_runtime_pkg"
+    _write_raising_package(
+        tmp_path, ok_module, "def fail_io() -> None:\n    raise OSError('disk full in application code')\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        dependencies.reset_dependency_cache(broken_module)
+        dependencies.reset_dependency_cache(ok_module)
+        monkeypatch.delitem(sys.modules, broken_module, raising=False)
+        monkeypatch.delitem(sys.modules, ok_module, raising=False)
+
+        with pytest.raises(RuntimeError, match="unexpected init bug"):
+            dependencies.import_optional(broken_module)
+
+        loaded = dependencies.import_optional(ok_module)
+        assert loaded is not None
+        with pytest.raises(OSError, match="disk full in application code"):
+            loaded.fail_io()
+    finally:
+        sys.modules.pop(broken_module, None)
+        sys.modules.pop(ok_module, None)
+        dependencies.reset_dependency_cache(broken_module)
+        dependencies.reset_dependency_cache(ok_module)

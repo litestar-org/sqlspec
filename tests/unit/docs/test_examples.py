@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import contextlib
 import importlib.util
 import inspect
 import io
@@ -9,6 +10,7 @@ import re
 import sys
 import textwrap
 import tokenize
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -345,35 +347,32 @@ def _validate_python_fence(
 def test_standalone_example_executes(example_path: Path) -> None:
     """Import each documentation example and execute main() when standalone."""
     rel = example_path.relative_to(EXAMPLES_DIR).as_posix()
-    try:
-        module = _load_example_module(example_path)
-    except (ModuleNotFoundError, MissingDependencyError) as exc:
-        if isinstance(exc, ModuleNotFoundError) and (exc.name or "").startswith(("sqlspec", "docs")):
-            raise
-        pytest.skip(f"Optional dependency not installed for {rel}: {exc}")
+    with _isolated_example_module(example_path) as module:
+        if module is None:
+            return
 
-    if rel in CONFIG_ONLY_MODULES:
-        assert hasattr(module, "database_config")
-        return
+        if rel in CONFIG_ONLY_MODULES:
+            assert hasattr(module, "database_config")
+            return
 
-    assert hasattr(module, "main"), f"{rel} must expose main()"
-    entrypoint = module.main
-    assert callable(entrypoint)
+        assert hasattr(module, "main"), f"{rel} must expose main()"
+        entrypoint = module.main
+        assert callable(entrypoint)
 
-    if rel in EXTERNAL_DAEMON_EXAMPLES:
-        result = entrypoint()
-        if inspect.iscoroutine(result):
-            result.close()
-        return
+        if rel in EXTERNAL_DAEMON_EXAMPLES:
+            result = entrypoint()
+            if inspect.iscoroutine(result):
+                result.close()
+            return
 
-    try:
-        outcome = entrypoint()
-        if inspect.iscoroutine(outcome):
-            asyncio.run(outcome)
-    except (ModuleNotFoundError, MissingDependencyError) as exc:
-        if isinstance(exc, ModuleNotFoundError) and (exc.name or "").startswith(("sqlspec", "docs")):
-            raise
-        pytest.skip(f"Optional dependency not installed for {rel}: {exc}")
+        try:
+            outcome = entrypoint()
+            if inspect.iscoroutine(outcome):
+                asyncio.run(outcome)
+        except (ModuleNotFoundError, MissingDependencyError) as exc:
+            if isinstance(exc, ModuleNotFoundError) and (exc.name or "").startswith(("sqlspec", "docs")):
+                raise
+            pytest.skip(f"Optional dependency not installed for {rel}: {exc}")
 
 
 def _is_directive_comment(comment_text: str, *, allow_markdown_output: bool = False) -> bool:
@@ -383,10 +382,33 @@ def _is_directive_comment(comment_text: str, *, allow_markdown_output: bool = Fa
     return any(lowered.startswith(prefix) for prefix in prefixes)
 
 
-def _load_example_module(path: Path) -> ModuleType:
-    """Load an example module by file path under its canonical docs.examples dotted name."""
+@contextlib.contextmanager
+def _isolated_example_module(path: Path) -> Iterator[ModuleType | None]:
+    """Load an example module under its canonical dotted name and restore sys.modules on exit."""
+    rel = path.relative_to(EXAMPLES_DIR).as_posix()
     rel_parts = path.relative_to(REPO_ROOT).with_suffix("").parts
     module_name = ".".join(rel_parts)
+    previous = sys.modules.get(module_name)
+    try:
+        try:
+            module = _load_example_module(path, module_name)
+        except (ModuleNotFoundError, MissingDependencyError) as exc:
+            if isinstance(exc, ModuleNotFoundError) and (exc.name or "").startswith(("sqlspec", "docs")):
+                raise
+            pytest.skip(f"Optional dependency not installed for {rel}: {exc}")
+        yield module
+    finally:
+        if previous is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous
+
+
+def _load_example_module(path: Path, module_name: str | None = None) -> ModuleType:
+    """Load an example module by file path under its canonical docs.examples dotted name."""
+    if module_name is None:
+        rel_parts = path.relative_to(REPO_ROOT).with_suffix("").parts
+        module_name = ".".join(rel_parts)
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         msg = f"Unable to create module spec for {path}"

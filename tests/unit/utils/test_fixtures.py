@@ -8,7 +8,6 @@ JSON fixture file loading with compression support.
 import array
 import asyncio
 import gzip
-import importlib
 import json
 import logging
 import os
@@ -664,13 +663,16 @@ async def test_write_fixture_async_instance_alias_rejects_storage_kwargs() -> No
     assert store.calls == []
 
 
-async def test_write_fixture_async_imports_without_anyio(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setitem(sys.modules, "anyio", None)
-    sys.modules.pop("sqlspec.utils.fixtures", None)
-
-    fixtures_module = importlib.import_module("sqlspec.utils.fixtures")
-    await fixtures_module.write_fixture_async(str(tmp_path), "without_anyio", {"ok": True})
-
+def test_write_fixture_async_imports_without_anyio(tmp_path: Path) -> None:
+    """Importing sqlspec.utils.fixtures and running write_fixture_async works without anyio."""
+    script = (
+        "import asyncio, sys; "
+        "sys.modules['anyio'] = None; "
+        "import sqlspec.utils.fixtures as fixtures_module; "
+        f"asyncio.run(fixtures_module.write_fixture_async({str(tmp_path)!r}, 'without_anyio', {{'ok': True}}))"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
     assert (tmp_path / "without_anyio.json").exists()
 
 
