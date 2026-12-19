@@ -877,3 +877,58 @@ def test_tokenize_sql_script_tracks_multiline_line_column_and_position() -> None
         (TokenType.STRING_LITERAL, "$$d1\nd2$$", 6, 6, 40),
         (TokenType.TERMINATOR, ";", 7, 5, 49),
     ]
+
+
+@pytest.mark.parametrize(
+    ("dialect", "script", "expected"),
+    [
+        (
+            "oracle",
+            "SELECT q'[a; it''s b]', Q'{c;d}', nq'<e;f>', NQ'(g;h)', Nq'!i;j!', nQ'|k;l|' FROM dual; SELECT 2 FROM dual;",
+            [
+                "SELECT q'[a; it''s b]', Q'{c;d}', nq'<e;f>', NQ'(g;h)', Nq'!i;j!', nQ'|k;l|' FROM dual;",
+                "SELECT 2 FROM dual;",
+            ],
+        ),
+        (
+            "postgresql",
+            "SELECT E'a\\';b', e'c\\';d', $$x;y$$, $tag$m;n$tag$; SELECT 2;",
+            ["SELECT E'a\\';b', e'c\\';d', $$x;y$$, $tag$m;n$tag$;", "SELECT 2;"],
+        ),
+        (
+            "mssql",
+            "SELECT N'a; it''s b', n'c;d' FROM t; SELECT 2;",
+            ["SELECT N'a; it''s b', n'c;d' FROM t;", "SELECT 2;"],
+        ),
+        ("mysql", "SELECT 'a\\';b'\\g SELECT 2\\G SELECT 3;", ["SELECT 'a\\';b'\\g", "SELECT 2\\G", "SELECT 3;"]),
+    ],
+    ids=["oracle-q-variants", "postgres-escape-and-dollar", "mssql-national-strings", "mysql-backslash-g-case"],
+)
+def test_splitter_unboxed_prefix_and_terminator_parity(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, script: str, expected: list[str]
+) -> None:
+    """Unboxed i64 prefix checks match regex and legacy modes across Oracle q, Postgres E/$$, MSSQL N, and MySQL \\g."""
+    splitter_module.clear_splitter_caches()
+    inst = splitter_module._get_cached_splitter(dialect, strip_trailing_terminator=False)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", True)
+    native_split = inst._do_split(script)
+    native_tokens = tokenize_sql_script(script, dialect=dialect)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", False)
+    regex_split = inst._do_split(script)
+    regex_tokens = tokenize_sql_script(script, dialect=dialect)
+
+    saved_flags = inst._scan_flags
+    inst._scan_flags = None
+    try:
+        legacy_split = inst._do_split(script)
+        legacy_tokens = tokenize_sql_script(script, dialect=dialect)
+    finally:
+        inst._scan_flags = saved_flags
+
+    assert native_split == regex_split == legacy_split == expected
+    native_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in native_tokens]
+    regex_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in regex_tokens]
+    legacy_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in legacy_tokens]
+    assert native_sig == regex_sig == legacy_sig

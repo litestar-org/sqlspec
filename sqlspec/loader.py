@@ -77,17 +77,17 @@ _CANONICAL_QUERY_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\A[a-z0-9]+(?:_[a-z0-9]+)*(?:\.[a-z0-9]+(?:_[a-z0-9]+)*)*\Z"
 )
 _USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
-_ORD_SINGLE_QUOTE: Final[int] = 39
-_ORD_DOUBLE_QUOTE: Final[int] = 34
-_ORD_DASH: Final[int] = 45
-_ORD_SLASH: Final[int] = 47
-_ORD_STAR: Final[int] = 42
-_ORD_DOLLAR: Final[int] = 36
-_ORD_A_UPPER: Final[int] = 65
-_ORD_Z_UPPER: Final[int] = 90
-_ORD_A_LOWER: Final[int] = 97
-_ORD_Z_LOWER: Final[int] = 122
-_ORD_UNDERSCORE: Final[int] = 95
+_ORD_SINGLE_QUOTE: Final[i64] = 39
+_ORD_DOUBLE_QUOTE: Final[i64] = 34
+_ORD_DASH: Final[i64] = 45
+_ORD_SLASH: Final[i64] = 47
+_ORD_STAR: Final[i64] = 42
+_ORD_DOLLAR: Final[i64] = 36
+_ORD_A_UPPER: Final[i64] = 65
+_ORD_Z_UPPER: Final[i64] = 90
+_ORD_A_LOWER: Final[i64] = 97
+_ORD_Z_LOWER: Final[i64] = 122
+_ORD_UNDERSCORE: Final[i64] = 95
 
 SLOT_MARKER_PATTERN = re.compile(r"/\*\s*slot\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*/")
 
@@ -178,11 +178,22 @@ class NamedStatement:
 
     Contains individual SQL statements extracted from files with their
     normalized names, SQL content, optional dialect specifications,
-    line position for error reporting, slot declarations from the
-    statement's own text, and whether the text contains include markers.
+    line position for error reporting, cached immutable slot declarations
+    and marker spans from the statement's own text, and whether the text
+    contains include markers.
     """
 
-    __slots__ = ("dialect", "has_includes", "name", "parameters", "slots", "sql", "start_line")
+    __slots__ = (
+        "declared_slots",
+        "dialect",
+        "has_includes",
+        "name",
+        "parameters",
+        "slot_spans",
+        "slots",
+        "sql",
+        "start_line",
+    )
 
     def __init__(
         self,
@@ -193,14 +204,27 @@ class NamedStatement:
         parameters: "tuple[ParameterDeclaration, ...]" = (),
         slots: "tuple[SlotDeclaration, ...]" = (),
         has_includes: bool = False,
+        slot_spans: "tuple[tuple[int, int, str], ...] | None" = None,
     ) -> None:
         self.name = name
         self.sql = sql
         self.dialect = dialect
         self.start_line = start_line
         self.parameters = parameters
-        self.slots = slots
         self.has_includes = has_includes
+        computed_spans = NamedStatement._compute_slot_spans(sql) if slot_spans is None else slot_spans
+        merged_slots = _merge_slot_spans(slots, computed_spans) if computed_spans else slots
+        self.slots: tuple[SlotDeclaration, ...] = merged_slots
+        self.declared_slots: tuple[SlotDeclaration, ...] = merged_slots
+        self.slot_spans: tuple[tuple[int, int, str], ...] = computed_spans
+
+    @staticmethod
+    def _compute_slot_spans(sql: str) -> "tuple[tuple[int, int, str], ...]":
+        if "slot" not in sql or "/*" not in sql:
+            return ()
+        return tuple(
+            (marker.start(), marker.end(), marker.group(1)) for marker in _marker_comments(sql, SLOT_MARKER_PATTERN)
+        )
 
 
 class SQLFile:
@@ -273,6 +297,7 @@ class SQLFileLoader:
         "_fragments",
         "_queries",
         "_query_to_file",
+        "_resolved_slots",
         "_resolved_text",
         "_runtime",
         "encoding",
@@ -308,6 +333,7 @@ class SQLFileLoader:
         self._query_to_file: dict[str, str] = {}
         self._fragments: dict[str, SQLFragment] = {}
         self._fragment_to_file: dict[str, str] = {}
+        self._resolved_slots: dict[str, tuple[tuple[SlotDeclaration, ...], tuple[tuple[int, int, str], ...]]] = {}
         self._resolved_text: dict[str, str] = {}
         self._runtime = runtime
 
@@ -398,20 +424,20 @@ class SQLFileLoader:
 
         declared = tuple(parameters) if parameters else ()
         clean_sql = sql.strip()
-        slots = self._merge_slot_markers((), clean_sql)
-        has_includes = bool(self._include_markers(clean_sql))
-        if not slots and not has_includes:
-            self._check_declared_parameters(clean_sql, declared, name, "<directly added>", dialect=dialect)
-
+        slot_spans, has_includes = _extract_statement_markers(clean_sql)
         statement = NamedStatement(
             name=normalized_name,
             sql=clean_sql,
             dialect=dialect,
             start_line=0,
             parameters=declared,
-            slots=slots,
+            slots=(),
             has_includes=has_includes,
+            slot_spans=slot_spans,
         )
+        if not statement.slots and not has_includes:
+            self._check_declared_parameters(clean_sql, declared, name, "<directly added>", dialect=dialect)
+
         self._queries[normalized_name] = statement
         self._query_to_file[normalized_name] = "<directly added>"
 
@@ -504,7 +530,7 @@ class SQLFileLoader:
                 self._raise_statement_not_found(name, safe_name)
         if not statement.slots and not statement.has_includes:
             return ()
-        return self._merge_slot_markers(statement.slots, self._resolve_statement_text(safe_name))
+        return self._resolve_statement(safe_name)[1]
 
     def get_query_parameters(self, name: str) -> "tuple[ParameterDeclaration, ...]":
         """Get declared parameter metadata for a query.
@@ -588,6 +614,7 @@ class SQLFileLoader:
         self._query_to_file.clear()
         self._fragments.clear()
         self._fragment_to_file.clear()
+        self._resolved_slots.clear()
         self._resolved_text.clear()
 
     def clear_file_cache(self) -> None:
@@ -675,8 +702,9 @@ class SQLFileLoader:
         statement_text = parsed_statement.sql
         slot_parameters: dict[str, Any] = {}
         if slots or parsed_statement.slots or parsed_statement.has_includes:
+            resolved_text, declared_slots, slot_spans = self._resolve_statement(safe_name)
             statement_text, slot_parameters = self._fill_slots(
-                safe_name, self._resolve_statement_text(safe_name), slots, sqlglot_dialect
+                safe_name, resolved_text, slots, sqlglot_dialect, declared_slots=declared_slots, slot_spans=slot_spans
             )
             self._check_declared_parameters(
                 statement_text,
@@ -1097,6 +1125,10 @@ class SQLFileLoader:
             clean_sql = statement_sql.strip()
             if not clean_sql:
                 continue
+            body_offset = len(statement_section) - len(statement_sql)
+            clean_lead = len(statement_sql) - len(statement_sql.lstrip())
+            clean_start = start_pos + section_lead + body_offset + clean_lead
+            clean_end = clean_start + len(clean_sql)
             normalized_name = _normalize_query_name(raw_statement_name)
 
             if is_fragment:
@@ -1117,11 +1149,16 @@ class SQLFileLoader:
                         ValueError(f"Duplicate fragment name: {raw_statement_name}"),
                         line=statement_start_line + 1,
                     )
+                frag_include_spans = (
+                    _extract_include_spans_from_comments(clean_sql, clean_start, clean_end, all_comments, comment_idx)
+                    if section_has_block_comment
+                    else ()
+                )
                 fragments[normalized_name] = SQLFragment(
                     name=normalized_name,
                     sql=clean_sql,
                     start_line=statement_start_line,
-                    include_spans=() if not section_has_block_comment else None,
+                    include_spans=frag_include_spans,
                 )
                 continue
 
@@ -1133,13 +1170,22 @@ class SQLFileLoader:
                     line=statement_start_line + 1,
                 )
 
-            if section_has_block_comment:
-                slots = SQLFileLoader._merge_slot_markers(declared_slots, clean_sql)
-                has_includes = bool(SQLFileLoader._include_markers(clean_sql))
-            else:
-                slots = declared_slots
-                has_includes = False
-            if not slots and not has_includes:
+            slot_spans, has_includes = (
+                _extract_statement_markers_from_comments(clean_sql, clean_start, clean_end, all_comments, comment_idx)
+                if section_has_block_comment
+                else ((), False)
+            )
+            statement = NamedStatement(
+                name=normalized_name,
+                sql=clean_sql,
+                dialect=dialect,
+                start_line=statement_start_line,
+                parameters=declared_params,
+                slots=declared_slots,
+                has_includes=has_includes,
+                slot_spans=slot_spans,
+            )
+            if not statement.slots and not has_includes:
                 SQLFileLoader._check_declared_parameters(
                     clean_sql,
                     declared_params,
@@ -1149,15 +1195,7 @@ class SQLFileLoader:
                     dialect=dialect,
                 )
 
-            statements[normalized_name] = NamedStatement(
-                name=normalized_name,
-                sql=clean_sql,
-                dialect=dialect,
-                start_line=statement_start_line,
-                parameters=declared_params,
-                slots=slots,
-                has_includes=has_includes,
-            )
+            statements[normalized_name] = statement
             if debug_enabled:
                 log_with_context(
                     logger, logging.DEBUG, "sql.parse", file_path=file_path, query_name=normalized_name, dialect=dialect
@@ -1338,8 +1376,9 @@ class SQLFileLoader:
         self._invalidate_resolved()
 
     def _invalidate_resolved(self) -> None:
-        """Drop include-resolved text and compiled statements that depend on fragments."""
+        """Drop include-resolved text, cached resolved slot spans, and compiled statements that depend on fragments."""
         self._resolved_text.clear()
+        self._resolved_slots.clear()
         stale_names = [
             name
             for name in self._compiled_statements
@@ -1349,15 +1388,28 @@ class SQLFileLoader:
             del self._compiled_statements[name]
 
     def _fill_slots(
-        self, safe_name: str, resolved_text: str, provided: "dict[str, Any]", dialect: "str | None"
+        self,
+        safe_name: str,
+        resolved_text: str,
+        provided: "dict[str, Any]",
+        dialect: "str | None",
+        *,
+        declared_slots: "tuple[SlotDeclaration, ...] | None" = None,
+        slot_spans: "tuple[tuple[int, int, str], ...] | None" = None,
     ) -> "tuple[str, dict[str, Any]]":
         """Replace slot markers in resolved statement text with provided values or defaults.
+
+        Uses precomputed ``(declared_slots, slot_spans)`` so filling string,
+        sqlglot expression, and parameterized ``SQL`` slot values executes zero
+        comment scans and a single slice-join pass over the statement text.
 
         Args:
             safe_name: Normalized, registered statement name.
             resolved_text: Statement text with includes resolved.
             provided: Slot values keyed by slot name.
             dialect: Dialect used to render sqlglot expression values.
+            declared_slots: Optional cached ordered slot declarations for ``resolved_text``.
+            slot_spans: Optional cached ``(start, end, name)`` marker spans in ``resolved_text``.
 
         Returns:
             The filled SQL text and the named parameters contributed by ``SQL`` values.
@@ -1366,7 +1418,12 @@ class SQLFileLoader:
             SQLSlotError: If a slot is unknown or missing, or parameter names collide.
             TypeError: If a slot value has an unsupported type.
         """
-        declared = self._merge_slot_markers(self._queries[safe_name].slots, resolved_text)
+        resolved_spans = NamedStatement._compute_slot_spans(resolved_text) if slot_spans is None else slot_spans
+        declared = (
+            _merge_slot_spans(self._queries[safe_name].slots, resolved_spans)
+            if declared_slots is None
+            else declared_slots
+        )
         slot_names = {slot.name for slot in declared}
         unknown_names = sorted(slot_name for slot_name in provided if slot_name not in slot_names)
         if unknown_names:
@@ -1377,9 +1434,9 @@ class SQLFileLoader:
             return resolved_text, {}
 
         fills: dict[str, str] = {}
-        body_fills: dict[str, str] = {}
         merged_parameters: dict[str, Any] = {}
-        parameter_sources: dict[str, str] = {}
+        parameter_sources: dict[str, str] | None = None
+        statement_slots: set[str] | None = None
         for slot in declared:
             if slot.name in provided:
                 fill_text, fill_parameters, is_statement = self._render_slot_value(
@@ -1392,21 +1449,42 @@ class SQLFileLoader:
             if "--" in fill_text:
                 fill_text = f"{fill_text}\n"
             fills[slot.name] = fill_text
-            body_fills[slot.name] = " " if is_statement else fill_text
-            for parameter_name, parameter_value in fill_parameters.items():
-                if parameter_name in merged_parameters and not self._same_parameter_value(
-                    merged_parameters[parameter_name], parameter_value
-                ):
-                    raise SQLSlotError(
-                        safe_name,
-                        f"parameter '{parameter_name}' is supplied by both slot "
-                        f"'{parameter_sources[parameter_name]}' and slot '{slot.name}' with different values",
-                    )
-                merged_parameters[parameter_name] = parameter_value
-                parameter_sources.setdefault(parameter_name, slot.name)
+            if is_statement:
+                if statement_slots is None:
+                    statement_slots = {slot.name}
+                else:
+                    statement_slots.add(slot.name)
+            if fill_parameters:
+                if parameter_sources is None:
+                    parameter_sources = {}
+                for parameter_name, parameter_value in fill_parameters.items():
+                    if parameter_name in merged_parameters and not self._same_parameter_value(
+                        merged_parameters[parameter_name], parameter_value
+                    ):
+                        raise SQLSlotError(
+                            safe_name,
+                            f"parameter '{parameter_name}' is supplied by both slot "
+                            f"'{parameter_sources[parameter_name]}' and slot '{slot.name}' with different values",
+                        )
+                    merged_parameters[parameter_name] = parameter_value
+                    parameter_sources.setdefault(parameter_name, slot.name)
 
-        if merged_parameters:
-            body_text = self._substitute_slot_markers(resolved_text, body_fills)
+        if merged_parameters and parameter_sources is not None:
+            parts: list[str] = []
+            body_parts: list[str] = []
+            last_end = 0
+            for start, end, slot_name in resolved_spans:
+                prefix = resolved_text[last_end:start]
+                parts.append(prefix)
+                body_parts.append(prefix)
+                fill_value = fills[slot_name]
+                parts.append(fill_value)
+                body_parts.append(" " if (statement_slots is not None and slot_name in statement_slots) else fill_value)
+                last_end = end
+            suffix = resolved_text[last_end:]
+            parts.append(suffix)
+            body_parts.append(suffix)
+            body_text = "".join(body_parts)
             body_names = {
                 info.name
                 for info in _LOADER_PARAMETER_VALIDATOR.extract_parameters(body_text, dialect=dialect)
@@ -1419,7 +1497,8 @@ class SQLFileLoader:
                         f"parameter '{parameter_name}' from slot '{source_slot}' collides with a placeholder "
                         "in the statement",
                     )
-        return self._substitute_slot_markers(resolved_text, fills), merged_parameters
+            return "".join(parts), merged_parameters
+        return self._substitute_slot_spans(resolved_text, fills, resolved_spans), merged_parameters
 
     @staticmethod
     def _render_slot_value(
@@ -1463,6 +1542,58 @@ class SQLFileLoader:
         )
         raise TypeError(msg)
 
+    def _resolve_statement(
+        self, safe_name: str
+    ) -> "tuple[str, tuple[SlotDeclaration, ...], tuple[tuple[int, int, str], ...]]":
+        """Return resolved SQL text along with cached ``(declared_slots, slot_spans)``.
+
+        Statements without includes reuse the immutable ``(declared_slots, slot_spans)``
+        cached on ``NamedStatement`` with zero comment scans. Include-bearing statements
+        resolve includes once and cache their resolved text and slot metadata until
+        fragments change.
+        """
+        statement = self._queries[safe_name]
+        if not statement.slots and not statement.has_includes:
+            return statement.sql, (), ()
+
+        cached_text = self._resolved_text.get(safe_name)
+        if cached_text is not None:
+            if not statement.has_includes:
+                return cached_text, statement.declared_slots, statement.slot_spans
+            cached_slots = self._resolved_slots.get(safe_name)
+            if cached_slots is not None:
+                return cached_text, cached_slots[0], cached_slots[1]
+
+        if not statement.has_includes:
+            resolved_text = statement.sql
+            slot_spans = statement.slot_spans
+            declared_slots = statement.declared_slots
+        else:
+            resolved_text = self._resolve_includes(
+                statement.sql, namespace=self._namespace_of(safe_name), stack=(), include_spans=None
+            )
+            slot_spans = NamedStatement._compute_slot_spans(resolved_text)
+            declared_slots = _merge_slot_spans(statement.slots, slot_spans) if slot_spans else statement.slots
+
+        if statement.slots:
+            marker_names = {slot_name for _, _, slot_name in slot_spans}
+            for slot in statement.slots:
+                if slot.name not in marker_names:
+                    file_path = self._query_to_file.get(safe_name, "<directly added>")
+                    raise SQLFileParseError(
+                        file_path,
+                        file_path,
+                        ValueError(
+                            f"Slot '{slot.name}' declared for query '{safe_name}' has no /* slot: {slot.name} */ marker"
+                        ),
+                        line=statement.start_line + 1,
+                    )
+
+        self._resolved_text[safe_name] = resolved_text
+        if statement.has_includes:
+            self._resolved_slots[safe_name] = (declared_slots, slot_spans)
+        return resolved_text, declared_slots, slot_spans
+
     def _resolve_statement_text(self, safe_name: str) -> str:
         """Return a loaded statement's text with includes resolved.
 
@@ -1479,33 +1610,7 @@ class SQLFileLoader:
             SQLStatementNotFoundError: If an included fragment does not exist.
             SQLFileParseError: If a declared slot has no marker or the includes form a cycle.
         """
-        statement = self._queries[safe_name]
-        if not statement.slots and not statement.has_includes:
-            return statement.sql
-        cached_text = self._resolved_text.get(safe_name)
-        if cached_text is not None:
-            return cached_text
-
-        resolved_text = self._resolve_includes(
-            statement.sql,
-            namespace=self._namespace_of(safe_name),
-            stack=(),
-            include_spans=None if statement.has_includes else (),
-        )
-        marker_names = {match.group(1) for match in self._slot_markers(resolved_text)}
-        for slot in statement.slots:
-            if slot.name not in marker_names:
-                file_path = self._query_to_file.get(safe_name, "<directly added>")
-                raise SQLFileParseError(
-                    file_path,
-                    file_path,
-                    ValueError(
-                        f"Slot '{slot.name}' declared for query '{safe_name}' has no /* slot: {slot.name} */ marker"
-                    ),
-                    line=statement.start_line + 1,
-                )
-        self._resolved_text[safe_name] = resolved_text
-        return resolved_text
+        return self._resolve_statement(safe_name)[0]
 
     def _resolve_includes(
         self,
@@ -1634,30 +1739,28 @@ class SQLFileLoader:
         return name.rpartition(".")[0] or None
 
     @staticmethod
-    def _substitute_slot_markers(text: str, fills: "dict[str, str]") -> str:
-        """Replace every ``/* slot: name */`` marker in ``text`` with ``fills[name]``."""
+    def _substitute_slot_spans(
+        text: str, fills: "dict[str, str]", slot_spans: "tuple[tuple[int, int, str], ...]"
+    ) -> str:
+        """Replace precomputed slot marker spans in ``text`` with ``fills[name]``."""
         parts: list[str] = []
         last_end = 0
-        for match in SQLFileLoader._slot_markers(text):
-            parts.append(text[last_end : match.start()])
-            parts.append(fills[match.group(1)])
-            last_end = match.end()
+        for start, end, slot_name in slot_spans:
+            parts.append(text[last_end:start])
+            parts.append(fills[slot_name])
+            last_end = end
         parts.append(text[last_end:])
         return "".join(parts)
 
     @staticmethod
+    def _substitute_slot_markers(text: str, fills: "dict[str, str]") -> str:
+        """Replace every ``/* slot: name */`` marker in ``text`` with ``fills[name]``."""
+        return SQLFileLoader._substitute_slot_spans(text, fills, NamedStatement._compute_slot_spans(text))
+
+    @staticmethod
     def _merge_slot_markers(declared: "tuple[SlotDeclaration, ...]", text: str) -> "tuple[SlotDeclaration, ...]":
         """Append undeclared slot markers found in ``text`` to declared slots as required slots."""
-        known_names = {slot.name for slot in declared}
-        required: list[SlotDeclaration] = []
-        for match in SQLFileLoader._slot_markers(text):
-            slot_name = match.group(1)
-            if slot_name not in known_names:
-                known_names.add(slot_name)
-                required.append(SlotDeclaration(slot_name))
-        if not required:
-            return declared
-        return (*declared, *required)
+        return _merge_slot_spans(declared, NamedStatement._compute_slot_spans(text))
 
     @staticmethod
     def _slot_markers(text: str) -> "list[re.Match[str]]":
@@ -1734,6 +1837,101 @@ def _normalize_dialect(dialect: str) -> str:
     return DIALECT_ALIASES.get(normalized, normalized)
 
 
+def _merge_slot_spans(
+    declared: "tuple[SlotDeclaration, ...]", slot_spans: "tuple[tuple[int, int, str], ...]"
+) -> "tuple[SlotDeclaration, ...]":
+    """Append undeclared slot names from ``slot_spans`` to ``declared`` as required slots."""
+    if not slot_spans:
+        return declared
+    known_names = {slot.name for slot in declared}
+    required: list[SlotDeclaration] = []
+    for _, _, slot_name in slot_spans:
+        if slot_name not in known_names:
+            known_names.add(slot_name)
+            required.append(SlotDeclaration(slot_name))
+    if not required:
+        return declared
+    return (*declared, *required)
+
+
+def _extract_statement_markers(sql: str) -> "tuple[tuple[tuple[int, int, str], ...], bool]":
+    """Extract slot marker spans and include presence from SQL in a single comment scan."""
+    if "/*" not in sql or ("slot" not in sql and "include" not in sql):
+        return (), False
+    return _extract_statement_markers_from_comments(sql, 0, len(sql), _scan_sql_comments(sql), 0)
+
+
+def _extract_include_spans_from_comments(
+    clean_sql: str, clean_start: int, clean_end: int, all_comments: "list[tuple[int, int, bool]]", comment_idx: int
+) -> "tuple[tuple[int, int, str], ...]":
+    """Extract include marker spans from pre-scanned file comments within ``[clean_start, clean_end)``."""
+    if "include" not in clean_sql:
+        return ()
+    total_comments = len(all_comments)
+    spans: list[tuple[int, int, str]] = []
+    idx = comment_idx
+    while idx < total_comments:
+        c_start, c_end, is_block = all_comments[idx]
+        if c_start >= clean_end:
+            break
+        if is_block and c_start >= clean_start and c_end <= clean_end:
+            rel_start = c_start - clean_start
+            rel_end = c_end - clean_start
+            inc_match = INCLUDE_MARKER_PATTERN.fullmatch(clean_sql, rel_start, rel_end)
+            if inc_match is not None:
+                spans.append((rel_start, rel_end, inc_match.group(1)))
+        idx += 1
+    return tuple(spans)
+
+
+def _extract_statement_markers_from_comments(
+    clean_sql: str, clean_start: int, clean_end: int, all_comments: "list[tuple[int, int, bool]]", comment_idx: int
+) -> "tuple[tuple[tuple[int, int, str], ...], bool]":
+    """Extract slot marker spans and include presence from pre-scanned file comments."""
+    check_slots = "slot" in clean_sql
+    check_includes = "include" in clean_sql
+    if not check_slots and not check_includes:
+        return (), False
+    total_comments = len(all_comments)
+    slot_spans: list[tuple[int, int, str]] = []
+    has_includes = False
+    idx = comment_idx
+    while idx < total_comments:
+        c_start, c_end, is_block = all_comments[idx]
+        if c_start >= clean_end:
+            break
+        if is_block and c_start >= clean_start and c_end <= clean_end:
+            rel_start = c_start - clean_start
+            rel_end = c_end - clean_start
+            if check_slots:
+                slot_match = SLOT_MARKER_PATTERN.fullmatch(clean_sql, rel_start, rel_end)
+                if slot_match is not None:
+                    slot_spans.append((rel_start, rel_end, slot_match.group(1)))
+                    idx += 1
+                    continue
+            if (
+                check_includes
+                and not has_includes
+                and INCLUDE_MARKER_PATTERN.fullmatch(clean_sql, rel_start, rel_end) is not None
+            ):
+                has_includes = True
+        idx += 1
+    return tuple(slot_spans), has_includes
+
+
+def _skip_doubled_quote_native(text: str, pos: i64, length: i64, quote: str, quote_code: i64) -> i64:
+    """Advance past a single- or double-quoted SQL literal with doubled-quote escapes."""
+    scan: i64 = pos + 1
+    while True:
+        close: i64 = text.find(quote, scan)
+        if close == -1:
+            return length
+        if close + 1 < length and ord(text[close + 1]) == quote_code:
+            scan = close + 2
+            continue
+        return close + 1
+
+
 def _scan_sql_comments_native(text: str) -> "list[tuple[int, int, bool]]":
     """Locate SQL comments using an unboxed index scanner for compiled builds."""
     comments: list[tuple[int, int, bool]] = []
@@ -1743,7 +1941,7 @@ def _scan_sql_comments_native(text: str) -> "list[tuple[int, int, bool]]":
         code: i64 = ord(text[pos])
         if code == _ORD_DASH:
             if pos + 1 < length and ord(text[pos + 1]) == _ORD_DASH:
-                end = text.find("\n", pos + 2)
+                end: i64 = text.find("\n", pos + 2)
                 end_pos: i64 = length if end == -1 else end
                 comments.append((pos, end_pos, False))
                 pos = end_pos
@@ -1757,19 +1955,10 @@ def _scan_sql_comments_native(text: str) -> "list[tuple[int, int, bool]]":
                 pos = end_pos
                 continue
             pos += 1
-        elif code in (_ORD_SINGLE_QUOTE, _ORD_DOUBLE_QUOTE):
-            quote = "'" if code == _ORD_SINGLE_QUOTE else '"'
-            scan = pos + 1
-            while True:
-                close = text.find(quote, scan)
-                if close == -1:
-                    pos = length
-                    break
-                if close + 1 < length and text[close + 1] == quote:
-                    scan = close + 2
-                    continue
-                pos = close + 1
-                break
+        elif code == _ORD_SINGLE_QUOTE:
+            pos = _skip_doubled_quote_native(text, pos, length, "'", _ORD_SINGLE_QUOTE)
+        elif code == _ORD_DOUBLE_QUOTE:
+            pos = _skip_doubled_quote_native(text, pos, length, '"', _ORD_DOUBLE_QUOTE)
         elif code == _ORD_DOLLAR:
             tag_idx: i64 = pos + 1
             while tag_idx < length:
@@ -1784,7 +1973,7 @@ def _scan_sql_comments_native(text: str) -> "list[tuple[int, int, bool]]":
                 break
             if tag_idx < length and ord(text[tag_idx]) == _ORD_DOLLAR:
                 tag = text[pos : tag_idx + 1]
-                close = text.find(tag, tag_idx + 1)
+                close: i64 = text.find(tag, tag_idx + 1)
                 pos = length if close == -1 else close + len(tag)
                 continue
             pos += 1
