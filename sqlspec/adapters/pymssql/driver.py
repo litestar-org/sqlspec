@@ -601,16 +601,12 @@ class PymssqlDriver(SyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         normalized_params = normalize_execute_parameters(params) if isinstance(params, list) else params
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
         if not normalized_params or has_literal_percent(
-            cached.compiled_sql, normalized_params, self.statement_config.parameter_validator
+            wire_sql, normalized_params, self.statement_config.parameter_validator
         ):
             statement = self._build_cached_statement(
-                sql,
-                normalized_params,
-                cached,
-                normalized_params or None,
-                params_are_simple=True,
-                compiled_sql=cached.compiled_sql,
+                sql, normalized_params, cached, normalized_params or None, params_are_simple=True, compiled_sql=wire_sql
             )
             return self._execute_cached_statement(statement)
         return super()._execute_cache_hit(sql, normalized_params, cached)

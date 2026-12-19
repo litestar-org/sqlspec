@@ -2697,7 +2697,7 @@ def execute_raw_select_hit(
             cursor.execute(compiled_sql, parameters or {}, **state.fetch_kwargs)
             description = cursor.description
             if description is None:
-                return None
+                return [], [], "tuple"
             fetched_data = cursor.fetchall()
             column_names, requires_lob_coercion = resolve_row_metadata(
                 description, driver_features, state.row_metadata_cache
@@ -2780,7 +2780,7 @@ async def execute_raw_select_hit_async(
             await cursor.execute(compiled_sql, parameters or {}, **state.fetch_kwargs)
             description = cursor.description
             if description is None:
-                return None
+                return [], [], "tuple"
             fetched_data = await cursor.fetchall()
             column_names, requires_lob_coercion = resolve_row_metadata(
                 description, driver_features, state.row_metadata_cache

@@ -476,10 +476,11 @@ class Pg8000Driver(SyncDriverAdapterBase):
     def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
         expected_percents = cached.parameter_profile.total_count if params else 0
-        if cached.compiled_sql.count("%") != expected_percents:
+        if wire_sql.count("%") != expected_percents:
             statement = self._build_cached_statement(
-                sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )
             return self._execute_cached_statement(statement)
         return super()._execute_cache_hit(sql, params, cached)

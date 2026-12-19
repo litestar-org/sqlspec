@@ -406,6 +406,24 @@ class OracleSyncDriver(SyncDriverAdapterBase):
     _pipeline_support: ClassVar[bool] = False
     _pipeline_support_reason: ClassVar[str] = "asyncio_thin_required"
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags for Oracle sync drivers.
+
+        ``OracleSyncDriver.execute`` only adds optional ``suspend_on_success`` handling
+        and delegates standard calls directly to ``SyncDriverAdapterBase.execute``, so
+        raw-select fast paths remain safe unless a subclass overrides ``execute``.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleSyncDriver.execute,
+            uses_default_prepare_params,
+            uses_default_cache_hit,
+        )
+
     def __init__(
         self,
         connection: OracleSyncConnection,
@@ -1574,6 +1592,24 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
     )
     dialect: "DialectType | None" = "oracle"
     export_integers_may_widen: ClassVar[bool] = True
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags for Oracle async drivers.
+
+        ``OracleAsyncDriver.execute`` only adds optional ``suspend_on_success`` handling
+        and delegates standard calls directly to ``AsyncDriverAdapterBase.execute``, so
+        raw-select fast paths remain safe unless a subclass overrides ``execute``.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleAsyncDriver.execute,
+            uses_default_prepare_params,
+            uses_default_cache_hit,
+        )
 
     def __init__(
         self,

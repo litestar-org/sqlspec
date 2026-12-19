@@ -424,15 +424,14 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
     async def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
         if (
-            "%" in cached.compiled_sql
-            and escape_literal_percent(
-                cached.compiled_sql, params or (None,), self.statement_config.parameter_validator
-            )
-            != cached.compiled_sql
+            "%" in wire_sql
+            and escape_literal_percent(wire_sql, params or (None,), self.statement_config.parameter_validator)
+            != wire_sql
         ):
             statement = self._build_cached_statement(
-                sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )
             return await self._execute_cached_statement(statement)
         return await super()._execute_cache_hit(sql, params, cached)

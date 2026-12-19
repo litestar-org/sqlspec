@@ -3856,6 +3856,7 @@ _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
     "build_cached_select_result",
     "collect_rows",
     "handle_database_exceptions",
+    "prepare_driver_parameters",
     "resolve_last_inserted_id",
     "resolve_rowcount",
     "with_cursor",
@@ -4037,10 +4038,12 @@ def run_cached_execute_many(
         return None
     config = driver.statement_config
     param_config = config.parameter_config
+    uses_default_prepare_params = driver._uses_default_prepare_params
+    many_executor = None if config.enable_sqlcommenter else driver._execute_many_hit_executor
     if (
         param_config.ast_transformer is not None
         or config._has_output_transformer
-        or not driver._uses_default_prepare_params
+        or (not uses_default_prepare_params and many_executor is None)
     ):
         return None
     runtime = driver._observability
@@ -4104,11 +4107,13 @@ def run_cached_execute_many(
     if type(prepared_sets) is tuple:
         prepared_sets = list(prepared_sets)
 
-    many_executor = driver._execute_many_hit_executor
-    if many_executor is not None and not config.enable_sqlcommenter:
+    if many_executor is not None:
         outcome = many_executor(driver.connection, statement, prepared_sets, cached, config, driver._cache_hit_state)
         if outcome is not None:
             return outcome
+
+    if not uses_default_prepare_params:
+        return None
 
     wire_sql = driver._format_wire_sql(cached.compiled_sql)
     return driver._execute_cached_many(statement, prepared_sets, cached, wire_sql)
