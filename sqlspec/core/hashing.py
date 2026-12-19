@@ -6,6 +6,7 @@ filters, and AST sub-expressions.
 
 import hashlib
 from collections.abc import Mapping
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, final
 
 from mypy_extensions import mypyc_attr
@@ -16,9 +17,11 @@ from sqlspec.core.parameters._types import TypedParameter
 from sqlspec.utils.type_guards import is_expression
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from _thread import LockType as _StdLockType
+    from collections.abc import Callable, Sequence
 
     from librt.strings import BytesWriter
+    from librt.threading import Lock as _LibrtLock
 
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.statement import SQL
@@ -29,6 +32,15 @@ try:
     _HAS_LIBRT_STRINGS = True
 except ImportError:
     _HAS_LIBRT_STRINGS = False
+
+try:
+    from librt.threading import Lock as _NativeLock
+
+    _Lock: "Callable[[], _LibrtLock | _StdLockType]" = _NativeLock
+except ImportError:
+    from threading import Lock as _FallbackLock
+
+    _Lock = _FallbackLock
 
 __all__ = (
     "hash_expression",
@@ -46,21 +58,26 @@ _PAIR_ARG_COUNT: Final[int] = 2
 _ARG_COUNT_HEADER_LIMIT: Final[int] = 32
 _LIST_LEN_HEADER_LIMIT: Final[int] = 64
 _STR_LEN_HEADER_LIMIT: Final[int] = 128
+_SMALL_INT_MIN: Final[int] = -16
+_SMALL_INT_MAX: Final[int] = 256
+_HEADER_CACHE_LOCK = _Lock()
 _EXPR_TYPE_HEADERS: dict[type, bytes] = {}
 _VALUE_TYPE_HEADERS: dict[type, bytes] = {}
 _ARG_COUNT_HEADERS: Final[tuple[bytes, ...]] = tuple(f"A{i};".encode("ascii") for i in range(_ARG_COUNT_HEADER_LIMIT))
 _LIST_LEN_HEADERS: Final[tuple[bytes, ...]] = tuple(f"L{i};".encode("ascii") for i in range(_LIST_LEN_HEADER_LIMIT))
 _STR_LEN_HEADERS: Final[tuple[bytes, ...]] = tuple(f"S{i}:".encode("ascii") for i in range(_STR_LEN_HEADER_LIMIT))
+_SMALL_INT_TOKENS: Final[tuple[bytes, ...]] = tuple(
+    f"I{i};".encode("ascii") for i in range(_SMALL_INT_MIN, _SMALL_INT_MAX + 1)
+)
 _PARAM_SIG_LEN_HEADERS: Final[tuple[bytes, ...]] = tuple(
     f"|P{i};".encode("ascii") for i in range(_ARG_COUNT_HEADER_LIMIT)
 )
-_BYTE_DEFAULT_NULLS: Final[int] = ord("d")
-_BYTE_EXPLICIT_NULLS: Final[int] = ord("x")
-_BYTE_INT_PREFIX: Final[int] = ord("I")
-_BYTE_SEMICOLON: Final[int] = ord(";")
+_DEFAULT_NULLS_BYTES: Final[bytes] = b"d"
+_EXPLICIT_NULLS_BYTES: Final[bytes] = b"x"
 _BOOL_TRUE_BYTES: Final[bytes] = b"BT"
 _BOOL_FALSE_BYTES: Final[bytes] = b"BF"
 _DEFAULT_DIALECT_BYTES: Final[bytes] = b"|DS7:default"
+_DICT_ITEM_SORT_KEY: Final = itemgetter(0)
 
 
 def hash_expression(expr: "exp.Expr | None", _seen: "set[int] | None" = None) -> int:
@@ -338,23 +355,56 @@ _COMMENTS_ARG_KEY: Final[_ArgKey] = _ArgKey("comments")
 
 
 def _get_arg_key(name: str) -> _ArgKey:
+    global _ARG_KEY_CACHE
+    cached = _ARG_KEY_CACHE.get(name)
+    if cached is not None:
+        return cached
     key = _ArgKey(name)
-    if len(_ARG_KEY_CACHE) < _DIGEST_HEADER_CACHE_LIMIT:
-        _ARG_KEY_CACHE[name] = key
+    with _HEADER_CACHE_LOCK:
+        current = _ARG_KEY_CACHE
+        existing = current.get(name)
+        if existing is not None:
+            return existing
+        if len(current) < _DIGEST_HEADER_CACHE_LIMIT:
+            updated = current.copy()
+            updated[name] = key
+            _ARG_KEY_CACHE = updated
     return key
 
 
 def _get_expr_type_header(node_type: type) -> bytes:
+    global _EXPR_TYPE_HEADERS
+    cached = _EXPR_TYPE_HEADERS.get(node_type)
+    if cached is not None:
+        return cached
     header = b"E" + node_type.__name__.encode() + b";"
-    if len(_EXPR_TYPE_HEADERS) < _DIGEST_HEADER_CACHE_LIMIT:
-        _EXPR_TYPE_HEADERS[node_type] = header
+    with _HEADER_CACHE_LOCK:
+        current = _EXPR_TYPE_HEADERS
+        existing = current.get(node_type)
+        if existing is not None:
+            return existing
+        if len(current) < _DIGEST_HEADER_CACHE_LIMIT:
+            updated = current.copy()
+            updated[node_type] = header
+            _EXPR_TYPE_HEADERS = updated
     return header
 
 
 def _get_value_type_header(node_type: type) -> bytes:
+    global _VALUE_TYPE_HEADERS
+    cached = _VALUE_TYPE_HEADERS.get(node_type)
+    if cached is not None:
+        return cached
     header = b"V" + node_type.__name__.encode() + b":"
-    if len(_VALUE_TYPE_HEADERS) < _DIGEST_HEADER_CACHE_LIMIT:
-        _VALUE_TYPE_HEADERS[node_type] = header
+    with _HEADER_CACHE_LOCK:
+        current = _VALUE_TYPE_HEADERS
+        existing = current.get(node_type)
+        if existing is not None:
+            return existing
+        if len(current) < _DIGEST_HEADER_CACHE_LIMIT:
+            updated = current.copy()
+            updated[node_type] = header
+            _VALUE_TYPE_HEADERS = updated
     return header
 
 
@@ -372,7 +422,9 @@ def _push_expression_args(node: "exp.Expression", stack: "list[Any]") -> int:
         if value is not None:
             stack.append(value)
             cached_key = arg_key_cache.get(name)
-            stack.append(cached_key if cached_key is not None else _get_arg_key(name))
+            if cached_key is None:
+                cached_key = _get_arg_key(name)
+            stack.append(cached_key)
     elif arg_len == _PAIR_ARG_COUNT:
         it = iter(args.items())
         k1, v1 = next(it)
@@ -382,11 +434,16 @@ def _push_expression_args(node: "exp.Expression", stack: "list[Any]") -> int:
         if v1 is not None:
             stack.append(v1)
             cached_key = arg_key_cache.get(k1)
-            stack.append(cached_key if cached_key is not None else _get_arg_key(k1))
+            if cached_key is None:
+                cached_key = _get_arg_key(k1)
+                arg_key_cache = _ARG_KEY_CACHE
+            stack.append(cached_key)
         if v2 is not None:
             stack.append(v2)
             cached_key = arg_key_cache.get(k2)
-            stack.append(cached_key if cached_key is not None else _get_arg_key(k2))
+            if cached_key is None:
+                cached_key = _get_arg_key(k2)
+            stack.append(cached_key)
     elif arg_len > _PAIR_ARG_COUNT:
         for name in sorted(args, reverse=True):
             value = args[name]
@@ -394,17 +451,35 @@ def _push_expression_args(node: "exp.Expression", stack: "list[Any]") -> int:
                 continue
             stack.append(value)
             cached_key = arg_key_cache.get(name)
-            stack.append(cached_key if cached_key is not None else _get_arg_key(name))
+            if cached_key is None:
+                cached_key = _get_arg_key(name)
+                arg_key_cache = _ARG_KEY_CACHE
+            stack.append(cached_key)
     return (len(stack) - pending) >> 1
 
 
 def _push_dict_items(node: "dict[Any, Any]", stack: "list[Any]") -> None:
+    if not node:
+        return
     arg_key_cache = _ARG_KEY_CACHE
-    for key in sorted(node, key=repr, reverse=True):
-        stack.append(node[key])
+    if len(node) == 1:
+        key, value = next(iter(node.items()))
         key_repr = repr(key)
+        stack.append(value)
         cached_key = arg_key_cache.get(key_repr)
-        stack.append(cached_key if cached_key is not None else _get_arg_key(key_repr))
+        if cached_key is None:
+            cached_key = _get_arg_key(key_repr)
+        stack.append(cached_key)
+        return
+    items = [(repr(key), value) for key, value in node.items()]
+    items.sort(key=_DICT_ITEM_SORT_KEY, reverse=True)
+    for key_repr, value in items:
+        stack.append(value)
+        cached_key = arg_key_cache.get(key_repr)
+        if cached_key is None:
+            cached_key = _get_arg_key(key_repr)
+            arg_key_cache = _ARG_KEY_CACHE
+        stack.append(cached_key)
 
 
 def _build_fingerprint_bytes_writer(
@@ -412,116 +487,10 @@ def _build_fingerprint_bytes_writer(
 ) -> bytes:
     """Stream an expression AST and cache metadata into a single ``BytesWriter``."""
     writer = BytesWriter()
-    _write_expression_ast(writer, expr)
-    _write_fingerprint_metadata(writer, parameter_signature, dialect, schema, settings)
+    write = writer.write
+    _emit_expression_ast(write, expr)
+    _emit_fingerprint_metadata(write, parameter_signature, dialect, schema, settings)
     return writer.getvalue()
-
-
-def _write_expression_ast(writer: "BytesWriter", expr: "exp.Expr") -> None:
-    ordinals: dict[int, int] = {}
-    stack: list[Any] = [expr]
-    arg_count_headers = _ARG_COUNT_HEADERS
-    list_len_headers = _LIST_LEN_HEADERS
-    str_len_headers = _STR_LEN_HEADERS
-    expr_headers = _EXPR_TYPE_HEADERS
-    value_headers = _VALUE_TYPE_HEADERS
-    while stack:
-        node = stack.pop()
-        if isinstance(node, _ArgKey):
-            writer.write(node.header)
-            continue
-        node_type = type(node)
-        if node_type is str:
-            encoded: bytes = node.encode("utf-8", "surrogatepass")
-            enc_len = len(encoded)
-            writer.write(str_len_headers[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
-            writer.write(encoded)
-            continue
-        if node_type is bool:
-            writer.write(_BOOL_TRUE_BYTES if node else _BOOL_FALSE_BYTES)
-            continue
-        if node_type is int:
-            writer.append(_BYTE_INT_PREFIX)
-            writer.write(str(node).encode("ascii"))
-            writer.append(_BYTE_SEMICOLON)
-            continue
-        if isinstance(node, exp.Expression):
-            node_id = id(node)
-            first_visit = ordinals.get(node_id)
-            if first_visit is not None:
-                writer.write(b"R%d;" % first_visit)
-                continue
-            ordinals[node_id] = len(ordinals)
-            header = expr_headers.get(node_type)
-            writer.write(header if header is not None else _get_expr_type_header(node_type))
-            if node_type is exp.Ordered:
-                if has_default_nulls(node):
-                    writer.append(_BYTE_DEFAULT_NULLS)
-                if has_explicit_nulls(node):
-                    writer.append(_BYTE_EXPLICIT_NULLS)
-            pushed_pairs = _push_expression_args(node, stack)
-            writer.write(
-                arg_count_headers[pushed_pairs] if pushed_pairs < _ARG_COUNT_HEADER_LIMIT else b"A%d;" % pushed_pairs
-            )
-            continue
-        if node_type is list or node_type is tuple:
-            seq_len = len(node)
-            writer.write(list_len_headers[seq_len] if seq_len < _LIST_LEN_HEADER_LIMIT else b"L%d;" % seq_len)
-            if seq_len:
-                stack.extend(node[::-1])
-            continue
-        if node_type is dict or isinstance(node, dict):
-            writer.write(b"M%d;" % len(node))
-            _push_dict_items(node, stack)
-            continue
-        if isinstance(node, exp.Expr):
-            node_id = id(node)
-            first_visit = ordinals.get(node_id)
-            if first_visit is not None:
-                writer.write(b"R%d;" % first_visit)
-                continue
-            ordinals[node_id] = len(ordinals)
-            header = expr_headers.get(node_type)
-            writer.write(header if header is not None else _get_expr_type_header(node_type))
-            _write_digest_text(writer, node.sql(copy=False))
-            continue
-        v_header = value_headers.get(node_type)
-        writer.write(v_header if v_header is not None else _get_value_type_header(node_type))
-        _write_digest_text(writer, repr(node))
-
-
-def _write_fingerprint_metadata(
-    writer: "BytesWriter", parameter_signature: "tuple[str, ...]", dialect: Any, schema: Any, settings: Any
-) -> None:
-    sig_len = len(parameter_signature)
-    writer.write(_PARAM_SIG_LEN_HEADERS[sig_len] if sig_len < _ARG_COUNT_HEADER_LIMIT else b"|P%d;" % sig_len)
-    for param_name in parameter_signature:
-        _write_digest_text(writer, param_name)
-
-    if dialect is None:
-        writer.write(_DEFAULT_DIALECT_BYTES)
-    else:
-        writer.write(b"|D")
-        _write_digest_text(writer, dialect if type(dialect) is str else str(dialect))
-
-    if schema is None:
-        writer.write(b"|CN")
-    else:
-        writer.write(b"|C")
-        _write_digest_text(writer, repr(_freeze_cache_value(schema)))
-
-    if settings is None:
-        writer.write(b"|TN")
-    else:
-        writer.write(b"|T")
-        _write_digest_text(writer, repr(_freeze_cache_value(settings)))
-
-
-def _write_digest_text(writer: "BytesWriter", text: str) -> None:
-    encoded = text.encode("utf-8", "surrogatepass")
-    enc_len = len(encoded)
-    writer.write(_STR_LEN_HEADERS[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
-    writer.write(encoded)
 
 
 def _build_fingerprint_chunks(
@@ -529,116 +498,126 @@ def _build_fingerprint_chunks(
 ) -> bytes:
     """Stream an expression AST and cache metadata into ``list[bytes]`` chunks."""
     chunks: list[bytes] = []
-    _append_expression_ast(chunks, expr)
-    _append_fingerprint_metadata(chunks, parameter_signature, dialect, schema, settings)
+    append = chunks.append
+    _emit_expression_ast(append, expr)
+    _emit_fingerprint_metadata(append, parameter_signature, dialect, schema, settings)
     return b"".join(chunks)
 
 
-def _append_expression_ast(chunks: "list[bytes]", expr: "exp.Expr") -> None:
-    append = chunks.append
+def _emit_expression_ast(emit: "Callable[[bytes], Any]", expr: "exp.Expr") -> None:
     ordinals: dict[int, int] = {}
     stack: list[Any] = [expr]
     arg_count_headers = _ARG_COUNT_HEADERS
     list_len_headers = _LIST_LEN_HEADERS
     str_len_headers = _STR_LEN_HEADERS
+    small_int_tokens = _SMALL_INT_TOKENS
     expr_headers = _EXPR_TYPE_HEADERS
     value_headers = _VALUE_TYPE_HEADERS
     while stack:
         node = stack.pop()
         if isinstance(node, _ArgKey):
-            append(node.header)
+            emit(node.header)
             continue
         node_type = type(node)
         if node_type is str:
             encoded: bytes = node.encode("utf-8", "surrogatepass")
             enc_len = len(encoded)
-            append(str_len_headers[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
-            append(encoded)
+            emit(str_len_headers[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
+            emit(encoded)
             continue
         if node_type is bool:
-            append(_BOOL_TRUE_BYTES if node else _BOOL_FALSE_BYTES)
+            emit(_BOOL_TRUE_BYTES if node else _BOOL_FALSE_BYTES)
             continue
         if node_type is int:
-            append(b"I" + str(node).encode("ascii") + b";")
+            if _SMALL_INT_MIN <= node <= _SMALL_INT_MAX:
+                emit(small_int_tokens[node - _SMALL_INT_MIN])
+            else:
+                emit(b"I%d;" % node)
             continue
         if isinstance(node, exp.Expression):
             node_id = id(node)
             first_visit = ordinals.get(node_id)
             if first_visit is not None:
-                append(b"R%d;" % first_visit)
+                emit(b"R%d;" % first_visit)
                 continue
             ordinals[node_id] = len(ordinals)
             header = expr_headers.get(node_type)
-            append(header if header is not None else _get_expr_type_header(node_type))
+            if header is None:
+                header = _get_expr_type_header(node_type)
+                expr_headers = _EXPR_TYPE_HEADERS
+            emit(header)
             if node_type is exp.Ordered:
                 if has_default_nulls(node):
-                    append(b"d")
+                    emit(_DEFAULT_NULLS_BYTES)
                 if has_explicit_nulls(node):
-                    append(b"x")
+                    emit(_EXPLICIT_NULLS_BYTES)
             pushed_pairs = _push_expression_args(node, stack)
-            append(
-                arg_count_headers[pushed_pairs] if pushed_pairs < _ARG_COUNT_HEADER_LIMIT else b"A%d;" % pushed_pairs
-            )
+            emit(arg_count_headers[pushed_pairs] if pushed_pairs < _ARG_COUNT_HEADER_LIMIT else b"A%d;" % pushed_pairs)
             continue
         if node_type is list or node_type is tuple:
             seq_len = len(node)
-            append(list_len_headers[seq_len] if seq_len < _LIST_LEN_HEADER_LIMIT else b"L%d;" % seq_len)
+            emit(list_len_headers[seq_len] if seq_len < _LIST_LEN_HEADER_LIMIT else b"L%d;" % seq_len)
             if seq_len:
                 stack.extend(node[::-1])
             continue
         if node_type is dict or isinstance(node, dict):
-            append(b"M%d;" % len(node))
+            emit(b"M%d;" % len(node))
             _push_dict_items(node, stack)
             continue
         if isinstance(node, exp.Expr):
             node_id = id(node)
             first_visit = ordinals.get(node_id)
             if first_visit is not None:
-                append(b"R%d;" % first_visit)
+                emit(b"R%d;" % first_visit)
                 continue
             ordinals[node_id] = len(ordinals)
             header = expr_headers.get(node_type)
-            append(header if header is not None else _get_expr_type_header(node_type))
-            _append_digest_text(chunks, node.sql(copy=False))
+            if header is None:
+                header = _get_expr_type_header(node_type)
+                expr_headers = _EXPR_TYPE_HEADERS
+            emit(header)
+            _emit_digest_text(emit, node.sql(copy=False))
             continue
         v_header = value_headers.get(node_type)
-        append(v_header if v_header is not None else _get_value_type_header(node_type))
-        _append_digest_text(chunks, repr(node))
+        if v_header is None:
+            v_header = _get_value_type_header(node_type)
+            value_headers = _VALUE_TYPE_HEADERS
+        emit(v_header)
+        _emit_digest_text(emit, repr(node))
 
 
-def _append_fingerprint_metadata(
-    chunks: "list[bytes]", parameter_signature: "tuple[str, ...]", dialect: Any, schema: Any, settings: Any
+def _emit_fingerprint_metadata(
+    emit: "Callable[[bytes], Any]", parameter_signature: "tuple[str, ...]", dialect: Any, schema: Any, settings: Any
 ) -> None:
-    append = chunks.append
     sig_len = len(parameter_signature)
-    append(_PARAM_SIG_LEN_HEADERS[sig_len] if sig_len < _ARG_COUNT_HEADER_LIMIT else b"|P%d;" % sig_len)
+    emit(_PARAM_SIG_LEN_HEADERS[sig_len] if sig_len < _ARG_COUNT_HEADER_LIMIT else b"|P%d;" % sig_len)
     for param_name in parameter_signature:
-        _append_digest_text(chunks, param_name)
+        _emit_digest_text(emit, param_name)
 
     if dialect is None:
-        append(_DEFAULT_DIALECT_BYTES)
+        emit(_DEFAULT_DIALECT_BYTES)
     else:
-        append(b"|D")
-        _append_digest_text(chunks, dialect if type(dialect) is str else str(dialect))
+        emit(b"|D")
+        _emit_digest_text(emit, dialect if type(dialect) is str else str(dialect))
 
     if schema is None:
-        append(b"|CN")
+        emit(b"|CN")
     else:
-        append(b"|C")
-        _append_digest_text(chunks, repr(_freeze_cache_value(schema)))
+        emit(b"|C")
+        _emit_digest_text(emit, repr(_freeze_cache_value(schema)))
 
     if settings is None:
-        append(b"|TN")
+        emit(b"|TN")
     else:
-        append(b"|T")
-        _append_digest_text(chunks, repr(_freeze_cache_value(settings)))
+        emit(b"|T")
+        _emit_digest_text(emit, repr(_freeze_cache_value(settings)))
 
 
-def _append_digest_text(chunks: "list[bytes]", text: str) -> None:
+def _emit_digest_text(emit: "Callable[[bytes], Any]", text: str) -> None:
     encoded = text.encode("utf-8", "surrogatepass")
     enc_len = len(encoded)
-    chunks.append(_STR_LEN_HEADERS[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
-    chunks.append(encoded)
+    emit(_STR_LEN_HEADERS[enc_len] if enc_len < _STR_LEN_HEADER_LIMIT else b"S%d:" % enc_len)
+    emit(encoded)
 
 
 def _freeze_cache_value(value: Any) -> Any:

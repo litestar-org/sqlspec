@@ -7,6 +7,7 @@ Covers all hashing functions with edge cases, performance considerations, and ci
 
 import hashlib
 import math
+import threading
 from typing import Any
 from unittest.mock import Mock
 
@@ -929,3 +930,201 @@ def test_expression_cache_fingerprint_preserves_ordered_null_markers() -> None:
             assert _build_fingerprint_bytes_writer(expr, (), None, None, None) == _build_fingerprint_chunks(
                 expr, (), None, None, None
             )
+
+
+def test_expression_cache_fingerprint_golden_byte_identical_digests() -> None:
+    """Deduplicated AST walker produces byte-identical digests across complex ASTs, dicts, and ints."""
+    complex_expr = parse_one(
+        "SELECT /* hint */ u.id, u.name FROM users u "
+        "WHERE u.active = TRUE AND u.age > 18 "
+        "ORDER BY u.a ASC NULLS FIRST, u.b DESC NULLS LAST LIMIT 100 OFFSET 0"
+    )
+    mixed_expr = parse_one("SELECT a FROM t")
+    mixed_expr.args["bool_t"] = True
+    mixed_expr.args["bool_f"] = False
+    mixed_expr.args["i_neg_big"] = -1000
+    mixed_expr.args["i_neg_sm"] = -7
+    mixed_expr.args["i_zero"] = 0
+    mixed_expr.args["i_one"] = 1
+    mixed_expr.args["i_42"] = 42
+    mixed_expr.args["i_256"] = 256
+    mixed_expr.args["i_big"] = 999999
+    mixed_expr.args["d"] = {"z": 1, "a": 2, 10: "ten", "m": {"nested": [1, 2, 3]}}
+    mixed_expr.args["d1"] = {"only": 99}
+    mixed_expr.args["d0"] = {}
+
+    default_order = exp.select("a").from_("t").order_by(ordered(exp.column("a"), desc=False))
+    explicit_order = exp.select("a").from_("t").order_by(ordered(exp.column("a"), desc=False, nulls="first"))
+
+    golden_cases: list[tuple[exp.Expr, tuple[str, ...], Any, Any, Any, str, int]] = [
+        (parse_one("SELECT 1"), (), None, None, None, "f8ab16ab1c42a3a0d30f704c32a1610b", 84),
+        (
+            complex_expr,
+            ("tenant_id", "user_id"),
+            "postgres",
+            {"users": {"id": "INT", "tags": ["a", "b"]}},
+            {"enable_optimization": True, "max_depth": 4},
+            "2bb939428a4b4f4e6562a6fd49275a74",
+            1317,
+        ),
+        (mixed_expr, ("p1",), "sqlite", None, None, "f25ad0f68ead2634151d5f09d1c24aa2", 377),
+        (default_order, (), None, None, None, "5cc8ccac6d72c5bfabc6bdc7c50fef72", 301),
+        (explicit_order, (), None, None, None, "91f3b5efc63c2074fe43290be0aba4b2", 301),
+    ]
+
+    for expr, param_sig, dialect, schema, settings, expected_digest, expected_len in golden_cases:
+        chunks_payload = _build_fingerprint_chunks(expr, param_sig, dialect, schema, settings)
+        assert len(chunks_payload) == expected_len
+        if hashing_module._HAS_LIBRT_STRINGS:
+            assert _build_fingerprint_bytes_writer(expr, param_sig, dialect, schema, settings) == chunks_payload
+        assert (
+            _expression_cache_fingerprint(
+                expr, parameter_signature=param_sig, dialect=dialect, schema=schema, settings=settings
+            )
+            == expected_digest
+        )
+
+
+def test_push_dict_items_calls_repr_once_per_key() -> None:
+    """_push_dict_items computes repr(key) exactly once per key during dict serialization."""
+
+    class CountingKey:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.repr_calls = 0
+
+        def __repr__(self) -> str:
+            self.repr_calls += 1
+            return f"Key({self.label!r})"
+
+    single_key = CountingKey("only")
+    multi_keys = [CountingKey("c"), CountingKey("a"), CountingKey("b")]
+    expr = parse_one("SELECT 1")
+    expr.args["single_dict"] = {single_key: 1}
+    expr.args["multi_dict"] = {multi_keys[0]: 3, multi_keys[1]: 1, multi_keys[2]: 2}
+
+    payload = _build_fingerprint_chunks(expr, (), None, None, None)
+    assert single_key.repr_calls == 1
+    assert [key.repr_calls for key in multi_keys] == [1, 1, 1]
+    assert b"KKey('a');I1;KKey('b');I2;KKey('c');I3;" in payload
+
+
+def test_expression_cache_fingerprint_small_int_boundaries() -> None:
+    """Precomputed small-int tokens match fallback formatting across boundary and huge ints."""
+    boundary_values = (-(10**30), -17, -16, -15, -1, 0, 1, 42, 255, 256, 257, 10**30)
+    for value in boundary_values:
+        expr = parse_one("SELECT 1")
+        expr.args["num"] = value
+        chunks = _build_fingerprint_chunks(expr, (), None, None, None)
+        assert (b"I%d;" % value) in chunks
+        if hashing_module._HAS_LIBRT_STRINGS:
+            assert _build_fingerprint_bytes_writer(expr, (), None, None, None) == chunks
+
+
+@requires_patchable_internals
+def test_hashing_header_caches_copy_on_write_and_thread_safe() -> None:
+    """Module header caches use copy-on-write locking so snapshots are never mutated in place."""
+    orig_arg_keys = hashing_module._ARG_KEY_CACHE
+    orig_expr_headers = hashing_module._EXPR_TYPE_HEADERS
+    orig_value_headers = hashing_module._VALUE_TYPE_HEADERS
+
+    class DummyValue:
+        pass
+
+    class DummyExpr:
+        pass
+
+    try:
+        arg_snapshot = hashing_module._ARG_KEY_CACHE
+        unique_arg = "__cow_test_unique_arg_key__"
+        resolved_arg = hashing_module._get_arg_key(unique_arg)
+        assert unique_arg not in arg_snapshot
+        assert hashing_module._ARG_KEY_CACHE is not arg_snapshot
+        assert hashing_module._ARG_KEY_CACHE[unique_arg] is resolved_arg
+
+        expr_snapshot = hashing_module._EXPR_TYPE_HEADERS
+        resolved_expr_header = hashing_module._get_expr_type_header(DummyExpr)
+        assert DummyExpr not in expr_snapshot
+        assert hashing_module._EXPR_TYPE_HEADERS is not expr_snapshot
+        assert hashing_module._EXPR_TYPE_HEADERS[DummyExpr] == resolved_expr_header
+
+        value_snapshot = hashing_module._VALUE_TYPE_HEADERS
+        resolved_value_header = hashing_module._get_value_type_header(DummyValue)
+        assert DummyValue not in value_snapshot
+        assert hashing_module._VALUE_TYPE_HEADERS is not value_snapshot
+        assert hashing_module._VALUE_TYPE_HEADERS[DummyValue] == resolved_value_header
+
+        expected_expr = parse_one("SELECT u.id, u.name FROM users u WHERE u.age > 21 ORDER BY u.id DESC")
+        expected_fp = _expression_cache_fingerprint(expected_expr, parameter_signature=("age",), dialect="postgres")
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(8)
+
+        def worker(worker_id: int) -> None:
+            try:
+                barrier.wait()
+                for step in range(40):
+                    hashing_module._get_arg_key(f"__cow_worker_{worker_id}_{step}__")
+                    fp = _expression_cache_fingerprint(expected_expr, parameter_signature=("age",), dialect="postgres")
+                    if fp != expected_fp:
+                        msg = f"Digest mismatch: {fp!r} != {expected_fp!r}"
+                        raise AssertionError(msg)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert errors == []
+        assert len(hashing_module._ARG_KEY_CACHE) <= hashing_module._DIGEST_HEADER_CACHE_LIMIT
+        assert len(hashing_module._EXPR_TYPE_HEADERS) <= hashing_module._DIGEST_HEADER_CACHE_LIMIT
+        assert len(hashing_module._VALUE_TYPE_HEADERS) <= hashing_module._DIGEST_HEADER_CACHE_LIMIT
+    finally:
+        with hashing_module._HEADER_CACHE_LOCK:
+            hashing_module._ARG_KEY_CACHE = orig_arg_keys
+            hashing_module._EXPR_TYPE_HEADERS = orig_expr_headers
+            hashing_module._VALUE_TYPE_HEADERS = orig_value_headers
+
+
+def test_hashing_multithreaded_fingerprint_determinism() -> None:
+    """Concurrent AST fingerprinting across threads is deterministic and race-free."""
+    expr = parse_one(
+        "SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id "
+        "WHERE u.age > 21 AND u.status = 'active' GROUP BY u.id ORDER BY u.id DESC LIMIT 25"
+    )
+    expected = _expression_cache_fingerprint(
+        expr,
+        parameter_signature=("status", "age"),
+        dialect="postgres",
+        schema={"users": {"id": "INT"}},
+        settings={"optimize": True},
+    )
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(8)
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            for _ in range(50):
+                digest = _expression_cache_fingerprint(
+                    expr,
+                    parameter_signature=("status", "age"),
+                    dialect="postgres",
+                    schema={"users": {"id": "INT"}},
+                    settings={"optimize": True},
+                )
+                if digest != expected:
+                    msg = f"Concurrent digest mismatch: {digest!r} != {expected!r}"
+                    raise AssertionError(msg)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []

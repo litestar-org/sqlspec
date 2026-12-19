@@ -214,7 +214,14 @@ def test_lru_cache_uses_non_reentrant_lock() -> None:
     holder = cache_module.StatementCacheHolder(StatementConfig())
     expected_lock_type = type(cache_module._Lock())
 
-    for lock in (cache._lock, query_cache._lock, holder._lock, cache_module._cache_lock, cache_module._holders_lock):
+    for lock in (
+        cache._lock,
+        query_cache._lock,
+        holder._lock,
+        holder._execute_many_cache._lock,
+        cache_module._cache_lock,
+        cache_module._holders_lock,
+    ):
         assert isinstance(lock, expected_lock_type)
         assert lock.acquire(blocking=False) is True
         try:
@@ -1129,9 +1136,9 @@ def test_cache_node_removed_and_lru_backed_by_ordered_dict() -> None:
     assert isinstance(cache._cache, OrderedDict)
 
 
-@pytest.mark.parametrize("promote_via", ["get", "get_raw", "put", "put_raw"])
-def test_lru_cache_promotes_recency_below_capacity(promote_via: str) -> None:
-    """Hits and updates promote recency unconditionally even when len(cache) < max_size."""
+@pytest.mark.parametrize("promote_via", ["put", "put_raw"])
+def test_lru_cache_put_promotes_recency_below_capacity(promote_via: str) -> None:
+    """Updating an existing key via put/put_raw promotes recency even when len(cache) < max_size."""
     cache = LRUCache(max_size=3, ttl_seconds=None)
     use_raw = promote_via.endswith("_raw")
     k1: object = "k1" if use_raw else CacheKey(("k1",))
@@ -1150,12 +1157,7 @@ def test_lru_cache_promotes_recency_below_capacity(promote_via: str) -> None:
 
     assert len(cache) == 2
 
-    if promote_via == "get":
-        assert isinstance(k1, CacheKey)
-        assert cache.get(k1) == "v1"
-    elif promote_via == "get_raw":
-        assert cache.get_raw(k1) == "v1"
-    elif promote_via == "put":
+    if promote_via == "put":
         assert isinstance(k1, CacheKey)
         cache.put(k1, "v1_updated")
     else:
@@ -1165,7 +1167,7 @@ def test_lru_cache_promotes_recency_below_capacity(promote_via: str) -> None:
         cache.put_raw(k3, "v3")
         cache.put_raw(k4, "v4")
         assert cache.get_raw(k2) is None
-        assert cache.get_raw(k1) in {"v1", "v1_updated"}
+        assert cache.get_raw(k1) == "v1_updated"
         assert cache.get_raw(k3) == "v3"
         assert cache.get_raw(k4) == "v4"
     else:
@@ -1176,9 +1178,116 @@ def test_lru_cache_promotes_recency_below_capacity(promote_via: str) -> None:
         cache.put(k3, "v3")
         cache.put(k4, "v4")
         assert cache.get(k2) is None
-        assert cache.get(k1) in {"v1", "v1_updated"}
+        assert cache.get(k1) == "v1_updated"
         assert cache.get(k3) == "v3"
         assert cache.get(k4) == "v4"
+
+
+@pytest.mark.parametrize("use_raw", [False, True])
+def test_lru_cache_get_skips_promotion_below_capacity_and_promotes_at_capacity(use_raw: bool) -> None:
+    """get/get_raw skip recency promotion below capacity and promote once capacity is reached."""
+    cache = LRUCache(max_size=3, ttl_seconds=None)
+    k1: Any = "k1" if use_raw else CacheKey(("k1",))
+    k2: Any = "k2" if use_raw else CacheKey(("k2",))
+    k3: Any = "k3" if use_raw else CacheKey(("k3",))
+    k4: Any = "k4" if use_raw else CacheKey(("k4",))
+
+    if use_raw:
+        cache.put_raw(k1, "v1")
+        cache.put_raw(k2, "v2")
+        assert cache.get_raw(k1) == "v1"
+        cache.put_raw(k3, "v3")
+        cache.put_raw(k4, "v4")
+        assert cache.get_raw(k1) is None
+        assert cache.get_raw(k2) == "v2"
+        assert cache.get_raw(k3) == "v3"
+        assert cache.get_raw(k4) == "v4"
+    else:
+        cache.put(k1, "v1")
+        cache.put(k2, "v2")
+        assert cache.get(k1) == "v1"
+        cache.put(k3, "v3")
+        cache.put(k4, "v4")
+        assert cache.get(k1) is None
+        assert cache.get(k2) == "v2"
+        assert cache.get(k3) == "v3"
+        assert cache.get(k4) == "v4"
+
+    full_cache = LRUCache(max_size=3, ttl_seconds=None)
+    if use_raw:
+        full_cache.put_raw(k1, "v1")
+        full_cache.put_raw(k2, "v2")
+        full_cache.put_raw(k3, "v3")
+        assert full_cache.get_raw(k1) == "v1"
+        full_cache.put_raw(k4, "v4")
+        assert full_cache.get_raw(k2) is None
+        assert full_cache.get_raw(k1) == "v1"
+        assert full_cache.get_raw(k3) == "v3"
+        assert full_cache.get_raw(k4) == "v4"
+    else:
+        full_cache.put(k1, "v1")
+        full_cache.put(k2, "v2")
+        full_cache.put(k3, "v3")
+        assert full_cache.get(k1) == "v1"
+        full_cache.put(k4, "v4")
+        assert full_cache.get(k2) is None
+        assert full_cache.get(k1) == "v1"
+        assert full_cache.get(k3) == "v3"
+        assert full_cache.get(k4) == "v4"
+
+
+@requires_patchable_internals
+def test_lru_cache_get_raw_lock_free_below_capacity_and_gates_debug_logging(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """LRUCache.get_raw skips locking below capacity, locks at capacity, and gates DEBUG logging."""
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self.acquires = 0
+
+        def __enter__(self) -> bool:
+            self.acquires += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
+    cache = LRUCache(max_size=3, ttl_seconds=None, namespace="statement")
+    counting_lock = CountingLock()
+    object.__setattr__(cache, "_lock", counting_lock)
+
+    log_calls = 0
+    real_log = cache_module.log_with_context
+
+    def spy_log(*args: Any, **kwargs: Any) -> None:
+        nonlocal log_calls
+        log_calls += 1
+        real_log(*args, **kwargs)
+
+    monkeypatch.setattr(cache_module, "log_with_context", spy_log)
+    caplog.set_level(logging.INFO, logger="sqlspec.cache")
+
+    cache.put_raw("k1", "v1")
+    cache.put_raw("k2", "v2")
+    counting_lock.acquires = 0
+
+    assert cache.get_raw("missing") is None
+    assert cache.get_raw("k1") == "v1"
+    assert cache.get_raw("k2") == "v2"
+    assert counting_lock.acquires == 0
+    assert log_calls == 0
+
+    cache.put_raw("k3", "v3")
+    counting_lock.acquires = 0
+    assert cache.get_raw("k1") == "v1"
+    assert counting_lock.acquires == 1
+    assert log_calls == 0
+
+    caplog.set_level(logging.DEBUG, logger="sqlspec.cache")
+    assert cache.get_raw("k2") == "v2"
+    assert log_calls == 1
 
 
 @requires_patchable_internals
@@ -1615,11 +1724,16 @@ def test_clear_all_caches_clears_rebind_and_type_coercion_caches() -> None:
     cfg = StatementConfig()
     processor_module.get_rebind_processor(cfg.parameter_converter, cfg.parameter_validator)
     fallbacks = processor_module.type_coercion_fallbacks({dict: str})
-    processor_module.type_coercion_dispatcher(fallbacks)
+    dispatcher = processor_module.type_coercion_dispatcher(fallbacks)
+    if hasattr(processor_module, "_get_passthrough_types"):
+        processor_module._get_passthrough_types({dict: str}, dispatcher)
     transformers_module.build_null_pruning_transform(dialect="postgres")
 
     assert len(processor_module._REBIND_PROCESSORS) >= 1
-    assert len(processor_module._TYPE_COERCION_FALLBACKS_CACHE) >= 1
+    if hasattr(processor_module, "_TYPE_COERCION_FALLBACKS_CACHE"):
+        assert len(processor_module._TYPE_COERCION_FALLBACKS_CACHE) >= 1
+    if hasattr(processor_module, "_TYPE_COERCION_PASSTHROUGH"):
+        assert len(processor_module._TYPE_COERCION_PASSTHROUGH) >= 1
     assert len(processor_module._TYPE_COERCION_DISPATCHERS) >= 1
     assert len(processor_module._TYPE_COERCION_DISPATCHERS_BY_ID) >= 1
     assert len(transformers_module._NULL_PRUNING_TRANSFORMS) >= 1
@@ -1627,7 +1741,251 @@ def test_clear_all_caches_clears_rebind_and_type_coercion_caches() -> None:
     clear_all_caches()
 
     assert len(processor_module._REBIND_PROCESSORS) == 0
-    assert len(processor_module._TYPE_COERCION_FALLBACKS_CACHE) == 0
+    if hasattr(processor_module, "_TYPE_COERCION_FALLBACKS_CACHE"):
+        assert len(processor_module._TYPE_COERCION_FALLBACKS_CACHE) == 0
+    if hasattr(processor_module, "_TYPE_COERCION_PASSTHROUGH"):
+        assert len(processor_module._TYPE_COERCION_PASSTHROUGH) == 0
     assert len(processor_module._TYPE_COERCION_DISPATCHERS) == 0
     assert len(processor_module._TYPE_COERCION_DISPATCHERS_BY_ID) == 0
     assert len(transformers_module._NULL_PRUNING_TRANSFORMS) == 0
+
+
+@requires_patchable_internals
+def test_query_cache_alternating_queries_lock_free_below_capacity_and_lru_at_capacity() -> None:
+    """Alternating 2-query hits skip locking and _last_item mutation below capacity, then preserve LRU at capacity."""
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self.acquires = 0
+
+        def __enter__(self) -> bool:
+            self.acquires += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
+    qcache = cache_module.QueryCache(max_size=4)
+    counting_lock = CountingLock()
+    object.__setattr__(qcache, "_lock", counting_lock)
+
+    e1 = _make_cached_query("SELECT 1")
+    e2 = _make_cached_query("SELECT 2")
+    e3 = _make_cached_query("SELECT 3")
+    e4 = _make_cached_query("SELECT 4")
+    e5 = _make_cached_query("SELECT 5")
+
+    qcache.set("SELECT 1", e1)
+    qcache.set("SELECT 2", e2)
+    initial_last_item = qcache._last_item
+    assert initial_last_item == ("SELECT 2", e2)
+    counting_lock.acquires = 0
+
+    for _ in range(50):
+        assert qcache.get("SELECT 1") is e1
+        assert qcache.get("SELECT 2") is e2
+
+    assert counting_lock.acquires == 0
+    assert qcache._last_item is initial_last_item
+    assert qcache.get_stats().hits == 100
+
+    qcache.set("SELECT 3", e3)
+    qcache.set("SELECT 4", e4)
+    assert len(qcache) == 4
+    counting_lock.acquires = 0
+
+    assert qcache.get("SELECT 1") is e1
+    assert counting_lock.acquires == 1
+    assert qcache._last_item == ("SELECT 1", e1)
+
+    qcache.set("SELECT 5", e5)
+    assert qcache.get("SELECT 2") is None
+    assert qcache.get("SELECT 1") is e1
+    assert qcache.get("SELECT 3") is e3
+    assert qcache.get("SELECT 4") is e4
+    assert qcache.get("SELECT 5") is e5
+
+
+@requires_patchable_internals
+def test_query_cache_below_capacity_clear_or_replace_during_lookup_never_leaves_stale_last_item() -> None:
+    """Interleaved clear or replacement during a below-capacity lookup never overwrites _last_item with a stale entry."""
+    qcache = cache_module.QueryCache(max_size=8)
+    original = _make_cached_query("SELECT 1")
+    replacement = _make_cached_query("SELECT 1 /* v2 */")
+    other = _make_cached_query("SELECT 2")
+    action = ["replace"]
+
+    class InterleavingCache(OrderedDict[str, cache_module.CachedQuery]):
+        def get(self, key: str, default: Any = None) -> Any:
+            entry = super().get(key, default)
+            if entry is original:
+                if action[0] == "replace":
+                    qcache.set(key, replacement)
+                elif action[0] == "clear":
+                    qcache.clear()
+            return entry
+
+    qcache._cache = InterleavingCache()
+    qcache.set("SELECT 1", original)
+    qcache.set("SELECT 2", other)
+    qcache.get("SELECT 1")
+    assert qcache._last_item == ("SELECT 1", replacement)
+    assert qcache.get("SELECT 1") is replacement
+
+    qcache.clear()
+    action[0] = "clear"
+    qcache.set("SELECT 1", original)
+    qcache.set("SELECT 2", other)
+    qcache.get("SELECT 1")
+    assert qcache._last_item is None
+    assert len(qcache) == 0
+    assert qcache.get("SELECT 1") is None
+
+
+def test_statement_cache_holder_execute_many_cache_slot_and_lifecycle() -> None:
+    """StatementCacheHolder exposes a dedicated _execute_many_cache isolated from query_cache."""
+    assert "_execute_many_cache" in cache_module.StatementCacheHolder.__slots__
+    holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=2)
+    assert isinstance(holder._execute_many_cache, cache_module.QueryCache)
+
+    sql = "INSERT INTO items (id) VALUES (:id)"
+    single_entry = _make_cached_query("INSERT INTO items (id) VALUES (?)")
+    many_entry = _make_cached_query("INSERT INTO items (id) VALUES (?)")
+
+    reset_stats_only()
+    assert holder.get_execute_many(sql) is None
+    holder.query_cache.set(sql, single_entry)
+    holder.set_execute_many(sql, many_entry)
+
+    assert holder.query_cache.get(sql) is single_entry
+    assert holder.get_execute_many(sql) is many_entry
+    assert holder._execute_many_cache.get(sql) is many_entry
+    assert holder.query_cache.get(f"\x00many:{sql}") is None
+
+    stats = get_cache_statistics()["query"]
+    assert stats.hits >= 3
+    assert stats.misses >= 2
+
+    reset_stats_only()
+    assert holder._execute_many_cache.get_stats().total_operations == 0
+    assert holder.get_execute_many(sql) is many_entry
+
+    holder.clear()
+    assert len(holder._execute_many_cache) == 0
+    assert holder.get_execute_many(sql) is None
+
+
+@requires_patchable_internals
+def test_statement_cache_holder_lru_helpers_lock_only_at_capacity() -> None:
+    """StatementCacheHolder unified LRU helpers skip locking below capacity and lock move_to_end at capacity."""
+    from sqlspec.core.statement import SQL
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self.acquires = 0
+
+        def __enter__(self) -> bool:
+            self.acquires += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
+    holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=2)
+    counting_lock = CountingLock()
+    object.__setattr__(holder, "_lock", counting_lock)
+
+    s1, s2, s3 = SQL("SELECT 1"), SQL("SELECT 2"), SQL("SELECT 3")
+    holder.set_statement("q1", s1)
+    holder.set_row_count_hint("q1", 10)
+    holder.set_bulk_insert_sql("q1", ("t1", "c1"))
+    counting_lock.acquires = 0
+
+    assert holder.get_statement("q1") is s1
+    assert holder.get_row_count_hint("q1") == 10
+    assert holder.get_bulk_insert_sql("q1") == ("t1", "c1")
+    assert counting_lock.acquires == 0
+
+    holder.set_statement("q2", s2)
+    holder.set_row_count_hint("q2", 20)
+    holder.set_bulk_insert_sql("q2", ("t2", "c2"))
+    counting_lock.acquires = 0
+
+    assert holder.get_statement("q1") is s1
+    assert holder.get_row_count_hint("q1") == 10
+    assert holder.get_bulk_insert_sql("q1") == ("t1", "c1")
+    assert counting_lock.acquires == 3
+
+    holder.set_statement("q3", s3)
+    holder.set_row_count_hint("q3", 30)
+    holder.set_bulk_insert_sql("q3", ("t3", "c3"))
+
+    assert holder.get_statement("q2") is None
+    assert holder.get_statement("q1") is s1
+    assert holder.get_row_count_hint("q2") is None
+    assert holder.get_row_count_hint("q1") == 10
+    assert holder.get_bulk_insert_sql("q2") is None
+    assert holder.get_bulk_insert_sql("q1") == ("t1", "c1")
+
+
+def test_statement_cache_holder_multithreaded_at_capacity_no_corruption() -> None:
+    """Multi-threaded get/set/clear at capacity never raises RuntimeError or corrupts OrderedDict state."""
+    from sqlspec.core.statement import SQL
+
+    holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=4)
+    keys = tuple(f"SELECT {i}" for i in range(12))
+    stmts = {key: SQL(key) for key in keys}
+    queries = {key: _make_cached_query(key) for key in keys}
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(7)
+
+    def worker(worker_id: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(400):
+                key = keys[(step + worker_id) % len(keys)]
+                holder.set_statement(key, stmts[key])
+                stmt = holder.get_statement(key)
+                if stmt is not None and stmt.raw_sql != key:
+                    msg = f"Unexpected statement {stmt.raw_sql!r} for {key!r}"
+                    raise AssertionError(msg)
+                holder.set_row_count_hint(key, step)
+                holder.get_row_count_hint(key)
+                holder.set_bulk_insert_sql(key, (key, "col"))
+                bulk = holder.get_bulk_insert_sql(key)
+                if bulk is not None and bulk[0] != key:
+                    msg = f"Unexpected bulk entry {bulk!r} for {key!r}"
+                    raise AssertionError(msg)
+                holder.set_execute_many(key, queries[key])
+                many = holder.get_execute_many(key)
+                if many is not None and many.compiled_sql != key:
+                    msg = f"Unexpected execute_many entry {many.compiled_sql!r} for {key!r}"
+                    raise AssertionError(msg)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def clearer() -> None:
+        try:
+            barrier.wait()
+            for _ in range(40):
+                holder.clear()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    threads.append(threading.Thread(target=clearer))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    for internal_cache in (holder._statement_cache, holder._row_count_hints, holder._bulk_insert_sql):
+        assert len(internal_cache) <= 4
+        forward = list(internal_cache.keys())
+        backward = list(reversed(internal_cache.keys()))
+        assert len(forward) == len(backward) == len(internal_cache)
+        assert forward == list(reversed(backward))
+    assert len(holder._execute_many_cache) <= 4

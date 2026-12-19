@@ -11,7 +11,7 @@ Components:
 
 import logging
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Final, final
+from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 from weakref import WeakSet
 
 from mypy_extensions import mypyc_attr
@@ -98,6 +98,7 @@ _POSITIONAL_NUMBERED_STYLES: Final[frozenset[str]] = frozenset((
     ParameterStyle.POSITIONAL_COLON.value,
 ))
 _DEFAULT_PASSTHROUGH_TYPES: Final[tuple[type, ...]] = (str, int, float, bool, bytes, type(None))
+_V = TypeVar("_V")
 
 
 LRU_CACHE_SLOTS: Final = ("_cache", "_lock", "_max_size", "_ttl", "_stats", "_namespace")
@@ -267,30 +268,66 @@ class LRUCache:
     def get_raw(self, key: Any) -> Any | None:
         """Get value from cache using a raw hashable key.
 
+        Skips locking and LRU recency promotion on misses and non-expired hits
+        while below capacity. At capacity or on TTL expiration, synchronizes
+        under ``_lock`` before mutating the backing ``OrderedDict``.
+
         Args:
             key: Hashable cache key to lookup
 
         Returns:
             Cached value or None if not found or expired
         """
+        stats = self._stats
+        cache = self._cache
+        ttl = self._ttl
+
+        entry = cache.get(key)
+        if entry is None:
+            stats.misses += 1
+            stats.total_operations += 1
+            if logger.isEnabledFor(logging.DEBUG):
+                log_with_context(
+                    logger, logging.DEBUG, "cache.miss", cache_namespace=self._namespace, cache_size=len(cache)
+                )
+            return None
+
+        if ttl is None or (_now() - entry[1]) <= ttl:
+            if len(cache) < self._max_size:
+                stats.hits += 1
+                stats.total_operations += 1
+                if logger.isEnabledFor(logging.DEBUG):
+                    log_with_context(
+                        logger, logging.DEBUG, "cache.hit", cache_namespace=self._namespace, cache_size=len(cache)
+                    )
+                return entry[0]
+
+            with self._lock:
+                if cache.get(key) is entry and len(cache) >= self._max_size:
+                    cache.move_to_end(key)
+                stats.hits += 1
+                stats.total_operations += 1
+            if logger.isEnabledFor(logging.DEBUG):
+                log_with_context(
+                    logger, logging.DEBUG, "cache.hit", cache_namespace=self._namespace, cache_size=len(cache)
+                )
+            return entry[0]
+
         log_event: str | None = None
         log_reason: str | None = None
         log_cache_size = 0
         result: Any | None = None
         debug_enabled = logger.isEnabledFor(logging.DEBUG)
-        stats = self._stats
-        cache = self._cache
-        ttl = self._ttl
 
         with self._lock:
-            entry = cache.get(key)
-            if entry is None:
+            current = cache.get(key)
+            if current is None:
                 stats.misses += 1
                 stats.total_operations += 1
                 if debug_enabled:
                     log_event = "cache.miss"
                     log_cache_size = len(cache)
-            elif ttl is not None and (_now() - entry[1]) > ttl:
+            elif current is entry or (_now() - current[1]) > ttl:
                 del cache[key]
                 stats.misses += 1
                 stats.total_operations += 1
@@ -300,13 +337,14 @@ class LRUCache:
                     log_reason = "expired"
                     log_cache_size = len(cache)
             else:
-                cache.move_to_end(key)
+                if len(cache) >= self._max_size:
+                    cache.move_to_end(key)
                 stats.hits += 1
                 stats.total_operations += 1
+                result = current[0]
                 if debug_enabled:
                     log_event = "cache.hit"
                     log_cache_size = len(cache)
-                result = entry[0]
 
         if log_event is not None:
             if log_reason is not None:
@@ -479,6 +517,7 @@ def reset_stats_only() -> None:
         holders = list(_statement_cache_holders)
     for holder in holders:
         holder.query_cache.reset_stats()
+        holder._execute_many_cache.reset_stats()
 
 
 def get_cache_statistics() -> "dict[str, CacheStats]":
@@ -495,12 +534,13 @@ def get_cache_statistics() -> "dict[str, CacheStats]":
     with _holders_lock:
         holders = list(_statement_cache_holders)
     for holder in holders:
-        holder_stats = holder.query_cache.get_stats()
-        query_stats.hits += holder_stats.hits
-        query_stats.misses += holder_stats.misses
-        query_stats.evictions += holder_stats.evictions
-        query_stats.total_operations += holder_stats.total_operations
-        query_stats.memory_usage += holder_stats.memory_usage
+        for query_cache in (holder.query_cache, holder._execute_many_cache):
+            holder_stats = query_cache.get_stats()
+            query_stats.hits += holder_stats.hits
+            query_stats.misses += holder_stats.misses
+            query_stats.evictions += holder_stats.evictions
+            query_stats.total_operations += holder_stats.total_operations
+            query_stats.memory_usage += holder_stats.memory_usage
     stats["query"] = query_stats
     return stats
 
@@ -1245,8 +1285,10 @@ class QueryCache:
     def get(self, sql: str) -> "CachedQuery | None":
         """Return the cached entry for ``sql`` and mark it most recently used.
 
-        Repeated hits and misses avoid the lock. A different hit must still be
-        current under the writer lock before it can replace the most recent entry.
+        Repeated hits, misses, and below-capacity hits avoid locking, mutating
+        ``_last_item``, and tuple allocation. At capacity, a hit verifies entry
+        identity under the writer lock before promoting in LRU order and
+        updating ``_last_item``.
         """
         last = self._last_item
         if last is not None and last[0] == sql:
@@ -1258,6 +1300,8 @@ class QueryCache:
             self._misses += 1
             return None
         self._hits += 1
+        if len(cache) < self._max_size:
+            return entry
         with self._lock:
             if cache.get(sql) is entry:
                 if len(cache) >= self._max_size:
@@ -1308,6 +1352,7 @@ class StatementCacheHolder:
     statement_config: "Final[StatementConfig]"
     max_size: "Final[int]"
     query_cache: "Final[QueryCache]"
+    _execute_many_cache: "Final[QueryCache]"
     rebind_processor: "Final[ParameterProcessor]"
     passthrough_types: "Final[set[type]]"
     _statement_cache: "Final[OrderedDict[str, SQL]]"
@@ -1318,6 +1363,7 @@ class StatementCacheHolder:
     __slots__ = (
         "__weakref__",
         "_bulk_insert_sql",
+        "_execute_many_cache",
         "_lock",
         "_row_count_hints",
         "_statement_cache",
@@ -1332,6 +1378,7 @@ class StatementCacheHolder:
         self.statement_config = statement_config
         self.max_size = max_size
         self.query_cache = QueryCache(max_size)
+        self._execute_many_cache = QueryCache(max_size)
         self.rebind_processor = ParameterProcessor(
             converter=statement_config.parameter_converter,
             validator=statement_config.parameter_validator,
@@ -1370,83 +1417,66 @@ class StatementCacheHolder:
                 seeded.add(candidate)
         return seeded
 
-    def get_statement(self, sql: str) -> "SQL | None":
-        """Retrieve a cached SQL object without locking, eliding LRU promotion below capacity."""
-        cache = self._statement_cache
-        entry = cache.get(sql)
+    def _get_lru(self, cache: "OrderedDict[str, _V]", key: str) -> "_V | None":
+        """Retrieve a value from ``cache``, promoting under ``_lock`` only at capacity."""
+        entry = cache.get(key)
         if entry is None:
             return None
         if len(cache) >= self.max_size:
-            try:
-                cache.move_to_end(sql)
-            except KeyError:
-                return entry
+            with self._lock:
+                if cache.get(key) is entry and len(cache) >= self.max_size:
+                    cache.move_to_end(key)
         return entry
 
-    def set_statement(self, sql: str, stmt: "SQL", max_size: int | None = None) -> None:
-        """Store a prepared SQL object in the bounded LRU cache."""
+    def _set_lru(self, cache: "OrderedDict[str, _V]", key: str, value: "_V", max_size: int | None = None) -> None:
+        """Store a value in ``cache`` under ``_lock`` with bounded LRU eviction."""
         effective_max = self.max_size if max_size is None else max_size
         if effective_max <= 0:
             return
         with self._lock:
-            if sql in self._statement_cache:
-                self._statement_cache.move_to_end(sql)
+            if key in cache:
+                cache.move_to_end(key)
             else:
-                while len(self._statement_cache) >= effective_max:
-                    self._statement_cache.popitem(last=False)
-            self._statement_cache[sql] = stmt
+                while len(cache) >= effective_max:
+                    cache.popitem(last=False)
+            cache[key] = value
+
+    def get_statement(self, sql: str) -> "SQL | None":
+        """Retrieve a cached SQL object, promoting under ``_lock`` only at capacity."""
+        return self._get_lru(self._statement_cache, sql)
+
+    def set_statement(self, sql: str, stmt: "SQL", max_size: int | None = None) -> None:
+        """Store a prepared SQL object in the bounded LRU cache."""
+        self._set_lru(self._statement_cache, sql, stmt, max_size)
 
     def get_row_count_hint(self, compiled_sql: str) -> int | None:
-        """Return the last observed row count for a compiled SQL string without locking."""
-        cache = self._row_count_hints
-        entry = cache.get(compiled_sql)
-        if entry is None:
-            return None
-        if len(cache) >= self.max_size:
-            try:
-                cache.move_to_end(compiled_sql)
-            except KeyError:
-                return entry
-        return entry
+        """Return the last observed row count for a compiled SQL string."""
+        return self._get_lru(self._row_count_hints, compiled_sql)
 
     def set_row_count_hint(self, compiled_sql: str, row_count: int) -> None:
         """Record the observed row count for a compiled SQL string."""
-        if self.max_size <= 0:
-            return
-        with self._lock:
-            if compiled_sql in self._row_count_hints:
-                self._row_count_hints.move_to_end(compiled_sql)
-            elif len(self._row_count_hints) >= self.max_size:
-                self._row_count_hints.popitem(last=False)
-            self._row_count_hints[compiled_sql] = row_count
+        self._set_lru(self._row_count_hints, compiled_sql, row_count)
 
     def get_bulk_insert_sql(self, compiled_sql: str) -> "tuple[str, str] | None":
-        """Return cached (table_sql, columns_sql) fragments without locking."""
-        cache = self._bulk_insert_sql
-        entry = cache.get(compiled_sql)
-        if entry is None:
-            return None
-        if len(cache) >= self.max_size:
-            try:
-                cache.move_to_end(compiled_sql)
-            except KeyError:
-                return entry
-        return entry
+        """Return cached (table_sql, columns_sql) fragments."""
+        return self._get_lru(self._bulk_insert_sql, compiled_sql)
 
     def set_bulk_insert_sql(self, compiled_sql: str, entry: "tuple[str, str]") -> None:
         """Cache (table_sql, columns_sql) fragments for a bulk INSERT statement."""
-        if self.max_size <= 0:
-            return
-        with self._lock:
-            if compiled_sql in self._bulk_insert_sql:
-                self._bulk_insert_sql.move_to_end(compiled_sql)
-            elif len(self._bulk_insert_sql) >= self.max_size:
-                self._bulk_insert_sql.popitem(last=False)
-            self._bulk_insert_sql[compiled_sql] = entry
+        self._set_lru(self._bulk_insert_sql, compiled_sql, entry)
+
+    def get_execute_many(self, sql: str) -> "CachedQuery | None":
+        """Retrieve a cached execute_many query entry by raw SQL string."""
+        return self._execute_many_cache.get(sql)
+
+    def set_execute_many(self, sql: str, entry: "CachedQuery") -> None:
+        """Store an execute_many query entry by raw SQL string."""
+        self._execute_many_cache.set(sql, entry)
 
     def clear(self) -> None:
         """Clear all cached entries."""
         self.query_cache.clear()
+        self._execute_many_cache.clear()
         with self._lock:
             self._statement_cache.clear()
             self._row_count_hints.clear()
