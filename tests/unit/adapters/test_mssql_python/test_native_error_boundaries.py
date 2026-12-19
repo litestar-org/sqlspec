@@ -1,5 +1,6 @@
 """Driver exception handlers leave application exceptions untouched."""
 
+import importlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -9,18 +10,24 @@ import pytest
 from mssql_python import Error as MssqlPythonError
 from pymssql import Error as PymssqlError
 
-from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcExceptionHandler
 from sqlspec.adapters.mssql_python.adk import MssqlPythonADKStore
-from sqlspec.adapters.mssql_python.driver import MssqlPythonExceptionHandler
 from sqlspec.adapters.pymssql.adk import PymssqlADKStore
-from sqlspec.adapters.pymssql.driver import PymssqlExceptionHandler
 from sqlspec.driver import BaseSyncExceptionHandler
 
 
 @pytest.mark.parametrize(
-    "handler_type", [ArrowOdbcExceptionHandler, MssqlPythonExceptionHandler, PymssqlExceptionHandler]
+    ("module_path", "handler_name"),
+    [
+        ("sqlspec.adapters.arrow_odbc.driver", "ArrowOdbcExceptionHandler"),
+        ("sqlspec.adapters.mssql_python.driver", "MssqlPythonExceptionHandler"),
+        ("sqlspec.adapters.pymssql.driver", "PymssqlExceptionHandler"),
+    ],
 )
-def test_native_error_handler_preserves_application_error(handler_type: type[BaseSyncExceptionHandler]) -> None:
+def test_native_error_handler_preserves_application_error(module_path: str, handler_name: str) -> None:
+    try:
+        handler_type: type[BaseSyncExceptionHandler] = getattr(importlib.import_module(module_path), handler_name)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"{module_path} unavailable on this host: {exc}")
     error = ValueError("invalid application value")
     with pytest.raises(ValueError) as caught, handler_type():
         raise error

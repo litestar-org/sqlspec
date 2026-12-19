@@ -15,30 +15,6 @@ from sqlspec.exceptions import ConnectionTimeoutError, ImproperConfigurationErro
 from tests.unit.adapters.test_pg8000._fakes import FakePg8000Connection, FakePg8000Module
 
 
-class _TaskPoolFakeConnection:
-    """Minimal connection double matching test_task_keyed_sync_pools.FakeConnection."""
-
-    autocommit_state = True
-
-    def __init__(self) -> None:
-        self.closed = False
-        self.in_transaction = False
-        self.rollbacks = 0
-
-    def close(self) -> None:
-        self.closed = True
-
-    def rollback(self) -> None:
-        if self.closed:
-            msg = "rollback on a closed connection"
-            raise RuntimeError(msg)
-        self.rollbacks += 1
-        self.in_transaction = False
-
-    def get_autocommit(self) -> bool:
-        return self.autocommit_state
-
-
 @pytest.mark.parametrize("invalid_max_size", [0, -1, -10, True, False, 1.5, "2"])
 def test_pool_rejects_invalid_max_size(invalid_max_size: Any) -> None:
     """Invalid max_size values raise ImproperConfigurationError."""
@@ -572,80 +548,6 @@ async def test_asyncio_task_parking_cap_and_in_transaction_retirement() -> None:
     await asyncio.sleep(0)
     assert reused[0] in created
     assert reused[0].closed is True
-    pool.close()
-
-
-@pytest.mark.anyio
-async def test_task_keyed_fake_connection_without_usock_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pool works with FakeConnection doubles that omit _usock and expose get_autocommit()."""
-    created: list[_TaskPoolFakeConnection] = []
-
-    def make_conn(_self: Any) -> Any:
-        conn = _TaskPoolFakeConnection()
-        created.append(conn)
-        return conn
-
-    monkeypatch.setattr(Pg8000ConnectionPool, "new_connection", make_conn)
-    monkeypatch.setattr(_TaskPoolFakeConnection, "autocommit_state", False)
-    pool = Pg8000ConnectionPool({"host": "localhost"}, health_check_interval=3600.0)
-
-    async def open_in_child() -> tuple[Any, Any]:
-        lease = pool.get_connection()
-        return lease, lease.__enter__()
-
-    lease, conn = await asyncio.create_task(open_in_child())
-    await asyncio.sleep(0)
-    assert not conn.closed
-    lease.__exit__(None, None, None)
-    assert conn.rollbacks == 1
-    assert not conn.closed
-
-    async def reuse() -> Any:
-        with pool.get_connection() as handle:
-            return handle
-
-    assert await asyncio.create_task(reuse()) is conn
-    assert len(created) == 1
-    pool.close()
-
-
-@pytest.mark.anyio
-async def test_parked_handle_outlives_finished_loop_thread(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Parked task handles are detached from loop threads and remain reusable after thread exit."""
-    created: list[_TaskPoolFakeConnection] = []
-
-    def make_conn(_self: Any) -> Any:
-        conn = _TaskPoolFakeConnection()
-        created.append(conn)
-        return conn
-
-    monkeypatch.setattr(Pg8000ConnectionPool, "new_connection", make_conn)
-    pool = Pg8000ConnectionPool({"host": "localhost"}, health_check_interval=3600.0)
-
-    async def use() -> None:
-        with pool.get_connection():
-            pass
-
-    def run_loop() -> None:
-        async def main() -> None:
-            await asyncio.create_task(use())
-            await asyncio.sleep(0)
-
-        asyncio.run(main())
-
-    thread = threading.Thread(target=run_loop)
-    thread.start()
-    thread.join(timeout=5.0)
-    assert len(created) == 1
-    assert pool.size() == 1
-    assert not created[0].closed
-
-    async def reuse() -> Any:
-        with pool.get_connection() as handle:
-            return handle
-
-    assert await asyncio.create_task(reuse()) is created[0]
-    assert not created[0].closed
     pool.close()
 
 

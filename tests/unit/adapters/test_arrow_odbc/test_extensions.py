@@ -2,6 +2,11 @@
 
 import pytest
 
+from sqlspec.utils.module_loader import import_optional
+
+if import_optional("arrow_odbc") is None:
+    pytest.skip("arrow_odbc native library unavailable", allow_module_level=True)
+
 from sqlspec.adapters.arrow_odbc.core import quote_bracket_identifier, strip_bracket_quotes
 from sqlspec.adapters.arrow_odbc.litestar.store import _validate_arrow_odbc_table_name
 

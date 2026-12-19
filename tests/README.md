@@ -8,7 +8,11 @@ Use `tests/integration/adapters/<database>/test_shared.py` when every capable dr
 
 Use `tests/integration/adapters/<database>/<driver>/` for behavior that belongs to one driver or vendor API. Examples include emulator differences, native bulk loads, server data types, and unique driver options. Reuse `tests/integration/fixtures/`. Do not create a second pool or service fixture in the driver folder.
 
-Use `tests/unit/` for code that does not need a database. Good targets include parsing, config setup, conversion functions, and clear third-party boundaries. Do not build a driver over a mock connection. Do not patch private compile or dispatch methods. Test those paths through an integration test or contract.
+Use `tests/unit/` for fast offline checks that do not require an external database server. Good targets include SQL parsing, config setup, parameter conversion, cache-hit executors, and clear third-party boundaries. When testing execution paths, prefer real embedded databases (`sqlite3`, `aiosqlite`, or `duckdb`) over mock connections; do not build a driver over a fake connection or patch private compile or dispatch methods.
+
+Use `tests/unit/adapters/_contracts/` for unit contracts shared across adapters. A frozen `AdapterSpec` registry in `tests/unit/adapters/_contracts/_registry.py` enumerates every non-private package under `sqlspec/adapters/` (configs, drivers, capabilities, and optional dependencies) and drives the parameterized contract suites (`test_config_contract.py`, `test_cache_hit_executor_contract.py`, `test_pool_contract.py`, `test_tenant_contract.py`, `test_litestar_store_contract.py`, `test_events_store_contract.py`, `test_data_dictionary_contract.py`, `test_migrations_contract.py`, plus cross-adapter session-lifecycle, shared-harness, and driver-behavior contracts). A `@pytest.mark.repo_meta` completeness test fails if any adapter package on disk is missing from `ADAPTER_SPECS`.
+
+Place adapter-unique unit tests inside `tests/unit/adapters/test_<adapter>/` rather than loose files in `tests/unit/adapters/`. Guard optional native driver imports (such as `arrow_odbc`) against `(ImportError, OSError)` so test collection stays clean on hosts missing native system libraries. Write function-based `pytest` tests without test classes.
 
 ## Use integration resources correctly
 

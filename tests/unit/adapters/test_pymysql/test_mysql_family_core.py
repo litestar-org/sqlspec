@@ -148,3 +148,20 @@ def test_mysql_replica_readonly_is_internal_and_preserves_init_command(
     undocumented = config_cls(connection_config={"host": "writer", "read_only": True})
     assert undocumented._read_only is False
     assert undocumented.connection_config["read_only"] is True
+
+
+@pytest.mark.parametrize(
+    "core_module_path",
+    (
+        "sqlspec.adapters.aiomysql.core",
+        "sqlspec.adapters.asyncmy.core",
+        "sqlspec.adapters.mysqlconnector.core",
+        "sqlspec.adapters.pymysql.core",
+    ),
+)
+def test_build_insert_statement_preserves_backtick_quoted_dots(core_module_path: str) -> None:
+    """Shared MySQL-family insert statement builder preserves backtick-quoted dots."""
+    build_insert_statement = importlib.import_module(core_module_path).build_insert_statement
+    statement = build_insert_statement("`analytics.db`.`orders.table`", ["id"])
+
+    assert statement == "INSERT INTO `analytics.db`.`orders.table` (`id`) VALUES (%s)"

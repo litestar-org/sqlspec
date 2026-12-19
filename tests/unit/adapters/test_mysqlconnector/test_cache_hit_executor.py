@@ -64,43 +64,6 @@ async def _execute(mode: str, connection: Any, sql: str, params: Any, cached: Ca
     return await result if isawaitable(result) else result
 
 
-async def test_execute_cache_hit_returns_rows_with_json_decoded(mode: str) -> None:
-    """A row-returning statement yields decoded tuple rows, column names, and the row count."""
-    cursor = _cursor(mode, rows=[(1, '{"name": "alpha"}'), (2, None)])
-    cursor.description = [("id", 3), ("payload", JSON_TYPE_CODE)]
-    connection = _connection(mode, cursor)
-    sql = "SELECT id, payload FROM items WHERE id > %s"
-    cached = _cached(sql, "SELECT", returns_rows=True, param_count=1)
-
-    result = await _execute(mode, connection, sql, (0,), cached, _state())
-
-    assert result.data == [(1, {"name": "alpha"}), (2, None)]
-    assert result.column_names == ["id", "payload"]
-    assert result.rows_affected == 2
-    connection.cursor.assert_called_once_with()
-    cursor.execute.assert_called_once_with(sql, (0,))
-    cursor.close.assert_called_once_with()
-    connection.consume_results.assert_not_called()
-
-
-async def test_execute_cache_hit_returns_affected_rows_for_dml(mode: str) -> None:
-    """A statement without rows yields the cursor rowcount and omits parameters when none are bound."""
-    cursor = _cursor(mode)
-    cursor.rowcount = 3
-    connection = _connection(mode, cursor)
-    sql = "UPDATE items SET active = 0"
-    cached = _cached(sql, "UPDATE", returns_rows=False)
-
-    result = await _execute(mode, connection, sql, (), cached, _state())
-
-    assert result.rows_affected == 3
-    assert result.operation_type == "UPDATE"
-    assert result.last_inserted_id is None
-    cursor.execute.assert_called_once_with(sql)
-    cursor.fetchall.assert_not_called()
-    cursor.close.assert_called_once_with()
-
-
 async def test_execute_cache_hit_forwards_cursor_options_and_keeps_dict_rows(mode: str) -> None:
     """Session cursor options reach the cursor factory and dictionary rows keep their shape."""
     cursor = _cursor(mode, rows=[{"id": 1, "payload": '{"name": "alpha"}'}])
@@ -166,67 +129,6 @@ async def test_driver_runs_repeated_statement_through_executor(mode: str) -> Non
     assert second.column_names == ["value"]
     assert [call.kwargs for call in connection.cursor.call_args_list] == [{"buffered": True}, {"buffered": True}]
     assert cursor.close.call_count == 2
-
-
-async def test_execute_cache_hit_matches_driver_cache_hit_method(mode: str) -> None:
-    """The executor and the driver cache-hit method produce the same rows, columns, and count."""
-    cursor = _cursor(mode, rows=[(1, '{"name": "alpha"}')])
-    cursor.description = [("id", 3), ("payload", JSON_TYPE_CODE)]
-    connection = _connection(mode, cursor)
-    connection.in_transaction = False
-    driver_type: Any = MysqlConnectorAsyncDriver if mode == "async" else MysqlConnectorSyncDriver
-    driver = driver_type(cast("Any", connection))
-    sql = "SELECT id, payload FROM items"
-    cached = _cached(sql, "SELECT", returns_rows=True)
-
-    expected = driver._execute_cache_hit(sql, (), cached)
-    expected = await expected if isawaitable(expected) else expected
-    result = await _execute(mode, connection, sql, (), cached, driver._cache_hit_state)
-
-    assert result.data == expected.data
-    assert result.column_names == expected.column_names == ["id", "payload"]
-    assert result.rows_affected == expected.rows_affected == 1
-    assert cursor.execute.call_args_list[0] == cursor.execute.call_args_list[1]
-
-
-@pytest.mark.parametrize(
-    ("operation", "sql", "rowcount", "lastrowid", "expected_rows_affected", "expected_last_id"),
-    [
-        ("INSERT", "INSERT INTO items VALUES (%s)", 1, 42, 1, 42),
-        ("INSERT", "INSERT INTO items VALUES (%s)", 2, 0, 2, 0),
-        ("INSERT", "INSERT INTO items VALUES (%s)", 0, 42, 0, None),
-        ("INSERT", "INSERT INTO items VALUES (%s)", 1, True, 1, None),
-        ("INSERT", "INSERT INTO items VALUES (%s)", True, 42, 0, None),
-        ("UPDATE", "UPDATE items SET active = %s", 1, 42, 1, None),
-        ("DELETE", "DELETE FROM items WHERE active = %s", 1, 42, 1, None),
-    ],
-    ids=["insert-rowid", "insert-zero-id", "insert-no-rows", "insert-bool-id", "insert-bool-rc", "update", "delete"],
-)
-async def test_execute_cache_hit_preserves_insert_last_inserted_id(
-    mode: str,
-    operation: str,
-    sql: str,
-    rowcount: Any,
-    lastrowid: Any,
-    expected_rows_affected: int,
-    expected_last_id: Any,
-) -> None:
-    """Cached DML populates last_inserted_id only for non-bool successful INSERT operations."""
-    cursor = _cursor(mode)
-    cursor.rowcount = rowcount
-    cursor.lastrowid = lastrowid
-    connection = _connection(mode, cursor)
-    cached = _cached(sql, operation, returns_rows=False, param_count=1)
-
-    result = await _execute(mode, connection, sql, (1,), cached, _state())
-
-    assert type(result.rows_affected) is int
-    assert result.rows_affected == expected_rows_affected
-    assert (
-        result.last_inserted_id is expected_last_id
-        if expected_last_id is None
-        else result.last_inserted_id == expected_last_id
-    )
 
 
 async def test_execute_cache_hit_rewrites_literal_percent_to_named_params(mode: str) -> None:

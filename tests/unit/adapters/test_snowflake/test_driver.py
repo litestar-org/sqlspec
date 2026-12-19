@@ -401,3 +401,22 @@ def test_execute_many_merge_and_fixtures_use_scalar_execute(snowflake_connection
     assert snowflake_connection.batch_calls == 0
     merge_calls = [call for call in snowflake_connection.calls if call[0].startswith('MERGE INTO "app_rules"')]
     assert len(merge_calls) == 2
+
+
+def test_snowflake_sync_driver_contracts() -> None:
+    """Snowflake preserves deferred errors and rejects unsupported savepoint operations."""
+    pytest.importorskip("snowflake.connector")
+    from snowflake.connector.errors import Error as SnowflakeError
+
+    class ForbiddenError(SnowflakeError):
+        """Snowflake SDK error stub matching legacy ForbiddenError name without SDK deprecation warning."""
+
+    driver = SnowflakeDriver(SimpleNamespace())
+    handler = driver.handle_database_exceptions()
+    with handler:
+        raise ForbiddenError(msg="403 Forbidden", errno=250001)
+    assert isinstance(handler.pending_exception, PermissionDeniedError)
+    assert "403 Forbidden" in str(handler.pending_exception)
+    for operation in (driver.create_savepoint, driver.release_savepoint, driver.rollback_to_savepoint):
+        with pytest.raises(NotImplementedError, match="savepoint"):
+            operation("sp_1")
