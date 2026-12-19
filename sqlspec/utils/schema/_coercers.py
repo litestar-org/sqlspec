@@ -75,7 +75,7 @@ def partial_evict_dict(cache: dict[Any, Any], max_size: int) -> dict[Any, Any]:
         retaining the newest ``max_size // 2`` entries when at or above capacity.
     """
     if len(cache) < max_size:
-        return dict(cache)
+        return cache.copy()
     keep = max_size // 2
     if keep <= 0:
         return {}
@@ -439,7 +439,7 @@ def _transform_dict_keys_list_fast(
     append = result.append
 
     first_values = first_row.values()
-    if any(isinstance(v, (dict, list)) for v in first_values):
+    if _has_nested_container(first_values):
         append(_transform_dict_keys_dict(first_row, converter, key_cache))
     else:
         append(dict(zip(mapped_keys, first_values, strict=True)))
@@ -448,7 +448,7 @@ def _transform_dict_keys_list_fast(
         row = data[idx]
         if type(row) is dict and len(row) == first_len and list(row) == first_keys_list:
             values = row.values()
-            if not any(isinstance(v, (dict, list)) for v in values):
+            if not _has_nested_container(values):
                 append(dict(zip(mapped_keys, values, strict=True)))
                 continue
         if isinstance(row, dict):
@@ -491,6 +491,15 @@ def _transform_dict_keys_dict(
         else:
             transformed[converted_key] = value
     return transformed
+
+
+def _has_nested_container(values: Any) -> bool:
+    found = False
+    for value in values:
+        if isinstance(value, (dict, list)):
+            found = True
+            break
+    return found
 
 
 def _transform_dict_keys_list(data: list[Any], converter: Callable[[str], str], key_cache: dict[str, str]) -> list[Any]:

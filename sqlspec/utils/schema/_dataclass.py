@@ -32,16 +32,18 @@ class DataclassCodec:
     copy-on-write lock.
     """
 
-    __slots__ = ("_lock", "_tuple_plan_cache")
+    __slots__ = ("_lock", "_mapped_plan_cache", "_tuple_plan_cache")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._tuple_plan_cache: dict[type[Any], _DataclassTuplePlan | None] = {}
+        self._mapped_plan_cache: dict[tuple[type[Any], tuple[str, ...]], _DataclassMappedPlan | None] = {}
 
     def reset_cache(self) -> None:
-        """Clear all cached dataclass tuple hydration plans."""
+        """Clear all cached dataclass tuple and mapped-column hydration plans."""
         with self._lock:
             self._tuple_plan_cache = {}
+            self._mapped_plan_cache = {}
 
     def get_tuple_plan(self, schema_type: type[Any]) -> "_DataclassTuplePlan | None":
         """Return or compute a cached flat positional tuple-hydration plan.
@@ -157,15 +159,17 @@ class DataclassCodec:
         tuple_plan = self.get_tuple_plan(schema_type)
         if tuple_plan is None:
             return _TUPLE_HYDRATE_FALLBACK
-        if tuple(column_names) == tuple_plan.field_names:
+        is_exact = (
+            column_names == tuple_plan.field_names_list
+            if type(column_names) is list
+            else tuple(column_names) == tuple_plan.field_names
+        )
+        if is_exact:
             return _hydrate_dataclass_single_exact_row(row, schema_type, len(tuple_plan.field_names))
-        if len(row) != len(column_names):
+        mapped_plan = self._get_mapped_plan(schema_type, column_names, tuple_plan)
+        if mapped_plan is None:
             return _TUPLE_HYDRATE_FALLBACK
-        mapping = _build_dataclass_column_mapping(column_names, tuple_plan)
-        if mapping is None:
-            return _TUPLE_HYDRATE_FALLBACK
-        args = [row[idx] if is_col else default_val for is_col, idx, default_val in mapping]
-        return schema_type(*args)
+        return _hydrate_dataclass_mapped_row(row, schema_type, mapped_plan)
 
     def hydrate_rows(self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]) -> "list[Any] | None":
         """Directly hydrate tuple rows into flat positional dataclass instances.
@@ -187,20 +191,37 @@ class DataclassCodec:
         tuple_plan = self.get_tuple_plan(schema_type)
         if tuple_plan is None:
             return None
-        if tuple(column_names) == tuple_plan.field_names:
+        is_exact = (
+            column_names == tuple_plan.field_names_list
+            if type(column_names) is list
+            else tuple(column_names) == tuple_plan.field_names
+        )
+        if is_exact:
             return _hydrate_dataclass_exact_rows(rows, schema_type, len(tuple_plan.field_names))
-        mapping = _build_dataclass_column_mapping(column_names, tuple_plan)
-        if mapping is None:
+        mapped_plan = self._get_mapped_plan(schema_type, column_names, tuple_plan)
+        if mapped_plan is None:
             return None
-        expected_len = len(column_names)
-        result: list[Any] = []
-        append = result.append
-        for row in rows:
-            if type(row) is not tuple or len(row) != expected_len:
-                return None
-            args = [row[idx] if is_col else default_val for is_col, idx, default_val in mapping]
-            append(schema_type(*args))
-        return result
+        return _hydrate_dataclass_mapped_rows(rows, schema_type, mapped_plan)
+
+    def _get_mapped_plan(
+        self, schema_type: type[Any], column_names: "list[str]", tuple_plan: "_DataclassTuplePlan"
+    ) -> "_DataclassMappedPlan | None":
+        cache_key = (schema_type, tuple(column_names))
+        cached = self._mapped_plan_cache.get(cache_key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            return cast("_DataclassMappedPlan | None", cached)
+        mapped_plan = _build_dataclass_mapped_plan(column_names, tuple_plan)
+        with self._lock:
+            current = self._mapped_plan_cache
+            existing = current.get(cache_key, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("_DataclassMappedPlan | None", existing)
+            new_cache: dict[tuple[type[Any], tuple[str, ...]], _DataclassMappedPlan | None] = partial_evict_dict(
+                current, _SCHEMA_CACHE_MAX_SIZE
+            )
+            new_cache[cache_key] = mapped_plan
+            self._mapped_plan_cache = new_cache
+        return mapped_plan
 
 
 DATACLASS_CODEC: Final[DataclassCodec] = DataclassCodec()
@@ -211,7 +232,7 @@ DATACLASS_CODEC: Final[DataclassCodec] = DataclassCodec()
 class _DataclassTuplePlan:
     """Precomputed positional tuple-hydration plan for a flat stdlib dataclass."""
 
-    __slots__ = ("field_names", "field_names_set", "field_specs")
+    __slots__ = ("field_names", "field_names_list", "field_names_set", "field_specs")
 
     def __init__(
         self,
@@ -220,8 +241,21 @@ class _DataclassTuplePlan:
         field_specs: "tuple[tuple[str, bool, bool, Any], ...]",
     ) -> None:
         self.field_names = field_names
+        self.field_names_list = list(field_names)
         self.field_names_set = field_names_set
         self.field_specs = field_specs
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _DataclassMappedPlan:
+    """Precomputed mapped-column hydration plan for a flat stdlib dataclass."""
+
+    __slots__ = ("expected_len", "mapping")
+
+    def __init__(self, expected_len: int, mapping: "tuple[tuple[bool, int, Any], ...]") -> None:
+        self.expected_len = expected_len
+        self.mapping = mapping
 
 
 def _build_dataclass_tuple_plan(schema_type: type[Any]) -> "_DataclassTuplePlan | None":
@@ -275,15 +309,16 @@ def _build_dataclass_tuple_plan(schema_type: type[Any]) -> "_DataclassTuplePlan 
     return _DataclassTuplePlan(field_names, frozenset(field_names), specs_tuple)
 
 
-def _build_dataclass_column_mapping(
+def _build_dataclass_mapped_plan(
     column_names: "list[str]", tuple_plan: "_DataclassTuplePlan"
-) -> "list[tuple[bool, int, Any]] | None":
+) -> "_DataclassMappedPlan | None":
     col_index = {col: idx for idx, col in enumerate(column_names)}
     if len(col_index) != len(column_names):
         return None
     field_names_set = tuple_plan.field_names_set
-    if any(col not in field_names_set for col in col_index):
-        return None
+    for col in col_index:
+        if col not in field_names_set:
+            return None
     mapping: list[tuple[bool, int, Any]] = []
     omitted_factory_seen = False
     for field_name, has_default, has_default_factory, default_value in tuple_plan.field_specs:
@@ -299,7 +334,64 @@ def _build_dataclass_column_mapping(
                 mapping.append((False, 0, default_value))
         else:
             return None
-    return mapping
+    return _DataclassMappedPlan(len(column_names), tuple(mapping))
+
+
+def _hydrate_dataclass_mapped_row(
+    row: "tuple[Any, ...]", schema_type: type[Any], mapped_plan: _DataclassMappedPlan
+) -> Any:
+    if len(row) != mapped_plan.expected_len:
+        return _TUPLE_HYDRATE_FALLBACK
+    mapping = mapped_plan.mapping
+    count = len(mapping)
+    if count == 1:
+        is0, i0, d0 = mapping[0]
+        return schema_type(row[i0] if is0 else d0)
+    if count == _TWO_FIELDS:
+        (is0, i0, d0), (is1, i1, d1) = mapping
+        return schema_type(row[i0] if is0 else d0, row[i1] if is1 else d1)
+    if count == _THREE_FIELDS:
+        (is0, i0, d0), (is1, i1, d1), (is2, i2, d2) = mapping
+        return schema_type(row[i0] if is0 else d0, row[i1] if is1 else d1, row[i2] if is2 else d2)
+    args = [row[idx] if is_col else default_val for is_col, idx, default_val in mapping]
+    return schema_type(*args)
+
+
+def _hydrate_dataclass_mapped_rows(
+    rows: "list[Any]", schema_type: type[Any], mapped_plan: _DataclassMappedPlan
+) -> "list[Any] | None":
+    expected_len = mapped_plan.expected_len
+    mapping = mapped_plan.mapping
+    count = len(mapping)
+    result: list[Any] = []
+    append = result.append
+    if count == 1:
+        is0, i0, d0 = mapping[0]
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            append(schema_type(row[i0] if is0 else d0))
+        return result
+    if count == _TWO_FIELDS:
+        (is0, i0, d0), (is1, i1, d1) = mapping
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            append(schema_type(row[i0] if is0 else d0, row[i1] if is1 else d1))
+        return result
+    if count == _THREE_FIELDS:
+        (is0, i0, d0), (is1, i1, d1), (is2, i2, d2) = mapping
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            append(schema_type(row[i0] if is0 else d0, row[i1] if is1 else d1, row[i2] if is2 else d2))
+        return result
+    for row in rows:
+        if type(row) is not tuple or len(row) != expected_len:
+            return None
+        args = [row[idx] if is_col else default_val for is_col, idx, default_val in mapping]
+        append(schema_type(*args))
+    return result
 
 
 def _hydrate_dataclass_exact_rows(rows: "list[Any]", schema_type: type[Any], field_count: int) -> "list[Any] | None":

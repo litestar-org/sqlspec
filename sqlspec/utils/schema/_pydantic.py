@@ -59,6 +59,7 @@ _TWO_FIELDS: Final[int] = 2
 _THREE_FIELDS: Final[int] = 3
 _FOUR_FIELDS: Final[int] = 4
 _FIVE_FIELDS: Final[int] = 5
+_CACHE_MISS: Final = object()
 _JSON_VALIDATE_FALLBACK: Final = object()
 
 
@@ -67,29 +68,35 @@ _JSON_VALIDATE_FALLBACK: Final = object()
 class PydanticCodec:
     """Compiled Pydantic v2 validation, plan caching, and tuple hydration codec.
 
-    Caches per-model validation and tuple-hydration plans under a copy-on-write
-    lock keyed by ``(schema_type, fail_fast)``. Incomplete models backed by
+    Caches per-model validation plans in separate fail-fast and standard
+    dictionaries keyed directly by ``schema_type`` under a copy-on-write lock,
+    alongside bounded mapped-column layout plans. Incomplete models backed by
     ``MockValSer`` (for example ``defer_build=True`` models prior to rebuild)
     bypass the cache and fall back to ``get_type_adapter`` until complete.
     """
 
-    __slots__ = ("_lock", "_plan_cache")
+    __slots__ = ("_lock", "_mapped_plan_cache", "_plan_cache_fail_fast", "_plan_cache_standard")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._plan_cache: dict[tuple[type[Any], bool], _PydanticPlan] = {}
+        self._plan_cache_fail_fast: dict[type[Any], _PydanticPlan] = {}
+        self._plan_cache_standard: dict[type[Any], _PydanticPlan] = {}
+        self._mapped_plan_cache: dict[tuple[type[Any], tuple[str, ...]], _PydanticMappedPlan | None] = {}
 
     def reset_cache(self) -> None:
-        """Clear all cached Pydantic validation and tuple hydration plans."""
+        """Clear all cached Pydantic validation, tuple, and mapped-column plans."""
         with self._lock:
-            self._plan_cache = {}
+            self._plan_cache_fail_fast = {}
+            self._plan_cache_standard = {}
+            self._mapped_plan_cache = {}
 
     def get_plan(self, schema_type: type[Any]) -> "_PydanticPlan | None":
         """Return or compute a cached validation plan for a complete Pydantic v2 model.
 
         Reads ``sqlspec.typing.PYDANTIC_USE_FAILFAST`` dynamically so runtime
-        toggling is always honored. Returns ``None`` without caching when the
-        model is incomplete or backed by ``MockValSer``.
+        toggling is always honored without allocating tuple cache keys. Returns
+        ``None`` without caching when the model is incomplete or backed by
+        ``MockValSer``.
 
         Args:
             schema_type: Target Pydantic v2 model class.
@@ -98,21 +105,24 @@ class PydanticCodec:
             Cached ``_PydanticPlan`` for complete models, or ``None`` if incomplete.
         """
         fail_fast = bool(sqlspec_typing.PYDANTIC_USE_FAILFAST)
-        cache_key = (schema_type, fail_fast)
-        cached = self._plan_cache.get(cache_key)
+        cache = self._plan_cache_fail_fast if fail_fast else self._plan_cache_standard
+        cached = cache.get(schema_type)
         if cached is not None:
             return cached
         plan = _build_pydantic_plan(schema_type, fail_fast=fail_fast)
         if plan is None:
             return None
         with self._lock:
-            current = self._plan_cache
-            existing = current.get(cache_key)
+            current = self._plan_cache_fail_fast if fail_fast else self._plan_cache_standard
+            existing = current.get(schema_type)
             if existing is not None:
                 return existing
-            new_cache: dict[tuple[type[Any], bool], _PydanticPlan] = partial_evict_dict(current, _SCHEMA_CACHE_MAX_SIZE)
-            new_cache[cache_key] = plan
-            self._plan_cache = new_cache
+            new_cache: dict[type[Any], _PydanticPlan] = partial_evict_dict(current, _SCHEMA_CACHE_MAX_SIZE)
+            new_cache[schema_type] = plan
+            if fail_fast:
+                self._plan_cache_fail_fast = new_cache
+            else:
+                self._plan_cache_standard = new_cache
         return plan
 
     def convert(self, data: Any, schema_type: type[Any]) -> Any:
@@ -186,11 +196,17 @@ class PydanticCodec:
         if plan is None or plan.tuple_plan is None:
             return _TUPLE_HYDRATE_FALLBACK
         tuple_plan = plan.tuple_plan
-        if tuple_plan.extra_forbid and any(col not in tuple_plan.field_names_set for col in column_names):
-            return _TUPLE_HYDRATE_FALLBACK
-        if tuple(column_names) == tuple_plan.field_names:
+        is_exact = (
+            column_names == tuple_plan.field_names_list
+            if type(column_names) is list
+            else tuple(column_names) == tuple_plan.field_names
+        )
+        if is_exact:
             return _hydrate_single_exact_row(row, schema_type, tuple_plan)
-        return _hydrate_single_mapped_row(row, column_names, schema_type, tuple_plan)
+        mapped_plan = self._get_mapped_plan(schema_type, column_names, tuple_plan)
+        if mapped_plan is None:
+            return _TUPLE_HYDRATE_FALLBACK
+        return _hydrate_single_mapped_row(row, schema_type, mapped_plan)
 
     def hydrate_rows(self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]) -> "list[Any] | None":
         """Directly hydrate tuple rows into flat Pydantic v2 model instances.
@@ -214,24 +230,19 @@ class PydanticCodec:
         if plan is None or plan.tuple_plan is None:
             return None
         tuple_plan = plan.tuple_plan
-        if tuple_plan.extra_forbid and any(col not in tuple_plan.field_names_set for col in column_names):
-            return None
-        if tuple(column_names) == tuple_plan.field_names:
+        is_exact = (
+            column_names == tuple_plan.field_names_list
+            if type(column_names) is list
+            else tuple(column_names) == tuple_plan.field_names
+        )
+        if is_exact:
             return self._hydrate_exact_rows(rows, column_names, schema_type, tuple_plan)
-        col_index = {col: idx for idx, col in enumerate(column_names)}
-        mapping: list[tuple[str, bool, int, tuple[type[Any], ...], Any]] = []
-        present_fields: list[str] = []
-        for field_name, allowed_types, has_default, default_value in tuple_plan.field_specs:
-            idx = col_index.get(field_name)
-            if idx is not None:
-                mapping.append((field_name, True, idx, allowed_types, None))
-                present_fields.append(field_name)
-            elif has_default:
-                mapping.append((field_name, False, 0, allowed_types, default_value))
-            else:
-                return None
-        base_fields_set = set(present_fields)
-        expected_len = len(column_names)
+        mapped_plan = self._get_mapped_plan(schema_type, column_names, tuple_plan)
+        if mapped_plan is None:
+            return None
+        copy_fields_set = mapped_plan.base_fields_set.copy
+        expected_len = mapped_plan.expected_len
+        mapping = mapped_plan.mapping
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -243,8 +254,28 @@ class PydanticCodec:
             if row_dict is None:
                 append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
                 continue
-            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, row_dict, base_fields_set))
+            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, row_dict, copy_fields_set()))
         return result
+
+    def _get_mapped_plan(
+        self, schema_type: type[Any], column_names: "list[str]", tuple_plan: "_PydanticTuplePlan"
+    ) -> "_PydanticMappedPlan | None":
+        cache_key = (schema_type, tuple(column_names))
+        cached = self._mapped_plan_cache.get(cache_key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            return cast("_PydanticMappedPlan | None", cached)
+        mapped_plan = _build_pydantic_mapped_plan(column_names, tuple_plan)
+        with self._lock:
+            current = self._mapped_plan_cache
+            existing = current.get(cache_key, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("_PydanticMappedPlan | None", existing)
+            new_cache: dict[tuple[type[Any], tuple[str, ...]], _PydanticMappedPlan | None] = partial_evict_dict(
+                current, _SCHEMA_CACHE_MAX_SIZE
+            )
+            new_cache[cache_key] = mapped_plan
+            self._mapped_plan_cache = new_cache
+        return mapped_plan
 
     def _hydrate_exact_rows(
         self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
@@ -267,7 +298,7 @@ class PydanticCodec:
     ) -> "list[Any] | None":
         k0 = tuple_plan.field_names[0]
         allowed0 = tuple_plan.allowed_types_seq[0]
-        base_fields_set = {k0}
+        copy_fields_set = tuple_plan.base_fields_set.copy
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -279,7 +310,7 @@ class PydanticCodec:
             if type(v0) not in allowed0:
                 append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
                 continue
-            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0}, base_fields_set))
+            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0}, copy_fields_set()))
         return result
 
     def _hydrate_exact_rows_2(
@@ -287,7 +318,7 @@ class PydanticCodec:
     ) -> "list[Any] | None":
         k0, k1 = tuple_plan.field_names
         allowed0, allowed1 = tuple_plan.allowed_types_seq
-        base_fields_set = {k0, k1}
+        copy_fields_set = tuple_plan.base_fields_set.copy
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -299,7 +330,9 @@ class PydanticCodec:
             if type(v0) not in allowed0 or type(v1) not in allowed1:
                 append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
                 continue
-            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0, k1: v1}, base_fields_set))
+            append(
+                _construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0, k1: v1}, copy_fields_set())
+            )
         return result
 
     def _hydrate_exact_rows_3(
@@ -307,7 +340,7 @@ class PydanticCodec:
     ) -> "list[Any] | None":
         k0, k1, k2 = tuple_plan.field_names
         allowed0, allowed1, allowed2 = tuple_plan.allowed_types_seq
-        base_fields_set = {k0, k1, k2}
+        copy_fields_set = tuple_plan.base_fields_set.copy
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -321,7 +354,7 @@ class PydanticCodec:
                 continue
             append(
                 _construct_pydantic_instance(
-                    schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2}, base_fields_set
+                    schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2}, copy_fields_set()
                 )
             )
         return result
@@ -331,7 +364,7 @@ class PydanticCodec:
     ) -> "list[Any] | None":
         k0, k1, k2, k3 = tuple_plan.field_names
         allowed0, allowed1, allowed2, allowed3 = tuple_plan.allowed_types_seq
-        base_fields_set = {k0, k1, k2, k3}
+        copy_fields_set = tuple_plan.base_fields_set.copy
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -350,7 +383,7 @@ class PydanticCodec:
                 continue
             append(
                 _construct_pydantic_instance(
-                    schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3}, base_fields_set
+                    schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3}, copy_fields_set()
                 )
             )
         return result
@@ -360,7 +393,7 @@ class PydanticCodec:
     ) -> "list[Any] | None":
         k0, k1, k2, k3, k4 = tuple_plan.field_names
         allowed0, allowed1, allowed2, allowed3, allowed4 = tuple_plan.allowed_types_seq
-        base_fields_set = {k0, k1, k2, k3, k4}
+        copy_fields_set = tuple_plan.base_fields_set.copy
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -380,7 +413,7 @@ class PydanticCodec:
                 continue
             append(
                 _construct_pydantic_instance(
-                    schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3, k4: v4}, base_fields_set
+                    schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3, k4: v4}, copy_fields_set()
                 )
             )
         return result
@@ -395,7 +428,7 @@ class PydanticCodec:
     ) -> "list[Any] | None":
         field_names = tuple_plan.field_names
         allowed_types_seq = tuple_plan.allowed_types_seq
-        base_fields_set = set(field_names)
+        copy_fields_set = tuple_plan.base_fields_set.copy
         new_instance = schema_type.__new__
         set_attr = object.__setattr__
         result: list[Any] = []
@@ -412,7 +445,7 @@ class PydanticCodec:
                 append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
                 continue
             row_dict = dict(zip(field_names, row, strict=False))
-            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, row_dict, base_fields_set))
+            append(_construct_pydantic_instance(schema_type, new_instance, set_attr, row_dict, copy_fields_set()))
         return result
 
 
@@ -422,9 +455,21 @@ PYDANTIC_CODEC: Final[PydanticCodec] = PydanticCodec()
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _PydanticTuplePlan:
-    """Precomputed safe tuple-hydration plan for a flat Pydantic v2 BaseModel."""
+    """Precomputed safe tuple-hydration plan for a flat Pydantic v2 BaseModel.
 
-    __slots__ = ("allowed_types_seq", "extra_forbid", "field_names", "field_names_set", "field_specs")
+    ``base_fields_set`` is an immutable template that must only be copied per
+    constructed instance via ``.copy()`` and never shared across instances.
+    """
+
+    __slots__ = (
+        "allowed_types_seq",
+        "base_fields_set",
+        "extra_forbid",
+        "field_names",
+        "field_names_list",
+        "field_names_set",
+        "field_specs",
+    )
 
     def __init__(
         self,
@@ -436,9 +481,34 @@ class _PydanticTuplePlan:
     ) -> None:
         self.extra_forbid = extra_forbid
         self.field_names = field_names
+        self.field_names_list = list(field_names)
         self.field_names_set = field_names_set
+        self.base_fields_set = set(field_names)
         self.allowed_types_seq = allowed_types_seq
         self.field_specs = field_specs
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _PydanticMappedPlan:
+    """Precomputed mapped-column hydration plan for a flat Pydantic v2 BaseModel.
+
+    ``base_fields_set`` is a read-only template containing only present column
+    names; callers must pass ``base_fields_set.copy()`` to each constructed
+    instance so ``__pydantic_fields_set__`` stays isolated per instance.
+    """
+
+    __slots__ = ("base_fields_set", "expected_len", "mapping")
+
+    def __init__(
+        self,
+        expected_len: int,
+        mapping: "tuple[tuple[str, bool, int, tuple[type[Any], ...], Any], ...]",
+        base_fields_set: "set[str]",
+    ) -> None:
+        self.expected_len = expected_len
+        self.mapping = mapping
+        self.base_fields_set = base_fields_set
 
 
 @final
@@ -458,7 +528,12 @@ class _PydanticPlan:
 
 
 def _all_exact_dicts(items: "list[Any]") -> bool:
-    return all(type(item) is dict for item in items)
+    exact = True
+    for item in items:
+        if type(item) is not dict:
+            exact = False
+            break
+    return exact
 
 
 def _build_pydantic_plan(schema_type: type[Any], *, fail_fast: bool) -> "_PydanticPlan | None":
@@ -685,11 +760,17 @@ def _resolve_pydantic_tuple_field_types(annotation: Any, *, depth: int = 0) -> "
 
 
 def _construct_pydantic_instance(
-    schema_type: type[Any], new_instance: Any, set_attr: Any, row_dict: "dict[str, Any]", base_fields_set: "set[str]"
+    schema_type: type[Any], new_instance: Any, set_attr: Any, row_dict: "dict[str, Any]", fields_set: "set[str]"
 ) -> Any:
+    """Construct a Pydantic v2 model from a validated dict and instance-owned fields set.
+
+    Callers must supply a fresh ``set[str]`` owned exclusively by the newly
+    created instance so ``__pydantic_fields_set__`` is never shared across
+    instances while avoiding a redundant second ``.copy()``.
+    """
     obj = new_instance(schema_type)
     set_attr(obj, "__dict__", row_dict)
-    set_attr(obj, "__pydantic_fields_set__", base_fields_set.copy())
+    set_attr(obj, "__pydantic_fields_set__", fields_set)
     set_attr(obj, "__pydantic_extra__", None)
     set_attr(obj, "__pydantic_private__", None)
     return obj
@@ -708,13 +789,17 @@ def _hydrate_single_exact_row(row: "tuple[Any, ...]", schema_type: type[Any], tu
         if type(v0) not in allowed_types_seq[0]:
             return _TUPLE_HYDRATE_FALLBACK
         k0 = field_names[0]
-        return _construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0}, {k0})
+        return _construct_pydantic_instance(
+            schema_type, new_instance, set_attr, {k0: v0}, tuple_plan.base_fields_set.copy()
+        )
     if field_count == _TWO_FIELDS:
         v0, v1 = row
         if type(v0) not in allowed_types_seq[0] or type(v1) not in allowed_types_seq[1]:
             return _TUPLE_HYDRATE_FALLBACK
         k0, k1 = field_names
-        return _construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0, k1: v1}, {k0, k1})
+        return _construct_pydantic_instance(
+            schema_type, new_instance, set_attr, {k0: v0, k1: v1}, tuple_plan.base_fields_set.copy()
+        )
     if field_count == _THREE_FIELDS:
         v0, v1, v2 = row
         if (
@@ -724,7 +809,9 @@ def _hydrate_single_exact_row(row: "tuple[Any, ...]", schema_type: type[Any], tu
         ):
             return _TUPLE_HYDRATE_FALLBACK
         k0, k1, k2 = field_names
-        return _construct_pydantic_instance(schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2}, {k0, k1, k2})
+        return _construct_pydantic_instance(
+            schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2}, tuple_plan.base_fields_set.copy()
+        )
     if field_count == _FOUR_FIELDS:
         v0, v1, v2, v3 = row
         if (
@@ -736,7 +823,7 @@ def _hydrate_single_exact_row(row: "tuple[Any, ...]", schema_type: type[Any], tu
             return _TUPLE_HYDRATE_FALLBACK
         k0, k1, k2, k3 = field_names
         return _construct_pydantic_instance(
-            schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3}, {k0, k1, k2, k3}
+            schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3}, tuple_plan.base_fields_set.copy()
         )
     if field_count == _FIVE_FIELDS:
         v0, v1, v2, v3, v4 = row
@@ -750,41 +837,60 @@ def _hydrate_single_exact_row(row: "tuple[Any, ...]", schema_type: type[Any], tu
             return _TUPLE_HYDRATE_FALLBACK
         k0, k1, k2, k3, k4 = field_names
         return _construct_pydantic_instance(
-            schema_type, new_instance, set_attr, {k0: v0, k1: v1, k2: v2, k3: v3, k4: v4}, {k0, k1, k2, k3, k4}
+            schema_type,
+            new_instance,
+            set_attr,
+            {k0: v0, k1: v1, k2: v2, k3: v3, k4: v4},
+            tuple_plan.base_fields_set.copy(),
         )
     for val, allowed in zip(row, allowed_types_seq, strict=False):
         if type(val) not in allowed:
             return _TUPLE_HYDRATE_FALLBACK
     return _construct_pydantic_instance(
-        schema_type, new_instance, set_attr, dict(zip(field_names, row, strict=False)), set(field_names)
+        schema_type,
+        new_instance,
+        set_attr,
+        dict(zip(field_names, row, strict=False)),
+        tuple_plan.base_fields_set.copy(),
     )
 
 
-def _hydrate_single_mapped_row(
-    row: "tuple[Any, ...]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
-) -> Any:
-    if len(row) != len(column_names):
-        return _TUPLE_HYDRATE_FALLBACK
+def _build_pydantic_mapped_plan(
+    column_names: "list[str]", tuple_plan: "_PydanticTuplePlan"
+) -> "_PydanticMappedPlan | None":
     col_index = {col: idx for idx, col in enumerate(column_names)}
-    row_dict: dict[str, Any] = {}
-    fields_set: set[str] = set()
+    if tuple_plan.extra_forbid:
+        field_names_set = tuple_plan.field_names_set
+        for col in col_index:
+            if col not in field_names_set:
+                return None
+    mapping: list[tuple[str, bool, int, tuple[type[Any], ...], Any]] = []
+    present_fields: list[str] = []
     for field_name, allowed_types, has_default, default_value in tuple_plan.field_specs:
         idx = col_index.get(field_name)
         if idx is not None:
-            val = row[idx]
-            if type(val) not in allowed_types:
-                return _TUPLE_HYDRATE_FALLBACK
-            row_dict[field_name] = val
-            fields_set.add(field_name)
+            mapping.append((field_name, True, idx, allowed_types, None))
+            present_fields.append(field_name)
         elif has_default:
-            row_dict[field_name] = default_value
+            mapping.append((field_name, False, 0, allowed_types, default_value))
         else:
-            return _TUPLE_HYDRATE_FALLBACK
-    return _construct_pydantic_instance(schema_type, schema_type.__new__, object.__setattr__, row_dict, fields_set)
+            return None
+    return _PydanticMappedPlan(len(column_names), tuple(mapping), set(present_fields))
+
+
+def _hydrate_single_mapped_row(row: "tuple[Any, ...]", schema_type: type[Any], mapped_plan: _PydanticMappedPlan) -> Any:
+    if len(row) != mapped_plan.expected_len:
+        return _TUPLE_HYDRATE_FALLBACK
+    row_dict = _build_mapped_row_dict(row, mapped_plan.mapping)
+    if row_dict is None:
+        return _TUPLE_HYDRATE_FALLBACK
+    return _construct_pydantic_instance(
+        schema_type, schema_type.__new__, object.__setattr__, row_dict, mapped_plan.base_fields_set.copy()
+    )
 
 
 def _build_mapped_row_dict(
-    row: "tuple[Any, ...]", mapping: "list[tuple[str, bool, int, tuple[type[Any], ...], Any]]"
+    row: "tuple[Any, ...]", mapping: "tuple[tuple[str, bool, int, tuple[type[Any], ...], Any], ...]"
 ) -> "dict[str, Any] | None":
     row_dict: dict[str, Any] = {}
     for field_name, is_col, col_idx, allowed_types, default_value in mapping:

@@ -17,6 +17,7 @@ from sqlspec.driver import CommonDriverAttributesMixin
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils.schema import (
     _DEFAULT_TYPE_DECODERS,
+    _convert_numpy_recursive,
     _convert_numpy_to_list,
     _default_msgspec_deserializer,
     _is_list_type_target,
@@ -443,3 +444,18 @@ def test_driver_to_schema_normalizes_nested_msgspec_by_default() -> None:
 
     with pytest.raises(msgspec.ValidationError, match="itemName"):
         CommonDriverAttributesMixin.to_schema(payload, schema_type=DetailRow, normalize_nested=False)
+
+
+@pytest.mark.skipif(not NUMPY_INSTALLED, reason="numpy not installed")
+def test_convert_numpy_recursive_preserves_plain_containers_and_converts_nested_arrays() -> None:
+    """Recursive NumPy conversion returns plain dicts/lists uncopied and converts nested arrays."""
+    import numpy as np
+
+    plain_rows = [{"id": 1, "tags": ["a", "b"]}, {"id": 2, "tags": ["c"]}]
+    assert _convert_numpy_recursive(plain_rows) is plain_rows
+
+    nested_rows = [{"id": 1, "embedding": np.array([1.0, 2.0])}, {"id": 2, "embedding": [3.0, 4.0]}]
+    converted = _convert_numpy_recursive(nested_rows)
+    assert converted is not nested_rows
+    assert converted[0] == {"id": 1, "embedding": [1.0, 2.0]}
+    assert converted[1] is nested_rows[1]
