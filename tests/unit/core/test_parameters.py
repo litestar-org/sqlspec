@@ -4349,7 +4349,8 @@ def test_processor_static_script_with_parameters_bypasses_cache_and_mru() -> Non
     assert processor.cache_stats()["size"] == 1
 
 
-def test_processor_native_dict_lru_promotes_hits_below_capacity() -> None:
+def test_processor_native_dict_lru_skips_below_capacity_and_promotes_at_capacity() -> None:
+    """Processor cache skips below-capacity reordering and promotes LRU hits at capacity."""
     processor = ParameterProcessor(cache_max_size=3)
     config = ParameterStyleConfig(
         default_parameter_style=ParameterStyle.QMARK,
@@ -4365,23 +4366,33 @@ def test_processor_native_dict_lru_promotes_hits_below_capacity() -> None:
     processor.process(sql_a, (1,), config)
     processor.process(sql_b, (1,), config)
     assert processor.cache_stats()["size"] == 2
+    assert [key[0] for key in processor._cache] == [sql_a, sql_b]
 
     processor.process(sql_a, (2,), config)
     assert processor.cache_stats()["hits"] == 1
     assert processor.cache_stats()["misses"] == 2
+    assert [key[0] for key in processor._cache] == [sql_a, sql_b]
 
     processor.process(sql_c, (1,), config)
+    assert processor.cache_stats()["size"] == 3
+    assert [key[0] for key in processor._cache] == [sql_a, sql_b, sql_c]
+
+    processor.process(sql_a, (3,), config)
+    assert processor.cache_stats()["hits"] == 2
+    assert [key[0] for key in processor._cache] == [sql_b, sql_c, sql_a]
+
     processor.process(sql_d, (1,), config)
     assert processor.cache_stats()["size"] == 3
     assert processor.cache_stats()["misses"] == 4
+    assert [key[0] for key in processor._cache] == [sql_c, sql_a, sql_d]
 
-    processor.process(sql_a, (3,), config)
-    processor.process(sql_c, (3,), config)
-    processor.process(sql_d, (3,), config)
-    assert processor.cache_stats()["hits"] == 4
+    processor.process(sql_a, (4,), config)
+    processor.process(sql_c, (4,), config)
+    processor.process(sql_d, (4,), config)
+    assert processor.cache_stats()["hits"] == 5
     assert processor.cache_stats()["misses"] == 4
 
-    processor.process(sql_b, (3,), config)
+    processor.process(sql_b, (4,), config)
     assert processor.cache_stats()["misses"] == 5
 
 
@@ -4604,3 +4615,229 @@ def test_render_conversion_string_writer_and_fallback_parity(
 
     assert writer_sql == fallback_sql
     assert _info_tuples(writer_info) == _info_tuples(fallback_info)
+
+
+def test_validator_lru_skips_below_capacity_and_promotes_at_capacity() -> None:
+    """Validator cache avoids below-capacity reordering and promotes LRU hits at capacity."""
+    validator = ParameterValidator(cache_max_size=3)
+    sql_a = "SELECT * FROM a WHERE id = ?"
+    sql_b = "SELECT * FROM b WHERE id = ?"
+    sql_c = "SELECT * FROM c WHERE id = ?"
+    sql_d = "SELECT * FROM d WHERE id = ?"
+
+    validator.extract_parameters(sql_a)
+    validator.extract_parameters(sql_b)
+    assert [key[0] for key in validator._parameter_cache] == [sql_a, sql_b]
+
+    validator.extract_parameters(sql_a)
+    assert validator.cache_stats()["hits"] == 1
+    assert [key[0] for key in validator._parameter_cache] == [sql_a, sql_b]
+
+    validator.extract_parameters(sql_c)
+    assert [key[0] for key in validator._parameter_cache] == [sql_a, sql_b, sql_c]
+
+    validator.extract_parameters(sql_a)
+    assert validator.cache_stats()["hits"] == 2
+    assert [key[0] for key in validator._parameter_cache] == [sql_b, sql_c, sql_a]
+
+    validator.extract_parameters(sql_d)
+    assert [key[0] for key in validator._parameter_cache] == [sql_c, sql_a, sql_d]
+    assert validator.cache_stats()["misses"] == 4
+
+    validator.extract_parameters(sql_b)
+    assert validator.cache_stats()["misses"] == 5
+
+
+def test_coercion_version_invalidates_on_mutation_and_replace_without_stale_aliasing() -> None:
+    """Versioned coercion maps prevent stale (id, len) aliasing across mutations and .replace()."""
+    raw_map: dict[type, Callable[[Any], Any]] = {int: lambda v: v + 1}
+    first_fallbacks = _processor_module.type_coercion_fallbacks(raw_map)
+    assert first_fallbacks[0][1](5) == 6
+
+    raw_map[int] = lambda v: v + 10
+    second_fallbacks = _processor_module.type_coercion_fallbacks(raw_map)
+    assert second_fallbacks[0][1](5) == 15
+
+    config_first = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map=raw_map,
+    )
+    raw_map[int] = lambda v: v + 100
+    config_second = config_first.replace(type_coercion_map=raw_map)
+    config_same_map = config_first.replace(preserve_parameter_format=False)
+
+    processor = ParameterProcessor()
+    sql = "SELECT ?, ?"
+    assert processor.process(sql, [1, "a"], config_first).parameters == [11, "a"]
+    assert processor.process(sql, [1, "a"], config_second).parameters == [101, "a"]
+    assert processor.process(sql, [1, "a"], config_same_map).parameters == [11, "a"]
+
+    base_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map={UUID: str},
+    )
+    isolated_clone = base_config.replace(preserve_parameter_format=False)
+    res_initial = processor.process(sql, [4, "x"], base_config)
+    assert res_initial.parameters == [4, "x"]
+    assert res_initial.needs_coercion is False
+
+    base_config.type_coercion_map[int] = lambda v: v * 3
+    assert processor.process(sql, [4, "x"], base_config).parameters == [12, "x"]
+    assert processor.process(sql, [5, "y"], base_config).parameters == [15, "y"]
+    assert processor.process(sql, [4, "x"], isolated_clone).parameters == [4, "x"]
+
+    base_config.type_coercion_map |= {int: lambda v: v * 4}
+    assert processor.process(sql, [4, "x"], base_config).parameters == [16, "x"]
+
+    base_config.type_coercion_map.update({int: lambda v: v * 5})
+    assert processor.process(sql, [4, "x"], base_config).parameters == [20, "x"]
+
+    base_config.type_coercion_map.pop(int)
+    assert processor.process(sql, [4, "x"], base_config).parameters == [4, "x"]
+
+    base_config.type_coercion_map.setdefault(int, lambda v: v + 7)
+    assert processor.process(sql, [4, "x"], base_config).parameters == [11, "x"]
+
+    base_config.type_coercion_map.clear()
+    assert processor.process(sql, [4, "x"], base_config).parameters == [4, "x"]
+
+    base_config.type_coercion_map = {int: lambda v: v + 50}
+    assert processor.process(sql, [4, "x"], base_config).parameters == [54, "x"]
+
+
+def test_structural_fingerprint_fast_branches_and_dict_order_sensitivity() -> None:
+    """1-, 2-, and 3-arg sequence paths match generic output while preserving dict order and is_many."""
+    fp = _processor_module.structural_fingerprint
+
+    assert fp({"a": 1, "b": "x"}) != fp({"b": "x", "a": 1})
+    assert fp({"a": 1, "b": "x"}) == ("dict", ("a", "b"), (int, str))
+    assert fp({"b": "x", "a": 1}) == ("dict", ("b", "a"), (str, int))
+
+    samples: list[tuple[Any, ...]] = [(1,), (1, "a"), (1, "a", None), (1, "a", Decimal("2.5"), True)]
+    for sample in samples:
+        expected = ("seq", tuple(type(v) for v in sample))
+        assert fp(sample) == expected
+        assert fp(list(sample)) == expected
+        assert fp(UserList(sample)) == expected
+
+    two_rows = [(1, "a"), (2, "b")]
+    three_rows = [(1, "a"), (2, "b"), (3, "c")]
+    assert fp(two_rows, is_many=True) == ("many_seq", (int, str))
+    assert fp(tuple(two_rows), is_many=True) == ("many_seq", (int, str))
+    assert fp(UserList(two_rows), is_many=True) == ("many_seq", (int, str))
+    assert fp(three_rows, is_many=True) == ("many_seq", (int, str))
+    assert fp([{"a": 1}, {"a": 2}], is_many=True) == ("many_dict", ("a",), (int,))
+    assert fp([{"a": 1}, {"a": 2}, {"a": 3}], is_many=True) == ("many_dict", ("a",), (int,))
+
+
+def test_precomputed_index_order_and_slot_indexes_across_cold_and_cached_rebinds() -> None:
+    """Precomputed index_order and slot_indexes resolve identically on cold and cached rebind paths."""
+    validator = ParameterValidator()
+
+    numbered_profile = ParameterProfile(validator.extract_parameters("SELECT $2, $1, $2"))
+    assert numbered_profile._index_order == (1, 0, 1)
+    assert numbered_profile._slot_indexes == (0, 1, 0)
+
+    repeated_named_profile = ParameterProfile(validator.extract_parameters("SELECT :a, :b, :a"))
+    assert repeated_named_profile._index_order == ()
+    assert repeated_named_profile._slot_indexes == (0, 1, 0)
+    assert repeated_named_profile._unique_named_parameters == ("a", "b")
+
+    qmark_profile = ParameterProfile(validator.extract_parameters("SELECT ?, ?"))
+    assert qmark_profile._index_order == ()
+    assert qmark_profile._slot_indexes == ()
+
+    qmark_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_parameter_styles={ParameterStyle.NAMED_COLON, ParameterStyle.QMARK, ParameterStyle.NUMERIC},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    named_at_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_parameter_styles={ParameterStyle.NAMED_COLON, ParameterStyle.NUMERIC, ParameterStyle.NAMED_AT},
+        default_execution_parameter_style=ParameterStyle.NAMED_AT,
+        supported_execution_parameter_styles={ParameterStyle.NAMED_AT},
+    )
+
+    processor = ParameterProcessor()
+
+    cold_named = processor.process("SELECT :x, :y, :x", (10, 20), qmark_config)
+    assert cold_named._index_order == (0, 1, 0)
+    assert cold_named.parameters == (10, 20, 10)
+    warm_named = processor.process("SELECT :x, :y, :x", (30, 40), qmark_config)
+    assert warm_named.parameters == (30, 40, 30)
+    rebound_named = processor.transform_cached_parameters(
+        (50, 60),
+        cold_named.parameter_profile,
+        qmark_config,
+        input_named_parameters=cold_named.input_named_parameters,
+        is_many=False,
+        apply_wrap_types=cold_named.applied_wrap_types,
+    )
+    assert rebound_named == (50, 60, 50)
+
+    cold_numbered = processor.process("SELECT $2, $1, $2", (7, 8), qmark_config)
+    assert cold_numbered._index_order == (1, 0, 1)
+    assert cold_numbered.parameters == (8, 7, 8)
+    warm_numbered = processor.process("SELECT $2, $1, $2", (9, 10), qmark_config)
+    assert warm_numbered.parameters == (10, 9, 10)
+
+    cold_many = processor.process("SELECT $2, $1, $2", [(1, 2), (3, 4)], qmark_config, is_many=True)
+    warm_many = processor.process("SELECT $2, $1, $2", [(5, 6), (7, 8)], qmark_config, is_many=True)
+    assert cold_many.parameters == [(2, 1, 2), (4, 3, 4)]
+    assert warm_many.parameters == [(6, 5, 6), (8, 7, 8)]
+
+    cold_at = processor.process("SELECT $2, $1", [(1, 2), (3, 4)], named_at_config, is_many=True)
+    warm_at = processor.process("SELECT $2, $1", [(5, 6), (7, 8)], named_at_config, is_many=True)
+    assert cold_at.parameters == [{"param_1": 2, "param_0": 1}, {"param_1": 4, "param_0": 3}]
+    assert warm_at.parameters == [{"param_1": 6, "param_0": 5}, {"param_1": 8, "param_0": 7}]
+
+
+def test_execute_many_inlined_passthrough_handles_coerced_scalars_abc_and_wrappables() -> None:
+    """Inlined execute_many passthrough respects coerced scalars, ABCs, and wrappable types."""
+    processor = ParameterProcessor()
+
+    decimal_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        type_coercion_map={Decimal: str},
+    )
+    plain_rows = [(1, "a", 1.5, None), (2, "b", 2.5, None)]
+    plain_res = processor.process(
+        "INSERT INTO t VALUES (?, ?, ?, ?)", plain_rows, decimal_config, is_many=True, wrap_types=True
+    )
+    assert plain_res.parameters is plain_rows
+    assert plain_res.applied_wrap_types is False
+
+    tuple_rows = ((1, "a"), (2, "b"))
+    tuple_res = processor.process("INSERT INTO t VALUES (?, ?)", tuple_rows, decimal_config, is_many=True)
+    assert isinstance(tuple_res.parameters, list)
+    assert tuple_res.parameters == [(1, "a"), (2, "b")]
+
+    wrappable_rows = [(True, "a"), (False, "b")]
+    wrap_res = processor.process(
+        "INSERT INTO t VALUES (?, ?)", wrappable_rows, decimal_config, is_many=True, wrap_types=True
+    )
+    assert wrap_res.parameters is wrappable_rows
+    assert wrap_res.applied_wrap_types is True
+
+    mixed_rows: list[Any] = [(1, "ok"), (Decimal("9.5"), "coerced")]
+    mixed_res = processor.process("INSERT INTO t VALUES (?, ?)", mixed_rows, decimal_config, is_many=True)
+    assert mixed_res.parameters == [(1, "ok"), ("9.5", "coerced")]
+
+    int_config = decimal_config.replace(type_coercion_map={int: lambda v: v * 10})
+    int_res = processor.process("INSERT INTO t VALUES (?, ?)", [(1, "a"), (2, "b")], int_config, is_many=True)
+    assert int_res.parameters == [(10, "a"), (20, "b")]
+
+    abc_config = decimal_config.replace(type_coercion_map={Sequence: len})
+    abc_res = processor.process("INSERT INTO t VALUES (?)", [("ab",), ("cde",)], abc_config, is_many=True)
+    assert abc_res.parameters == [(2,), (3,)]

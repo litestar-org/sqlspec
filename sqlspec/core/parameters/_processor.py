@@ -1,5 +1,6 @@
 """Parameter processing pipeline orchestrator."""
 
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -27,6 +28,8 @@ from sqlspec.core.parameters._types import (
     ParameterStyle,
     ParameterStyleConfig,
     TypedParameter,
+    _CoercionMap,
+    _compute_index_order,
     wrap_with_type,
 )
 from sqlspec.core.parameters._validator import ParameterValidator, unescape_qmark_operator
@@ -54,7 +57,10 @@ _DOLLAR_PARSE_STYLES: "frozenset[ParameterStyle]" = frozenset({ParameterStyle.NU
 _FALLBACK_CACHE_MAX_SIZE: Final[int] = 256
 _REBIND_PROCESSOR_CACHE_MAX_SIZE: Final[int] = 256
 _MANY_MIN_ROWS: Final[int] = 2
+_SEQ_PAIR_LEN: Final[int] = 2
+_SEQ_TRIPLE_LEN: Final[int] = 3
 _NONE_TYPE: Final[type] = type(None)
+_ALL_SCALAR_PASSTHROUGH: Final[frozenset[type]] = frozenset((str, int, float, _NONE_TYPE))
 _WRAPPABLE_TYPES: Final[tuple[type, ...]] = (bool, Decimal, datetime, date, time, bytes)
 
 _REBIND_PROCESSORS: Final[dict[tuple[int, int], tuple[Any, Any, "ParameterProcessor"]]] = {}
@@ -62,9 +68,7 @@ _TYPE_COERCION_DISPATCHERS: Final[dict[tuple[TypeCoercionFallback, ...], TypeDis
 _TYPE_COERCION_DISPATCHERS_BY_ID: Final[
     dict[int, tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]]
 ] = {}
-_TYPE_COERCION_FALLBACKS_CACHE: Final[
-    dict[int, tuple[dict[type, Callable[[Any], Any]], int, tuple[TypeCoercionFallback, ...]]]
-] = {}
+_TYPE_COERCION_PASSTHROUGH: Final[dict[int, tuple[TypeDispatcher[Callable[[Any], Any]], frozenset[type]]]] = {}
 
 
 def structural_fingerprint(parameters: "ParameterPayload", is_many: bool = False) -> Any:
@@ -92,14 +96,21 @@ def structural_fingerprint(parameters: "ParameterPayload", is_many: bool = False
 
     if param_type is list or param_type is tuple:
         seq_params = cast("Sequence[Any]", parameters)
-        if not seq_params:
+        seq_len = len(seq_params)
+        if seq_len == 0:
             return ("seq",)
 
-        if len(seq_params) == 1:
+        if seq_len == 1:
             return ("seq", (type(seq_params[0]),))
 
         if is_many:
             return _fingerprint_execute_many(seq_params)
+
+        if seq_len == _SEQ_PAIR_LEN:
+            return ("seq", (type(seq_params[0]), type(seq_params[1])))
+
+        if seq_len == _SEQ_TRIPLE_LEN:
+            return ("seq", (type(seq_params[0]), type(seq_params[1]), type(seq_params[2])))
 
         type_sig = tuple([type(v) for v in seq_params])
         return ("seq", type_sig)
@@ -112,14 +123,21 @@ def structural_fingerprint(parameters: "ParameterPayload", is_many: bool = False
         return ("dict", keys, type_sig)
 
     if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
-        if not parameters:
+        seq_len = len(parameters)
+        if seq_len == 0:
             return ("seq",)
 
-        if len(parameters) == 1:
+        if seq_len == 1:
             return ("seq", (type(parameters[0]),))
 
         if is_many:
             return _fingerprint_execute_many(parameters)
+
+        if seq_len == _SEQ_PAIR_LEN:
+            return ("seq", (type(parameters[0]), type(parameters[1])))
+
+        if seq_len == _SEQ_TRIPLE_LEN:
+            return ("seq", (type(parameters[0]), type(parameters[1]), type(parameters[2])))
 
         type_sig = tuple([type(v) for v in parameters])
         return ("seq", type_sig)
@@ -150,7 +168,16 @@ def value_fingerprint(parameters: "ParameterPayload") -> Any:
 class ParameterProcessor:
     """Parameter processing engine coordinating conversion phases."""
 
-    __slots__ = ("_cache", "_cache_hits", "_cache_max_size", "_cache_misses", "_converter", "_last_entry", "_validator")
+    __slots__ = (
+        "_cache",
+        "_cache_hits",
+        "_cache_max_size",
+        "_cache_misses",
+        "_converter",
+        "_last_entry",
+        "_lock",
+        "_validator",
+    )
 
     DEFAULT_CACHE_SIZE = 1000
 
@@ -164,6 +191,7 @@ class ParameterProcessor:
     ) -> None:
         self._cache: dict[Any, ParameterProcessingResult] = {}
         self._last_entry: _MruEntry | None = None
+        self._lock = threading.Lock()
         if cache_max_size is None:
             cache_max_size = self.DEFAULT_CACHE_SIZE
         self._cache_max_size = max(cache_max_size, 0)
@@ -189,10 +217,11 @@ class ParameterProcessor:
 
     def clear_cache(self) -> None:
         """Clear cached processing results and reset stats."""
-        self._cache.clear()
-        self._last_entry = None
-        self._cache_hits = 0
-        self._cache_misses = 0
+        with self._lock:
+            self._cache.clear()
+            self._last_entry = None
+            self._cache_hits = 0
+            self._cache_misses = 0
         if isinstance(self._validator, ParameterValidator):
             self._validator.clear_cache()
 
@@ -271,6 +300,7 @@ class ParameterProcessor:
         is_many: bool,
         apply_wrap_types: bool,
         needs_coercion: bool = True,
+        precomputed_index_order: "tuple[int, ...] | None" = None,
     ) -> "ConvertedParameters":
         """Apply parameter transformations for a cache hit.
 
@@ -286,6 +316,7 @@ class ParameterProcessor:
             is_many: Whether this is execute_many.
             apply_wrap_types: Whether to wrap parameters with type metadata.
             needs_coercion: Whether coercion must run when ``config.type_coercion_map`` is active.
+            precomputed_index_order: Optional precomputed 0-based positional slot order.
 
         Returns:
             Transformed parameters matching the cached SQL's placeholder format.
@@ -319,16 +350,17 @@ class ParameterProcessor:
                 return self._mapping_rows_to_positional(processed, is_many, cached_profile.parameters)
             is_exact_dict = type(processed) is dict
             all_occurrence_keyed = cached_profile._all_occurrence_keyed
-            index_order: tuple[int, ...] = (
-                self._explicit_index_order(input_named_parameters)
-                if not is_exact_dict and input_named_parameters and input_named_parameters[0][:1].isdigit()
-                else ()
-            )
-            if not is_exact_dict and not index_order and input_named_parameters and all_occurrence_keyed:
-                slots = dict.fromkeys(input_named_parameters)
-                if len(slots) < len(input_named_parameters):
-                    slot_indexes = {name: index for index, name in enumerate(slots)}
-                    index_order = tuple([slot_indexes[name] for name in input_named_parameters])
+            index_order: tuple[int, ...]
+            if is_exact_dict or not input_named_parameters:
+                index_order = ()
+            elif precomputed_index_order is not None:
+                index_order = precomputed_index_order
+            elif input_named_parameters == cached_profile.named_parameters:
+                index_order = cached_profile._index_order or (
+                    cached_profile._slot_indexes if all_occurrence_keyed else ()
+                )
+            else:
+                index_order = _compute_index_order(input_named_parameters, all_occurrence_keyed)
             if input_named_parameters and has_positional:
                 expands_indexes = (
                     bool(index_order) and len(index_order) == cached_profile.total_count and all_occurrence_keyed
@@ -340,6 +372,7 @@ class ParameterProcessor:
                     strict=config.strict_named_parameters,
                     index_order=index_order if expands_indexes else (),
                     cached_param_info=cached_profile.parameters,
+                    ordinal_by_name=cached_profile._ordinal_by_name,
                 )
             elif cached_profile._has_named_style:
                 processed = self._map_positional_to_named(processed, cached_profile, is_many, index_order)
@@ -365,15 +398,21 @@ class ParameterProcessor:
                 input_named_parameters=cached_result.input_named_parameters,
                 applied_wrap_types=cached_result.applied_wrap_types,
                 needs_coercion=cached_result.needs_coercion,
+                coercion_version=cached_result._coercion_version,
+                index_order=cached_result._index_order,
             )
+        type_coercion_map = config.type_coercion_map
+        map_version = type_coercion_map._version if type(type_coercion_map) is _CoercionMap else 0
         skip_coercion = (
             not cached_result.needs_coercion
             and not is_many
             and (
-                not config.type_coercion_map
+                not type_coercion_map
                 or (
-                    config._coercion_dispatcher is not None
-                    and config._coercion_dispatcher._registry == config.type_coercion_map
+                    map_version != 0
+                    and cached_result._coercion_version == map_version
+                    and config._coercion_version == map_version
+                    and config._coercion_dispatcher is not None
                 )
             )
         )
@@ -385,6 +424,7 @@ class ParameterProcessor:
             is_many=is_many,
             apply_wrap_types=cached_result.applied_wrap_types,
             needs_coercion=not skip_coercion,
+            precomputed_index_order=cached_result._index_order,
         )
         final_sql = cached_result.sql
         if config.output_transformer:
@@ -399,6 +439,8 @@ class ParameterProcessor:
             applied_wrap_types=cached_result.applied_wrap_types,
             placeholder_only=cached_result.placeholder_only and not config.output_transformer,
             needs_coercion=cached_result.needs_coercion,
+            coercion_version=cached_result._coercion_version,
+            index_order=cached_result._index_order,
         )
 
     def _process_cache_miss(
@@ -474,6 +516,8 @@ class ParameterProcessor:
                 normalized_sql = unescape_qmark_operator(normalized_sql, dialect=dialect)[0]
                 if unescape_output:
                     fast_sql, fast_info = unescape_qmark_operator(sql, param_info, dialect=dialect)
+            type_coercion_map = config.type_coercion_map
+            coercion_version = type_coercion_map._version if type(type_coercion_map) is _CoercionMap else 0
             result = ParameterProcessingResult(
                 fast_sql,
                 parameters,
@@ -484,6 +528,7 @@ class ParameterProcessor:
                 applied_wrap_types=False,
                 placeholder_only=not has_qmark_escape,
                 needs_coercion=False,
+                coercion_version=coercion_version,
             )
             mru_entry: _MruEntry | None = (*mru_meta, result) if mru_meta is not None else None
             return self._store_cached_result(cache_key, result, mru_entry)
@@ -563,6 +608,8 @@ class ParameterProcessor:
                     processed_sql, final_param_info, dialect=dialect
                 )
         final_profile = ParameterProfile(final_param_info)
+        type_coercion_map = config.type_coercion_map
+        coercion_version = type_coercion_map._version if type(type_coercion_map) is _CoercionMap else 0
         result = ParameterProcessingResult(
             processed_sql,
             processed_parameters,
@@ -577,6 +624,7 @@ class ParameterProcessor:
                 and not self._converter._overrides_public_conversion  # pyright: ignore[reportPrivateUsage]
             ),
             needs_coercion=needs_coercion,
+            coercion_version=coercion_version,
         )
 
         mru_entry = (*mru_meta, result) if mru_meta is not None else None
@@ -647,12 +695,14 @@ class ParameterProcessor:
                     normalize_for_parsing,
                     config_hash,
                 )
-                try:
-                    cached_result = self._cache.pop(cache_key)
-                except KeyError:
-                    cached_result = None
-                else:
-                    self._cache[cache_key] = cached_result
+                cache = self._cache
+                cached_result = cache.get(cache_key)
+                if cached_result is not None:
+                    if len(cache) >= self._cache_max_size:
+                        with self._lock:
+                            if cache.get(cache_key) is cached_result:
+                                del cache[cache_key]
+                                cache[cache_key] = cached_result
                     self._last_entry = (
                         sql,
                         dialect,
@@ -887,19 +937,16 @@ class ParameterProcessor:
         if self._cache_max_size <= 0 or cache_key is None:
             return result
         cache = self._cache
-        try:
-            cache.pop(cache_key)
-        except KeyError:
-            if len(cache) >= self._cache_max_size:
-                try:
-                    oldest_key = next(iter(cache))
-                except StopIteration:
-                    oldest_key = None
+        with self._lock:
+            if cache_key in cache:
+                del cache[cache_key]
+            elif len(cache) >= self._cache_max_size:
+                oldest_key = next(iter(cache), None)
                 if oldest_key is not None:
                     cache.pop(oldest_key, None)
-        cache[cache_key] = result
-        if mru_entry is not None:
-            self._last_entry = mru_entry
+            cache[cache_key] = result
+            if mru_entry is not None:
+                self._last_entry = mru_entry
         return result
 
     def _map_positional_to_named(
@@ -914,37 +961,42 @@ class ParameterProcessor:
         if not cached_param_info:
             return parameters
 
-        if index_order:
+        cached_names = cached_profile._unique_named_parameters
+        if not cached_names:
             cached_names = tuple(dict.fromkeys([param.name or f"param_{param.ordinal}" for param in cached_param_info]))
-            if len(cached_names) == len(index_order):
-                if is_many and isinstance(parameters, (list, tuple)):
-                    return [
-                        self._index_row_to_named(row, cached_names, index_order)
-                        if isinstance(row, (list, tuple))
-                        else row
-                        for row in cast("Sequence[Any]", parameters)
-                    ]
-                if isinstance(parameters, (list, tuple)):
-                    return self._index_row_to_named(parameters, cached_names, index_order)
 
+        if index_order and len(cached_names) == len(index_order):
+            distinct = len(set(index_order))
+            max_index = max(index_order)
+            if is_many and isinstance(parameters, (list, tuple)):
+                return [
+                    self._index_row_to_named(row, cached_names, index_order, distinct, max_index)
+                    if isinstance(row, (list, tuple))
+                    else row
+                    for row in cast("Sequence[Any]", parameters)
+                ]
+            if isinstance(parameters, (list, tuple)):
+                return self._index_row_to_named(parameters, cached_names, index_order, distinct, max_index)
+
+        explicit_names = cached_profile._explicit_named_parameters
         if is_many and isinstance(parameters, (list, tuple)):
             rows = cast("Sequence[Any]", parameters)
             mapped_rows: list[Any] = []
             for row in rows:
                 if isinstance(row, Mapping):
-                    mapped_rows.append(self._align_cached_mapping(row, cached_param_info))
+                    mapped_rows.append(self._align_cached_mapping(row, cached_param_info, explicit_names))
                     continue
                 if isinstance(row, (list, tuple)) and not isinstance(row, (str, bytes, bytearray)):
-                    mapped_rows.append(self._sequence_row_to_named(row, cached_param_info))
+                    mapped_rows.append(self._sequence_row_to_named(row, cached_param_info, cached_names))
                     continue
                 mapped_rows.append(row)
             return mapped_rows
 
         if isinstance(parameters, Mapping):
-            return self._align_cached_mapping(parameters, cached_param_info)
+            return self._align_cached_mapping(parameters, cached_param_info, explicit_names)
 
         if isinstance(parameters, (list, tuple)) and not isinstance(parameters, (str, bytes, bytearray)):
-            return self._sequence_row_to_named(cast("Sequence[Any]", parameters), cached_param_info)
+            return self._sequence_row_to_named(cast("Sequence[Any]", parameters), cached_param_info, cached_names)
 
         return parameters
 
@@ -956,6 +1008,7 @@ class ParameterProcessor:
         strict: bool = False,
         index_order: "tuple[int, ...]" = (),
         cached_param_info: "Sequence[ParameterInfo]" = (),
+        ordinal_by_name: "Mapping[str, int] | None" = None,
     ) -> "ConvertedParameters":
         """Map named parameters (dict) to positional (tuple) using cached order.
 
@@ -966,6 +1019,7 @@ class ParameterProcessor:
             strict: Whether to raise an error if required parameters are missing.
             index_order: Source sequence slots in output occurrence order.
             cached_param_info: Cached placeholder metadata aligned with SQL order.
+            ordinal_by_name: Optional precomputed mapping from parameter name to first ordinal.
 
         Returns:
             Parameters converted to positional tuple if input was dict, else unchanged.
@@ -977,7 +1031,6 @@ class ParameterProcessor:
             return parameters
 
         param_type = type(parameters)
-        ordinal_by_name: dict[str, int] | None = None
 
         if is_many and (param_type is list or param_type is tuple):
             parameter_rows = cast("Sequence[Any]", parameters)
@@ -987,6 +1040,8 @@ class ParameterProcessor:
                     if param_type is tuple:
                         return tuple(fast_rows)
                     return fast_rows
+            distinct = len(set(index_order)) if index_order else -1
+            max_index = max(index_order) if index_order else -1
             updated_rows: list[Any] | None = None
             for idx, row in enumerate(parameter_rows):
                 row_type = type(row)
@@ -999,13 +1054,13 @@ class ParameterProcessor:
                             ordinal_by_name = self._profile_ordinal_by_name(cached_param_info)
                         mapped_row = self._named_row_to_positional(dict_row, named_order, strict, ordinal_by_name)
                 elif row_type is tuple or row_type is list:
-                    mapped_row = self._expand_index_row(row, index_order) if index_order else row
+                    mapped_row = self._expand_index_row(row, index_order, distinct, max_index) if index_order else row
                 elif isinstance(row, Mapping):
                     if ordinal_by_name is None and cached_param_info:
                         ordinal_by_name = self._profile_ordinal_by_name(cached_param_info)
                     mapped_row = self._named_row_to_positional(row, named_order, strict, ordinal_by_name)
                 elif index_order and isinstance(row, (list, tuple)):
-                    mapped_row = self._expand_index_row(row, index_order)
+                    mapped_row = self._expand_index_row(row, index_order, distinct, max_index)
                 else:
                     mapped_row = row
 
@@ -1027,12 +1082,12 @@ class ParameterProcessor:
                 return _extract_dict_row_tuple(single_dict, named_order)
             except KeyError:
                 pass
-            if cached_param_info:
+            if ordinal_by_name is None and cached_param_info:
                 ordinal_by_name = self._profile_ordinal_by_name(cached_param_info)
             return self._named_row_to_positional(single_dict, named_order, strict, ordinal_by_name)
 
         if isinstance(parameters, Mapping):
-            if cached_param_info:
+            if ordinal_by_name is None and cached_param_info:
                 ordinal_by_name = self._profile_ordinal_by_name(cached_param_info)
             return self._named_row_to_positional(parameters, named_order, strict, ordinal_by_name)
 
@@ -1252,21 +1307,33 @@ class ParameterProcessor:
     def _resolve_config_coercion(
         config: "ParameterStyleConfig",
     ) -> "tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]] | None]":
-        """Resolve and cache fallbacks and dispatcher lazily on ``config``."""
+        """Resolve and cache fallbacks and dispatcher lazily on ``config`` in O(1)."""
         type_coercion_map = config.type_coercion_map
         if not type_coercion_map:
-            if config._coercion_fallbacks is not None or config._coercion_dispatcher is not None:
+            if (
+                config._coercion_fallbacks is not None
+                or config._coercion_dispatcher is not None
+                or config._coercion_version != 0
+            ):
                 config._coercion_fallbacks = None
                 config._coercion_dispatcher = None
+                config._coercion_version = 0
             return (), None
+        map_version = type_coercion_map._version if type(type_coercion_map) is _CoercionMap else 0
         fallbacks = config._coercion_fallbacks
         dispatcher = config._coercion_dispatcher
-        if fallbacks is not None and dispatcher is not None and dispatcher._registry == type_coercion_map:
+        if (
+            map_version != 0
+            and config._coercion_version == map_version
+            and fallbacks is not None
+            and dispatcher is not None
+        ):
             return fallbacks, dispatcher
-        fallbacks = tuple(type_coercion_map.items())
+        fallbacks = type_coercion_fallbacks(type_coercion_map)
         dispatcher = type_coercion_dispatcher(fallbacks)
         config._coercion_fallbacks = fallbacks
         config._coercion_dispatcher = dispatcher
+        config._coercion_version = map_version
         return fallbacks, dispatcher
 
     @staticmethod
@@ -1645,51 +1712,68 @@ class ParameterProcessor:
         return coerced_val, saw_wrap
 
     @staticmethod
-    def _row_passes_through(
-        param_set: object,
+    def _coerce_many_rows(
+        rows: "Sequence[Any]",
+        type_coercion_map: "dict[type, Callable[[Any], Any]]",
+        fallback_items: "tuple[TypeCoercionFallback, ...]",
         dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None",
-        passthrough_types: "set[type]",
         *,
-        check_wrap: bool = False,
-    ) -> "tuple[bool, bool]":
-        """Return ``(passes_through, saw_wrappable)`` for a batch row judged by value types."""
-        row_type = type(param_set)
-        if row_type is tuple:
-            values: Any = param_set
-        elif row_type is list:
-            values = param_set
-        elif row_type is dict:
-            values = cast("dict[Any, Any]", param_set).values()
-        else:
-            return False, False
+        preserve_identity: bool,
+        track_wrap: bool,
+    ) -> "tuple[list[Any], bool]":
+        """Coerce an ``execute_many`` sequence with inlined scalar passthrough checks."""
+        passthrough_types = _get_passthrough_types(type_coercion_map, dispatcher)
+        extra_passthrough: set[type] | None = None
         dispatcher_cache = dispatcher._cache if dispatcher is not None else None
         saw_wrappable = False
-        for value in values:
-            value_type = type(value)
-            if (
-                check_wrap
-                and not saw_wrappable
-                and value_type is not _NONE_TYPE
-                and value_type is not str
-                and value_type is not int
-                and value_type is not float
-                and isinstance(value, _WRAPPABLE_TYPES)
-            ):
-                saw_wrappable = True
-            if value_type in passthrough_types:
+        updated_many: list[Any] | None = None if preserve_identity else []
+        for idx, param_set in enumerate(rows):
+            row_type = type(param_set)
+            passes = False
+            if row_type is tuple or row_type is list or row_type is dict:
+                values: Any = cast("dict[Any, Any]", param_set).values() if row_type is dict else param_set
+                passes = True
+                check_wrap = track_wrap and not saw_wrappable
+                for value in values:
+                    value_type = type(value)
+                    if value_type in passthrough_types:
+                        continue
+                    if check_wrap and not saw_wrappable and isinstance(value, _WRAPPABLE_TYPES):
+                        saw_wrappable = True
+                    if extra_passthrough is not None and value_type in extra_passthrough:
+                        continue
+                    if value_type is TypedParameter:
+                        passes = False
+                        break
+                    if dispatcher_cache is not None:
+                        cached = dispatcher_cache.get(value_type)
+                        if cached is not _NO_MATCH and (
+                            cached is not None
+                            or (dispatcher is not None and dispatcher.resolve_type(value_type) is not None)
+                        ):
+                            passes = False
+                            break
+                    if extra_passthrough is None:
+                        extra_passthrough = {value_type}
+                    else:
+                        extra_passthrough.add(value_type)
+            if passes:
+                if updated_many is not None:
+                    updated_many.append(param_set)
                 continue
-            if value_type is not _NONE_TYPE:
-                if value_type is TypedParameter:
-                    return False, saw_wrappable
-                if dispatcher_cache is not None:
-                    cached = dispatcher_cache.get(value_type)
-                    if cached is not _NO_MATCH and (
-                        cached is not None
-                        or (dispatcher is not None and dispatcher.resolve_type(value_type) is not None)
-                    ):
-                        return False, saw_wrappable
-            passthrough_types.add(value_type)
-        return True, saw_wrappable
+            coerced_set, set_wrap = ParameterProcessor._coerce_parameter_set(
+                param_set, type_coercion_map, fallback_items, dispatcher, track_wrap=track_wrap and not saw_wrappable
+            )
+            if set_wrap:
+                saw_wrappable = True
+            if updated_many is None:
+                if coerced_set is param_set:
+                    continue
+                updated_many = list(rows[:idx])
+            updated_many.append(coerced_set)
+        if updated_many is None:
+            return cast("list[Any]", rows), saw_wrappable
+        return updated_many, saw_wrappable
 
     @staticmethod
     def _coerce_parameters_payload(
@@ -1720,64 +1804,29 @@ class ParameterProcessor:
         if param_type is list:
             seq_params = cast("list[Any]", parameters)
             if is_many:
-                updated_many: list[Any] | None = None
-                passthrough_types: set[type] = set()
-                saw_wrappable = False
-                for idx, param_set in enumerate(seq_params):
-                    passes, row_wrap = ParameterProcessor._row_passes_through(
-                        param_set, dispatcher, passthrough_types, check_wrap=track_wrap and not saw_wrappable
-                    )
-                    if row_wrap:
-                        saw_wrappable = True
-                    if passes:
-                        if updated_many is not None:
-                            updated_many.append(param_set)
-                        continue
-                    coerced_set, set_wrap = ParameterProcessor._coerce_parameter_set(
-                        param_set,
-                        type_coercion_map,
-                        fallback_items,
-                        dispatcher,
-                        track_wrap=track_wrap and not saw_wrappable,
-                    )
-                    if set_wrap:
-                        saw_wrappable = True
-                    if updated_many is None:
-                        if coerced_set is param_set:
-                            continue
-                        updated_many = seq_params[:idx]
-                    updated_many.append(coerced_set)
-                if updated_many is None:
-                    return seq_params, True, saw_wrappable
-                return updated_many, True, saw_wrappable
+                coerced_many, saw_wrappable = ParameterProcessor._coerce_many_rows(
+                    seq_params,
+                    type_coercion_map,
+                    fallback_items,
+                    dispatcher,
+                    preserve_identity=True,
+                    track_wrap=track_wrap,
+                )
+                return coerced_many, True, saw_wrappable
             return ParameterProcessor._coerce_sequence_if_needed(
                 seq_params, type_coercion_map, fallback_items, dispatcher, track_wrap=track_wrap
             )
         if param_type is tuple:
             tuple_params = cast("tuple[Any, ...]", parameters)
             if is_many:
-                tuple_passthrough_types: set[type] = set()
-                saw_wrappable = False
-                coerced_rows: list[Any] = []
-                for param_set in tuple_params:
-                    passes, row_wrap = ParameterProcessor._row_passes_through(
-                        param_set, dispatcher, tuple_passthrough_types, check_wrap=track_wrap and not saw_wrappable
-                    )
-                    if row_wrap:
-                        saw_wrappable = True
-                    if passes:
-                        coerced_rows.append(param_set)
-                    else:
-                        coerced_set, set_wrap = ParameterProcessor._coerce_parameter_set(
-                            param_set,
-                            type_coercion_map,
-                            fallback_items,
-                            dispatcher,
-                            track_wrap=track_wrap and not saw_wrappable,
-                        )
-                        if set_wrap:
-                            saw_wrappable = True
-                        coerced_rows.append(coerced_set)
+                coerced_rows, saw_wrappable = ParameterProcessor._coerce_many_rows(
+                    tuple_params,
+                    type_coercion_map,
+                    fallback_items,
+                    dispatcher,
+                    preserve_identity=False,
+                    track_wrap=track_wrap,
+                )
                 return coerced_rows, True, saw_wrappable
             coerced_tuple, matched, saw_wrappable = ParameterProcessor._coerce_sequence_if_needed(
                 tuple_params, type_coercion_map, fallback_items, dispatcher, track_wrap=track_wrap
@@ -1832,26 +1881,37 @@ class ParameterProcessor:
         return tuple(indexes)
 
     @staticmethod
-    def _validate_index_row(row: "Sequence[Any]", index_order: "tuple[int, ...]") -> None:
-        distinct = len(set(index_order))
-        if len(row) != distinct or max(index_order) >= len(row):
+    def _validate_index_row(
+        row: "Sequence[Any]", index_order: "tuple[int, ...]", distinct: int = -1, max_index: int = -1
+    ) -> None:
+        if distinct < 0:
+            distinct = len(set(index_order))
+            max_index = max(index_order)
+        row_len = len(row)
+        if row_len != distinct or max_index >= row_len:
             msg = (
-                f"Parameter count mismatch: {len(row)} parameters provided but "
+                f"Parameter count mismatch: {row_len} parameters provided but "
                 f"{distinct} distinct positional indexes referenced."
             )
             raise SQLSpecError(msg)
 
     @staticmethod
-    def _expand_index_row(row: "Sequence[Any]", index_order: "tuple[int, ...]") -> "list[Any] | tuple[Any, ...]":
-        ParameterProcessor._validate_index_row(row, index_order)
+    def _expand_index_row(
+        row: "Sequence[Any]", index_order: "tuple[int, ...]", distinct: int = -1, max_index: int = -1
+    ) -> "list[Any] | tuple[Any, ...]":
+        ParameterProcessor._validate_index_row(row, index_order, distinct, max_index)
         expanded = [row[index] for index in index_order]
         return expanded if isinstance(row, list) else tuple(expanded)
 
     @staticmethod
     def _index_row_to_named(
-        row: "Sequence[Any]", cached_names: "tuple[str, ...]", index_order: "tuple[int, ...]"
+        row: "Sequence[Any]",
+        cached_names: "tuple[str, ...]",
+        index_order: "tuple[int, ...]",
+        distinct: int = -1,
+        max_index: int = -1,
     ) -> "dict[str, Any]":
-        ParameterProcessor._validate_index_row(row, index_order)
+        ParameterProcessor._validate_index_row(row, index_order, distinct, max_index)
         return {name: row[index] for name, index in zip(cached_names, index_order, strict=True)}
 
     @staticmethod
@@ -1938,9 +1998,15 @@ class ParameterProcessor:
 
     @staticmethod
     def _align_cached_mapping(
-        parameters: "Mapping[str, Any]", cached_param_info: "Sequence[ParameterInfo]"
+        parameters: "Mapping[str, Any]",
+        cached_param_info: "Sequence[ParameterInfo]",
+        cached_names: "tuple[str, ...] | None" = None,
     ) -> "Mapping[str, Any]":
-        names = tuple(dict.fromkeys([param.name for param in cached_param_info if param.name is not None]))
+        names = (
+            cached_names
+            if cached_names is not None
+            else tuple(dict.fromkeys([param.name for param in cached_param_info if param.name is not None]))
+        )
         generated = [name for name in names if name not in parameters and ParameterProcessor._is_generated_name(name)]
         if not generated:
             return parameters
@@ -2028,20 +2094,21 @@ class ParameterProcessor:
         return False
 
     @staticmethod
-    def _sequence_row_to_named(row: "Sequence[Any]", cached_param_info: "Sequence[ParameterInfo]") -> "dict[str, Any]":
-        expected = len({param.name or f"param_{param.ordinal}" for param in cached_param_info})
+    def _sequence_row_to_named(
+        row: "Sequence[Any]",
+        cached_param_info: "Sequence[ParameterInfo]",
+        cached_names: "tuple[str, ...] | None" = None,
+    ) -> "dict[str, Any]":
+        names = (
+            cached_names
+            if cached_names is not None
+            else tuple(dict.fromkeys([param.name or f"param_{param.ordinal}" for param in cached_param_info]))
+        )
+        expected = len(names)
         if len(row) != expected:
             msg = f"Parameter count mismatch: {len(row)} parameters provided but {expected} placeholders referenced."
             raise SQLSpecError(msg)
-        named: dict[str, Any] = {}
-        for param in cached_param_info:
-            name = param.name or f"param_{param.ordinal}"
-            if name in named:
-                continue
-            slot = len(named)
-            if slot < len(row):
-                named[name] = row[slot]
-        return named
+        return {name: row[idx] for idx, name in enumerate(names)}
 
     @staticmethod
     def _mapping_row_to_positional(
@@ -2138,22 +2205,62 @@ def type_coercion_dispatcher(
     return dispatcher
 
 
+def _get_passthrough_types(
+    type_coercion_map: "dict[type, Callable[[Any], Any]]", dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None"
+) -> "frozenset[type]":
+    """Return precomputed scalar types guaranteed to bypass both coercion and type wrapping."""
+    if dispatcher is not None:
+        disp_id = id(dispatcher)
+        cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
+        if cached is not None and cached[0] is dispatcher:
+            return cached[1]
+        if (
+            dispatcher.resolve_type(str) is None
+            and dispatcher.resolve_type(int) is None
+            and dispatcher.resolve_type(float) is None
+        ):
+            passthrough = _ALL_SCALAR_PASSTHROUGH
+        else:
+            allowed: list[type] = [_NONE_TYPE]
+            if dispatcher.resolve_type(str) is None:
+                allowed.append(str)
+            if dispatcher.resolve_type(int) is None:
+                allowed.append(int)
+            if dispatcher.resolve_type(float) is None:
+                allowed.append(float)
+            passthrough = frozenset(allowed)
+        if len(_TYPE_COERCION_PASSTHROUGH) >= _FALLBACK_CACHE_MAX_SIZE:
+            _TYPE_COERCION_PASSTHROUGH.clear()
+        _TYPE_COERCION_PASSTHROUGH[disp_id] = (dispatcher, passthrough)
+        return passthrough
+    if not type_coercion_map or (
+        str not in type_coercion_map and int not in type_coercion_map and float not in type_coercion_map
+    ):
+        return _ALL_SCALAR_PASSTHROUGH
+    allowed_plain: list[type] = [_NONE_TYPE]
+    if str not in type_coercion_map:
+        allowed_plain.append(str)
+    if int not in type_coercion_map:
+        allowed_plain.append(int)
+    if float not in type_coercion_map:
+        allowed_plain.append(float)
+    return frozenset(allowed_plain)
+
+
 def type_coercion_fallbacks(
     type_coercion_map: "dict[type, Callable[[Any], Any]] | None",
 ) -> "tuple[TypeCoercionFallback, ...]":
     """Return the ordered fallback items for a coercion map, empty when none is configured."""
     if not type_coercion_map:
         return ()
-    map_id = id(type_coercion_map)
-    map_len = len(type_coercion_map)
-    cached = _TYPE_COERCION_FALLBACKS_CACHE.get(map_id)
-    if cached is not None and cached[0] is type_coercion_map and cached[1] == map_len:
-        return cached[2]
-    if len(_TYPE_COERCION_FALLBACKS_CACHE) >= _FALLBACK_CACHE_MAX_SIZE:
-        _TYPE_COERCION_FALLBACKS_CACHE.clear()
-    items = tuple(type_coercion_map.items())
-    _TYPE_COERCION_FALLBACKS_CACHE[map_id] = (type_coercion_map, map_len, items)
-    return items
+    if type(type_coercion_map) is _CoercionMap:
+        fallbacks = type_coercion_map._fallbacks
+        if fallbacks is not None:
+            return fallbacks
+        items = tuple(type_coercion_map.items())
+        type_coercion_map._fallbacks = items
+        return items
+    return tuple(type_coercion_map.items())
 
 
 def apply_type_coercion(
@@ -2202,7 +2309,7 @@ def clear_type_coercion_caches() -> None:
     """Clear process-wide type coercion fallback and dispatcher caches."""
     _TYPE_COERCION_DISPATCHERS.clear()
     _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
-    _TYPE_COERCION_FALLBACKS_CACHE.clear()
+    _TYPE_COERCION_PASSTHROUGH.clear()
 
 
 def _make_cache_key_tuple(

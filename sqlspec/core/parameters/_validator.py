@@ -1,6 +1,7 @@
 """Parameter extraction utilities."""
 
 import re
+import threading
 from bisect import bisect_left
 from importlib.machinery import EXTENSION_SUFFIXES
 from typing import TYPE_CHECKING, Final, final
@@ -333,7 +334,7 @@ _SNOWFLAKE_NON_OPERAND_KEYWORDS: Final[frozenset[str]] = _NON_OPERAND_KEYWORDS |
 class ParameterValidator:
     """Extracts placeholder metadata and dialect compatibility information."""
 
-    __slots__ = ("_cache_hits", "_cache_max_size", "_cache_misses", "_last_entry", "_parameter_cache")
+    __slots__ = ("_cache_hits", "_cache_max_size", "_cache_misses", "_last_entry", "_lock", "_parameter_cache")
 
     def __init__(self, cache_max_size: int = 5000) -> None:
         self._parameter_cache: dict[tuple[str, str | None], list[ParameterInfo]] = {}
@@ -341,25 +342,28 @@ class ParameterValidator:
         self._cache_hits = 0
         self._cache_misses = 0
         self._last_entry: tuple[str, str | None, list[ParameterInfo]] | None = None
+        self._lock = threading.Lock()
 
     def set_cache_max_size(self, cache_max_size: int) -> None:
         """Update the maximum cache size for parameter metadata."""
-        self._cache_max_size = max(cache_max_size, 0)
-        if self._cache_max_size <= 0:
-            self._last_entry = None
-        while len(self._parameter_cache) > self._cache_max_size:
-            oldest_key = next(iter(self._parameter_cache), None)
-            if oldest_key is None:
-                break
-            self._parameter_cache.pop(oldest_key, None)
-            self._last_entry = None
+        with self._lock:
+            self._cache_max_size = max(cache_max_size, 0)
+            if self._cache_max_size <= 0:
+                self._last_entry = None
+            while len(self._parameter_cache) > self._cache_max_size:
+                oldest_key = next(iter(self._parameter_cache), None)
+                if oldest_key is None:
+                    break
+                self._parameter_cache.pop(oldest_key, None)
+                self._last_entry = None
 
     def clear_cache(self) -> None:
         """Clear cached parameter metadata and reset stats."""
-        self._parameter_cache.clear()
-        self._cache_hits = 0
-        self._cache_misses = 0
-        self._last_entry = None
+        with self._lock:
+            self._parameter_cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+            self._last_entry = None
 
     def cache_stats(self) -> "dict[str, int]":
         """Return cache statistics."""
@@ -371,36 +375,44 @@ class ParameterValidator:
         }
 
     def extract_parameters(self, sql: str, dialect: str | None = None) -> "list[ParameterInfo]":
-        """Extract ordered parameter metadata from SQL text."""
+        """Extract ordered parameter metadata from SQL text.
+
+        Uses lock-free ``dict.get()`` lookups below capacity and promotes LRU
+        recency under lock only once the cache reaches ``_cache_max_size``.
+        """
         last_entry = self._last_entry
         if last_entry is not None and last_entry[0] == sql and last_entry[1] == dialect:
             self._cache_hits += 1
             return last_entry[2]
 
         normalized_dialect = _resolve_scanner(dialect)
-        if self._cache_max_size <= 0:
+        max_size = self._cache_max_size
+        if max_size <= 0:
             return self._extract_parameters_uncached(sql, normalized_dialect)
 
+        cache = self._parameter_cache
         cache_key = (sql, normalized_dialect)
-        cached_result = self._parameter_cache.get(cache_key)
+        cached_result = cache.get(cache_key)
         if cached_result is not None:
             self._cache_hits += 1
-            try:
-                del self._parameter_cache[cache_key]
-                self._parameter_cache[cache_key] = cached_result
-            except KeyError:
-                return cached_result
+            if len(cache) >= max_size:
+                with self._lock:
+                    if cache.get(cache_key) is cached_result:
+                        del cache[cache_key]
+                        cache[cache_key] = cached_result
             self._last_entry = (sql, dialect, cached_result)
             return cached_result
         self._cache_misses += 1
 
         parameters = self._extract_parameters_uncached(sql, normalized_dialect)
-        if len(self._parameter_cache) >= self._cache_max_size:
-            oldest_key = next(iter(self._parameter_cache), None)
-            if oldest_key is not None:
-                self._parameter_cache.pop(oldest_key, None)
-        self._parameter_cache[cache_key] = parameters
-        self._last_entry = (sql, dialect, parameters)
+        with self._lock:
+            if self._cache_max_size > 0:
+                if cache_key not in cache and len(cache) >= self._cache_max_size:
+                    oldest_key = next(iter(cache), None)
+                    if oldest_key is not None:
+                        cache.pop(oldest_key, None)
+                cache[cache_key] = parameters
+                self._last_entry = (sql, dialect, parameters)
         return parameters
 
     def _extract_snowflake_parameters(self, sql: str) -> "list[ParameterInfo]":
