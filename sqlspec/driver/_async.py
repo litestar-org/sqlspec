@@ -45,6 +45,7 @@ from sqlspec.driver._common import (
     DataDictionaryMixin,
     ExecutionResult,
     StackExecutionObserver,
+    _build_sql_from_statement_seed,
     _has_active_observability,
     _raise_database_exception,
     _resolve_fast_params,
@@ -59,7 +60,7 @@ from sqlspec.driver._common import (
 )
 from sqlspec.driver._exception_handler import _run_with_async_exception_handler
 from sqlspec.driver._sql_helpers import DEFAULT_PRETTY
-from sqlspec.driver._sql_helpers import convert_to_dialect as _convert_to_dialect_impl
+from sqlspec.driver._sql_helpers import convert_to_dialect as _convert_to_dialect
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, AsyncRowStream, _LazyEagerAsyncRowSource
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, StackExecutionError
 from sqlspec.observability import _runtime as observability_runtime
@@ -224,6 +225,21 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
     dialect: "DialectType | None" = None
     native_arrow_export: ClassVar[bool] = False
     export_integers_may_widen: ClassVar[bool] = False
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete async driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            getattr(cls, "execute", None) is AsyncDriverAdapterBase.execute,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            getattr(cls, "_execute_cache_hit", None) is AsyncDriverAdapterBase._execute_cache_hit
+            and getattr(cls, "_execute_cache_hit_with_cursor", None)
+            is AsyncDriverAdapterBase._execute_cache_hit_with_cursor,
+        )
 
     @property
     def is_async(self) -> bool:
@@ -561,16 +577,24 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         ):
             fast_params = _resolve_fast_params(parameters, kwargs)
             if fast_params is not None:
+                cached: CachedQuery | None = None
                 if self._auto_begin_on_write:
-                    await self._ensure_transaction_for_cached_sql(statement, fast_params)
-                outcome = run_cached_execution(self, statement, fast_params)
+                    cached = await self._ensure_transaction_for_cached_sql(statement, fast_params)
+                    outcome = (
+                        run_cached_execution(self, statement, fast_params, cached=cached)
+                        if cached is not None
+                        else None
+                    )
+                else:
+                    outcome = run_cached_execution(self, statement, fast_params)
                 if outcome is not None:
                     if isinstance(outcome, SQLResult):
                         return outcome
                     fast_result = await outcome
                     if fast_result is not None:
                         return fast_result
-                    cached = self._stmt_cache.get(statement)
+                    if cached is None:
+                        cached = self._stmt_cache.get(statement)
                     if cached is not None:
                         return await self._execute_cache_hit(statement, fast_params, cached)
         sql_statement = self.prepare_statement(
@@ -612,12 +636,14 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         if isinstance(statement, str) and not filters and not kwargs:
             sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
         elif isinstance(statement, SQL):
-            statement_seed = statement.raw_expression or statement.raw_sql
-            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
+            sql_statement = _build_sql_from_statement_seed(
+                statement, (parameters,), config, is_many=True, kwargs=kwargs
+            )
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
-            statement_seed = base_statement.raw_expression or base_statement.raw_sql
-            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
+            sql_statement = _build_sql_from_statement_seed(
+                base_statement, (parameters,), config, is_many=True, kwargs=kwargs
+            )
         return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 
     async def execute_script(
@@ -663,9 +689,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
-        raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         return result.get_data(schema_type=schema_type)
 
@@ -707,9 +734,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             select(): Primary method with identical behavior
         """
         if getattr(type(self), "select", None) is AsyncDriverAdapterBase.select:
-            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
             result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             return result.get_data(schema_type=schema_type)
         return await self.select(
@@ -749,9 +777,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         Raises an exception if no rows or more than one row is returned.
         """
-        raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         try:
             return result.one(schema_type=schema_type)
@@ -798,9 +827,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_one(): Primary method with identical behavior
         """
         if getattr(type(self), "select_one", None) is AsyncDriverAdapterBase.select_one:
-            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
             result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             try:
                 return result.one(schema_type=schema_type)
@@ -846,9 +876,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         is returned. Any database or SQL execution errors raised by the driver are
         propagated unchanged.
         """
-        raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         return result.one_or_none(schema_type=schema_type)
 
@@ -893,9 +924,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_one_or_none(): Primary method with identical behavior
         """
         if getattr(type(self), "select_one_or_none", None) is AsyncDriverAdapterBase.select_one_or_none:
-            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
             result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             return result.one_or_none(schema_type=schema_type)
         return await self.select_one_or_none(
@@ -949,9 +981,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value, optionally converted to the specified type
         """
-        raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
         result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         try:
             value = result.scalar()
@@ -1003,9 +1036,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_value(): Primary method with identical behavior
         """
         if getattr(type(self), "select_value", None) is AsyncDriverAdapterBase.select_value:
-            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
             result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             try:
                 value = result.scalar()
@@ -1067,9 +1101,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value (optionally converted), or None if no rows found.
         """
-        raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
         result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         value = result.scalar_or_none()
 
@@ -1121,9 +1156,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_value_or_none(): Primary method with identical behavior
         """
         if getattr(type(self), "select_value_or_none", None) is AsyncDriverAdapterBase.select_value_or_none:
-            raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = await self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
             result = await self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             value = result.scalar_or_none()
 
@@ -1762,7 +1798,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             SQL string in target dialect.
         """
-        return _convert_to_dialect_impl(statement, self.dialect, to_dialect, pretty)
+        return _convert_to_dialect(statement, self.dialect, to_dialect, pretty)
 
     @staticmethod
     def _check_pending_exception(exc_handler: AsyncExceptionHandler) -> None:
@@ -2183,14 +2219,12 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         kwargs: "dict[str, Any]",
     ) -> "tuple[list[Any], list[str], RowFormat] | None":
         """Execute a warm cached SELECT directly into raw rows without allocating a SQLResult (async)."""
-        if not self._stmt_cache_enabled or (
-            statement_config is not None and statement_config is not self.statement_config
+        if (
+            not self._can_raw_select
+            or not self._stmt_cache_enabled
+            or (statement_config is not None and statement_config is not self.statement_config)
+            or type(statement) is not str
         ):
-            return None
-        if type(statement) is not str:
-            return None
-        driver_type = type(self)
-        if getattr(driver_type, "execute", None) is not AsyncDriverAdapterBase.execute:
             return None
         fast_params = _resolve_fast_params(parameters, kwargs)
         if fast_params is None:
@@ -2217,13 +2251,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         if _has_active_observability(self):
             return None
         raw_executor = self._raw_select_executor
-        if raw_executor is None and (
-            self._cache_hit_executor is not None
-            or getattr(driver_type, "_execute_cache_hit", None) is not AsyncDriverAdapterBase._execute_cache_hit
-            or getattr(driver_type, "_execute_cache_hit_with_cursor", None)
-            is not AsyncDriverAdapterBase._execute_cache_hit_with_cursor
-        ):
-            return None
         if self.connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._auto_begin_on_write:
@@ -2359,19 +2386,24 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         return result
 
     async def _execute_cache_hit_observed(
-        self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: CachedQuery
+        self,
+        sql: str,
+        params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+        cached: CachedQuery,
+        *,
+        wire_sql: str | None = None,
     ) -> "SQLResult":
         """Execute an async fast-path cache hit wrapped in observability instrumentation."""
         obs_params = list(params) if isinstance(params, tuple) else params
-        wire_sql = self._format_wire_sql(cached.compiled_sql)
+        effective_wire_sql = self._format_wire_sql(cached.compiled_sql) if wire_sql is None else wire_sql
         sql_hash: str | None = None
         if not self.statement_config.enable_sqlcommenter:
             sql_hash = cached._sql_hash
             if sql_hash is None:
-                sql_hash = observability_runtime.compute_sql_hash(wire_sql)
+                sql_hash = observability_runtime.compute_sql_hash(effective_wire_sql)
                 cached._sql_hash = sql_hash
         return await self._execute_with_observability_async(
-            compiled_sql=wire_sql,
+            compiled_sql=effective_wire_sql,
             execution_parameters=obs_params,
             operation=cached.operation_type,
             is_many=False,
@@ -2449,15 +2481,20 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         return False
 
     async def _ensure_transaction_for_cached_sql(
-        self, statement: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]"
-    ) -> None:
+        self,
+        statement: str,
+        params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+        *,
+        cached: "CachedQuery | None" = None,
+    ) -> "CachedQuery | None":
         """Open a transaction before a cached positional statement when lazy write begin is armed."""
-        cached = self._stmt_cache.get(statement)
-        if cached is None or cached.param_count != len(params) or cached.input_named_parameters:
-            return
+        entry = self._stmt_cache.get(statement) if cached is None else cached
+        if entry is None or entry.param_count != len(params) or entry.input_named_parameters:
+            return entry
         if self.statement_config.parameter_config.ast_transformer is not None:
-            return
-        await self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+            return entry
+        await self._ensure_transaction_for_operation(entry.operation_type, entry.operation_profile.modifies_rows)
+        return entry
 
     async def _ensure_transaction_for_operation(self, operation_type: "OperationType", modifies_rows: bool) -> None:
         """Open a transaction before a mutating statement when lazy write begin is armed."""
@@ -2568,7 +2605,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                             )
                             result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
                 if result is None:
-                    direct_statement = self._cached_statement(
+                    direct_statement = self._build_cached_statement(
                         sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
                     )
                     execution_result = await self.dispatch_execute(cursor, direct_statement)

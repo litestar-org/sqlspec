@@ -56,7 +56,7 @@ from sqlspec.core.compiler import (
     OperationProfile,
     _split_leading_keyword,  # pyright: ignore[reportPrivateUsage]
 )
-from sqlspec.core.filters import find_filter as _find_filter_impl
+from sqlspec.core.filters import find_filter as _find_filter
 from sqlspec.core.metrics import StackExecutionMetrics
 from sqlspec.core.parameters._converter import ambiguous_index_message
 from sqlspec.core.parameters._declared import ParameterDeclaration, matches_param_type
@@ -126,7 +126,7 @@ from sqlspec.utils.arrow_helpers import (
     records_to_arrow_table,
 )
 from sqlspec.utils.logging import get_logger, log_with_context
-from sqlspec.utils.schema import to_schema as _to_schema_impl
+from sqlspec.utils.schema import to_schema as _to_schema
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import (
@@ -229,6 +229,10 @@ _POSITIONAL_DRIVER_STYLES: Final[frozenset[ParameterStyle]] = frozenset((
     ParameterStyle.QMARK,
     ParameterStyle.POSITIONAL_COLON,
     ParameterStyle.POSITIONAL_PYFORMAT,
+))
+_PYFORMAT_EXECUTION_STYLES: Final[frozenset[ParameterStyle]] = frozenset((
+    ParameterStyle.POSITIONAL_PYFORMAT,
+    ParameterStyle.NAMED_PYFORMAT,
 ))
 _TOP_LIMIT_DIALECTS: Final[frozenset[str]] = frozenset({"tsql", "mssql"})
 _LINE_COMMENT_MARKERS: Final[dict[str, str]] = {"snowflake": "//", "mysql": "#", "mariadb": "#"}
@@ -1892,6 +1896,9 @@ class CommonDriverAttributesMixin:
         "_stmt_cache_enabled",
         "_stmt_cache_max_size",
         "_transaction_depth",
+        "_uses_default_cache_hit",
+        "_uses_default_execute",
+        "_uses_default_prepare_params",
         "connection",
         "driver_features",
         "statement_config",
@@ -1958,7 +1965,37 @@ class CommonDriverAttributesMixin:
         ) = None
         self._has_active_observability = False
         self._observability_generation = -1
+        driver_type = type(self)
+        class_flags = _DRIVER_CLASS_FLAGS_CACHE.get(driver_type)
+        if class_flags is None:
+            class_flags = driver_type._resolve_driver_class_flags()
+            if len(_DRIVER_CLASS_FLAGS_CACHE) >= _DRIVER_CLASS_FLAGS_MAX_SIZE:
+                _DRIVER_CLASS_FLAGS_CACHE.clear()
+            _DRIVER_CLASS_FLAGS_CACHE[driver_type] = class_flags
+        self._uses_default_execute = class_flags[0]
+        self._uses_default_prepare_params = class_flags[1]
+        self._uses_default_cache_hit = class_flags[2]
         self._refresh_statement_cache_state()
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            False,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            False,
+        )
+
+    @property
+    def _can_raw_select(self) -> bool:
+        """Return whether this driver instance can run the raw-select fast path."""
+        return self._uses_default_execute and (
+            self._raw_select_executor is not None or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+        )
 
     @property
     def observability(self) -> "ObservabilityRuntime":
@@ -2103,7 +2140,7 @@ class CommonDriverAttributesMixin:
         Returns:
             Converted data in the specified schema type, or original data if schema_type is None.
         """
-        return _to_schema_impl(data, schema_type=schema_type, normalize_nested=normalize_nested)
+        return _to_schema(data, schema_type=schema_type, normalize_nested=normalize_nested)
 
     def create_execution_result(
         self,
@@ -2367,7 +2404,7 @@ class CommonDriverAttributesMixin:
         Returns:
             The match filter instance or None
         """
-        return _find_filter_impl(filter_type, filters)
+        return _find_filter(filter_type, filters)
 
     def build_cached_select_result(
         self,
@@ -2499,7 +2536,7 @@ class CommonDriverAttributesMixin:
         if statement._pooled:
             get_sql_pool().release(statement)
 
-    def _cached_statement(
+    def _build_cached_statement(
         self,
         sql: str,
         _params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
@@ -2534,6 +2571,8 @@ class CommonDriverAttributesMixin:
             expression_is_shared=True,
         )
         return SQL._create_cached_direct(sql, self.statement_config, direct_state, pooled=False)
+
+    _cached_statement = _build_cached_statement
 
     def _cached_many_statement(
         self,
@@ -2758,7 +2797,7 @@ class CommonDriverAttributesMixin:
         routing through _execute_cached_statement. Subclasses may override with adapter-specific
         implementations that bypass SQL object construction entirely.
         """
-        prepared = self._cached_statement(
+        prepared = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         return self._execute_cached_statement(prepared)
@@ -2795,8 +2834,14 @@ class CommonDriverAttributesMixin:
         return True
 
     def _execute_cache_hit_observed(
-        self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
+        self,
+        sql: str,
+        params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+        cached: "CachedQuery",
+        *,
+        wire_sql: str | None = None,
     ) -> "SQLResult | Awaitable[SQLResult]":
+        _ = wire_sql
         return self._execute_cache_hit(sql, params, cached)
 
     def _cache_statement(self, statement: "SQL") -> None:
@@ -2821,7 +2866,7 @@ class CommonDriverAttributesMixin:
             return
         if statement.is_script:
             return
-        if statement.raw_expression is not None:
+        if statement._raw_expression is not None:
             return
         if not statement.raw_sql:
             return
@@ -2831,7 +2876,7 @@ class CommonDriverAttributesMixin:
         is_many = statement.is_many
         if is_many and param_config.preserve_original_params_for_many:
             return
-        if len(statement.get_filters_view()) > 0:
+        if statement._filters:
             return
         if not statement.is_processed:
             return
@@ -2926,10 +2971,9 @@ class CommonDriverAttributesMixin:
             merged_parameters = (
                 (*sql_statement.positional_parameters, *tuple(data_parameters))
                 if data_parameters
-                else sql_statement.positional_parameters
+                else tuple(sql_statement.positional_parameters)
             )
-            statement_seed = sql_statement.raw_expression or sql_statement.raw_sql
-            return SQL(statement_seed, *merged_parameters, statement_config=statement_config, **kwargs)
+            return _build_sql_from_statement_seed(sql_statement, merged_parameters, statement_config, kwargs=kwargs)
         return sql_statement
 
     def _prepare_from_sql(
@@ -2951,25 +2995,16 @@ class CommonDriverAttributesMixin:
                 merged_named = dict(bound_named)
                 if isinstance(extra_mapping, Mapping):
                     merged_named.update(extra_mapping)
-                return SQL(
-                    sql_statement.raw_expression or sql_statement.raw_sql,
-                    merged_named,
-                    statement_config=statement_config,
-                    declared_parameters=declared,
-                    **kwargs,
+                return _build_sql_from_statement_seed(
+                    sql_statement, (merged_named,), statement_config, declared_parameters=declared, kwargs=kwargs
                 )
             merged_parameters = (
                 (*sql_statement.positional_parameters, *tuple(data_parameters))
                 if data_parameters
-                else sql_statement.positional_parameters
+                else tuple(sql_statement.positional_parameters)
             )
-            statement_seed = sql_statement.raw_expression or sql_statement.raw_sql
-            merged = SQL(
-                statement_seed,
-                *merged_parameters,
-                statement_config=statement_config,
-                declared_parameters=declared,
-                **kwargs,
+            merged = _build_sql_from_statement_seed(
+                sql_statement, merged_parameters, statement_config, declared_parameters=declared, kwargs=kwargs
             )
             merged._named_parameters.update({
                 key: value for key, value in bound_named.items() if key not in merged._named_parameters
@@ -2990,19 +3025,18 @@ class CommonDriverAttributesMixin:
             needs_rebuild = True
 
         if needs_rebuild:
-            statement_seed = sql_statement.raw_expression or sql_statement.raw_sql
             if sql_statement.is_many and sql_statement.parameters:
-                return SQL(
-                    statement_seed,
-                    sql_statement.parameters,
-                    statement_config=statement_config,
+                return _build_sql_from_statement_seed(
+                    sql_statement,
+                    (sql_statement.parameters,),
+                    statement_config,
                     is_many=True,
                     declared_parameters=declared,
                 )
-            rebuilt = SQL(
-                statement_seed,
-                *sql_statement.positional_parameters,
-                statement_config=statement_config,
+            rebuilt = _build_sql_from_statement_seed(
+                sql_statement,
+                tuple(sql_statement.positional_parameters),
+                statement_config,
                 declared_parameters=declared,
             )
             rebuilt._named_parameters.update(sql_statement.named_parameters)
@@ -3201,7 +3235,7 @@ class CommonDriverAttributesMixin:
             if (
                 statement.is_many
                 and isinstance(execution_parameters, list)
-                and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
+                and self._uses_default_prepare_params
                 and self._many_parameters_already_prepared(
                     execution_parameters, statement_config, processed.applied_wrap_types
                 )
@@ -3305,7 +3339,7 @@ class CommonDriverAttributesMixin:
         if (
             statement.is_many
             and isinstance(execution_parameters, list)
-            and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
+            and self._uses_default_prepare_params
             and self._many_parameters_already_prepared(
                 execution_parameters, statement_config, processed.applied_wrap_types
             )
@@ -3776,6 +3810,43 @@ class CommonDriverAttributesMixin:
 
 _PASSTHROUGH_TYPES_MAX_SIZE: Final[int] = 256
 _PASSTHROUGH_TYPES_CACHE: "dict[int, tuple[dict[type, Any], int, set[type]]]" = {}
+_DRIVER_CLASS_FLAGS_MAX_SIZE: Final[int] = 256
+_DRIVER_CLASS_FLAGS_CACHE: "dict[type, tuple[bool, bool, bool]]" = {}
+
+
+def _build_sql_from_statement_seed(
+    source: "SQL",
+    parameters: "tuple[Any, ...]",
+    statement_config: "StatementConfig",
+    *,
+    is_many: bool | None = None,
+    declared_parameters: "tuple[ParameterDeclaration, ...]" = (),
+    kwargs: "dict[str, Any] | None" = None,
+) -> "SQL":
+    """Construct a new SQL from ``source`` without cloning a shared raw expression."""
+    raw_expr = source._raw_expression
+    statement_seed: str | exp.Expr = raw_expr if raw_expr is not None else source.raw_sql
+    if kwargs:
+        rebuilt = SQL(
+            statement_seed,
+            *parameters,
+            statement_config=statement_config,
+            is_many=is_many,
+            declared_parameters=declared_parameters,
+            **kwargs,
+        )
+    else:
+        rebuilt = SQL(
+            statement_seed,
+            *parameters,
+            statement_config=statement_config,
+            is_many=is_many,
+            declared_parameters=declared_parameters,
+        )
+    if raw_expr is not None and rebuilt._raw_expression is raw_expr:
+        source._raw_expression_is_shared = True
+        rebuilt._raw_expression_is_shared = True
+    return rebuilt
 
 
 _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
@@ -3813,8 +3884,33 @@ def cache_hit_hooks_unchanged(driver_type: type, owner: type) -> bool:
     return all(getattr(driver_type, name, None) is getattr(owner, name, None) for name in _CACHE_HIT_HOOKS)
 
 
+def _run_cached_sqlcommenter_hit(
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    cached: "CachedQuery",
+    wire_sql: str,
+) -> "SQLResult | Awaitable[SQLResult | None]":
+    """Execute a cache hit with wire-level sqlcommenter formatting without cloning CachedQuery."""
+    param_config = driver.statement_config.parameter_config
+    if "%" in wire_sql and param_config.default_execution_parameter_style in _PYFORMAT_EXECUTION_STYLES:
+        prepared = driver._build_cached_statement(
+            statement, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
+        )
+        if _has_active_observability(driver):
+            return driver._execute_cached_statement_observed(prepared, wire_sql, params, cached.operation_type)
+        return driver._execute_cached_statement(prepared)
+    if _has_active_observability(driver):
+        return driver._execute_cache_hit_observed(statement, params, cached, wire_sql=wire_sql)
+    return driver._execute_cache_hit(statement, params, cached)
+
+
 def run_cached_execution(
-    driver: "CommonDriverAttributesMixin", statement: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]"
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    *,
+    cached: "CachedQuery | None" = None,
 ) -> "SQLResult | Awaitable[SQLResult | None] | None":
     """Execute a raw SQL string through the driver's compiled-statement cache.
 
@@ -3827,19 +3923,19 @@ def run_cached_execution(
         driver: Driver owning the statement cache and connection.
         statement: Raw SQL string.
         params: Query parameters.
+        cached: Optional pre-fetched ``CachedQuery`` entry to avoid a redundant cache lookup.
 
     Returns:
         SQLResult (sync) or Awaitable[SQLResult] (async) if cache hit, None if cache miss.
     """
     if not driver._stmt_cache_enabled:
         return None
-    cached = driver._stmt_cache.get(statement)
     if cached is None:
-        return None
-    param_count = len(params)
-    if cached.param_count != param_count:
+        cached = driver._stmt_cache.get(statement)
+    if cached is None or cached.param_count != len(params):
         return None
 
+    param_count = cached.param_count
     config = driver.statement_config
     param_config = config.parameter_config
     params_type = type(params)
@@ -3881,32 +3977,18 @@ def run_cached_execution(
         )
 
     if not needs_rebind and not config._has_output_transformer:
-        effective_cached = cached
         if config.enable_sqlcommenter:
             wire_sql = driver._format_wire_sql(cached.compiled_sql)
             if wire_sql != cached.compiled_sql:
-                effective_cached = CachedQuery(
-                    compiled_sql=wire_sql,
-                    parameter_profile=cached.parameter_profile,
-                    input_named_parameters=cached.input_named_parameters,
-                    applied_wrap_types=cached.applied_wrap_types,
-                    parameter_casts=cached.parameter_casts,
-                    operation_type=cached.operation_type,
-                    operation_profile=cached.operation_profile,
-                    param_count=cached.param_count,
-                    processed_state=cached.processed_state,
-                    needs_style_remap=cached.needs_style_remap,
-                    positional_passthrough=cached.positional_passthrough,
-                    simple_wire_fast_path=False,
-                )
+                return _run_cached_sqlcommenter_hit(driver, statement, params, cached, wire_sql)
         if _has_active_observability(driver):
-            return driver._execute_cache_hit_observed(statement, params, effective_cached)
+            return driver._execute_cache_hit_observed(statement, params, cached)
         executor = driver._cache_hit_executor
         if executor is None:
-            return driver._execute_cache_hit(statement, params, effective_cached)
-        outcome = executor(driver.connection, statement, params, effective_cached, config, driver._cache_hit_state)
+            return driver._execute_cache_hit(statement, params, cached)
+        outcome = executor(driver.connection, statement, params, cached, config, driver._cache_hit_state)
         if outcome is None:
-            return driver._execute_cache_hit(statement, params, effective_cached)
+            return driver._execute_cache_hit(statement, params, cached)
         return outcome
 
     if needs_rebind:
@@ -3922,7 +4004,7 @@ def run_cached_execution(
         compiled_sql, rebound_params = output_transformer(compiled_sql, rebound_params)
         params_are_simple = False
 
-    prepared = driver._cached_statement(
+    prepared = driver._build_cached_statement(
         statement, params, cached, rebound_params, params_are_simple=params_are_simple, compiled_sql=compiled_sql
     )
     if _has_active_observability(driver):
@@ -3957,7 +4039,7 @@ def run_cached_execute_many(
     if (
         param_config.ast_transformer is not None
         or config._has_output_transformer
-        or type(driver).prepare_driver_parameters is not CommonDriverAttributesMixin.prepare_driver_parameters
+        or not driver._uses_default_prepare_params
     ):
         return None
     runtime = driver._observability
@@ -4564,7 +4646,7 @@ def _pagination_names(original_sql: "SQL", *, include_select_expressions: bool =
         Set of placeholder names found exclusively in stripped clauses.
     """
     has_input_named = _has_named_input_parameters(original_sql)
-    stmt_expr = original_sql.statement_expression
+    stmt_expr = original_sql._get_shared_expression()
     if stmt_expr is not None:
         placeholders = _pagination_names_in_expression(stmt_expr, include_select_expressions=include_select_expressions)
         if placeholders:

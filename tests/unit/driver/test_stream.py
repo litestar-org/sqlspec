@@ -14,7 +14,7 @@ from sqlspec.driver._stream import (
     SyncRowStream,
     rows_to_dicts,
 )
-from sqlspec.exceptions import SQLSpecError
+from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 
 
 def _rows(start: int, stop: int) -> "list[dict[str, Any]]":
@@ -439,3 +439,42 @@ async def test_async_close_forwards_error_without_signature_introspection() -> N
         [row async for row in stream]
 
     assert source.close_errors == [True]
+
+
+def test_sync_stream_empty_source_and_session_close_mid_buffer() -> None:
+    empty_source = FakeSyncSource([])
+    empty_stream = _sync_stream(empty_source)
+    with pytest.raises(StopIteration):
+        next(iter(empty_stream))
+    assert empty_source.start_calls == 1
+    assert empty_source.close_calls == 1
+
+    buffered_source = FakeSyncSource([_rows(0, 5), _rows(5, 10)])
+    buffered_stream = _sync_stream(buffered_source)
+    iterator = iter(buffered_stream)
+    assert next(iterator) == {"id": 0}
+    buffered_stream._close_for_session_exit(error=True)
+    with pytest.raises(ImproperConfigurationError):
+        next(iterator)
+    assert buffered_source.fetch_calls == 1
+    assert buffered_source.close_calls == 1
+
+
+async def test_async_stream_empty_source_and_session_close_mid_buffer() -> None:
+    empty_source = FakeAsyncSource([])
+    empty_stream = _async_stream(empty_source)
+    with pytest.raises(StopAsyncIteration):
+        await empty_stream.__aiter__().__anext__()
+    assert empty_source.start_calls == 1
+    assert empty_source.close_calls == 1
+
+    buffered_source = FakeAsyncSource([_rows(0, 5), _rows(5, 10)])
+    buffered_stream = _async_stream(buffered_source)
+    iterator = buffered_stream.__aiter__()
+    assert await iterator.__anext__() == {"id": 0}
+    buffered_stream._mark_session_closed()
+    with pytest.raises(ImproperConfigurationError):
+        await iterator.__anext__()
+    await buffered_stream.aclose()
+    assert buffered_source.fetch_calls == 1
+    assert buffered_source.close_calls == 1

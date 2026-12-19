@@ -143,6 +143,10 @@ class SyncRowStream(Generic[RowT]):
         return self
 
     def __next__(self) -> RowT:
+        if not self._closed and self._buffer_index < len(self._buffer):
+            row = self._buffer[self._buffer_index]
+            self._buffer_index += 1
+            return row
         if self._session_closed:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._closed:
@@ -154,20 +158,17 @@ class SyncRowStream(Generic[RowT]):
             except BaseException:
                 self._close(error=True)
                 raise
-        if self._buffer_index >= len(self._buffer):
-            try:
-                chunk = self._source.fetch_chunk()
-            except BaseException:
-                self._close(error=True)
-                raise
-            if not chunk:
-                self.close()
-                raise StopIteration
-            self._buffer = self._coerce_chunk(chunk)
-            self._buffer_index = 0
-        row = self._buffer[self._buffer_index]
-        self._buffer_index += 1
-        return row
+        try:
+            chunk = self._source.fetch_chunk()
+        except BaseException:
+            self._close(error=True)
+            raise
+        if not chunk:
+            self.close()
+            raise StopIteration
+        self._buffer = self._coerce_chunk(chunk)
+        self._buffer_index = 1
+        return self._buffer[0]
 
     def close(self) -> None:
         self._close(error=False)
@@ -239,6 +240,10 @@ class AsyncRowStream(Generic[RowT]):
         await self._aclose(error=exc_type is not None)
 
     async def __anext__(self) -> RowT:
+        if not self._closed and self._buffer_index < len(self._buffer):
+            row = self._buffer[self._buffer_index]
+            self._buffer_index += 1
+            return row
         if self._session_closed:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._closed:
@@ -253,24 +258,21 @@ class AsyncRowStream(Generic[RowT]):
             if start_error is not None:
                 await self._aclose(error=True)
                 raise start_error
-        if self._buffer_index >= len(self._buffer):
-            chunk: list[dict[str, Any]] = []
-            fetch_error: BaseException | None = None
-            try:
-                chunk = await self._source.fetch_chunk()
-            except BaseException as exc:
-                fetch_error = exc
-            if fetch_error is not None:
-                await self._aclose(error=True)
-                raise fetch_error
-            if not chunk:
-                await self.aclose()
-                raise _StopAsync
-            self._buffer = self._coerce_chunk(chunk)
-            self._buffer_index = 0
-        row = self._buffer[self._buffer_index]
-        self._buffer_index += 1
-        return row
+        chunk: list[dict[str, Any]] = []
+        fetch_error: BaseException | None = None
+        try:
+            chunk = await self._source.fetch_chunk()
+        except BaseException as exc:
+            fetch_error = exc
+        if fetch_error is not None:
+            await self._aclose(error=True)
+            raise fetch_error
+        if not chunk:
+            await self.aclose()
+            raise _StopAsync
+        self._buffer = self._coerce_chunk(chunk)
+        self._buffer_index = 1
+        return self._buffer[0]
 
     async def aclose(self) -> None:
         await self._aclose(error=False)
@@ -283,6 +285,8 @@ class AsyncRowStream(Generic[RowT]):
     def _mark_session_closed(self) -> None:
         if not self._closed:
             self._session_closed = True
+            self._buffer = []
+            self._buffer_index = 0
 
     @property
     def column_types(self) -> "dict[str, str] | None":

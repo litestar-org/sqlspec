@@ -52,6 +52,7 @@ from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.core.parameters._declared import ParameterDeclaration
 from sqlspec.core.parameters._processor import ParameterProcessor, type_coercion_fallbacks
 from sqlspec.core.result import DMLResult, SQLResult
+from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import (
     AsyncCachedStatementExecutor,
     BaseAsyncExceptionHandler,
@@ -3998,12 +3999,275 @@ async def test_async_raw_select_hit_hydrates_all_schema_libraries_without_sql_re
         await driver.fetch_one_or_none(sql_all, schema_type=schema_type)
 
 
-def test_raw_select_empty_column_names_matches_cold_errors(
+def test_raw_select_empty_column_names_matches_cold_errors(sqlite_sync_driver: SqliteDriver) -> None:
+    """Tuple rows with empty column_names enforce empty-result semantics before schema hydration."""
+    sqlite_sync_driver._stmt_cache_enabled = True
+    sql = "SELECT 1"
+    sqlite_sync_driver.execute(sql)
+    raw_rows: tuple[list[Any], list[str], str] = ([(1, "Alice")], [], "tuple")
+    sqlite_sync_driver._raw_select_executor = lambda *_args: raw_rows
+    assert sqlite_sync_driver.select_one_or_none(sql, schema_type=_CacheMsgspecUser) is None
+    with pytest.raises(NotFoundError):
+        sqlite_sync_driver.select_one(sql, schema_type=_CacheMsgspecUser)
+
+
+def test_sqlite_select_one_performs_single_query_cache_hit_per_call(sqlite_sync_driver: SqliteDriver) -> None:
+    """100 warm SqliteDriver.select_one calls perform 100 QueryCache hits instead of 200."""
+    sql = "SELECT ? AS n"
+    assert sqlite_sync_driver._can_raw_select is False
+    assert sqlite_sync_driver.select_one(sql, (0,)) == {"n": 0}
+
+    sqlite_sync_driver._stmt_cache.reset_stats()
+    for idx in range(100):
+        assert sqlite_sync_driver.select_one(sql, (idx,)) == {"n": idx}
+
+    stats = sqlite_sync_driver._stmt_cache.get_stats()
+    assert stats.hits == 100
+    assert stats.misses == 0
+
+
+@pytest.mark.anyio
+async def test_aiosqlite_select_one_performs_single_query_cache_hit_per_call(
+    aiosqlite_async_driver: AiosqliteDriver,
+) -> None:
+    """100 warm AiosqliteDriver.select_one calls perform 100 QueryCache hits instead of 200."""
+    sql = "SELECT ? AS n"
+    assert aiosqlite_async_driver._can_raw_select is False
+    assert await aiosqlite_async_driver.select_one(sql, (0,)) == {"n": 0}
+
+    aiosqlite_async_driver._stmt_cache.reset_stats()
+    for idx in range(100):
+        assert await aiosqlite_async_driver.select_one(sql, (idx,)) == {"n": idx}
+
+    stats = aiosqlite_async_driver._stmt_cache.get_stats()
+    assert stats.hits == 100
+    assert stats.misses == 0
+
+
+@pytest.mark.anyio
+async def test_driver_precomputed_override_flags_and_executor_toggling(
+    sqlite_sync_driver: SqliteDriver, aiosqlite_async_driver: AiosqliteDriver
+) -> None:
+    """Precomputed driver flags detect method overrides and reflect executor toggling."""
+    assert sqlite_sync_driver._uses_default_execute is True
+    assert sqlite_sync_driver._uses_default_prepare_params is True
+    assert sqlite_sync_driver._can_raw_select is False
+
+    base_sync = _make_raw_sync_driver(sqlite_sync_driver)
+    assert base_sync._uses_default_execute is True
+    assert base_sync._uses_default_prepare_params is True
+    assert base_sync._can_raw_select is True
+
+    def _custom_executor(*_args: Any) -> Any:
+        return None
+
+    assert base_sync.set_cached_statement_executor(_custom_executor) is True
+    assert base_sync._can_raw_select is False
+    assert base_sync.set_cached_statement_executor(None) is True
+    assert base_sync._can_raw_select is True
+
+    sqlite_sync_driver._raw_select_executor = lambda *_args: ([], [], "tuple")
+    assert sqlite_sync_driver._can_raw_select is True
+    assert sqlite_sync_driver.set_cached_statement_executor(None) is True
+    assert sqlite_sync_driver._can_raw_select is False
+
+    execute_calls: list[str] = []
+    prepare_calls: list[str] = []
+
+    class _OverrideExecuteDriver(_BaseSyncRawSelectDriver):
+        def execute(self, statement: Any, /, *parameters: Any, **kwargs: Any) -> SQLResult:
+            execute_calls.append("sync_execute")
+            return super().execute(statement, *parameters, **kwargs)
+
+    class _OverridePrepareDriver(SqliteDriver):
+        def prepare_driver_parameters(
+            self,
+            parameters: Any,
+            statement_config: StatementConfig,
+            is_many: bool = False,
+            prepared_statement: Any | None = None,
+        ) -> Any:
+            prepare_calls.append("sync_prepare")
+            return super().prepare_driver_parameters(
+                parameters, statement_config, is_many=is_many, prepared_statement=prepared_statement
+            )
+
+    class _OverrideAsyncExecuteDriver(_BaseAsyncRawSelectDriver):
+        async def execute(self, statement: Any, /, *parameters: Any, **kwargs: Any) -> SQLResult:
+            execute_calls.append("async_execute")
+            return await super().execute(statement, *parameters, **kwargs)
+
+    exec_driver = _OverrideExecuteDriver(connection=base_sync.connection, statement_config=base_sync.statement_config)
+    exec_driver._raw_select_executor = lambda *_args: pytest.fail("overridden execute must bypass raw select")
+    assert exec_driver._uses_default_execute is False
+    assert exec_driver._can_raw_select is False
+    exec_driver.execute("SELECT id, name FROM raw_items WHERE id = ?", (1,))
+    execute_calls.clear()
+    assert exec_driver.select_one("SELECT id, name FROM raw_items WHERE id = ?", (1,)) == {"id": 1, "name": "alpha"}
+    assert execute_calls == ["sync_execute"]
+
+    prep_driver = _OverridePrepareDriver(
+        connection=sqlite_sync_driver.connection, statement_config=sqlite_sync_driver.statement_config
+    )
+    assert prep_driver._uses_default_prepare_params is False
+    prep_driver.execute("CREATE TABLE prep_override_items (id INTEGER)")
+    insert_sql = "INSERT INTO prep_override_items (id) VALUES (?)"
+    prep_driver.execute_many(insert_sql, [(1,)])
+    prep_driver._execute_many_hit_executor = lambda *_args: pytest.fail("prepare override must bypass many executor")
+    prepare_calls.clear()
+    prep_driver.execute_many(insert_sql, [(2,), (3,)])
+    assert prepare_calls == ["sync_prepare"]
+
+    base_async = await _make_raw_async_driver(aiosqlite_async_driver)
+    assert base_async._can_raw_select is True
+    async_exec_driver = _OverrideAsyncExecuteDriver(
+        connection=base_async.connection, statement_config=base_async.statement_config
+    )
+    async_exec_driver._raw_select_executor = lambda *_args: pytest.fail("overridden async execute must bypass raw")
+    assert async_exec_driver._uses_default_execute is False
+    assert async_exec_driver._can_raw_select is False
+    await async_exec_driver.execute("SELECT id, name FROM raw_items WHERE id = ?", (1,))
+    execute_calls.clear()
+    assert await async_exec_driver.select_one("SELECT id, name FROM raw_items WHERE id = ?", (1,)) == {
+        "id": 1,
+        "name": "alpha",
+    }
+    assert execute_calls == ["async_execute"]
+
+
+def test_sqlcommenter_cache_hit_appends_wire_comment_without_cloning_cached_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """enable_sqlcommenter=True appends dynamic comments on cache hits without cloning or mutating CachedQuery."""
+    from sqlspec.adapters.sqlite.core import default_statement_config as sqlite_default_config
+
+    conn = sqlite3.connect(":memory:")
+    traced_sql: list[str] = []
+    conn.set_trace_callback(traced_sql.append)
+    try:
+        config = sqlite_default_config.replace(
+            enable_sqlcommenter=True, sqlcommenter_enable_context=True, sqlcommenter_attributes={"db_driver": "sqlite"}
+        )
+        driver = SqliteDriver(connection=conn, statement_config=config)
+        sql = "SELECT ? AS n"
+
+        with SQLCommenterContext.scope({"route": "/first"}):
+            cold = driver.execute(sql, (1,))
+        assert cold.one() == {"n": 1}
+
+        cached = driver._stmt_cache.get(sql)
+        assert cached is not None
+        assert cached.compiled_sql == sql
+
+        if not is_compiled():
+            monkeypatch.setattr(
+                "sqlspec.driver._common.CachedQuery",
+                lambda *_args, **_kwargs: pytest.fail("sqlcommenter cache hit must not clone CachedQuery"),
+            )
+
+        traced_sql.clear()
+        with SQLCommenterContext.scope({"route": "/second"}):
+            warm = driver.execute(sql, (2,))
+        assert warm.one() == {"n": 2}
+        assert len(traced_sql) == 1
+        assert "db_driver='sqlite'" in traced_sql[0]
+        assert "route='%2Fsecond'" in traced_sql[0]
+        assert "route='%2Ffirst'" not in traced_sql[0]
+        assert cached.compiled_sql == sql
+
+        events: list[StatementEvent] = []
+        driver.attach_observability(ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,))))
+        traced_sql.clear()
+        with SQLCommenterContext.scope({"route": "/third"}):
+            observed_warm = driver.execute(sql, (3,))
+        assert observed_warm.one() == {"n": 3}
+        assert len(traced_sql) == 1
+        assert "route='%2Fthird'" in traced_sql[0]
+        assert len(events) == 1
+        assert "route='%2Fthird'" in events[0].sql
+        assert cached.compiled_sql == sql
+    finally:
+        conn.set_trace_callback(None)
+        conn.close()
+
+
+@pytest.mark.anyio
+async def test_auto_begin_on_write_cache_hit_performs_single_query_cache_lookup(
+    sqlite_sync_driver: SqliteDriver, aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sync and async execute with _auto_begin_on_write=True look up _stmt_cache once per cache hit."""
+    sqlite_sync_driver.execute("CREATE TABLE auto_begin_cache (id INTEGER)")
+    insert_sql = "INSERT INTO auto_begin_cache (id) VALUES (?)"
+    sqlite_sync_driver.execute(insert_sql, (1,))
+
+    sync_begins: list[str] = []
+    sqlite_sync_driver._auto_begin_on_write = True
+    monkeypatch.setattr(sqlite_sync_driver, "_connection_in_transaction", lambda: False)
+    monkeypatch.setattr(sqlite_sync_driver, "begin", lambda: sync_begins.append("begin"))
+    sqlite_sync_driver._stmt_cache.reset_stats()
+
+    sync_result = sqlite_sync_driver.execute(insert_sql, (2,))
+    assert sync_result.rows_affected == 1
+    assert sync_begins == ["begin"]
+    sync_stats = sqlite_sync_driver._stmt_cache.get_stats()
+    assert sync_stats.hits == 1
+    assert sync_stats.misses == 0
+
+    await aiosqlite_async_driver.execute("CREATE TABLE auto_begin_cache_async (id INTEGER)")
+    async_insert_sql = "INSERT INTO auto_begin_cache_async (id) VALUES (?)"
+    await aiosqlite_async_driver.execute(async_insert_sql, (1,))
+
+    async_begins: list[str] = []
+
+    async def _async_begin() -> None:
+        async_begins.append("begin")
+
+    aiosqlite_async_driver._auto_begin_on_write = True
+    monkeypatch.setattr(aiosqlite_async_driver, "_connection_in_transaction", lambda: False)
+    monkeypatch.setattr(aiosqlite_async_driver, "begin", _async_begin)
+    aiosqlite_async_driver._stmt_cache.reset_stats()
+
+    async_result = await aiosqlite_async_driver.execute(async_insert_sql, (2,))
+    assert async_result.rows_affected == 1
+    assert async_begins == ["begin"]
+    async_stats = aiosqlite_async_driver._stmt_cache.get_stats()
+    assert async_stats.hits == 1
+    assert async_stats.misses == 0
+
+
+def test_cache_statement_and_prepare_from_sql_avoid_shared_expression_copies(
     sqlite_sync_driver: SqliteDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Tuple rows with empty column_names enforce empty-result semantics before schema hydration."""
-    raw_rows: tuple[list[Any], list[str], str] = ([(1, "Alice")], [], "tuple")
-    monkeypatch.setattr(sqlite_sync_driver, "_try_raw_select_hit", lambda *args, **kwargs: raw_rows)
-    assert sqlite_sync_driver.select_one_or_none("SELECT 1", schema_type=_CacheMsgspecUser) is None
-    with pytest.raises(NotFoundError):
-        sqlite_sync_driver.select_one("SELECT 1", schema_type=_CacheMsgspecUser)
+    """_cache_statement and _prepare_from_sql inspect shared expressions and filters without cloning."""
+    from sqlglot import exp
+
+    expr_stmt = SQL(
+        parse_one("SELECT ? AS val", read="sqlite"), (1,), statement_config=sqlite_sync_driver.statement_config
+    )
+    expr_stmt._raw_expression_is_shared = True
+    expr_stmt.compile()
+
+    rebuilt = sqlite_sync_driver.prepare_statement(expr_stmt, (2,))
+    assert rebuilt._raw_expression is expr_stmt._raw_expression
+    assert rebuilt._raw_expression_is_shared is True
+
+    monkeypatch.setattr(
+        exp.Expr,
+        "copy",
+        lambda *_args, **_kwargs: pytest.fail("_cache_statement must not clone shared raw expressions"),
+    )
+    sqlite_sync_driver._cache_statement(expr_stmt)
+    assert sqlite_sync_driver._stmt_cache.get(expr_stmt.raw_sql) is None
+
+    filtered_sql = SQL(
+        "SELECT 1", LimitOffsetFilter(limit=1, offset=0), statement_config=sqlite_sync_driver.statement_config
+    )
+    filtered_sql.compile()
+    if not is_compiled():
+        monkeypatch.setattr(
+            SQL,
+            "get_filters_view",
+            lambda _self: pytest.fail("_cache_statement should check _filters directly without allocating FiltersView"),
+        )
+    sqlite_sync_driver._cache_statement(filtered_sql)
+    assert sqlite_sync_driver._stmt_cache.get("SELECT 1") is None
