@@ -12,7 +12,6 @@ from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
-from itertools import islice
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast, final, overload
 
@@ -182,14 +181,11 @@ class JSONTypeEncoder:
                 else:
                     resolved = None
 
-                max_size = cls._structural_cache_max_size
-                if len(current) >= max_size:
-                    keep = max_size // 2
-                    new_cache: dict[type[Any], StructuralEncoder | None] = (
-                        dict(islice(current.items(), len(current) - keep, None)) if keep > 0 else {}
-                    )
-                else:
-                    new_cache = dict(current)
+                from sqlspec.utils.schema._coercers import partial_evict_dict
+
+                new_cache: dict[type[Any], StructuralEncoder | None] = partial_evict_dict(
+                    current, cls._structural_cache_max_size
+                )
                 new_cache[value_type] = resolved
                 cls._structural_cache = new_cache
 

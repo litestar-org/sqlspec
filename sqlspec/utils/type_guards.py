@@ -11,8 +11,7 @@ from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
-from itertools import islice
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast, final, get_origin
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, final, get_origin
 
 from mypy_extensions import mypyc_attr
 from typing_extensions import is_typeddict
@@ -188,7 +187,6 @@ __all__ = (
     "supports_where",
 )
 
-_KT = TypeVar("_KT")
 _CACHE_MISS: Final = object()
 _MSGSPEC_RENAME_CACHE_MAX_SIZE: Final[int] = 1024
 WINDOWS_DRIVE_PATTERN_LENGTH: Final[int] = 3
@@ -1526,7 +1524,9 @@ class _MsgspecRenameCache:
             existing = current.get(key, _CACHE_MISS)
             if existing is not _CACHE_MISS:
                 return cast("str | None", existing)
-            new_cache = self._copy_or_evict(current)
+            from sqlspec.utils.schema._coercers import partial_evict_dict
+
+            new_cache: dict[tuple[str, str], str | None] = partial_evict_dict(current, self._max_size)
             new_cache[key] = result
             self._pattern_cache = new_cache
         return result
@@ -1543,18 +1543,12 @@ class _MsgspecRenameCache:
             existing = current.get(schema_type, _CACHE_MISS)
             if existing is not _CACHE_MISS:
                 return cast("str | None", existing)
-            new_cache = self._copy_or_evict(current)
+            from sqlspec.utils.schema._coercers import partial_evict_dict
+
+            new_cache: dict[object, str | None] = partial_evict_dict(current, self._max_size)
             new_cache[schema_type] = value
             self._config_cache = new_cache
         return value
-
-    def _copy_or_evict(self, current: "dict[_KT, str | None]") -> "dict[_KT, str | None]":
-        if len(current) < self._max_size:
-            return dict(current)
-        keep = self._max_size // 2
-        if keep <= 0:
-            return {}
-        return dict(islice(current.items(), len(current) - keep, None))
 
 
 _MSGSPEC_RENAME_CACHE: Final[_MsgspecRenameCache] = _MsgspecRenameCache()

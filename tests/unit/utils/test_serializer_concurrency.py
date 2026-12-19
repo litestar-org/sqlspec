@@ -143,3 +143,68 @@ def test_concurrent_serialize_collection_and_reset_serializer_cache_stress() -> 
     )
     assert getattr(pipeline, "_dump") is msgspec.structs.asdict
     reset_serializer_cache()
+
+
+def test_concurrent_cow_serializer_cache_eviction_exclude_unset_and_reset() -> None:
+    """Lock-free COW _SCHEMA_SERIALIZERS handles >1000-entry evictions, exclude_unset=True, and resets."""
+    from sqlspec.utils.serializers import _schema as schema_module
+
+    reset_serializer_cache()
+    assert type(schema_module._SCHEMA_SERIALIZERS) is dict
+
+    nested_leaf = msgspec.defstruct("CowLeaf", [("leaf_id", int), ("note", str | msgspec.UnsetType, msgspec.UNSET)])
+    flat_types = [
+        msgspec.defstruct(
+            f"CowFlat{idx}",
+            [("item_id", int), ("label", str), ("opt", str | msgspec.UnsetType, msgspec.UNSET)],
+            rename="camel" if idx % 2 else None,
+        )
+        for idx in range(1100)
+    ]
+    nested_types = [
+        msgspec.defstruct(f"CowNested{idx}", [("outer_id", int), ("leaf", nested_leaf)]) for idx in range(128)
+    ]
+
+    def worker(worker_id: int) -> int:
+        completed = 0
+        for idx in range(worker_id, len(flat_types), 6):
+            flat_cls = flat_types[idx]
+            f_unset = flat_cls(item_id=idx, label=f"f{idx}")
+            f_set = flat_cls(item_id=idx, label=f"f{idx}", opt="ok")
+            assert schema_dump(f_unset, exclude_unset=True, wire_format=False) == {"item_id": idx, "label": f"f{idx}"}
+            assert serialize_collection([f_unset, f_set], exclude_unset=True, wire_format=False) == [
+                {"item_id": idx, "label": f"f{idx}"},
+                {"item_id": idx, "label": f"f{idx}", "opt": "ok"},
+            ]
+            if idx % 2:
+                assert schema_dump(f_unset, exclude_unset=True, wire_format=True) == {"itemId": idx, "label": f"f{idx}"}
+            nested_cls = nested_types[idx % len(nested_types)]
+            n_obj = nested_cls(outer_id=idx, leaf=nested_leaf(leaf_id=idx))
+            assert schema_dump(n_obj, exclude_unset=True, wire_format=False) == {
+                "outer_id": idx,
+                "leaf": {"leaf_id": idx},
+            }
+            assert serialize_collection([n_obj], exclude_unset=True, wire_format=False) == [
+                {"outer_id": idx, "leaf": {"leaf_id": idx}}
+            ]
+            completed += 1
+        return completed
+
+    def reset_worker() -> int:
+        resets = 0
+        for _ in range(30):
+            reset_serializer_cache()
+            resets += 1
+        return resets
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        worker_futures = [pool.submit(worker, worker_id) for worker_id in range(6)]
+        reset_futures = [pool.submit(reset_worker) for _ in range(2)]
+        total_completed = sum(future.result(timeout=30) for future in worker_futures)
+        total_resets = sum(future.result(timeout=30) for future in reset_futures)
+
+    assert total_completed == len(flat_types)
+    assert total_resets == 60
+    assert len(schema_module._SCHEMA_SERIALIZERS) <= schema_module._SCHEMA_SERIALIZER_CACHE_MAX_SIZE
+    reset_serializer_cache()
+    assert schema_module._SCHEMA_SERIALIZERS == {}
