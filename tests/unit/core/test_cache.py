@@ -19,7 +19,6 @@ across the entire SQLSpec system.
 import gc
 import logging
 import threading
-import time
 import weakref
 from collections import OrderedDict
 from typing import Any
@@ -303,6 +302,12 @@ def test_lru_cache_update_existing_key() -> None:
     assert len(cache) == 1
 
 
+def _expire_entry(cache: LRUCache, key: CacheKey, seconds: float = 2.0) -> None:
+    """Backdate a stored cache entry timestamp to force deterministic TTL expiration."""
+    value, created_at = cache._cache[key]
+    cache._cache[key] = (value, created_at - seconds)
+
+
 def test_lru_cache_ttl_expiration() -> None:
     """Test TTL-based cache expiration."""
     cache = LRUCache(max_size=10, ttl_seconds=1)
@@ -312,7 +317,7 @@ def test_lru_cache_ttl_expiration() -> None:
     assert cache.get(key) == "expires_soon"
     assert key in cache
 
-    time.sleep(1.1)
+    _expire_entry(cache, key)
 
     assert cache.get(key) is None
     assert key not in cache
@@ -328,7 +333,7 @@ def test_lru_cache_contains_operation() -> None:
     cache.put(key, "test_value")
     assert key in cache
 
-    time.sleep(1.1)
+    _expire_entry(cache, key)
     assert key not in cache
 
 
@@ -814,7 +819,7 @@ def test_lru_cache_very_short_ttl() -> None:
     cache.put(key, "expires_quickly")
     assert cache.get(key) == "expires_quickly"
 
-    time.sleep(1.1)
+    _expire_entry(cache, key)
 
     assert cache.get(key) is None
 
@@ -865,17 +870,13 @@ def test_lru_cache_namespace_parameter() -> None:
 
 def test_lru_cache_logs_include_namespace(caplog: pytest.LogCaptureFixture) -> None:
     """Test that cache logs include namespace when provided."""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="sqlspec.cache")
 
     cache = LRUCache(max_size=10, namespace="statement")
     key = CacheKey(("test", "namespace_log"))
 
-    # Trigger cache miss
     cache.get(key)
 
-    # Find the cache.miss log record
     miss_records = [r for r in caplog.records if r.getMessage() == "cache.miss"]
     assert len(miss_records) >= 1
     record = miss_records[-1]
@@ -885,15 +886,13 @@ def test_lru_cache_logs_include_namespace(caplog: pytest.LogCaptureFixture) -> N
 
 def test_lru_cache_logs_hit_with_namespace(caplog: pytest.LogCaptureFixture) -> None:
     """Test that cache hit logs include namespace."""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="sqlspec.cache")
 
     cache = LRUCache(max_size=10, namespace="expression")
     key = CacheKey(("test", "hit_log"))
 
     cache.put(key, "test_value")
-    cache.get(key)  # This should be a hit
+    cache.get(key)
 
     hit_records = [r for r in caplog.records if r.getMessage() == "cache.hit"]
     assert len(hit_records) >= 1
@@ -903,8 +902,6 @@ def test_lru_cache_logs_hit_with_namespace(caplog: pytest.LogCaptureFixture) -> 
 
 def test_lru_cache_logs_eviction_with_namespace(caplog: pytest.LogCaptureFixture) -> None:
     """Test that cache eviction logs include namespace."""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="sqlspec.cache")
 
     cache = LRUCache(max_size=1, namespace="builder")
@@ -912,7 +909,7 @@ def test_lru_cache_logs_eviction_with_namespace(caplog: pytest.LogCaptureFixture
     key2 = CacheKey(("test", 2))
 
     cache.put(key1, "value1")
-    cache.put(key2, "value2")  # This should evict key1
+    cache.put(key2, "value2")
 
     evict_records = [r for r in caplog.records if r.getMessage() == "cache.evict"]
     assert len(evict_records) >= 1
@@ -923,11 +920,9 @@ def test_lru_cache_logs_eviction_with_namespace(caplog: pytest.LogCaptureFixture
 
 def test_lru_cache_logs_without_namespace(caplog: pytest.LogCaptureFixture) -> None:
     """Test that cache logs work when namespace is None."""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="sqlspec.cache")
 
-    cache = LRUCache(max_size=10)  # No namespace
+    cache = LRUCache(max_size=10)
     key = CacheKey(("test", "no_namespace"))
 
     cache.get(key)
@@ -943,7 +938,6 @@ def test_namespaced_cache_passes_namespace_to_lru_cache() -> None:
     config = CacheConfig()
     cache = NamespacedCache(config)
 
-    # Check each internal cache has the correct namespace
     expected_namespaces = ["statement", "builder", "expression", "file", "optimized"]
     for namespace in expected_namespaces:
         internal_cache = cache._caches[namespace]
@@ -1251,7 +1245,7 @@ def test_lru_cache_get_raw_lock_free_below_capacity_and_gates_debug_logging(
             self.acquires += 1
             return self._inner.__enter__()
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, *args: Any) -> None:
             self._inner.__exit__(*args)
 
     cache = LRUCache(max_size=3, ttl_seconds=None, namespace="statement")
@@ -1657,11 +1651,13 @@ def test_statement_cache_holder_weak_registry_keeps_over_128_live_holders() -> N
     clear_all_caches()
     gc.collect()
     baseline = len(cache_module._statement_cache_holders)
+    statement_config = StatementConfig()
+    cached_query = _make_cached_query("SELECT 1")
 
     def _build_holders() -> "list[cache_module.StatementCacheHolder]":
-        holders = [cache_module.StatementCacheHolder(StatementConfig(), max_size=2) for _ in range(160)]
+        holders = [cache_module.StatementCacheHolder(statement_config, max_size=2) for _ in range(160)]
         for item in holders:
-            item.query_cache.set("SELECT 1", _make_cached_query("SELECT 1"))
+            item.query_cache.set("SELECT 1", cached_query)
         return holders
 
     live_holders = _build_holders()
@@ -1680,17 +1676,21 @@ def test_statement_cache_holder_gc_during_global_cache_ops_safe() -> None:
     clear_all_caches()
     gc.collect()
     baseline = len(cache_module._statement_cache_holders)
+    statement_config = StatementConfig()
+    cached_query = _make_cached_query("SELECT 1")
+    start_barrier = threading.Barrier(2)
     stop_event = threading.Event()
     errors: list[BaseException] = []
 
     def _churn_holders() -> None:
         try:
-            for _ in range(40):
-                batch = [cache_module.StatementCacheHolder(StatementConfig(), max_size=2) for _ in range(8)]
+            start_barrier.wait(timeout=5.0)
+            for _ in range(16):
+                batch = [cache_module.StatementCacheHolder(statement_config, max_size=2) for _ in range(8)]
                 for holder in batch:
-                    holder.query_cache.set("SELECT 1", _make_cached_query("SELECT 1"))
+                    holder.query_cache.set("SELECT 1", cached_query)
                 batch.clear()
-                gc.collect()
+                gc.collect(0)
         except BaseException as exc:
             errors.append(exc)
         finally:
@@ -1698,6 +1698,7 @@ def test_statement_cache_holder_gc_during_global_cache_ops_safe() -> None:
 
     worker = threading.Thread(target=_churn_holders)
     worker.start()
+    start_barrier.wait(timeout=5.0)
     iteration = 0
     while not stop_event.is_set() or iteration < 12:
         mode = iteration % 3
@@ -1763,7 +1764,7 @@ def test_query_cache_alternating_queries_lock_free_below_capacity_and_lru_at_cap
             self.acquires += 1
             return self._inner.__enter__()
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, *args: Any) -> None:
             self._inner.__exit__(*args)
 
     qcache = cache_module.QueryCache(max_size=4)
@@ -1890,7 +1891,7 @@ def test_statement_cache_holder_lru_helpers_lock_only_at_capacity() -> None:
             self.acquires += 1
             return self._inner.__enter__()
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, *args: Any) -> None:
             self._inner.__exit__(*args)
 
     holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=2)

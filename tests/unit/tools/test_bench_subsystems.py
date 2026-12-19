@@ -342,6 +342,7 @@ def test_write_json_results_metadata_schema(tmp_path: Path, mypyc_compiled: bool
     assert payload["results"] == sample_results
 
 
+@pytest.mark.repo_meta
 def test_bench_subsystems_has_no_inline_comments() -> None:
     """tools/scripts/bench_subsystems.py contains zero non-directive inline # comments."""
     source = _SCRIPT_PATH.read_text(encoding="utf-8")

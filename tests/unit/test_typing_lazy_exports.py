@@ -456,12 +456,16 @@ def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
         assert dep_response.text == "NoneType"
 
 
-def test_all_module_type_aliases_are_runtime_objects_and_msgspec_safe() -> None:
-    """No public/internal module defines a stringified TypeAlias and runtime payload aliases work with msgspec/Litestar."""
+@pytest.mark.repo_meta
+def test_no_stringified_module_type_aliases() -> None:
+    """No public or internal module defines a stringified TypeAlias."""
     repo_root = Path(__file__).resolve().parents[2]
     string_aliases: list[str] = []
     for module_path in sorted((repo_root / "sqlspec").rglob("*.py")):
-        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        source = module_path.read_text(encoding="utf-8")
+        if "TypeAlias" not in source:
+            continue
+        tree = ast.parse(source, filename=str(module_path))
         for node in tree.body:
             if (
                 isinstance(node, ast.AnnAssign)
@@ -475,6 +479,9 @@ def test_all_module_type_aliases_are_runtime_objects_and_msgspec_safe() -> None:
 
     assert string_aliases == []
 
+
+def test_all_module_type_aliases_are_runtime_objects_and_msgspec_safe() -> None:
+    """Runtime payload type aliases resolve cleanly and work with msgspec and Litestar."""
     from sqlspec import config as config_module
     from sqlspec.builder import _factory as factory_module
     from sqlspec.core import parameters as parameters_module

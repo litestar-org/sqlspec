@@ -128,6 +128,7 @@ def test_core_and_optional_workloads_execute_cleanly(
         assert "skipped (librt not installed)" in lines_by_name["librt_probe"]
 
 
+@pytest.mark.repo_meta
 def test_makefile_pgo_local_flags() -> None:
     """Makefile PGO_BASE_CFLAGS and pgo-local Stage 3 match Linux release PGO flags."""
     makefile_text = _MAKEFILE_PATH.read_text(encoding="utf-8")

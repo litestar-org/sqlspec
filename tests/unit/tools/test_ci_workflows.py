@@ -19,6 +19,8 @@ _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
 _SHARDS: tuple[str, ...] = ("postgres-cockroach", "mysql-mariadb", "oracle", "mssql-db2", "cloud-adbc-storage")
 _ONLY_BACKENDS_RE = re.compile(r"--only-backends=([a-z0-9,]+)")
 
+pytestmark = pytest.mark.repo_meta
+
 
 @pytest.mark.parametrize("shard", _SHARDS)
 def test_shard_targets_match_across_ci_and_makefile(shard: str) -> None:

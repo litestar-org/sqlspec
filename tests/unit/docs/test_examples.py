@@ -49,12 +49,14 @@ INIT_FILES: list[Path] = [path for path in ALL_PYTHON_FILES if path.name == "__i
 EXAMPLE_MODULES: list[Path] = [path for path in ALL_PYTHON_FILES if path.name != "__init__.py"]
 
 
+@pytest.mark.repo_meta
 def test_examples_directory_inventory() -> None:
     """Ensure the documentation examples tree is discovered and non-empty."""
     assert INIT_FILES
     assert EXAMPLE_MODULES
 
 
+@pytest.mark.repo_meta
 def test_example_packages_define_docstring_and_dunder_all() -> None:
     """Verify every package __init__.py under docs/examples defines a docstring and __all__."""
     failures: list[str] = []
@@ -73,6 +75,7 @@ def test_example_packages_define_docstring_and_dunder_all() -> None:
     assert not failures, "\n".join(failures)
 
 
+@pytest.mark.repo_meta
 def test_examples_contain_zero_inline_comments() -> None:
     """Verify zero non-directive inline # comments exist across docs/examples."""
     violations: list[str] = []
@@ -87,6 +90,7 @@ def test_examples_contain_zero_inline_comments() -> None:
     assert not violations, f"Found {len(violations)} inline comment(s):\n" + "\n".join(violations[:30])
 
 
+@pytest.mark.repo_meta
 def test_examples_do_not_reference_pytest_tmp_path() -> None:
     """Verify no documentation snippet references pytest's tmp_path fixture."""
     violations: list[str] = []
@@ -101,6 +105,7 @@ def test_examples_do_not_reference_pytest_tmp_path() -> None:
     assert not violations, f"Found tmp_path leaks in {len(violations)} location(s):\n" + "\n".join(violations)
 
 
+@pytest.mark.repo_meta
 def test_examples_define_standalone_structure() -> None:
     """Verify every example defines a docstring, top-level imports, __all__, and main()."""
     violations: list[str] = []
@@ -142,6 +147,7 @@ def test_examples_define_standalone_structure() -> None:
     assert not violations, f"Found {len(violations)} structural issue(s):\n" + "\n".join(violations[:40])
 
 
+@pytest.mark.repo_meta
 def test_examples_define_valid_snippet_sections() -> None:
     """Verify all example modules define balanced, dedented # --8<-- [start:example] sections."""
     violations: list[str] = []
@@ -198,6 +204,7 @@ def test_examples_define_valid_snippet_sections() -> None:
     assert not violations, f"Snippet section violations ({len(violations)}):\n" + "\n".join(violations[:30])
 
 
+@pytest.mark.repo_meta
 def test_examples_omit_struct_frozen_gc_boilerplate() -> None:
     """Verify no documentation example passes frozen=True or gc=False to msgspec.Struct."""
     violations: list[str] = []
@@ -222,6 +229,7 @@ def test_examples_omit_struct_frozen_gc_boilerplate() -> None:
     assert not violations, "\n".join(violations)
 
 
+@pytest.mark.repo_meta
 def test_all_example_modules_are_referenced_in_docs() -> None:
     """Verify every example module is referenced by path in docs/ or README.md."""
     docs_dir = REPO_ROOT / "docs"
@@ -240,6 +248,7 @@ def test_all_example_modules_are_referenced_in_docs() -> None:
     assert not orphans, f"Unreferenced example module(s): {orphans}"
 
 
+@pytest.mark.repo_meta
 def test_markdown_code_blocks_and_snippets_fit_viewport_width() -> None:
     """Verify Markdown code blocks, snippet directives, and inline Python blocks."""
     docs_dir = REPO_ROOT / "docs"

@@ -22,6 +22,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
 _SHA_PIN_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
+pytestmark = pytest.mark.repo_meta
+
 _WHEEL_WORKFLOW_JOBS: tuple[tuple[str, str], ...] = (
     ("publish.yml", "build-wheels-canary"),
     ("publish.yml", "build-wheels-mypyc"),

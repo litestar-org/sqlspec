@@ -10,7 +10,10 @@ from pathlib import Path
 import pytest
 from sqlglot.expressions import core as _sqlglot_expression_core
 
-from sqlspec.core.cache import clear_all_caches
+from sqlspec.core._pipeline import _PIPELINE_REGISTRY
+from sqlspec.core.cache import _holders_lock, _statement_cache_holders, clear_all_caches, get_cache_instances
+from sqlspec.core.parameters import _processor as _processor_module
+from sqlspec.core.parameters._transformers import _NULL_PRUNING_TRANSFORMS
 from tests.fixtures.modules import module_is_available as _module_is_available
 
 warnings.filterwarnings(
@@ -215,18 +218,85 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-@pytest.fixture(autouse=True)
-def disable_sync_to_thread_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Suppress Litestar implicit sync-to-thread warnings during tests."""
-    monkeypatch.setenv("LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD", "0")
+_GLOBAL_PARAMETER_CACHES: tuple[dict[object, object], ...] = tuple(
+    cache
+    for attr in (
+        "_REBIND_PROCESSORS",
+        "_TYPE_COERCION_DISPATCHERS",
+        "_TYPE_COERCION_DISPATCHERS_BY_ID",
+        "_TYPE_COERCION_PASSTHROUGH",
+        "_TYPE_COERCION_FALLBACKS_CACHE",
+    )
+    if isinstance(cache := getattr(_processor_module, attr, None), dict)
+)
+
+
+def _has_populated_sql_caches() -> bool:
+    """Return True when any global or L1 SQL cache has entries or recorded metrics."""
+    default_cache, namespaced_cache = get_cache_instances()
+    if default_cache is not None:
+        default_stats = default_cache.get_stats()
+        if (
+            len(default_cache)
+            or default_stats.total_operations
+            or default_stats.evictions
+            or default_stats.memory_usage
+        ):
+            return True
+    if namespaced_cache is not None:
+        for sub_cache in namespaced_cache._caches.values():
+            sub_stats = sub_cache.get_stats()
+            if len(sub_cache) or sub_stats.total_operations or sub_stats.evictions or sub_stats.memory_usage:
+                return True
+    if _PIPELINE_REGISTRY._pipelines or _NULL_PRUNING_TRANSFORMS or any(_GLOBAL_PARAMETER_CACHES):
+        return True
+    if _statement_cache_holders:
+        with _holders_lock:
+            holders = list(_statement_cache_holders)
+        for holder in holders:
+            query_cache = holder.query_cache
+            execute_many_cache = holder._execute_many_cache
+            if (
+                query_cache._cache
+                or query_cache._last_item is not None
+                or query_cache._hits
+                or query_cache._misses
+                or query_cache._evictions
+                or execute_many_cache._cache
+                or execute_many_cache._last_item is not None
+                or execute_many_cache._hits
+                or execute_many_cache._misses
+                or execute_many_cache._evictions
+                or holder._statement_cache
+                or holder._row_count_hints
+                or holder._bulk_insert_sql
+            ):
+                return True
+    return False
+
+
+@pytest.fixture(scope="session", autouse=True)
+def disable_sync_to_thread_warning() -> Generator[None, None, None]:
+    """Suppress Litestar implicit sync-to-thread warnings for the test session."""
+    previous = os.environ.get("LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD")
+    os.environ["LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD"] = "0"
+    if _has_populated_sql_caches():
+        clear_all_caches()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD", None)
+        else:
+            os.environ["LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD"] = previous
 
 
 @pytest.fixture(autouse=True)
 def clear_sql_caches() -> Generator[None, None, None]:
-    """Clear SQL caches before each test to ensure isolation."""
-    clear_all_caches()
+    """Clear SQL caches once at post-test teardown when any cache was touched."""
     yield
-    clear_all_caches()
+    if _has_populated_sql_caches():
+        clear_all_caches()
 
 
 def _env_flag_enabled(name: str) -> bool:

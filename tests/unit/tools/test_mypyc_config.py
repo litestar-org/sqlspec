@@ -29,6 +29,8 @@ __all__ = (
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PYPROJECT_DATA: dict[str, Any] = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
+pytestmark = pytest.mark.repo_meta
+
 
 def test_librt_dependency_declarations() -> None:
     """librt>=0.17.0 is declared in mypyc and performance extras, never in core dependencies."""

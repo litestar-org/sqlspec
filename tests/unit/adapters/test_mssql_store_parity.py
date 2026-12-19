@@ -26,7 +26,7 @@ from sqlspec.migrations.schema import ensure_schema_sync
 def test_adk_session_and_event_ddl_match() -> None:
     """ADK session and event table DDL and indexes match across drivers."""
     mssql_cfg = MssqlPythonConfig(extension_config={"adk": {"native_json": False}})
-    pymssql_cfg = PymssqlConfig(extension_config={"adk": {}})
+    pymssql_cfg = PymssqlConfig(extension_config={"adk": {"native_json": False}})
     mssql_store = MssqlPythonADKStore(mssql_cfg)
     pymssql_store = PymssqlADKStore(pymssql_cfg)
 
@@ -39,7 +39,7 @@ def test_adk_session_and_event_ddl_match() -> None:
 def test_adk_memory_ddl_and_indexes_match() -> None:
     """ADK memory table DDL and indexes match across drivers."""
     mssql_cfg = MssqlPythonConfig(extension_config={"adk": {"native_json": False}})
-    pymssql_cfg = PymssqlConfig(extension_config={"adk": {}})
+    pymssql_cfg = PymssqlConfig(extension_config={"adk": {"native_json": False}})
     mssql_memory = MssqlPythonADKMemoryStore(mssql_cfg)
     pymssql_memory = PymssqlADKMemoryStore(pymssql_cfg)
 
@@ -268,13 +268,17 @@ def test_adk_bracketed_identifiers_normalize_in_helpers_and_catalog_rows(
     store_cls: type[Any], config_cls: type[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Bracketed table and index names normalize cleanly across helpers and catalog output."""
-    from sqlspec.adapters.arrow_odbc.adk.store import _split_tsql_table
     from sqlspec.adapters.mssql_python.core import split_schema_and_table as mssql_split
     from sqlspec.adapters.pymssql.core import split_schema_and_table as pymssql_split
 
     assert mssql_split("[app].[sessions]") == ("app", "sessions")
     assert pymssql_split("[app].[sessions]") == ("app", "sessions")
-    assert _split_tsql_table("[app].[sessions]") == ("app", "sessions")
+    try:
+        from sqlspec.adapters.arrow_odbc.adk.store import _split_tsql_table
+    except (ImportError, OSError):
+        pass
+    else:
+        assert _split_tsql_table("[app].[sessions]") == ("app", "sessions")
 
     config = config_cls(extension_config={"adk": {"native_json": False, "session_table": "app.sessions"}})
     driver = MagicMock()

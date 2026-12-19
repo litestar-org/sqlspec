@@ -11,17 +11,20 @@ See ``.agents/patterns.md`` section 2.4 for the decision tree.
 import re
 from pathlib import Path
 
+import pytest
+
 import sqlspec
 
-# Optional modules that must only be acquired via the engine, never imported statically.
+pytestmark = pytest.mark.repo_meta
+
 _GUARDED_MODULES = ("uuid_utils", "pgvector")
-# Matches `import uuid_utils`, `import uuid_utils as x`, `import pgvector.psycopg`,
-# and `from pgvector import ...` — but not substrings inside identifiers.
+"""Optional modules that must only be acquired via the engine, never imported statically."""
+
 _STATIC_IMPORT = re.compile(
-    r"^\s*(?:import\s+(?:" + "|".join(_GUARDED_MODULES) + r")\b"
-    r"|from\s+(?:" + "|".join(_GUARDED_MODULES) + r")\b)",
+    r"^\s*(?:import\s+(?:" + "|".join(_GUARDED_MODULES) + r")\b|from\s+(?:" + "|".join(_GUARDED_MODULES) + r")\b)",
     re.MULTILINE,
 )
+"""Matches static imports of guarded optional modules without matching substrings inside identifiers."""
 
 
 def test_no_static_optional_imports_in_sqlspec_source() -> None:
