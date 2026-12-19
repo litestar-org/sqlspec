@@ -779,7 +779,7 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
     ) -> dict[str, Any]:
         return _build_oracle_pool_acquire_kwargs(self, options, pool=pool, session_hook=session_hook)
 
-    def _provide_connection_impl(
+    def _build_connection_context(
         self,
         *args: Any,
         acquire_options: OracleAcquireOptions | None = None,
@@ -803,7 +803,7 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
         )
         return OracleSyncConnectionContext(self, acquire_options=options)
 
-    def _provide_session_impl(
+    def _build_session_context(
         self,
         *args: Any,
         statement_config: "StatementConfig | None" = None,
@@ -833,6 +833,7 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
             statement_config=statement_config or self.statement_config,
             driver_features=self.driver_features,
             prepare_driver=self._prepare_driver,
+            driver_class=self.driver_type,
         )
 
     def _resolve_tenant_strategy(self, strategy: Any) -> Any:
@@ -1318,7 +1319,7 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
     ) -> dict[str, Any]:
         return _build_oracle_pool_acquire_kwargs(self, options, pool=pool, session_hook=session_hook)
 
-    def _provide_connection_impl(
+    def _build_connection_context(
         self,
         *args: Any,
         acquire_options: OracleAcquireOptions | None = None,
@@ -1342,7 +1343,7 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
         )
         return OracleAsyncConnectionContext(self, acquire_options=options)
 
-    def _provide_session_impl(
+    def _build_session_context(
         self,
         *args: Any,
         statement_config: "StatementConfig | None" = None,
@@ -1372,6 +1373,7 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
             statement_config=statement_config or self.statement_config,
             driver_features=self.driver_features,
             prepare_driver=self._prepare_driver,
+            driver_class=self.driver_type,
         )
 
     def _resolve_tenant_strategy(self, strategy: Any) -> Any:

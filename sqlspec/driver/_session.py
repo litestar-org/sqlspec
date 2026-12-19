@@ -1,7 +1,7 @@
 """Compiled base session context managers coordinating driver lifecycle."""
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from mypy_extensions import mypyc_attr
 
@@ -13,10 +13,14 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncDriverSessionContext", "SyncDriverSessionContext")
 
+_RESOLVED_DRIVER_CLASSES: "dict[type[Any], tuple[Any, type[Any]]]" = {}
+
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class SyncDriverSessionContext:
     """Base sync context manager coordinating connection acquisition, driver creation, and cleanup."""
+
+    _accepts_driver_class: "ClassVar[bool]" = True
 
     __slots__ = (
         "_acquire_connection",
@@ -57,7 +61,14 @@ class SyncDriverSessionContext:
     def __enter__(self) -> Any:
         driver_cls = self._driver_class
         if driver_cls is None:
-            driver_cls = self._resolve_driver_class()
+            ctx_type = type(self)
+            resolver = ctx_type._resolve_driver_class
+            cached = _RESOLVED_DRIVER_CLASSES.get(ctx_type)
+            if cached is not None and cached[0] is resolver:
+                driver_cls = cached[1]
+            else:
+                driver_cls = self._resolve_driver_class()
+                _RESOLVED_DRIVER_CLASSES[ctx_type] = (resolver, driver_cls)
         self._connection = self._acquire_connection()
         try:
             statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
@@ -97,6 +108,8 @@ class SyncDriverSessionContext:
 class AsyncDriverSessionContext:
     """Base async context manager coordinating connection acquisition, driver creation, and cleanup."""
 
+    _accepts_driver_class: "ClassVar[bool]" = True
+
     __slots__ = (
         "_acquire_connection",
         "_connection",
@@ -133,7 +146,14 @@ class AsyncDriverSessionContext:
     async def __aenter__(self) -> Any:
         driver_cls = self._driver_class
         if driver_cls is None:
-            driver_cls = self._resolve_driver_class()
+            ctx_type = type(self)
+            resolver = ctx_type._resolve_driver_class
+            cached = _RESOLVED_DRIVER_CLASSES.get(ctx_type)
+            if cached is not None and cached[0] is resolver:
+                driver_cls = cached[1]
+            else:
+                driver_cls = self._resolve_driver_class()
+                _RESOLVED_DRIVER_CLASSES[ctx_type] = (resolver, driver_cls)
         self._connection = await self._acquire_connection()
         enter_error: BaseException | None = None
         try:

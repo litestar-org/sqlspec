@@ -174,6 +174,7 @@ class OracleSyncSessionContext:
         "_acquire_connection",
         "_connection",
         "_driver",
+        "_driver_class",
         "_driver_features",
         "_prepare_driver",
         "_release_connection",
@@ -187,25 +188,30 @@ class OracleSyncSessionContext:
         statement_config: "StatementConfig",
         driver_features: "dict[str, Any]",
         prepare_driver: "Callable[[OracleSyncDriver], OracleSyncDriver]",
+        driver_class: "type[Any] | None" = None,
     ) -> None:
         self._acquire_connection = acquire_connection
         self._release_connection = release_connection
         self._statement_config = statement_config
         self._driver_features = driver_features
         self._prepare_driver = prepare_driver
+        self._driver_class = driver_class
         self._connection: Any = None
         self._driver: OracleSyncDriver | None = None
 
     def __enter__(self) -> "OracleSyncDriver":
-        driver_cls = _resolve_sync_driver_type()
+        driver_cls: Callable[..., OracleSyncDriver] = (
+            self._driver_class if self._driver_class is not None else _resolve_sync_driver_type()
+        )
         self._connection = self._acquire_connection()
         try:
-            self._driver = driver_cls(
+            created = driver_cls(
                 connection=self._connection,
                 statement_config=self._statement_config,
                 driver_features=self._driver_features,
             )
-            self._driver = self._prepare_driver(self._driver)
+            self._driver = created
+            self._driver = self._prepare_driver(created)
             owner = getattr(self._acquire_connection, "__self__", None)
             prepare = getattr(owner, "prepare_driver", None)
             if callable(prepare):
@@ -261,6 +267,7 @@ class OracleAsyncSessionContext:
         "_acquire_connection",
         "_connection",
         "_driver",
+        "_driver_class",
         "_driver_features",
         "_prepare_driver",
         "_release_connection",
@@ -274,25 +281,30 @@ class OracleAsyncSessionContext:
         statement_config: "StatementConfig",
         driver_features: "dict[str, Any]",
         prepare_driver: "Callable[[OracleAsyncDriver], OracleAsyncDriver]",
+        driver_class: "type[Any] | None" = None,
     ) -> None:
         self._acquire_connection = acquire_connection
         self._release_connection = release_connection
         self._statement_config = statement_config
         self._driver_features = driver_features
         self._prepare_driver = prepare_driver
+        self._driver_class = driver_class
         self._connection: Any = None
         self._driver: OracleAsyncDriver | None = None
 
     async def __aenter__(self) -> "OracleAsyncDriver":
-        driver_cls = _resolve_async_driver_type()
+        driver_cls: Callable[..., OracleAsyncDriver] = (
+            self._driver_class if self._driver_class is not None else _resolve_async_driver_type()
+        )
         self._connection = await self._acquire_connection()
         try:
-            self._driver = driver_cls(
+            created = driver_cls(
                 connection=self._connection,
                 statement_config=self._statement_config,
                 driver_features=self._driver_features,
             )
-            self._driver = self._prepare_driver(self._driver)
+            self._driver = created
+            self._driver = self._prepare_driver(created)
             owner = getattr(self._acquire_connection, "__self__", None)
             prepare = getattr(owner, "prepare_driver", None)
             if callable(prepare):
@@ -453,16 +465,31 @@ class OracleAsyncSessionlessTransactionContext:
         return False
 
 
+_SYNC_DRIVER_CLS: "Callable[..., OracleSyncDriver] | None" = None
+_ASYNC_DRIVER_CLS: "Callable[..., OracleAsyncDriver] | None" = None
+
+
 def _resolve_sync_driver_type() -> "Callable[..., OracleSyncDriver]":
     """Resolve OracleSyncDriver without a function-scoped import."""
-    return cast(
-        "Callable[..., OracleSyncDriver]", importlib.import_module("sqlspec.adapters.oracledb.driver").OracleSyncDriver
-    )
+    global _SYNC_DRIVER_CLS
+    driver_cls = _SYNC_DRIVER_CLS
+    if driver_cls is None:
+        driver_cls = cast(
+            "Callable[..., OracleSyncDriver]",
+            importlib.import_module("sqlspec.adapters.oracledb.driver").OracleSyncDriver,
+        )
+        _SYNC_DRIVER_CLS = driver_cls
+    return driver_cls
 
 
 def _resolve_async_driver_type() -> "Callable[..., OracleAsyncDriver]":
     """Resolve OracleAsyncDriver without a function-scoped import."""
-    return cast(
-        "Callable[..., OracleAsyncDriver]",
-        importlib.import_module("sqlspec.adapters.oracledb.driver").OracleAsyncDriver,
-    )
+    global _ASYNC_DRIVER_CLS
+    driver_cls = _ASYNC_DRIVER_CLS
+    if driver_cls is None:
+        driver_cls = cast(
+            "Callable[..., OracleAsyncDriver]",
+            importlib.import_module("sqlspec.adapters.oracledb.driver").OracleAsyncDriver,
+        )
+        _ASYNC_DRIVER_CLS = driver_cls
+    return driver_cls

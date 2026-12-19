@@ -275,7 +275,7 @@ class Db2SyncConfig(SyncDatabaseConfig[Db2SyncConnection, Db2SyncConnectionPool,
             conn_options=conn_options,
         )
 
-    def _provide_session_impl(
+    def _build_session_context(
         self, *args: Any, statement_config: "StatementConfig | None" = None, transaction: bool = False, **kwargs: Any
     ) -> "Db2SyncSessionContext":
         """Build a session context that restores the connection's autocommit baseline on exit.
@@ -462,7 +462,7 @@ class Db2AsyncConfig(AsyncDatabaseConfig[Db2AsyncConnection, Db2AsyncConnectionP
             conn_options=conn_options,
         )
 
-    def _provide_session_impl(
+    def _build_session_context(
         self, *args: Any, statement_config: "StatementConfig | None" = None, transaction: bool = False, **kwargs: Any
     ) -> "Db2AsyncSessionContext":
         """Build a session context that restores the connection's autocommit baseline on exit.

@@ -230,6 +230,7 @@ class SQLResult(StatementResult):
         "_schema_row_cache",
         "_schema_rows_cache",
         "_statement_results",
+        "_trusted_row_format",
         "error",
         "has_more",
         "operation_index",
@@ -240,6 +241,7 @@ class SQLResult(StatementResult):
     )
 
     _row_format: RowFormat
+    _trusted_row_format: bool
 
     def __init__(
         self,
@@ -262,6 +264,8 @@ class SQLResult(StatementResult):
         total_statements: int = 0,
         successful_statements: int = 0,
         row_format: RowFormat = "dict",
+        *,
+        trusted_row_format: bool = False,
     ) -> None:
         """Initialize SQL result.
 
@@ -285,6 +289,8 @@ class SQLResult(StatementResult):
             total_statements: Total number of statements in a script.
             successful_statements: Count of successful statements in a script.
             row_format: Format of raw rows - "tuple", "dict", or "record".
+            trusted_row_format: Whether ``data`` was produced by a trusted driver
+                path and may skip debug-only row-format shape assertions.
         """
         self._statement = statement
         self._operation_type = operation_type
@@ -297,6 +303,7 @@ class SQLResult(StatementResult):
         self.operation_index = operation_index
         self.parameters = parameters
         self._row_format = row_format
+        self._trusted_row_format = trusted_row_format
         self._materialized_dicts: list[dict[str, Any]] | None = None
         self._schema_rows_cache: dict[type[Any], list[Any]] | None = None
         self._schema_row_cache: dict[type[Any], Any] | None = None
@@ -574,7 +581,7 @@ class SQLResult(StatementResult):
             raw = self.data
             if not raw or not isinstance(raw, list):
                 return None
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             if schema_type:
                 return self._get_raw_first_schema_row(raw[0], schema_type)
@@ -679,7 +686,7 @@ class SQLResult(StatementResult):
             if data_len > 1:
                 msg = f"Multiple results found ({data_len}), exactly one row expected"
                 raise ValueError(msg)
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             if schema_type:
                 return self._get_raw_first_schema_row(raw[0], schema_type)
@@ -724,7 +731,7 @@ class SQLResult(StatementResult):
             if data_len > 1:
                 msg = f"Multiple results found ({data_len}), at most one row expected"
                 raise MultipleResultsFoundError(msg)
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             if schema_type:
                 return self._get_raw_first_schema_row(raw[0], schema_type)
@@ -758,7 +765,7 @@ class SQLResult(StatementResult):
             if data_len > 1:
                 msg = f"Multiple results found ({data_len}), exactly one row expected"
                 raise ValueError(msg)
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             first_row = raw[0]
             if self._row_format == "dict":
@@ -781,7 +788,7 @@ class SQLResult(StatementResult):
             if data_len > 1:
                 msg = f"Multiple results found ({data_len}), at most one row expected"
                 raise MultipleResultsFoundError(msg)
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             first_row = raw[0]
             if self._row_format == "dict":
@@ -815,7 +822,7 @@ class SQLResult(StatementResult):
             raw = self.data
             if not raw:
                 return convert_dict_to_arrow([], return_format="table")
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             col_names = self._column_names
             return coerce_arrow_table({col: [row[idx] for row in raw] for idx, col in enumerate(col_names)})
@@ -848,7 +855,7 @@ class SQLResult(StatementResult):
             raw = self.data
             if not raw:
                 return pd.DataFrame([])
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             return pd.DataFrame(raw, columns=self._column_names)
 
@@ -880,7 +887,7 @@ class SQLResult(StatementResult):
             raw = self.data
             if not raw:
                 return pl.DataFrame([])
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(raw)
             return pl.DataFrame(raw, schema=self._column_names, orient="row")
 
@@ -932,7 +939,8 @@ class SQLResult(StatementResult):
         if not raw:
             self._materialized_dicts = []
             return self._materialized_dicts
-        self._assert_row_format_fidelity(raw)
+        if __debug__ and not self._trusted_row_format:
+            self._assert_row_format_fidelity(raw)
         fmt = self._row_format
         if fmt == "dict":
             self._materialized_dicts = raw
@@ -966,7 +974,7 @@ class SQLResult(StatementResult):
 
     def _assert_row_format_fidelity(self, rows: "list[Any]") -> None:
         """Debug-only row-format shape check for first-row fidelity."""
-        if not __debug__ or not rows:
+        if not __debug__ or self._trusted_row_format or not rows:
             return
 
         first_row = rows[0]
@@ -1000,7 +1008,7 @@ class SQLResult(StatementResult):
         preserve_dicts = self._materialized_dicts is not None
         converted_rows: list[SchemaT] | None = None
         if not preserve_dicts and self._row_format == "tuple" and self._column_names and isinstance(self.data, list):
-            if __debug__:
+            if __debug__ and not self._trusted_row_format:
                 self._assert_row_format_fidelity(self.data)
             hydrated = try_hydrate_tuple_rows(self.data, self._column_names, schema_type)
             if hydrated is not None:
@@ -1500,6 +1508,7 @@ class CachedSelectResult(SQLResult):
         self.operation_index = None
         self.parameters = None
         self._row_format = row_format
+        self._trusted_row_format = True
         self._materialized_dicts = None
         self._schema_rows_cache = None
         self._schema_row_cache = None
@@ -1575,6 +1584,7 @@ class DMLResult(SQLResult):
         self.operation_index = None
         self.parameters = None
         self._row_format = "dict"
+        self._trusted_row_format = True
         self._materialized_dicts = None
         self._schema_rows_cache = None
         self._schema_row_cache = None

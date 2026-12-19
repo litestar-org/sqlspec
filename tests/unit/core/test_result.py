@@ -1855,3 +1855,76 @@ def test_sql_result_tuple_hydration_ineligible_fallbacks(
         return
     assert res.one(schema_type=schema_type) == expected
     assert res.all(schema_type=schema_type) == [expected]
+
+
+@pytest.mark.skipif(_RESULT_BASE_COMPILED, reason="mypyc native classes do not expose __slots__")
+def test_sql_result_slots_include_trusted_row_format() -> None:
+    """SQLResult defines _trusted_row_format in __slots__."""
+    assert "_trusted_row_format" in result_base.SQLResult.__slots__
+
+
+def test_sql_result_trusted_row_format_defaults_and_subclass_slot_sync() -> None:
+    """SQLResult defaults _trusted_row_format to False while CachedSelectResult and DMLResult initialize it to True."""
+    from sqlspec.core import ProcessedState, StatementConfig
+
+    user_result = SQLResult(
+        statement=SQL("SELECT id FROM users"), data=[(1,)], rows_affected=1, column_names=["id"], row_format="tuple"
+    )
+    assert user_result._trusted_row_format is False
+
+    trusted_result = SQLResult(
+        statement=SQL("SELECT id FROM users"),
+        data=[{"id": 1}],
+        rows_affected=1,
+        column_names=["id"],
+        row_format="tuple",
+        trusted_row_format=True,
+    )
+    assert trusted_result._trusted_row_format is True
+    trusted_result._assert_row_format_fidelity([{"id": 1}])
+
+    state = ProcessedState(compiled_sql="SELECT 1 AS id", execution_parameters=[], operation_type="SELECT")
+    cached_result = SQLResult.create_cached_select(
+        sql="SELECT 1 AS id",
+        config=StatementConfig(),
+        cached_state=state,
+        compiled_sql="SELECT 1 AS id",
+        params=(),
+        data=[(1,)],
+        column_names=["id"],
+        rows_affected=1,
+        row_format="tuple",
+    )
+    assert cached_result._trusted_row_format is True
+    assert cached_result.one() == {"id": 1}
+    assert cached_result.scalar() == 1
+    assert cached_result.all() == [{"id": 1}]
+
+    dml_result = result_base.DMLResult("INSERT", rows_affected=2)
+    assert dml_result._trusted_row_format is True
+    assert dml_result.get_data() == []
+    assert dml_result.one_or_none() is None
+
+
+@pytest.mark.skipif(not __debug__, reason="row_format assertions are disabled under optimization")
+def test_manual_sql_result_with_bad_tuple_rows_still_raises_assertion_error() -> None:
+    """Manually constructed SQLResult validates row_format fidelity and raises AssertionError on bad rows."""
+    bad_rows: list[Any] = [{"id": 1, "name": "Alice"}]
+    result = SQLResult(
+        statement=SQL("SELECT id, name FROM users"),
+        data=bad_rows,
+        rows_affected=1,
+        column_names=["id", "name"],
+        row_format="tuple",
+    )
+    assert result._trusted_row_format is False
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        result._assert_row_format_fidelity(bad_rows)
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        result.get_first()
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        result.one()
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        result.scalar()
+    with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
+        result.all()
