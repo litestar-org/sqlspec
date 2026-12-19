@@ -351,6 +351,20 @@ def test_to_statement_expression_select_to_statement_keeps_raw_expression() -> N
     assert isinstance(stmt.raw_expression, exp.Expr)
 
 
+def test_to_statement_raw_expression_mutation_isolates_builder_cache() -> None:
+    first = sql.select("id", "name").from_("users").where_eq("id", 1).to_statement()
+    first_expr = first.raw_expression
+    assert isinstance(first_expr, exp.Expr)
+    first_expr.set("limit", exp.Limit(expression=exp.Literal.number(1)))
+
+    second = sql.select("id", "name").from_("users").where_eq("id", 2).to_statement()
+    second_expr = second.raw_expression
+    assert isinstance(second_expr, exp.Expr)
+    assert first_expr is not second_expr
+    assert second_expr.args.get("limit") is None
+    assert "LIMIT" not in second.sql
+
+
 def test_to_statement_expression_factory_returning_dml_keeps_raw_expression() -> None:
     stmt = sql("INSERT INTO t VALUES (:x) RETURNING id")
     assert isinstance(stmt.raw_expression, exp.Expr)

@@ -3058,7 +3058,9 @@ def _managed_explain_statement(statement: "SQL", sql: str) -> "str | None":
     Raises:
         SQLSpecError: If a marked statement no longer has SQLSpec's generated shape.
     """
-    expression = statement.raw_expression
+    expression = (
+        statement._raw_expression if statement._raw_expression is not None else statement._get_shared_expression()
+    )
     if expression is None or not expression.meta.get(ORACLE_MANAGED_EXPLAIN_META_KEY, False):
         return None
 
@@ -3109,7 +3111,9 @@ def _format_display_cursor_sql(xplan_format: str = "TYPICAL") -> str:
 
 def _managed_explain_options(statement: "SQL") -> "tuple[bool, str]":
     """Extract Oracle display_cursor and xplan_format options from a managed Explain statement."""
-    expression = statement.raw_expression
+    expression = (
+        statement._raw_expression if statement._raw_expression is not None else statement._get_shared_expression()
+    )
     if expression is None:
         return False, "TYPICAL"
     display_cursor = bool(expression.meta.get(ORACLE_EXPLAIN_DISPLAY_CURSOR_META_KEY, False))

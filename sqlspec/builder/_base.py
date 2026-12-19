@@ -394,9 +394,6 @@ class QueryBuilder:
             entry = cast("_BuilderCacheEntry", cached_entry)
             if entry.built_sql is not None:
                 return BuiltQuery(sql=entry.built_sql, parameters=self._parameters.copy(), dialect=entry.dialect)
-            if entry.rendered_sql is not None:
-                entry.built_sql = entry.rendered_sql
-                return BuiltQuery(sql=entry.built_sql, parameters=self._parameters.copy(), dialect=entry.dialect)
             sql_string = self._render_entry_built_sql(entry, dialect)
             entry.built_sql = sql_string
             return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=entry.dialect)
@@ -411,6 +408,7 @@ class QueryBuilder:
                 target_dialect,
                 rendered_sql=sql_string if has_postprocessing else None,
                 built_sql=sql_string,
+                has_postprocessing=has_postprocessing,
             )
             cache.put_builder(cache_key, entry)
         return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=target_dialect)
@@ -1420,18 +1418,36 @@ class QueryBuilder:
         register_vector_distance_generator(resolved_dialect)
         if self._folds_unquoted_to_upper(resolved_dialect):
             statement_expression = self._unquote_identifiers(statement_expression)
-        rendered_sql: str | None = None
-        if self._has_sql_postprocessing():
+        has_postprocessing = self._has_sql_postprocessing()
+        if has_postprocessing:
             validate_placeholder_names(statement_expression)
             identify = self._should_identify(resolved_dialect)
             raw_sql = statement_expression.sql(dialect=resolved_dialect, pretty=True, identify=identify, copy=False)
             rendered_sql = self._postprocess_built_sql(raw_sql, dialect=resolved_dialect)
-        return _BuilderCacheEntry(statement_expression, resolved_dialect, rendered_sql)
+            return _BuilderCacheEntry(
+                statement_expression,
+                resolved_dialect,
+                rendered_sql=rendered_sql,
+                built_sql=rendered_sql,
+                has_postprocessing=True,
+            )
+        return _BuilderCacheEntry(statement_expression, resolved_dialect)
 
     def _statement_from_cache_entry(self, cache_entry: "_BuilderCacheEntry", config: "StatementConfig | None") -> "SQL":
+        """Build a SQL statement from a cached builder entry without re-rendering on warm hits.
+
+        Lazily renders ``cache_entry.rendered_sql`` once on first statement creation using a
+        defensive copy so dialect generator transforms (such as T-SQL LIMIT-to-TOP rewrites)
+        cannot mutate ``cache_entry.expression`` in place. Attaches the shared expression with
+        copy-on-write ownership so ``SQL.raw_expression`` remains isolated on mutation.
+        """
         rendered_sql = cache_entry.rendered_sql
-        is_shared_expr = rendered_sql is None
-        statement_target: exp.Expr | str = cache_entry.expression if rendered_sql is None else rendered_sql
+        if rendered_sql is None:
+            dialect_str = str(cache_entry.dialect) if cache_entry.dialect else None
+            rendered_sql = cache_entry.expression.sql(dialect=dialect_str, copy=True)
+            cache_entry.rendered_sql = rendered_sql
+
+        attach_shared_expr = not cache_entry.has_postprocessing
 
         statement_config = config
         if statement_config is not None and statement_config.dialect != cache_entry.dialect:
@@ -1439,8 +1455,9 @@ class QueryBuilder:
         if statement_config is None:
             statement_config = QueryBuilder._get_default_statement_config(cache_entry.dialect)
 
-        statement = SQL(statement_target, statement_config=statement_config)
-        if is_shared_expr:
+        statement = SQL(rendered_sql, statement_config=statement_config)
+        if attach_shared_expr:
+            statement._raw_expression = cache_entry.expression
             statement._raw_expression_is_shared = True
         if self._parameters:
             if type(self._parameters) is dict:
@@ -1450,8 +1467,9 @@ class QueryBuilder:
                 if kwargs:
                     statement._named_parameters.update(kwargs)
                 elif parameters:
-                    statement = SQL(statement_target, *parameters, statement_config=statement_config)
-                    if is_shared_expr:
+                    statement = SQL(rendered_sql, *parameters, statement_config=statement_config)
+                    if attach_shared_expr:
+                        statement._raw_expression = cache_entry.expression
                         statement._raw_expression_is_shared = True
         return statement
 
@@ -1742,7 +1760,7 @@ def register_subquery_fragment(expression: exp.Expr, parameters: "Mapping[str, A
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _BuilderCacheEntry:
-    __slots__ = ("built_sql", "dialect", "expression", "rendered_sql")
+    __slots__ = ("built_sql", "dialect", "expression", "has_postprocessing", "rendered_sql")
 
     def __init__(
         self,
@@ -1750,11 +1768,13 @@ class _BuilderCacheEntry:
         dialect: "DialectType | None",
         rendered_sql: str | None = None,
         built_sql: str | None = None,
+        has_postprocessing: bool = False,
     ) -> None:
         self.expression = expression
         self.dialect = dialect
         self.rendered_sql = rendered_sql
         self.built_sql = built_sql
+        self.has_postprocessing = has_postprocessing
 
 
 @final

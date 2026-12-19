@@ -9,6 +9,7 @@ from sqlglot import exp
 from sqlspec import sql
 from sqlspec.builder import Insert
 from sqlspec.exceptions import SQLBuilderError
+from tests.conftest import requires_patchable_internals
 
 
 def test_insert_basic_functionality() -> None:
@@ -764,3 +765,210 @@ def test_insert_constructor_explicit_signature_and_options(dialect_mode: str) ->
         cast("Any", Insert)("users", "postgres", schema)
     with pytest.raises(TypeError):
         cast("Any", Insert)("users", unknown_option=True)
+
+
+def test_insert_supports_lazy_shape_and_hits_cache_without_materializing() -> None:
+    """Insert records lazy shape across into/columns/values/returning and reuses builder cache entries."""
+    from sqlspec.core import CacheConfig, NamespacedCache
+    from sqlspec.core.cache import get_cache_instances, set_cache_instances
+
+    assert Insert._SUPPORTS_LAZY_SHAPE is True
+    assert "_SUPPORTS_LAZY_SHAPE" in Insert.__dict__
+    assert "_initialize_expression" in Insert.__dict__
+    assert "_materialize_expression" in Insert.__dict__
+
+    previous = get_cache_instances()
+    isolated = NamespacedCache(CacheConfig(sql_cache_size=32), ttl_seconds=None)
+    set_cache_instances(previous[0], isolated)
+    try:
+        cold = (
+            sql
+            .insert()
+            .into("users")
+            .columns("name", "email")
+            .values("Alice", "alice@example.com")
+            .values("Bob", "bob@example.com")
+            .returning("id", "created_at")
+        )
+        assert cold._shape_valid is True
+        assert cold._raw_expr is None
+        assert cold._cache_key()[0] == "shape"
+
+        cold_built = cold.build()
+        assert cold._shape_valid is True
+        assert cold._raw_expr is None
+
+        warm = (
+            sql
+            .insert()
+            .into("users")
+            .columns("name", "email")
+            .values("Cara", "cara@example.com")
+            .values("Dan", "dan@example.com")
+            .returning("id", "created_at")
+        )
+        assert warm._shape_valid is True
+        assert warm._raw_expr is None
+
+        warm_built = warm.build()
+        warm_stmt = warm.to_statement()
+        assert warm._shape_valid is True
+        assert warm._raw_expr is None
+        assert warm_built.sql == cold_built.sql
+        assert warm_built.parameters == {
+            "name": "Cara",
+            "email": "cara@example.com",
+            "name_1": "Dan",
+            "email_1": "dan@example.com",
+        }
+        assert warm_stmt.named_parameters == warm_built.parameters
+        assert "RETURNING" in warm_built.sql
+        assert "RETURNING" in warm_stmt.sql
+        stats = isolated._caches["builder"].get_stats()
+        assert (stats.misses, stats.hits) == (1, 2)
+
+        from_single = sql.insert("users").values_from({"name": "Eve", "email": "eve@example.com"})
+        assert from_single._shape_valid is True
+        assert from_single._raw_expr is None
+        from_many = sql.insert("users").values_from_many([
+            {"name": "Eve", "email": "eve@example.com"},
+            {"name": "Frank", "email": "frank@example.com"},
+        ])
+        assert from_many._shape_valid is True
+        assert from_many._raw_expr is None
+    finally:
+        set_cache_instances(*previous)
+
+
+@requires_patchable_internals
+def test_insert_warm_cache_hit_skips_materialize_expression(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warm lazy-shape Insert builds and to_statement() never invoke _materialize_expression."""
+    from sqlspec.core import CacheConfig, NamespacedCache
+    from sqlspec.core.cache import get_cache_instances, set_cache_instances
+
+    previous = get_cache_instances()
+    isolated = NamespacedCache(CacheConfig(sql_cache_size=32), ttl_seconds=None)
+    set_cache_instances(previous[0], isolated)
+    try:
+        materialize_calls = 0
+        real_materialize = Insert._materialize_expression
+
+        def counting_materialize(self: Insert) -> exp.Insert:
+            nonlocal materialize_calls
+            materialize_calls += 1
+            return real_materialize(self)
+
+        monkeypatch.setattr(Insert, "_materialize_expression", counting_materialize)
+
+        cold = sql.insert("users").columns("name").values("Alice").returning("id")
+        cold.build()
+        assert materialize_calls == 1
+
+        warm = sql.insert("users").columns("name").values("Bob").returning("id")
+        warm.build()
+        warm.to_statement()
+        assert materialize_calls == 1
+    finally:
+        set_cache_instances(*previous)
+
+
+@pytest.mark.parametrize(
+    "invalidation_kind",
+    [
+        "get_expression",
+        "_expression",
+        "from_select",
+        "on_conflict_do_nothing",
+        "on_conflict_do_update",
+        "on_duplicate_key_update",
+        "raw_expr_column",
+        "raw_expr_value",
+        "sql_raw_value",
+        "raw_expr_returning",
+        "alias_returning",
+        "qualified_table",
+    ],
+)
+def test_insert_lazy_shape_invalidates_on_expression_access_and_fallback_clauses(invalidation_kind: str) -> None:
+    """Accessing AST or adding unsupported clauses immediately invalidates lazy shape and builds valid SQL."""
+    builder = sql.insert("users")
+    assert builder._shape_valid is True
+
+    if invalidation_kind == "get_expression":
+        builder.columns("name").values("Alice")
+        assert builder._shape_valid is True
+        assert builder.get_expression() is not None
+    elif invalidation_kind == "_expression":
+        builder.columns("name").values("Alice")
+        assert builder._shape_valid is True
+        assert builder._expression is not None
+    elif invalidation_kind == "from_select":
+        builder.columns("name").from_select(sql.select("name").from_("staging"))
+    elif invalidation_kind == "on_conflict_do_nothing":
+        builder.values(id=1, name="Alice").on_conflict("id").do_nothing()
+    elif invalidation_kind == "on_conflict_do_update":
+        builder.values(id=1, name="Alice").on_conflict("id").do_update(name="Bob")
+    elif invalidation_kind == "on_duplicate_key_update":
+        builder.values(id=1, name="Alice").on_duplicate_key_update(name="Bob")
+    elif invalidation_kind == "raw_expr_column":
+        builder.columns(exp.to_identifier("name")).values("Alice")
+    elif invalidation_kind == "raw_expr_value":
+        builder.columns("count").values(exp.Literal.number(1))
+    elif invalidation_kind == "sql_raw_value":
+        builder.values(name="Alice", created_at=sql.raw("NOW()"))
+    elif invalidation_kind == "raw_expr_returning":
+        builder.values(name="Alice").returning(exp.column("id"))
+    elif invalidation_kind == "alias_returning":
+        builder.values(name="Alice").returning("id AS user_id")
+    else:
+        builder = sql.insert("history.ddl_migrations").columns("version_num").values("0001")
+
+    assert builder._shape_valid is False
+    assert builder._shape_ops is None
+    assert builder._raw_expr is not None
+    built = builder.build()
+    assert "INSERT INTO" in built.sql
+
+
+def test_insert_with_cte_falls_back_to_materialized_cache_key() -> None:
+    """Insert with CTEs bypasses lazy shape caching and builds the CTE-prefixed statement."""
+    builder = (
+        sql.insert("users").columns("id", "name").values(1, "Alice").with_cte("seed", sql.select("1").from_("dual"))
+    )
+
+    cache_key = builder._cache_key()
+    assert isinstance(cache_key, tuple)
+    assert cache_key[0] == "builder"
+    built = builder.build()
+    assert "WITH" in built.sql
+    assert "INSERT INTO" in built.sql
+
+
+@pytest.mark.parametrize("dialect", [None, "sqlite", "postgres", "mysql", "oracle", "tsql", "bigquery", "duckdb"])
+def test_insert_lazy_shape_matches_materialized_sql_across_dialects(dialect: str | None) -> None:
+    """Dialect quoting, parameter numbering, and RETURNING match byte-for-byte between lazy and materialized Insert."""
+    factories = [
+        lambda: sql.insert("users", dialect=dialect).columns("id", "name").values(1, "Alice"),
+        lambda: (
+            sql.insert("users", dialect=dialect).columns("name", "email").values("A", "a@t.co").values("B", "b@t.co")
+        ),
+        lambda: sql.insert("users", dialect=dialect).values(id=1, name="Alice").returning("id", "name"),
+        lambda: sql.insert("users", dialect=dialect).columns("id", "name").values({"name": "Alice", "id": 1}),
+    ]
+
+    for make_builder in factories:
+        lazy_builder = make_builder()
+        eager_builder = make_builder()
+        assert lazy_builder._shape_valid is True
+        assert eager_builder.get_expression() is not None
+        assert eager_builder._shape_valid is False
+
+        lazy_built = lazy_builder.build()
+        eager_built = eager_builder.build()
+        assert lazy_built.sql == eager_built.sql
+        assert lazy_built.parameters == eager_built.parameters
+
+        lazy_stmt = lazy_builder.to_statement()
+        eager_stmt = eager_builder.to_statement()
+        assert lazy_stmt.sql == eager_stmt.sql
+        assert lazy_stmt.named_parameters == eager_stmt.named_parameters

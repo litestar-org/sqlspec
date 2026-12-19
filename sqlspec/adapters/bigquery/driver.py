@@ -945,7 +945,9 @@ class BigQueryDriver(SyncDriverAdapterBase):
                 return False
             if config.priority == "BATCH":
                 return False
-        return not isinstance(statement.expression, exp.Export) and not sql.lstrip().upper().startswith("EXPORT DATA")
+        return not isinstance(statement._get_shared_expression(), exp.Export) and not sql.lstrip().upper().startswith(
+            "EXPORT DATA"
+        )
 
     def _resolve_request_timeout(self, features: "dict[str, Any]") -> float:
         timeout = features.get("request_timeout")
