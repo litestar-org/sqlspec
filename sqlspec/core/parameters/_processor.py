@@ -69,9 +69,7 @@ _TYPE_COERCION_DISPATCHERS_BY_ID: Final[
     dict[int, tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]]
 ] = {}
 _TYPE_COERCION_PASSTHROUGH: Final[dict[int, tuple[TypeDispatcher[Callable[[Any], Any]], frozenset[type]]]] = {}
-_TYPE_COERCION_FALLBACKS_CACHE: Final[
-    dict[tuple[TypeCoercionFallback, ...], tuple[TypeCoercionFallback, ...]]
-] = {}
+_TYPE_COERCION_FALLBACKS_CACHE: Final[dict[tuple[TypeCoercionFallback, ...], tuple[TypeCoercionFallback, ...]]] = {}
 
 
 def structural_fingerprint(parameters: "ParameterPayload", is_many: bool = False) -> Any:
@@ -713,25 +711,25 @@ class ParameterProcessor:
                 )
                 cache = self._cache
                 cached_result = cache.get(cache_key)
-                if cached_result is not None:
-                    if len(cache) >= self._cache_max_size:
-                        with self._lock:
-                            if cache.get(cache_key) is cached_result:
+                if cached_result is not None and len(cache) >= self._cache_max_size:
+                    with self._lock:
+                        if self._cache_max_size > 0 and cache.get(cache_key) is cached_result:
+                            if len(cache) >= self._cache_max_size:
                                 del cache[cache_key]
                                 cache[cache_key] = cached_result
-                    self._last_entry = (
-                        sql,
-                        dialect,
-                        is_many,
-                        wrap_types,
-                        normalize_for_parsing,
-                        config,
-                        config_hash,
-                        input_style,
-                        exec_style,
-                        param_shape,
-                        cached_result,
-                    )
+                            self._last_entry = (
+                                sql,
+                                dialect,
+                                is_many,
+                                wrap_types,
+                                normalize_for_parsing,
+                                config,
+                                config_hash,
+                                input_style,
+                                exec_style,
+                                param_shape,
+                                cached_result,
+                            )
                 if cached_result is None:
                     mru_meta = (
                         sql,
@@ -954,6 +952,8 @@ class ParameterProcessor:
             return result
         cache = self._cache
         with self._lock:
+            if self._cache_max_size <= 0:
+                return result
             if cache_key in cache:
                 del cache[cache_key]
             elif len(cache) >= self._cache_max_size:
@@ -1883,18 +1883,6 @@ class ParameterProcessor:
         )
         saw_wrappable = track_wrap and isinstance(parameters, _WRAPPABLE_TYPES)
         return coerced_scalar, True, saw_wrappable
-
-    @staticmethod
-    def _explicit_index_order(input_named_parameters: "tuple[str, ...]") -> "tuple[int, ...]":
-        """Return zero-based indexes when every cached input name is a written ``$n`` / ``:n`` index."""
-        if not input_named_parameters:
-            return ()
-        indexes: list[int] = []
-        for name in input_named_parameters:
-            if not name.isdigit() or name == "0":
-                return ()
-            indexes.append(int(name) - 1)
-        return tuple(indexes)
 
     @staticmethod
     def _validate_index_row(

@@ -501,9 +501,7 @@ class QueryBuilder:
             SQL statement with all filters applied.
         """
         sql_statement = self.to_statement(config)
-        for filter_obj in filters:
-            sql_statement = filter_obj.append_to_statement(sql_statement)
-        return sql_statement
+        return sql_statement._apply_filters(filters)
 
     def set_parameters(self, parameters: dict[str, Any]) -> None:
         """Set query parameters (public API)."""

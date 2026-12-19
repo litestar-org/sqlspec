@@ -46,6 +46,7 @@ from sqlspec.core import (
     is_copy_to_operation,
 )
 from sqlspec.core._pipeline import compile_with_pipeline, reset_statement_pipeline_cache
+from sqlspec.core._pool import get_sql_pool
 from sqlspec.core.compiler import PROCESSED_STATE_SLOTS, ProcessedState
 from sqlspec.core.parameters import structural_fingerprint
 from sqlspec.core.sqlcommenter import SQLCommenterContext
@@ -1864,3 +1865,47 @@ def test_inspect_operation_profile_collect_casts_toggle_and_store_parse_cache(
     assert cloned is not stored
     cloned.set("limit", exp.Limit(expression=exp.Literal.number(1)))
     assert stored.args.get("limit") is None
+
+
+def test_processed_state_reset_preserves_shared_cached_parameter_casts_and_validation_errors(
+    postgres_statement_config: "StatementConfig",
+) -> None:
+    """Releasing a pooled ProcessedState rebinds empty sentinels without mutating cached casts or errors."""
+    reset_statement_pipeline_cache()
+    base = SQL("SELECT $1::int", 1, statement_config=postgres_statement_config)
+    base_sql, base_params = base.compile()
+    assert base_sql == "SELECT $1::int"
+    assert base_params == [1]
+
+    base_state = base.get_processed_state()
+    assert isinstance(base_state, ProcessedState)
+    assert base_state.parameter_casts == {1: "INT"}
+
+    rebound = base._create_empty_copy()
+    rebound._process_parameters(2)
+    rebound_sql, rebound_params = rebound.compile()
+    assert rebound_sql == "SELECT $1::int"
+    assert rebound_params == [2]
+
+    rebound_state = rebound.get_processed_state()
+    assert isinstance(rebound_state, ProcessedState)
+    assert rebound_state.parameter_casts is base_state.parameter_casts
+    assert rebound_state.parameter_casts == {1: "INT"}
+
+    get_sql_pool().release(rebound)
+    assert rebound_state.parameter_casts is compiler_module._EMPTY_PARAMETER_CASTS
+    assert rebound_state.validation_errors is compiler_module._EMPTY_VALIDATION_ERRORS
+    assert base_state.parameter_casts == {1: "INT"}
+
+    fresh = SQL("SELECT $1::int", 3, statement_config=postgres_statement_config)
+    fresh.compile()
+    fresh_state = fresh.get_processed_state()
+    assert isinstance(fresh_state, ProcessedState)
+    assert fresh_state.parameter_casts == {1: "INT"}
+
+    shared_errors = ["parse warning"]
+    error_state = ProcessedState("SELECT 1", [], parameter_casts={1: "TEXT"}, validation_errors=shared_errors)
+    error_state.reset()
+    assert shared_errors == ["parse warning"]
+    assert error_state.parameter_casts is compiler_module._EMPTY_PARAMETER_CASTS
+    assert error_state.validation_errors is compiler_module._EMPTY_VALIDATION_ERRORS

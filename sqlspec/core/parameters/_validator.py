@@ -381,8 +381,9 @@ class ParameterValidator:
     def extract_parameters(self, sql: str, dialect: str | None = None) -> "list[ParameterInfo]":
         """Extract ordered parameter metadata from SQL text.
 
-        Uses lock-free ``dict.get()`` lookups below capacity and promotes LRU
-        recency under lock only once the cache reaches ``_cache_max_size``.
+        Uses lock-free ``dict.get()`` lookups below capacity without mutating
+        ``_last_entry``, and promotes LRU recency and ``_last_entry`` under lock
+        only once the cache reaches ``_cache_max_size``.
         """
         last_entry = self._last_entry
         if last_entry is not None and last_entry[0] == sql and last_entry[1] == dialect:
@@ -399,12 +400,14 @@ class ParameterValidator:
         cached_result = cache.get(cache_key)
         if cached_result is not None:
             self._cache_hits += 1
-            if len(cache) >= max_size:
-                with self._lock:
-                    if cache.get(cache_key) is cached_result:
+            if len(cache) < max_size:
+                return cached_result
+            with self._lock:
+                if self._cache_max_size > 0 and cache.get(cache_key) is cached_result:
+                    if len(cache) >= self._cache_max_size:
                         del cache[cache_key]
                         cache[cache_key] = cached_result
-            self._last_entry = (sql, dialect, cached_result)
+                    self._last_entry = (sql, dialect, cached_result)
             return cached_result
         self._cache_misses += 1
 

@@ -18,6 +18,7 @@ from sqlglot import exp, parse_one
 import sqlspec.core.filters as filters_module
 from sqlspec import sql as sql_builder
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.sqlite import SqliteDriver
 from sqlspec.base import SQLSpec
 from sqlspec.builder import Select
 from sqlspec.core import (
@@ -1809,3 +1810,89 @@ def test_filter_conflict_resolution_uses_hex_suffix_and_batched_chain_matches_se
     assert plain_batched.compile() == sequential.compile()
     assert plain_batched.raw_sql == sequential.raw_sql
     assert plain_batched.named_parameters == sequential.named_parameters
+
+
+@requires_interpreted
+def test_public_query_builder_and_sqlite_driver_five_filter_chain_clones_once() -> None:
+    """QueryBuilder.apply_filters and SqliteDriver prepare_statement clone the AST at most once without mutating base state."""
+    from sqlspec.core._pipeline import reset_statement_pipeline_cache
+    from sqlspec.core.cache import clear_all_caches
+
+    clear_all_caches()
+    reset_statement_pipeline_cache()
+
+    filters: list[StatementFilter] = [
+        SearchFilter("name", "alice"),
+        InCollectionFilter("status", ["active", "pending"]),
+        BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+        OrderByFilter("created_at", "desc"),
+        LimitOffsetFilter(25, 0),
+    ]
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        driver = SqliteDriver(connection)
+        driver.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, status TEXT, created_at TEXT)")
+        driver.execute(
+            "INSERT INTO users (id, name, status, created_at) VALUES (?, ?, ?, ?)",
+            (1, "alice smith", "active", "2026-01-15 12:00:00"),
+        )
+        driver.execute(
+            "INSERT INTO users (id, name, status, created_at) VALUES (?, ?, ?, ?)",
+            (2, "bob jones", "active", "2026-01-15 12:00:00"),
+        )
+
+        builder = sql_builder.select("id", "name", "status", "created_at").from_("users")
+        warm_base_stmt = builder.to_statement(driver.statement_config)
+        base_builder_sql = builder.build().sql
+        base_stmt_expr = warm_base_stmt._get_shared_expression()
+        assert base_stmt_expr is not None
+        base_stmt_expr_sql = base_stmt_expr.sql()
+
+        expected_stmt = warm_base_stmt
+        for filter_obj in filters:
+            expected_stmt = apply_filter(expected_stmt, filter_obj)
+        expected_compiled = expected_stmt.compile()
+
+        original_copy = exp.Expression.copy
+        copy_calls = 0
+
+        def counting_copy(self: "exp.Expression") -> "exp.Expression":
+            nonlocal copy_calls
+            copy_calls += 1
+            return original_copy(self)
+
+        with patch.object(exp.Expression, "copy", counting_copy):
+            builder_filtered = builder.apply_filters(*filters, config=driver.statement_config)
+        assert copy_calls <= 1
+        assert builder_filtered.compile() == expected_compiled
+        assert builder.build().sql == base_builder_sql
+        assert base_stmt_expr.sql() == base_stmt_expr_sql
+
+        copy_calls = 0
+        with patch.object(exp.Expression, "copy", counting_copy):
+            driver_builder_filtered = driver.prepare_statement(builder, tuple(filters))
+        assert copy_calls <= 1
+        assert driver_builder_filtered.compile() == expected_compiled
+        assert builder.build().sql == base_builder_sql
+        assert base_stmt_expr.sql() == base_stmt_expr_sql
+
+        base_sql_text = "SELECT id, name, status, created_at FROM users"
+        expected_text_stmt = SQL(base_sql_text, statement_config=driver.statement_config)
+        for filter_obj in filters:
+            expected_text_stmt = apply_filter(expected_text_stmt, filter_obj)
+        expected_text_compiled = expected_text_stmt.compile()
+
+        copy_calls = 0
+        with patch.object(exp.Expression, "copy", counting_copy):
+            driver_sql_filtered = driver.prepare_statement(base_sql_text, tuple(filters))
+        assert copy_calls <= 1
+        assert driver_sql_filtered.compile() == expected_text_compiled
+
+        rows = driver.select(builder, *filters)
+        assert len(rows) == 1
+        assert rows[0]["id"] == 1
+        assert rows[0]["name"] == "alice smith"
+        assert builder.build().sql == base_builder_sql
+    finally:
+        connection.close()

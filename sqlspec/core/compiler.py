@@ -570,10 +570,8 @@ class ProcessedState:
         self.applied_wrap_types = False
         self.filter_hash = 0
         self.parameter_fingerprint = None
-        if self.parameter_casts:
-            self.parameter_casts.clear()
-        if self.validation_errors:
-            self.validation_errors.clear()
+        self.parameter_casts = _EMPTY_PARAMETER_CASTS
+        self.validation_errors = _EMPTY_VALIDATION_ERRORS
         self.parameter_profile = _EMPTY_PARAMETER_PROFILE
         self.operation_profile = _EMPTY_OPERATION_PROFILE
         self.is_many = False

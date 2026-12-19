@@ -3056,6 +3056,10 @@ class CommonDriverAttributesMixin:
         return SQL(statement, *tuple(data_parameters), statement_config=statement_config, **kwargs)
 
     def _apply_filters(self, sql_statement: "SQL", filters: "list[StatementFilter]") -> "SQL":
+        if not filters:
+            return sql_statement
+        if isinstance(sql_statement, SQL):
+            return sql_statement._apply_filters(filters)
         for filter_obj in filters:
             sql_statement = filter_obj.append_to_statement(sql_statement)
         return sql_statement

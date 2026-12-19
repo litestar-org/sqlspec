@@ -14,6 +14,7 @@ import json
 import math
 import pickle
 import re
+import threading
 import warnings
 from collections import UserDict, UserList, defaultdict
 from collections.abc import Callable, Sequence
@@ -60,6 +61,7 @@ from sqlspec.core.parameters import (
 from sqlspec.core.parameters import _alignment as _alignment_module
 from sqlspec.core.parameters import _converter as _converter_module
 from sqlspec.core.parameters import _processor as _processor_module
+from sqlspec.core.parameters import _types as _types_module
 from sqlspec.core.parameters import _validator as _validator_module
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 from sqlspec.utils.dispatch import TypeDispatcher
@@ -4841,3 +4843,166 @@ def test_execute_many_inlined_passthrough_handles_coerced_scalars_abc_and_wrappa
     abc_config = decimal_config.replace(type_coercion_map={Sequence: len})
     abc_res = processor.process("INSERT INTO t VALUES (?)", [("ab",), ("cde",)], abc_config, is_many=True)
     assert abc_res.parameters == [(2,), (3,)]
+
+
+def test_processor_and_validator_last_entry_below_capacity_and_concurrent_invalidation() -> None:
+    """Below-capacity hits do not mutate _last_entry and concurrent clear/disable leaves no stale _last_entry."""
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    sql_a = "SELECT * FROM a WHERE id = ?"
+    sql_b = "SELECT * FROM b WHERE id = ?"
+    sql_c = "SELECT * FROM c WHERE id = ?"
+
+    processor = ParameterProcessor(cache_max_size=3)
+    processor.process(sql_a, (1,), config)
+    processor.process(sql_b, (1,), config)
+    mru_before = processor._last_entry
+    assert mru_before is not None
+    assert mru_before[0] == sql_b
+
+    processor.process(sql_a, (2,), config)
+    assert processor._last_entry is mru_before
+
+    processor.process(sql_c, (1,), config)
+    mru_at_c = processor._last_entry
+    assert mru_at_c is not None
+    assert mru_at_c[0] == sql_c
+
+    processor.process(sql_a, (3,), config)
+    assert processor._last_entry is not None
+    assert processor._last_entry is not mru_at_c
+    assert processor._last_entry[0] == sql_a
+
+    validator = ParameterValidator(cache_max_size=3)
+    validator.extract_parameters(sql_a)
+    validator.extract_parameters(sql_b)
+    validator_mru_before = validator._last_entry
+    assert validator_mru_before is not None
+    assert validator_mru_before[0] == sql_b
+
+    validator.extract_parameters(sql_a)
+    assert validator._last_entry is validator_mru_before
+
+    validator.extract_parameters(sql_c)
+    validator_mru_at_c = validator._last_entry
+    assert validator_mru_at_c is not None
+    assert validator_mru_at_c[0] == sql_c
+
+    validator.extract_parameters(sql_a)
+    assert validator._last_entry is not None
+    assert validator._last_entry is not validator_mru_at_c
+    assert validator._last_entry[0] == sql_a
+
+    class _LockBoundaryDict(dict[Any, Any]):
+        def __init__(
+            self, initial: dict[Any, Any], paused_len: int, hit_event: threading.Event, release_event: threading.Event
+        ) -> None:
+            super().__init__(initial)
+            self._paused_len = paused_len
+            self._hit_event = hit_event
+            self._release_event = release_event
+            self._saw_get = False
+            self._paused = False
+
+        def get(self, key: Any, default: Any = None) -> Any:
+            value = super().get(key, default)
+            if value is not None and not self._paused:
+                self._saw_get = True
+            return value
+
+        def __len__(self) -> int:
+            if self._saw_get and not self._paused:
+                self._paused = True
+                self._hit_event.set()
+                self._release_event.wait(timeout=5.0)
+                return self._paused_len
+            return super().__len__()
+
+    proc_race = ParameterProcessor(cache_max_size=2)
+    proc_race.process(sql_a, (1,), config)
+    proc_race.process(sql_b, (1,), config)
+    proc_hit = threading.Event()
+    proc_release = threading.Event()
+    proc_race._cache = _LockBoundaryDict(proc_race._cache, 2, proc_hit, proc_release)
+
+    proc_errors: list[BaseException] = []
+
+    def _run_proc_hit() -> None:
+        try:
+            proc_race.process(sql_a, (2,), config)
+        except BaseException as exc:
+            proc_errors.append(exc)
+
+    proc_thread = threading.Thread(target=_run_proc_hit)
+    proc_thread.start()
+    assert proc_hit.wait(timeout=5.0)
+    proc_race.clear_cache()
+    proc_release.set()
+    proc_thread.join(timeout=5.0)
+    assert not proc_errors
+    assert proc_race._last_entry is None
+    assert proc_race.cache_stats()["size"] == 0
+
+    for action in ("clear_cache", "disable_cache"):
+        val_race = ParameterValidator(cache_max_size=2)
+        val_race.extract_parameters(sql_a)
+        val_race.extract_parameters(sql_b)
+        val_hit = threading.Event()
+        val_release = threading.Event()
+        val_race._parameter_cache = _LockBoundaryDict(val_race._parameter_cache, 2, val_hit, val_release)
+
+        val_errors: list[BaseException] = []
+
+        def _run_val_hit(target: ParameterValidator = val_race, errs: list[BaseException] = val_errors) -> None:
+            try:
+                target.extract_parameters(sql_a)
+            except BaseException as exc:
+                errs.append(exc)
+
+        val_thread = threading.Thread(target=_run_val_hit)
+        val_thread.start()
+        assert val_hit.wait(timeout=5.0)
+        if action == "clear_cache":
+            val_race.clear_cache()
+        else:
+            val_race.set_cache_max_size(0)
+        val_release.set()
+        val_thread.join(timeout=5.0)
+        assert not val_errors
+        assert val_race._last_entry is None
+        assert val_race.cache_stats()["size"] == 0
+
+
+def test_multi_zero_numeric_parameter_names_rejected() -> None:
+    """Zero and multi-zero numeric parameter names are rejected as explicit 1-based indexes."""
+    for zero_name in ("0", "00", "000"):
+        explicit_order, slot_indexes = _types_module._compute_profile_name_indexes((zero_name,))
+        assert explicit_order == ()
+        assert slot_indexes == ()
+        assert _types_module._compute_index_order((zero_name,), False) == ()
+
+        pair_explicit, pair_slots = _types_module._compute_profile_name_indexes((zero_name, "1"))
+        assert pair_explicit == ()
+        assert pair_slots == ()
+        assert _types_module._compute_index_order((zero_name, "1"), False) == ()
+
+        dup_explicit, dup_slots = _types_module._compute_profile_name_indexes((zero_name, zero_name))
+        assert dup_explicit == ()
+        assert dup_slots == (0, 0)
+        assert _types_module._compute_index_order((zero_name, zero_name), True) == (0, 0)
+
+        profile = ParameterProfile((
+            ParameterInfo(
+                name=zero_name, style=ParameterStyle.NUMERIC, position=7, ordinal=0, placeholder_text=f"${zero_name}"
+            ),
+        ))
+        assert profile._index_order == ()
+        assert profile._simple_positional_count == -1
+
+    positive_explicit, _ = _types_module._compute_profile_name_indexes(("01", "02"))
+    assert positive_explicit == (0, 1)
+    assert _types_module._compute_index_order(("01", "02"), False) == (0, 1)

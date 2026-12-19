@@ -251,10 +251,12 @@ def test_processed_state_reset_clears_state() -> None:
     assert state.applied_wrap_types is False
     assert state.filter_hash == 0
     assert state.parameter_fingerprint is None
-    assert state.parameter_casts is casts_ref
+    assert state.parameter_casts is not casts_ref
     assert state.parameter_casts == {}
-    assert state.validation_errors is errors_ref
+    assert casts_ref == {0: "int"}
+    assert state.validation_errors is not errors_ref
     assert state.validation_errors == []
+    assert errors_ref == ["err"]
     assert state.parameter_profile.is_empty()
     assert state.operation_profile.returns_rows is False
 

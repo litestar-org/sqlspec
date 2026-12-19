@@ -1753,23 +1753,6 @@ class SQLFileLoader:
         return "".join(parts)
 
     @staticmethod
-    def _substitute_slot_markers(text: str, fills: "dict[str, str]") -> str:
-        """Replace every ``/* slot: name */`` marker in ``text`` with ``fills[name]``."""
-        return SQLFileLoader._substitute_slot_spans(text, fills, NamedStatement._compute_slot_spans(text))
-
-    @staticmethod
-    def _merge_slot_markers(declared: "tuple[SlotDeclaration, ...]", text: str) -> "tuple[SlotDeclaration, ...]":
-        """Append undeclared slot markers found in ``text`` to declared slots as required slots."""
-        return _merge_slot_spans(declared, NamedStatement._compute_slot_spans(text))
-
-    @staticmethod
-    def _slot_markers(text: str) -> "list[re.Match[str]]":
-        """Find ``/* slot: name */`` markers that are real block comments in SQL text."""
-        if "slot" not in text or "/*" not in text:
-            return []
-        return _marker_comments(text, SLOT_MARKER_PATTERN)
-
-    @staticmethod
     def _include_markers(text: str) -> "list[re.Match[str]]":
         """Find ``/* include: name */`` markers that are real block comments in SQL text."""
         if "include" not in text or "/*" not in text:

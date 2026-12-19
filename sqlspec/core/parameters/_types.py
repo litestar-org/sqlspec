@@ -250,8 +250,12 @@ def _compute_profile_name_indexes(named_parameters: "tuple[str, ...]") -> "tuple
             has_duplicate = True
             slot_order.append(existing_slot)
         if all_explicit:
-            if name and name.isascii() and name.isdigit() and name != "0":
-                explicit_indexes.append(int(name) - 1)
+            if name and name.isascii() and name.isdigit():
+                parsed = int(name)
+                if parsed > 0:
+                    explicit_indexes.append(parsed - 1)
+                else:
+                    all_explicit = False
             else:
                 all_explicit = False
     return (tuple(explicit_indexes) if all_explicit else (), tuple(slot_order) if has_duplicate else ())
@@ -266,10 +270,14 @@ def _compute_index_order(input_named_parameters: "tuple[str, ...]", all_occurren
         indexes: list[int] = []
         all_pos_digits = True
         for name in input_named_parameters:
-            if not name.isascii() or not name.isdigit() or name == "0":
+            if not name.isascii() or not name.isdigit():
                 all_pos_digits = False
                 break
-            indexes.append(int(name) - 1)
+            parsed = int(name)
+            if parsed <= 0:
+                all_pos_digits = False
+                break
+            indexes.append(parsed - 1)
         if all_pos_digits:
             return tuple(indexes)
     if all_occurrence_keyed and len(input_named_parameters) > 1:
