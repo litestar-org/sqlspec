@@ -12,7 +12,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast, final
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast, final, get_origin
 
 from mypy_extensions import mypyc_attr
 from typing_extensions import is_typeddict
@@ -37,9 +37,10 @@ from sqlspec.utils.text import camelize, kebabize, pascalize
 if TYPE_CHECKING:
     from typing import TypeGuard
 
+    from msgspec import Struct
     from sqlglot import exp
 
-    from sqlspec._typing import AttrsInstanceStub, BaseModelStub, DTODataStub, StructStub
+    from sqlspec._typing import AttrsInstanceStub, BaseModelStub, DTODataStub
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.parameters._types import TypedParameter
     from sqlspec.protocols import (
@@ -665,8 +666,8 @@ def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[Bas
     return field_name not in fields
 
 
-def is_msgspec_struct(obj: Any) -> "TypeGuard[StructStub]":
-    """Check if a value is a msgspec struct class or instance.
+def is_msgspec_struct(obj: Any) -> "TypeGuard[Struct]":
+    """Check if a value is a msgspec struct class, parameterized generic alias, or instance.
 
     Args:
         obj: Value to check.
@@ -689,12 +690,21 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[StructStub]":
         _MSGSPEC_STRUCT_META = struct_meta
     if isinstance(obj, type):
         return type(obj) is struct_meta or isinstance(obj, struct_meta)
-    return isinstance(obj, struct_cls)
+    if isinstance(obj, struct_cls):
+        return True
+    if getattr(obj, "__origin__", None) is None:
+        return False
+    origin = get_origin(obj)
+    return isinstance(origin, type) and (type(origin) is struct_meta or isinstance(origin, struct_meta))
 
 
-def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[StructStub]":
+def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[Struct]":
     """Check if a msgspec struct has a specific field.
 
+    Reads the C-level ``__struct_fields__`` tuple directly from the unwrapped
+    origin class so forward-referenced ``TYPE_CHECKING`` annotations never
+    trigger runtime evaluation errors.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -704,16 +714,18 @@ def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[Struct
     """
     if not is_msgspec_struct(obj):
         return False
-    from msgspec import structs
-
-    struct_type = obj if isinstance(obj, type) else type(obj)
-    fields = structs.fields(cast("Any", struct_type))
-    return any(field.name == field_name for field in fields)
+    origin = get_origin(obj)
+    struct_type = origin if isinstance(origin, type) else (obj if isinstance(obj, type) else type(obj))
+    return field_name in getattr(struct_type, "__struct_fields__", ())
 
 
-def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[StructStub]":
+def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Struct]":
     """Check if a msgspec struct does not have a specific field.
 
+    Reads the C-level ``__struct_fields__`` tuple directly from the unwrapped
+    origin class so forward-referenced ``TYPE_CHECKING`` annotations never
+    trigger runtime evaluation errors.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -723,14 +735,12 @@ def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Str
     """
     if not is_msgspec_struct(obj):
         return False
-    from msgspec import structs
-
-    struct_type = obj if isinstance(obj, type) else type(obj)
-    fields = structs.fields(cast("Any", struct_type))
-    return all(field.name != field_name for field in fields)
+    origin = get_origin(obj)
+    struct_type = origin if isinstance(origin, type) else (obj if isinstance(obj, type) else type(obj))
+    return field_name not in getattr(struct_type, "__struct_fields__", ())
 
 
-def get_msgspec_rename_config(schema_type: type) -> "str | None":
+def get_msgspec_rename_config(schema_type: Any) -> "str | None":
     """Extract msgspec rename configuration from a struct type.
 
     Analyzes field name transformations to detect the msgspec rename pattern.
@@ -1453,8 +1463,14 @@ class _MsgspecRenameCache:
         self._config_cache: dict[object, str | None] = {}
         self._pattern_cache: dict[tuple[str, str], str | None] = {}
 
-    def get_config(self, schema_type: type) -> "str | None":
-        """Extract and cache rename configuration for a msgspec struct type."""
+    def get_config(self, schema_type: Any) -> "str | None":
+        """Extract and cache rename configuration for a msgspec struct type.
+
+        Reads C-level ``__struct_fields__`` and ``__struct_encode_fields__`` from
+        the unwrapped origin class so parameterized generic aliases and
+        ``TYPE_CHECKING`` forward references resolve without invoking
+        ``msgspec.structs.fields``.
+        """
         cached = self._config_cache.get(schema_type, _CACHE_MISS)
         if cached is not _CACHE_MISS:
             return cast("str | None", cached)
@@ -1462,15 +1478,20 @@ class _MsgspecRenameCache:
         if not MSGSPEC_INSTALLED or not is_msgspec_struct(schema_type):
             return self._store_config(schema_type, None)
 
-        from msgspec import structs
-
-        fields: tuple[Any, ...] = structs.fields(cast("Any", schema_type))
-        if not fields:
+        origin = get_origin(schema_type)
+        struct_type = (
+            origin
+            if isinstance(origin, type)
+            else (schema_type if isinstance(schema_type, type) else type(schema_type))
+        )
+        field_names: tuple[str, ...] = getattr(struct_type, "__struct_fields__", ())
+        encode_names: tuple[str, ...] = getattr(struct_type, "__struct_encode_fields__", ())
+        if not field_names or not encode_names:
             return self._store_config(schema_type, None)
 
-        for field in fields:
-            if field.name != field.encode_name:
-                rename_config = self.detect_pattern(field.name, field.encode_name)
+        for field_name, encode_name in zip(field_names, encode_names, strict=False):
+            if field_name != encode_name:
+                rename_config = self.detect_pattern(field_name, encode_name)
                 return self._store_config(schema_type, rename_config)
 
         return self._store_config(schema_type, None)
