@@ -44,8 +44,8 @@ from sqlspec.core import (
     reset_pipeline_registry,
 )
 from sqlspec.core._pipeline import reset_statement_pipeline_cache
-from sqlspec.core._pool import get_processed_state_pool
-from sqlspec.core.filters import LimitOffsetFilter
+from sqlspec.core._pool import get_processed_state_pool, get_sql_pool
+from sqlspec.core.filters import BeforeAfterFilter, InCollectionFilter, LimitOffsetFilter, OrderByFilter, SearchFilter
 from sqlspec.core.hashing import hash_filters
 from sqlspec.core.metrics import StackExecutionMetrics
 from sqlspec.core.parameters import ParameterDeclaration, ParameterProcessor
@@ -60,6 +60,7 @@ from sqlspec.core.splitter import (
     split_sql_script,
 )
 from sqlspec.core.stack import StackOperation, StatementStack
+from sqlspec.core.statement import SQL_SLOTS
 from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, TableMetadata, VersionInfo
 from sqlspec.exceptions import SQLParsingError, SQLSpecError
 from sqlspec.typing import Empty
@@ -286,13 +287,15 @@ def test_processed_state_pool_resets_on_release() -> None:
     state.compiled_sql = "SELECT 1"
     state.execution_parameters = [1]
     state.operation_type = "SELECT"
-    state.parameter_casts[0] = "v"
+    state.parameter_casts = {0: "v"}
+    state.validation_errors = ["err"]
     pool.release(state)
     reused = pool.acquire()
     assert reused.compiled_sql == ""
     assert reused.execution_parameters == []
     assert reused.operation_type == "COMMAND"
     assert reused.parameter_casts == {}
+    assert reused.validation_errors == []
     assert state.is_many is False
 
 
@@ -2389,3 +2392,167 @@ def test_sql_paginate_allocates_single_copy() -> None:
     compiled_sql, _ = paginated.compile()
     assert "LIMIT 25" in compiled_sql.upper()
     assert "OFFSET 50" in compiled_sql.upper()
+
+
+def test_create_cached_direct_unpooled_preserves_sql_pool_and_initializes_all_slots() -> None:
+    """Unpooled _create_cached_direct avoids shrinking the SQL pool and initializes every slot."""
+    pool = get_sql_pool()
+    seeded = SQL("SELECT 0")
+    pool.release(seeded)
+    before_len = len(pool._pool)
+    assert before_len >= 1
+
+    config = StatementConfig(dialect="sqlite", parameter_config=DEFAULT_PARAMETER_CONFIG)
+    state = ProcessedState(compiled_sql="SELECT 1", execution_parameters=[1], operation_type="SELECT")
+    stmt = SQL._create_cached_direct("SELECT 1", config, state, pooled=False)
+
+    assert len(pool._pool) == before_len
+    assert stmt._pooled is False
+    assert stmt._is_cache_direct is True
+    assert stmt._processed_state is state
+    assert stmt.raw_sql == "SELECT 1"
+    assert stmt.statement_config is config
+    assert stmt.dialect == "sqlite"
+    assert stmt.compile() == ("SELECT 1", [1])
+    for slot in SQL_SLOTS:
+        getattr(stmt, slot)
+
+    pooled_stmt = SQL._create_cached_direct("SELECT 1", config, state, pooled=True)
+    assert len(pool._pool) == before_len - 1
+    assert pooled_stmt._pooled is True
+    assert pooled_stmt._is_cache_direct is True
+    pool.release(pooled_stmt)
+
+
+@requires_interpreted
+def test_create_cached_direct_unpooled_skips_pool_acquire() -> None:
+    """Unpooled _create_cached_direct never invokes get_sql_pool."""
+    config = StatementConfig(dialect="sqlite", parameter_config=DEFAULT_PARAMETER_CONFIG)
+    state = ProcessedState(compiled_sql="SELECT 1", execution_parameters=[], operation_type="SELECT")
+    with patch("sqlspec.core.statement.get_sql_pool", side_effect=AssertionError("pool must not be touched")):
+        stmt = SQL._create_cached_direct("SELECT 1", config, state, pooled=False)
+    assert stmt._pooled is False
+    assert stmt._is_cache_direct is True
+    assert stmt.compile() == ("SELECT 1", [])
+
+
+@requires_interpreted
+def test_sql_apply_filters_five_filter_chain_clones_once_and_isolates_state() -> None:
+    """Applying five filters clones the AST at most once and never mutates source SQL or caches."""
+    from datetime import datetime
+
+    from sqlspec.core.filters import apply_filter
+
+    reset_statement_pipeline_cache()
+    config = StatementConfig(dialect="sqlite", parameter_config=DEFAULT_PARAMETER_CONFIG)
+    filters = [
+        SearchFilter("name", "alice"),
+        InCollectionFilter("status", ["active", "pending"]),
+        BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+        OrderByFilter("created_at", "desc"),
+        LimitOffsetFilter(25, 50),
+    ]
+
+    base_sql = "SELECT id, name, status, created_at FROM users"
+    expected_stmt = SQL(base_sql, statement_config=config)
+    for filter_obj in filters:
+        expected_stmt = apply_filter(expected_stmt, filter_obj)
+    expected_compiled = expected_stmt.compile()
+
+    original_copy = exp.Expression.copy
+    copy_calls = 0
+
+    def counting_copy(self: "exp.Expression") -> "exp.Expression":
+        nonlocal copy_calls
+        copy_calls += 1
+        return original_copy(self)
+
+    reset_statement_pipeline_cache()
+    cold_stmt = SQL(base_sql, statement_config=config)
+    with patch.object(exp.Expression, "copy", counting_copy):
+        cold_filtered = cold_stmt._apply_filters(filters)
+    assert copy_calls <= 1
+    assert cold_filtered._in_place_mutation is False
+    assert cold_filtered.compile() == expected_compiled
+    assert cold_stmt.raw_sql == base_sql
+    assert cold_stmt.named_parameters == {}
+
+    copy_calls = 0
+    warm_stmt = SQL(base_sql, statement_config=config)
+    with (
+        patch.object(exp.Expression, "copy", counting_copy),
+        patch("sqlspec.core.compiler.sqlglot.parse_one", side_effect=AssertionError("expected parse cache hit")),
+    ):
+        warm_filtered = warm_stmt._apply_filters(filters)
+    assert copy_calls == 1
+    assert warm_filtered.compile() == expected_compiled
+
+    copy_calls = 0
+    compiled_stmt = SQL(base_sql, statement_config=config)
+    compiled_stmt.compile()
+    cached_state = compiled_stmt.get_processed_state()
+    assert isinstance(cached_state, ProcessedState)
+    cached_ast = cached_state.parsed_expression
+    assert cached_ast is not None
+    cached_ast_sql = cached_ast.sql()
+    with patch.object(exp.Expression, "copy", counting_copy):
+        from_compiled = compiled_stmt._apply_filters(filters)
+    assert copy_calls == 1
+    assert from_compiled.compile() == expected_compiled
+    assert cached_ast.sql() == cached_ast_sql
+
+    copy_calls = 0
+    raw_expr = exp.select("id", "name", "status", "created_at").from_("users")
+    raw_expr_sql = raw_expr.sql()
+    expr_stmt = SQL(raw_expr, statement_config=config)
+    with patch.object(exp.Expression, "copy", counting_copy):
+        from_expr = expr_stmt._apply_filters(filters)
+    assert copy_calls == 1
+    assert from_expr.compile() == expected_compiled
+    assert raw_expr.sql() == raw_expr_sql
+    assert expr_stmt.raw_sql == raw_expr_sql
+
+
+def test_sql_apply_filters_handles_empty_single_noop_and_custom_filters() -> None:
+    """_apply_filters preserves semantics for empty, single, no-op, custom, and failing filters."""
+    from sqlspec.core.filters import StatementFilter
+
+    base = SQL("SELECT id, name FROM users")
+    assert base._apply_filters([]) is base
+
+    single = base._apply_filters([LimitOffsetFilter(10, 5)])
+    assert "LIMIT" in single.raw_sql.upper()
+    assert single.named_parameters == {"limit": 10, "offset": 5}
+
+    noops = base._apply_filters([InCollectionFilter("status", None), SearchFilter("name", None)])
+    assert noops.raw_sql == base.raw_sql
+    assert noops.named_parameters == {}
+
+    class _ReplacingFilter(StatementFilter):
+        def __init__(self, target: SQL) -> None:
+            self._target = target
+
+        def append_to_statement(self, statement: SQL) -> SQL:
+            return self._target
+
+        def get_cache_key(self) -> tuple[Any, ...]:
+            return ("_ReplacingFilter", self._target.raw_sql)
+
+    replacement = SQL("SELECT id, name FROM accounts")
+    chained = base._apply_filters([_ReplacingFilter(replacement), LimitOffsetFilter(5, 0)])
+    assert "accounts" in chained.raw_sql
+    assert "LIMIT" in chained.raw_sql.upper()
+    assert "LIMIT" not in replacement.raw_sql.upper()
+
+    class _FailingFilter(StatementFilter):
+        def append_to_statement(self, statement: SQL) -> SQL:
+            msg = "filter boom"
+            raise RuntimeError(msg)
+
+        def get_cache_key(self) -> tuple[Any, ...]:
+            return ("_FailingFilter",)
+
+    with pytest.raises(RuntimeError, match="filter boom"):
+        base._apply_filters([SearchFilter("name", "alice"), _FailingFilter()])
+    assert base.raw_sql == "SELECT id, name FROM users"
+    assert base.named_parameters == {}

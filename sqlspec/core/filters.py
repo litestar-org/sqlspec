@@ -149,15 +149,21 @@ class StatementFilter:
         Returns:
             List of resolved parameter names (same length as proposed_names)
         """
-        parameters = statement.parameters
-        existing_params = (
-            set(parameters.keys()) if isinstance(parameters, dict) else set(statement.named_parameters.keys())
-        )
+        if not statement._positional_parameters and not statement._is_cache_direct:
+            named_params = statement._named_parameters
+            if not named_params and len(proposed_names) <= 1:
+                return list(proposed_names)
+            existing_params = set(named_params)
+        else:
+            parameters = statement.parameters
+            existing_params = (
+                set(parameters.keys()) if isinstance(parameters, dict) else set(statement.named_parameters.keys())
+            )
 
-        resolved_names = []
+        resolved_names: list[str] = []
         for name in proposed_names:
             if name in existing_params:
-                unique_suffix = str(uuid4()).replace("-", "")[:8]
+                unique_suffix = uuid4().hex[:8]
                 resolved_name = f"{name}_{unique_suffix}"
             else:
                 resolved_name = name

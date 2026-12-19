@@ -1586,12 +1586,13 @@ def test_compile_to_state_dynamic_sqlcommenter_and_output_transformer() -> None:
 
 
 def test_exact_lru_eviction_order_in_compiled_and_parse_caches(basic_statement_config: "StatementConfig") -> None:
+    """LRU eviction at capacity promotes accessed entries before evicting the oldest entry."""
     processor = SQLProcessor(basic_statement_config, max_cache_size=3, parse_cache_size=3)
 
     processor.compile("SELECT 1", None)
     processor.compile("SELECT 2", None)
-    processor.compile("SELECT 1", None)
     processor.compile("SELECT 3", None)
+    processor.compile("SELECT 1", None)
     processor.compile("SELECT 4", None)
 
     assert processor._make_cache_key("SELECT 1", None) in processor._cache
@@ -1602,8 +1603,8 @@ def test_exact_lru_eviction_order_in_compiled_and_parse_caches(basic_statement_c
     parse_processor = SQLProcessor(basic_statement_config, cache_enabled=False, parse_cache_size=3)
     parse_processor.compile("SELECT 1", None)
     parse_processor.compile("SELECT 2", None)
-    parse_processor.compile("SELECT 1", None)
     parse_processor.compile("SELECT 3", None)
+    parse_processor.compile("SELECT 1", None)
     parse_processor.compile("SELECT 4", None)
 
     parse_dialect = parse_processor._dialect_str
@@ -1768,3 +1769,98 @@ def test_concurrent_compile_and_compile_to_state_atomic_mru(basic_statement_conf
 
     assert processor._last_mru is not None
     assert processor._last_mru[0][0] == processor._last_mru[1].compiled_sql
+
+
+def test_sql_processor_guards_move_to_end_until_capacity(basic_statement_config: "StatementConfig") -> None:
+    """L2 cache and parse cache skip move_to_end below capacity and promote at capacity."""
+
+    class TrackingOrderedDict(OrderedDict[Any, Any]):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.move_to_end_calls = 0
+
+        def move_to_end(self, key: Any, last: bool = True) -> None:
+            self.move_to_end_calls += 1
+            super().move_to_end(key, last=last)
+
+    processor = SQLProcessor(basic_statement_config, max_cache_size=3)
+    tracked = TrackingOrderedDict()
+    processor._cache = tracked
+
+    processor.compile("SELECT 1", None)
+    processor.compile("SELECT 2", None)
+    processor.compile("SELECT 1", None)
+    assert tracked.move_to_end_calls == 0
+    assert processor.cache_stats["hits"] == 1
+
+    processor.compile_to_state("SELECT 2", None)
+    assert tracked.move_to_end_calls == 0
+    assert processor.cache_stats["hits"] == 2
+
+    processor.compile("SELECT 3", None)
+    processor.compile_to_state("SELECT 1", None)
+    assert tracked.move_to_end_calls == 1
+
+    parse_processor = SQLProcessor(basic_statement_config, cache_enabled=False, parse_cache_size=3)
+    tracked_parse = TrackingOrderedDict()
+    parse_processor._parse_cache = tracked_parse
+
+    parse_processor.compile("SELECT 1", None)
+    parse_processor.compile("SELECT 2", None)
+    parse_processor.compile("SELECT 1", None)
+    assert tracked_parse.move_to_end_calls == 0
+
+    parse_processor.compile("SELECT 3", None)
+    parse_processor.compile("SELECT 1", None)
+    assert tracked_parse.move_to_end_calls == 1
+
+
+def test_processed_state_shares_empty_defaults_and_preserves_populated_containers() -> None:
+    """ProcessedState reuses module-level empty defaults without allocating per-instance containers."""
+    state1 = ProcessedState("SELECT 1", [])
+    state2 = ProcessedState("SELECT 2", [], parameter_casts={}, validation_errors=[])
+
+    assert state1.parameter_casts is state2.parameter_casts
+    assert state1.parameter_casts is compiler_module._EMPTY_PARAMETER_CASTS
+    assert state1.validation_errors is state2.validation_errors
+    assert state1.validation_errors is compiler_module._EMPTY_VALIDATION_ERRORS
+    assert state1.parameter_profile is state2.parameter_profile
+    assert state1.operation_profile is state2.operation_profile
+
+    populated = ProcessedState("SELECT $1::int", [1], parameter_casts={1: "INT"}, validation_errors=["warn"])
+    assert populated.parameter_casts is not compiler_module._EMPTY_PARAMETER_CASTS
+    assert populated.validation_errors is not compiler_module._EMPTY_VALIDATION_ERRORS
+    assert populated.parameter_casts == {1: "INT"}
+    assert populated.validation_errors == ["warn"]
+
+
+def test_inspect_operation_profile_collect_casts_toggle_and_store_parse_cache(
+    postgres_statement_config: "StatementConfig",
+) -> None:
+    """_inspect_operation_profile skips cast containers when collect_casts=False and _store_parse_cache stays intact."""
+    expr = sqlglot.parse_one("SELECT $1::int FROM users WHERE id = $2", dialect="postgres")
+    profile_no_casts, no_casts = compiler_module._inspect_operation_profile(
+        expr, "SELECT", "postgres", collect_casts=False
+    )
+    assert profile_no_casts.returns_rows is True
+    assert profile_no_casts.is_read_only is True
+    assert no_casts is compiler_module._EMPTY_PARAMETER_CASTS
+
+    profile_with_casts, casts = compiler_module._inspect_operation_profile(
+        expr, "SELECT", "postgres", collect_casts=True
+    )
+    assert profile_with_casts is profile_no_casts
+    assert casts == {1: "INT"}
+
+    processor = SQLProcessor(postgres_statement_config)
+    key = SQLProcessor._make_parse_cache_key("SELECT id FROM users", "postgres")
+    parsed_expr = sqlglot.parse_one("SELECT id FROM users", dialect="postgres")
+    stored = processor._store_parse_cache(key, parsed_expr, "SELECT", profile_no_casts)
+    assert stored is not None
+    assert stored is not parsed_expr
+
+    cloned = processor.get_parsed_expression("SELECT id FROM users", "postgres")
+    assert cloned is not None
+    assert cloned is not stored
+    cloned.set("limit", exp.Limit(expression=exp.Literal.number(1)))
+    assert stored.args.get("limit") is None

@@ -159,6 +159,11 @@ def sanitize_parameter_name(name: str) -> str:
 def parse_column_for_condition(column: str | exp.Column | exp.Expr) -> exp.Expr:
     """Parse column specification for use in conditions.
 
+    Fast-paths simple ASCII column identifiers (``col`` and ``table.col``)
+    directly to ``exp.Column`` without regex validation or ``exp.column``
+    parsing overhead, falling back to full validation and ``exp.column`` for
+    deeper qualifiers, non-identifier names, or invalid-token rejection.
+
     Handles various input formats:
         - "column_name" -> exp.Column
         - "table.column" -> exp.Column with table
@@ -175,10 +180,25 @@ def parse_column_for_condition(column: str | exp.Column | exp.Expr) -> exp.Expr:
         SQLSpecError: If a column name is empty, contains a NUL character, has an
             empty qualifier segment, or has more than four dotted parts.
     """
-    if isinstance(column, exp.Expr):
+    if type(column) is str:
+        if column.isascii():
+            if column.isidentifier():
+                return exp.Column(this=exp.Identifier(this=column, quoted=False))
+            dot_idx = column.find(".")
+            if dot_idx > 0:
+                table_part = column[:dot_idx]
+                col_part = column[dot_idx + 1 :]
+                if table_part.isidentifier() and col_part.isidentifier():
+                    return exp.Column(
+                        this=exp.Identifier(this=col_part, quoted=False),
+                        table=exp.Identifier(this=table_part, quoted=False),
+                    )
+        col_name = column
+    elif isinstance(column, exp.Expr):
         return column
+    else:
+        col_name = str(column)
 
-    col_name = column if isinstance(column, str) else str(column)
     if not col_name.strip() or "\x00" in col_name:
         msg = "Column name must be nonempty and must not contain NUL characters"
         raise SQLSpecError(msg)

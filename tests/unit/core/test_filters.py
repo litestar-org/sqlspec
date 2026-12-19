@@ -1778,3 +1778,34 @@ def test_filters_allocate_single_sql_copy(filter_obj: StatementFilter) -> None:
         result = filter_obj.append_to_statement(base)
     assert result is not base
     assert copy_spy.call_count == 1
+
+
+def test_filter_conflict_resolution_uses_hex_suffix_and_batched_chain_matches_sequential() -> None:
+    """Conflict suffixes use 8-char hex tokens and batched _apply_filters matches sequential apply_filter."""
+    import re
+
+    base = SQL("SELECT id, name, status, created_at FROM users WHERE name = :name_search", {"name_search": "existing"})
+    filters = [
+        SearchFilter("name", "alice"),
+        InCollectionFilter("status", ["active", "pending"]),
+        BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+        OrderByFilter("created_at", "desc"),
+        LimitOffsetFilter(25, 50),
+    ]
+
+    batched = base._apply_filters(filters)
+    conflict_keys = [key for key in batched.named_parameters if key.startswith("name_search_") and key != "name_search"]
+    assert len(conflict_keys) == 1
+    suffix = conflict_keys[0].removeprefix("name_search_")
+    assert re.fullmatch(r"[0-9a-f]{8}", suffix) is not None
+    assert batched.named_parameters["name_search"] == "existing"
+    assert batched.named_parameters[conflict_keys[0]] == "%alice%"
+
+    plain_base = SQL("SELECT id, name, status, created_at FROM users")
+    sequential = plain_base
+    for filter_obj in filters:
+        sequential = apply_filter(sequential, filter_obj)
+    plain_batched = plain_base._apply_filters(filters)
+    assert plain_batched.compile() == sequential.compile()
+    assert plain_batched.raw_sql == sequential.raw_sql
+    assert plain_batched.named_parameters == sequential.named_parameters
