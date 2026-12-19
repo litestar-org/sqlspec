@@ -1,7 +1,6 @@
 """Compiled schema converter registry, value coercion, and unified tuple hydration."""
 
 import datetime as dt
-import threading
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -37,6 +36,11 @@ from sqlspec.utils.type_guards import is_attrs_schema, is_dataclass, is_pydantic
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary._types import ForeignKeyMetadata
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "SCHEMA_CONVERTER_REGISTRY",
@@ -84,7 +88,7 @@ class SchemaConverterRegistry:
     __slots__ = ("_cache", "_foreign_key_metadata_type", "_lock")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._cache: dict[Any, Callable[[Any, Any], Any] | None] = {}
         self._foreign_key_metadata_type: type[ForeignKeyMetadata] | None = None
 
@@ -168,7 +172,7 @@ class TupleHydrator:
 
     def __init__(self, registry: SchemaConverterRegistry) -> None:
         self._registry = registry
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._kind_cache: dict[Any, _HydratorDispatch | None] = {}
 
     def reset_cache(self) -> None:

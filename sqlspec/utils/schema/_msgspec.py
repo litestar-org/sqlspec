@@ -3,7 +3,6 @@
 import datetime as dt
 import inspect
 import sys
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from decimal import Decimal
@@ -28,6 +27,11 @@ from sqlspec.utils.schema._coercers import (
 from sqlspec.utils.schema._numpy import _convert_numpy_to_list, _is_list_type_target
 from sqlspec.utils.type_guards import is_msgspec_struct
 from sqlspec.utils.uuids import uuid_from_bytes, uuid_from_string
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "MSGSPEC_CODEC",
@@ -383,7 +387,7 @@ class MsgspecCodec:
     __slots__ = ("_decoder_cache", "_field_cache", "_lock", "_mapped_plan_cache")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._field_cache: dict[Any, _MsgspecPlan] = {}
         self._mapped_plan_cache: dict[tuple[Any, tuple[str, ...]], _MsgspecMappedPlan | None] = {}
         self._decoder_cache: dict[Any, Any] = {}

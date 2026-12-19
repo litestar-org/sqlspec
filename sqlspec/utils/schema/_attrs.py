@@ -1,7 +1,6 @@
 """Compiled attrs and cattrs conversion, plan caching, and tuple hydration codec."""
 
 import inspect
-import threading
 from collections.abc import Callable, Mapping, Sized
 from types import GenericAlias, UnionType
 from typing import Annotated, Any, Final, Union, cast, final, get_args, get_origin
@@ -14,6 +13,11 @@ from sqlspec.utils.module_loader import import_optional, import_optional_attr
 from sqlspec.utils.schema._coercers import is_sequence_input, partial_evict_dict
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
 from sqlspec.utils.type_guards import is_attrs_instance, is_dict
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("ATTRS_CODEC", "AttrsCodec")
 
@@ -49,7 +53,7 @@ class AttrsCodec:
     )
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._plan_cache: dict[type[Any], _AttrsPlan] = {}
         self._mapped_plan_cache_allow_extra: dict[tuple[type[Any], tuple[str, ...]], _AttrsMappedPlan | None] = {}
         self._mapped_plan_cache_strict: dict[tuple[type[Any], tuple[str, ...]], _AttrsMappedPlan | None] = {}

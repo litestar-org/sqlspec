@@ -9,7 +9,6 @@ import math
 import os
 import re
 import secrets
-import time
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any, final
@@ -18,6 +17,11 @@ from uuid import UUID
 from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
+
+try:
+    from librt import time
+except ImportError:
+    import time  # type: ignore[no-redef]
 
 try:
     from librt.base64 import b64encode as _b64encode

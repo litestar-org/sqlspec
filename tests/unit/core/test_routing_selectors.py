@@ -225,3 +225,62 @@ def test_selectors_and_breaker_concurrent_thread_stress(strategy: SelectionStrat
     assert len(clean_orders) == 600
     if strategy == "round_robin":
         assert Counter(order[0] for order in clean_orders) == {0: 300, 1: 200, 2: 100}
+
+
+def test_random_selector_deterministic_seed_and_large_seed() -> None:
+    """Equal seeds produce identical orders and seeds outside int64 bounds are accepted."""
+    specs = [ReplicaSpec("a", weight=5), ReplicaSpec("b", weight=2), ReplicaSpec("c", weight=1)]
+    first = RandomSelector(specs, seed=12345)
+    second = RandomSelector(specs, seed=12345)
+    assert [first.select_order() for _ in range(30)] == [second.select_order() for _ in range(30)]
+
+    large_seed = (1 << 80) + 7
+    large_first = RandomSelector(specs, seed=large_seed)
+    large_second = RandomSelector(specs, seed=large_seed)
+    orders = [large_first.select_order() for _ in range(20)]
+    assert orders == [large_second.select_order() for _ in range(20)]
+    assert all(sorted(order) == [0, 1, 2] for order in orders)
+
+
+def test_routing_lock_works_with_threading_condition() -> None:
+    """Routing _Lock instances interoperate with threading.Condition wait/notify."""
+    condition = threading.Condition(routing_module._Lock())
+    ready = False
+
+    def notifier() -> None:
+        nonlocal ready
+        with condition:
+            ready = True
+            condition.notify()
+
+    worker = threading.Thread(target=notifier)
+    with condition:
+        worker.start()
+        assert condition.wait_for(lambda: ready, timeout=5.0) is True
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+
+
+def test_routing_pure_python_fallback_without_librt() -> None:
+    """Routing locks and RandomSelector fall back cleanly to stdlib when librt is absent."""
+    import subprocess
+    import sys
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    if (routing_module.__file__ or "").endswith(tuple(EXTENSION_SUFFIXES)):
+        pytest.skip("Fallback import path only applies to interpreted modules")
+
+    script = (
+        "import random, sys, threading; "
+        "sys.modules['librt'] = None; "
+        "sys.modules['librt.threading'] = None; "
+        "sys.modules['librt.random'] = None; "
+        "import sqlspec.core.routing as routing_mod; "
+        "assert routing_mod._Lock is threading.Lock; "
+        "assert routing_mod._Random is random.Random; "
+        "specs = [routing_mod.ReplicaSpec('a', weight=3), routing_mod.ReplicaSpec('b')]; "
+        "sel_a = routing_mod.RandomSelector(specs, seed=99); "
+        "sel_b = routing_mod.RandomSelector(specs, seed=99); "
+        "assert [sel_a.select_order() for _ in range(20)] == [sel_b.select_order() for _ in range(20)]"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)

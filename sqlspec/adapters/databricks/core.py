@@ -671,7 +671,11 @@ def is_local_path_allowed(local_path: Path, allowed_paths: str | Path | Sequence
     entries: Sequence[str | Path]
     if isinstance(allowed_paths, (str, Path)):
         entries = (allowed_paths,)
-    elif isinstance(allowed_paths, Sequence) and not isinstance(allowed_paths, (bytes, bytearray)):
+    elif (
+        type(allowed_paths) is list
+        or type(allowed_paths) is tuple
+        or (isinstance(allowed_paths, Sequence) and not isinstance(allowed_paths, (bytes, bytearray)))
+    ):
         entries = allowed_paths
     else:
         return False
@@ -897,7 +901,12 @@ def collect_rows(
     raw_names = tuple(descriptor_column_name(column) for column in description) if description else ()
     tuple_rows: list[tuple[Any, ...]] = []
     for row in rows:
-        if type(row) is dict or isinstance(row, Mapping):
+        row_type = type(row)
+        if row_type is tuple:
+            tuple_rows.append(row)
+        elif row_type is list:
+            tuple_rows.append(tuple(row))
+        elif row_type is dict or isinstance(row, Mapping):
             tuple_rows.append(_extract_mapping_tuple(row, raw_names, names))
         elif isinstance(row, (tuple, list)) or (
             isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray))
@@ -962,11 +971,15 @@ def normalize_execute_parameters(parameters: Any) -> Any:
     Returns:
         ``None`` for empty containers, otherwise ``parameters`` unchanged.
     """
-    if parameters is None or (isinstance(parameters, (list, tuple, dict)) and not parameters):
+    if parameters is None:
         return None
-    if (type(parameters) is dict or isinstance(parameters, Mapping)) and not parameters:
-        return None
-    if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)) and not parameters:
+    param_type = type(parameters)
+    if param_type is list or param_type is tuple or param_type is dict:
+        return parameters or None
+    if not parameters and (
+        isinstance(parameters, Mapping)
+        or (isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)))
+    ):
         return None
     return parameters
 
@@ -1220,7 +1233,11 @@ def _normalize_staging_allowed_local_path(params: dict[str, Any]) -> None:
         return
     if isinstance(raw_value, str):
         return
-    if isinstance(raw_value, Sequence) and not isinstance(raw_value, (bytes, bytearray)):
+    if (
+        type(raw_value) is list
+        or type(raw_value) is tuple
+        or (isinstance(raw_value, Sequence) and not isinstance(raw_value, (bytes, bytearray)))
+    ):
         normalized_paths: list[str] = []
         for entry in raw_value:
             if not isinstance(entry, (str, Path)):

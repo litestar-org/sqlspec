@@ -22,6 +22,13 @@ from sqlspec.utils.uuids import uuid4
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+try:
+    from librt.threading import Lock as _Lock
+    from librt.time import time as _now
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+    from time import time as _now
+
 __all__ = ("SqliteConnectionPool",)
 
 logger = get_logger(POOL_LOGGER_NAME)
@@ -133,7 +140,7 @@ class SqliteConnectionPool:
         self._checked_out_count = 0
         self._connection_depths: dict[SqliteConnection, int] = {}
         self._generation = 0
-        self._registry_lock = threading.Lock()
+        self._registry_lock = _Lock()
         self._enable_optimizations = enable_optimizations
         self._enable_foreign_keys = enable_foreign_keys
         self._recycle_seconds = recycle_seconds
@@ -576,7 +583,7 @@ class SqliteConnectionPool:
             holder.generation = self._generation
 
         conn = getattr(holder, "connection", None)
-        now = time.time()
+        now = _now()
         if conn is None:
             return self._bind_holder_connection(holder, task, now)
 

@@ -32,26 +32,20 @@ from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import has_field_name, has_filter_attributes
 
 if TYPE_CHECKING:
-    from _thread import LockType as _StdLockType
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Iterator, Mapping
 
     import sqlglot.expressions as exp
-    from librt.threading import Lock as _LibrtLock
 
     from sqlspec.core.compiler import OperationProfile, OperationType
     from sqlspec.core.parameters._types import ParameterProfile
     from sqlspec.core.statement import SQL, ProcessedState, StatementConfig
 
 try:
-    from librt.threading import Lock as _NativeLock
+    from librt.threading import Lock as _Lock
     from librt.time import time as _now
-
-    _Lock: "Callable[[], _LibrtLock | _StdLockType]" = _NativeLock
 except ImportError:
-    from threading import Lock as _FallbackLock
+    from threading import Lock as _Lock  # type: ignore[assignment]
     from time import time as _now
-
-    _Lock = _FallbackLock
 
 
 __all__ = (
@@ -1358,7 +1352,6 @@ class StatementCacheHolder:
     _statement_cache: "Final[OrderedDict[str, SQL]]"
     _row_count_hints: "Final[OrderedDict[str, int]]"
     _bulk_insert_sql: "Final[OrderedDict[str, tuple[str, str]]]"
-    _lock: "Final[_LibrtLock | _StdLockType]"
 
     __slots__ = (
         "__weakref__",
@@ -1387,7 +1380,7 @@ class StatementCacheHolder:
         self._statement_cache = OrderedDict()
         self._row_count_hints = OrderedDict()
         self._bulk_insert_sql = OrderedDict()
-        self._lock = _Lock()
+        self._lock: Final = _Lock()
         self.passthrough_types = StatementCacheHolder._seed_passthrough_types(
             statement_config.parameter_config.type_coercion_map
         )

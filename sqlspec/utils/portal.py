@@ -19,6 +19,11 @@ from sqlspec.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("Portal", "PortalManager", "PortalProvider", "get_global_portal")
 
 logger = get_logger("sqlspec.utils.portal")
@@ -355,7 +360,7 @@ class PortalManager:
     """
 
     _instance: "ClassVar[PortalManager | None]" = None
-    _singleton_lock: "ClassVar[threading.Lock]" = threading.Lock()
+    _singleton_lock: ClassVar = _Lock()
     _initialized: bool = False
 
     def __new__(cls) -> Self:
@@ -373,7 +378,7 @@ class PortalManager:
 
         self._provider: PortalProvider | None = None
         self._portal: Portal | None = None
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._pid: int | None = None
         self._atexit_registered: bool = False
         self._initialized = True

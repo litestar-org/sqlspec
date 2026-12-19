@@ -6,7 +6,6 @@ understand type narrowing, replacing defensive hasattr() and duck typing pattern
 
 import inspect
 import sys
-import threading
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import Field
@@ -84,6 +83,11 @@ if TYPE_CHECKING:
         SupportsJsonTypeProtocol,
     )
     from sqlspec.typing import DataclassProtocol, SupportedSchemaModel
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "_reset_msgspec_rename_caches",
@@ -1457,7 +1461,7 @@ class _MsgspecRenameCache:
 
     def __init__(self, max_size: int = _MSGSPEC_RENAME_CACHE_MAX_SIZE) -> None:
         self._max_size = max_size
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._config_cache: dict[object, str | None] = {}
         self._pattern_cache: dict[tuple[str, str], str | None] = {}
 

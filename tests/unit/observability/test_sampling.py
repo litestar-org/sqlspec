@@ -303,3 +303,29 @@ def test_deterministic_sampling_mixes_per_process_salt() -> None:
     assert payload_one["salt"] != payload_two["salt"]
     assert payload_one["buckets"] != payload_two["buckets"]
     assert in_process_bucket >= 0
+
+
+def test_sampling_pure_python_fallback_without_librt() -> None:
+    """SamplingConfig falls back cleanly to stdlib random.random when librt is absent."""
+    import subprocess
+    import sys
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    import pytest
+
+    from sqlspec.observability import _sampling
+
+    if (_sampling.__file__ or "").endswith(tuple(EXTENSION_SUFFIXES)):
+        pytest.skip("Fallback import path only applies to interpreted modules")
+
+    script = (
+        "import random, sys; "
+        "sys.modules['librt'] = None; "
+        "sys.modules['librt.random'] = None; "
+        "from sqlspec.observability import _sampling; "
+        "assert _sampling._random_float is random.random; "
+        "cfg = _sampling.SamplingConfig(sample_rate=0.5, deterministic=False); "
+        "results = {cfg.should_sample() for _ in range(100)}; "
+        "assert len(results) == 2"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)

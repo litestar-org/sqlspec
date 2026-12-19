@@ -1,6 +1,5 @@
 """Parameter processing pipeline orchestrator."""
 
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -35,6 +34,11 @@ from sqlspec.core.parameters._types import (
 from sqlspec.core.parameters._validator import ParameterValidator, unescape_qmark_operator
 from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.dispatch import _NO_MATCH, TypeDispatcher
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "ParameterProcessor",
@@ -199,7 +203,7 @@ class ParameterProcessor:
     ) -> None:
         self._cache: dict[Any, ParameterProcessingResult] = {}
         self._last_entry: _MruEntry | None = None
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         if cache_max_size is None:
             cache_max_size = self.DEFAULT_CACHE_SIZE
         self._cache_max_size = max(cache_max_size, 0)
@@ -999,19 +1003,21 @@ class ParameterProcessor:
             rows = cast("Sequence[Any]", parameters)
             mapped_rows: list[Any] = []
             for row in rows:
-                if isinstance(row, Mapping):
+                if type(row) is dict or (type(row) is not list and type(row) is not tuple and isinstance(row, Mapping)):
                     mapped_rows.append(self._align_cached_mapping(row, cached_param_info, explicit_names))
                     continue
-                if isinstance(row, (list, tuple)) and not isinstance(row, (str, bytes, bytearray)):
+                if type(row) is list or type(row) is tuple or (isinstance(row, (list, tuple))):
                     mapped_rows.append(self._sequence_row_to_named(row, cached_param_info, cached_names))
                     continue
                 mapped_rows.append(row)
             return mapped_rows
 
-        if isinstance(parameters, Mapping):
+        if type(parameters) is dict or (
+            type(parameters) is not list and type(parameters) is not tuple and isinstance(parameters, Mapping)
+        ):
             return self._align_cached_mapping(parameters, cached_param_info, explicit_names)
 
-        if isinstance(parameters, (list, tuple)) and not isinstance(parameters, (str, bytes, bytearray)):
+        if type(parameters) is list or type(parameters) is tuple or isinstance(parameters, (list, tuple)):
             return self._sequence_row_to_named(cast("Sequence[Any]", parameters), cached_param_info, cached_names)
 
         return parameters
@@ -1102,7 +1108,7 @@ class ParameterProcessor:
                 ordinal_by_name = self._profile_ordinal_by_name(cached_param_info)
             return self._named_row_to_positional(single_dict, named_order, strict, ordinal_by_name)
 
-        if isinstance(parameters, Mapping):
+        if param_type is not list and param_type is not tuple and isinstance(parameters, Mapping):
             if ordinal_by_name is None and cached_param_info:
                 ordinal_by_name = self._profile_ordinal_by_name(cached_param_info)
             return self._named_row_to_positional(parameters, named_order, strict, ordinal_by_name)
@@ -1151,7 +1157,7 @@ class ParameterProcessor:
             return True
 
         if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
-            return any(isinstance(item, Mapping) for item in payload)
+            return any(type(item) is dict or isinstance(item, Mapping) for item in payload)
 
         return False
 
@@ -2066,12 +2072,24 @@ class ParameterProcessor:
 
     @staticmethod
     def _is_sequence_payload(parameters: "ParameterPayload", is_many: bool) -> bool:
-        if not parameters or isinstance(parameters, (str, bytes, bytearray, Mapping)):
+        if not parameters:
             return False
-        if not isinstance(parameters, Sequence):
+        param_type = type(parameters)
+        if param_type is dict or param_type is str or param_type is bytes or param_type is bytearray:
+            return False
+        if (
+            param_type is not list
+            and param_type is not tuple
+            and (isinstance(parameters, (str, bytes, bytearray, Mapping)) or not isinstance(parameters, Sequence))
+        ):
             return False
         if is_many:
-            first = parameters[0]
+            first = cast("Sequence[Any]", parameters)[0]
+            first_type = type(first)
+            if first_type is list or first_type is tuple:
+                return True
+            if first_type is dict or first_type is str or first_type is bytes or first_type is bytearray:
+                return False
             return isinstance(first, Sequence) and not isinstance(first, (str, bytes, bytearray))
         return True
 
@@ -2091,7 +2109,10 @@ class ParameterProcessor:
             if all_named is not None:
                 return all_named
             return all(param.style in _NAMED_STYLES for param in param_info)
-        if not is_many and isinstance(parameters, Mapping):
+        if not is_many and (
+            type(parameters) is dict
+            or (type(parameters) is not list and type(parameters) is not tuple and isinstance(parameters, Mapping))
+        ):
             if all_non_named is not None:
                 return all_non_named
             return all(param.style not in _NAMED_STYLES for param in param_info)
@@ -2151,12 +2172,14 @@ class ParameterProcessor:
                 if type(row) is tuple or type(row) is list
                 else (
                     ParameterProcessor._mapping_row_to_positional(row, cached_param_info)
-                    if isinstance(row, Mapping)
+                    if (type(row) is dict or isinstance(row, Mapping))
                     else row
                 )
                 for row in parameters
             ]
-        if isinstance(parameters, Mapping):
+        if type(parameters) is dict or (
+            type(parameters) is not list and type(parameters) is not tuple and isinstance(parameters, Mapping)
+        ):
             return ParameterProcessor._mapping_row_to_positional(parameters, cached_param_info)
         return parameters
 
@@ -2372,7 +2395,7 @@ def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:
         col_types: list[type] = [type(first[k]) for k in keys]
         if none_type in col_types and len(parameters) > 1:
             for row in parameters[1:]:
-                if isinstance(row, Mapping):
+                if type(row) is dict or isinstance(row, Mapping):
                     for idx, key in enumerate(keys):
                         if col_types[idx] is none_type:
                             val = row.get(key)
@@ -2391,7 +2414,11 @@ def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:
         if none_type in col_types and len(parameters) > 1:
             num_cols = len(col_types)
             for row in parameters[1:]:
-                if isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
+                if (
+                    type(row) is list
+                    or type(row) is tuple
+                    or (isinstance(row, Sequence) and not isinstance(row, (str, bytes)))
+                ):
                     limit = min(num_cols, len(row))
                     for idx in range(limit):
                         if col_types[idx] is none_type and row[idx] is not None:

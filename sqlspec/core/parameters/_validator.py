@@ -1,7 +1,6 @@
 """Parameter extraction utilities."""
 
 import re
-import threading
 from bisect import bisect_left
 from importlib.machinery import EXTENSION_SUFFIXES
 from typing import TYPE_CHECKING, Final, final
@@ -9,6 +8,11 @@ from typing import TYPE_CHECKING, Final, final
 from mypy_extensions import i64, mypyc_attr
 
 from sqlspec.core.parameters._types import ParameterInfo, ParameterStyle
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     ANSI_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile("")
@@ -342,7 +346,7 @@ class ParameterValidator:
         self._cache_hits = 0
         self._cache_misses = 0
         self._last_entry: tuple[str, str | None, list[ParameterInfo]] | None = None
-        self._lock = threading.Lock()
+        self._lock = _Lock()
 
     def __reduce__(self) -> "tuple[type[ParameterValidator], tuple[int]]":
         """Reconstruct a fresh validator with an unlocked cache when pickled or copied."""

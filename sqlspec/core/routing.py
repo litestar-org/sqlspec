@@ -2,29 +2,24 @@
 
 # ruff: noqa: S311
 
-import random
 import time
 from collections.abc import Callable, Sequence
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, final
+from typing import Any, Final, Literal, Protocol, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError
 
-if TYPE_CHECKING:
-    from _thread import LockType as _StdLockType
-
-    from librt.threading import Lock as _LibrtLock
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 try:
-    from librt.threading import Lock as _NativeLock
-
-    _Lock: "Callable[[], _LibrtLock | _StdLockType]" = _NativeLock
+    from librt.random import Random as _Random
 except ImportError:
-    from threading import Lock as _FallbackLock
-
-    _Lock = _FallbackLock
+    from random import Random as _Random  # type: ignore[assignment]
 
 __all__ = (
     "RandomSelector",
@@ -37,6 +32,10 @@ __all__ = (
 )
 
 SelectionStrategy: TypeAlias = Literal["round_robin", "random"]
+
+_I64_MIN: Final[int] = -(1 << 63)
+_I64_MAX: Final[int] = (1 << 63) - 1
+_U64_MASK: Final[int] = (1 << 64) - 1
 
 
 @final
@@ -226,7 +225,11 @@ class RandomSelector:
             raise ImproperConfigurationError(msg)
         self._specs = tuple(specs)
         self._weights = [spec.weight for spec in specs]
-        self._rng = random.Random(seed)
+        if seed is None:
+            self._rng = _Random()
+        else:
+            normalized_seed = ((seed - _I64_MIN) & _U64_MASK) + _I64_MIN if seed < _I64_MIN or seed > _I64_MAX else seed
+            self._rng = _Random(normalized_seed)
         self._lock = _Lock()
 
     @property
@@ -239,15 +242,24 @@ class RandomSelector:
     ) -> list[int]:
         """Order each healthy, staleness-eligible index exactly once."""
         candidates = _eligible(self._specs, breaker, max_staleness_seconds)
+        if not candidates:
+            return []
         candidate_weights = [self._weights[index] for index in candidates]
+        total_weight = sum(candidate_weights)
         result: list[int] = []
         with self._lock:
-            while candidates:
-                index = self._rng.choices(candidates, weights=candidate_weights, k=1)[0]
-                result.append(index)
-                pos = candidates.index(index)
-                candidates.pop(pos)
-                candidate_weights.pop(pos)
+            while len(candidates) > 1:
+                target = self._rng.random() * total_weight
+                cumulative = 0
+                chosen_pos = len(candidates) - 1
+                for pos, weight in enumerate(candidate_weights):
+                    cumulative += weight
+                    if target < cumulative:
+                        chosen_pos = pos
+                        break
+                result.append(candidates.pop(chosen_pos))
+                total_weight -= candidate_weights.pop(chosen_pos)
+            result.append(candidates[0])
         return result
 
 

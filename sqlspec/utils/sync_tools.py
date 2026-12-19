@@ -13,7 +13,6 @@ import functools
 import inspect
 import os
 import sys
-import threading
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, cast, final, overload
 
@@ -27,6 +26,11 @@ from sqlspec.utils.portal import get_global_portal
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
     from types import TracebackType
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if module_available("uvloop"):
     import uvloop  # pyright: ignore[reportMissingImports]
@@ -319,7 +323,7 @@ class _AsyncExecutorManager:
     )
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._default_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._default_pid: int | None = None
         self._managed_executor: concurrent.futures.ThreadPoolExecutor | None = None

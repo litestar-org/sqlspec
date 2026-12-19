@@ -1,7 +1,6 @@
 """Litestar channels backend backed by SQLSpec's EventChannel."""
 
 import asyncio
-import base64
 import hashlib
 import inspect
 import re
@@ -17,6 +16,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Sequence
 
     from sqlspec.extensions.events import AsyncEventChannel
+
+try:
+    from librt.base64 import b64decode as _b64decode
+    from librt.base64 import b64encode as _b64encode
+except ImportError:
+    from base64 import b64decode as _b64decode
+    from base64 import b64encode as _b64encode
 
 __all__ = ("SQLSpecChannelsBackend",)
 
@@ -276,7 +282,8 @@ class SQLSpecChannelsBackend(ChannelsBackend):
     @staticmethod
     def _wrap_payload(data: bytes) -> "dict[str, Any]":
         """Return the event payload that carries ``data`` as base64 text."""
-        return {"data_b64": base64.b64encode(data).decode("ascii")}
+        raw = data if type(data) is bytes else bytes(data)
+        return {"data_b64": _b64encode(raw).decode("ascii")}
 
     @staticmethod
     def _decode_payload(payload: Any) -> bytes | None:
@@ -286,7 +293,7 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         if not isinstance(encoded, str) or not encoded:
             return None
         try:
-            return base64.b64decode(encoded.encode("ascii"))
+            return _b64decode(encoded.encode("ascii"))
         except (ValueError, UnicodeEncodeError):
             return None
 

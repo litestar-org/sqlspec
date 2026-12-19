@@ -15,7 +15,6 @@ MySQL, SQLite, DuckDB, BigQuery, Snowflake, and Databricks.
 
 import logging
 import re
-import threading
 from abc import abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable
@@ -29,6 +28,11 @@ from mypy_extensions import i64, mypyc_attr
 from sqlspec.core.cache import CacheKey, LRUCache
 from sqlspec.exceptions import SQLParsingError
 from sqlspec.utils.logging import get_logger
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "MAX_CACHEABLE_SCRIPT_BYTES",
@@ -1234,9 +1238,9 @@ _DIALECT_CLASS_MAP: Final[dict[str, type[DialectConfig]]] = {
 
 _pattern_cache: LRUCache | None = None
 _result_cache: LRUCache | None = None
-_cache_lock = threading.Lock()
-_splitter_cache_lock = threading.Lock()
-_unknown_dialect_warning_lock = threading.Lock()
+_cache_lock: Final = _Lock()
+_splitter_cache_lock: Final = _Lock()
+_unknown_dialect_warning_lock: Final = _Lock()
 _MAX_WARNED_UNKNOWN_DIALECTS: Final[int] = 256
 _warned_unknown_dialects: OrderedDict[str, None] = OrderedDict()
 _splitter_cache: dict[tuple[str, bool], "StatementSplitter"] = {}

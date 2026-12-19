@@ -2,7 +2,6 @@
 
 import asyncio
 import math
-import threading
 import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -29,6 +28,11 @@ if TYPE_CHECKING:
     from sqlspec.config import DatabaseConfigProtocol
     from sqlspec.driver._async import AsyncDriverAdapterBase
     from sqlspec.driver._sync import SyncDriverAdapterBase
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("AsyncTableEventQueue", "SyncTableEventQueue", "build_queue_backend")
 
@@ -102,7 +106,7 @@ class _BaseTableEventQueue:
         self._statement_config = config.statement_config
         self._runtime = config.get_observability_runtime()
         self._dialect = str(self._statement_config.dialect or "").lower() if self._statement_config else ""
-        self._lease_lock = threading.Lock()
+        self._lease_lock = _Lock()
         self._leases: dict[str, tuple[str, datetime]] = {}
         self._table_name = normalize_queue_table_name(queue_table or _DEFAULT_TABLE)
         self._lease_seconds = 30 if lease_seconds is None else lease_seconds

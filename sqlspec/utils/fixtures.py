@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     from sqlspec.driver._sync import SyncDriverAdapterBase
     from sqlspec.typing import SupportedSchemaModel
 
+try:
+    from librt.base64 import b64encode as _b64encode
+except ImportError:
+    from base64 import b64encode as _b64encode
+
 __all__ = (
     "export_table_fixtures_async",
     "export_table_fixtures_sync",
@@ -2637,7 +2642,8 @@ async def _resync_table_sequences_async(
 def _exportable_value(value: Any) -> Any:
     """Return a JSON-ready value, encoding bytes as base64 text and vectors as lists."""
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return base64.b64encode(value).decode("ascii")
+        raw = value if type(value) is bytes else bytes(value)
+        return _b64encode(raw).decode("ascii")
     if isinstance(value, array.array):
         return [float(x) for x in value]
     if hasattr(value, "tolist"):

@@ -2,7 +2,6 @@
 
 import datetime as dt
 import sys
-import threading
 from collections.abc import Mapping
 from decimal import Decimal
 from enum import Enum
@@ -18,6 +17,11 @@ from sqlspec import typing as sqlspec_typing
 from sqlspec.utils.schema._coercers import _ensure_json_parsed, is_sequence_input, partial_evict_dict
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
 from sqlspec.utils.serializers._json import from_json
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("PYDANTIC_CODEC", "PydanticCodec")
 
@@ -78,7 +82,7 @@ class PydanticCodec:
     __slots__ = ("_lock", "_mapped_plan_cache", "_plan_cache_fail_fast", "_plan_cache_standard")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._plan_cache_fail_fast: dict[type[Any], _PydanticPlan] = {}
         self._plan_cache_standard: dict[type[Any], _PydanticPlan] = {}
         self._mapped_plan_cache: dict[tuple[type[Any], tuple[str, ...]], _PydanticMappedPlan | None] = {}

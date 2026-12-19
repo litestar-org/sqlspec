@@ -30,6 +30,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from pathlib import Path
 
+try:
+    from librt.threading import Lock as _Lock
+    from librt.time import time as _now
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+    from time import time as _now
+
 __all__ = ("DuckDBConnectionPool",)
 
 
@@ -54,7 +61,7 @@ _TASK_STORAGE_STATE_KEYS: Final[tuple[str, ...]] = (
     "profile_path",
     "_cached_storage_settings",
 )
-_SECRET_LOCK: Final = threading.Lock()
+_SECRET_LOCK: Final = _Lock()
 _SECRET_VISIBLE_SETTINGS: Final[frozenset[str]] = frozenset({
     "endpoint",
     "http_proxy",
@@ -523,21 +530,21 @@ class DuckDBConnectionPool:
             thread_state.pop("last_used", None)
             thread_state["generation"] = self._generation
         if "connection" not in thread_state:
-            now = time.time()
+            now = _now()
             thread_state["connection"] = self._create_connection()
             thread_state["created_at"] = now
             thread_state["last_used"] = now
             return cast("DuckDBConnection", thread_state["connection"])
 
-        if self._recycle > 0 and time.time() - float(thread_state["created_at"]) > self._recycle:
+        if self._recycle > 0 and _now() - float(thread_state["created_at"]) > self._recycle:
             self._retire_connection(cast("DuckDBConnection", thread_state["connection"]))
-            now = time.time()
+            now = _now()
             thread_state["connection"] = self._create_connection()
             thread_state["created_at"] = now
             thread_state["last_used"] = now
             return cast("DuckDBConnection", thread_state["connection"])
 
-        idle_time = time.time() - float(thread_state.get("last_used", 0))
+        idle_time = _now() - float(thread_state.get("last_used", 0))
         if idle_time > self._health_check_interval and not self._is_connection_alive(
             cast("DuckDBConnection", thread_state["connection"])
         ):
@@ -553,9 +560,9 @@ class DuckDBConnectionPool:
             )
             self._retire_connection(cast("DuckDBConnection", thread_state["connection"]))
             thread_state["connection"] = self._create_connection()
-            thread_state["created_at"] = time.time()
+            thread_state["created_at"] = _now()
 
-        thread_state["last_used"] = time.time()
+        thread_state["last_used"] = _now()
         connection = cast("DuckDBConnection", thread_state["connection"])
         self._refresh_dynamic_secrets(connection)
         return connection
@@ -619,7 +626,7 @@ class DuckDBConnectionPool:
         return state
 
     def _reuse_idle_task_connection(self) -> "dict[str, Any] | None":
-        now = time.time()
+        now = _now()
         while True:
             with self._lock:
                 if not self._idle_task_holders:

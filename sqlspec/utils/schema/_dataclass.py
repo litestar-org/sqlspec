@@ -1,7 +1,6 @@
 """Compiled dataclass, TypedDict, and ForeignKeyMetadata conversion codec."""
 
 import inspect
-import threading
 from collections.abc import Mapping
 from dataclasses import MISSING, fields
 from typing import Any, Final, cast, final
@@ -10,6 +9,11 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.schema._coercers import is_sequence_input, partial_evict_dict
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("DATACLASS_CODEC", "DataclassCodec")
 
@@ -35,7 +39,7 @@ class DataclassCodec:
     __slots__ = ("_lock", "_mapped_plan_cache", "_tuple_plan_cache")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._tuple_plan_cache: dict[type[Any], _DataclassTuplePlan | None] = {}
         self._mapped_plan_cache: dict[tuple[type[Any], tuple[str, ...]], _DataclassMappedPlan | None] = {}
 

@@ -6,10 +6,14 @@ Sampling can significantly reduce cloud logging costs while maintaining
 visibility into errors and slow queries.
 """
 
-import random
 import secrets
 import zlib
 from typing import ClassVar, Final
+
+try:
+    from librt.random import random as _random_float
+except ImportError:
+    from random import random as _random_float
 
 __all__ = ("SamplingConfig",)
 
@@ -151,7 +155,7 @@ class SamplingConfig:
             threshold = int(self.sample_rate * self.HASH_MODULUS)
             return hash_value < threshold
 
-        return random.random() < self.sample_rate  # noqa: S311
+        return _random_float() < self.sample_rate  # noqa: S311
 
     def copy(self) -> "SamplingConfig":
         """Return a copy of the sampling configuration.

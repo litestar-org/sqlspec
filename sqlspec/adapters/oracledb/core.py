@@ -11,7 +11,6 @@ import shutil
 import ssl
 import stat
 import tempfile
-import threading
 import weakref
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
@@ -83,6 +82,11 @@ if TYPE_CHECKING:
     from sqlspec.core.statement import SQL
     from sqlspec.driver._common import AsyncExceptionHandler, SyncExceptionHandler
     from sqlspec.typing import ArrowRecordBatch, ArrowRecordBatchReader, ArrowTable
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 
 __all__ = (
@@ -504,7 +508,7 @@ _WALLET_DIR_MODE: Final[int] = 0o700
 _WALLET_FILE_MODE: Final[int] = 0o600
 _MIN_QUOTED_IDENTIFIER_LEN: Final[int] = 2
 _QUALIFIED_TABLE_PARTS: Final[int] = 2
-_WALLET_DIR_LOCK: Final[threading.Lock] = threading.Lock()
+_WALLET_DIR_LOCK: Final = _Lock()
 _WALLET_DIR_REFCOUNTS: Final[dict[Path, int]] = {}
 _ATEXIT_WALLET_DIRS: Final[set[Path]] = set()
 _ATEXIT_WALLET_HOOK_REGISTERED: list[bool] = [False]
@@ -799,8 +803,10 @@ class OracleEndUserSecurityConfig:
         )
 
     def __hash__(self) -> int:
-        roles = tuple(self.data_roles) if isinstance(self.data_roles, Sequence) else self.data_roles
-        attributes = tuple(sorted(self.attributes.items())) if isinstance(self.attributes, Mapping) else self.attributes
+        roles = tuple(self.data_roles) if isinstance(self.data_roles, (tuple, list, Sequence)) else self.data_roles
+        attributes = (
+            tuple(sorted(self.attributes.items())) if isinstance(self.attributes, (dict, Mapping)) else self.attributes
+        )
         return hash((self.database_access_token, self.end_user_identity, roles, attributes))
 
 
@@ -905,7 +911,11 @@ def normalize_oracle_appcontext(
         result = [
             (namespace, key, value) for namespace, attrs in raw_appcontext.items() for key, value in attrs.items()
         ]
-    elif isinstance(raw_appcontext, Sequence) and not isinstance(raw_appcontext, (str, bytes)):
+    elif (
+        type(raw_appcontext) is list
+        or type(raw_appcontext) is tuple
+        or (isinstance(raw_appcontext, Sequence) and not isinstance(raw_appcontext, (str, bytes)))
+    ):
         result = list(raw_appcontext)
     else:
         msg = "Oracle appcontext must be context triplets or a nested mapping"
@@ -1160,10 +1170,10 @@ class OracleSessionContextConfig:
             _validate_oracle_identifier(edition, "edition")
         if isinstance(time_zone, str):
             _validate_oracle_time_zone(time_zone)
-        if isinstance(nls_parameters, Mapping):
+        if isinstance(nls_parameters, (dict, Mapping)):
             _validate_oracle_nls_parameters(nls_parameters)
         resolved_contexts = contexts if contexts is not None else context_attributes
-        if isinstance(resolved_contexts, Mapping):
+        if isinstance(resolved_contexts, (dict, Mapping)):
             _validate_oracle_contexts(resolved_contexts)
         for ns in clear_context_namespaces:
             _validate_oracle_identifier(ns, "context namespace")
@@ -1182,10 +1192,10 @@ class OracleSessionContextConfig:
         self.ecid = ecid
         self.edition = edition
         self.time_zone = time_zone
-        self.nls_parameters = dict(nls_parameters) if isinstance(nls_parameters, Mapping) else nls_parameters
+        self.nls_parameters = dict(nls_parameters) if isinstance(nls_parameters, (dict, Mapping)) else nls_parameters
         normalized_ctx = (
             {ns: dict(attrs) for ns, attrs in resolved_contexts.items()}
-            if isinstance(resolved_contexts, Mapping)
+            if isinstance(resolved_contexts, (dict, Mapping))
             else resolved_contexts
         )
         self.contexts = normalized_ctx
@@ -3692,9 +3702,18 @@ def normalize_oracle_sharding_keys(
     """Normalize nonempty shard sequences and reject orphan super-shard keys."""
     normalized: list[list[Any] | None] = []
     for value in (sharding_key, super_sharding_key):
-        if value is not None and (isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or not value):
-            msg = "Oracle sharding keys must be nonempty sequences, not strings or bytes"
-            raise ImproperConfigurationError(msg)
+        if value is not None:
+            value_type = type(value)
+            if (
+                not (
+                    value_type is list
+                    or value_type is tuple
+                    or (not isinstance(value, (str, bytes)) and isinstance(value, Sequence))
+                )
+                or not value
+            ):
+                msg = "Oracle sharding keys must be nonempty sequences, not strings or bytes"
+                raise ImproperConfigurationError(msg)
         normalized.append(list(value) if value is not None else None)
     if normalized[1] is not None and normalized[0] is None:
         msg = "Oracle super_sharding_key requires sharding_key"
@@ -4268,11 +4287,12 @@ def _validate_end_user_identity(value: Any) -> None:
 
 
 def _validate_end_user_roles(value: Any) -> None:
-    if (
-        not isinstance(value, Sequence)
-        or isinstance(value, (str, bytes))
-        or any(not isinstance(role, str) or not role for role in value)
-    ):
+    value_type = type(value)
+    if not (
+        value_type is list
+        or value_type is tuple
+        or (not isinstance(value, (str, bytes)) and isinstance(value, Sequence))
+    ) or any(not isinstance(role, str) or not role for role in value):
         msg = "data_roles must be a sequence of nonempty strings"
         raise ImproperConfigurationError(msg)
 

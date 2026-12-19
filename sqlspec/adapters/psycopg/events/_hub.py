@@ -30,6 +30,11 @@ from sqlspec.utils.type_guards import has_notifies
 if TYPE_CHECKING:
     from sqlspec.adapters.psycopg.config import PsycopgAsyncConfig, PsycopgSyncConfig
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("PsycopgAsyncListenerHub", "PsycopgSyncListenerHub")
 
 logger = get_logger("sqlspec.adapters.psycopg.events.hub")
@@ -342,7 +347,7 @@ class PsycopgSyncListenerHub:
         self._backend_name = backend_name
         self._config = config
         self._listener_config: PsycopgSyncConfig | None = None
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._listener_queue_capacity = resolve_listener_queue_capacity(config)
         self._queues: dict[str, WeakKeyDictionary[threading.Thread, stdlib_queue.Queue[str]]] = {}
         self._connection_cm: Any | None = None

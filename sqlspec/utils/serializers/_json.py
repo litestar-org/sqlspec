@@ -29,6 +29,11 @@ from sqlspec.utils.type_guards import dataclass_to_dict, is_attrs_instance, is_d
 if TYPE_CHECKING:
     from typing import Self
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "DEFAULT_TYPE_ENCODERS",
     "BaseJSONSerializer",
@@ -103,7 +108,7 @@ class JSONTypeEncoder:
 
     __slots__ = ("_lazy", "_type_encoders")
 
-    _structural_cache_lock: ClassVar[threading.Lock] = threading.Lock()
+    _structural_cache_lock: ClassVar = _Lock()
     _structural_cache: ClassVar["dict[type[Any], StructuralEncoder | None]"] = {}
     _structural_cache_max_size: ClassVar[int] = 1024
     _cache_miss: ClassVar[object] = object()
@@ -640,7 +645,7 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
 
     def __init__(self, encoders: "dict[type, Callable[[Any], Any]]") -> None:
         super().__init__(encoders)
-        self._load_lock = threading.Lock()
+        self._load_lock = _Lock()
         self._loaded = False
         self._loaded_modules: frozenset[str] = frozenset()
         self._snapshot: dict[type, Callable[[Any], Any]] | None = None

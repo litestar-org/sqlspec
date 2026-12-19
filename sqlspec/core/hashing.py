@@ -17,11 +17,9 @@ from sqlspec.core.parameters._types import TypedParameter
 from sqlspec.utils.type_guards import is_expression
 
 if TYPE_CHECKING:
-    from _thread import LockType as _StdLockType
     from collections.abc import Callable, Sequence
 
     from librt.strings import BytesWriter
-    from librt.threading import Lock as _LibrtLock
 
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.statement import SQL
@@ -34,13 +32,9 @@ except ImportError:
     _HAS_LIBRT_STRINGS = False
 
 try:
-    from librt.threading import Lock as _NativeLock
-
-    _Lock: "Callable[[], _LibrtLock | _StdLockType]" = _NativeLock
+    from librt.threading import Lock as _Lock
 except ImportError:
-    from threading import Lock as _FallbackLock
-
-    _Lock = _FallbackLock
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "hash_expression",
@@ -60,7 +54,7 @@ _LIST_LEN_HEADER_LIMIT: Final[int] = 64
 _STR_LEN_HEADER_LIMIT: Final[int] = 128
 _SMALL_INT_MIN: Final[int] = -16
 _SMALL_INT_MAX: Final[int] = 256
-_HEADER_CACHE_LOCK = _Lock()
+_HEADER_CACHE_LOCK: Final = _Lock()
 _EXPR_TYPE_HEADERS: dict[type, bytes] = {}
 _VALUE_TYPE_HEADERS: dict[type, bytes] = {}
 _ARG_COUNT_HEADERS: Final[tuple[bytes, ...]] = tuple(f"A{i};".encode("ascii") for i in range(_ARG_COUNT_HEADER_LIMIT))

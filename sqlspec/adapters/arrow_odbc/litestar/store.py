@@ -1,6 +1,5 @@
 """arrow-odbc Litestar Store implementation."""
 
-import base64
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -24,6 +23,13 @@ from sqlspec.utils.text import split_qualified_identifier
 
 if TYPE_CHECKING:
     from sqlspec.adapters.arrow_odbc.config import ArrowOdbcConfig
+
+try:
+    from librt.base64 import b64decode as _b64decode
+    from librt.base64 import b64encode as _b64encode
+except ImportError:
+    from base64 import b64decode as _b64decode
+    from base64 import b64encode as _b64encode
 
 __all__ = ("ArrowOdbcStore",)
 
@@ -646,7 +652,8 @@ def _format_datetime(value: "datetime | None") -> "str | None":
 
 
 def _encode_bytes(value: bytes) -> str:
-    return base64.b64encode(value).decode("ascii")
+    raw = value if type(value) is bytes else bytes(value)
+    return _b64encode(raw).decode("ascii")
 
 
 def _decode_bytes(value: Any) -> bytes:
@@ -658,7 +665,7 @@ def _decode_bytes(value: Any) -> bytes:
         value = bytes(value).decode("ascii")
     if not isinstance(value, str):
         value = str(value)
-    return base64.b64decode(value.encode("ascii"))
+    return _b64decode(value.encode("ascii"))
 
 
 def _chunk_text(value: str, size: int) -> "list[str]":

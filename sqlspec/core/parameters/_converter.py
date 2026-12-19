@@ -661,7 +661,9 @@ class ParameterConverter:
     def _validate_batch_named_parameters(self, param_info: "list[ParameterInfo]", parameters: "Sequence[Any]") -> None:
         """Validate named parameters across batch rows in original order."""
         for param_set in parameters:
-            if isinstance(param_set, Mapping):
+            if type(param_set) is dict or (
+                type(param_set) is not list and type(param_set) is not tuple and isinstance(param_set, Mapping)
+            ):
                 missing_names = self._missing_named_parameters(param_info, param_set)
                 if missing_names:
                     msg = f"Missing named parameter(s): {', '.join(missing_names)}"
@@ -701,10 +703,10 @@ class ParameterConverter:
                 if seq_to_dict_plan is None:
                     seq_to_dict_plan = self._build_sequence_to_dict_plan(param_info, names_by_key)
                 normalized_sets.append(self._apply_sequence_to_dict_plan(param_set, seq_to_dict_plan))
-            elif param_set and isinstance(param_set, Mapping):
+            elif param_set and (row_type is dict or isinstance(param_set, Mapping)):
                 normalized_sets.append(
                     self._align_mapping_for_named_style(
-                        param_set,
+                        cast("Mapping[str, Any]", param_set),
                         param_info,
                         strict_named_parameters,
                         names_by_key=names_by_key,
@@ -935,42 +937,73 @@ class ParameterConverter:
         strict_named_parameters: bool = True,
         preserve_original_batch: bool = False,
     ) -> "ConvertedParameters":
+        param_type = type(parameters)
         if not parameters or not param_info:
             if parameters is None:
                 return None
-            if isinstance(parameters, Mapping):
+            if param_type is dict or (
+                param_type is not list and param_type is not tuple and isinstance(parameters, Mapping)
+            ):
                 return dict(parameters)
+            if param_type is list:
+                return list(cast("list[Any]", parameters))
+            if param_type is tuple:
+                return tuple(cast("tuple[Any, ...]", parameters))
             if isinstance(parameters, (list, tuple)):
                 return list(parameters) if isinstance(parameters, list) else tuple(parameters)
             return None
 
         if (
             is_many
-            and isinstance(parameters, Sequence)
-            and not isinstance(parameters, (str, bytes, bytearray))
+            and (
+                param_type is list
+                or param_type is tuple
+                or (
+                    param_type is not dict
+                    and isinstance(parameters, Sequence)
+                    and not isinstance(parameters, (str, bytes, bytearray))
+                )
+            )
             and parameters
         ):
-            if preserve_original_batch and isinstance(parameters, (list, tuple)):
+            seq_parameters = cast("Sequence[Any]", parameters)
+            if preserve_original_batch and (
+                param_type is list or param_type is tuple or isinstance(parameters, (list, tuple))
+            ):
                 if strict_named_parameters and target_style not in _NAMED_STYLES:
-                    self._validate_batch_named_parameters(param_info, parameters)
-                return parameters
+                    self._validate_batch_named_parameters(param_info, seq_parameters)
+                return cast("ConvertedParameters", parameters)
             return self._convert_batch_parameter_format(
-                parameters, param_info, target_style, preserve_parameter_format, strict_named_parameters
+                seq_parameters, param_info, target_style, preserve_parameter_format, strict_named_parameters
             )
 
         is_named_style = target_style in _NAMED_STYLES
         if is_named_style:
-            if isinstance(parameters, Mapping):
-                return self._align_mapping_for_named_style(parameters, param_info, strict_named_parameters)
-            if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes)):
-                return self._convert_sequence_to_dict(parameters, param_info)
+            if param_type is dict or (
+                param_type is not list and param_type is not tuple and isinstance(parameters, Mapping)
+            ):
+                return self._align_mapping_for_named_style(
+                    cast("Mapping[str, Any]", parameters), param_info, strict_named_parameters
+                )
+            if (
+                param_type is list
+                or param_type is tuple
+                or (isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes)))
+            ):
+                return self._convert_sequence_to_dict(cast("Sequence[Any]", parameters), param_info)
 
-        elif isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes)):
-            return self._sequence_to_positional(parameters, param_info, target_style)
+        elif (
+            param_type is list
+            or param_type is tuple
+            or (
+                param_type is not dict and isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes))
+            )
+        ):
+            return self._sequence_to_positional(cast("Sequence[Any]", parameters), param_info, target_style)
 
-        elif isinstance(parameters, Mapping):
+        elif param_type is dict or isinstance(parameters, Mapping):
             return self._convert_mapping_to_positional(
-                parameters,
+                cast("Mapping[str, Any]", parameters),
                 param_info,
                 target_style,
                 original_parameters,
@@ -1063,7 +1096,10 @@ class ParameterConverter:
         if not param_info:
             return sql
         if (
-            isinstance(parameters, Mapping)
+            (
+                type(parameters) is dict
+                or (type(parameters) is not list and type(parameters) is not tuple and isinstance(parameters, Mapping))
+            )
             and any(param.style in _NAMED_STYLES for param in param_info)
             and any(param.style not in _NAMED_STYLES for param in param_info)
         ):
@@ -1113,19 +1149,25 @@ class ParameterConverter:
         if explicit_indexes:
             unique_ordinal = _explicit_index(param)
 
-        if isinstance(parameters, Mapping):
-            if param.name and param.name in parameters:
-                return parameters[param.name]
-            if f"param_{unique_ordinal}" in parameters:
-                return parameters[f"param_{unique_ordinal}"]
-            if str(unique_ordinal + 1) in parameters:
-                return parameters[str(unique_ordinal + 1)]
-        elif (
-            isinstance(parameters, Sequence)
-            and not isinstance(parameters, (str, bytes))
-            and unique_ordinal < len(parameters)
+        param_type = type(parameters)
+        if param_type is dict or (
+            param_type is not list and param_type is not tuple and isinstance(parameters, Mapping)
         ):
-            return parameters[unique_ordinal]
+            mapping_params = cast("Mapping[str, Any]", parameters)
+            if param.name and param.name in mapping_params:
+                return mapping_params[param.name]
+            if f"param_{unique_ordinal}" in mapping_params:
+                return mapping_params[f"param_{unique_ordinal}"]
+            if str(unique_ordinal + 1) in mapping_params:
+                return mapping_params[str(unique_ordinal + 1)]
+        elif (
+            param_type is list
+            or param_type is tuple
+            or (isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes)))
+        ):
+            seq_parameters = cast("Sequence[Any]", parameters)
+            if unique_ordinal < len(seq_parameters):
+                return seq_parameters[unique_ordinal]
 
         msg = f"Missing value for placeholder '{param.placeholder_text}' in statically compiled SQL"
         raise SQLSpecError(msg)

@@ -749,7 +749,7 @@ class DataDictionaryMixin:
         engine_family = getattr(driver, "engine_family", None)
         if not isinstance(engine_family, str) or not engine_family.strip():
             engine_cache = getattr(self, "_engine_version_cache", None)
-            if isinstance(engine_cache, Mapping) and id(driver) in engine_cache:
+            if (type(engine_cache) is dict or isinstance(engine_cache, Mapping)) and id(driver) in engine_cache:
                 engine_family = getattr(engine_cache[id(driver)], "engine_family", None)
             else:
                 get_engine_version = getattr(self, "_get_engine_version", None)
@@ -852,7 +852,7 @@ class DataDictionaryMixin:
         """Extract table name and schema from a table metadata row or object."""
         resolved_name: str | None = None
         resolved_schema: str | None = default_schema
-        if isinstance(item, Mapping):
+        if type(item) is dict or isinstance(item, Mapping):
             name = item.get("table_name") or item.get("name") or item.get("object_name")
             tbl_schema = item.get("schema_name") or item.get("table_schema") or default_schema
             resolved_name = str(name) if name else None
@@ -908,13 +908,13 @@ class DataDictionaryMixin:
         attrs: Mapping[str, Any]
         ident = getattr(row, "identity", None)
         raw_attrs = getattr(row, "attributes", None)
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             attrs = row
             view_name_raw = (
                 attrs.get("view_name") or attrs.get("table_name") or attrs.get("object_name") or attrs.get("name")
             )
             view_schema_raw = attrs.get("schema_name") or attrs.get("table_schema") or default_schema
-        elif isinstance(ident, ObjectIdentity) and isinstance(raw_attrs, Mapping):
+        elif isinstance(ident, ObjectIdentity) and (type(raw_attrs) is dict or isinstance(raw_attrs, Mapping)):
             attrs = raw_attrs
             view_name_raw = ident.name
             view_schema_raw = ident.schema or default_schema
@@ -966,11 +966,11 @@ class DataDictionaryMixin:
         attrs: Mapping[str, Any]
         ident = getattr(row, "identity", None)
         raw_attrs = getattr(row, "attributes", None)
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             attrs = row
             name_raw = attrs.get("sequence_name") or attrs.get("object_name") or attrs.get("name")
             schema_raw = attrs.get("schema_name") or attrs.get("sequence_schema") or default_schema
-        elif isinstance(ident, ObjectIdentity) and isinstance(raw_attrs, Mapping):
+        elif isinstance(ident, ObjectIdentity) and (type(raw_attrs) is dict or isinstance(raw_attrs, Mapping)):
             attrs = raw_attrs
             name_raw = ident.name
             schema_raw = ident.schema or default_schema
@@ -1022,7 +1022,7 @@ class DataDictionaryMixin:
         Only enum types can be rebuilt from catalog rows; other kinds return an explicit
         unsupported result with a warning.
         """
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             return None
         name_raw = row.get("type_name") or row.get("name")
         if not name_raw:
@@ -1094,7 +1094,11 @@ class DataDictionaryMixin:
         """
         grouped: dict[str, list[Any]] = {name: [] for name in table_names}
         for row in rows:
-            table_name = row.get("table_name") if isinstance(row, Mapping) else getattr(row, "table_name", None)
+            table_name = (
+                row.get("table_name")
+                if (type(row) is dict or isinstance(row, Mapping))
+                else getattr(row, "table_name", None)
+            )
             if not table_name:
                 return None
             bucket = grouped.get(str(table_name))
@@ -1121,7 +1125,7 @@ class DataDictionaryMixin:
         for table_name, columns in grouped_columns.items():
             parts: list[str] = []
             for column in columns:
-                if isinstance(column, Mapping):
+                if type(column) is dict or isinstance(column, Mapping):
                     parts.extend(str(column.get(key) or "") for key in ("data_type", "column_default"))
             texts[table_name] = " ".join(parts)
         return texts
@@ -1188,7 +1192,7 @@ class DataDictionaryMixin:
         """Extract (table_name, schema, referenced_table, referenced_schema) from a foreign key item."""
         if isinstance(fk, ForeignKeyMetadata):
             return (fk.table_name, fk.schema, fk.referenced_table, fk.referenced_schema or fk.schema)
-        if isinstance(fk, Mapping):
+        if type(fk) is dict or isinstance(fk, Mapping):
             t_name = fk.get("table_name")
             s_name = fk.get("schema") or fk.get("schema_name") or fk.get("table_schema")
             r_table = fk.get("referenced_table") or fk.get("references_table") or fk.get("referenced_table_name")
@@ -1208,7 +1212,7 @@ class DataDictionaryMixin:
         ident = getattr(dep, "identity", None)
         raw_attrs = getattr(dep, "attributes", None)
         attrs: Mapping[str, Any]
-        if isinstance(dep, Mapping):
+        if type(dep) is dict or isinstance(dep, Mapping):
             attrs = dep
             from_name = (
                 attrs.get("object_name")
@@ -1220,7 +1224,7 @@ class DataDictionaryMixin:
                 attrs.get("schema_name") or attrs.get("dependent_schema") or attrs.get("referencing_schema_name")
             )
             from_type = attrs.get("object_type") or attrs.get("dependent_type")
-        elif isinstance(ident, ObjectIdentity) and isinstance(raw_attrs, Mapping):
+        elif isinstance(ident, ObjectIdentity) and (type(raw_attrs) is dict or isinstance(raw_attrs, Mapping)):
             attrs = raw_attrs
             from_name = ident.name
             from_schema = ident.schema
@@ -1506,16 +1510,17 @@ class DataDictionaryMixin:
             exp.Alias(this=exp.Count(this=exp.Star()), alias=exp.to_identifier("__row_count"))
         ]
         for idx, col_item in enumerate(columns):
+            is_col_mapping = type(col_item) is dict or isinstance(col_item, Mapping)
             col_name = (
                 str(col_item.get("column_name") or col_item.get("name") or "")
-                if isinstance(col_item, Mapping)
+                if is_col_mapping
                 else str(getattr(col_item, "column_name", None) or getattr(col_item, "name", None) or "")
             )
             if not col_name:
                 continue
             col_type = (
                 str(col_item.get("data_type") or col_item.get("type") or "")
-                if isinstance(col_item, Mapping)
+                if is_col_mapping
                 else str(getattr(col_item, "data_type", None) or getattr(col_item, "type", None) or "")
             )
             col_expr = exp.column(col_name, quoted=True)
@@ -1664,7 +1669,7 @@ class DataDictionaryMixin:
 
         profiles: list[ColumnProfileMetadata] = []
         for idx, col_item in enumerate(columns):
-            if isinstance(col_item, Mapping):
+            if type(col_item) is dict or isinstance(col_item, Mapping):
                 col_name = str(col_item.get("column_name") or col_item.get("name") or "")
                 declared_type = str(col_item.get("data_type") or col_item.get("type") or "TEXT")
                 is_null_raw = col_item.get("is_nullable")
@@ -2988,14 +2993,18 @@ class CommonDriverAttributesMixin:
         if data_parameters or kwargs:
             bound_named = sql_statement.named_parameters
             extra_mapping = data_parameters[0] if len(data_parameters) == 1 else None
-            if (
-                bound_named
-                and not sql_statement.positional_parameters
-                and (not data_parameters or isinstance(extra_mapping, Mapping))
-            ):
+            extra_is_mapping = extra_mapping is not None and (
+                type(extra_mapping) is dict
+                or (
+                    type(extra_mapping) is not list
+                    and type(extra_mapping) is not tuple
+                    and isinstance(extra_mapping, Mapping)
+                )
+            )
+            if bound_named and not sql_statement.positional_parameters and (not data_parameters or extra_is_mapping):
                 merged_named = dict(bound_named)
-                if isinstance(extra_mapping, Mapping):
-                    merged_named.update(extra_mapping)
+                if extra_is_mapping:
+                    merged_named.update(cast("Mapping[str, Any]", extra_mapping))
                 return _build_sql_from_statement_seed(
                     sql_statement, (merged_named,), statement_config, declared_parameters=declared, kwargs=kwargs
                 )
@@ -5051,7 +5060,8 @@ def _is_valid_profile_datetime(value: Any) -> bool:
 
 
 def _is_valid_profile_json(value: Any) -> bool:
-    if isinstance(value, (Mapping, list)):
+    value_type = type(value)
+    if value_type is dict or value_type is list or isinstance(value, (Mapping, list)):
         return True
     if not isinstance(value, str):
         return False
@@ -5064,4 +5074,5 @@ def _is_valid_profile_json(value: Any) -> bool:
         parsed = from_json(stripped)
     except ValueError:
         return False
-    return isinstance(parsed, (Mapping, list))
+    parsed_type = type(parsed)
+    return parsed_type is dict or parsed_type is list or isinstance(parsed, (Mapping, list))

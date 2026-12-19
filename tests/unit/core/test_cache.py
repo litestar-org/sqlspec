@@ -229,6 +229,49 @@ def test_lru_cache_uses_non_reentrant_lock() -> None:
             lock.release()
 
 
+def test_cache_lock_works_with_threading_condition() -> None:
+    """_Lock instances interoperate with threading.Condition wait/notify."""
+    condition = threading.Condition(cache_module._Lock())
+    ready = False
+
+    def notifier() -> None:
+        nonlocal ready
+        with condition:
+            ready = True
+            condition.notify()
+
+    worker = threading.Thread(target=notifier)
+    with condition:
+        worker.start()
+        assert condition.wait_for(lambda: ready, timeout=5.0) is True
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+
+
+@requires_patchable_internals
+def test_cache_pure_python_fallback_without_librt() -> None:
+    """Cache lock and clock fall back cleanly to stdlib when librt is absent."""
+    import subprocess
+    import sys
+
+    script = (
+        "import sys, threading\n"
+        "sys.modules['librt'] = None\n"
+        "sys.modules['librt.threading'] = None\n"
+        "sys.modules['librt.time'] = None\n"
+        "import sqlspec.core.cache as cache_mod\n"
+        "c = cache_mod.LRUCache(max_size=4, ttl_seconds=60)\n"
+        "k = cache_mod.CacheKey(('fb', 1))\n"
+        "c.put(k, 'ok')\n"
+        "assert c.get(k) == 'ok'\n"
+        "assert cache_mod._Lock is threading.Lock\n"
+        "cond = threading.Condition(cache_mod._Lock())\n"
+        "with cond:\n"
+        "    pass\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 def test_lru_cache_basic_operations() -> None:
     """Test basic cache operations - get, put, delete."""
     cache = LRUCache(max_size=3)
