@@ -79,6 +79,7 @@ if TYPE_CHECKING:
         OracleSyncRawCursor,
     )
     from sqlspec.core.cache import CachedQuery
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.statement import SQL
     from sqlspec.driver._common import AsyncExceptionHandler, SyncExceptionHandler
     from sqlspec.typing import ArrowRecordBatch, ArrowRecordBatchReader, ArrowTable
@@ -152,6 +153,10 @@ __all__ = (
     "driver_profile",
     "execute_cache_hit",
     "execute_cache_hit_async",
+    "execute_many_cache_hit",
+    "execute_many_cache_hit_async",
+    "execute_raw_select_hit",
+    "execute_raw_select_hit_async",
     "execute_session_checkout_async",
     "execute_session_checkout_sync",
     "execute_session_release_async",
@@ -2622,6 +2627,314 @@ async def execute_cache_hit_async(
                 normalize_lastrowid(cursor) if cached.operation_type == "INSERT" and affected_rows > 0 else None
             )
             return DMLResult(cached.operation_type, affected_rows, last_inserted_id)
+        finally:
+            _close_cache_hit_cursor(cursor)
+    except oracledb_module.DatabaseError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "OracleCacheHitState",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on a sync Oracle connection and return raw rows.
+
+    Args:
+        connection: Oracle connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: Session-scoped settings of the owning driver.
+
+    Returns:
+        Tuple of ``(data, column_names, "tuple")``, or ``None`` when declined.
+
+    Raises:
+        SQLSpecError: Mapped from any ``oracledb.DatabaseError`` the statement raises.
+    """
+    _ = sql
+    if not cached.operation_profile.returns_rows:
+        return None
+    execution_args = statement_config.execution_args or {}
+    if execution_args.get("oracle_suspend_on_success", False):
+        return None
+    driver_features = state.driver_features
+    session_tracing_enabled = state.session_tracing_enabled
+    try:
+        arraysize = driver_features.get("arraysize")
+        prefetchrows = driver_features.get("prefetchrows")
+        if session_tracing_enabled or state.otel_tracing_enabled:
+            apply_session_tracing(
+                connection,
+                statement_config,
+                driver_features,
+                enable_session_attributes=session_tracing_enabled,
+                enable_otel_trace_context=state.otel_tracing_enabled,
+            )
+        cursor = connection.cursor()
+        try:
+            if arraysize is not None:
+                cursor.arraysize = arraysize
+            if prefetchrows is not None:
+                cursor.prefetchrows = prefetchrows
+            compiled_sql = _cache_hit_wire_sql(cached.compiled_sql, statement_config, session_tracing_enabled)
+            parameters = coerce_large_parameters_sync(
+                connection,
+                params,
+                clob_type=DB_TYPE_CLOB,
+                blob_type=DB_TYPE_BLOB,
+                varchar2_byte_limit=driver_features.get("oracle_varchar2_byte_limit", 4000),
+                raw_byte_limit=driver_features.get("oracle_raw_byte_limit", 2000),
+                version_cache=state.version_cache,
+            )
+            cursor.execute(compiled_sql, parameters or {}, **state.fetch_kwargs)
+            description = cursor.description
+            if description is None:
+                return None
+            fetched_data = cursor.fetchall()
+            column_names, requires_lob_coercion = resolve_row_metadata(
+                description, driver_features, state.row_metadata_cache
+            )
+            data, column_names = collect_sync_rows(
+                fetched_data,
+                description,
+                driver_features,
+                column_names=column_names,
+                requires_lob_coercion=requires_lob_coercion,
+            )
+            return data, column_names, "tuple"
+        finally:
+            _close_cache_hit_cursor(cursor)
+    except oracledb_module.DatabaseError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+async def execute_raw_select_hit_async(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "OracleCacheHitState",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on an async Oracle connection and return raw rows.
+
+    Args:
+        connection: Oracle async connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: Session-scoped settings of the owning driver.
+
+    Returns:
+        Tuple of ``(data, column_names, "tuple")``, or ``None`` when declined.
+
+    Raises:
+        SQLSpecError: Mapped from any ``oracledb.DatabaseError`` the statement raises.
+    """
+    _ = sql
+    if not cached.operation_profile.returns_rows:
+        return None
+    execution_args = statement_config.execution_args or {}
+    if execution_args.get("oracle_suspend_on_success", False):
+        return None
+    driver_features = state.driver_features
+    session_tracing_enabled = state.session_tracing_enabled
+    try:
+        arraysize = driver_features.get("arraysize")
+        prefetchrows = driver_features.get("prefetchrows")
+        if session_tracing_enabled or state.otel_tracing_enabled:
+            apply_session_tracing(
+                connection,
+                statement_config,
+                driver_features,
+                enable_session_attributes=session_tracing_enabled,
+                enable_otel_trace_context=state.otel_tracing_enabled,
+            )
+        cursor = connection.cursor()
+        try:
+            if arraysize is not None:
+                cursor.arraysize = arraysize
+            if prefetchrows is not None:
+                cursor.prefetchrows = prefetchrows
+            compiled_sql = _cache_hit_wire_sql(cached.compiled_sql, statement_config, session_tracing_enabled)
+            parameters = await coerce_large_parameters_async(
+                connection,
+                params,
+                clob_type=DB_TYPE_CLOB,
+                blob_type=DB_TYPE_BLOB,
+                varchar2_byte_limit=driver_features.get("oracle_varchar2_byte_limit", 4000),
+                raw_byte_limit=driver_features.get("oracle_raw_byte_limit", 2000),
+                version_cache=state.version_cache,
+            )
+            await cursor.execute(compiled_sql, parameters or {}, **state.fetch_kwargs)
+            description = cursor.description
+            if description is None:
+                return None
+            fetched_data = await cursor.fetchall()
+            column_names, requires_lob_coercion = resolve_row_metadata(
+                description, driver_features, state.row_metadata_cache
+            )
+            data, column_names = await collect_async_rows(
+                fetched_data,
+                description,
+                driver_features,
+                column_names=column_names,
+                requires_lob_coercion=requires_lob_coercion,
+            )
+            return data, column_names, "tuple"
+        finally:
+            _close_cache_hit_cursor(cursor)
+    except oracledb_module.DatabaseError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "OracleCacheHitState",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via sync Oracle ``cursor.executemany``.
+
+    Declines when row-returning, empty, or when batch errors, array DML row counts,
+    custom batch sizes, or sessionless suspension options are configured.
+
+    Args:
+        connection: Oracle connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: Session-scoped settings of the owning driver.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any ``oracledb.DatabaseError`` the statement raises.
+    """
+    _ = sql
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    execution_args = statement_config.execution_args or {}
+    if (
+        execution_args.get("oracle_batch_errors", False)
+        or execution_args.get("oracle_array_dml_row_counts", False)
+        or execution_args.get("oracle_suspend_on_success", False)
+        or execution_args.get("oracle_batch_size") is not None
+    ):
+        return None
+    driver_features = state.driver_features
+    session_tracing_enabled = state.session_tracing_enabled
+    try:
+        if session_tracing_enabled or state.otel_tracing_enabled:
+            apply_session_tracing(
+                connection,
+                statement_config,
+                driver_features,
+                enable_session_attributes=session_tracing_enabled,
+                enable_otel_trace_context=state.otel_tracing_enabled,
+            )
+        cursor = connection.cursor()
+        try:
+            compiled_sql = _cache_hit_wire_sql(cached.compiled_sql, statement_config, session_tracing_enabled)
+            prepared_parameters = coerce_many_parameters_sync(
+                connection,
+                parameter_sets,
+                clob_type=DB_TYPE_CLOB,
+                blob_type=DB_TYPE_BLOB,
+                varchar2_byte_limit=driver_features.get("oracle_varchar2_byte_limit", 4000),
+                raw_byte_limit=driver_features.get("oracle_raw_byte_limit", 2000),
+                version_cache=state.version_cache,
+            )
+            cursor.executemany(compiled_sql, prepared_parameters)
+            return DMLResult(cached.operation_type, len(prepared_parameters))
+        finally:
+            _close_cache_hit_cursor(cursor)
+    except oracledb_module.DatabaseError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+async def execute_many_cache_hit_async(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "OracleCacheHitState",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via async Oracle ``cursor.executemany``.
+
+    Declines when row-returning, empty, or when batch errors, array DML row counts,
+    custom batch sizes, or sessionless suspension options are configured.
+
+    Args:
+        connection: Oracle async connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: Session-scoped settings of the owning driver.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any ``oracledb.DatabaseError`` the statement raises.
+    """
+    _ = sql
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    execution_args = statement_config.execution_args or {}
+    if (
+        execution_args.get("oracle_batch_errors", False)
+        or execution_args.get("oracle_array_dml_row_counts", False)
+        or execution_args.get("oracle_suspend_on_success", False)
+        or execution_args.get("oracle_batch_size") is not None
+    ):
+        return None
+    driver_features = state.driver_features
+    session_tracing_enabled = state.session_tracing_enabled
+    try:
+        if session_tracing_enabled or state.otel_tracing_enabled:
+            apply_session_tracing(
+                connection,
+                statement_config,
+                driver_features,
+                enable_session_attributes=session_tracing_enabled,
+                enable_otel_trace_context=state.otel_tracing_enabled,
+            )
+        cursor = connection.cursor()
+        try:
+            compiled_sql = _cache_hit_wire_sql(cached.compiled_sql, statement_config, session_tracing_enabled)
+            prepared_parameters = await coerce_many_parameters_async(
+                connection,
+                parameter_sets,
+                clob_type=DB_TYPE_CLOB,
+                blob_type=DB_TYPE_BLOB,
+                varchar2_byte_limit=driver_features.get("oracle_varchar2_byte_limit", 4000),
+                raw_byte_limit=driver_features.get("oracle_raw_byte_limit", 2000),
+                version_cache=state.version_cache,
+            )
+            await cursor.executemany(compiled_sql, prepared_parameters)
+            return DMLResult(cached.operation_type, len(prepared_parameters))
         finally:
             _close_cache_hit_cursor(cursor)
     except oracledb_module.DatabaseError as exc:

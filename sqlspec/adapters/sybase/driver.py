@@ -527,7 +527,7 @@ class SybaseDriver(SyncDriverAdapterBase):
         if not normalized_params or has_literal_percent(
             cached.compiled_sql, normalized_params, self.statement_config.parameter_validator
         ):
-            statement = self._cached_statement(
+            statement = self._build_cached_statement(
                 sql,
                 normalized_params,
                 cached,

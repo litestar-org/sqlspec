@@ -72,6 +72,7 @@ from sqlspec.utils.uuids import uuid_from_string
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.statement import SQL, StatementConfig
 
 __all__ = (
@@ -89,6 +90,8 @@ __all__ = (
     "default_statement_config",
     "driver_profile",
     "execute_cache_hit",
+    "execute_many_cache_hit",
+    "execute_raw_select_hit",
     "extract_rows_affected",
     "fetch_dml_rowcount",
     "format_execute_many_parameters",
@@ -761,6 +764,126 @@ async def execute_cache_hit(
             else await connection.execute(compiled_sql, args)
         )
         return DMLResult(operation_type, extract_rows_affected(result))
+    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+async def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[dict[str, Any], bool]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on psqlpy and return raw dict rows.
+
+    Statements are declined when the statement does not return rows, when cast
+    detection is disabled, or when the dialect is not a PostgreSQL dialect.
+
+    Args:
+        connection: psqlpy connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration supplying parameter coercion.
+        state: Driver feature flags of the owning session and whether it runs unprepared.
+
+    Returns:
+        Tuple of ``(data, column_names, "dict")``, or ``None`` when declined.
+
+    Raises:
+        SQLSpecError: Mapped from any psqlpy error the statement raises.
+    """
+    _ = sql
+    driver_features, unprepared = state
+    if (
+        not cached.operation_profile.returns_rows
+        or not driver_features.get("enable_cast_detection", True)
+        or (statement_config.dialect or "postgres") not in _CAST_DIALECTS
+    ):
+        return None
+    operation_type = cached.operation_type
+    compiled_sql = cached.compiled_sql
+    try:
+        prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
+        if operation_type != "SELECT":
+            prepared = coerce_numeric_for_write(prepared)
+        args: Any = (
+            tuple(prepared)
+            if isinstance(prepared, (list, tuple))
+            else tuple(prepared.values())
+            if isinstance(prepared, dict)
+            else ()
+        )
+        query_result = (
+            await connection.fetch(compiled_sql, args, prepared=False)
+            if unprepared
+            else await connection.fetch(compiled_sql, args)
+        )
+        dict_rows, column_names = collect_rows(query_result)
+        return cast("list[Any]", dict_rows), column_names, "dict"
+    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+async def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[dict[str, Any], bool]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via ``connection.execute_many``.
+
+    Args:
+        connection: psqlpy connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration supplying parameter coercion.
+        state: Driver feature flags of the owning session and whether it runs unprepared.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any psqlpy error the statement raises.
+    """
+    _ = sql
+    driver_features, unprepared = state
+    if (
+        cached.operation_profile.returns_rows
+        or not parameter_sets
+        or not driver_features.get("enable_cast_detection", True)
+        or (statement_config.dialect or "postgres") not in _CAST_DIALECTS
+    ):
+        return None
+    param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
+    if not param_list:
+        return None
+    try:
+        prepared_sets: Any = (
+            [
+                prepare_parameters_with_casts(param_set, cached.parameter_casts, statement_config)
+                for param_set in param_list
+            ]
+            if cached.parameter_casts
+            else param_list
+        )
+        if cached.operation_type != "SELECT":
+            prepared_sets = coerce_numeric_for_write(prepared_sets)
+        formatted_parameters = format_execute_many_parameters(prepared_sets, coerce_numeric=False)
+        if unprepared:
+            await connection.execute_many(cached.compiled_sql, formatted_parameters, prepared=False)
+        else:
+            await connection.execute_many(cached.compiled_sql, formatted_parameters)
+        return DMLResult(cached.operation_type, len(formatted_parameters))
     except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
         mapped_error = create_mapped_exception(exc)
         mapped_error.__cause__ = exc

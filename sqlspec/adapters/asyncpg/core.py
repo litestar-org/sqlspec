@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from sqlspec.core.cache import CachedQuery
     from sqlspec.core.parameters._types import ParameterStyleConfig
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.stack import StackOperation
     from sqlspec.core.statement import SQL, StatementConfig
 
@@ -71,6 +72,8 @@ __all__ = (
     "default_statement_config",
     "driver_profile",
     "execute_cache_hit",
+    "execute_many_cache_hit",
+    "execute_raw_select_hit",
     "is_transient_connector_error",
     "parse_status",
     "register_json_codecs",
@@ -618,6 +621,104 @@ async def execute_cache_hit(
             else await connection.execute(compiled_sql, *args)
         )
         return DMLResult(cached.operation_type, parse_status(status))
+    except Exception as exc:
+        if isinstance(exc, SQLSpecError):
+            raise
+        if isinstance(exc, (AsyncpgPostgresError, AsyncpgInterfaceError, TimeoutError, OSError)) or hasattr(
+            exc, "sqlstate"
+        ):
+            mapped_error = create_mapped_exception(exc)
+            mapped_error.__cause__ = exc
+            raise mapped_error from exc
+        raise
+
+
+async def execute_raw_select_hit(
+    connection: Any, sql: str, params: Any, cached: "CachedQuery", statement_config: "StatementConfig", state: Any
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on asyncpg and return raw records.
+
+    Args:
+        connection: asyncpg connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration supplying timeout metadata.
+        state: Unused executor state.
+
+    Returns:
+        Tuple of ``(data, column_names, "record")``, or ``None`` when the statement
+        does not return rows.
+
+    Raises:
+        SQLSpecError: Mapped from any asyncpg, timeout, transport, or SQLSTATE-bearing error.
+    """
+    _ = (sql, state)
+    if not cached.operation_profile.returns_rows:
+        return None
+    timeout = _cache_hit_timeout(statement_config)
+    compiled_sql = cached.compiled_sql
+    args: Any = (
+        params if isinstance(params, (tuple, list)) else tuple(params.values()) if isinstance(params, dict) else ()
+    )
+    try:
+        records = (
+            await connection.fetch(compiled_sql, *args, timeout=timeout)
+            if timeout is not None
+            else await connection.fetch(compiled_sql, *args)
+        )
+    except Exception as exc:
+        if isinstance(exc, SQLSpecError):
+            raise
+        if isinstance(exc, (AsyncpgPostgresError, AsyncpgInterfaceError, TimeoutError, OSError)) or hasattr(
+            exc, "sqlstate"
+        ):
+            mapped_error = create_mapped_exception(exc)
+            mapped_error.__cause__ = exc
+            raise mapped_error from exc
+        raise
+    else:
+        data, column_names = collect_rows(records)
+        return data, column_names, "record"
+
+
+async def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: Any,
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via ``connection.executemany``.
+
+    Args:
+        connection: asyncpg connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration supplying timeout metadata.
+        state: Unused executor state.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any asyncpg, timeout, transport, or SQLSTATE-bearing error.
+    """
+    _ = (sql, state)
+    if cached.operation_profile.returns_rows or not parameter_sets or cached.operation_type.startswith("COPY"):
+        return None
+    param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
+    if not param_list:
+        return None
+    timeout = _cache_hit_timeout(statement_config)
+    try:
+        if timeout is not None:
+            await connection.executemany(cached.compiled_sql, param_list, timeout=timeout)
+        else:
+            await connection.executemany(cached.compiled_sql, param_list)
+        return DMLResult(cached.operation_type, resolve_many_rowcount(param_list))
     except Exception as exc:
         if isinstance(exc, SQLSpecError):
             raise

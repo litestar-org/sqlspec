@@ -285,6 +285,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
                 rows_affected=max(resolve_rowcount(cursor), 0),
                 statement=statement,
                 metadata={"copy_operation": "FROM_STDIN"},
+                trusted_row_format=True,
             )
 
         if is_copy_to_operation(operation_type) and _COPY_TO_STDOUT_RE.search(sql) is not None:
@@ -305,6 +306,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
                 rows_affected=max(resolve_rowcount(cursor), 0),
                 statement=statement,
                 metadata={"copy_operation": "TO_STDOUT"},
+                trusted_row_format=True,
             )
 
         cursor.execute(sql)
@@ -313,6 +315,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
             rows_affected=max(resolve_rowcount(cursor), 0),
             statement=statement,
             metadata={"copy_operation": "FILE"},
+            trusted_row_format=True,
         )
 
     def begin(self) -> None:
@@ -475,7 +478,7 @@ class Pg8000Driver(SyncDriverAdapterBase):
     ) -> "SQLResult":
         expected_percents = cached.parameter_profile.total_count if params else 0
         if cached.compiled_sql.count("%") != expected_percents:
-            statement = self._cached_statement(
+            statement = self._build_cached_statement(
                 sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
             )
             return self._execute_cached_statement(statement)

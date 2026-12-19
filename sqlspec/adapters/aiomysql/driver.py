@@ -37,6 +37,8 @@ from sqlspec.adapters.aiomysql.core import (
     encode_records_for_local_infile,
     escape_literal_percent,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     format_identifier,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
@@ -132,7 +134,14 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
         self._json_deserializer: Callable[[Any], Any] = cast(
             "Callable[[Any], Any]", features.get("json_deserializer", from_json)
         )
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), AiomysqlDriver) else None
+        if cache_hit_hooks_unchanged(type(self), AiomysqlDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self._json_deserializer, AIOMYSQL_JSON_TYPE_CODES)
 
     @property
@@ -422,7 +431,7 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
             )
             != cached.compiled_sql
         ):
-            statement = self._cached_statement(
+            statement = self._build_cached_statement(
                 sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
             )
             return await self._execute_cached_statement(statement)

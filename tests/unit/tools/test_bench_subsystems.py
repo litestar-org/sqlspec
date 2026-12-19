@@ -25,6 +25,7 @@ __all__ = (
     "test_require_ancestor_rejects_git_failure_modes",
     "test_require_ancestor_rejects_option_like_and_blank_without_spawning_git",
     "test_require_compiled_cli_enforcement",
+    "test_run_benchmarks_includes_sqlite_and_query_builder_workloads",
     "test_verify_ancestor_valid_passes_end_of_options_and_timeout",
     "test_write_json_results_metadata_schema",
 )
@@ -351,3 +352,20 @@ def test_bench_subsystems_has_no_inline_comments() -> None:
     ]
 
     assert disallowed == []
+
+
+def test_run_benchmarks_includes_sqlite_and_query_builder_workloads(tmp_path: Path) -> None:
+    """run_benchmarks covers SqliteDriver raw SQL, QueryBuilder select_one, execute_many, and provide_session."""
+    db_path = tmp_path / "bench.db"
+    bench_subsystems._setup_test_table(db_path)
+
+    results = bench_subsystems.run_benchmarks(db_path, iterations=2, warmup=1)
+    names = {result["name"] for result in results}
+
+    assert "SqliteDriver: select_one() raw SQL (warm)" in names
+    assert "SqliteDriver: select_one(sql.select()) (warm)" in names
+    assert "SqliteDriver: execute_many() 100 rows (warm)" in names
+    assert "SqliteConfig: provide_session() + select_one() (warm)" in names
+    for result in results:
+        assert result["iterations"] >= 1
+        assert result["time_per_op_us"] >= 0.0

@@ -51,6 +51,10 @@ from sqlspec.adapters.oracledb.core import (
     driver_profile,
     execute_cache_hit,
     execute_cache_hit_async,
+    execute_many_cache_hit,
+    execute_many_cache_hit_async,
+    execute_raw_select_hit,
+    execute_raw_select_hit_async,
     normalize_column_names,
     resolve_dbms_cloud_source_uri,
     resolve_row_metadata,
@@ -427,9 +431,14 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         self._oracle_cache_hit_state = OracleCacheHitState(
             self.driver_features, self._fetch_kwargs, self._row_metadata_cache, self._session_tracing_enabled
         )
-        self._cache_hit_executor = (
-            execute_cache_hit if cache_hit_hooks_unchanged(type(self), OracleSyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), OracleSyncDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = self._oracle_cache_hit_state
 
     @property
@@ -1354,7 +1363,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             return execute_cache_hit(
                 self.connection, sql, params, cached, self.statement_config, self._oracle_cache_hit_state
             )
-        statement = self._cached_statement(
+        statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         try:
@@ -1593,9 +1602,14 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         self._oracle_cache_hit_state = OracleCacheHitState(
             self.driver_features, self._fetch_kwargs, self._row_metadata_cache, self._session_tracing_enabled
         )
-        self._cache_hit_executor = (
-            execute_cache_hit_async if cache_hit_hooks_unchanged(type(self), OracleAsyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), OracleAsyncDriver):
+            self._cache_hit_executor = execute_cache_hit_async
+            self._raw_select_executor = execute_raw_select_hit_async
+            self._execute_many_hit_executor = execute_many_cache_hit_async
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = self._oracle_cache_hit_state
 
     @property
@@ -2648,7 +2662,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             return await execute_cache_hit_async(
                 self.connection, sql, params, cached, self.statement_config, self._oracle_cache_hit_state
             )
-        statement = self._cached_statement(
+        statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         try:

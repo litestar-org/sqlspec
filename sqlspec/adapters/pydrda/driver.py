@@ -489,7 +489,7 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
         """Execute a cached statement through the compiled pyDRDA cache-hit executor."""
         wire_sql = self._format_wire_sql(cached.compiled_sql) if self.statement_config.enable_sqlcommenter else None
         if self._cache_hit_executor is None or self._cache_hit_state is None:
-            prepared = self._cached_statement(
+            prepared = self._build_cached_statement(
                 sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql or cached.compiled_sql
             )
             return self._execute_cached_statement(prepared)
@@ -997,7 +997,7 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
         """Execute a cached statement through the compiled pyDRDA async cache-hit executor."""
         wire_sql = self._format_wire_sql(cached.compiled_sql) if self.statement_config.enable_sqlcommenter else None
         if self._cache_hit_executor is None or self._cache_hit_state is None:
-            prepared = self._cached_statement(
+            prepared = self._build_cached_statement(
                 sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql or cached.compiled_sql
             )
             return await self._execute_cached_statement(prepared)

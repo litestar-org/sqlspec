@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from sqlspec.adapters.sqlite._typing import SqliteConnection
     from sqlspec.core.cache import CachedQuery
     from sqlspec.core.compiler import OperationType
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.statement import StatementConfig
 
 __all__ = (
@@ -68,6 +69,8 @@ __all__ = (
     "driver_profile",
     "end_transaction",
     "execute_cache_hit",
+    "execute_many_cache_hit",
+    "execute_raw_select_hit",
     "extension_pragma_statements",
     "format_identifier",
     "is_read_only_sqlite_config",
@@ -452,6 +455,100 @@ def execute_cache_hit(
             resolve_row_format(fetched_data),
             last_inserted_id,
         )
+    except sqlite3.Error as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    finally:
+        _close_cursor(cursor)
+
+
+def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    rowid_target_cache: "dict[Any, bool]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on SQLite and return raw rows.
+
+    Args:
+        connection: SQLite connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        rowid_target_cache: Driver-local rowid eligibility cache, cleared when the statement can change schema.
+
+    Returns:
+        Tuple of ``(data, column_names, row_format)``, or ``None`` when the statement
+        does not return rows.
+
+    Raises:
+        SQLSpecError: Mapped from any ``sqlite3.Error`` the statement raises.
+    """
+    _ = (sql, statement_config)
+    if not cached.operation_profile.returns_rows:
+        return None
+    if cached.operation_type not in ROWID_SAFE_OPERATIONS:
+        rowid_target_cache.clear()
+    try:
+        cursor = connection.execute(cached.compiled_sql, params or ())
+    except sqlite3.Error as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    try:
+        fetched_data: list[Any] = cursor.fetchall()
+        description = cursor.description
+        column_names: list[str] = [column[0] for column in description] if description else []
+        return fetched_data, column_names, resolve_row_format(fetched_data)
+    except sqlite3.Error as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    finally:
+        _close_cursor(cursor)
+
+
+def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    rowid_target_cache: "dict[Any, bool]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via ``connection.executemany``.
+
+    Args:
+        connection: SQLite connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        rowid_target_cache: Driver-local rowid eligibility cache, cleared when the statement can change schema.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any ``sqlite3.Error`` the statement raises.
+    """
+    _ = (sql, statement_config)
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    if cached.operation_type not in ROWID_SAFE_OPERATIONS:
+        rowid_target_cache.clear()
+    try:
+        cursor = connection.executemany(cached.compiled_sql, parameter_sets)
+    except sqlite3.Error as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    try:
+        return DMLResult(cached.operation_type, resolve_rowcount(cursor))
     except sqlite3.Error as exc:
         mapped_error = create_mapped_exception(exc)
         mapped_error.__cause__ = exc

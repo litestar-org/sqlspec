@@ -962,49 +962,58 @@ def test_fast_path_shapes_sync(sqlite_sync_driver: Any, monkeypatch: Any) -> Non
     sqlite_sync_driver.execute("INSERT INTO t_shapes (id, label) VALUES (?, ?)", (1, "one"))
 
     cache_hits: list[str] = []
+    raw_hits: list[str] = []
     original_hit = sqlite_sync_driver._cache_hit_executor
+    original_raw = sqlite_sync_driver._raw_select_executor
 
     def tracked_hit(connection: Any, sql: str, params: Any, cached: CachedQuery, config: Any, state: Any) -> Any:
         cache_hits.append(sql)
         return original_hit(connection, sql, params, cached, config, state)
 
+    def tracked_raw(connection: Any, sql: str, params: Any, cached: CachedQuery, config: Any, state: Any) -> Any:
+        raw_hits.append(sql)
+        return original_raw(connection, sql, params, cached, config, state)
+
     monkeypatch.setattr(sqlite_sync_driver, "_cache_hit_executor", tracked_hit)
+    monkeypatch.setattr(sqlite_sync_driver, "_raw_select_executor", tracked_raw)
 
     r1_no_param = sqlite_sync_driver.execute("SELECT 1 AS v")
     r2_no_param = sqlite_sync_driver.execute("SELECT 1 AS v")
     assert r1_no_param.get_data() == r2_no_param.get_data() == [{"v": 1}]
     assert "SELECT 1 AS v" in cache_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert sqlite_sync_driver.select_value("SELECT ? AS v", 42) == 42
     assert sqlite_sync_driver.select_value("SELECT ? AS v", 99) == 99
-    assert "SELECT ? AS v" in cache_hits
+    assert "SELECT ? AS v" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert sqlite_sync_driver.select_value("SELECT ? AS s", "hello") == "hello"
     assert sqlite_sync_driver.select_value("SELECT ? AS s", "world") == "world"
-    assert "SELECT ? AS s" in cache_hits
+    assert "SELECT ? AS s" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert sqlite_sync_driver.select_value("SELECT ? AS b", b"bytes") == b"bytes"
     assert sqlite_sync_driver.select_value("SELECT ? AS b", b"more") == b"more"
-    assert "SELECT ? AS b" in cache_hits
+    assert "SELECT ? AS b" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert sqlite_sync_driver.select_value("SELECT ? AS n", None) is None
     assert sqlite_sync_driver.select_value("SELECT ? AS n", None) is None
-    assert "SELECT ? AS n" in cache_hits
+    assert "SELECT ? AS n" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert sqlite_sync_driver.select_one("SELECT ? AS a, ? AS b", 1, "two") == {"a": 1, "b": "two"}
     assert sqlite_sync_driver.select_one("SELECT ? AS a, ? AS b", 3, "four") == {"a": 3, "b": "four"}
-    assert "SELECT ? AS a, ? AS b" in cache_hits
+    assert "SELECT ? AS a, ? AS b" in raw_hits
 
     cache_hits.clear()
+    raw_hits.clear()
     r1_filtered = sqlite_sync_driver.execute("SELECT id, label FROM t_shapes", LimitOffsetFilter(10, 0))
     r2_filtered = sqlite_sync_driver.execute("SELECT id, label FROM t_shapes", LimitOffsetFilter(10, 0))
     assert r1_filtered.get_data() == r2_filtered.get_data() == [{"id": 1, "label": "one"}]
     assert cache_hits == []
+    assert raw_hits == []
 
 
 @pytest.mark.anyio
@@ -1015,49 +1024,58 @@ async def test_fast_path_shapes_async(aiosqlite_async_driver: Any, monkeypatch: 
     await aiosqlite_async_driver.execute("INSERT INTO t_shapes (id, label) VALUES (?, ?)", (1, "one"))
 
     cache_hits: list[str] = []
+    raw_hits: list[str] = []
     original_hit = aiosqlite_async_driver._cache_hit_executor
+    original_raw = aiosqlite_async_driver._raw_select_executor
 
     async def tracked_hit(connection: Any, sql: str, params: Any, cached: CachedQuery, config: Any, state: Any) -> Any:
         cache_hits.append(sql)
         return await original_hit(connection, sql, params, cached, config, state)
 
+    async def tracked_raw(connection: Any, sql: str, params: Any, cached: CachedQuery, config: Any, state: Any) -> Any:
+        raw_hits.append(sql)
+        return await original_raw(connection, sql, params, cached, config, state)
+
     monkeypatch.setattr(aiosqlite_async_driver, "_cache_hit_executor", tracked_hit)
+    monkeypatch.setattr(aiosqlite_async_driver, "_raw_select_executor", tracked_raw)
 
     r1_no_param = await aiosqlite_async_driver.execute("SELECT 1 AS v")
     r2_no_param = await aiosqlite_async_driver.execute("SELECT 1 AS v")
     assert r1_no_param.get_data() == r2_no_param.get_data() == [{"v": 1}]
     assert "SELECT 1 AS v" in cache_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert await aiosqlite_async_driver.select_value("SELECT ? AS v", 42) == 42
     assert await aiosqlite_async_driver.select_value("SELECT ? AS v", 99) == 99
-    assert "SELECT ? AS v" in cache_hits
+    assert "SELECT ? AS v" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert await aiosqlite_async_driver.select_value("SELECT ? AS s", "hello") == "hello"
     assert await aiosqlite_async_driver.select_value("SELECT ? AS s", "world") == "world"
-    assert "SELECT ? AS s" in cache_hits
+    assert "SELECT ? AS s" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert await aiosqlite_async_driver.select_value("SELECT ? AS b", b"bytes") == b"bytes"
     assert await aiosqlite_async_driver.select_value("SELECT ? AS b", b"more") == b"more"
-    assert "SELECT ? AS b" in cache_hits
+    assert "SELECT ? AS b" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert await aiosqlite_async_driver.select_value("SELECT ? AS n", None) is None
     assert await aiosqlite_async_driver.select_value("SELECT ? AS n", None) is None
-    assert "SELECT ? AS n" in cache_hits
+    assert "SELECT ? AS n" in raw_hits
 
-    cache_hits.clear()
+    raw_hits.clear()
     assert await aiosqlite_async_driver.select_one("SELECT ? AS a, ? AS b", 1, "two") == {"a": 1, "b": "two"}
     assert await aiosqlite_async_driver.select_one("SELECT ? AS a, ? AS b", 3, "four") == {"a": 3, "b": "four"}
-    assert "SELECT ? AS a, ? AS b" in cache_hits
+    assert "SELECT ? AS a, ? AS b" in raw_hits
 
     cache_hits.clear()
+    raw_hits.clear()
     r1_filtered = await aiosqlite_async_driver.execute("SELECT id, label FROM t_shapes", LimitOffsetFilter(10, 0))
     r2_filtered = await aiosqlite_async_driver.execute("SELECT id, label FROM t_shapes", LimitOffsetFilter(10, 0))
     assert r1_filtered.get_data() == r2_filtered.get_data() == [{"id": 1, "label": "one"}]
     assert cache_hits == []
+    assert raw_hits == []
 
 
 def test_statement_cache_shared_across_sessions(tmp_path: Any, monkeypatch: Any) -> None:
@@ -1084,15 +1102,15 @@ def test_statement_cache_shared_across_sessions(tmp_path: Any, monkeypatch: Any)
             assert session2._cache_holder is holder1
 
             hit_calls: list[str] = []
-            original_hit = cast("Any", session2._cache_hit_executor)
+            original_raw = cast("Any", session2._raw_select_executor)
 
-            def tracked_hit(
+            def tracked_raw(
                 connection: Any, sql: str, params: Any, cached: CachedQuery, config: Any, state: Any
             ) -> Any:
                 hit_calls.append(sql)
-                return original_hit(connection, sql, params, cached, config, state)
+                return original_raw(connection, sql, params, cached, config, state)
 
-            monkeypatch.setattr(session2, "_cache_hit_executor", tracked_hit)
+            monkeypatch.setattr(session2, "_raw_select_executor", tracked_raw)
             r2 = session2.select_one("SELECT id, name FROM items WHERE id = ?", 2)
             assert r2 == {"id": 2, "name": "beta"}
             assert hit_calls == ["SELECT id, name FROM items WHERE id = ?"]
@@ -4012,9 +4030,9 @@ def test_raw_select_empty_column_names_matches_cold_errors(sqlite_sync_driver: S
 
 
 def test_sqlite_select_one_performs_single_query_cache_hit_per_call(sqlite_sync_driver: SqliteDriver) -> None:
-    """100 warm SqliteDriver.select_one calls perform 100 QueryCache hits instead of 200."""
+    """100 warm SqliteDriver.select_one calls perform 100 QueryCache hits on both raw and fallback paths."""
     sql = "SELECT ? AS n"
-    assert sqlite_sync_driver._can_raw_select is False
+    assert sqlite_sync_driver._can_raw_select is True
     assert sqlite_sync_driver.select_one(sql, (0,)) == {"n": 0}
 
     sqlite_sync_driver._stmt_cache.reset_stats()
@@ -4025,14 +4043,24 @@ def test_sqlite_select_one_performs_single_query_cache_hit_per_call(sqlite_sync_
     assert stats.hits == 100
     assert stats.misses == 0
 
+    sqlite_sync_driver._raw_select_executor = None
+    assert sqlite_sync_driver._can_raw_select is False
+    sqlite_sync_driver._stmt_cache.reset_stats()
+    for idx in range(100):
+        assert sqlite_sync_driver.select_one(sql, (idx,)) == {"n": idx}
+
+    fallback_stats = sqlite_sync_driver._stmt_cache.get_stats()
+    assert fallback_stats.hits == 100
+    assert fallback_stats.misses == 0
+
 
 @pytest.mark.anyio
 async def test_aiosqlite_select_one_performs_single_query_cache_hit_per_call(
     aiosqlite_async_driver: AiosqliteDriver,
 ) -> None:
-    """100 warm AiosqliteDriver.select_one calls perform 100 QueryCache hits instead of 200."""
+    """100 warm AiosqliteDriver.select_one calls perform 100 QueryCache hits on both raw and fallback paths."""
     sql = "SELECT ? AS n"
-    assert aiosqlite_async_driver._can_raw_select is False
+    assert aiosqlite_async_driver._can_raw_select is True
     assert await aiosqlite_async_driver.select_one(sql, (0,)) == {"n": 0}
 
     aiosqlite_async_driver._stmt_cache.reset_stats()
@@ -4043,6 +4071,16 @@ async def test_aiosqlite_select_one_performs_single_query_cache_hit_per_call(
     assert stats.hits == 100
     assert stats.misses == 0
 
+    aiosqlite_async_driver._raw_select_executor = None
+    assert aiosqlite_async_driver._can_raw_select is False
+    aiosqlite_async_driver._stmt_cache.reset_stats()
+    for idx in range(100):
+        assert await aiosqlite_async_driver.select_one(sql, (idx,)) == {"n": idx}
+
+    fallback_stats = aiosqlite_async_driver._stmt_cache.get_stats()
+    assert fallback_stats.hits == 100
+    assert fallback_stats.misses == 0
+
 
 @pytest.mark.anyio
 async def test_driver_precomputed_override_flags_and_executor_toggling(
@@ -4051,7 +4089,7 @@ async def test_driver_precomputed_override_flags_and_executor_toggling(
     """Precomputed driver flags detect method overrides and reflect executor toggling."""
     assert sqlite_sync_driver._uses_default_execute is True
     assert sqlite_sync_driver._uses_default_prepare_params is True
-    assert sqlite_sync_driver._can_raw_select is False
+    assert sqlite_sync_driver._can_raw_select is True
 
     base_sync = _make_raw_sync_driver(sqlite_sync_driver)
     assert base_sync._uses_default_execute is True
@@ -4066,6 +4104,8 @@ async def test_driver_precomputed_override_flags_and_executor_toggling(
     assert base_sync.set_cached_statement_executor(None) is True
     assert base_sync._can_raw_select is True
 
+    assert sqlite_sync_driver.set_cached_statement_executor(None) is True
+    assert sqlite_sync_driver._can_raw_select is False
     sqlite_sync_driver._raw_select_executor = lambda *_args: ([], [], "tuple")
     assert sqlite_sync_driver._can_raw_select is True
     assert sqlite_sync_driver.set_cached_statement_executor(None) is True
@@ -4271,3 +4311,527 @@ def test_cache_statement_and_prepare_from_sql_avoid_shared_expression_copies(
         )
     sqlite_sync_driver._cache_statement(filtered_sql)
     assert sqlite_sync_driver._stmt_cache.get("SELECT 1") is None
+
+
+def test_sqlite_raw_select_and_many_executors_live(
+    sqlite_sync_driver: SqliteDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SqliteDriver live raw-select and execute-many executors match cold results and exception mapping."""
+    from sqlspec.adapters.sqlite.core import execute_many_cache_hit as sqlite_many_hit
+    from sqlspec.adapters.sqlite.core import execute_raw_select_hit as sqlite_raw_hit
+    from sqlspec.exceptions import OperationalError, UniqueViolationError
+
+    assert sqlite_sync_driver._raw_select_executor is sqlite_raw_hit
+    assert sqlite_sync_driver._execute_many_hit_executor is sqlite_many_hit
+
+    sqlite_sync_driver.execute("CREATE TABLE live_exec_items (id INTEGER PRIMARY KEY, name TEXT)")
+    insert_sql = "INSERT INTO live_exec_items (id, name) VALUES (?, ?)"
+    select_all_sql = "SELECT id, name FROM live_exec_items WHERE id >= ? ORDER BY id"
+    select_one_sql = "SELECT id, name FROM live_exec_items WHERE id = ?"
+    select_val_sql = "SELECT name FROM live_exec_items WHERE id = ?"
+
+    raw_calls: list[str] = []
+    many_calls: list[str] = []
+
+    def _record_raw(*args: Any) -> Any:
+        raw_calls.append(args[1])
+        return sqlite_raw_hit(*args)
+
+    def _record_many(*args: Any) -> Any:
+        many_calls.append(args[1])
+        return sqlite_many_hit(*args)
+
+    monkeypatch.setattr(sqlite_sync_driver, "_raw_select_executor", _record_raw)
+    monkeypatch.setattr(sqlite_sync_driver, "_execute_many_hit_executor", _record_many)
+
+    cold_many = sqlite_sync_driver.execute_many(insert_sql, [(1, "alpha"), (2, "beta")])
+    warm_many = sqlite_sync_driver.execute_many(insert_sql, [(3, "gamma"), (4, "delta")])
+    assert cold_many.rows_affected == 2
+    assert warm_many.rows_affected == 2
+    assert isinstance(warm_many, DMLResult)
+    assert many_calls == [insert_sql]
+
+    cold_select = sqlite_sync_driver.select(select_all_sql, (1,))
+    warm_select = sqlite_sync_driver.select(select_all_sql, (3,))
+    assert cold_select == [
+        {"id": 1, "name": "alpha"},
+        {"id": 2, "name": "beta"},
+        {"id": 3, "name": "gamma"},
+        {"id": 4, "name": "delta"},
+    ]
+    assert warm_select == [{"id": 3, "name": "gamma"}, {"id": 4, "name": "delta"}]
+
+    cold_one = sqlite_sync_driver.select_one(select_one_sql, (1,))
+    warm_one = sqlite_sync_driver.select_one(select_one_sql, (2,))
+    warm_opt = sqlite_sync_driver.select_one_or_none(select_one_sql, (999,))
+    assert cold_one == {"id": 1, "name": "alpha"}
+    assert warm_one == {"id": 2, "name": "beta"}
+    assert warm_opt is None
+
+    cold_val = sqlite_sync_driver.select_value(select_val_sql, (1,))
+    warm_val = sqlite_sync_driver.select_value(select_val_sql, (3,))
+    warm_val_opt = sqlite_sync_driver.select_value_or_none(select_val_sql, (999,))
+    assert cold_val == "alpha"
+    assert warm_val == "gamma"
+    assert warm_val_opt is None
+
+    assert raw_calls == [select_all_sql, select_one_sql, select_one_sql, select_val_sql, select_val_sql]
+
+    with pytest.raises(UniqueViolationError):
+        sqlite_sync_driver.execute_many(insert_sql, [(1, "duplicate")])
+
+    sqlite_sync_driver.execute("DROP TABLE live_exec_items")
+    with pytest.raises(OperationalError):
+        sqlite_sync_driver.select_one(select_one_sql, (1,))
+
+    cached_select = sqlite_sync_driver._stmt_cache.get(select_one_sql)
+    assert cached_select is not None
+    assert (
+        sqlite_many_hit(
+            sqlite_sync_driver.connection,
+            select_one_sql,
+            [(1,)],
+            cached_select,
+            sqlite_sync_driver.statement_config,
+            sqlite_sync_driver._rowid_target_cache,
+        )
+        is None
+    )
+    cached_many = sqlite_sync_driver._stmt_cache.get(f"\x00many:{insert_sql}")
+    assert cached_many is not None
+    assert (
+        sqlite_raw_hit(
+            sqlite_sync_driver.connection,
+            insert_sql,
+            (1, "x"),
+            cached_many,
+            sqlite_sync_driver.statement_config,
+            sqlite_sync_driver._rowid_target_cache,
+        )
+        is None
+    )
+    assert (
+        sqlite_many_hit(
+            sqlite_sync_driver.connection,
+            insert_sql,
+            [],
+            cached_many,
+            sqlite_sync_driver.statement_config,
+            sqlite_sync_driver._rowid_target_cache,
+        )
+        is None
+    )
+
+
+@pytest.mark.anyio
+async def test_aiosqlite_raw_select_and_many_executors_live(
+    aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AiosqliteDriver live raw-select and execute-many executors match cold results and exception mapping."""
+    from sqlspec.adapters.aiosqlite.core import execute_many_cache_hit as aiosqlite_many_hit
+    from sqlspec.adapters.aiosqlite.core import execute_raw_select_hit as aiosqlite_raw_hit
+    from sqlspec.exceptions import OperationalError, UniqueViolationError
+
+    assert aiosqlite_async_driver._raw_select_executor is aiosqlite_raw_hit
+    assert aiosqlite_async_driver._execute_many_hit_executor is aiosqlite_many_hit
+
+    await aiosqlite_async_driver.execute("CREATE TABLE live_async_items (id INTEGER PRIMARY KEY, name TEXT)")
+    insert_sql = "INSERT INTO live_async_items (id, name) VALUES (?, ?)"
+    select_all_sql = "SELECT id, name FROM live_async_items WHERE id >= ? ORDER BY id"
+    select_one_sql = "SELECT id, name FROM live_async_items WHERE id = ?"
+    select_val_sql = "SELECT name FROM live_async_items WHERE id = ?"
+
+    raw_calls: list[str] = []
+    many_calls: list[str] = []
+
+    async def _record_raw(*args: Any) -> Any:
+        raw_calls.append(args[1])
+        return await aiosqlite_raw_hit(*args)
+
+    async def _record_many(*args: Any) -> Any:
+        many_calls.append(args[1])
+        return await aiosqlite_many_hit(*args)
+
+    monkeypatch.setattr(aiosqlite_async_driver, "_raw_select_executor", _record_raw)
+    monkeypatch.setattr(aiosqlite_async_driver, "_execute_many_hit_executor", _record_many)
+
+    cold_many = await aiosqlite_async_driver.execute_many(insert_sql, [(1, "alpha"), (2, "beta")])
+    warm_many = await aiosqlite_async_driver.execute_many(insert_sql, [(3, "gamma"), (4, "delta")])
+    assert cold_many.rows_affected == 2
+    assert warm_many.rows_affected == 2
+    assert isinstance(warm_many, DMLResult)
+    assert many_calls == [insert_sql]
+
+    cold_select = await aiosqlite_async_driver.select(select_all_sql, (1,))
+    warm_select = await aiosqlite_async_driver.select(select_all_sql, (3,))
+    assert len(cold_select) == 4
+    assert warm_select == [{"id": 3, "name": "gamma"}, {"id": 4, "name": "delta"}]
+
+    cold_one = await aiosqlite_async_driver.select_one(select_one_sql, (1,))
+    warm_one = await aiosqlite_async_driver.select_one(select_one_sql, (2,))
+    warm_opt = await aiosqlite_async_driver.select_one_or_none(select_one_sql, (999,))
+    assert cold_one == {"id": 1, "name": "alpha"}
+    assert warm_one == {"id": 2, "name": "beta"}
+    assert warm_opt is None
+
+    cold_val = await aiosqlite_async_driver.select_value(select_val_sql, (1,))
+    warm_val = await aiosqlite_async_driver.select_value(select_val_sql, (4,))
+    warm_val_opt = await aiosqlite_async_driver.select_value_or_none(select_val_sql, (999,))
+    assert cold_val == "alpha"
+    assert warm_val == "delta"
+    assert warm_val_opt is None
+
+    assert raw_calls == [select_all_sql, select_one_sql, select_one_sql, select_val_sql, select_val_sql]
+
+    with pytest.raises(UniqueViolationError):
+        await aiosqlite_async_driver.execute_many(insert_sql, [(1, "duplicate")])
+
+    await aiosqlite_async_driver.execute("DROP TABLE live_async_items")
+    with pytest.raises(OperationalError):
+        await aiosqlite_async_driver.select_one(select_one_sql, (1,))
+
+    cached_select = aiosqlite_async_driver._stmt_cache.get(select_one_sql)
+    assert cached_select is not None
+    assert (
+        await aiosqlite_many_hit(
+            aiosqlite_async_driver.connection,
+            select_one_sql,
+            [(1,)],
+            cached_select,
+            aiosqlite_async_driver.statement_config,
+            aiosqlite_async_driver._rowid_target_cache,
+        )
+        is None
+    )
+    cached_many = aiosqlite_async_driver._stmt_cache.get(f"\x00many:{insert_sql}")
+    assert cached_many is not None
+    assert (
+        await aiosqlite_raw_hit(
+            aiosqlite_async_driver.connection,
+            insert_sql,
+            (1, "x"),
+            cached_many,
+            aiosqlite_async_driver.statement_config,
+            aiosqlite_async_driver._rowid_target_cache,
+        )
+        is None
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("adapter", "driver_cls_name", "raw_fn_name", "many_fn_name", "is_async"),
+    [
+        ("sqlite", "SqliteDriver", "execute_raw_select_hit", "execute_many_cache_hit", False),
+        ("aiosqlite", "AiosqliteDriver", "execute_raw_select_hit", "execute_many_cache_hit", True),
+        ("asyncpg", "AsyncpgDriver", "execute_raw_select_hit", "execute_many_cache_hit", True),
+        ("psycopg", "PsycopgSyncDriver", "execute_raw_select_hit", "execute_many_cache_hit", False),
+        ("psycopg", "PsycopgAsyncDriver", "execute_raw_select_hit_async", "execute_many_cache_hit_async", True),
+        ("psqlpy", "PsqlpyDriver", "execute_raw_select_hit", "execute_many_cache_hit", True),
+        ("oracledb", "OracleSyncDriver", "execute_raw_select_hit", "execute_many_cache_hit", False),
+        ("oracledb", "OracleAsyncDriver", "execute_raw_select_hit_async", "execute_many_cache_hit_async", True),
+        ("pymysql", "PyMysqlDriver", "execute_raw_select_hit", "execute_many_cache_hit", False),
+        ("asyncmy", "AsyncmyDriver", "execute_raw_select_hit", "execute_many_cache_hit", True),
+        ("aiomysql", "AiomysqlDriver", "execute_raw_select_hit", "execute_many_cache_hit", True),
+        ("mysqlconnector", "MysqlConnectorSyncDriver", "execute_raw_select_hit", "execute_many_cache_hit", False),
+        (
+            "mysqlconnector",
+            "MysqlConnectorAsyncDriver",
+            "execute_raw_select_hit_async",
+            "execute_many_cache_hit_async",
+            True,
+        ),
+        ("adbc", "AdbcDriver", "execute_raw_select_hit", "execute_many_cache_hit", False),
+    ],
+)
+async def test_high_traffic_adapter_raw_select_and_many_executor_registration_and_fallback(
+    adapter: str, driver_cls_name: str, raw_fn_name: str, many_fn_name: str, is_async: bool
+) -> None:
+    """All 11 high-traffic adapters register local raw-select and execute-many executors that decline cleanly."""
+    import importlib
+
+    core_mod = importlib.import_module(f"sqlspec.adapters.{adapter}.core")
+    driver_mod = importlib.import_module(f"sqlspec.adapters.{adapter}.driver")
+    raw_fn = getattr(core_mod, raw_fn_name)
+    many_fn = getattr(core_mod, many_fn_name)
+    driver_cls = getattr(driver_mod, driver_cls_name)
+
+    assert raw_fn.__module__ == f"sqlspec.adapters.{adapter}.core"
+    assert many_fn.__module__ == f"sqlspec.adapters.{adapter}.core"
+    assert raw_fn_name in core_mod.__all__
+    assert many_fn_name in core_mod.__all__
+
+    driver = driver_cls(object())
+    assert driver._raw_select_executor is raw_fn
+    assert driver._execute_many_hit_executor is many_fn
+
+    class _HookedSubclass(driver_cls):
+        def resolve_rowcount(self, cursor: Any) -> int:
+            return super().resolve_rowcount(cursor)
+
+    hooked = _HookedSubclass(object())
+    assert hooked._cache_hit_executor is None
+    assert hooked._raw_select_executor is None
+    assert hooked._execute_many_hit_executor is None
+
+    dml_cached = _make_cached(
+        compiled_sql="INSERT INTO t VALUES (1)",
+        param_count=0,
+        operation_type="INSERT",
+        operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
+    )
+    select_cached = _make_cached(
+        compiled_sql="SELECT 1",
+        param_count=0,
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+    )
+
+    raw_declined = raw_fn(
+        object(), "INSERT INTO t VALUES (1)", (), dml_cached, driver.statement_config, driver._cache_hit_state
+    )
+    many_declined_rows = many_fn(
+        object(), "SELECT 1", [(1,)], select_cached, driver.statement_config, driver._cache_hit_state
+    )
+    many_declined_empty = many_fn(
+        object(), "INSERT INTO t VALUES (1)", [], dml_cached, driver.statement_config, driver._cache_hit_state
+    )
+    if is_async:
+        assert await raw_declined is None
+        assert await many_declined_rows is None
+        assert await many_declined_empty is None
+    else:
+        assert raw_declined is None
+        assert many_declined_rows is None
+        assert many_declined_empty is None
+
+
+@pytest.mark.anyio
+async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_declines() -> None:
+    """Adapter raw-select and execute-many executors pass compiled wire SQL and decline adapter-specific edge cases."""
+    from sqlspec.adapters.adbc.core import execute_many_cache_hit as adbc_many
+    from sqlspec.adapters.adbc.core import execute_raw_select_hit as adbc_raw
+    from sqlspec.adapters.adbc.driver import AdbcDriver
+    from sqlspec.adapters.aiomysql.core import execute_many_cache_hit as aiomysql_many
+    from sqlspec.adapters.aiomysql.core import execute_raw_select_hit as aiomysql_raw
+    from sqlspec.adapters.aiomysql.driver import AiomysqlDriver
+    from sqlspec.adapters.asyncmy.core import execute_many_cache_hit as asyncmy_many
+    from sqlspec.adapters.asyncmy.core import execute_raw_select_hit as asyncmy_raw
+    from sqlspec.adapters.asyncmy.driver import AsyncmyDriver
+    from sqlspec.adapters.asyncpg.core import execute_many_cache_hit as asyncpg_many
+    from sqlspec.adapters.asyncpg.core import execute_raw_select_hit as asyncpg_raw
+    from sqlspec.adapters.asyncpg.driver import AsyncpgDriver
+    from sqlspec.adapters.mysqlconnector.core import execute_many_cache_hit as mysqlc_many
+    from sqlspec.adapters.mysqlconnector.core import execute_many_cache_hit_async as mysqlc_many_async
+    from sqlspec.adapters.mysqlconnector.core import execute_raw_select_hit as mysqlc_raw
+    from sqlspec.adapters.mysqlconnector.core import execute_raw_select_hit_async as mysqlc_raw_async
+    from sqlspec.adapters.mysqlconnector.driver import MysqlConnectorAsyncDriver, MysqlConnectorSyncDriver
+    from sqlspec.adapters.oracledb.core import execute_many_cache_hit as oracle_many
+    from sqlspec.adapters.oracledb.core import execute_many_cache_hit_async as oracle_many_async
+    from sqlspec.adapters.oracledb.core import execute_raw_select_hit as oracle_raw
+    from sqlspec.adapters.oracledb.core import execute_raw_select_hit_async as oracle_raw_async
+    from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
+    from sqlspec.adapters.psqlpy.core import execute_many_cache_hit as psqlpy_many
+    from sqlspec.adapters.psqlpy.core import execute_raw_select_hit as psqlpy_raw
+    from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
+    from sqlspec.adapters.psycopg.core import execute_many_cache_hit as psycopg_many
+    from sqlspec.adapters.psycopg.core import execute_many_cache_hit_async as psycopg_many_async
+    from sqlspec.adapters.psycopg.core import execute_raw_select_hit as psycopg_raw
+    from sqlspec.adapters.psycopg.core import execute_raw_select_hit_async as psycopg_raw_async
+    from sqlspec.adapters.psycopg.driver import PsycopgAsyncDriver, PsycopgSyncDriver
+    from sqlspec.adapters.pymysql.core import execute_many_cache_hit as pymysql_many
+    from sqlspec.adapters.pymysql.core import execute_raw_select_hit as pymysql_raw
+    from sqlspec.adapters.pymysql.driver import PyMysqlDriver
+
+    percent_select = _make_cached(
+        compiled_sql="SELECT '%s', %s",
+        param_count=1,
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+    )
+    percent_insert = _make_cached(
+        compiled_sql="INSERT INTO items (label, value) VALUES ('100%', %s)",
+        param_count=1,
+        operation_type="INSERT",
+        operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
+    )
+
+    pg_sync = PsycopgSyncDriver(object())
+    pg_async = PsycopgAsyncDriver(object())
+    assert psycopg_raw(object(), "SELECT", (1,), percent_select, pg_sync.statement_config, None) is None
+    assert await psycopg_raw_async(object(), "SELECT", (1,), percent_select, pg_async.statement_config, None) is None
+    assert psycopg_many(object(), "INSERT", [(1,)], percent_insert, pg_sync.statement_config, None) is None
+    assert await psycopg_many_async(object(), "INSERT", [(1,)], percent_insert, pg_async.statement_config, None) is None
+
+    pymysql_drv = PyMysqlDriver(object())
+    asyncmy_drv = AsyncmyDriver(object())
+    aiomysql_drv = AiomysqlDriver(object())
+    assert (
+        pymysql_raw(
+            object(), "SELECT", (1,), percent_select, pymysql_drv.statement_config, pymysql_drv._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        pymysql_many(
+            object(), "INSERT", [(1,)], percent_insert, pymysql_drv.statement_config, pymysql_drv._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        await asyncmy_raw(
+            object(), "SELECT", (1,), percent_select, asyncmy_drv.statement_config, asyncmy_drv._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        await asyncmy_many(
+            object(), "INSERT", [(1,)], percent_insert, asyncmy_drv.statement_config, asyncmy_drv._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        await aiomysql_raw(
+            object(), "SELECT", (1,), percent_select, aiomysql_drv.statement_config, aiomysql_drv._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        await aiomysql_many(
+            object(), "INSERT", [(1,)], percent_insert, aiomysql_drv.statement_config, aiomysql_drv._cache_hit_state
+        )
+        is None
+    )
+
+    psqlpy_drv = PsqlpyDriver(object(), driver_features={"enable_cast_detection": False})
+    clean_select = _make_cached(
+        compiled_sql="SELECT $1 AS val",
+        param_count=1,
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+    )
+    clean_insert = _make_cached(
+        compiled_sql="INSERT INTO items (id) VALUES ($1)",
+        param_count=1,
+        operation_type="INSERT",
+        operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
+    )
+    assert (
+        await psqlpy_raw(
+            object(), "SELECT $1", (1,), clean_select, psqlpy_drv.statement_config, psqlpy_drv._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        await psqlpy_many(
+            object(), "INSERT", [(1,)], clean_insert, psqlpy_drv.statement_config, psqlpy_drv._cache_hit_state
+        )
+        is None
+    )
+
+    oracle_sync = OracleSyncDriver(object())
+    oracle_async = OracleAsyncDriver(object())
+    suspend_cfg = oracle_sync.statement_config.replace(execution_args={"oracle_suspend_on_success": True})
+    batch_err_cfg = oracle_sync.statement_config.replace(execution_args={"oracle_batch_errors": True})
+    assert oracle_raw(object(), "SELECT :1", (1,), clean_select, suspend_cfg, oracle_sync._cache_hit_state) is None
+    assert (
+        await oracle_raw_async(object(), "SELECT :1", (1,), clean_select, suspend_cfg, oracle_async._cache_hit_state)
+        is None
+    )
+    assert oracle_many(object(), "INSERT", [(1,)], clean_insert, batch_err_cfg, oracle_sync._cache_hit_state) is None
+    assert (
+        await oracle_many_async(object(), "INSERT", [(1,)], clean_insert, batch_err_cfg, oracle_async._cache_hit_state)
+        is None
+    )
+
+    adbc_drv = AdbcDriver(object(), dialect="duckdb", driver_features={"enable_statement_profiling": True})
+    assert (
+        adbc_raw(object(), "SELECT 1", (), clean_select, adbc_drv.statement_config, adbc_drv._cache_hit_state) is None
+    )
+    adbc_pg = AdbcDriver(object(), dialect="postgres")
+    assert (
+        adbc_many(object(), "INSERT", [(1,)], clean_insert, adbc_pg.statement_config, adbc_pg._cache_hit_state) is None
+    )
+
+    asyncpg_drv = AsyncpgDriver(object())
+    copy_cached = _make_cached(
+        compiled_sql="COPY items FROM STDIN",
+        param_count=0,
+        operation_type="COPY_FROM",
+        operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
+    )
+    assert (
+        await asyncpg_many(object(), "COPY items FROM STDIN", [(1,)], copy_cached, asyncpg_drv.statement_config, None)
+        is None
+    )
+
+    mysqlc_sync = MysqlConnectorSyncDriver(object())
+    mysqlc_async = MysqlConnectorAsyncDriver(object())
+    assert (
+        mysqlc_raw(object(), "INSERT", (), copy_cached, mysqlc_sync.statement_config, mysqlc_sync._cache_hit_state)
+        is None
+    )
+    assert (
+        await mysqlc_raw_async(
+            object(), "INSERT", (), copy_cached, mysqlc_async.statement_config, mysqlc_async._cache_hit_state
+        )
+        is None
+    )
+    assert (
+        mysqlc_many(object(), "SELECT", [], clean_insert, mysqlc_sync.statement_config, mysqlc_sync._cache_hit_state)
+        is None
+    )
+    assert (
+        await mysqlc_many_async(
+            object(), "SELECT", [], clean_insert, mysqlc_async.statement_config, mysqlc_async._cache_hit_state
+        )
+        is None
+    )
+
+    wire_calls: list[tuple[str, Any]] = []
+
+    class _WireAsyncpgConn:
+        async def fetch(self, query: str, *args: Any, timeout: float | None = None) -> list[dict[str, Any]]:
+            wire_calls.append((query, args))
+            return [{"val": args[0]}]
+
+        async def executemany(self, query: str, args: list[Any], timeout: float | None = None) -> None:
+            wire_calls.append((query, args))
+
+    apg_conn = _WireAsyncpgConn()
+    raw_res = await asyncpg_raw(apg_conn, "SELECT :x AS val", (7,), clean_select, asyncpg_drv.statement_config, None)
+    assert raw_res == ([{"val": 7}], ["val"], "record")
+    many_res = await asyncpg_many(
+        apg_conn, "INSERT INTO items VALUES (:x)", [(1,), (2,)], clean_insert, asyncpg_drv.statement_config, None
+    )
+    assert isinstance(many_res, DMLResult)
+    assert many_res.rows_affected == 2
+    assert wire_calls == [("SELECT $1 AS val", (7,)), ("INSERT INTO items (id) VALUES ($1)", [(1,), (2,)])]
+
+
+def test_build_statement_result_marks_trusted_row_format(sqlite_sync_driver: SqliteDriver) -> None:
+    """CommonDriverAttributesMixin.build_statement_result passes trusted_row_format=True on all result branches."""
+    stmt = SQL("SELECT 1 AS n", statement_config=sqlite_sync_driver.statement_config)
+    stmt.compile()
+
+    select_res = sqlite_sync_driver.build_statement_result(
+        stmt,
+        sqlite_sync_driver.create_execution_result(
+            None, selected_data=[(1,)], column_names=["n"], data_row_count=1, is_select_result=True, row_format="tuple"
+        ),
+    )
+    dml_res = sqlite_sync_driver.build_statement_result(
+        stmt, sqlite_sync_driver.create_execution_result(None, rowcount_override=1)
+    )
+    script_res = sqlite_sync_driver.build_statement_result(
+        stmt,
+        sqlite_sync_driver.create_execution_result(
+            None, statement_count=1, successful_statements=1, is_script_result=True
+        ),
+    )
+    manual_res = SQLResult(statement=stmt, data=[(1,)], column_names=["n"], row_format="tuple")
+
+    assert select_res._trusted_row_format is True
+    assert dml_res._trusted_row_format is True
+    assert script_res._trusted_row_format is True
+    assert manual_res._trusted_row_format is False

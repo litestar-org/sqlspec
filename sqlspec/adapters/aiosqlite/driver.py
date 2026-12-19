@@ -23,7 +23,9 @@ from sqlspec.adapters.aiosqlite.core import (
     execute_and_resolve_metadata,
     execute_cache_hit,
     execute_fetchall_with_metadata,
+    execute_many_cache_hit,
     execute_many_on_worker_thread,
+    execute_raw_select_hit,
     format_identifier,
     normalize_execute_parameters,
     resolve_rowcount,
@@ -115,9 +117,16 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: AiosqliteDataDictionary | None = None
         self._rowid_target_cache: dict[Any, bool] = {}
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), AiosqliteDriver) else None
-        self._cache_hit_state = self._rowid_target_cache
         self._dispatches_without_cursor = _dispatch_hooks_unchanged(type(self))
+        if cache_hit_hooks_unchanged(type(self), AiosqliteDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit if self._dispatches_without_cursor else None
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
+        self._cache_hit_state = self._rowid_target_cache
 
     @property
     def data_dictionary(self) -> "AiosqliteDataDictionary":

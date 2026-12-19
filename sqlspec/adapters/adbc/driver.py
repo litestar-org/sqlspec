@@ -26,6 +26,8 @@ from sqlspec.adapters.adbc.core import (
     driver_profile,
     enforce_strict_type_coercion,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     get_statement_config,
     handle_postgres_rollback,
     is_postgres_dialect,
@@ -330,7 +332,14 @@ class AdbcDriver(SyncDriverAdapterBase):
         self._previous_autocommit: bool | None = None
         self._has_streams = False
         self._stream_closers: list[Callable[[], None]] = []
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), AdbcDriver) else None
+        if cache_hit_hooks_unchanged(type(self), AdbcDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = None if self._is_flightsql else execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self._dialect_name, self.driver_features, self._column_name_cache)
 
     @property

@@ -40,6 +40,7 @@ from sqlspec.utils.type_guards import has_lastrowid, has_rowcount, has_sqlstate,
 if TYPE_CHECKING:
     from sqlspec.core.cache import CachedQuery
     from sqlspec.core.parameters._validator import ParameterValidator
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.statement import StatementConfig
 
 __all__ = (
@@ -60,6 +61,8 @@ __all__ = (
     "encode_records_for_local_infile",
     "escape_literal_percent",
     "execute_cache_hit",
+    "execute_many_cache_hit",
+    "execute_raw_select_hit",
     "format_identifier",
     "merge_derive_overrides",
     "normalize_execute_many_parameters",
@@ -550,6 +553,128 @@ async def execute_cache_hit(
                     len(rows),
                     resolve_row_format(rows),
                 )
+        except BaseException as cleanup_trigger:
+            error = cleanup_trigger
+        with contextlib.suppress(Exception):
+            await cursor.close()
+        if error is not None:
+            raise error
+    except AiomysqlPymysqlError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    else:
+        return result
+
+
+async def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[Callable[[Any], Any], set[int]]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on aiomysql and return raw rows.
+
+    Args:
+        connection: aiomysql connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: JSON deserializer and JSON column type codes of the owning session.
+
+    Returns:
+        Tuple of ``(data, column_names, row_format)``, or ``None`` when declined.
+
+    Raises:
+        SQLSpecError: Mapped from any aiomysql error the statement raises.
+    """
+    _ = sql
+    if not cached.operation_profile.returns_rows:
+        return None
+    compiled_sql = cached.compiled_sql
+    if (
+        "%" in compiled_sql
+        and escape_literal_percent(compiled_sql, params or (None,), statement_config.parameter_validator)
+        != compiled_sql
+    ):
+        return None
+    deserializer, json_type_codes = state
+    try:
+        cursor = await connection.cursor()
+        error: BaseException | None = None
+        outcome: tuple[list[Any], list[str], RowFormat] | None = None
+        try:
+            if params:
+                await cursor.execute(compiled_sql, params)
+            else:
+                await cursor.execute(compiled_sql)
+            fetched_data = await cursor.fetchall()
+            rows, column_names, _row_format = collect_rows(
+                fetched_data, resolve_row_plan(cursor.description or None, json_type_codes), deserializer, logger=logger
+            )
+            outcome = (rows, column_names, resolve_row_format(rows))
+        except BaseException as cleanup_trigger:
+            error = cleanup_trigger
+        with contextlib.suppress(Exception):
+            await cursor.close()
+        if error is not None:
+            raise error
+    except AiomysqlPymysqlError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    else:
+        return outcome
+
+
+async def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[Callable[[Any], Any], set[int]]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via aiomysql ``cursor.executemany``.
+
+    Args:
+        connection: aiomysql connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: Unused executor state.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any aiomysql error the statement raises.
+    """
+    _ = (sql, state)
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    compiled_sql = cached.compiled_sql
+    if (
+        "%" in compiled_sql
+        and escape_literal_percent(compiled_sql, parameter_sets, statement_config.parameter_validator) != compiled_sql
+    ):
+        return None
+    prepared_sets = normalize_execute_many_parameters(parameter_sets)
+    if not prepared_sets:
+        return None
+    parameter_count = len(prepared_sets) if isinstance(prepared_sets, Sized) else None
+    try:
+        cursor = await connection.cursor()
+        error: BaseException | None = None
+        result: SQLResult | None = None
+        try:
+            await cursor.executemany(compiled_sql, prepared_sets)
+            affected_rows = resolve_many_rowcount(cursor, prepared_sets, fallback_count=parameter_count)
+            result = DMLResult(cached.operation_type, affected_rows)
         except BaseException as cleanup_trigger:
             error = cleanup_trigger
         with contextlib.suppress(Exception):

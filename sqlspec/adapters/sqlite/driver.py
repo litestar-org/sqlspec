@@ -18,6 +18,8 @@ from sqlspec.adapters.sqlite.core import (
     driver_profile,
     end_transaction,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     format_identifier,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
@@ -101,7 +103,14 @@ class SqliteDriver(SyncDriverAdapterBase):
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: SqliteDataDictionary | None = None
         self._rowid_target_cache: dict[Any, bool] = {}
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), SqliteDriver) else None
+        if cache_hit_hooks_unchanged(type(self), SqliteDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = self._rowid_target_cache
 
     @property

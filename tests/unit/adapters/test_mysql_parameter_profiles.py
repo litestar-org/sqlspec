@@ -75,7 +75,7 @@ async def test_cached_literal_placeholder_is_escaped(adapter: str, class_name: s
     cached = Mock(compiled_sql="select '%s', %s")
     execute = Mock(return_value="result") if adapter == "pymysql" else AsyncMock(return_value="result")
     with (
-        patch.object(driver_type, "_cached_statement", return_value=Mock()),
+        patch.object(driver_type, "_build_cached_statement", return_value=Mock()),
         patch.object(driver_type, "_execute_cached_statement", execute),
     ):
         result = driver._execute_cache_hit("select '%s', ?", (1,), cached)

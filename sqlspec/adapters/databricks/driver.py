@@ -1179,7 +1179,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         """Apply statement correlation and Databricks row semantics on cache hits."""
-        statement = self._cached_statement(
+        statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         try:

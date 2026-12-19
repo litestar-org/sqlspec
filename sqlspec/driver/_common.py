@@ -2219,6 +2219,7 @@ class CommonDriverAttributesMixin:
                 total_statements=execution_result.statement_count or 0,
                 successful_statements=execution_result.successful_statements or 0,
                 metadata=execution_result.special_data or _DEFAULT_DML_METADATA,
+                trusted_row_format=True,
             )
 
         if execution_result.is_select_result:
@@ -2234,6 +2235,7 @@ class CommonDriverAttributesMixin:
                 metadata=select_metadata,
                 row_format=execution_result.row_format,
                 last_inserted_id=execution_result.last_inserted_id,
+                trusted_row_format=True,
             )
 
         return SQLResult(
@@ -2243,6 +2245,7 @@ class CommonDriverAttributesMixin:
             operation_type=statement.operation_type,
             last_inserted_id=execution_result.last_inserted_id,
             metadata=execution_result.special_data or _DEFAULT_DML_METADATA,
+            trusted_row_format=True,
         )
 
     def prepare_statement(
@@ -2571,8 +2574,6 @@ class CommonDriverAttributesMixin:
             expression_is_shared=True,
         )
         return SQL._create_cached_direct(sql, self.statement_config, direct_state, pooled=False)
-
-    _cached_statement = _build_cached_statement
 
     def _cached_many_statement(
         self,
