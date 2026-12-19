@@ -13,8 +13,6 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncDriverSessionContext", "SyncDriverSessionContext")
 
-_RESOLVED_DRIVER_CLASSES: "dict[type[Any], tuple[Any, type[Any]]]" = {}
-
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class SyncDriverSessionContext:
@@ -61,14 +59,7 @@ class SyncDriverSessionContext:
     def __enter__(self) -> Any:
         driver_cls = self._driver_class
         if driver_cls is None:
-            ctx_type = type(self)
-            resolver = ctx_type._resolve_driver_class
-            cached = _RESOLVED_DRIVER_CLASSES.get(ctx_type)
-            if cached is not None and cached[0] is resolver:
-                driver_cls = cached[1]
-            else:
-                driver_cls = self._resolve_driver_class()
-                _RESOLVED_DRIVER_CLASSES[ctx_type] = (resolver, driver_cls)
+            driver_cls = self._resolve_driver_class()
         self._connection = self._acquire_connection()
         try:
             statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
@@ -146,14 +137,7 @@ class AsyncDriverSessionContext:
     async def __aenter__(self) -> Any:
         driver_cls = self._driver_class
         if driver_cls is None:
-            ctx_type = type(self)
-            resolver = ctx_type._resolve_driver_class
-            cached = _RESOLVED_DRIVER_CLASSES.get(ctx_type)
-            if cached is not None and cached[0] is resolver:
-                driver_cls = cached[1]
-            else:
-                driver_cls = self._resolve_driver_class()
-                _RESOLVED_DRIVER_CLASSES[ctx_type] = (resolver, driver_cls)
+            driver_cls = self._resolve_driver_class()
         self._connection = await self._acquire_connection()
         enter_error: BaseException | None = None
         try:

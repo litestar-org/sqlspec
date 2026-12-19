@@ -499,8 +499,8 @@ def test_duckdb_provide_session_handles_five_arg_session_context_without_driver_
         config.close_pool()
 
 
-def test_driver_session_context_caches_resolved_driver_class_when_omitted() -> None:
-    """Direct SyncDriverSessionContext subclasses cache _resolve_driver_class across repeated entries."""
+def test_driver_session_context_skips_resolver_when_driver_class_passed() -> None:
+    """Passing driver_class explicitly bypasses _resolve_driver_class while omitting it resolves dynamically."""
     resolve_calls = 0
 
     class _CountingSyncSessionContext(SyncDriverSessionContext):
@@ -519,15 +519,27 @@ def test_driver_session_context_caches_resolved_driver_class_when_omitted() -> N
             statement_config=config,
             driver_features={},
             prepare_driver=lambda drv: drv,
+            driver_class=_DummySyncDriver,
         )
         with ctx as driver:
             assert isinstance(driver, _DummySyncDriver)
+    assert resolve_calls == 0
+
+    fallback_ctx = _CountingSyncSessionContext(
+        acquire_connection=object,
+        release_connection=lambda _conn, **_kw: None,
+        statement_config=config,
+        driver_features={},
+        prepare_driver=lambda drv: drv,
+    )
+    with fallback_ctx as driver:
+        assert isinstance(driver, _DummySyncDriver)
     assert resolve_calls == 1
 
 
 @pytest.mark.anyio
-async def test_async_driver_session_context_caches_resolved_driver_class_when_omitted() -> None:
-    """Direct AsyncDriverSessionContext subclasses cache _resolve_driver_class across repeated entries."""
+async def test_async_driver_session_context_skips_resolver_when_driver_class_passed() -> None:
+    """Passing driver_class explicitly bypasses async _resolve_driver_class while omitting it resolves dynamically."""
     resolve_calls = 0
 
     class _CountingAsyncSessionContext(AsyncDriverSessionContext):
@@ -552,9 +564,21 @@ async def test_async_driver_session_context_caches_resolved_driver_class_when_om
             statement_config=config,
             driver_features={},
             prepare_driver=lambda drv: drv,
+            driver_class=_DummyAsyncDriver,
         )
         async with ctx as driver:
             assert isinstance(driver, _DummyAsyncDriver)
+    assert resolve_calls == 0
+
+    fallback_ctx = _CountingAsyncSessionContext(
+        acquire_connection=_acquire,
+        release_connection=_release,
+        statement_config=config,
+        driver_features={},
+        prepare_driver=lambda drv: drv,
+    )
+    async with fallback_ctx as driver:
+        assert isinstance(driver, _DummyAsyncDriver)
     assert resolve_calls == 1
 
 
