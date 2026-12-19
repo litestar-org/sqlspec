@@ -344,6 +344,10 @@ class ParameterValidator:
         self._last_entry: tuple[str, str | None, list[ParameterInfo]] | None = None
         self._lock = threading.Lock()
 
+    def __reduce__(self) -> "tuple[type[ParameterValidator], tuple[int]]":
+        """Reconstruct a fresh validator with an unlocked cache when pickled or copied."""
+        return (ParameterValidator, (self._cache_max_size,))
+
     def set_cache_max_size(self, cache_max_size: int) -> None:
         """Update the maximum cache size for parameter metadata."""
         with self._lock:

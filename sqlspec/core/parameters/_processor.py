@@ -163,6 +163,13 @@ def value_fingerprint(parameters: "ParameterPayload") -> Any:
     return ("values", repr(parameters))
 
 
+def _restore_parameter_processor(
+    converter: "ParameterConverter | None", validator: "ParameterValidator | None", cache_max_size: int
+) -> "ParameterProcessor":
+    """Reconstruct a ParameterProcessor with a fresh lock during unpickling or deepcopy."""
+    return ParameterProcessor(converter=converter, validator=validator, cache_max_size=cache_max_size)
+
+
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class ParameterProcessor:
@@ -214,6 +221,12 @@ class ParameterProcessor:
                 self._converter.validator = validator
             if validator_cache_max_size is not None and isinstance(self._validator, ParameterValidator):
                 self._validator.set_cache_max_size(validator_cache_max_size)
+
+    def __reduce__(
+        self,
+    ) -> "tuple[Callable[[ParameterConverter | None, ParameterValidator | None, int], ParameterProcessor], tuple[ParameterConverter, ParameterValidator, int]]":
+        """Reconstruct a fresh processor with an unlocked cache when pickled or copied."""
+        return (_restore_parameter_processor, (self._converter, self._validator, self._cache_max_size))
 
     def clear_cache(self) -> None:
         """Clear cached processing results and reset stats."""
