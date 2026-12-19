@@ -170,7 +170,10 @@ class DeletedEvent(msgspec.Struct, tag="deleted"):
 
 box = to_value_type(b'{"value": 42}', Box[int])
 events = to_schema(
-    [{"type": "created", "id": 1}, {"type": "deleted", "id": 2, "reason": "expired"}],
+    [
+        {"type": "created", "id": 1},
+        {"type": "deleted", "id": 2, "reason": "expired"},
+    ],
     schema_type=CreatedEvent | DeletedEvent,
 )
 ```

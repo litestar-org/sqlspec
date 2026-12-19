@@ -2444,3 +2444,121 @@ def test_msgspec_dumper_to_builtins_runtime_type_error_falls_back_cleanly() -> N
     assert type(dumped_outer["wide"]["a"]) is _CustomInt
     assert serialize_collection([outer_obj], exclude_unset=True) == [dumped_outer]
     assert outer_pipe.dump_many(item for item in (outer_obj,)) == [dumped_outer]
+
+
+def test_msgspec_dumper_bare_typing_tuple_disables_to_builtins_and_preserves_values() -> None:
+    """Unparameterized typing.Tuple disables to_builtins while empty tuple annotations remain eligible."""
+    import typing
+    from enum import Enum
+
+    import msgspec
+
+    from sqlspec.utils.serializers._schema import MsgspecDumper, _field_type_supports_to_builtins
+
+    class _Color(Enum):
+        RED = "red"
+
+    bare_typing_tuple = typing.__dict__["Tuple"]
+    assert _field_type_supports_to_builtins(bare_typing_tuple, wire_format=False) is False
+    assert _field_type_supports_to_builtins(tuple, wire_format=False) is False
+    assert _field_type_supports_to_builtins(tuple[()], wire_format=False) is True
+    assert _field_type_supports_to_builtins(bare_typing_tuple[()], wire_format=False) is True
+
+    bare_tuple_struct = msgspec.defstruct("_BareTypingTupleStruct", [("items", bare_typing_tuple)])
+    sample = bare_tuple_struct(items=(_Color.RED, {1, 2}, frozenset({3})))
+
+    reset_serializer_cache()
+    pipe_exclude = get_collection_serializer(sample, exclude_unset=True)
+    dumper_exclude = getattr(pipe_exclude, "_dump")
+    assert isinstance(dumper_exclude, MsgspecDumper)
+    assert dumper_exclude._use_to_builtins is False
+
+    dumped_exclude = schema_dump(sample, exclude_unset=True)
+    dumped_include = schema_dump(sample, exclude_unset=False)
+    batch_exclude = serialize_collection([sample, sample], exclude_unset=True)
+    batch_include = serialize_collection([sample, sample], exclude_unset=False)
+
+    assert dumped_exclude == dumped_include
+    assert batch_exclude == batch_include == [dumped_include, dumped_include]
+    for candidate in (dumped_exclude, dumped_include, batch_exclude[0], batch_include[0]):
+        items = candidate["items"]
+        assert type(items) is tuple
+        assert items[0] is _Color.RED
+        assert type(items[1]) is set
+        assert items[1] == {1, 2}
+        assert type(items[2]) is frozenset
+        assert items[2] == frozenset({3})
+
+
+def test_generic_msgspec_alias_does_not_poison_structural_cache_or_dumpers() -> None:
+    """Parameterized msgspec GenericAlias raises TypeError in to_json without poisoning caches."""
+    import typing
+    from typing import Generic, TypeVar
+
+    import msgspec
+
+    from sqlspec.utils.serializers._json import JSONTypeEncoder, MsgspecSerializer, StandardLibSerializer
+    from sqlspec.utils.serializers._schema import MsgspecDumper, SchemaSerializer
+
+    t_val = TypeVar("t_val")
+
+    class _Box(msgspec.Struct, Generic[t_val]):
+        value: t_val
+
+    class _Holder(msgspec.Struct):
+        payload: Any
+
+    alias = _Box[int]
+    other_alias = typing.__dict__["List"][int]
+    assert type(alias) is type(other_alias)
+
+    reset_serializer_cache()
+    with pytest.raises(TypeError, match="unsupported"):
+        to_json(alias)
+    with pytest.raises(TypeError, match="unsupported"):
+        MsgspecSerializer().encode(alias)
+    with pytest.raises(TypeError, match="unsupported"):
+        StandardLibSerializer().encode(alias)
+
+    assert JSONTypeEncoder._structural_cache.get(type(alias)) is None
+    with pytest.raises(TypeError, match="unsupported"):
+        to_json(other_alias)
+    assert json.loads(to_json(_Box[int](value=42))) == {"value": 42}
+
+    dumper, _ = SchemaSerializer.resolve_dumper(alias, exclude_unset=True, wire_format=False)
+    assert not isinstance(dumper, MsgspecDumper)
+    assert schema_dump(_Holder(payload=alias), exclude_unset=True) == {"payload": alias}
+    assert schema_dump(_Holder(payload=_Box), exclude_unset=True) == {"payload": _Box}
+
+
+def test_msgspec_dumper_flat_small_struct_single_and_batch_enum_subtype_parity() -> None:
+    """Flat 1-5 field Structs preserve IntEnum/StrEnum runtime subtypes identically across single and batch dumps."""
+    from enum import IntEnum, StrEnum
+
+    import msgspec
+
+    class _Code(IntEnum):
+        OK = 200
+
+    class _Mode(StrEnum):
+        FAST = "fast"
+
+    class _FlatPair(msgspec.Struct):
+        code: int
+        mode: str
+        note: str | msgspec.UnsetType = msgspec.UNSET
+
+    item = _FlatPair(code=_Code.OK, mode=_Mode.FAST)
+    reset_serializer_cache()
+    pipeline = get_collection_serializer(item, exclude_unset=True)
+
+    single = schema_dump(item, exclude_unset=True)
+    batch_one = serialize_collection([item], exclude_unset=True)
+    batch_two = serialize_collection([item, item], exclude_unset=True)
+    dump_many_list = pipeline.dump_many([item, item])
+    dump_many_gen = pipeline.dump_many(entry for entry in (item, item))
+
+    for candidate in (single, batch_one[0], batch_two[0], batch_two[1], dump_many_list[0], dump_many_gen[0]):
+        assert candidate == {"code": _Code.OK, "mode": _Mode.FAST}
+        assert type(candidate["code"]) is _Code
+        assert type(candidate["mode"]) is _Mode

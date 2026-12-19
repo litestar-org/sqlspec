@@ -176,7 +176,11 @@ class JSONTypeEncoder:
                     resolved = dataclass_to_dict
                 elif is_attrs_instance(value):
                     resolved = _dump_attrs_instance
-                elif not isinstance(value, type) and is_msgspec_struct(value):
+                elif (
+                    not isinstance(value, type)
+                    and hasattr(value_type, "__struct_fields__")
+                    and is_msgspec_struct(value)
+                ):
                     resolved = _dump_msgspec_struct
                 else:
                     resolved = None

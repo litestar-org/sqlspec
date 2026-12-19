@@ -293,6 +293,11 @@ class MsgspecDumper:
 
     def dump_many(self, items: "Iterable[Any]") -> "list[dict[str, Any]]":
         """Dump an iterable of msgspec Struct instances into dictionaries."""
+        if self._is_flat:
+            if not self._exclude_unset:
+                return self._dump_flat_include_unset_many(items)
+            if self._arity <= _FIVE_FIELDS:
+                return self._dump_flat_exclude_unset_many(items)
         if self._use_to_builtins and msgspec_to_builtins is not None and type(items) is list:
             if not items:
                 return []
@@ -310,8 +315,6 @@ class MsgspecDumper:
                 except TypeError:
                     pass
         if self._is_flat:
-            if not self._exclude_unset:
-                return self._dump_flat_include_unset_many(items)
             return self._dump_flat_exclude_unset_many(items)
         field_pairs = self._field_pairs
         exclude_unset = self._exclude_unset
@@ -333,6 +336,11 @@ class MsgspecDumper:
         return [self._dump_struct(item, field_pairs, exclude_unset, wire_format) for item in items]
 
     def _dump_exact_list(self, items: "list[Any]") -> "list[dict[str, Any]]":
+        if self._is_flat:
+            if not self._exclude_unset:
+                return self._dump_flat_include_unset_many(items)
+            if self._arity <= _FIVE_FIELDS:
+                return self._dump_flat_exclude_unset_many(items)
         if self._use_to_builtins and msgspec_to_builtins is not None:
             try:
                 return cast(
@@ -341,8 +349,6 @@ class MsgspecDumper:
             except TypeError:
                 pass
         if self._is_flat:
-            if not self._exclude_unset:
-                return self._dump_flat_include_unset_many(items)
             return self._dump_flat_exclude_unset_many(items)
         field_pairs = self._field_pairs
         exclude_unset = self._exclude_unset
@@ -586,10 +592,13 @@ class MsgspecDumper:
 
     @classmethod
     def _dump_nested(cls, value: Any, *, exclude_unset: bool, wire_format: bool) -> Any:
-        if value is None or type(value) in _SCALAR_PASSTHROUGH_TYPES:
+        if value is None or isinstance(value, type):
             return value
-        if is_msgspec_struct(value):
-            field_pairs, is_flat, supports_to_builtins = cls.resolve_plan(type(value), wire_format=wire_format)
+        value_type = type(value)
+        if value_type in _SCALAR_PASSTHROUGH_TYPES:
+            return value
+        if hasattr(value_type, "__struct_fields__") and is_msgspec_struct(value):
+            field_pairs, is_flat, supports_to_builtins = cls.resolve_plan(value_type, wire_format=wire_format)
             if is_flat and not exclude_unset and not wire_format and msgspec_asdict is not None:
                 return msgspec_asdict(value)
             if exclude_unset and supports_to_builtins and msgspec_to_builtins is not None:
@@ -600,7 +609,6 @@ class MsgspecDumper:
                 except TypeError:
                     pass
             return cls._dump_struct(value, field_pairs, exclude_unset, wire_format)
-        value_type = type(value)
         if value_type is list or isinstance(value, list):
             return [cls._dump_nested(item, exclude_unset=exclude_unset, wire_format=wire_format) for item in value]
         if value_type is tuple or isinstance(value, tuple):
@@ -1188,7 +1196,7 @@ class SchemaSerializer:
         if is_pydantic_model(sample):
             dumper = PydanticDumper.for_type(type(sample), exclude_unset=exclude_unset)
             return (dumper, dumper.is_cacheable)
-        if is_msgspec_struct(sample):
+        if not isinstance(sample, type) and hasattr(type(sample), "__struct_fields__") and is_msgspec_struct(sample):
             return (MsgspecDumper.for_type(type(sample), exclude_unset=exclude_unset, wire_format=wire_format), True)
         if is_attrs_instance(sample):
             return (AttrsDumper.for_type(type(sample)), True)
@@ -1626,6 +1634,8 @@ def _field_type_supports_to_builtins(
             args[0], wire_format=wire_format, depth=depth + 1, seen=seen
         )
     if origin is tuple:
+        if getattr(field_type, "__args__", None) is None:
+            return False
         if not args or args == ((),):
             return True
         found_non_ellipsis = False

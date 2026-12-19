@@ -22,7 +22,6 @@ from sqlspec.utils.schema._coercers import (
     _convert_to_date,
     _convert_to_datetime,
     _convert_to_time,
-    _ensure_json_parsed,
     is_sequence_input,
     partial_evict_dict,
 )
@@ -399,23 +398,27 @@ class MsgspecCodec:
             _UUID_UTILS_TYPE = None
 
     def decode_json_value(self, value: "str | bytes | bytearray | memoryview", schema_type: Any) -> Any:
-        """Decode a JSON string or buffer directly into a msgspec target in a single C pass.
+        """Decode a JSON string or buffer into a msgspec target.
 
-        Falls back to parsed JSON conversion on ``MsgspecValidationError`` when field alias
-        normalization (``has_renames``) or JSON array payloads apply.
+        Uses a single-pass ``msgspec.json.Decoder`` when ``schema_type`` has no field renames,
+        falling back to :meth:`convert` for JSON array payloads. When ``plan.has_renames`` is
+        True, parses JSON first and delegates to :meth:`convert` so Python-named, encoded, and
+        mixed keys on defaulted or optional fields are never silently dropped.
         """
+        plan = self.get_plan(schema_type)
+        if plan.has_renames:
+            from msgspec.json import decode as json_decode
+
+            parsed = json_decode(value)
+            return self.convert(parsed, schema_type)
         decoder = self._get_json_decoder(schema_type)
         try:
             return decoder.decode(value)
         except MsgspecValidationError:
-            plan = self.get_plan(schema_type)
-            if isinstance(value, str):
-                parsed = _ensure_json_parsed(value)
-            else:
-                from msgspec.json import decode as json_decode
+            from msgspec.json import decode as json_decode
 
-                parsed = json_decode(value)
-            if plan.has_renames or is_sequence_input(parsed):
+            parsed = json_decode(value)
+            if is_sequence_input(parsed):
                 return self.convert(parsed, schema_type)
             raise
 
