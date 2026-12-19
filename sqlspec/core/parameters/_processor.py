@@ -69,6 +69,9 @@ _TYPE_COERCION_DISPATCHERS_BY_ID: Final[
     dict[int, tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]]
 ] = {}
 _TYPE_COERCION_PASSTHROUGH: Final[dict[int, tuple[TypeDispatcher[Callable[[Any], Any]], frozenset[type]]]] = {}
+_TYPE_COERCION_FALLBACKS_CACHE: Final[
+    dict[tuple[TypeCoercionFallback, ...], tuple[TypeCoercionFallback, ...]]
+] = {}
 
 
 def structural_fingerprint(parameters: "ParameterPayload", is_many: bool = False) -> Any:
@@ -2273,7 +2276,17 @@ def type_coercion_fallbacks(
         items = tuple(type_coercion_map.items())
         type_coercion_map._fallbacks = items
         return items
-    return tuple(type_coercion_map.items())
+    items = tuple(type_coercion_map.items())
+    try:
+        cached = _TYPE_COERCION_FALLBACKS_CACHE.get(items)
+    except TypeError:
+        return items
+    if cached is not None:
+        return cached
+    if len(_TYPE_COERCION_FALLBACKS_CACHE) >= _FALLBACK_CACHE_MAX_SIZE:
+        _TYPE_COERCION_FALLBACKS_CACHE.clear()
+    _TYPE_COERCION_FALLBACKS_CACHE[items] = items
+    return items
 
 
 def apply_type_coercion(
@@ -2323,6 +2336,7 @@ def clear_type_coercion_caches() -> None:
     _TYPE_COERCION_DISPATCHERS.clear()
     _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
     _TYPE_COERCION_PASSTHROUGH.clear()
+    _TYPE_COERCION_FALLBACKS_CACHE.clear()
 
 
 def _make_cache_key_tuple(
