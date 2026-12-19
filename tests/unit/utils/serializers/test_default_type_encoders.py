@@ -450,3 +450,134 @@ def test_behavioural_equivalence_battery() -> None:
     assert decoded["p"] == str(Path("/tmp/x"))
     assert decoded["ip"] == "10.0.0.1"
     assert sorted(decoded["s"]) == [1, 2, 3]
+
+
+def test_to_json_path_does_not_import_optional_encoder_modules() -> None:
+    """Encoding Path or dataclasses via to_json must not import numpy, pydantic, asyncpg, or uuid_utils."""
+    script = """
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from sqlspec.utils.serializers import to_json
+
+optional_mods = ("numpy", "pydantic", "asyncpg", "uuid_utils", "fastnanoid")
+assert [m for m in optional_mods if m in sys.modules] == []
+
+encoded_path = to_json({"p": Path("/tmp")})
+assert json.loads(encoded_path) == {"p": "/tmp"}
+assert [m for m in optional_mods if m in sys.modules] == []
+
+@dataclass
+class Box:
+    label: str
+
+encoded_box = to_json({"box": Box(label="ok")})
+assert json.loads(encoded_box) == {"box": {"label": "ok"}}
+assert [m for m in optional_mods if m in sys.modules] == []
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("target", ["pydantic", "numpy", "uuid_utils"])
+def test_to_json_loads_only_caller_imported_optional_module(target: str) -> None:
+    """Encoding an optional-library value loads only that library's encoder without pulling siblings."""
+    if target == "pydantic" and not PYDANTIC_INSTALLED:
+        pytest.skip("pydantic not installed")
+    if target == "numpy" and not NUMPY_INSTALLED:
+        pytest.skip("numpy not installed")
+    if target == "uuid_utils":
+        pytest.importorskip("uuid_utils")
+
+    if target == "pydantic":
+        body = """
+from pydantic import BaseModel
+
+class Payload(BaseModel):
+    identifier: int
+    label: str
+
+assert json.loads(to_json({"payload": Payload(identifier=1, label="alpha")})) == {
+    "payload": {"identifier": 1, "label": "alpha"}
+}
+forbidden = ("numpy", "asyncpg", "uuid_utils", "fastnanoid")
+"""
+    elif target == "numpy":
+        body = """
+import numpy as np
+
+assert json.loads(to_json({"arr": np.array([1, 2]), "scalar": np.int64(3)})) == {
+    "arr": [1, 2],
+    "scalar": 3,
+}
+forbidden = ("pydantic", "asyncpg", "uuid_utils", "fastnanoid")
+"""
+    else:
+        body = """
+import uuid_utils
+
+value = uuid_utils.uuid4()
+assert json.loads(to_json({"id": value})) == {"id": str(value)}
+forbidden = ("numpy", "pydantic", "asyncpg", "fastnanoid")
+"""
+
+    script = f"""
+import json
+import sys
+
+from sqlspec.utils.serializers import to_json
+{body}
+leaked = [m for m in forbidden if m in sys.modules]
+assert leaked == [], f"unexpected optional modules loaded: {{leaked}}"
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not (MSGSPEC_INSTALLED and PYDANTIC_INSTALLED), reason="msgspec and pydantic are required")
+def test_msgspec_serializer_pydantic_raw_passthrough_and_overrides() -> None:
+    """MsgspecSerializer uses msgspec.Raw for uncustomized Pydantic v2 while honoring overrides."""
+    import msgspec
+    from pydantic import BaseModel, ConfigDict
+
+    class Payload(BaseModel):
+        identifier: int
+        label: str
+
+    class CustomDumpPayload(BaseModel):
+        identifier: int
+
+        def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+            base = super().model_dump(**kwargs)
+            base["custom"] = True
+            return base
+
+    class DeferredPayload(BaseModel):
+        model_config = ConfigDict(defer_build=True)
+        identifier: int
+
+    payload = Payload(identifier=7, label="beta")
+    serializer = MsgspecSerializer()
+    assert json.loads(serializer.encode({"p": payload})) == {"p": {"identifier": 7, "label": "beta"}}
+    assert serializer.decode_jsonl(serializer.encode_jsonl([{"p": payload}])) == [
+        {"p": {"identifier": 7, "label": "beta"}}
+    ]
+
+    hook_result = serializer._msgspec_enc_hook(payload)
+    assert isinstance(hook_result, msgspec.Raw)
+    assert not isinstance(DEFAULT_TYPE_ENCODERS[BaseModel](payload), msgspec.Raw)
+    assert normalize_json_builtins({"p": payload}) == {"p": {"identifier": 7, "label": "beta"}}
+
+    base_override = MsgspecSerializer(type_encoders={BaseModel: lambda m: {"override": m.identifier}})
+    assert json.loads(base_override.encode({"p": payload})) == {"p": {"override": 7}}
+
+    sub_override = MsgspecSerializer(type_encoders={Payload: lambda m: f"sub:{m.label}"})
+    assert json.loads(sub_override.encode({"p": payload})) == {"p": "sub:beta"}
+
+    custom_dump = CustomDumpPayload(identifier=9)
+    assert json.loads(serializer.encode({"p": custom_dump})) == {"p": {"identifier": 9, "custom": True}}
+
+    incomplete = DeferredPayload.model_construct(identifier=3)
+    assert json.loads(serializer.encode({"p": incomplete})) == {"p": {"identifier": 3}}

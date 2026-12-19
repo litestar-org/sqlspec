@@ -83,28 +83,33 @@ def test_uuid_construction_helpers_return_stdlib_uuid() -> None:
     assert type(uuid_from_int(expected.int)) is UUID
 
 
-def test_uuid_from_string_uses_cached_rust_parser(monkeypatch: pytest.MonkeyPatch) -> None:
-    """String parsing uses uuid-utils internally while returning stdlib UUID."""
-    import sqlspec.utils.uuids as _uuids
+def test_uuid_from_string_uses_stdlib_directly_without_importing_uuid_utils() -> None:
+    """String parsing constructs stdlib UUID directly without importing uuid_utils."""
+    import subprocess
+    import sys
 
     expected = UUID("12345678-1234-5678-1234-567812345678")
-    calls: list[str] = []
 
-    class RustUuid:
-        def __init__(self, value: str) -> None:
-            calls.append(value)
-            self.int = expected.int
+    for raw in (str(expected), expected.hex, f"{{{expected}}}", f"urn:uuid:{expected}"):
+        result = uuid_from_string(raw)
+        assert result == expected
+        assert type(result) is UUID
 
-    class FakeUuidUtils:
-        UUID = RustUuid
+    with pytest.raises(ValueError):
+        uuid_from_string("not-a-uuid")
 
-    monkeypatch.setattr(_uuids, "_uuid_utils_native_mod", FakeUuidUtils())
+    script = """
+import sys
+from uuid import UUID
+from sqlspec.utils.uuids import uuid_from_string
 
-    result = _uuids.uuid_from_string(str(expected))
-
-    assert result == expected
-    assert type(result) is UUID
-    assert calls == [str(expected)]
+parsed = uuid_from_string("12345678-1234-5678-1234-567812345678")
+assert type(parsed) is UUID
+assert "uuid_utils" not in sys.modules
+assert "fastnanoid" not in sys.modules
+"""
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_accelerated_uuid_helpers_return_stdlib_uuid_instances() -> None:
@@ -282,22 +287,51 @@ def test_nanoid_installed_flag() -> None:
     assert isinstance(bool(NANOID_INSTALLED), bool)
 
 
-def test_uuid_utils_module_cache_is_import_time_reference() -> None:
-    """uuid_utils is resolved once at import via import_optional and cached."""
-    import sqlspec.utils.uuids as _uuids
+def test_uuid_utils_module_cache_is_lazy_until_first_use() -> None:
+    """uuid_utils is not imported on module import and caches lazily on first generation call."""
+    import subprocess
+    import sys
 
-    module = _uuids._uuid_utils_mod  # pyright: ignore[reportPrivateUsage]
-    assert bool(_uuids.UUID_UTILS_INSTALLED) == (module is not None)
-    assert module is None or hasattr(module, "uuid4")
+    script = """
+import sys
+import sqlspec.utils.uuids as _uuids
+
+assert "uuid_utils" not in sys.modules
+assert "fastnanoid" not in sys.modules
+assert _uuids._uuid_utils_mod is _uuids._UNSET
+assert _uuids._fastnanoid_mod is _uuids._UNSET
+
+_ = _uuids.uuid4()
+module = _uuids._uuid_utils_mod
+assert bool(_uuids.UUID_UTILS_INSTALLED) == (module is not None)
+assert module is None or hasattr(module, "uuid4")
+assert "fastnanoid" not in sys.modules
+"""
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
 
 
-def test_fastnanoid_module_cache_is_import_time_reference() -> None:
-    """fastnanoid is resolved once at import via import_optional and cached."""
-    import sqlspec.utils.uuids as _uuids
+def test_fastnanoid_module_cache_is_lazy_until_first_use() -> None:
+    """fastnanoid is not imported on module import and caches lazily on first nanoid call."""
+    import subprocess
+    import sys
 
-    module = _uuids._fastnanoid_mod  # pyright: ignore[reportPrivateUsage]
-    assert bool(_uuids.NANOID_INSTALLED) == (module is not None)
-    assert module is None or callable(getattr(module, "generate", None))
+    script = """
+import sys
+import sqlspec.utils.uuids as _uuids
+
+assert "uuid_utils" not in sys.modules
+assert "fastnanoid" not in sys.modules
+assert _uuids._fastnanoid_mod is _uuids._UNSET
+
+_ = _uuids.nanoid()
+module = _uuids._fastnanoid_mod
+assert bool(_uuids.NANOID_INSTALLED) == (module is not None)
+assert module is None or callable(getattr(module, "generate", None))
+assert "uuid_utils" not in sys.modules
+"""
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_uuid4_reads_cached_uuid_utils_module(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -640,13 +674,12 @@ def test_uuid5_produces_known_uuid() -> None:
 
 @pytest.mark.parametrize("use_accelerated", [True, False], ids=["uuid-utils-available", "stdlib-fallback"])
 def test_uuid_backend_availability_paths(monkeypatch: pytest.MonkeyPatch, use_accelerated: bool) -> None:
-    """UUID helpers route through uuid_utils/uuid_utils.compat when available and fall back to stdlib."""
+    """UUID helpers route through uuid_utils.compat when available and fall back to stdlib."""
     import uuid as _uuid_mod
 
     import sqlspec.utils.uuids as _uuids
 
     compat_calls: list[str] = []
-    native_calls: list[str] = []
     sample_uuid = UUID("12345678-1234-4234-8234-123456789abc")
 
     class _FakeCompat:
@@ -675,17 +708,8 @@ def test_uuid_backend_availability_paths(monkeypatch: pytest.MonkeyPatch, use_ac
             compat_calls.append("uuid7")
             return sample_uuid
 
-    class _FakeRustUuid:
-        def __init__(self, value: str) -> None:
-            native_calls.append(value)
-            self.int = sample_uuid.int
-
-    class _FakeNative:
-        UUID = _FakeRustUuid
-
     monkeypatch.setattr(_uuids, "UUID_UTILS_INSTALLED", use_accelerated)
     monkeypatch.setattr(_uuids, "_uuid_utils_mod", _FakeCompat() if use_accelerated else None)
-    monkeypatch.setattr(_uuids, "_uuid_utils_native_mod", _FakeNative() if use_accelerated else None)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -697,14 +721,12 @@ def test_uuid_backend_availability_paths(monkeypatch: pytest.MonkeyPatch, use_ac
         v7 = _uuids.uuid7()
 
     assert all(type(value) is UUID for value in (parsed, v3, v4, v5, v6, v7))
+    assert parsed == sample_uuid
     if use_accelerated:
-        assert native_calls == [str(sample_uuid)]
         assert compat_calls == ["uuid3:item", "uuid4", "uuid5:item", "uuid6", "uuid7"]
         assert caught == []
     else:
-        assert native_calls == []
         assert compat_calls == []
-        assert parsed == sample_uuid
         assert v3.version == 3
         assert v4.version == 4
         assert v5.version == 5

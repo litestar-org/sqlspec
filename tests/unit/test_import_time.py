@@ -20,6 +20,8 @@ FORBIDDEN = (
     "asyncpg",
     "rich",
     "sqlglot",
+    "uuid_utils",
+    "fastnanoid",
 )
 
 
@@ -62,6 +64,25 @@ if {block_asyncpg!r}:
 from sqlspec.utils.serializers import to_json
 assert json.loads(to_json({{'value': 1}})) == {{'value': 1}}
 assert 'asyncpg' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+
+
+def test_uuids_and_serializers_avoid_eager_optional_imports() -> None:
+    """Importing uuids and encoding Path via to_json pull zero optional packages."""
+    script = """
+import json
+import sys
+from pathlib import Path
+
+from sqlspec.utils.serializers import to_json
+from sqlspec.utils.uuids import uuid_from_string
+
+forbidden = ("numpy", "pydantic", "asyncpg", "uuid_utils", "fastnanoid")
+assert [name for name in forbidden if name in sys.modules] == []
+assert str(uuid_from_string("12345678-1234-5678-1234-567812345678")) == "12345678-1234-5678-1234-567812345678"
+assert json.loads(to_json({"p": Path("/tmp")})) == {"p": "/tmp"}
+assert [name for name in forbidden if name in sys.modules] == []
 """
     subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
 

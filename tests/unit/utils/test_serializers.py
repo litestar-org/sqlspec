@@ -1116,7 +1116,143 @@ def test_msgspec_serializer_jsonl_encode_and_decode(monkeypatch: pytest.MonkeyPa
     assert serializer.decode_jsonl(encoded.decode("utf-8")) == rows
 
     monkeypatch.setattr(msgspec, "__version__", "0.22.0")
-    assert MsgspecSerializer._msgspec_supports_encode_lines(msgspec.json.Encoder) is False
+    assert MsgspecSerializer._supports_encode_lines(msgspec.json.Encoder) is False
+    assert not hasattr(MsgspecSerializer, "_msgspec_supports_encode_lines")
+
+    from sqlspec.utils.serializers import _json as json_module
+
+    assert hasattr(json_module, "_dump_msgspec_struct")
+    assert not hasattr(json_module, "_dump_msgspec_struct_fields")
+
+
+@pytest.mark.parametrize("serializer_name", ["msgspec", "orjson", "stdlib"])
+def test_json_serializers_decode_buffer_types_and_decode_bytes_parity(serializer_name: str) -> None:
+    """All JSON serializers decode bytes, bytearray, and memoryview with decode_bytes=False parity."""
+    from sqlspec.typing import MSGSPEC_INSTALLED, ORJSON_INSTALLED
+    from sqlspec.utils.serializers._json import MsgspecSerializer, OrjsonSerializer, StandardLibSerializer
+
+    serializer: MsgspecSerializer | OrjsonSerializer | StandardLibSerializer
+    if serializer_name == "msgspec":
+        if not MSGSPEC_INSTALLED:
+            pytest.skip("msgspec not installed")
+        serializer = MsgspecSerializer()
+    elif serializer_name == "orjson":
+        if not ORJSON_INSTALLED:
+            pytest.skip("orjson not installed")
+        serializer = OrjsonSerializer()
+    else:
+        serializer = StandardLibSerializer()
+
+    raw_bytes = b'{"a": 1, "text": "caf\xc3\xa9"}'
+    raw_bytearray = bytearray(raw_bytes)
+    raw_memoryview = memoryview(raw_bytes)
+    sliced_memoryview = memoryview(b"xx" + raw_bytes + b"yy")[2:-2]
+    expected = {"a": 1, "text": "café"}
+
+    for payload in (raw_bytes, raw_bytearray, raw_memoryview, sliced_memoryview):
+        assert serializer.decode(payload) == expected
+        assert serializer.decode(payload, decode_bytes=False) is payload
+
+    assert serializer.decode('{"a": 1}', decode_bytes=False) == {"a": 1}
+
+    jsonl_bytes = b'{"id":1}\n{"id":2}\n'
+    for jsonl_payload in (jsonl_bytes, bytearray(jsonl_bytes), memoryview(jsonl_bytes)):
+        assert serializer.decode_jsonl(jsonl_payload) == [{"id": 1}, {"id": 2}]
+    assert serializer.decode_jsonl(memoryview(b"")) == []
+    assert serializer.decode_jsonl(bytearray()) == []
+
+
+def test_from_json_and_from_jsonl_accept_bytearray_and_memoryview(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Public from_json and from_jsonl decode bytearray and memoryview including fallback jsonl."""
+    from sqlspec.typing import MSGSPEC_INSTALLED
+    from sqlspec.utils.serializers import from_jsonl
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    payload_bytes = b'{"a":1}'
+    mv = memoryview(payload_bytes)
+    ba = bytearray(payload_bytes)
+
+    assert from_json(mv) == {"a": 1}
+    assert from_json(ba) == {"a": 1}
+    assert from_json(mv, decode_bytes=False) is mv
+    assert from_json(ba, decode_bytes=False) is ba
+
+    jsonl_bytes = b'{"a":1}\n{"b":2}\n'
+    assert from_jsonl(memoryview(jsonl_bytes)) == [{"a": 1}, {"b": 2}]
+    assert from_jsonl(bytearray(jsonl_bytes)) == [{"a": 1}, {"b": 2}]
+
+    if MSGSPEC_INSTALLED:
+        serializer = MsgspecSerializer()
+        monkeypatch.setattr(serializer, "_use_decode_lines", False)
+        assert serializer.decode_jsonl(memoryview(jsonl_bytes)) == [{"a": 1}, {"b": 2}]
+        assert serializer.decode_jsonl(bytearray(jsonl_bytes)) == [{"a": 1}, {"b": 2}]
+
+
+def test_msgspec_serializer_uses_thread_local_encoders() -> None:
+    """MsgspecSerializer caches one msgspec.json.Encoder per thread for free-threading safety."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlspec.typing import MSGSPEC_INSTALLED
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    if not MSGSPEC_INSTALLED:
+        pytest.skip("msgspec not installed")
+
+    serializer = MsgspecSerializer()
+    creator_encoder = serializer._get_encoder()
+    assert serializer._get_encoder() is creator_encoder
+
+    barrier = threading.Barrier(4)
+
+    def worker(idx: int) -> tuple[int, int, str]:
+        barrier.wait(timeout=5)
+        first = serializer._get_encoder()
+        second = serializer._get_encoder()
+        encoded = serializer.encode({"worker": idx})
+        assert isinstance(encoded, str)
+        return (id(first), id(second), encoded)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(worker, range(4)))
+
+    worker_encoder_ids = set()
+    for idx, (first_id, second_id, encoded) in enumerate(results):
+        assert first_id == second_id
+        assert first_id != id(creator_encoder)
+        assert json.loads(encoded) == {"worker": idx}
+        worker_encoder_ids.add(first_id)
+    assert len(worker_encoder_ids) == 4
+
+
+def test_numpy_and_attrs_caches_respect_dependency_cache_generation() -> None:
+    """Cached numpy and attrs handles refresh cleanly after reset_dependency_cache()."""
+    from sqlspec.utils import module_loader
+    from sqlspec.utils.serializers import _json as json_module
+    from sqlspec.utils.serializers import _numpy as numpy_module
+
+    np = pytest.importorskip("numpy")
+    attrs = pytest.importorskip("attrs")
+
+    @attrs.define
+    class _Point:
+        x: int
+        y: int
+
+    arr = np.array([1, 2, 3])
+    assert numpy_array_enc_hook(arr) == [1, 2, 3]
+    first_np_gen = numpy_module._numpy_cache[0] if numpy_module._numpy_cache is not None else -1
+    assert json_module._dump_attrs_instance(_Point(1, 2)) == {"x": 1, "y": 2}
+    first_attrs_gen = json_module._attrs_asdict_cache[0] if json_module._attrs_asdict_cache is not None else -1
+
+    module_loader.reset_dependency_cache()
+
+    assert numpy_array_enc_hook(arr) == [1, 2, 3]
+    assert numpy_module._numpy_cache is not None
+    assert numpy_module._numpy_cache[0] > first_np_gen
+    assert json_module._dump_attrs_instance(_Point(3, 4)) == {"x": 3, "y": 4}
+    assert json_module._attrs_asdict_cache is not None
+    assert json_module._attrs_asdict_cache[0] > first_attrs_gen
 
 
 def test_lazy_type_encoders_snapshot_and_enc_hook_exact_lookup() -> None:
