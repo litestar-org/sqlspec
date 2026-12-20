@@ -148,6 +148,7 @@ def test_mypyc_mypy_args_and_options() -> None:
         ("sqlspec/utils/schema/_numpy.py", "compiled"),
         ("sqlspec/utils/schema/_pydantic.py", "compiled"),
         ("sqlspec/utils/schema/__init__.py", "interpreted"),
+        ("sqlspec/driver/_pool.py", "compiled"),
         ("sqlspec/driver/_wire.py", "compiled"),
         ("sqlspec/driver/_wire_arrow.py", "interpreted"),
         ("sqlspec/storage/_arrow_payload.py", "interpreted"),

@@ -43,6 +43,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Deferred request sessions compile with the driver package; attribute forwarding uses explicit getattr.",
     },
+    "sqlspec/driver/_pool.py": {
+        "classification": "compile_now",
+        "reason": "Shared compiled sync bounded, task-scoped, and async bounded connection pool bases using librt.threading.Lock and librt.time.time.",
+    },
     "sqlspec/adapters/oracledb/_plugins.py": {
         "classification": "keep_interpreted",
         "reason": "Cold-path Oracle cloud plugin loaders and SDK hook registry mutate dynamic module registries under RLock.",
