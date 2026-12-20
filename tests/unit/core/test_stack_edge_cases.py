@@ -7,7 +7,6 @@ import pytest
 from sqlspec import SQLResult, StatementStack
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.exceptions import StackExecutionError
-from tests.conftest import requires_interpreted
 
 pytestmark = pytest.mark.xdist_group("sqlite")
 
@@ -109,7 +108,6 @@ def test_fail_fast_rolls_back_new_transaction(sqlite_stack_session: "SqliteDrive
     assert _table_count(sqlite_stack_session) == 0
 
 
-@requires_interpreted
 def test_continue_on_error_commits_successes(sqlite_stack_session: "SqliteDriver") -> None:
     stack = (
         StatementStack()

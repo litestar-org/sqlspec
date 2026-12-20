@@ -87,7 +87,6 @@ def teradata_connection(monkeypatch):
     return conn, cursor
 
 
-@pytest.mark.anyio
 async def test_teradata_litestar_crud(teradata_connection) -> None:
     from datetime import UTC, datetime, timedelta
 
@@ -510,7 +509,6 @@ def test_teradata_memory_disabled_missing_and_duplicates(teradata_connection) ->
     assert conn.autocommit is True
 
 
-@pytest.mark.anyio
 async def test_teradata_litestar_catalog_lifecycle(monkeypatch) -> None:
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -550,7 +548,6 @@ async def test_teradata_litestar_catalog_lifecycle(monkeypatch) -> None:
     assert store._drop_table_sql() == ['DROP TABLE "LITESTAR_SESSION"']
 
 
-@pytest.mark.anyio
 async def test_teradata_litestar_missing_expiry_and_insert(teradata_connection) -> None:
     from datetime import UTC, datetime, timedelta
 

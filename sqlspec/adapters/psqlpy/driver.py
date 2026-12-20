@@ -29,6 +29,8 @@ from sqlspec.adapters.psqlpy.core import (
     default_statement_config,
     driver_profile,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     extract_rows_affected,
     fetch_dml_rowcount,
     format_execute_many_parameters,
@@ -112,7 +114,14 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
         self._transaction_active = False
         pooler_mode = self.driver_features.get("pooler_mode", "session")
         self._pooler_unprepared = pooler_mode in {"transaction", "statement"}
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), PsqlpyDriver) else None
+        if cache_hit_hooks_unchanged(type(self), PsqlpyDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self.driver_features, self._pooler_unprepared)
 
     @property

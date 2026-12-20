@@ -19,8 +19,6 @@ from sqlspec.adapters.asyncpg.litestar.store import AsyncpgStore
 from sqlspec.core import SQL, StatementConfig, StatementStack
 from sqlspec.exceptions import DatabaseConnectionError, DeadlockError, QueryTimeoutError
 
-pytestmark = pytest.mark.anyio
-
 
 async def test_storage_bridge_writes_client_converted_rows_without_native_export(tmp_path: Path) -> None:
     """Client-side storage export works without claiming native Arrow export."""

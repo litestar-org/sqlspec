@@ -1,13 +1,14 @@
 """Type coercion and serialization capabilities."""
 
-from typing import Any, Literal
+from typing import Any, Literal, final
 
 from mypy_extensions import mypyc_attr
 
 __all__ = ("TypeCoercionCapabilities",)
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class TypeCoercionCapabilities:
     """Type coercion capabilities supported by a database adapter."""
 

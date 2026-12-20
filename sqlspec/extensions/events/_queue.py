@@ -2,7 +2,6 @@
 
 import asyncio
 import math
-import threading
 import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -29,6 +28,11 @@ if TYPE_CHECKING:
     from sqlspec.config import DatabaseConfigProtocol
     from sqlspec.driver._async import AsyncDriverAdapterBase
     from sqlspec.driver._sync import SyncDriverAdapterBase
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("AsyncTableEventQueue", "SyncTableEventQueue", "build_queue_backend")
 
@@ -102,7 +106,7 @@ class _BaseTableEventQueue:
         self._statement_config = config.statement_config
         self._runtime = config.get_observability_runtime()
         self._dialect = str(self._statement_config.dialect or "").lower() if self._statement_config else ""
-        self._lease_lock = threading.Lock()
+        self._lease_lock = _Lock()
         self._leases: dict[str, tuple[str, datetime]] = {}
         self._table_name = normalize_queue_table_name(queue_table or _DEFAULT_TABLE)
         self._lease_seconds = 30 if lease_seconds is None else lease_seconds
@@ -191,10 +195,6 @@ class _BaseTableEventQueue:
         delay = poll_interval
         self._runtime.record_metric("events.poll.backoff", delay)
         return delay
-
-    def _reset_empty_poll_delay(self, channel: str) -> None:
-        """Clear any per-channel empty-poll backoff state."""
-        _ = channel
 
     def _claim_sql(self) -> str:
         return (
@@ -463,7 +463,6 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             if self._select_for_update:
                 event = self._claim_locked_candidate(channel)
                 if event is not None:
-                    self._reset_empty_poll_delay(channel)
                     return event
             else:
                 row = self._fetch_candidate(channel)
@@ -481,7 +480,6 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
             claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
-                self._reset_empty_poll_delay(channel)
                 return self._hydrate_claimed_event(row, leased_until)
         return None
 
@@ -495,9 +493,7 @@ class SyncTableEventQueue(_BaseTableEventQueue):
         rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
         claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
-            event = self._hydrate_claimed_event(row, leased_until)
-            self._reset_empty_poll_delay(event.channel)
-            return event
+            return self._hydrate_claimed_event(row, leased_until)
         return None
 
     def ack(self, event_id: str) -> bool:
@@ -776,7 +772,6 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             if self._select_for_update:
                 event = await self._claim_locked_candidate(channel)
                 if event is not None:
-                    self._reset_empty_poll_delay(channel)
                     return event
             else:
                 row = await self._fetch_candidate(channel)
@@ -791,7 +786,6 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
             claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
-                self._reset_empty_poll_delay(channel)
                 return await self._hydrate_claimed_event(row, leased_until)
         return None
 
@@ -805,9 +799,7 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
         claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
-            event = await self._hydrate_claimed_event(row, leased_until)
-            self._reset_empty_poll_delay(event.channel)
-            return event
+            return await self._hydrate_claimed_event(row, leased_until)
         return None
 
     async def ack(self, event_id: str) -> bool:

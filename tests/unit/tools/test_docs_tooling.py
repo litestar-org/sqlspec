@@ -15,6 +15,8 @@ from tools.docs.render_diagrams import DIAGRAM_NAMES, render_all_diagrams, rende
 from tools.docs.render_diagrams import main as render_diagrams_main
 from tools.docs.verify_docs_artifacts import BANNED_PHRASES
 
+pytestmark = pytest.mark.repo_meta
+
 __all__ = (
     "test_adapter_explorer_catalog_matches_live_ast_and_assets",
     "test_adapter_explorer_widget_contract",

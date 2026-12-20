@@ -21,6 +21,8 @@ from sqlspec.adapters.asyncpg.core import (
     default_statement_config,
     driver_profile,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     parse_status,
     resolve_many_rowcount,
 )
@@ -147,7 +149,14 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: AsyncpgDataDictionary | None = None
         self._transaction: Any = None
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), AsyncpgDriver) else None
+        if cache_hit_hooks_unchanged(type(self), AsyncpgDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
 
     @property
     def data_dictionary(self) -> "AsyncpgDataDictionary":
@@ -816,7 +825,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
     async def _execute_stack_operation_prepared(self, normalized: "NormalizedStackOperation") -> StackResult:
         result = await self._execute_cached_statement(normalized.statement)
         if not self._is_transaction_pooler_mode():
-            result.metadata["prepared_statement"] = True
+            result.metadata = {**result.metadata, "prepared_statement": True}
         return StackResult.from_sql_result(result)
 
     def _is_transaction_pooler_mode(self) -> bool:

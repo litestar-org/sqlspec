@@ -379,7 +379,6 @@ def test_event_channel_forwards_max_attempts_and_retry_backoff_settings(tmp_path
     assert async_channel._backend._retry_backoff_seconds == pytest.approx(0.25)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["asyncpg", "psycopg_sync", "psycopg_async", "psqlpy"])
 async def test_postgres_hybrid_backends_pass_channel_to_dequeue_by_event_id(backend_kind: str) -> None:
     """All PostgreSQL hybrid notify backends pass (event_id, channel) to dequeue_by_event_id."""
@@ -410,10 +409,6 @@ async def test_postgres_hybrid_backends_pass_channel_to_dequeue_by_event_id(back
 
         class _SyncQueue:
             @staticmethod
-            def _reset_empty_poll_delay(_ch: str) -> None:
-                return None
-
-            @staticmethod
             def dequeue_by_event_id(event_id: str, channel: str) -> EventMessage:
                 recorded_calls.append((event_id, channel))
                 return delivered
@@ -442,10 +437,6 @@ async def test_postgres_hybrid_backends_pass_channel_to_dequeue_by_event_id(back
 
         class _AsyncQueue:
             @staticmethod
-            def _reset_empty_poll_delay(_ch: str) -> None:
-                return None
-
-            @staticmethod
             async def dequeue_by_event_id(event_id: str, channel: str) -> EventMessage:
                 recorded_calls.append((event_id, channel))
                 return delivered
@@ -461,7 +452,6 @@ async def test_postgres_hybrid_backends_pass_channel_to_dequeue_by_event_id(back
     assert recorded_calls == [("evt-99", "billing")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("backend_cls_name", "is_async"),
     [

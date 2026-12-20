@@ -6,9 +6,11 @@ import pytest
 from sqlglot import exp
 
 from sqlspec import SQLSpec
+from sqlspec import loader as loader_module
 from sqlspec.core import SQL, LimitOffsetFilter, ParameterDeclaration
 from sqlspec.exceptions import SQLFileParseError, SQLSlotError
 from sqlspec.loader import SlotDeclaration, SQLFileLoader
+from tests.conftest import requires_patchable_internals
 
 PLAIN_QUERY_SQL = """
 
@@ -207,3 +209,143 @@ def test_reload_changed_files_preserves_multiple_namespaces(tmp_path: Path) -> N
     assert sql_loader.has_query("reporting.fetch_val")
     assert "SELECT 2" in sql_loader.get_query_text("fetch_val")
     assert "SELECT 2" in sql_loader.get_query_text("reporting.fetch_val")
+
+
+@requires_patchable_internals
+def test_get_sql_fills_slots_without_comment_rescans_after_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slotted queries scan comments once at load time and zero times across get_sql calls."""
+    sql_file = tmp_path / "slotted.sql"
+    sql_file.write_text(
+        "-- name: search_items\n"
+        "-- slot: order_by = i.id\n"
+        "SELECT i.id, '/* slot: literal_fake */' AS marker, \"/* slot: ident_fake */\" AS col\n"
+        "FROM items i\n"
+        "-- /* slot: line_comment_fake */\n"
+        "/* regular block comment */\n"
+        "WHERE i.tenant_id = :tenant_id AND /* slot: predicates */\n"
+        "ORDER BY /* slot: order_by */\n",
+        encoding="utf-8",
+    )
+
+    scan_calls = 0
+    real_scan = loader_module._scan_sql_comments
+
+    def counting_scan(text: str) -> list[tuple[int, int, bool]]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(text)
+
+    monkeypatch.setattr(loader_module, "_scan_sql_comments", counting_scan)
+
+    sql_loader = SQLFileLoader()
+    sql_loader.load_sql(sql_file)
+    assert scan_calls == 1
+
+    named_stmt = sql_loader._queries["search_items"]
+    assert named_stmt.declared_slots == (SlotDeclaration("order_by", "i.id"), SlotDeclaration("predicates", None))
+    assert named_stmt.declared_slots == named_stmt.slots
+    assert [slot_name for _, _, slot_name in named_stmt.slot_spans] == ["predicates", "order_by"]
+
+    scan_calls = 0
+    by_str = sql_loader.get_sql("search_items", predicates="i.active = TRUE", order_by="i.name DESC")
+    by_expr = sql_loader.get_sql("search_items", predicates=exp.column("status").eq("open"))
+    by_sql = sql_loader.get_sql("search_items", predicates=SQL("i.owner_id = :owner_id", owner_id=7))
+
+    assert "WHERE i.tenant_id = :tenant_id AND i.active = TRUE ORDER BY i.name DESC" in _normalize(by_str.sql)
+    assert "'/* slot: literal_fake */'" in by_str.sql
+    assert "WHERE i.tenant_id = :tenant_id AND status = 'open' ORDER BY i.id" in _normalize(by_expr.sql)
+    assert "WHERE i.tenant_id = :tenant_id AND i.owner_id = :owner_id ORDER BY i.id" in _normalize(by_sql.sql)
+    assert by_sql.named_parameters == {"owner_id": 7}
+    assert sql_loader.get_query_slots("search_items") == (
+        SlotDeclaration("order_by", "i.id"),
+        SlotDeclaration("predicates", None),
+    )
+
+    with pytest.raises(SQLSlotError, match="predicates"):
+        sql_loader.get_sql("search_items")
+    with pytest.raises(SQLSlotError, match="extra_slot"):
+        sql_loader.get_sql("search_items", predicates="TRUE", extra_slot="1")
+    with pytest.raises(SQLSlotError, match="tenant_id"):
+        sql_loader.get_sql("search_items", predicates=SQL("i.tenant_id = :tenant_id", tenant_id=99))
+
+    assert scan_calls == 0
+
+
+def test_get_sql_with_includes_caches_resolved_slot_spans(
+    loader: SQLFileLoader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Include-bearing slotted queries cache resolved slot spans and avoid comment rescans on subsequent calls."""
+    default_stmt = loader.get_sql("list_efforts")
+    assert "WHERE TRUE ORDER BY e.id" in _normalize(default_stmt.sql)
+
+    scan_calls = 0
+    real_scan = loader_module._scan_sql_comments
+
+    def counting_scan(text: str) -> list[tuple[int, int, bool]]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(text)
+
+    monkeypatch.setattr(loader_module, "_scan_sql_comments", counting_scan)
+
+    by_str = loader.get_sql("list_efforts", order_by="e.journey DESC")
+    by_expr = loader.get_sql("list_efforts", predicates=exp.column("journey").eq("lift"))
+    by_sql = loader.get_sql("list_efforts", predicates=SQL("e.journey = :journey", journey="modernize"))
+
+    assert "ORDER BY e.journey DESC" in _normalize(by_str.sql)
+    assert "WHERE journey = 'lift' ORDER BY e.id" in _normalize(by_expr.sql)
+    assert "WHERE e.journey = :journey ORDER BY e.id" in _normalize(by_sql.sql)
+    assert by_sql.named_parameters == {"journey": "modernize"}
+    assert len(loader.get_query_slots("list_efforts")) == 2
+    assert scan_calls == 0
+
+    loader.add_fragment("extra_unused_fragment", "1 = 1")
+    assert loader._resolved_slots == {}
+    after_invalidation = loader.get_sql("list_efforts", order_by="e.id")
+    assert "ORDER BY e.id" in _normalize(after_invalidation.sql)
+
+
+def test_parameterized_sql_slot_single_pass_handles_mixed_slots_and_collisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-pass slot substitution handles repeated markers, line comments, and placeholder collisions."""
+    sql_file = tmp_path / "mixed.sql"
+    sql_file.write_text(
+        "-- name: mixed_slots\n"
+        "-- slot: fallback = 1 = 1\n"
+        "SELECT id FROM items\n"
+        "WHERE /* slot: first */ AND /* slot: second */ AND /* slot: first */ AND /* slot: fallback */\n",
+        encoding="utf-8",
+    )
+    sql_loader = SQLFileLoader()
+    sql_loader.load_sql(sql_file)
+
+    scan_calls = 0
+    real_scan = loader_module._scan_sql_comments
+
+    def counting_scan(text: str) -> list[tuple[int, int, bool]]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(text)
+
+    monkeypatch.setattr(loader_module, "_scan_sql_comments", counting_scan)
+
+    stmt = sql_loader.get_sql(
+        "mixed_slots",
+        first=SQL("owner_id = :owner_id", owner_id=42),
+        second="status = 'active' -- keep trailing comment safe",
+    )
+    assert (
+        "WHERE owner_id = :owner_id AND status = 'active' -- keep trailing comment safe\n AND owner_id = :owner_id AND 1 = 1"
+        in stmt.sql
+    )
+    assert stmt.named_parameters == {"owner_id": 42}
+
+    with pytest.raises(SQLSlotError, match="owner_id"):
+        sql_loader.get_sql(
+            "mixed_slots", first=SQL("owner_id = :owner_id", owner_id=42), second="backup_owner = :owner_id"
+        )
+
+    assert scan_calls == 0

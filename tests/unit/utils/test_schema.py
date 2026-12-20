@@ -36,13 +36,16 @@ from sqlspec.utils.schema import (
     try_hydrate_tuple_rows,
     try_hydrate_tuple_rows_to_msgspec,
 )
-from sqlspec.utils.schema._attrs import ATTRS_CODEC, AttrsCodec
+from sqlspec.utils.schema._attrs import ATTRS_CODEC, AttrsCodec, _is_unmodified_global_converter
+from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
 from sqlspec.utils.schema._hydration import (
     SCHEMA_CONVERTER_REGISTRY,
     TUPLE_HYDRATOR,
     SchemaConverterRegistry,
     TupleHydrator,
 )
+from sqlspec.utils.schema._numpy import NUMPY_CONVERTER, NumpyConverter
+from sqlspec.utils.schema._pydantic import PYDANTIC_CODEC, _construct_pydantic_instance
 from tests.conftest import is_compiled, requires_patchable_internals
 
 
@@ -718,3 +721,234 @@ def test_concurrent_schema_cache_eviction_and_reset_stress() -> None:
     assert len(SCHEMA_CONVERTER_REGISTRY._cache) == 0
     assert len(TUPLE_HYDRATOR._kind_cache) == 0
     assert len(ATTRS_CODEC._plan_cache) == 0
+
+
+def test_attrs_live_register_structure_hook_immediately_triggers_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Registering a custom cattrs structure hook immediately disables direct attrs hydration without cache reset."""
+    custom = cattrs.Converter()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(cattrs, "global_converter", custom)
+            patch.setattr(cattrs, "structure", custom.structure)
+            patch.setattr(cattrs, "unstructure", custom.unstructure)
+            patch.setattr(cattrs, "register_structure_hook", custom.register_structure_hook)
+            _reset_schema_caches()
+
+            assert _is_unmodified_global_converter(ATTRS_CODEC._get_runtime_state()) is True
+            assert try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs) == _FlatAttrs(
+                id=1, name="Alice", score=None
+            )
+
+            cattrs.register_structure_hook(_FlatAttrs, lambda d, t: t(id=d["id"] + 100, name=d["name"], score=None))
+
+            assert _is_unmodified_global_converter(ATTRS_CODEC._get_runtime_state()) is False
+            assert (
+                try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs)
+                is _TUPLE_HYDRATE_FALLBACK
+            )
+            assert try_hydrate_tuple_rows([(1, "Alice", None)], ["id", "name", "score"], _FlatAttrs) is None
+            assert to_schema({"id": 1, "name": "Alice", "score": None}, schema_type=_FlatAttrs) == _FlatAttrs(
+                id=101, name="Alice", score=None
+            )
+    finally:
+        _reset_schema_caches()
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda c: c.register_structure_hook(int, lambda v, _: int(v) + 10), id="override_primitive_int"),
+        pytest.param(
+            lambda c: c.register_structure_hook_func(lambda t: t is _FlatAttrs, lambda d, t: t(**d)),
+            id="predicate_hook",
+        ),
+        pytest.param(lambda c: c.register_structure_hook(int | str, lambda v, _: v), id="union_hook"),
+        pytest.param(lambda c: setattr(c, "forbid_extra_keys", True), id="forbid_extra_keys"),
+    ],
+)
+def test_attrs_live_global_converter_mutations_immediately_trigger_fallback(
+    monkeypatch: pytest.MonkeyPatch, mutator: Any
+) -> None:
+    """In-place cattrs.global_converter mutations immediately trigger fallback without cache reset."""
+    custom = cattrs.Converter()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(cattrs, "global_converter", custom)
+            patch.setattr(cattrs, "structure", custom.structure)
+            patch.setattr(cattrs, "unstructure", custom.unstructure)
+            _reset_schema_caches()
+
+            assert try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs) == _FlatAttrs(
+                id=1, name="Alice", score=None
+            )
+
+            mutator(custom)
+
+            assert _is_unmodified_global_converter(ATTRS_CODEC._get_runtime_state()) is False
+            assert (
+                try_hydrate_tuple_row((1, "Alice", None), ["id", "name", "score"], _FlatAttrs)
+                is _TUPLE_HYDRATE_FALLBACK
+            )
+            assert try_hydrate_tuple_rows([(1, "Alice", None)], ["id", "name", "score"], _FlatAttrs) is None
+    finally:
+        _reset_schema_caches()
+
+
+def test_pydantic_plan_cache_separates_fail_fast_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PydanticCodec caches fail-fast and standard plans in separate dicts keyed directly by schema_type."""
+    _reset_schema_caches()
+    try:
+        monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", True)
+        fail_fast_plan = PYDANTIC_CODEC.get_plan(_FlatPydantic)
+        assert fail_fast_plan is not None
+        assert _FlatPydantic in PYDANTIC_CODEC._plan_cache_fail_fast
+        assert _FlatPydantic not in PYDANTIC_CODEC._plan_cache_standard
+        assert PYDANTIC_CODEC.get_plan(_FlatPydantic) is fail_fast_plan
+
+        monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", False)
+        standard_plan = PYDANTIC_CODEC.get_plan(_FlatPydantic)
+        assert standard_plan is not None
+        assert _FlatPydantic in PYDANTIC_CODEC._plan_cache_standard
+        assert standard_plan is not fail_fast_plan
+        assert PYDANTIC_CODEC.get_plan(_FlatPydantic) is standard_plan
+    finally:
+        monkeypatch.undo()
+        _reset_schema_caches()
+    assert len(PYDANTIC_CODEC._plan_cache_fail_fast) == 0
+    assert len(PYDANTIC_CODEC._plan_cache_standard) == 0
+    assert len(PYDANTIC_CODEC._mapped_plan_cache) == 0
+
+
+def test_pydantic_construct_instance_uses_owned_fields_set_without_second_copy() -> None:
+    """Direct construction assigns the caller-owned fields_set without copying it a second time."""
+    owned_fields_set = {"id", "name", "score"}
+    instance = _construct_pydantic_instance(
+        _FlatPydantic,
+        _FlatPydantic.__new__,
+        object.__setattr__,
+        {"id": 1, "name": "Alice", "score": 9.5},
+        owned_fields_set,
+    )
+    assert instance == _FlatPydantic(id=1, name="Alice", score=9.5)
+    assert instance.__pydantic_fields_set__ is owned_fields_set
+
+
+def test_pydantic_exact_and_reordered_hydration_fields_set_accuracy_and_isolation() -> None:
+    """Exact and reordered Pydantic hydration keeps model_fields_set accurate and isolated per instance."""
+    _reset_schema_caches()
+    exact_first = try_hydrate_tuple_row((1, "Alice", 9.5), ["id", "name", "score"], _FlatPydantic)
+    exact_second = try_hydrate_tuple_row((2, "Bob", None), ["id", "name", "score"], _FlatPydantic)
+    assert isinstance(exact_first, _FlatPydantic)
+    assert isinstance(exact_second, _FlatPydantic)
+    assert exact_first.model_fields_set == {"id", "name", "score"}
+    assert exact_second.model_fields_set == {"id", "name", "score"}
+    assert exact_first.__pydantic_fields_set__ is not exact_second.__pydantic_fields_set__
+    exact_first.__pydantic_fields_set__.discard("score")
+    assert "score" in exact_second.model_fields_set
+
+    reordered_first = try_hydrate_tuple_row(("Cara", 3), ["name", "id"], _FlatPydantic)
+    reordered_second = try_hydrate_tuple_row(("Dan", 4), ["name", "id"], _FlatPydantic)
+    expected_reference = _FlatPydantic(name="Cara", id=3)
+    assert reordered_first == expected_reference
+    assert isinstance(reordered_first, _FlatPydantic)
+    assert isinstance(reordered_second, _FlatPydantic)
+    assert reordered_first.model_fields_set == expected_reference.model_fields_set == {"id", "name"}
+    assert reordered_second.model_fields_set == {"id", "name"}
+    assert reordered_first.__pydantic_fields_set__ is not reordered_second.__pydantic_fields_set__
+    reordered_first.__pydantic_fields_set__.discard("name")
+    assert reordered_second.model_fields_set == {"id", "name"}
+
+    reordered_batch = try_hydrate_tuple_rows([("Eve", 5), ("Fay", 6)], ["name", "id"], _FlatPydantic)
+    assert reordered_batch == [_FlatPydantic(id=5, name="Eve"), _FlatPydantic(id=6, name="Fay")]
+    assert reordered_batch is not None
+    assert reordered_batch[0].model_fields_set == {"id", "name"}
+    assert reordered_batch[1].model_fields_set == {"id", "name"}
+    assert reordered_batch[0].__pydantic_fields_set__ is not reordered_batch[1].__pydantic_fields_set__
+    reordered_batch[0].__pydantic_fields_set__.discard("id")
+    assert reordered_batch[1].model_fields_set == {"id", "name"}
+
+    reordered_after_mutation = try_hydrate_tuple_row(("Gus", 7), ["name", "id"], _FlatPydantic)
+    assert isinstance(reordered_after_mutation, _FlatPydantic)
+    assert reordered_after_mutation.model_fields_set == {"id", "name"}
+    assert (_FlatPydantic, ("name", "id")) in PYDANTIC_CODEC._mapped_plan_cache
+
+
+def test_reordered_column_hydration_caches_mapped_plans_and_preserves_defaults() -> None:
+    """Reordered column hydration matches exact hydration, preserves defaults, and caches mapped plans."""
+    _reset_schema_caches()
+    for schema_type in (_FlatDataclass, _FlatPydantic, _FlatAttrs):
+        exact = try_hydrate_tuple_row((10, "Ada", None), ["id", "name", "score"], schema_type)
+        reordered_single = try_hydrate_tuple_row(("Ada", 10), ["name", "id"], schema_type)
+        reordered_batch = try_hydrate_tuple_rows([("Ada", 10), ("Grace", 11)], ["name", "id"], schema_type)
+        assert reordered_single == exact
+        assert reordered_batch == [
+            schema_type(id=10, name="Ada", score=None),
+            schema_type(id=11, name="Grace", score=None),
+        ]
+
+    dc_reordered = try_hydrate_tuple_rows([("Ada", 1), ("Grace", 2)], ["name", "id"], _DcTrailingFactory)
+    assert dc_reordered == [_DcTrailingFactory(1, "Ada", []), _DcTrailingFactory(2, "Grace", [])]
+    assert dc_reordered is not None
+    assert dc_reordered[0].tags is not dc_reordered[1].tags
+
+    assert (_FlatDataclass, ("name", "id")) in DATACLASS_CODEC._mapped_plan_cache
+    assert (_FlatPydantic, ("name", "id")) in PYDANTIC_CODEC._mapped_plan_cache
+    assert (_FlatAttrs, ("name", "id")) in ATTRS_CODEC._mapped_plan_cache_allow_extra
+
+    _reset_schema_caches()
+    assert len(DATACLASS_CODEC._mapped_plan_cache) == 0
+    assert len(PYDANTIC_CODEC._mapped_plan_cache) == 0
+    assert len(ATTRS_CODEC._mapped_plan_cache_allow_extra) == 0
+    assert len(ATTRS_CODEC._mapped_plan_cache_strict) == 0
+
+
+def test_numpy_converter_short_circuits_scalar_leaves_before_ndarray_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plain scalar primitives short-circuit convert_recursive without invoking ndarray_type."""
+    converter = NumpyConverter()
+
+    def fail_ndarray_type(self: NumpyConverter) -> Any:
+        msg = "ndarray_type should not be called for plain scalar leaves"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(NumpyConverter, "ndarray_type", fail_ndarray_type)
+    for scalar in (42, "hello", 3.14, True, b"bytes", bytearray(b"buf"), None):
+        assert converter.convert_recursive(scalar) is scalar
+
+
+@pytest.mark.skipif(not sqlspec_typing.NUMPY_INSTALLED, reason="numpy not installed")
+def test_numpy_converter_preserves_plain_containers_and_converts_nested_arrays() -> None:
+    """NumpyConverter leaves plain dicts/lists/tuples uncopied and converts nested ndarrays cleanly."""
+    import numpy as np
+
+    fresh_converter = NumpyConverter()
+    for scalar in (42, "hello", 3.14, True, b"bytes", bytearray(b"buf"), None):
+        assert fresh_converter.convert_recursive(scalar) is scalar
+    assert fresh_converter._ndarray_type is None
+
+    plain_nested_tuple = (1, "two", 3.0)
+    plain_nested_list = [10, 20, plain_nested_tuple]
+    plain_nested_dict = {"items": plain_nested_list, "flag": True}
+    plain_root: dict[str, Any] = {"id": 1, "name": "Alice", "nested": plain_nested_dict}
+
+    assert fresh_converter.convert_recursive(plain_root) is plain_root
+    assert fresh_converter._ndarray_type is np.ndarray
+    assert NUMPY_CONVERTER.convert_recursive(plain_root) is plain_root
+    assert NUMPY_CONVERTER.convert_recursive(plain_nested_list) is plain_nested_list
+    assert NUMPY_CONVERTER.convert_recursive(plain_nested_tuple) is plain_nested_tuple
+    assert NUMPY_CONVERTER.contains_ndarray(plain_root, np.ndarray) is False
+
+    unchanged_branch = {"x": 1, "y": [2, 3]}
+    mixed_root: dict[str, Any] = {
+        "unchanged": unchanged_branch,
+        "vector": np.array([1.0, 2.0, 3.0]),
+        "nested": [{"pair": (1, np.array([4, 5]))}],
+    }
+    assert NUMPY_CONVERTER.contains_ndarray(mixed_root, np.ndarray) is True
+
+    converted = NUMPY_CONVERTER.convert_recursive(mixed_root)
+    assert converted is not mixed_root
+    assert converted["unchanged"] is unchanged_branch
+    assert converted["vector"] == [1.0, 2.0, 3.0]
+    assert isinstance(converted["vector"], list)
+    assert converted["nested"] == [{"pair": (1, [4, 5])}]
+    assert isinstance(mixed_root["vector"], np.ndarray)

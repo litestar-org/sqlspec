@@ -200,7 +200,6 @@ async def _serve_request(
     return messages
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("commit_mode", "status", "expect_commit"),
     [
@@ -226,7 +225,6 @@ async def test_transaction_middleware_closes_direct_connection_per_commit_mode(
     assert connection.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("commit_mode", ["manual", "autocommit"])
 async def test_transaction_middleware_pool_context_wraps_the_request(commit_mode: str) -> None:
     connection = _Connection()
@@ -245,7 +243,6 @@ async def test_transaction_middleware_pool_context_wraps_the_request(commit_mode
     assert connection.closed is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("commit_mode", ["manual", "autocommit", "autocommit_include_redirect"])
 async def test_transaction_middleware_rolls_back_and_reraises_handler_errors(commit_mode: str) -> None:
     connection = _Connection()
@@ -307,7 +304,6 @@ def test_plugin_tenant_extractor_state_and_validation(framework: str) -> None:
         plugin_cls(without_strategy)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("framework", ["starlette", "fastapi"])
 @pytest.mark.parametrize("mode", ["manual", "autocommit"])
 @pytest.mark.parametrize("failure", [None, "body", "background", "cancel", "send"])
@@ -443,7 +439,6 @@ async def test_tenant_stream_keeps_connection_through_body_and_background(
         assert events.count("rollback") == 1
 
 
-@pytest.mark.anyio
 async def test_tenant_incomplete_downstream_response_rolls_back() -> None:
     connection = _Connection()
 
@@ -474,7 +469,6 @@ async def test_tenant_incomplete_downstream_response_rolls_back() -> None:
     assert connection.committed is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scope_type", ["lifespan", "websocket"])
 @pytest.mark.parametrize("commit_mode", ["manual", "autocommit"])
 async def test_tenant_connection_middleware_non_http_passthrough(scope_type: str, commit_mode: str) -> None:
@@ -495,7 +489,6 @@ async def test_tenant_connection_middleware_non_http_passthrough(scope_type: str
     assert config.created is False
 
 
-@pytest.mark.anyio
 async def test_tenant_response_error_retains_identity_when_rollback_fails() -> None:
     body_error = ValueError("body failed")
     events = []
@@ -793,7 +786,6 @@ def test_starlette_session_lifecycle_events_detachment_and_response_completion()
         _ = session.connection.cursor
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter_kind", "commit_mode", "in_tx", "expect_auto_begin", "expect_commit"),
     [
@@ -839,7 +831,6 @@ async def test_starlette_armed_and_unarmed_session_finalization(
     assert committed is expect_commit
 
 
-@pytest.mark.anyio
 async def test_starlette_autocommit_rolls_back_on_cancellation() -> None:
     """SQLSpecTransactionMiddleware rolls back the connection on asyncio.CancelledError."""
     conn = AsyncMock(_conn=None, autocommit=False, in_transaction=True)
@@ -1255,7 +1246,6 @@ def test_starlette_lazy_lock_and_exit_stack_allocation(
     assert releases == expected_async_stacks
 
 
-@pytest.mark.anyio
 async def test_starlette_concurrent_checkouts_and_requests_release_connections() -> None:
     """Concurrent tasks in one request share one lazy lock and concurrent requests isolate and release connections."""
     active_connections = 0

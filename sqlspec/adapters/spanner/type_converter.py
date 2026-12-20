@@ -36,6 +36,11 @@ if TYPE_CHECKING:
 
     from sqlspec.protocols import SpannerParamTypesProtocol
 
+try:
+    from librt.base64 import b64encode as _b64encode
+except ImportError:
+    from base64 import b64encode as _b64encode
+
 __all__ = (
     "bytes_to_spanner",
     "coerce_params_for_spanner",
@@ -85,7 +90,7 @@ def bytes_to_spanner(value: "bytes | None") -> "bytes | None":
     """
     if value is None:
         return None
-    return base64.b64encode(value)
+    return _b64encode(value)
 
 
 def spanner_to_bytes(value: Any) -> "bytes | None":

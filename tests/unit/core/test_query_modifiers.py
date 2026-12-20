@@ -794,3 +794,43 @@ def test_parse_column_for_condition_rejects_injection_tokens(column: str) -> Non
 def test_is_valid_parameter_name_matches_ascii_identifiers_and_digits(candidate: object, expected: bool) -> None:
     """is_valid_parameter_name accepts only ASCII identifiers and ASCII digit strings."""
     assert is_valid_parameter_name(candidate) is expected
+
+
+@pytest.mark.parametrize(
+    ("column", "expected_table", "expected_name"),
+    [
+        pytest.param("id", "", "id", id="simple-ascii"),
+        pytest.param("_private_1", "", "_private_1", id="leading-underscore"),
+        pytest.param("SELECT", "", "SELECT", id="sql-keyword-ascii"),
+        pytest.param("users.name", "users", "name", id="two-part-ascii"),
+        pytest.param("u.created_at", "u", "created_at", id="two-part-alias"),
+        pytest.param("first-name", "", "first-name", id="hyphenated-fallback"),
+        pytest.param("u.first-name", "u", "first-name", id="qualified-hyphenated-fallback"),
+        pytest.param("2fa", "", "2fa", id="leading-digit-fallback"),
+        pytest.param("a$b", "", "a$b", id="dollar-fallback"),
+        pytest.param("café", "", "café", id="unicode-fallback"),
+    ],
+)
+def test_parse_column_for_condition_fast_path_and_fallback_produce_identical_trees(
+    column: str, expected_table: str, expected_name: str
+) -> None:
+    """ASCII fast path and fallback produce exp.Column trees matching exp.column."""
+    result = parse_column_for_condition(column)
+    assert isinstance(result, exp.Column)
+    assert result.table == expected_table
+    assert result.name == expected_name
+
+    if expected_table:
+        expected_expr = exp.column(expected_name, table=expected_table, copy=False)
+    else:
+        expected_expr = exp.column(expected_name, copy=False)
+    assert result == expected_expr
+    assert hash(result) == hash(expected_expr)
+    for dialect in (None, "postgres", "sqlite", "mysql", "duckdb"):
+        assert result.sql(dialect=dialect) == expected_expr.sql(dialect=dialect)
+
+
+def test_parse_column_for_condition_returns_non_column_expr_unchanged() -> None:
+    """Arbitrary exp.Expr inputs pass through parse_column_for_condition unchanged."""
+    expr = exp.Lower(this=exp.column("email"))
+    assert parse_column_for_condition(expr) is expr

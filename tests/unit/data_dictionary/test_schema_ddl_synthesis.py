@@ -279,7 +279,6 @@ def test_postgres_sync_get_ddl_synthesizes_table_and_preserves_native_view() -> 
     assert view_ddl.ddl == "CREATE VIEW public.active_orders AS SELECT orders.id FROM orders"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dictionary", [AsyncpgDataDictionary(), PsycopgAsyncDataDictionary(), PsqlpyDataDictionary()])
 async def test_postgres_async_get_ddl_synthesizes_table_ddl(dictionary: Any) -> None:
     """Async PostgreSQL dictionaries synthesize the same table DDL as the sync dictionary."""
@@ -445,7 +444,6 @@ def test_postgres_mixed_case_identifiers_keep_exact_catalog_names() -> None:
     assert column_lookups == [("Sales", "UserAccounts")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dictionary", [AsyncpgDataDictionary(), PsqlpyDataDictionary()])
 async def test_async_get_schema_ddl_topological_ordering_and_cross_dialect(dictionary: Any) -> None:
     """Async schema DDL orders tables by foreign keys and renders the requested target dialect."""
@@ -469,7 +467,6 @@ async def test_async_get_schema_ddl_topological_ordering_and_cross_dialect(dicti
     ]
 
 
-@pytest.mark.anyio
 async def test_db2_async_schema_ddl_orders_tables_and_drops_them() -> None:
     """Db2 async schema DDL synthesizes tables in foreign-key order and drops them in reverse."""
     dictionary = Db2AsyncDataDictionary()

@@ -7,27 +7,15 @@ from sqlspec.migrations.schema import SchemaTarget
 
 __all__ = ("SybaseEventQueueStore",)
 
-_VARCHAR_TEXT_THRESHOLD = 4000
-
 
 class SybaseEventQueueStore(BaseEventQueueStore[SybaseConfig]):
     """Sybase ASE DDL hooks for the event queue store."""
 
     __slots__ = ()
-
-    def _column_types(self) -> tuple[str, str, str]:
-        return "TEXT", "TEXT", "BIGDATETIME"
-
-    def _string_type(self, length: int) -> str:
-        if length >= _VARCHAR_TEXT_THRESHOLD:
-            return "TEXT"
-        return f"VARCHAR({length})"
-
-    def _integer_type(self) -> str:
-        return "INT"
-
-    def _timestamp_default(self) -> str:
-        return "GETUTCDATE()"
+    column_types = ("TEXT", "TEXT", "BIGDATETIME")
+    long_string_type = "TEXT"
+    integer_type = "INT"
+    timestamp_default = "GETUTCDATE()"
 
     def _table_ddl(self) -> str:
         """Build Sybase ASE-compatible CREATE TABLE SQL with DEFAULT before NOT NULL and explicit NULL."""
@@ -39,9 +27,7 @@ class SybaseEventQueueStore(BaseEventQueueStore[SybaseConfig]):
         ts_default = self._timestamp_default()
         pk_inline = self._primary_key_syntax()
         table_clause = self._table_clause()
-
         pk_column = " PRIMARY KEY" if not pk_inline else ""
-
         return (
             f"CREATE TABLE {self.table_name} ("
             f"event_id {string_64}{pk_column} NOT NULL, "

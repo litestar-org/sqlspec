@@ -8,8 +8,6 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig, AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.service import SQLSpecAsyncService, SQLSpecSyncService
 
-pytestmark = pytest.mark.anyio
-
 
 @pytest.mark.parametrize("fail", [False, True])
 async def test_async_begin_transaction_hooks(monkeypatch: pytest.MonkeyPatch, fail: bool) -> None:

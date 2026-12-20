@@ -729,7 +729,6 @@ def test_asyncpg_hybrid_backend_has_shutdown() -> None:
     assert callable(backend.shutdown)
 
 
-@pytest.mark.anyio
 async def test_asyncpg_backend_shutdown_idempotent() -> None:
     """Asyncpg backend shutdown is idempotent when no listener exists."""
     pytest.importorskip("asyncpg")
@@ -743,7 +742,6 @@ async def test_asyncpg_backend_shutdown_idempotent() -> None:
     await backend.shutdown()
 
 
-@pytest.mark.anyio
 async def test_asyncpg_hybrid_backend_shutdown_idempotent() -> None:
     """Asyncpg hybrid backend shutdown is idempotent when no listener exists."""
     pytest.importorskip("asyncpg")
@@ -783,7 +781,6 @@ def test_psycopg_hybrid_backend_has_shutdown() -> None:
     assert callable(backend.shutdown)
 
 
-@pytest.mark.anyio
 async def test_psycopg_backend_shutdown_idempotent() -> None:
     """Psycopg backend shutdown is idempotent when no listener exists."""
     pytest.importorskip("psycopg")
@@ -797,7 +794,6 @@ async def test_psycopg_backend_shutdown_idempotent() -> None:
     await backend.shutdown()
 
 
-@pytest.mark.anyio
 async def test_psycopg_hybrid_backend_shutdown_idempotent() -> None:
     """Psycopg hybrid backend shutdown is idempotent when no listener exists."""
     pytest.importorskip("psycopg")
@@ -837,7 +833,6 @@ def test_psqlpy_hybrid_backend_has_shutdown() -> None:
     assert callable(backend.shutdown)
 
 
-@pytest.mark.anyio
 async def test_psqlpy_backend_shutdown_idempotent() -> None:
     """Psqlpy backend shutdown is idempotent when no listener exists."""
     pytest.importorskip("psqlpy")
@@ -851,7 +846,6 @@ async def test_psqlpy_backend_shutdown_idempotent() -> None:
     await backend.shutdown()
 
 
-@pytest.mark.anyio
 async def test_psqlpy_hybrid_backend_shutdown_idempotent() -> None:
     """Psqlpy hybrid backend shutdown is idempotent when no listener exists."""
     pytest.importorskip("psqlpy")

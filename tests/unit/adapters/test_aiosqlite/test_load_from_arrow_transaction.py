@@ -61,7 +61,6 @@ def _driver(conn: "_FakeConnection") -> AiosqliteDriver:
     return AiosqliteDriver(connection=cast("Any", conn), driver_features={"storage_capabilities": _CAPS})
 
 
-@pytest.mark.anyio
 async def test_begin_immediate_issued_when_not_in_transaction() -> None:
     conn = _FakeConnection(in_transaction=False)
     await _driver(conn).load_from_arrow("t", pa.table({"a": [1, 2]}))
@@ -70,7 +69,6 @@ async def test_begin_immediate_issued_when_not_in_transaction() -> None:
     assert "COMMIT" in conn.events
 
 
-@pytest.mark.anyio
 async def test_begin_immediate_skipped_when_already_in_transaction() -> None:
     conn = _FakeConnection(in_transaction=True)
     await _driver(conn).load_from_arrow("t", pa.table({"a": [1, 2]}))
@@ -79,7 +77,6 @@ async def test_begin_immediate_skipped_when_already_in_transaction() -> None:
     assert "COMMIT" not in conn.events
 
 
-@pytest.mark.anyio
 async def test_overwrite_issues_delete_before_insert() -> None:
     conn = _FakeConnection(in_transaction=False)
     await _driver(conn).load_from_arrow("t", pa.table({"a": [1, 2]}), overwrite=True)
@@ -94,7 +91,6 @@ def test_build_insert_statement_preserves_quoted_dot_in_table_name() -> None:
     assert statement == 'INSERT INTO "main.schema"."target.table" ("a") VALUES (?)'
 
 
-@pytest.mark.anyio
 async def test_rollback_on_error_when_owning_transaction() -> None:
     conn = _FakeConnection(in_transaction=False, executemany_error=sqlite3.OperationalError("boom"))
     with pytest.raises(SQLSpecError):

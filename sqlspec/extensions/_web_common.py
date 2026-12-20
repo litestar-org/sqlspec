@@ -1,17 +1,23 @@
 """Framework-free helpers shared across Starlette, Litestar, Flask, and Sanic extensions."""
 
-from collections.abc import Iterable, Mapping
-from typing import Any, Final
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.utils.adapters import resolve_adapter_name
+from sqlspec.utils.tenant._context import TenantContextPayload
+
+if TYPE_CHECKING:
+    from uuid import UUID
 
 __all__ = (
     "LAZY_BEGIN_ADAPTERS",
     "TENANT_RECEIPT_KEY",
     "build_tenant_receipt_keys",
+    "build_tenant_receipt_payload",
     "has_tenant_strategy",
     "merge_tenant_payload",
+    "resolve_plugin_config",
     "should_auto_begin_on_write",
     "should_commit_status",
     "tenant_receipt_key",
@@ -113,6 +119,75 @@ def merge_tenant_payload(base: dict[str, Any], incoming: dict[str, Any]) -> dict
     merged = dict(base)
     merged.update(incoming)
     return merged
+
+
+def build_tenant_receipt_payload(
+    tenant_id: "str | UUID | TenantContextPayload", *, variables: "Mapping[str, str] | None" = None
+) -> TenantContextPayload:
+    """Normalize a tenant identifier and optional session variables into an immutable receipt payload."""
+    payload = tenant_id if isinstance(tenant_id, TenantContextPayload) else TenantContextPayload(tenant_id)
+    if variables is not None:
+        return TenantContextPayload(
+            payload.tenant_id,
+            variables=merge_tenant_payload(dict(payload.variables), dict(variables)),
+            is_bypass=payload.is_bypass,
+        )
+    return payload
+
+
+def resolve_plugin_config(states: Sequence[Any], name: Any = None) -> Any:
+    """Resolve a registered database configuration by key, unique type, instance, or sole registration.
+
+    Args:
+        states: Registered plugin config-state sequence exposing ``config`` and state key attributes.
+        name: Optional ``bind_key``, ``session_key``, ``connection_key``, ``pool_key``,
+            replica/routing key, unique config class, or config instance.
+
+    Returns:
+        The matching database configuration instance.
+
+    Raises:
+        KeyError: If no matching configuration exists or ``name`` is ambiguous.
+    """
+    if name is None:
+        if len(states) == 1:
+            return states[0].config
+        if not states:
+            msg = "No database configurations are registered on SQLSpecPlugin."
+            raise KeyError(msg)
+        msg = "Multiple database configurations are registered on SQLSpecPlugin; specify a key, type, or instance."
+        raise KeyError(msg)
+    if isinstance(name, str):
+        for state in states:
+            if getattr(state.config, "bind_key", None) == name:
+                return state.config
+        for state in states:
+            if name in {
+                state.session_key,
+                state.connection_key,
+                getattr(state, "pool_key", None),
+                state.replica_session_key,
+                state.replica_connection_key,
+                getattr(state, "replica_pool_key", None),
+                state.routing_session_key,
+            }:
+                return state.config
+        msg = f"No configuration found for key '{name}'."
+        raise KeyError(msg)
+    if isinstance(name, type):
+        matches = [state.config for state in states if type(state.config) is name]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            msg = f"Multiple configurations share type '{name.__name__}'; look up by session_key or bind_key."
+            raise KeyError(msg)
+        msg = f"No configuration found for type '{name.__name__}'."
+        raise KeyError(msg)
+    for state in states:
+        if state.config is name:
+            return state.config
+    msg = f"No configuration found for '{name!r}'."
+    raise KeyError(msg)
 
 
 def uses_request_routing(config: Any) -> bool:

@@ -4,17 +4,18 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
 
 import pytest
 
 from sqlspec import sql
-from sqlspec.adapters.arrow_odbc import ArrowOdbcDriver
-from sqlspec.adapters.arrow_odbc._typing import ArrowOdbcConnection
 from sqlspec.adapters.pymssql import PymssqlConfig
 from sqlspec.exceptions import SQLSpecError
 from tests.integration.adapters._shared import install_shared_tests
+
+if TYPE_CHECKING:
+    from sqlspec.adapters.arrow_odbc._typing import ArrowOdbcConnection
 
 install_shared_tests(globals(), "mssql")
 
@@ -59,6 +60,10 @@ def test_pymssql_cached_dictionary_rows(case: Any, request: pytest.FixtureReques
     "case", [SimpleNamespace(adapter="arrow_odbc", fixture_name="arrow_odbc_mssql_config")], ids=["arrow-odbc"]
 )
 def test_arrow_odbc_cached_select_executes_once(case: Any, request: pytest.FixtureRequest) -> None:
+    try:
+        from sqlspec.adapters.arrow_odbc import ArrowOdbcDriver
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"arrow_odbc unavailable on this host: {exc}")
     with request.getfixturevalue(case.fixture_name).provide_session() as session:
         connection = session.connection
         proxy = SimpleNamespace(

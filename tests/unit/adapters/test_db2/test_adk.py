@@ -24,8 +24,6 @@ from tests.unit.adapters.test_db2._fakes import (
     db2_error,
 )
 
-pytestmark = pytest.mark.anyio
-
 SESSION_COLUMNS = ("id", "app_name", "user_id", "state", "create_time", "update_time")
 UNDEFINED_NAME_TEXT = '"DB2INST1.ADK_SESSION" is an undefined name.'
 

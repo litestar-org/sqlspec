@@ -5,7 +5,7 @@ from typing import NotRequired
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
 from sqlspec.adapters.asyncpg.core import build_postgres_storage_params_sql
 from sqlspec.config import EventsConfig
-from sqlspec.extensions.events import BaseEventQueueStore
+from sqlspec.extensions.events._store import PostgresEventQueueStoreBase
 
 __all__ = ("AsyncpgEventQueueStore", "AsyncpgEventsConfig")
 
@@ -26,31 +26,15 @@ class AsyncpgEventsConfig(EventsConfig):
     """Maximum buffered notifications per native listener; omitted for an unbounded queue."""
 
 
-class AsyncpgEventQueueStore(BaseEventQueueStore[AsyncpgConfig]):
-    """PostgreSQL event queue store with JSONB columns.
-
-    Uses PostgreSQL-native JSONB for efficient JSON storage and querying.
-    TIMESTAMPTZ ensures proper timezone handling.
-
-    Args:
-        config: AsyncpgConfig with extension_config["events"] settings.
-    """
+class AsyncpgEventQueueStore(PostgresEventQueueStoreBase[AsyncpgConfig]):
+    """PostgreSQL event queue store with JSONB columns."""
 
     __slots__ = ()
-    extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
-        "autovacuum_analyze_scale_factor",
-        "autovacuum_vacuum_scale_factor",
-        "fillfactor",
-        "listener_queue_capacity",
-    })
-
-    def _column_types(self) -> "tuple[str, str, str]":
-        """Return PostgreSQL-native column types.
-
-        Returns:
-            Tuple of (payload_type, metadata_type, timestamp_type).
-        """
-        return "JSONB", "JSONB", "TIMESTAMPTZ"
+    extension_config_options = (
+        PostgresEventQueueStoreBase.extension_config_options
+        | PostgresEventQueueStoreBase.postgres_storage_options
+        | frozenset({"listener_queue_capacity"})
+    )
 
     def _table_clause(self) -> str:
         """Return explicitly configured PostgreSQL table tuning options."""

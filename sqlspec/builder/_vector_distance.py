@@ -13,7 +13,11 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokenizer_core import TokenType
 
-from sqlspec.builder._generation import generator_class_for_dialect, invalidate_generator_dispatch
+from sqlspec.builder._generation import (
+    GENERATOR_TRANSFORMS_LOCK,
+    generator_class_for_dialect,
+    invalidate_generator_dispatch,
+)
 from sqlspec.core.splitter import contains_statement_terminator
 from sqlspec.exceptions import DialectNotSupportedError, with_cause
 
@@ -91,7 +95,7 @@ _MYSQL_OPERATOR_TRANSFORM: _OperatorTransform | None = None
 _ORACLE_OPERATOR_TRANSFORM: _OperatorTransform | None = None
 _BIGQUERY_OPERATOR_TRANSFORM: _OperatorTransform | None = None
 _DUCKDB_OPERATOR_TRANSFORM: _OperatorTransform | None = None
-_CHECKED_VECTOR_DIALECTS: set[str] = set()
+_CHECKED_VECTOR_DIALECTS: frozenset[str] = frozenset()
 _UNSUPPORTED_VECTOR_DIALECTS: Final[frozenset[str]] = frozenset({"TSQL"})
 
 
@@ -188,19 +192,27 @@ def register_vector_distance_generator(dialect: "str | None") -> None:
 
     Dialect generators copy ``Generator.TRANSFORMS`` when their module is imported, so
     a dialect imported before the first ``VectorDistance`` call would otherwise keep
-    sqlglot's ``OPERATOR(...)`` rendering. Each dialect is checked once.
+    sqlglot's ``OPERATOR(...)`` rendering. Each dialect is checked once under the
+    shared generator transforms lock and published via copy-on-write frozenset swap.
 
     Args:
         dialect: Normalized target dialect name, or ``None`` for the base generator.
     """
+    global _CHECKED_VECTOR_DIALECTS
     if not _SQLGLOT_VECTOR_DISTANCE_REGISTERED or dialect is None or dialect in _CHECKED_VECTOR_DIALECTS:
         return
     generator_class = generator_class_for_dialect(dialect)
-    transforms = cast("MutableMapping[type[exp.Expr], _OperatorTransform]", generator_class.TRANSFORMS)
-    if transforms.get(exp.Operator) is _BASE_OPERATOR_TRANSFORM:
-        _register_operator_transform(transforms, _operator_sql_base)
-        invalidate_generator_dispatch(generator_class)
-    _CHECKED_VECTOR_DIALECTS.add(dialect)
+    with GENERATOR_TRANSFORMS_LOCK:
+        if dialect in _CHECKED_VECTOR_DIALECTS:
+            return
+        transforms = cast("MutableMapping[type[exp.Expr], _OperatorTransform]", generator_class.TRANSFORMS)
+        if (
+            transforms.get(exp.Operator) is _BASE_OPERATOR_TRANSFORM
+            and _BASE_OPERATOR_TRANSFORM is not _operator_sql_base
+        ):
+            _register_operator_transform(transforms, _operator_sql_base)
+            invalidate_generator_dispatch(generator_class)
+        _CHECKED_VECTOR_DIALECTS = _CHECKED_VECTOR_DIALECTS | {dialect}
 
 
 def render_vector_distance_postgres(left: str, right: str, metric: str) -> str:
@@ -353,7 +365,7 @@ def build_oracle_hybrid_rrf_sql(
     vector_param: str = ":query_vec",
     text_param: str = ":fts_query",
     metric: str = "COSINE",
-    rrf_k: int = 60,
+    rrf_k: object = 60,
     rrf_k_param: str | None = None,
     candidate_limit_param: str = ":candidate_limit",
     final_limit_param: str = ":final_limit",
@@ -459,7 +471,7 @@ def build_oracle_hybrid_rrf_query(
     vector_param: str = ":query_vec",
     text_param: str = ":fts_query",
     metric: str = "COSINE",
-    rrf_k: int = 60,
+    rrf_k: object = 60,
     rrf_k_param: str | None = None,
     candidate_limit_param: str = ":candidate_limit",
     final_limit_param: str = ":final_limit",
@@ -680,7 +692,13 @@ def _register_operator_transform(
 
 
 def _register_with_sqlglot() -> None:
-    """Register vector-distance Operator rendering with SQLGlot generators."""
+    """Register vector-distance Operator rendering with SQLGlot generators.
+
+    Imports run before acquiring the shared generator transforms lock so dialect
+    module initialization never re-enters the lock. Double-checked sentinel and
+    identity guards prevent wrapping the same transform more than once across
+    concurrent first-use threads.
+    """
     global \
         _SQLGLOT_VECTOR_DISTANCE_REGISTERED, \
         _BASE_OPERATOR_TRANSFORM, \
@@ -700,25 +718,41 @@ def _register_with_sqlglot() -> None:
     from sqlglot.dialects.postgres import Postgres
     from sqlglot.generator import Generator
 
-    _BASE_OPERATOR_TRANSFORM = cast("_OperatorTransform", Generator.TRANSFORMS[exp.Operator])
-    _POSTGRES_OPERATOR_TRANSFORM = cast("_OperatorTransform", Postgres.Generator.TRANSFORMS[exp.Operator])
-    _MYSQL_OPERATOR_TRANSFORM = cast("_OperatorTransform", MySQL.Generator.TRANSFORMS[exp.Operator])
-    _ORACLE_OPERATOR_TRANSFORM = cast("_OperatorTransform", Oracle.Generator.TRANSFORMS[exp.Operator])
-    _BIGQUERY_OPERATOR_TRANSFORM = cast("_OperatorTransform", BigQuery.Generator.TRANSFORMS[exp.Operator])
-    _DUCKDB_OPERATOR_TRANSFORM = cast("_OperatorTransform", DuckDB.Generator.TRANSFORMS[exp.Operator])
+    with GENERATOR_TRANSFORMS_LOCK:
+        if _SQLGLOT_VECTOR_DISTANCE_REGISTERED:
+            return
 
-    _register_operator_transform(Generator.TRANSFORMS, _operator_sql_base)
-    _register_operator_transform(Postgres.Generator.TRANSFORMS, _operator_sql_postgres)
-    _register_operator_transform(MySQL.Generator.TRANSFORMS, _operator_sql_mysql)
-    _register_operator_transform(Oracle.Generator.TRANSFORMS, _operator_sql_oracle)
-    _register_operator_transform(BigQuery.Generator.TRANSFORMS, _operator_sql_bigquery)
-    _register_operator_transform(DuckDB.Generator.TRANSFORMS, _operator_sql_duckdb)
+        base_transform = cast("_OperatorTransform", Generator.TRANSFORMS[exp.Operator])
+        if base_transform is not _operator_sql_base:
+            _BASE_OPERATOR_TRANSFORM = base_transform
+        postgres_transform = cast("_OperatorTransform", Postgres.Generator.TRANSFORMS[exp.Operator])
+        if postgres_transform is not _operator_sql_postgres:
+            _POSTGRES_OPERATOR_TRANSFORM = postgres_transform
+        mysql_transform = cast("_OperatorTransform", MySQL.Generator.TRANSFORMS[exp.Operator])
+        if mysql_transform is not _operator_sql_mysql:
+            _MYSQL_OPERATOR_TRANSFORM = mysql_transform
+        oracle_transform = cast("_OperatorTransform", Oracle.Generator.TRANSFORMS[exp.Operator])
+        if oracle_transform is not _operator_sql_oracle:
+            _ORACLE_OPERATOR_TRANSFORM = oracle_transform
+        bigquery_transform = cast("_OperatorTransform", BigQuery.Generator.TRANSFORMS[exp.Operator])
+        if bigquery_transform is not _operator_sql_bigquery:
+            _BIGQUERY_OPERATOR_TRANSFORM = bigquery_transform
+        duckdb_transform = cast("_OperatorTransform", DuckDB.Generator.TRANSFORMS[exp.Operator])
+        if duckdb_transform is not _operator_sql_duckdb:
+            _DUCKDB_OPERATOR_TRANSFORM = duckdb_transform
 
-    invalidate_generator_dispatch(
-        Generator, Postgres.Generator, MySQL.Generator, Oracle.Generator, BigQuery.Generator, DuckDB.Generator
-    )
+        _register_operator_transform(Generator.TRANSFORMS, _operator_sql_base)
+        _register_operator_transform(Postgres.Generator.TRANSFORMS, _operator_sql_postgres)
+        _register_operator_transform(MySQL.Generator.TRANSFORMS, _operator_sql_mysql)
+        _register_operator_transform(Oracle.Generator.TRANSFORMS, _operator_sql_oracle)
+        _register_operator_transform(BigQuery.Generator.TRANSFORMS, _operator_sql_bigquery)
+        _register_operator_transform(DuckDB.Generator.TRANSFORMS, _operator_sql_duckdb)
 
-    _SQLGLOT_VECTOR_DISTANCE_REGISTERED = True
+        invalidate_generator_dispatch(
+            Generator, Postgres.Generator, MySQL.Generator, Oracle.Generator, BigQuery.Generator, DuckDB.Generator
+        )
+
+        _SQLGLOT_VECTOR_DISTANCE_REGISTERED = True
 
 
 def _normalize_metric(metric: Any) -> str:

@@ -19,7 +19,7 @@ from sqlspec.extensions.starlette import SQLSpecPlugin
 from sqlspec.utils.tenant import TenantContext
 from sqlspec.utils.text import quote_identifier
 
-pytestmark = [pytest.mark.anyio, pytest.mark.xdist_group("postgres")]
+pytestmark = [pytest.mark.xdist_group("postgres")]
 
 
 @pytest.fixture

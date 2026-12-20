@@ -51,6 +51,10 @@ from sqlspec.adapters.oracledb.core import (
     driver_profile,
     execute_cache_hit,
     execute_cache_hit_async,
+    execute_many_cache_hit,
+    execute_many_cache_hit_async,
+    execute_raw_select_hit,
+    execute_raw_select_hit_async,
     normalize_column_names,
     resolve_dbms_cloud_source_uri,
     resolve_row_metadata,
@@ -91,7 +95,7 @@ from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyn
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError, with_cause
-from sqlspec.storage._utils import import_pyarrow
+from sqlspec.utils.arrow_helpers import arrow_schema_supports_direct_path, build_record_batch_reader, empty_record_batch
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.sync_tools import exit_async_context
@@ -321,9 +325,7 @@ class _OracleAsyncArrowBatchIterator:
                 await self.aclose()
                 if not self._yielded and self._arrow_schema is not None:
                     self._yielded = True
-                    return cast(
-                        "ArrowRecordBatch", import_pyarrow().RecordBatch.from_pylist([], schema=self._arrow_schema)
-                    )
+                    return empty_record_batch(self._arrow_schema)
                 raise StopAsyncIteration
             batch_table = _coerce_oracle_arrow_batch_table(oracle_df, self._driver_features, self._arrow_schema)
             if batch_table.num_rows:
@@ -332,7 +334,7 @@ class _OracleAsyncArrowBatchIterator:
                 self._pending_batches = batches
             else:
                 self._yielded = True
-                return cast("ArrowRecordBatch", import_pyarrow().RecordBatch.from_pylist([], schema=batch_table.schema))
+                return empty_record_batch(batch_table.schema)
         self._yielded = True
         return cast("ArrowRecordBatch", self._pending_batches.pop())
 
@@ -402,6 +404,24 @@ class OracleSyncDriver(SyncDriverAdapterBase):
     _pipeline_support: ClassVar[bool] = False
     _pipeline_support_reason: ClassVar[str] = "asyncio_thin_required"
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags for Oracle sync drivers.
+
+        ``OracleSyncDriver.execute`` only adds optional ``suspend_on_success`` handling
+        and delegates standard calls directly to ``SyncDriverAdapterBase.execute``, so
+        raw-select fast paths remain safe unless a subclass overrides ``execute``.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleSyncDriver.execute,
+            uses_default_prepare_params,
+            uses_default_cache_hit,
+        )
+
     def __init__(
         self,
         connection: OracleSyncConnection,
@@ -427,9 +447,14 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         self._oracle_cache_hit_state = OracleCacheHitState(
             self.driver_features, self._fetch_kwargs, self._row_metadata_cache, self._session_tracing_enabled
         )
-        self._cache_hit_executor = (
-            execute_cache_hit if cache_hit_hooks_unchanged(type(self), OracleSyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), OracleSyncDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = self._oracle_cache_hit_state
 
     @property
@@ -1038,13 +1063,10 @@ class OracleSyncDriver(SyncDriverAdapterBase):
                 try:
                     first_batch = next(batch_generator)
                 except StopIteration:
-                    pa = import_pyarrow()
-                    empty_schema = arrow_schema if arrow_schema is not None else pa.schema([])
-                    reader = pa.RecordBatchReader.from_batches(empty_schema, ())
+                    reader = build_record_batch_reader(arrow_schema, ())
                     return create_arrow_result(prepared_statement, reader, rows_affected=0)
-                pa = import_pyarrow()
                 schema = arrow_schema if arrow_schema is not None else first_batch.schema
-                lazy_reader = pa.RecordBatchReader.from_batches(schema, chain((first_batch,), batch_generator))
+                lazy_reader = build_record_batch_reader(schema, chain((first_batch,), batch_generator))
                 return create_arrow_result(
                     prepared_statement, lazy_reader, rows_affected=-1, metadata={"stream_close": batch_generator.close}
                 )
@@ -1085,7 +1107,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             )
         self._check_pending_exception(exc_handler)
 
-        arrow_table = coerce_oracle_df_to_arrow_table(oracle_df, import_pyarrow())
+        arrow_table = coerce_oracle_df_to_arrow_table(oracle_df)
         column_names = normalize_column_names(arrow_table.column_names, self.driver_features)
         if column_names != arrow_table.column_names:
             arrow_table = arrow_table.rename_columns(column_names)
@@ -1354,7 +1376,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             return execute_cache_hit(
                 self.connection, sql, params, cached, self.statement_config, self._oracle_cache_hit_state
             )
-        statement = self._cached_statement(
+        statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         try:
@@ -1507,7 +1529,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
                 if batch_table.num_rows:
                     yield from batch_table.to_batches()
                 else:
-                    yield import_pyarrow().RecordBatch.from_pylist([], schema=batch_table.schema)
+                    yield empty_record_batch(batch_table.schema)
         except OracleError as exc:
             raise with_cause(create_mapped_exception(exc), exc) from exc
         finally:
@@ -1566,6 +1588,24 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
     dialect: "DialectType | None" = "oracle"
     export_integers_may_widen: ClassVar[bool] = True
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags for Oracle async drivers.
+
+        ``OracleAsyncDriver.execute`` only adds optional ``suspend_on_success`` handling
+        and delegates standard calls directly to ``AsyncDriverAdapterBase.execute``, so
+        raw-select fast paths remain safe unless a subclass overrides ``execute``.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleAsyncDriver.execute,
+            uses_default_prepare_params,
+            uses_default_cache_hit,
+        )
+
     def __init__(
         self,
         connection: OracleAsyncConnection,
@@ -1593,9 +1633,14 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         self._oracle_cache_hit_state = OracleCacheHitState(
             self.driver_features, self._fetch_kwargs, self._row_metadata_cache, self._session_tracing_enabled
         )
-        self._cache_hit_executor = (
-            execute_cache_hit_async if cache_hit_hooks_unchanged(type(self), OracleAsyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), OracleAsyncDriver):
+            self._cache_hit_executor = execute_cache_hit_async
+            self._raw_select_executor = execute_raw_select_hit_async
+            self._execute_many_hit_executor = execute_many_cache_hit_async
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = self._oracle_cache_hit_state
 
     @property
@@ -2290,12 +2335,10 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                 self._check_pending_exception(exc_handler)
                 record_batches, batch_schema = batches_result
                 rows_affected = sum(batch.num_rows for batch in record_batches)
-                pa = import_pyarrow()
-                if batch_schema is None:
-                    batch_schema = arrow_schema if arrow_schema is not None else pa.schema([])
+                resolved_schema = batch_schema if batch_schema is not None else arrow_schema
                 arrow_data: object
                 if return_format == "reader":
-                    arrow_data = pa.RecordBatchReader.from_batches(batch_schema, record_batches)
+                    arrow_data = build_record_batch_reader(resolved_schema, record_batches)
                 else:
                     arrow_data = record_batches
                 return create_arrow_result(prepared_statement, arrow_data, rows_affected=rows_affected)
@@ -2321,7 +2364,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             )
         self._check_pending_exception(exc_handler)
 
-        arrow_table = coerce_oracle_df_to_arrow_table(oracle_df, import_pyarrow())
+        arrow_table = coerce_oracle_df_to_arrow_table(oracle_df)
         column_names = normalize_column_names(arrow_table.column_names, self.driver_features)
         if column_names != arrow_table.column_names:
             arrow_table = arrow_table.rename_columns(column_names)
@@ -2648,7 +2691,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             return await execute_cache_hit_async(
                 self.connection, sql, params, cached, self.statement_config, self._oracle_cache_hit_state
             )
-        statement = self._cached_statement(
+        statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         try:
@@ -3000,24 +3043,7 @@ def _arrow_schema_supports_direct_path(arrow_table: Any) -> bool:
         True when every column type is known to be convertible.
     """
     ensure_pyarrow()
-    pa = import_pyarrow()
-
-    for field in arrow_table.schema:
-        data_type = field.type
-        supported = (
-            pa.types.is_integer(data_type)
-            or (pa.types.is_floating(data_type) and not pa.types.is_float16(data_type))
-            or pa.types.is_boolean(data_type)
-            or pa.types.is_string(data_type)
-            or pa.types.is_large_string(data_type)
-            or pa.types.is_binary(data_type)
-            or pa.types.is_large_binary(data_type)
-            or pa.types.is_timestamp(data_type)
-            or pa.types.is_decimal128(data_type)
-        )
-        if not supported:
-            return False
-    return True
+    return arrow_schema_supports_direct_path(arrow_table.schema)
 
 
 def _resolve_direct_path_target(connection: Any, table: str) -> tuple[str, str]:
@@ -3058,7 +3084,9 @@ def _managed_explain_statement(statement: "SQL", sql: str) -> "str | None":
     Raises:
         SQLSpecError: If a marked statement no longer has SQLSpec's generated shape.
     """
-    expression = statement.raw_expression
+    expression = (
+        statement._raw_expression if statement._raw_expression is not None else statement._get_shared_expression()
+    )
     if expression is None or not expression.meta.get(ORACLE_MANAGED_EXPLAIN_META_KEY, False):
         return None
 
@@ -3109,7 +3137,9 @@ def _format_display_cursor_sql(xplan_format: str = "TYPICAL") -> str:
 
 def _managed_explain_options(statement: "SQL") -> "tuple[bool, str]":
     """Extract Oracle display_cursor and xplan_format options from a managed Explain statement."""
-    expression = statement.raw_expression
+    expression = (
+        statement._raw_expression if statement._raw_expression is not None else statement._get_shared_expression()
+    )
     if expression is None:
         return False, "TYPICAL"
     display_cursor = bool(expression.meta.get(ORACLE_EXPLAIN_DISPLAY_CURSOR_META_KEY, False))
@@ -3229,7 +3259,7 @@ def _fetch_dataframe_batches(
 
 def _coerce_oracle_arrow_batch_table(oracle_df: Any, driver_features: Any, arrow_schema: "ArrowSchema | None") -> Any:
     """Convert one Oracle DataFrame batch to an Arrow table with normalized columns."""
-    batch_table = coerce_oracle_df_to_arrow_table(oracle_df, import_pyarrow())
+    batch_table = coerce_oracle_df_to_arrow_table(oracle_df)
     column_names = normalize_column_names(batch_table.column_names, driver_features)
     if column_names != batch_table.column_names:
         batch_table = batch_table.rename_columns(column_names).replace_schema_metadata(batch_table.schema.metadata)

@@ -365,7 +365,6 @@ class PsycopgSyncHybridEventsBackend:
             payload = hub.dequeue(channel, poll_interval)
             if payload is None:
                 return self._dequeue_reconciled(channel)
-            self._queue._reset_empty_poll_delay(channel)
             self._runtime.increment_metric("events.listener.wakeup")
             parsed_payload = _parse_notify_payload(payload)
             batch_size = _extract_batch_size(parsed_payload)
@@ -544,7 +543,6 @@ class PsycopgAsyncHybridEventsBackend:
             payload = await hub.dequeue(channel, poll_interval)
             if payload is None:
                 return await self._dequeue_reconciled(channel)
-            self._queue._reset_empty_poll_delay(channel)
             self._runtime.increment_metric("events.listener.wakeup")
             parsed_payload = _parse_notify_payload(payload)
             batch_size = _extract_batch_size(parsed_payload)

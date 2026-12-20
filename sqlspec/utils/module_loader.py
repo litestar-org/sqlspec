@@ -9,7 +9,7 @@ import importlib
 from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast, final
+from typing import TYPE_CHECKING, Any, Final, TypeVar, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -17,6 +17,11 @@ from sqlspec.exceptions import MissingDependencyError, SQLSpecError, with_cause
 
 if TYPE_CHECKING:
     from types import ModuleType
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "OptionalDependencyFlag",
@@ -47,6 +52,8 @@ __all__ = (
 )
 
 
+_DEPENDENCY_CACHE_LOCK: Final = _Lock()
+_CACHE_MISS: Final = object()
 _dependency_cache: "dict[str, bool]" = {}
 _optional_module_cache: "dict[str, ModuleType | None]" = {}
 _dependency_cache_generation: int = 0
@@ -56,9 +63,12 @@ T = TypeVar("T")
 def module_available(module_name: str) -> bool:
     """Return True if the given module can be resolved.
 
-    The result is cached per interpreter session. Call
+    The result is cached per interpreter session using copy-on-write dictionary
+    snapshots for lock-free concurrent reads. Call
     :func:`reset_dependency_cache` to invalidate cached entries when
-    tests manipulate ``sys.path``.
+    tests manipulate ``sys.path``. Native shared-library load errors
+    (``OSError``, such as failed ``dlopen`` while probing a package)
+    are treated as unavailable optional dependencies.
 
     Args:
         module_name: Dotted module path to check.
@@ -66,17 +76,26 @@ def module_available(module_name: str) -> bool:
     Returns:
         True if :mod:`importlib` can find the module, False otherwise.
     """
+    global _dependency_cache
 
     cached = _dependency_cache.get(module_name)
     if cached is not None:
         return cached
 
+    generation = _dependency_cache_generation
     try:
         is_available = find_spec(module_name) is not None
-    except ModuleNotFoundError:
+    except (ImportError, OSError):
         is_available = False
 
-    _dependency_cache[module_name] = is_available
+    with _DEPENDENCY_CACHE_LOCK:
+        if _dependency_cache_generation == generation:
+            existing = _dependency_cache.get(module_name)
+            if existing is not None:
+                return existing
+            updated = dict(_dependency_cache)
+            updated[module_name] = is_available
+            _dependency_cache = updated
     return is_available
 
 
@@ -87,16 +106,23 @@ def reset_dependency_cache(module_name: str | None = None) -> None:
         module_name: Specific dotted module path to drop from the cache.
             Clears the full cache when ``None``.
     """
-    global _dependency_cache_generation
-    _dependency_cache_generation += 1
+    global _dependency_cache, _dependency_cache_generation, _optional_module_cache
+    with _DEPENDENCY_CACHE_LOCK:
+        _dependency_cache_generation += 1
 
-    if module_name is None:
-        _dependency_cache.clear()
-        _optional_module_cache.clear()
-        return
+        if module_name is None:
+            _dependency_cache = {}
+            _optional_module_cache = {}
+            return
 
-    _dependency_cache.pop(module_name, None)
-    _optional_module_cache.pop(module_name, None)
+        if module_name in _dependency_cache:
+            updated_dep = dict(_dependency_cache)
+            updated_dep.pop(module_name, None)
+            _dependency_cache = updated_dep
+        if module_name in _optional_module_cache:
+            updated_mod = dict(_optional_module_cache)
+            updated_mod.pop(module_name, None)
+            _optional_module_cache = updated_mod
 
 
 def import_optional(module_name: str) -> "ModuleType | None":
@@ -104,26 +130,38 @@ def import_optional(module_name: str) -> "ModuleType | None":
 
     Silent-fallback twin of the :func:`ensure_pyarrow`-style helpers: use it
     when the caller has a working fallback (e.g. stdlib ``uuid``) and must not
-    raise on a missing optional dependency. The resolved module (or ``None``)
-    is cached per interpreter session; call :func:`reset_dependency_cache` to
-    invalidate it.
+    raise on a missing optional dependency or a native extension whose shared
+    library fails ``dlopen`` (``OSError``). The resolved module (or ``None``)
+    is cached per interpreter session using copy-on-write dictionary snapshots;
+    call :func:`reset_dependency_cache` to invalidate it.
 
     Args:
         module_name: Dotted module path to import.
 
     Returns:
-        The imported module, or ``None`` when it is not installed.
+        The imported module, or ``None`` when it is not installed or its
+        native library cannot be loaded.
     """
+    global _optional_module_cache
 
-    if module_name in _optional_module_cache:
-        return _optional_module_cache[module_name]
+    cached = _optional_module_cache.get(module_name, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cast("ModuleType | None", cached)
 
+    generation = _dependency_cache_generation
     try:
-        module = importlib.import_module(module_name)
-    except ImportError:
+        module: ModuleType | None = importlib.import_module(module_name)
+    except (ImportError, OSError):
         module = None
 
-    _optional_module_cache[module_name] = module
+    with _DEPENDENCY_CACHE_LOCK:
+        if _dependency_cache_generation == generation:
+            existing = _optional_module_cache.get(module_name, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("ModuleType | None", existing)
+            updated = dict(_optional_module_cache)
+            updated[module_name] = module
+            _optional_module_cache = updated
     return module
 
 
@@ -196,8 +234,10 @@ class OptionalDependencyFlag:
             if self._generation == generation:
                 return self._cached
             available = module_available(self.module_name)
-            self._cached = available
-            self._generation = generation
+            with _DEPENDENCY_CACHE_LOCK:
+                if _dependency_cache_generation == generation:
+                    self._cached = available
+                    self._generation = generation
             return available
         return bool(module_available(self.module_name))
 

@@ -20,9 +20,6 @@ from sqlspec.data_dictionary.dialects.duckdb import DuckDBAsyncDataDictionary, D
 from sqlspec.data_dictionary.dialects.sqlite import SqliteAsyncDataDictionary, SqliteSyncDataDictionary
 from sqlspec.data_dictionary.dialects.sqlite import dictionary as sqlite_dictionary_module
 from sqlspec.exceptions import SQLFileNotFoundError
-from tests.conftest import requires_interpreted
-
-pytestmark = requires_interpreted
 
 
 def test_direct_sqlite_duckdb_domain_query_packs_cover_c7_domains() -> None:

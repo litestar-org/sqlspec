@@ -101,7 +101,6 @@ def test_unregister_type_handlers_is_noop() -> None:
     unregister_type_handlers()
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_config_does_not_register_type_handlers_by_default() -> None:
     import sqlspec.adapters.aiosqlite.config as config_mod
 

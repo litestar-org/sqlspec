@@ -5,13 +5,13 @@ import datetime as dt
 import enum
 import json
 import math
+import sys
 import threading
 import uuid as uuid_mod
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
-from itertools import islice
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast, final, overload
 
@@ -19,7 +19,8 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec._typing import MsgspecDecodeError, msgspec_to_builtins
 from sqlspec.exceptions import with_cause
-from sqlspec.typing import MSGSPEC_INSTALLED, NUMPY_INSTALLED, PYDANTIC_INSTALLED, UNSET
+from sqlspec.typing import MSGSPEC_INSTALLED, NUMPY_INSTALLED, PYDANTIC_INSTALLED, UNSET, UUID_UTILS_INSTALLED
+from sqlspec.utils import module_loader
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import import_optional_attr
 from sqlspec.utils.serializers._numpy import numpy_array_enc_hook
@@ -27,6 +28,11 @@ from sqlspec.utils.type_guards import dataclass_to_dict, is_attrs_instance, is_d
 
 if TYPE_CHECKING:
     from typing import Self
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "DEFAULT_TYPE_ENCODERS",
@@ -58,7 +64,11 @@ _NEWLINE_BYTE: Final[int] = 10
 _MSGSPEC_ENCODE_LINES_MIN_VERSION: Final[tuple[int, int]] = (0, 23)
 _MSGSPEC_VERSION_PAIR_LEN: Final[int] = 2
 _BUILTIN_NORMALIZE_TYPES: Final[tuple[type[Any], ...]] = (Decimal,)
+_OPTIONAL_ENCODER_ORDER: Final[tuple[str, ...]] = ("asyncpg", "numpy", "pydantic", "uuid_utils")
+_OPTIONAL_ENCODER_MODULES: Final[frozenset[str]] = frozenset(_OPTIONAL_ENCODER_ORDER)
 _default_serializer: "JSONSerializer | None" = None
+_attrs_asdict_cache: "tuple[int, Callable[..., Any] | None] | None" = None
+_uuid_utils_type_cache: "tuple[int, type[Any] | None] | None" = None
 
 
 def convert_datetime_to_gmt_iso(value: dt.datetime) -> str:
@@ -80,7 +90,7 @@ class JSONSerializer(Protocol):
         """Encode Python data into JSON."""
         ...
 
-    def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
+    def decode(self, data: "str | bytes | bytearray | memoryview", *, decode_bytes: bool = True) -> Any:
         """Decode JSON into Python data."""
         ...
 
@@ -98,30 +108,53 @@ class JSONTypeEncoder:
 
     __slots__ = ("_lazy", "_type_encoders")
 
-    _structural_cache_lock: ClassVar[threading.Lock] = threading.Lock()
+    _structural_cache_lock: ClassVar = _Lock()
     _structural_cache: ClassVar["dict[type[Any], StructuralEncoder | None]"] = {}
     _structural_cache_max_size: ClassVar[int] = 1024
     _cache_miss: ClassVar[object] = object()
 
     def __init__(self, type_encoders: "Mapping[type, Callable[[Any], Any]]") -> None:
-        self._lazy: _LazyTypeEncoders | None = type_encoders if isinstance(type_encoders, _LazyTypeEncoders) else None
-        self._type_encoders: Mapping[type, Callable[[Any], Any]] = type_encoders
+        self._lazy: Final[_LazyTypeEncoders | None] = (
+            type_encoders if isinstance(type_encoders, _LazyTypeEncoders) else None
+        )
+        self._type_encoders: Final[Mapping[type, Callable[[Any], Any]]] = type_encoders
 
-    def __call__(self, value: Any) -> Any:
-        lookup = self._lazy.snapshot() if self._lazy is not None else self._type_encoders
-        value_type = type(value)
+    def resolve_encoder(self, value_type: type[Any]) -> "Callable[[Any], Any] | None":
+        """Resolve an explicit or MRO-inherited encoder without eager optional imports."""
+        lazy = self._lazy
+        lookup = lazy.runtime_snapshot() if lazy is not None else self._type_encoders
         encoder = lookup.get(value_type)
         if encoder is not None:
-            return encoder(value)
+            return encoder
         for base in value_type.__mro__[1:-1]:
             encoder = lookup.get(base)
             if encoder is not None:
-                return encoder(value)
+                return encoder
+        if lazy is not None:
+            refreshed = lazy._load_type_module(value_type)
+            if refreshed is not None:
+                encoder = refreshed.get(value_type)
+                if encoder is not None:
+                    return encoder
+                for base in value_type.__mro__[1:-1]:
+                    encoder = refreshed.get(base)
+                    if encoder is not None:
+                        return encoder
+        return None
+
+    def encode_structural_or_raise(self, value: Any) -> Any:
+        """Encode structural types via cached probes or raise ``TypeError``."""
         structural = self._structural_encoder(value)
         if structural is not None:
             return structural
-        msg = f"unsupported JSON value: {value_type.__name__}"
+        msg = f"unsupported JSON value: {type(value).__name__}"
         raise TypeError(msg)
+
+    def __call__(self, value: Any) -> Any:
+        encoder = self.resolve_encoder(type(value))
+        if encoder is not None:
+            return encoder(value)
+        return self.encode_structural_or_raise(value)
 
     @classmethod
     def reset_structural_cache(cls) -> None:
@@ -150,23 +183,53 @@ class JSONTypeEncoder:
                     resolved = dataclass_to_dict
                 elif is_attrs_instance(value):
                     resolved = _dump_attrs_instance
-                elif not isinstance(value, type) and is_msgspec_struct(value):
-                    resolved = _dump_msgspec_struct_fields
+                elif (
+                    not isinstance(value, type)
+                    and hasattr(value_type, "__struct_fields__")
+                    and is_msgspec_struct(value)
+                ):
+                    resolved = _dump_msgspec_struct
                 else:
                     resolved = None
 
-                max_size = cls._structural_cache_max_size
-                if len(current) >= max_size:
-                    keep = max_size // 2
-                    new_cache: dict[type[Any], StructuralEncoder | None] = (
-                        dict(islice(current.items(), len(current) - keep, None)) if keep > 0 else {}
-                    )
-                else:
-                    new_cache = dict(current)
+                from sqlspec.utils.schema._coercers import partial_evict_dict
+
+                new_cache: dict[type[Any], StructuralEncoder | None] = partial_evict_dict(
+                    current, cls._structural_cache_max_size
+                )
                 new_cache[value_type] = resolved
                 cls._structural_cache = new_cache
 
         return resolved(raw_value) if resolved is not None else None
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _MsgspecEncHook:
+    """Msgspec-only ``enc_hook`` with ``msgspec.Raw`` pass-through for Pydantic v2 models.
+
+    Delegates to ``JSONTypeEncoder.resolve_encoder`` so any caller-supplied or
+    mutated ``BaseModel`` / subclass override takes precedence over the raw
+    JSON pass-through, while keeping shared ``DEFAULT_TYPE_ENCODERS`` and
+    ``_dump_pydantic_model`` free of ``msgspec.Raw``.
+    """
+
+    __slots__ = ("_base_hook", "_raw_cls")
+
+    def __init__(self, base_hook: JSONTypeEncoder, raw_cls: type[Any]) -> None:
+        self._base_hook = base_hook
+        self._raw_cls = raw_cls
+
+    def __call__(self, value: Any) -> Any:
+        encoder = self._base_hook.resolve_encoder(type(value))
+        if encoder is _dump_pydantic_model:
+            raw_bytes = _try_dump_pydantic_json_bytes(value)
+            if raw_bytes is not None:
+                return self._raw_cls(raw_bytes)
+            return _dump_pydantic_model(value)
+        if encoder is not None:
+            return encoder(value)
+        return self._base_hook.encode_structural_or_raise(value)
 
 
 class BaseJSONSerializer:
@@ -182,7 +245,7 @@ class BaseJSONSerializer:
         ...
 
     @abstractmethod
-    def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
+    def decode(self, data: "str | bytes | bytearray | memoryview", *, decode_bytes: bool = True) -> Any:
         """Decode JSON into Python data."""
         ...
 
@@ -195,11 +258,12 @@ class BaseJSONSerializer:
             buffer.append(_NEWLINE_BYTE)
         return bytes(buffer)
 
-    def decode_jsonl(self, data: "str | bytes") -> "list[Any]":
+    def decode_jsonl(self, data: "str | bytes | bytearray | memoryview") -> "list[Any]":
         """Decode newline-delimited JSON rows into a list of Python objects."""
         if not data:
             return []
-        return [self.decode(line) for line in data.splitlines() if line.strip()]
+        raw: str | bytes | bytearray = data.tobytes() if isinstance(data, memoryview) else data
+        return [self.decode(line) for line in raw.splitlines() if line.strip()]
 
     @classmethod
     def _stdlib_fallback(cls) -> "StandardLibSerializer":
@@ -222,40 +286,76 @@ class BaseJSONSerializer:
         return JSONTypeEncoder(merged)
 
 
+@final
 class MsgspecSerializer(BaseJSONSerializer):
-    """Msgspec-based JSON serializer."""
+    """Msgspec-based JSON serializer with per-thread encoder caching."""
 
     __slots__ = (
+        "_creator_encoder",
+        "_decimal_format",
         "_decode_error",
         "_decoder",
         "_enc_hook",
         "_encode_lines_fallback_logged",
         "_encoder",
+        "_encoder_cls",
+        "_encoder_local",
+        "_msgspec_enc_hook",
+        "_supports_decimal_format",
         "_use_decode_lines",
         "_use_encode_lines",
     )
 
     def __init__(self, type_encoders: "TypeEncodersMap | None" = None) -> None:
+        import msgspec
         from msgspec.json import Decoder, Encoder
 
         self._enc_hook: JSONTypeEncoder = self._merge_type_encoders(type_encoders)
-        decimal_format = self._resolve_decimal_format(type_encoders)
+        raw_cls = getattr(msgspec, "Raw", None)
+        self._msgspec_enc_hook: Callable[[Any], Any] = (
+            _MsgspecEncHook(self._enc_hook, raw_cls) if raw_cls is not None else self._enc_hook
+        )
+        self._decimal_format: Any = self._resolve_decimal_format(type_encoders)
+        self._encoder_cls: Any = Encoder
         try:
-            encoder = Encoder(enc_hook=self._enc_hook, decimal_format=decimal_format)
+            encoder: Any = Encoder(enc_hook=self._msgspec_enc_hook, decimal_format=self._decimal_format)
+            self._supports_decimal_format: bool = True
         except TypeError:
-            encoder = Encoder(enc_hook=self._enc_hook)
-        self._encoder: Final[Encoder] = encoder
+            encoder = Encoder(enc_hook=self._msgspec_enc_hook)
+            self._supports_decimal_format = False
+        self._encoder: Any = encoder
+        self._creator_encoder: Any = encoder
+        self._encoder_local: threading.local = threading.local()
+        self._encoder_local.encoder = encoder
         decoder = Decoder()
         self._decoder: Final[Decoder] = decoder
         self._decode_error: Final[type[Exception]] = MsgspecDecodeError
-        self._use_encode_lines: bool = self._msgspec_supports_encode_lines(Encoder)
+        self._use_encode_lines: bool = self._supports_encode_lines(Encoder)
         self._use_decode_lines: bool = hasattr(decoder, "decode_lines")
         self._encode_lines_fallback_logged: bool = False
 
+    def _build_encoder(self) -> Any:
+        if self._supports_decimal_format:
+            return self._encoder_cls(enc_hook=self._msgspec_enc_hook, decimal_format=self._decimal_format)
+        return self._encoder_cls(enc_hook=self._msgspec_enc_hook)
+
+    def _get_encoder(self) -> Any:
+        encoder = self._encoder
+        if encoder is not self._creator_encoder:
+            return encoder
+        local = self._encoder_local
+        local_encoder = getattr(local, "encoder", None)
+        if local_encoder is not None:
+            return local_encoder
+        local_encoder = self._build_encoder()
+        local.encoder = local_encoder
+        return local_encoder
+
     def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
         fallback_exc: Exception | None = None
+        encoder = self._get_encoder()
         try:
-            encoded = self._encoder.encode(data)
+            encoded = cast("bytes", encoder.encode(data))
         except (TypeError, ValueError) as exc:
             if isinstance(exc, TypeError) and self._is_explicit_unsupported_error(exc):
                 raise
@@ -269,10 +369,11 @@ class MsgspecSerializer(BaseJSONSerializer):
     def encode_jsonl(self, rows: "Iterable[Any]") -> bytes:
         """Encode rows into newline-delimited UTF-8 JSON bytes using ``encode_lines`` or ``encode_into``."""
         logged_encode_lines_fallback = False
+        encoder = self._get_encoder()
         if self._use_encode_lines and isinstance(rows, Sequence):
             encode_lines_exc: Exception | None = None
             try:
-                return self._encoder.encode_lines(rows)
+                return cast("bytes", encoder.encode_lines(rows))
             except (TypeError, ValueError) as exc:
                 if isinstance(exc, TypeError) and self._is_explicit_unsupported_error(exc):
                     raise
@@ -283,7 +384,7 @@ class MsgspecSerializer(BaseJSONSerializer):
                     self._encode_lines_fallback_logged = True
                     self._log_encode_fallback(encode_lines_exc)
         buffer = bytearray()
-        encode_into = self._encoder.encode_into
+        encode_into = encoder.encode_into
         for row in rows:
             start_len = len(buffer)
             row_exc: Exception | None = None
@@ -305,8 +406,8 @@ class MsgspecSerializer(BaseJSONSerializer):
             buffer.append(_NEWLINE_BYTE)
         return bytes(buffer)
 
-    def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
-        if isinstance(data, bytes) and not decode_bytes:
+    def decode(self, data: "str | bytes | bytearray | memoryview", *, decode_bytes: bool = True) -> Any:
+        if not decode_bytes and isinstance(data, (bytes, bytearray, memoryview)):
             return data
         try:
             return self._decoder.decode(data)
@@ -316,7 +417,7 @@ class MsgspecSerializer(BaseJSONSerializer):
             pass
         return self._stdlib_fallback().decode(data, decode_bytes=decode_bytes)
 
-    def decode_jsonl(self, data: "str | bytes") -> "list[Any]":
+    def decode_jsonl(self, data: "str | bytes | bytearray | memoryview") -> "list[Any]":
         """Decode newline-delimited JSON rows using ``Decoder.decode_lines`` when available."""
         if not data:
             return []
@@ -325,7 +426,7 @@ class MsgspecSerializer(BaseJSONSerializer):
         return super().decode_jsonl(data)
 
     @staticmethod
-    def _msgspec_supports_encode_lines(encoder_cls: type[Any]) -> bool:
+    def _supports_encode_lines(encoder_cls: type[Any]) -> bool:
         if not hasattr(encoder_cls, "encode_lines"):
             return False
         try:
@@ -388,26 +489,31 @@ class MsgspecSerializer(BaseJSONSerializer):
         )
 
 
+@final
 class OrjsonSerializer(BaseJSONSerializer):
     """Opt-in Orjson-based JSON serializer."""
 
-    __slots__ = ("_enc_hook",)
+    __slots__ = ("_dumps", "_enc_hook", "_loads", "_options")
 
     def __init__(self, type_encoders: "TypeEncodersMap | None" = None) -> None:
-        self._enc_hook: JSONTypeEncoder = self._merge_type_encoders(type_encoders)
-
-    def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
-        from orjson import OPT_NAIVE_UTC, OPT_SERIALIZE_UUID
+        from orjson import OPT_NAIVE_UTC, OPT_SERIALIZE_UUID  # pyright: ignore[reportMissingImports]
         from orjson import dumps as orjson_dumps  # pyright: ignore[reportMissingImports]
+        from orjson import loads as orjson_loads  # pyright: ignore[reportMissingImports]
 
         options = OPT_NAIVE_UTC | OPT_SERIALIZE_UUID
         if NUMPY_INSTALLED:
-            from orjson import OPT_SERIALIZE_NUMPY
+            from orjson import OPT_SERIALIZE_NUMPY  # pyright: ignore[reportMissingImports]
 
             options |= OPT_SERIALIZE_NUMPY
 
+        self._enc_hook: JSONTypeEncoder = self._merge_type_encoders(type_encoders)
+        self._dumps: Callable[..., bytes] = orjson_dumps
+        self._loads: Callable[[Any], Any] = orjson_loads
+        self._options: int = options
+
+    def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
         try:
-            encoded = orjson_dumps(data, default=self._enc_hook, option=options)
+            encoded = self._dumps(data, default=self._enc_hook, option=self._options)
         except TypeError as exc:
             if self._is_explicit_unsupported_error(exc):
                 raise
@@ -417,14 +523,13 @@ class OrjsonSerializer(BaseJSONSerializer):
             raise
         return encoded if as_bytes else encoded.decode("utf-8")
 
-    def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
-        from orjson import loads as orjson_loads  # pyright: ignore[reportMissingImports]
-
-        if isinstance(data, bytes) and not decode_bytes:
+    def decode(self, data: "str | bytes | bytearray | memoryview", *, decode_bytes: bool = True) -> Any:
+        if not decode_bytes and isinstance(data, (bytes, bytearray, memoryview)):
             return data
-        return orjson_loads(data)
+        return self._loads(data)
 
 
+@final
 class StandardLibSerializer(BaseJSONSerializer):
     """Standard library JSON serializer fallback."""
 
@@ -437,10 +542,12 @@ class StandardLibSerializer(BaseJSONSerializer):
         encoded = json.dumps(data, default=self._enc_hook, ensure_ascii=False)
         return encoded.encode("utf-8") if as_bytes else encoded
 
-    def decode(self, data: "str | bytes", *, decode_bytes: bool = True) -> Any:
-        if isinstance(data, bytes):
+    def decode(self, data: "str | bytes | bytearray | memoryview", *, decode_bytes: bool = True) -> Any:
+        if isinstance(data, (bytes, bytearray, memoryview)):
             if not decode_bytes:
                 return data
+            if isinstance(data, memoryview):
+                return json.loads(data.tobytes().decode("utf-8"))
             return json.loads(data.decode("utf-8"))
         return json.loads(data)
 
@@ -509,32 +616,42 @@ def to_jsonl(rows: "Iterable[Any]") -> bytes:
     return bytes(buffer)
 
 
-def from_json(data: "str | bytes", *, decode_bytes: bool = True) -> Any:
+def from_json(data: "str | bytes | bytearray | memoryview", *, decode_bytes: bool = True) -> Any:
     """Decode JSON input into Python data."""
     return get_default_serializer().decode(data, decode_bytes=decode_bytes)
 
 
-def from_jsonl(data: "str | bytes") -> "list[Any]":
+def from_jsonl(data: "str | bytes | bytearray | memoryview") -> "list[Any]":
     """Decode newline-delimited JSON input into a list of Python objects."""
     serializer = get_default_serializer()
     if isinstance(serializer, BaseJSONSerializer):
         return serializer.decode_jsonl(data)
     if not data:
         return []
-    return [serializer.decode(line) for line in data.splitlines() if line.strip()]
+    raw: str | bytes | bytearray = data.tobytes() if isinstance(data, memoryview) else data
+    return [serializer.decode(line) for line in raw.splitlines() if line.strip()]
 
 
 class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
-    """Load optional type keys on first use and serve reads from atomic dict snapshots."""
+    """Load optional type keys on first use and serve reads from atomic dict snapshots.
 
-    __slots__ = ("_load_lock", "_loaded", "_snapshot")
+    Full dictionary protocol operations (``copy``, ``keys``, ``items``, ``values``,
+    ``repr``, ``|``, and mutations) eagerly load all installed optional encoders so
+    inspection sees the complete registry. Runtime ``JSONTypeEncoder`` lookups read
+    ``runtime_snapshot()`` and only load an optional encoder module when its root
+    package is already present in ``sys.modules``.
+    """
+
+    __slots__ = ("_load_lock", "_loaded", "_loaded_modules", "_runtime_snapshot", "_snapshot")
     __hash__ = None
 
     def __init__(self, encoders: "dict[type, Callable[[Any], Any]]") -> None:
         super().__init__(encoders)
-        self._load_lock = threading.Lock()
+        self._load_lock = _Lock()
         self._loaded = False
+        self._loaded_modules: frozenset[str] = frozenset()
         self._snapshot: dict[type, Callable[[Any], Any]] | None = None
+        self._runtime_snapshot: dict[type, Callable[[Any], Any]] = dict(encoders)
 
     def __contains__(self, key: object) -> bool:
         return key in self.snapshot()
@@ -543,7 +660,9 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
         self._ensure_loaded()
         with self._load_lock:
             super().__delitem__(key)
-            self._snapshot = dict(dict.items(self))
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
 
     def __eq__(self, other: object) -> bool:
         snap = self.snapshot()
@@ -578,21 +697,27 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
         self._ensure_loaded()
         with self._load_lock:
             super().__setitem__(key, value)
-            self._snapshot = dict(dict.items(self))
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
 
     def __ior__(self, other: Any) -> "Self":  # type: ignore[override]
         self._ensure_loaded()
         source = other.snapshot() if isinstance(other, _LazyTypeEncoders) else other
         with self._load_lock:
             super().__ior__(source)
-            self._snapshot = dict(dict.items(self))
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
         return self
 
     def clear(self) -> None:
         self._ensure_loaded()
         with self._load_lock:
             super().clear()
-            self._snapshot = {}
+            empty: dict[type, Callable[[Any], Any]] = {}
+            self._snapshot = empty
+            self._runtime_snapshot = empty
 
     def copy(self) -> "dict[type, Callable[[Any], Any]]":
         return self.snapshot().copy()
@@ -610,14 +735,18 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
         self._ensure_loaded()
         with self._load_lock:
             value = super().pop(key, *args)
-            self._snapshot = dict(dict.items(self))
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
             return value
 
     def popitem(self) -> "tuple[type, Callable[[Any], Any]]":
         self._ensure_loaded()
         with self._load_lock:
             item = super().popitem()
-            self._snapshot = dict(dict.items(self))
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
             return item
 
     def setdefault(self, key: type, default: Any = None) -> Any:
@@ -626,7 +755,9 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
             existed = super().__contains__(key)
             value = super().setdefault(key, default)
             if not existed:
-                self._snapshot = dict(dict.items(self))
+                snap = dict(dict.items(self))
+                self._snapshot = snap
+                self._runtime_snapshot = snap
             return value
 
     def update(self, *args: Any, **kwargs: Any) -> None:
@@ -635,7 +766,9 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
             args = (args[0].snapshot(), *args[1:])
         with self._load_lock:
             super().update(*args, **kwargs)
-            self._snapshot = dict(dict.items(self))
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
 
     def values(self) -> "Any":
         return self.snapshot().values()
@@ -651,7 +784,76 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
             if snap is None:
                 snap = dict(dict.items(self))
                 self._snapshot = snap
+                self._runtime_snapshot = snap
             return snap
+
+    def runtime_snapshot(self) -> "dict[type, Callable[[Any], Any]]":
+        """Return a plain dict snapshot of currently loaded encoders without eager imports."""
+        return self._runtime_snapshot
+
+    def _load_type_module(self, value_type: type[Any]) -> "dict[type, Callable[[Any], Any]] | None":
+        """Load optional encoders for ``value_type`` only if its root module is in ``sys.modules``."""
+        if self._loaded:
+            return None
+        loaded_modules = self._loaded_modules
+        modules_to_load: list[str] = []
+        for cls in value_type.__mro__[:-1]:
+            module_name = getattr(cls, "__module__", "")
+            if not module_name:
+                continue
+            root_module = module_name.partition(".")[0]
+            if (
+                root_module in _OPTIONAL_ENCODER_MODULES
+                and root_module not in loaded_modules
+                and root_module in sys.modules
+                and root_module not in modules_to_load
+            ):
+                modules_to_load.append(root_module)
+        if not modules_to_load:
+            return None
+
+        with self._load_lock:
+            if self._loaded:
+                return self._runtime_snapshot
+            pending = [mod for mod in modules_to_load if mod not in self._loaded_modules]
+            if not pending:
+                return self._runtime_snapshot
+            new_encoders: dict[type, Callable[[Any], Any]] = {}
+            for root_module in pending:
+                self._collect_optional_encoders(root_module, new_encoders)
+            if new_encoders:
+                dict.update(self, new_encoders)
+                self._runtime_snapshot = dict(dict.items(self))
+            self._loaded_modules = self._loaded_modules | frozenset(pending)
+            return self._runtime_snapshot
+
+    @staticmethod
+    def _collect_optional_encoders(root_module: str, target: "dict[type, Callable[[Any], Any]]") -> None:
+        if root_module == "asyncpg":
+            with contextlib.suppress(ImportError):
+                from asyncpg.pgproto import pgproto  # pyright: ignore[reportMissingImports]
+
+                target[pgproto.UUID] = str
+            return
+        if root_module == "numpy":
+            if NUMPY_INSTALLED:
+                ndarray = cast("type[Any] | None", import_optional_attr("numpy", "ndarray"))
+                generic = cast("type[Any] | None", import_optional_attr("numpy", "generic"))
+                if ndarray is not None:
+                    target[ndarray] = numpy_array_enc_hook
+                if generic is not None:
+                    target[generic] = numpy_array_enc_hook
+            return
+        if root_module == "pydantic":
+            if PYDANTIC_INSTALLED:
+                base_model = cast("type[Any] | None", import_optional_attr("pydantic", "BaseModel"))
+                if base_model is not None:
+                    target[base_model] = _dump_pydantic_model
+            return
+        if root_module == "uuid_utils" and UUID_UTILS_INSTALLED:
+            uuid_utils_type = _resolve_uuid_utils_type()
+            if uuid_utils_type is not None:
+                target[uuid_utils_type] = str
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -660,40 +862,70 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
             if self._loaded:
                 return
             optional_encoders: dict[type, Callable[[Any], Any]] = {}
-            with contextlib.suppress(ImportError):
-                from asyncpg.pgproto import pgproto  # pyright: ignore[reportMissingImports]
-
-                optional_encoders[pgproto.UUID] = str
-            if NUMPY_INSTALLED:
-                ndarray = cast("type[Any]", import_optional_attr("numpy", "ndarray"))
-                generic = cast("type[Any]", import_optional_attr("numpy", "generic"))
-                optional_encoders[ndarray] = numpy_array_enc_hook
-                optional_encoders[generic] = numpy_array_enc_hook
-            if PYDANTIC_INSTALLED:
-                base_model = cast("type[Any]", import_optional_attr("pydantic", "BaseModel"))
-                optional_encoders[base_model] = _dump_pydantic_model
-            dict.update(self, optional_encoders)
-            self._snapshot = dict(dict.items(self))
+            loaded_modules = self._loaded_modules
+            for root_module in _OPTIONAL_ENCODER_ORDER:
+                if root_module not in loaded_modules:
+                    self._collect_optional_encoders(root_module, optional_encoders)
+            if optional_encoders:
+                dict.update(self, optional_encoders)
+            snap = dict(dict.items(self))
+            self._snapshot = snap
+            self._runtime_snapshot = snap
+            self._loaded_modules = _OPTIONAL_ENCODER_MODULES
             self._loaded = True
 
 
-def _uuid_utils_type() -> "type[Any] | None":
-    return cast("type[Any] | None", import_optional_attr("uuid_utils", "UUID"))
-
-
-_UUID_UTILS_TYPE: "type[Any] | None" = _uuid_utils_type()
+def _resolve_uuid_utils_type() -> "type[Any] | None":
+    """Lazily resolve and cache ``uuid_utils.UUID`` respecting dependency cache invalidation."""
+    global _uuid_utils_type_cache
+    generation = module_loader._dependency_cache_generation
+    cached = _uuid_utils_type_cache
+    if cached is not None and cached[0] == generation:
+        return cached[1]
+    uuid_utils_mod = module_loader.import_optional("uuid_utils")
+    uuid_type = cast("type[Any] | None", getattr(uuid_utils_mod, "UUID", None)) if uuid_utils_mod is not None else None
+    _uuid_utils_type_cache = (generation, uuid_type)
+    return uuid_type
 
 
 def _dump_pydantic_model(value: Any) -> Any:
     return value.model_dump(mode="json")
 
 
+def _try_dump_pydantic_json_bytes(value: Any) -> "bytes | None":
+    """Return raw JSON bytes from Pydantic v2's ``SchemaSerializer`` when safe for ``msgspec.Raw``."""
+    value_type = type(value)
+    if getattr(value_type, "__pydantic_complete__", False) is not True:
+        return None
+    pydantic_mod = sys.modules.get("pydantic")
+    base_model_cls = getattr(pydantic_mod, "BaseModel", None) if pydantic_mod is not None else None
+    if base_model_cls is None or value_type.model_dump is not base_model_cls.model_dump:
+        return None
+    serializer = getattr(value_type, "__pydantic_serializer__", None)
+    if serializer is None or type(serializer).__name__ != "SchemaSerializer":
+        return None
+    try:
+        return cast("bytes", serializer.to_json(value))
+    except ValueError:
+        return None
+
+
 def _dump_attrs_instance(value: Any) -> Any:
-    attrs_asdict = import_optional_attr("attrs", "asdict")
+    global _attrs_asdict_cache
+    generation = module_loader._dependency_cache_generation
+    cached = _attrs_asdict_cache
+    if cached is not None and cached[0] == generation:
+        attrs_asdict = cached[1]
+    else:
+        attrs_asdict = cast("Callable[..., Any] | None", import_optional_attr("attrs", "asdict"))
+        _attrs_asdict_cache = (generation, attrs_asdict)
+    if attrs_asdict is None:
+        msg = "attrs is required to serialize attrs instances"
+        raise TypeError(msg)
     return attrs_asdict(value, recurse=True)
 
 
-def _dump_msgspec_struct_fields(value: Any) -> "dict[str, Any]":
+def _dump_msgspec_struct(value: Any) -> "dict[str, Any]":
     return {
         field_name: field_val
         for field_name in value.__struct_fields__
@@ -774,9 +1006,6 @@ def _default_type_encoders() -> "dict[type, Callable[[Any], Any]]":
         bytes: lambda v: v.decode("utf-8", errors="replace"),
         enum.Enum: lambda v: v.value,
     }
-
-    if _UUID_UTILS_TYPE is not None:
-        encoders[_UUID_UTILS_TYPE] = str
 
     return encoders
 

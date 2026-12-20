@@ -13,25 +13,47 @@ import pytest
 from sqlspec import SQLSpec
 from sqlspec.adapters.adbc import AdbcConfig
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
-from sqlspec.adapters.arrow_odbc import ArrowOdbcConfig
 from sqlspec.adapters.asyncpg import AsyncpgConfig
 from sqlspec.adapters.bigquery import BigQueryConfig
 from sqlspec.adapters.cockroach_asyncpg import CockroachAsyncpgConfig
 from sqlspec.adapters.cockroach_psycopg import CockroachPsycopgAsyncConfig, CockroachPsycopgSyncConfig
+from sqlspec.adapters.db2.config import Db2AsyncConfig, Db2SyncConfig
 from sqlspec.adapters.mssql_python import MssqlPythonConfig
 from sqlspec.adapters.oracledb import OracleAsyncConfig, OracleSyncConfig
 from sqlspec.adapters.psqlpy import PsqlpyConfig
 from sqlspec.adapters.psycopg import PsycopgAsyncConfig, PsycopgSyncConfig
+from sqlspec.adapters.pydrda.config import PydrdaAsyncConfig, PydrdaSyncConfig
 from sqlspec.adapters.pymssql import PymssqlConfig
 from sqlspec.adapters.spanner import SpannerAsyncConfig, SpannerSyncConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.base import coerce_sqlspec
-from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
+from sqlspec.config import AsyncDatabaseConfig, DatabaseConfigProtocol, SyncDatabaseConfig
 from sqlspec.core import StatementConfig
 from sqlspec.core.config_runtime import AsyncTenantSessionContext, SyncTenantSessionContext
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.loader import SQLFileLoader
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
+
+_ArrowOdbcConfig: type[Any] | None = None
+try:
+    from sqlspec.adapters.arrow_odbc import ArrowOdbcConfig
+
+    _ArrowOdbcConfig = ArrowOdbcConfig
+except (ImportError, OSError):
+    pass
+
+_NON_TENANT_CONFIG_TYPES: list[Any] = [
+    SqliteConfig,
+    AiosqliteConfig,
+    AdbcConfig,
+    pytest.param(
+        _ArrowOdbcConfig,
+        marks=pytest.mark.skipif(_ArrowOdbcConfig is None, reason="arrow_odbc native library unavailable"),
+    ),
+    BigQueryConfig,
+    SpannerSyncConfig,
+    SpannerAsyncConfig,
+]
 
 
 @pytest.fixture(
@@ -186,10 +208,7 @@ async def test_explicit_tenant_restores_after_cancellation(phase: str, monkeypat
         await owner
 
 
-@pytest.mark.parametrize(
-    "config_type",
-    [SqliteConfig, AiosqliteConfig, AdbcConfig, ArrowOdbcConfig, BigQueryConfig, SpannerSyncConfig, SpannerAsyncConfig],
-)
+@pytest.mark.parametrize("config_type", _NON_TENANT_CONFIG_TYPES)
 @pytest.mark.parametrize("use_bypass", [False, True])
 async def test_explicit_tenant_or_bypass_requires_strategy(config_type: type[Any], use_bypass: bool) -> None:
     config = config_type()
@@ -310,7 +329,7 @@ class _SyncTenantStubConfig(SyncDatabaseConfig[Any, Any, Any]):
             return SimpleNamespace(checkout=lambda *_a, **_kw: None, checkin=lambda *_a, **_kw: None)
         return strategy
 
-    def _provide_session_impl(self, *args: Any, **kwargs: Any) -> Any:
+    def _build_session_context(self, *args: Any, **kwargs: Any) -> Any:
         self.events.append(("provide_session", TenantContext.get_tenant_id()))
         if self.failure_stage == "provide_session":
             raise RuntimeError("provide_session failed")
@@ -352,7 +371,7 @@ class _AsyncTenantStubConfig(AsyncDatabaseConfig[Any, Any, Any]):
             return SimpleNamespace(checkout=_noop, checkin=_noop)
         return strategy
 
-    def _provide_session_impl(self, *args: Any, **kwargs: Any) -> Any:
+    def _build_session_context(self, *args: Any, **kwargs: Any) -> Any:
         self.events.append(("provide_session", TenantContext.get_tenant_id()))
         if self.failure_stage == "provide_session":
             raise RuntimeError("provide_session failed")
@@ -438,3 +457,28 @@ async def test_compiled_tenant_session_context_rejects_missing_strategy_on_enter
                     pytest.fail("missing tenant_strategy must fail on enter")
         assert TenantContext.get() is outer
         assert config.events == []
+
+
+@pytest.mark.parametrize(
+    "config_type",
+    [
+        DatabaseConfigProtocol,
+        SyncDatabaseConfig,
+        AsyncDatabaseConfig,
+        Db2SyncConfig,
+        Db2AsyncConfig,
+        OracleSyncConfig,
+        OracleAsyncConfig,
+        PydrdaSyncConfig,
+        PydrdaAsyncConfig,
+        _SyncTenantStubConfig,
+        _AsyncTenantStubConfig,
+    ],
+)
+def test_configs_use_build_context_hooks_without_legacy_impl_names(config_type: type[Any]) -> None:
+    """Config classes expose _build_session_context and _build_connection_context without legacy suffix hooks."""
+    assert hasattr(config_type, "_build_session_context")
+    assert hasattr(config_type, "_build_connection_context")
+    legacy_suffix = "impl"
+    assert not hasattr(config_type, f"_provide_session_{legacy_suffix}")
+    assert not hasattr(config_type, f"_provide_connection_{legacy_suffix}")

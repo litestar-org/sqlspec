@@ -1,4 +1,4 @@
-"""Unit tests for migration tracker behavior."""
+"""Unit tests for migration tracker behavior using real embedded SQLite/aiosqlite and minimal dialect probes."""
 
 import asyncio
 import logging
@@ -7,13 +7,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 from sqlspec.adapters.adbc.driver import AdbcDriver
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
-from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcDriver
 from sqlspec.adapters.cockroach_asyncpg.driver import CockroachAsyncpgDriver
 from sqlspec.adapters.cockroach_psycopg.driver import CockroachPsycopgSyncDriver
 from sqlspec.adapters.databricks.migrations import DatabricksSyncMigrationTracker
@@ -31,10 +29,19 @@ from sqlspec.exceptions import MigrationError, SQLSpecError
 from sqlspec.migrations.checksum import MigrationChecksums
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
+from sqlspec.observability import ObservabilityConfig, StatementEvent
+
+_ArrowOdbcDriver: type[Any] | None
+try:
+    from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcDriver as _ImportedArrowOdbcDriver
+
+    _ArrowOdbcDriver = _ImportedArrowOdbcDriver
+except (ImportError, OSError):
+    _ArrowOdbcDriver = None
 
 
 class _IdleTransactionProbes:
-    """Driver transaction probes reporting no open transaction; fakes override the probe they model."""
+    """Driver transaction probes reporting no open transaction; dialect stubs override the probe they model."""
 
     def _connection_in_transaction(self) -> bool:
         return False
@@ -46,21 +53,105 @@ class _IdleTransactionProbes:
         return False
 
 
-def test_sync_update_version_record_success() -> None:
-    """Test sync update succeeds when old version exists."""
+class _SyncColumnSpy:
+    """Minimal data dictionary recording get_columns calls without unittest.mock."""
+
+    def __init__(self, columns: list[dict[str, str]], tables: list[dict[str, str]] | None = None) -> None:
+        self._columns = columns
+        self._tables = tables or []
+        self.column_calls: list[tuple[str, str | None]] = []
+
+    def get_columns(self, driver: Any, table_name: str, *, schema: str | None = None) -> list[dict[str, str]]:
+        _ = driver
+        self.column_calls.append((table_name, schema))
+        return list(self._columns)
+
+    def get_tables(self, driver: Any, *, schema: str | None = None) -> list[dict[str, str]]:
+        _ = driver, schema
+        return list(self._tables)
+
+
+class _AsyncColumnSpy:
+    """Minimal async data dictionary recording get_columns calls without unittest.mock."""
+
+    def __init__(self, columns: list[dict[str, str]]) -> None:
+        self._columns = columns
+        self.column_calls: list[tuple[str, str | None]] = []
+
+    async def get_columns(self, driver: Any, table_name: str, *, schema: str | None = None) -> list[dict[str, str]]:
+        _ = driver
+        self.column_calls.append((table_name, schema))
+        return list(self._columns)
+
+
+class _SyncIntrospectionDriver:
+    """Minimal sync driver probe for dialect-specific identifier introspection tests."""
+
+    def __init__(self, columns: list[dict[str, str]], dialect: str = "sqlite") -> None:
+        self.dialect = dialect
+        self.driver_features: dict[str, Any] = {}
+        self.data_dictionary = _SyncColumnSpy(columns)
+        self.executed: list[Any] = []
+        self.rollback_calls = 0
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> SQLResult:
+        _ = args, kwargs
+        self.executed.append(statement)
+        return SQLResult()
+
+    def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
+        self.rollback_calls += 1
+
+
+class _AsyncIntrospectionDriver:
+    """Minimal async driver probe for dialect-specific identifier introspection tests."""
+
+    def __init__(self, columns: list[dict[str, str]], dialect: str = "sqlite") -> None:
+        self.dialect = dialect
+        self.driver_features: dict[str, Any] = {}
+        self.data_dictionary = _AsyncColumnSpy(columns)
+        self.executed: list[Any] = []
+        self.rollback_calls = 0
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> SQLResult:
+        _ = args, kwargs
+        self.executed.append(statement)
+        return SQLResult()
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        self.rollback_calls += 1
+
+
+class _FakeAdbcConnection:
+    """Minimal ADBC connection holder exposing implicit-transaction attributes."""
+
+    _commit_supported = True
+    _autocommit = False
+    adbc_connection = None
+
+
+def test_sync_update_version_record_success(tmp_path: Path) -> None:
+    """Sync update_version_record renames an applied timestamp version to sequential and persists it."""
+    db_path = tmp_path / "sync_update.db"
+    config = SqliteConfig(connection_config={"database": str(db_path)})
     tracker = SyncMigrationTracker()
-    driver = Mock()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "20251011120000", "init", 10, "a" * 64)
+            tracker.update_version_record(driver, "20251011120000", "0001")
+    finally:
+        config.close_pool()
 
-    mock_result = Mock()
-    mock_result.rows_affected = 1
-    driver.execute.return_value = mock_result
-
-    tracker.update_version_record(driver, "20251011120000", "0001")
-
-    update_call = driver.execute.call_args_list[0]
-    update_sql = str(update_call[0][0])
-    assert "UPDATE" in update_sql
-    assert "ddl_migrations" in update_sql
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT version_num, version_type FROM ddl_migrations").fetchall()
+    assert rows == [("0001", "sequential")]
 
 
 def test_sync_tracker_qualifies_table_sql_when_schema_is_configured() -> None:
@@ -69,17 +160,17 @@ def test_sync_tracker_qualifies_table_sql_when_schema_is_configured() -> None:
 
     assert tracker.version_table == "history.ddl_migrations"
     rendered_statements = [
-        str(tracker._tracking_table_ddl()),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._current_version_query()),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._applied_migrations_query()),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._next_execution_sequence_query()),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._record_migration_statement("0001", "sequential", 1, "init", 10, "abc", "tester")),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._remove_migration_statement("0001")),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._update_version_statement("20250101000000", "0001", "sequential")),  # pyright: ignore[reportPrivateUsage]
-        str(tracker._delete_versions_statement(["0001"])),  # pyright: ignore[reportPrivateUsage]
+        str(tracker._tracking_table_ddl()),
+        str(tracker._current_version_query()),
+        str(tracker._applied_migrations_query()),
+        str(tracker._next_execution_sequence_query()),
+        str(tracker._record_migration_statement("0001", "sequential", 1, "init", 10, "abc", "tester")),
+        str(tracker._remove_migration_statement("0001")),
+        str(tracker._update_version_statement("20250101000000", "0001", "sequential")),
+        str(tracker._delete_versions_statement(["0001"])),
         str(
             tracker._record_squashed_migration_statement("0002", "sequential", 2, "squash", 0, "def", "tester", "0001")
-        ),  # pyright: ignore[reportPrivateUsage]
+        ),
     ]
 
     assert all('"history"."ddl_migrations"' in statement for statement in rendered_statements)
@@ -90,41 +181,31 @@ def test_sync_tracker_keeps_bare_table_sql_without_schema() -> None:
     tracker = SyncMigrationTracker(version_table_name="ddl_migrations")
 
     assert tracker.version_table == "ddl_migrations"
-    assert "history.ddl_migrations" not in str(tracker._tracking_table_ddl())  # pyright: ignore[reportPrivateUsage]
+    assert "history.ddl_migrations" not in str(tracker._tracking_table_ddl())
 
 
 def test_sync_tracker_introspects_bare_table_name_with_schema() -> None:
     """Qualified tracker SQL should not leak into data-dictionary table-name arguments."""
     tracker = SyncMigrationTracker(version_table_name="ddl_migrations", version_table_schema="history")
-    driver = Mock()
-    driver.data_dictionary.get_columns.return_value = [
-        {"column_name": column.name}
-        for column in tracker._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-    ]
+    columns = [{"column_name": column.name} for column in tracker._tracking_table_ddl().columns]
+    driver = _SyncIntrospectionDriver(columns)
 
-    tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
+    tracker._migrate_schema_if_needed(cast("Any", driver))
 
-    driver.data_dictionary.get_columns.assert_called_once_with(driver, "ddl_migrations", schema="history")
-    driver.execute.assert_not_called()
+    assert driver.data_dictionary.column_calls == [("ddl_migrations", "history")]
+    assert driver.executed == []
 
 
-@pytest.mark.anyio
 async def test_async_tracker_introspects_bare_table_name_with_schema() -> None:
     """Async qualified tracker SQL should keep introspection table/schema separate."""
     tracker = AsyncMigrationTracker(version_table_name="ddl_migrations", version_table_schema="history")
-    driver = MagicMock()
-    driver.data_dictionary.get_columns = AsyncMock(
-        return_value=[
-            {"column_name": column.name}
-            for column in tracker._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-        ]
-    )
-    driver.execute = AsyncMock()
+    columns = [{"column_name": column.name} for column in tracker._tracking_table_ddl().columns]
+    driver = _AsyncIntrospectionDriver(columns)
 
-    await tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
+    await tracker._migrate_schema_if_needed(cast("Any", driver))
 
-    driver.data_dictionary.get_columns.assert_awaited_once_with(driver, "ddl_migrations", schema="history")
-    driver.execute.assert_not_awaited()
+    assert driver.data_dictionary.column_calls == [("ddl_migrations", "history")]
+    assert driver.executed == []
 
 
 def test_oracle_tracker_quotes_lowercase_qualified_tracking_table() -> None:
@@ -147,6 +228,7 @@ def test_oracle_tracker_preserves_mixed_case_qualified_tracking_table() -> None:
 
 @pytest.mark.parametrize("tracker_type", [OracleSyncMigrationTracker, OracleAsyncMigrationTracker])
 def test_oracle_tracking_ddl_preserves_explicit_case(tracker_type: Any) -> None:
+    """Oracle tracking DDL preserves explicit mixed-case quoted schema and table identifiers."""
     tracker = tracker_type(version_table_name='"app"."Migration Tracker"')
     ddl = tracker._tracking_table_ddl().to_statement(StatementConfig(dialect="oracle"))
 
@@ -161,54 +243,43 @@ def test_oracle_tracking_ddl_preserves_explicit_case(tracker_type: Any) -> None:
 def test_oracle_sync_tracker_introspects_unmodified_table_name_with_schema() -> None:
     """Oracle data-dictionary calls should preserve mixed-case configured identifiers."""
     tracker = OracleSyncMigrationTracker(version_table_name="DdlMigrations", version_table_schema="AppOwner")
-    driver = Mock()
-    driver.data_dictionary.get_columns.return_value = [
-        {"column_name": column.name}
-        for column in tracker._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-    ]
+    columns = [{"column_name": column.name} for column in tracker._tracking_table_ddl().columns]
+    driver = _SyncIntrospectionDriver(columns, dialect="oracle")
 
-    tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
+    tracker._migrate_schema_if_needed(cast("Any", driver))
 
-    driver.data_dictionary.get_columns.assert_called_once_with(driver, "DdlMigrations", schema="AppOwner")
-    driver.execute.assert_not_called()
+    assert driver.data_dictionary.column_calls == [("DdlMigrations", "AppOwner")]
+    assert driver.executed == []
 
 
-@pytest.mark.anyio
 async def test_oracle_async_tracker_introspects_unmodified_table_name_with_schema() -> None:
     """Oracle async data-dictionary calls should preserve mixed-case configured identifiers."""
     tracker = OracleAsyncMigrationTracker(version_table_name="DdlMigrations", version_table_schema="AppOwner")
-    driver = MagicMock()
-    driver.data_dictionary.get_columns = AsyncMock(
-        return_value=[
-            {"column_name": column.name}
-            for column in tracker._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-        ]
-    )
-    driver.execute = AsyncMock()
+    columns = [{"column_name": column.name} for column in tracker._tracking_table_ddl().columns]
+    driver = _AsyncIntrospectionDriver(columns, dialect="oracle")
 
-    await tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
+    await tracker._migrate_schema_if_needed(cast("Any", driver))
 
-    driver.data_dictionary.get_columns.assert_awaited_once_with(driver, "DdlMigrations", schema="AppOwner")
-    driver.execute.assert_not_awaited()
+    assert driver.data_dictionary.column_calls == [("DdlMigrations", "AppOwner")]
+    assert driver.executed == []
 
 
 def test_sync_driver_migration_schema_hook_logs_noop(caplog: pytest.LogCaptureFixture) -> None:
     """Base sync drivers should accept migration schema configuration as a no-op hook."""
     caplog.set_level(logging.DEBUG, logger="sqlspec.driver")
 
-    SyncDriverAdapterBase.set_migration_session_schema(object(), "app_schema")  # type: ignore[arg-type]
+    SyncDriverAdapterBase.set_migration_session_schema(cast("Any", object()), "app_schema")
 
     records = [record for record in caplog.records if record.getMessage() == "migration.schema.noop"]
     assert records
     assert getattr(records[0], "extra_fields") == {"schema": "app_schema", "driver": "object"}
 
 
-@pytest.mark.anyio
 async def test_async_driver_migration_schema_hook_logs_noop(caplog: pytest.LogCaptureFixture) -> None:
     """Base async drivers should accept migration schema configuration as a no-op hook."""
     caplog.set_level(logging.DEBUG, logger="sqlspec.driver")
 
-    await AsyncDriverAdapterBase.set_migration_session_schema(object(), "app_schema")  # type: ignore[arg-type]
+    await AsyncDriverAdapterBase.set_migration_session_schema(cast("Any", object()), "app_schema")
 
     records = [record for record in caplog.records if record.getMessage() == "migration.schema.noop"]
     assert records
@@ -216,412 +287,393 @@ async def test_async_driver_migration_schema_hook_logs_noop(caplog: pytest.LogCa
 
 
 def test_sync_update_version_record_idempotent_when_already_updated() -> None:
-    """Test sync update is idempotent when version already exists."""
+    """Sync update_version_record succeeds without error when the new version is already applied."""
+    events: list[StatementEvent] = []
+    config = SqliteConfig(
+        connection_config={"database": ":memory:"},
+        observability_config=ObservabilityConfig(statement_observers=(events.append,)),
+    )
     tracker = SyncMigrationTracker()
-    driver = Mock()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "0001", "init", 10, "a" * 64)
+            tracker.record_migration(driver, "0002", "next", 10, "b" * 64)
+            events.clear()
 
-    update_result = Mock()
-    update_result.rows_affected = 0
+            tracker.update_version_record(driver, "20251011120000", "0001")
 
-    check_result = Mock()
-    check_result.data = [
-        {"version_num": "0001", "version_type": "sequential"},
-        {"version_num": "0002", "version_type": "sequential"},
-    ]
-    check_result.get_data.return_value = check_result.data
-
-    driver.execute.side_effect = [update_result, check_result]
-
-    tracker.update_version_record(driver, "20251011120000", "0001")
-
-    assert driver.execute.call_count == 2
+            assert len(events) == 2
+            assert [row["version_num"] for row in tracker.get_applied_migrations(driver)] == ["0001", "0002"]
+    finally:
+        config.close_pool()
 
 
 def test_sync_update_version_record_reuses_known_applied_versions() -> None:
-    """A fix batch should not re-query all applied rows for every version."""
+    """A fix batch supplying applied_versions should not re-query all applied rows on a 0-row update."""
+    events: list[StatementEvent] = []
+    config = SqliteConfig(
+        connection_config={"database": ":memory:"},
+        observability_config=ObservabilityConfig(statement_observers=(events.append,)),
+    )
     tracker = SyncMigrationTracker()
-    driver = Mock()
-    driver.execute.return_value.rows_affected = 0
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "0001", "init", 10, "a" * 64)
+            events.clear()
 
-    tracker.update_version_record(driver, "20251011120000", "0001", applied_versions={"20251011120000", "0001"})
+            tracker.update_version_record(driver, "20251011120000", "0001", applied_versions={"20251011120000", "0001"})
 
-    driver.execute.assert_called_once()
+            assert len(events) == 1
+    finally:
+        config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_reuses_known_applied_versions() -> None:
-    """Async fix batches should keep query count constant too."""
+    """Async fix batches supplying applied_versions avoid re-querying all applied rows."""
+    events: list[StatementEvent] = []
+    config = AiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        observability_config=ObservabilityConfig(statement_observers=(events.append,)),
+    )
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
-    driver.execute = AsyncMock()
-    driver.execute.return_value.rows_affected = 0
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
+            await tracker.record_migration(driver, "0001", "init", 10, "a" * 64)
+            events.clear()
 
-    await tracker.update_version_record(driver, "20251011120000", "0001", applied_versions={"20251011120000", "0001"})
+            await tracker.update_version_record(
+                driver, "20251011120000", "0001", applied_versions={"20251011120000", "0001"}
+            )
 
-    driver.execute.assert_awaited_once()
+            assert len(events) == 1
+    finally:
+        await config.close_pool()
 
 
 def test_sync_update_version_record_raises_when_neither_version_exists() -> None:
-    """Test sync update raises ValueError when neither old nor new version exists."""
+    """Sync update_version_record raises ValueError when neither old nor new version exists."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
     tracker = SyncMigrationTracker()
-    driver = Mock()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "0002", "other", 10, "b" * 64)
 
-    update_result = Mock()
-    update_result.rows_affected = 0
-
-    check_result = Mock()
-    check_result.data = [{"version_num": "0002", "version_type": "sequential"}]
-    check_result.get_data.return_value = check_result.data
-
-    driver.execute.side_effect = [update_result, check_result]
-
-    with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
-        tracker.update_version_record(driver, "20251011120000", "0001")
+            with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
+                tracker.update_version_record(driver, "20251011120000", "0001")
+    finally:
+        config.close_pool()
 
 
 def test_sync_update_version_record_empty_database() -> None:
-    """Test sync update raises when database is empty."""
+    """Sync update_version_record raises ValueError when the tracking table is empty."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
     tracker = SyncMigrationTracker()
-    driver = Mock()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
 
-    update_result = Mock()
-    update_result.rows_affected = 0
-
-    check_result = Mock()
-    check_result.data = []
-    check_result.get_data.return_value = check_result.data
-
-    driver.execute.side_effect = [update_result, check_result]
-
-    with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
-        tracker.update_version_record(driver, "20251011120000", "0001")
+            with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
+                tracker.update_version_record(driver, "20251011120000", "0001")
+    finally:
+        config.close_pool()
 
 
-def test_sync_update_version_record_commits_after_success() -> None:
-    """Test sync update commits transaction after successful update."""
+def test_sync_update_version_record_commits_after_success(tmp_path: Path) -> None:
+    """Sync update_version_record commits the update immediately so external connections observe it."""
+    db_path = tmp_path / "commit_check.db"
+    config = SqliteConfig(connection_config={"database": str(db_path)})
     tracker = SyncMigrationTracker()
-    driver = Mock()
-    driver.connection = None
-    driver.driver_features = {}
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "20251011120000", "init", 10, "a" * 64)
+            tracker.update_version_record(driver, "20251011120000", "0001")
 
-    mock_result = Mock()
-    mock_result.rows_affected = 1
-    driver.execute.return_value = mock_result
-
-    tracker.update_version_record(driver, "20251011120000", "0001")
-
-    driver.commit.assert_called_once()
+            with sqlite3.connect(db_path) as external_conn:
+                observed = external_conn.execute("SELECT version_num FROM ddl_migrations").fetchall()
+            assert observed == [("0001",)]
+    finally:
+        config.close_pool()
 
 
-def test_sync_update_version_record_no_commit_on_idempotent_path() -> None:
-    """Test sync update does not commit when taking idempotent path."""
+def test_sync_update_version_record_no_commit_on_idempotent_path(tmp_path: Path) -> None:
+    """Sync update_version_record leaves an active caller transaction uncommitted on the idempotent path."""
+    db_path = tmp_path / "idempotent_no_commit.db"
+    config = SqliteConfig(connection_config={"database": str(db_path)})
     tracker = SyncMigrationTracker()
-    driver = Mock()
-    driver.connection = Mock()
-    driver.connection.autocommit = False
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "0001", "init", 10, "a" * 64)
+            driver.execute("CREATE TABLE probe (id INTEGER)")
+            driver.commit()
 
-    update_result = Mock()
-    update_result.rows_affected = 0
+            driver.begin()
+            driver.execute("INSERT INTO probe (id) VALUES (42)")
+            tracker.update_version_record(driver, "20251011120000", "0001")
+            assert driver.connection.in_transaction is True
+            driver.rollback()
 
-    check_result = Mock()
-    check_result.data = [{"version_num": "0001", "version_type": "sequential"}]
-    check_result.get_data.return_value = check_result.data
-
-    driver.execute.side_effect = [update_result, check_result]
-
-    tracker.update_version_record(driver, "20251011120000", "0001")
-
-    driver.commit.assert_not_called()
+            assert driver.select("SELECT id FROM probe") == []
+    finally:
+        config.close_pool()
 
 
-def test_sync_schema_migration_rolls_back_on_failure() -> None:
-    """Schema migration should rollback after a failed column update."""
+def test_sync_schema_migration_rolls_back_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sync schema migration rolls back after a failed schema update without leaving partial changes."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
     tracker = SyncMigrationTracker()
-    driver = Mock()
-    driver.driver_features = {}
-    driver.data_dictionary.get_columns.return_value = [{"column_name": "version"}]
-    driver.rollback = Mock()
 
-    def raise_on_add(*args: Any, **kwargs: Any) -> None:
+    def _fail_ensure(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("boom")
 
-    driver.execute = Mock(side_effect=raise_on_add)
+    monkeypatch.setattr("sqlspec.migrations.tracker.ensure_schema_sync", _fail_ensure)
+    try:
+        with config.provide_session() as driver:
+            driver.execute("CREATE TABLE probe (id INTEGER)")
+            driver.commit()
+            driver.begin()
+            driver.execute("INSERT INTO probe (id) VALUES (1)")
+            tracker._migrate_schema_if_needed(driver)
+            assert driver.connection.in_transaction is False
+            assert driver.select("SELECT id FROM probe") == []
+    finally:
+        config.close_pool()
 
-    tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
 
-    driver.rollback.assert_called_once()
-
-
-@pytest.mark.anyio
-async def test_async_update_version_record_success() -> None:
-    """Test async update succeeds when old version exists."""
-    from unittest.mock import AsyncMock
-
+async def test_async_update_version_record_success(tmp_path: Path) -> None:
+    """Async update_version_record renames an applied timestamp version to sequential and persists it."""
+    db_path = tmp_path / "async_update.db"
+    config = AiosqliteConfig(connection_config={"database": str(db_path)})
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
+            await tracker.record_migration(driver, "20251011120000", "init", 10, "a" * 64)
+            await tracker.update_version_record(driver, "20251011120000", "0001")
+    finally:
+        await config.close_pool()
 
-    mock_result = Mock()
-    mock_result.rows_affected = 1
-
-    async def mock_execute(sql: Any) -> Mock:
-        return mock_result
-
-    driver.execute = AsyncMock(side_effect=mock_execute)
-
-    await tracker.update_version_record(driver, "20251011120000", "0001")
-
-    update_call = driver.execute.call_args_list[0]
-    update_sql = str(update_call[0][0])
-    assert "UPDATE" in update_sql
-    assert "ddl_migrations" in update_sql
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT version_num, version_type FROM ddl_migrations").fetchall()
+    assert rows == [("0001", "sequential")]
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_idempotent_when_already_updated() -> None:
-    """Test async update is idempotent when version already exists."""
-    from unittest.mock import AsyncMock
-
+    """Async update_version_record succeeds idempotently when the new version already exists."""
+    events: list[StatementEvent] = []
+    config = AiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        observability_config=ObservabilityConfig(statement_observers=(events.append,)),
+    )
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
+            await tracker.record_migration(driver, "0001", "init", 10, "a" * 64)
+            await tracker.record_migration(driver, "0002", "next", 10, "b" * 64)
+            events.clear()
 
-    update_result = Mock()
-    update_result.rows_affected = 0
+            await tracker.update_version_record(driver, "20251011120000", "0001")
 
-    check_result = Mock()
-    check_result.data = [
-        {"version_num": "0001", "version_type": "sequential"},
-        {"version_num": "0002", "version_type": "sequential"},
-    ]
-    check_result.get_data.return_value = check_result.data
-
-    call_count = [0]
-
-    async def mock_execute(sql: Any) -> Mock:
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return update_result
-        return check_result
-
-    driver.execute = AsyncMock(side_effect=mock_execute)
-
-    await tracker.update_version_record(driver, "20251011120000", "0001")
-
-    assert driver.execute.call_count == 2
+            assert len(events) == 2
+            assert [row["version_num"] for row in await tracker.get_applied_migrations(driver)] == ["0001", "0002"]
+    finally:
+        await config.close_pool()
 
 
-@pytest.mark.anyio
-async def test_async_schema_migration_rolls_back_on_failure() -> None:
-    """Async schema migration should rollback after a failed column update."""
-    from unittest.mock import AsyncMock
-
+async def test_async_schema_migration_rolls_back_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Async schema migration rolls back after a failed schema update."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
-    driver.driver_features = {}
-    driver.data_dictionary.get_columns = AsyncMock(return_value=[{"column_name": "version"}])
-    driver.rollback = AsyncMock()
 
-    async def raise_on_add(*args: Any, **kwargs: Any) -> None:
+    async def _fail_ensure(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("boom")
 
-    driver.execute = AsyncMock(side_effect=raise_on_add)
+    monkeypatch.setattr("sqlspec.migrations.tracker.ensure_schema_async", _fail_ensure)
+    try:
+        async with config.provide_session() as driver:
+            await driver.execute("CREATE TABLE probe (id INTEGER)")
+            await driver.commit()
+            await driver.begin()
+            await driver.execute("INSERT INTO probe (id) VALUES (1)")
+            await tracker._migrate_schema_if_needed(driver)
+            assert driver.connection.in_transaction is False
+            assert await driver.select("SELECT id FROM probe") == []
+    finally:
+        await config.close_pool()
 
-    await tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
 
-    driver.rollback.assert_awaited_once()
-
-
-@pytest.mark.anyio
 async def test_async_update_version_record_raises_when_neither_version_exists() -> None:
-    """Test async update raises ValueError when neither old nor new version exists."""
-    from unittest.mock import AsyncMock
-
+    """Async update_version_record raises ValueError when neither old nor new version exists."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
+            await tracker.record_migration(driver, "0002", "other", 10, "b" * 64)
 
-    update_result = Mock()
-    update_result.rows_affected = 0
-
-    check_result = Mock()
-    check_result.data = [{"version_num": "0002", "version_type": "sequential"}]
-    check_result.get_data.return_value = check_result.data
-
-    call_count = [0]
-
-    async def mock_execute(sql: Any) -> Mock:
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return update_result
-        return check_result
-
-    driver.execute = AsyncMock(side_effect=mock_execute)
-
-    with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
-        await tracker.update_version_record(driver, "20251011120000", "0001")
+            with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
+                await tracker.update_version_record(driver, "20251011120000", "0001")
+    finally:
+        await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_empty_database() -> None:
-    """Test async update raises when database is empty."""
-    from unittest.mock import AsyncMock
-
+    """Async update_version_record raises ValueError when the tracking table is empty."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
 
-    update_result = Mock()
-    update_result.rows_affected = 0
-
-    check_result = Mock()
-    check_result.data = []
-    check_result.get_data.return_value = check_result.data
-
-    call_count = [0]
-
-    async def mock_execute(sql: Any) -> Mock:
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return update_result
-        return check_result
-
-    driver.execute = AsyncMock(side_effect=mock_execute)
-
-    with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
-        await tracker.update_version_record(driver, "20251011120000", "0001")
+            with pytest.raises(ValueError, match="Migration version 20251011120000 not found in database"):
+                await tracker.update_version_record(driver, "20251011120000", "0001")
+    finally:
+        await config.close_pool()
 
 
-@pytest.mark.anyio
-async def test_async_update_version_record_commits_after_success() -> None:
-    """Test async update commits transaction after successful update."""
-    from unittest.mock import AsyncMock
-
+async def test_async_update_version_record_commits_after_success(tmp_path: Path) -> None:
+    """Async update_version_record commits immediately so an external connection observes the new version."""
+    db_path = tmp_path / "async_commit_check.db"
+    config = AiosqliteConfig(connection_config={"database": str(db_path)})
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
-    driver.connection = None
-    driver.driver_features = {}
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
+            await tracker.record_migration(driver, "20251011120000", "init", 10, "a" * 64)
+            await tracker.update_version_record(driver, "20251011120000", "0001")
 
-    mock_result = Mock()
-    mock_result.rows_affected = 1
-
-    async def mock_execute(sql: Any) -> Mock:
-        return mock_result
-
-    driver.execute = AsyncMock(side_effect=mock_execute)
-    driver.commit = AsyncMock()
-
-    await tracker.update_version_record(driver, "20251011120000", "0001")
-
-    driver.commit.assert_called_once()
+            with sqlite3.connect(db_path) as external_conn:
+                observed = external_conn.execute("SELECT version_num FROM ddl_migrations").fetchall()
+            assert observed == [("0001",)]
+    finally:
+        await config.close_pool()
 
 
-@pytest.mark.anyio
-async def test_async_update_version_record_no_commit_on_idempotent_path() -> None:
-    """Test async update does not commit when taking idempotent path."""
-    from unittest.mock import AsyncMock
-
+async def test_async_update_version_record_no_commit_on_idempotent_path(tmp_path: Path) -> None:
+    """Async update_version_record leaves an active caller transaction uncommitted on the idempotent path."""
+    db_path = tmp_path / "async_idempotent_no_commit.db"
+    config = AiosqliteConfig(connection_config={"database": str(db_path)})
     tracker = AsyncMigrationTracker()
-    driver = MagicMock()
-    driver.connection = None
-    driver.driver_features = {}
+    try:
+        async with config.provide_session() as driver:
+            await tracker.ensure_tracking_table(driver)
+            await tracker.record_migration(driver, "0001", "init", 10, "a" * 64)
+            await driver.execute("CREATE TABLE probe (id INTEGER)")
+            await driver.commit()
 
-    update_result = Mock()
-    update_result.rows_affected = 0
+            await driver.begin()
+            await driver.execute("INSERT INTO probe (id) VALUES (42)")
+            await tracker.update_version_record(driver, "20251011120000", "0001")
+            assert driver.connection.in_transaction is True
+            await driver.rollback()
 
-    check_result = Mock()
-    check_result.data = [{"version_num": "0001", "version_type": "sequential"}]
-    check_result.get_data.return_value = check_result.data
-
-    call_count = [0]
-
-    async def mock_execute(sql: Any) -> Mock:
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return update_result
-        return check_result
-
-    driver.execute = AsyncMock(side_effect=mock_execute)
-    driver.commit = AsyncMock()
-
-    await tracker.update_version_record(driver, "20251011120000", "0001")
-
-    driver.commit.assert_not_called()
+            assert await driver.select("SELECT id FROM probe") == []
+    finally:
+        await config.close_pool()
 
 
 def test_sync_update_version_preserves_sequential_type() -> None:
-    """Test sync update correctly sets version_type to sequential."""
+    """Sync update_version_record updates version_type to sequential when renaming a timestamp."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
     tracker = SyncMigrationTracker()
-    driver = Mock()
-
-    mock_result = Mock()
-    mock_result.rows_affected = 1
-    driver.execute.return_value = mock_result
-
-    tracker.update_version_record(driver, "20251011120000", "0001")
-
-    update_call = driver.execute.call_args_list[0]
-    update_sql = str(update_call[0][0])
-    assert "version_type" in update_sql
-    assert "SET" in update_sql
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "20251011120000", "init", 10, "a" * 64)
+            tracker.update_version_record(driver, "20251011120000", "0001")
+            rows = tracker.get_applied_migrations(driver)
+            assert rows[0]["version_num"] == "0001"
+            assert rows[0]["version_type"] == "sequential"
+    finally:
+        config.close_pool()
 
 
 def test_sync_update_version_handles_extension_versions() -> None:
-    """Test sync update handles extension version format."""
+    """Sync update_version_record renames extension-prefixed timestamp versions cleanly."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
     tracker = SyncMigrationTracker()
-    driver = Mock()
-
-    mock_result = Mock()
-    mock_result.rows_affected = 1
-    driver.execute.return_value = mock_result
-
-    tracker.update_version_record(driver, "ext_litestar_20251011120000", "ext_litestar_0001")
-
-    update_call = driver.execute.call_args_list[0]
-    update_sql = str(update_call[0][0])
-    assert "UPDATE" in update_sql
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "ext_litestar_20251011120000", "ext init", 10, "a" * 64)
+            tracker.update_version_record(driver, "ext_litestar_20251011120000", "ext_litestar_0001")
+            rows = tracker.get_applied_migrations(driver)
+            assert [row["version_num"] for row in rows] == ["ext_litestar_0001"]
+    finally:
+        config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_logger", [False, True])
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_tracker_schema_output_initializes_console_on_demand(
+    tmp_path: Path,
     use_logger: bool,
     is_async: bool,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Schema updates retain their output routing and reuse the first console."""
-    from unittest.mock import patch
-
-    from rich.console import Console
+    """Schema updates retain their output routing and reuse the first console across repeated upgrades."""
+    import rich.console as rich_console_module
 
     from sqlspec.migrations import tracker as tracker_module
 
-    tracker = AsyncMigrationTracker() if is_async else SyncMigrationTracker()
-    tracker.set_output_policy(use_logger=use_logger, echo=True, summary_only=False)
-    driver = Mock()
-    driver.data_dictionary.get_columns = AsyncMock() if is_async else Mock()
-    driver.data_dictionary.get_columns.return_value = [
-        {"column_name": column.name}
-        for column in tracker._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-        if column.name != "checksum"
-    ]
-    driver.execute = AsyncMock() if is_async else Mock()
-    driver.commit = AsyncMock() if is_async else Mock()
-    driver.rollback = AsyncMock() if is_async else Mock()
+    original_console = rich_console_module.Console
+    console_calls = 0
+
+    def _counting_console(*args: Any, **kwargs: Any) -> Any:
+        nonlocal console_calls
+        console_calls += 1
+        return original_console(*args, **kwargs)
+
+    monkeypatch.setattr(rich_console_module, "Console", _counting_console)
     monkeypatch.setattr(tracker_module, "_console", None)
 
-    with (
-        patch("rich.console.Console", wraps=Console) as console_factory,
-        caplog.at_level(logging.INFO, logger="sqlspec.migrations.tracker"),
-    ):
-        for _ in range(2):
-            if isinstance(tracker, AsyncMigrationTracker):
-                await tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
-            else:
-                tracker._migrate_schema_if_needed(driver)  # pyright: ignore[reportPrivateUsage]
-        assert console_factory.call_count == (0 if use_logger else 1)
+    legacy_ddl = (
+        "CREATE TABLE ddl_migrations ("
+        "version_num VARCHAR(32) PRIMARY KEY, "
+        "version_type VARCHAR(16), "
+        "execution_sequence INTEGER, "
+        "description TEXT, "
+        "applied_at TIMESTAMP, "
+        "execution_time_ms INTEGER, "
+        "applied_by VARCHAR(255), "
+        "replaces VARCHAR(255), "
+        "down_checksum VARCHAR(64))"
+    )
 
-    assert driver.execute.call_count == 2
-    assert all("checksum" in str(call.args[0]) for call in driver.execute.call_args_list)
+    tracker: SyncMigrationTracker | AsyncMigrationTracker = (
+        AsyncMigrationTracker() if is_async else SyncMigrationTracker()
+    )
+    tracker.set_output_policy(use_logger=use_logger, echo=True, summary_only=False)
+
+    with caplog.at_level(logging.INFO, logger="sqlspec.migrations.tracker"):
+        for idx in range(2):
+            db_path = tmp_path / f"schema_out_{is_async}_{use_logger}_{idx}.db"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(legacy_ddl)
+            if is_async:
+                cfg_async = AiosqliteConfig(connection_config={"database": str(db_path)})
+                try:
+                    async with cfg_async.provide_session() as async_driver:
+                        await cast("AsyncMigrationTracker", tracker)._migrate_schema_if_needed(async_driver)
+                finally:
+                    await cfg_async.close_pool()
+            else:
+                cfg_sync = SqliteConfig(connection_config={"database": str(db_path)})
+                try:
+                    with cfg_sync.provide_session() as sync_driver:
+                        cast("SyncMigrationTracker", tracker)._migrate_schema_if_needed(sync_driver)
+                finally:
+                    cfg_sync.close_pool()
+
+    assert console_calls == (0 if use_logger else 1)
     assert sum(getattr(record, "extra_fields", {}).get("status") == "column_added" for record in caplog.records) == 2
     output = capsys.readouterr().out
     if use_logger:
@@ -631,7 +683,6 @@ async def test_tracker_schema_output_initializes_console_on_demand(
         assert "adding columns: checksum" in output
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "expects_single_insert"),
@@ -643,22 +694,28 @@ async def test_tracker_sequenced_insert_vs_two_statement_path(
     """Stock trackers use one INSERT ... SELECT for supported dialects and two statements outside the set."""
     recorded_sql: list[str] = []
 
-    def _run(stmt: Any) -> Any:
+    def _run(_self: Any, stmt: Any) -> SQLResult:
         rendered = stmt.build(dialect=dialect).sql if hasattr(stmt, "build") else str(stmt)
         recorded_sql.append(rendered)
-        result = Mock()
-        result.data = [{"next_seq": 3}]
-        result.get_data.return_value = [{"next_seq": 3}]
-        return result
+        return SQLResult(data=[{"next_seq": 3}])
 
-    async def _run_async(stmt: Any) -> Any:
-        return _run(stmt)
+    async def _run_async(_self: Any, stmt: Any) -> SQLResult:
+        return _run(_self, stmt)
 
-    driver = Mock()
-    driver.dialect = dialect
-    driver.driver_features = {"autocommit": False}
-    driver.execute = _run_async if is_async else _run
-    driver.commit = AsyncMock() if is_async else Mock()
+    async def _commit_async(_self: Any) -> None:
+        return None
+
+    driver_cls = type(
+        "_SequenceDialectDriver",
+        (),
+        {
+            "dialect": dialect,
+            "driver_features": {"autocommit": False},
+            "execute": _run_async if is_async else _run,
+            "commit": _commit_async if is_async else (lambda _self: None),
+        },
+    )
+    driver: Any = driver_cls()
 
     checksum = "a" * 64
     if is_async:
@@ -687,7 +744,6 @@ async def test_tracker_sequenced_insert_vs_two_statement_path(
         assert "COALESCE(MAX(" in recorded_sql[3]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_real_sqlite_sequenced_insert_increments_execution_sequence(
     tmp_path: Path, is_async: bool
@@ -722,7 +778,6 @@ async def test_tracker_real_sqlite_sequenced_insert_increments_execution_sequenc
         cfg_sync.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "expected_enter_fragment", "expected_exit_fragment"),
@@ -823,17 +878,20 @@ async def test_tracker_acquire_lock_dialect_statements_and_release_on_error(
         assert lifecycle == ["rollback"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool
-) -> None:
+async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout(is_async: bool) -> None:
     """CockroachDB drivers take a lease, not an advisory lock; MySQL and SQL Server timeouts raise MigrationError."""
-    cockroach_driver: Any = CockroachAsyncpgDriver(MagicMock()) if is_async else CockroachPsycopgSyncDriver(MagicMock())
-    assert SyncMigrationTracker()._resolve_lock_backend(cockroach_driver) == "lease"  # pyright: ignore[reportPrivateUsage]
+    cockroach_driver: Any = (
+        CockroachAsyncpgDriver(cast("Any", object())) if is_async else CockroachPsycopgSyncDriver(cast("Any", object()))
+    )
+    assert SyncMigrationTracker()._resolve_lock_backend(cockroach_driver) == "lease"
 
     async def _mysql_timeout_async(_self: Any, stmt: Any, params: Any = None) -> int:
+        _ = stmt, params
         return 0
+
+    async def _noop_async(_self: Any, *_args: Any, **_kwargs: Any) -> SQLResult:
+        return SQLResult()
 
     mysql_cls = type(
         "_TimeoutMySQLDriver",
@@ -841,7 +899,7 @@ async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout
         {
             "dialect": "mysql",
             "select_value": _mysql_timeout_async if is_async else (lambda _self, _s, _p=None: 0),
-            "execute": AsyncMock() if is_async else Mock(),
+            "execute": _noop_async if is_async else (lambda _self, *_a, **_kw: SQLResult()),
         },
     )
     mysql_driver: Any = mysql_cls()
@@ -854,6 +912,7 @@ async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout
                 pass
 
     async def _mssql_timeout_async(_self: Any, stmt: Any, params: Any = None) -> SQLResult:
+        _ = stmt, params
         return SQLResult(data=[{"res": -1}])
 
     mssql_cls = type(
@@ -874,7 +933,6 @@ async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout
                 pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async", "error_msg", "expected_exc"),
     [
@@ -907,7 +965,6 @@ async def test_mssql_acquire_lock_translates_throw_error_and_reraises_unrelated(
                 pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("is_async", "unlock_raises"), [(False, False), (False, True), (True, False), (True, True)])
 async def test_postgres_acquire_lock_rolls_back_before_unlock_and_preserves_primary_error(
     is_async: bool, unlock_raises: bool
@@ -963,7 +1020,6 @@ async def test_postgres_acquire_lock_rolls_back_before_unlock_and_preserves_prim
     assert events == ["lock", "rollback", "unlock"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_migration_lock_persists_across_ensure_tracking_table_and_steps(
     tmp_path: Path, is_async: bool
@@ -1016,7 +1072,7 @@ def up(context=None):
             finally:
                 probe_conn.close()
 
-        cmds_async.tracker.ensure_tracking_table = _check_after_ensure_async  # type: ignore[method-assign]
+        cmds_async.tracker.ensure_tracking_table = _check_after_ensure_async
         try:
             with pytest.raises(MigrationError):
                 await cmds_async.upgrade(echo=False)
@@ -1048,7 +1104,7 @@ def up(context=None):
             finally:
                 probe_conn.close()
 
-        cmds_sync.tracker.ensure_tracking_table = _check_after_ensure_sync  # type: ignore[method-assign]
+        cmds_sync.tracker.ensure_tracking_table = _check_after_ensure_sync
         try:
             with pytest.raises(MigrationError):
                 cmds_sync.upgrade(echo=False)
@@ -1082,7 +1138,6 @@ class _SyntheticMssqlLockError(Exception):
         self.number = number
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async", "stmt_config", "map_exception"),
     [
@@ -1101,7 +1156,7 @@ async def test_mssql_acquire_lock_compiles_with_tsql_configs_and_translates_mapp
     """SQL Server lock acquisition compiles cleanly under T-SQL configs and maps error 51000 to MigrationError."""
     tracker = SyncMigrationTracker()
     compiled_sql, compiled_params = SQL(
-        tracker._MSSQL_ACQUIRE_LOCK_SQL,  # pyright: ignore[reportPrivateUsage]
+        tracker._MSSQL_ACQUIRE_LOCK_SQL,
         {"lock_name": "sqlspec_mig_ddl_migrations", "timeout_ms": 5000},
         statement_config=stmt_config,
     ).compile()
@@ -1137,7 +1192,6 @@ async def test_mssql_acquire_lock_compiles_with_tsql_configs_and_translates_mapp
                 pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async", "simulate_schema_error"),
     [(False, False), (False, True), (True, False), (True, True)],
@@ -1194,7 +1248,7 @@ async def test_sqlite_locked_schema_migration_and_rollback_keep_outer_write_lock
             connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
         )
         cmds_async = AsyncMigrationCommands(cfg_async)
-        orig_migrate_async = cmds_async.tracker._migrate_schema_if_needed  # pyright: ignore[reportPrivateUsage]
+        orig_migrate_async = cmds_async.tracker._migrate_schema_if_needed
 
         async def _wrapped_migrate_async(driver: Any) -> None:
             await orig_migrate_async(driver)
@@ -1213,7 +1267,7 @@ async def test_sqlite_locked_schema_migration_and_rollback_keep_outer_write_lock
             connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
         )
         cmds_sync = SyncMigrationCommands(cfg_sync)
-        orig_migrate_sync = cmds_sync.tracker._migrate_schema_if_needed  # pyright: ignore[reportPrivateUsage]
+        orig_migrate_sync = cmds_sync.tracker._migrate_schema_if_needed
 
         def _wrapped_migrate_sync(driver: Any) -> None:
             orig_migrate_sync(driver)
@@ -1242,7 +1296,6 @@ async def test_sqlite_locked_schema_migration_and_rollback_keep_outer_write_lock
     assert applied == ["0001"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_locked_downgrade_persists_completed_steps_on_partial_failure(
     tmp_path: Path, is_async: bool
@@ -1326,21 +1379,20 @@ def test_tracker_lock_backend_kind_skips_instance_slots_and_preserves_unique_lon
         def __init__(self, dialect: str) -> None:
             self.dialect = dialect
 
-    assert SyncMigrationTracker._resolve_lock_backend(_InstanceDialectDriver("sqlite")) == ""  # pyright: ignore[reportPrivateUsage]
-    assert SyncMigrationTracker._resolve_lock_backend(MagicMock()) == ""  # pyright: ignore[reportPrivateUsage]
+    assert SyncMigrationTracker._resolve_lock_backend(_InstanceDialectDriver("sqlite")) == ""
+    assert SyncMigrationTracker._resolve_lock_backend(object()) == ""
 
     prefix = "tenant_organization_billing_schema.custom_ddl_migrations_"
     tracker_a = SyncMigrationTracker(version_table_name=f"{prefix}v1")
     tracker_b = SyncMigrationTracker(version_table_name=f"{prefix}v2")
-    name_a, id_a = tracker_a._migration_lock_key()  # pyright: ignore[reportPrivateUsage]
-    name_b, id_b = tracker_b._migration_lock_key()  # pyright: ignore[reportPrivateUsage]
+    name_a, id_a = tracker_a._migration_lock_key()
+    name_b, id_b = tracker_b._migration_lock_key()
     assert len(name_a) <= 64
     assert len(name_b) <= 64
     assert name_a != name_b
     assert id_a != id_b
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("is_async", "locked"), [(False, True), (False, False), (True, True), (True, False)])
 async def test_tracker_migrate_schema_cleans_up_savepoint_and_tx_on_cancellation(
     is_async: bool, locked: bool, monkeypatch: pytest.MonkeyPatch
@@ -1384,18 +1436,18 @@ async def test_tracker_migrate_schema_cleans_up_savepoint_and_tx_on_cancellation
         tracker_async = AsyncMigrationTracker()
         driver_async = _AsyncDriver()
         if locked:
-            tracker_async._sqlite_lock_owners.add(id(driver_async))  # pyright: ignore[reportPrivateUsage]
+            tracker_async._sqlite_lock_owners.add(id(driver_async))
         monkeypatch.setattr("sqlspec.migrations.tracker.ensure_schema_async", _interrupt_async)
         with pytest.raises(asyncio.CancelledError):
-            await tracker_async._migrate_schema_if_needed(cast("Any", driver_async))  # pyright: ignore[reportPrivateUsage]
+            await tracker_async._migrate_schema_if_needed(cast("Any", driver_async))
     else:
         tracker_sync = SyncMigrationTracker()
         driver_sync = _Driver()
         if locked:
-            tracker_sync._sqlite_lock_owners.add(id(driver_sync))  # pyright: ignore[reportPrivateUsage]
+            tracker_sync._sqlite_lock_owners.add(id(driver_sync))
         monkeypatch.setattr("sqlspec.migrations.tracker.ensure_schema_sync", _interrupt_sync)
         with pytest.raises(KeyboardInterrupt):
-            tracker_sync._migrate_schema_if_needed(cast("Any", driver_sync))  # pyright: ignore[reportPrivateUsage]
+            tracker_sync._migrate_schema_if_needed(cast("Any", driver_sync))
 
     if locked:
         assert events == [
@@ -1407,7 +1459,6 @@ async def test_tracker_migrate_schema_cleans_up_savepoint_and_tx_on_cancellation
         assert events == [("rollback", None)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "mssql", "sqlite"])
 async def test_async_acquire_lock_uses_transaction_open_and_unlocks_on_cancellation(dialect: str) -> None:
     """Async lock context manager consults the awaited transaction probe and releases locks on CancelledError."""
@@ -1470,7 +1521,6 @@ async def test_async_acquire_lock_uses_transaction_open_and_unlocks_on_cancellat
         assert "rollback" in events
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_lock_context_chains_commit_error_over_step_error(tmp_path: Path, is_async: bool) -> None:
     """Savepoint recovery commit failures chain the original step error as __cause__."""
@@ -1505,8 +1555,8 @@ async def test_lock_context_chains_commit_error_over_step_error(tmp_path: Path, 
         driver_async: Any = _AsyncCommitFailDriver()
         try:
             with pytest.raises(OSError, match="commit failure") as exc_info:
-                async with cmds_async._hold_migration_lock(driver_async):  # pyright: ignore[reportPrivateUsage]
-                    cmds_async.runner._savepoint_recovered_drivers.add(id(driver_async))  # pyright: ignore[reportPrivateUsage]
+                async with cmds_async._hold_migration_lock(driver_async):
+                    cmds_async.runner._savepoint_recovered_drivers.add(id(driver_async))
                     raise step_error
             assert exc_info.value.__cause__ is step_error
         finally:
@@ -1539,15 +1589,14 @@ async def test_lock_context_chains_commit_error_over_step_error(tmp_path: Path, 
     driver_sync: Any = _SyncCommitFailDriver()
     try:
         with pytest.raises(OSError, match="commit failure") as exc_info:
-            with cmds_sync._hold_migration_lock(driver_sync):  # pyright: ignore[reportPrivateUsage]
-                cmds_sync.runner._savepoint_recovered_drivers.add(id(driver_sync))  # pyright: ignore[reportPrivateUsage]
+            with cmds_sync._hold_migration_lock(driver_sync):
+                cmds_sync.runner._savepoint_recovered_drivers.add(id(driver_sync))
                 raise step_error
         assert exc_info.value.__cause__ is step_error
     finally:
         cfg_sync.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["postgres", "sqlite"])
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_lock_exit_tx_probe_failure_preserves_caller_error_and_unlocks(backend: str, is_async: bool) -> None:
@@ -1622,7 +1671,6 @@ async def test_lock_exit_tx_probe_failure_preserves_caller_error_and_unlocks(bac
         assert not sync_tracker.holds_transaction_scoped_lock(driver_sync)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_preserves_prior_steps(
     tmp_path: Path, is_async: bool
@@ -1679,10 +1727,9 @@ async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_pres
     assert [row["version_num"] for row in applied] == ["0001"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction(
-    tmp_path: Path, is_async: bool
+    tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When step savepoint rollback fails under SQLite outer lock, _hold_migration_lock rolls back the outer tx."""
     db_path = tmp_path / f"unrecovered_{is_async}.db"
@@ -1702,10 +1749,13 @@ async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction
         )
         cmds_async = AsyncMigrationCommands(cfg_async)
 
-        async def _broken_savepoint_rollback_async(_driver: Any, _savepoint: str, *, schema_active: bool) -> None:
-            cmds_async.runner._unrecovered_step_drivers.add(id(_driver))  # pyright: ignore[reportPrivateUsage]
+        async def _broken_savepoint_rollback_async(
+            driver: AsyncDriverAdapterBase, savepoint: str, *, schema_active: bool
+        ) -> None:
+            _ = savepoint, schema_active
+            cmds_async.runner._unrecovered_step_drivers.add(id(driver))
 
-        cmds_async.runner._recover_failed_savepoint = _broken_savepoint_rollback_async  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(cmds_async.runner, "_recover_failed_savepoint", _broken_savepoint_rollback_async)
         try:
             with pytest.raises(MigrationError):
                 await cmds_async.upgrade(echo=False)
@@ -1722,10 +1772,13 @@ async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction
         )
         cmds_sync = SyncMigrationCommands(cfg_sync)
 
-        def _broken_savepoint_rollback_sync(_driver: Any, _savepoint: str, *, schema_active: bool) -> None:
-            cmds_sync.runner._unrecovered_step_drivers.add(id(_driver))  # pyright: ignore[reportPrivateUsage]
+        def _broken_savepoint_rollback_sync(
+            driver: SyncDriverAdapterBase, savepoint: str, *, schema_active: bool
+        ) -> None:
+            _ = savepoint, schema_active
+            cmds_sync.runner._unrecovered_step_drivers.add(id(driver))
 
-        cmds_sync.runner._recover_failed_savepoint = _broken_savepoint_rollback_sync  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(cmds_sync.runner, "_recover_failed_savepoint", _broken_savepoint_rollback_sync)
         try:
             with pytest.raises(MigrationError):
                 cmds_sync.upgrade(echo=False)
@@ -1765,16 +1818,18 @@ def test_bridge_driver_migration_advisory_lock_classification_and_sqlite_exclusi
     tracker = SyncMigrationTracker()
 
     if driver_kind == "adbc":
-        conn = MagicMock()
-        driver: Any = AdbcDriver(conn, dialect=dialect)
+        driver: Any = AdbcDriver(cast("Any", object()), dialect=dialect)
     else:
-        conn = MagicMock()
+        if _ArrowOdbcDriver is None:
+            pytest.skip("arrow_odbc native library unavailable")
         dbms_names = {"postgres": "PostgreSQL", "mysql": "MySQL", "tsql": "Microsoft SQL Server", "sqlite": "SQLite"}
-        driver = ArrowOdbcDriver(
-            conn, statement_config=StatementConfig(dialect=dialect), driver_features={"dbms_name": dbms_names[dialect]}
+        driver = _ArrowOdbcDriver(
+            cast("Any", object()),
+            statement_config=StatementConfig(dialect=dialect),
+            driver_features={"dbms_name": dbms_names[dialect]},
         )
 
-    assert tracker._resolve_lock_backend(driver) == expected_backend  # pyright: ignore[reportPrivateUsage]
+    assert tracker._resolve_lock_backend(driver) == expected_backend
     if expected_backend == "lease":
         return
 
@@ -1811,10 +1866,9 @@ def test_bridge_driver_migration_advisory_lock_classification_and_sqlite_exclusi
 def test_adbc_postgres_lock_error_unwind_rolls_back_implicit_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
     """PostgreSQL advisory lock exit on AdbcDriver rolls back active implicit transactions before unlock."""
     events: list[str] = []
-    conn = MagicMock(_commit_supported=True, _autocommit=False, adbc_connection=None)
-    driver = AdbcDriver(conn, dialect="postgres")
+    driver = AdbcDriver(cast("Any", _FakeAdbcConnection()), dialect="postgres")
     driver._transaction_active = False
-    assert driver._has_implicit_transaction() is True  # pyright: ignore[reportPrivateUsage]
+    assert driver._has_implicit_transaction() is True
 
     def _capture_execute(_self: Any, stmt: Any, _params: Any = None) -> SQLResult:
         sql_text = str(stmt)
@@ -1863,7 +1917,6 @@ def test_tracker_rejects_conflicting_embedded_and_explicit_version_table_schemas
     assert tracker.version_table == expected_table
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("probe_rows", "expected_error_match"),
@@ -1882,24 +1935,30 @@ async def test_postgres_ensure_tracking_table_validates_relation_kind_and_trigge
 ) -> None:
     """PostgreSQL ensure_tracking_table validates pre-existing relation kind and trigger state."""
 
+    def _exec_probe(stmt: Any) -> SQLResult:
+        sql_text = str(stmt)
+        if "current_schema()" in sql_text:
+            return SQLResult(data=[{"schema_name": "public"}])
+        if "pg_catalog.pg_class" in sql_text:
+            return SQLResult(data=probe_rows)
+        return SQLResult()
+
     if is_async:
         tracker_async = AsyncMigrationTracker()
-        driver_async = MagicMock()
-        driver_async.dialect = "postgres"
-        driver_async.driver_features = {"autocommit": True}
-        driver_async.data_dictionary.get_columns = AsyncMock(
-            return_value=[{"column_name": col.name} for col in tracker_async._tracking_table_ddl().columns]  # pyright: ignore[reportPrivateUsage]
-        )
+        cols = [{"column_name": col.name} for col in tracker_async._tracking_table_ddl().columns]
 
-        async def _exec_async(stmt: Any, _params: Any = None) -> SQLResult:
-            if "current_schema()" in str(stmt):
-                return SQLResult(data=[{"schema_name": "public"}])
-            if "pg_catalog.pg_class" in str(stmt):
-                return SQLResult(data=probe_rows)
-            return SQLResult()
+        class _PgAsyncProbeDriver:
+            dialect = "postgres"
+            driver_features = {"autocommit": True}
+            data_dictionary = _AsyncColumnSpy(cols)
 
-        driver_async.execute = AsyncMock(side_effect=_exec_async)
-        driver_async.commit = AsyncMock()
+            async def execute(self, stmt: Any, _params: Any = None) -> SQLResult:
+                return _exec_probe(stmt)
+
+            async def commit(self) -> None:
+                return None
+
+        driver_async: Any = _PgAsyncProbeDriver()
         if expected_error_match is not None:
             with pytest.raises(MigrationError, match=expected_error_match):
                 await tracker_async.ensure_tracking_table(driver_async)
@@ -1908,22 +1967,20 @@ async def test_postgres_ensure_tracking_table_validates_relation_kind_and_trigge
         return
 
     tracker_sync = SyncMigrationTracker()
-    driver_sync = MagicMock()
-    driver_sync.dialect = "postgres"
-    driver_sync.driver_features = {"autocommit": True}
-    driver_sync.data_dictionary.get_columns.return_value = [
-        {"column_name": col.name}
-        for col in tracker_sync._tracking_table_ddl().columns  # pyright: ignore[reportPrivateUsage]
-    ]
+    cols = [{"column_name": col.name} for col in tracker_sync._tracking_table_ddl().columns]
 
-    def _exec_sync(stmt: Any, _params: Any = None) -> SQLResult:
-        if "current_schema()" in str(stmt):
-            return SQLResult(data=[{"schema_name": "public"}])
-        if "pg_catalog.pg_class" in str(stmt):
-            return SQLResult(data=probe_rows)
-        return SQLResult()
+    class _PgSyncProbeDriver:
+        dialect = "postgres"
+        driver_features = {"autocommit": True}
+        data_dictionary = _SyncColumnSpy(cols)
 
-    driver_sync.execute = MagicMock(side_effect=_exec_sync)
+        def execute(self, stmt: Any, _params: Any = None) -> SQLResult:
+            return _exec_probe(stmt)
+
+        def commit(self) -> None:
+            return None
+
+    driver_sync: Any = _PgSyncProbeDriver()
     if expected_error_match is not None:
         with pytest.raises(MigrationError, match=expected_error_match):
             tracker_sync.ensure_tracking_table(driver_sync)
@@ -1931,7 +1988,6 @@ async def test_postgres_ensure_tracking_table_validates_relation_kind_and_trigge
     tracker_sync.ensure_tracking_table(driver_sync)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_postgres_acquire_lock_retries_until_acquired(is_async: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """PostgreSQL acquire_lock polls pg_try_advisory_lock until lock ownership succeeds."""
@@ -1990,7 +2046,6 @@ async def test_postgres_acquire_lock_retries_until_acquired(is_async: bool, monk
     assert len(sleeps) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("timeout_seconds", [0, 2], ids=["zero-timeout", "positive-timeout"])
 async def test_postgres_acquire_lock_timeout_raises_migration_error(
@@ -2046,7 +2101,6 @@ async def test_postgres_acquire_lock_timeout_raises_migration_error(
     assert not any("pg_advisory_unlock" in sql for sql in executed)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_migrates_missing_down_checksum_column(tmp_path: Path, is_async: bool) -> None:
     """Tracker self-healing adds down_checksum when existing tracking tables predate it."""
@@ -2085,7 +2139,6 @@ async def test_tracker_migrates_missing_down_checksum_column(tmp_path: Path, is_
     assert "down_checksum" in columns
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_update_checksum_updates_down_checksum_and_description(tmp_path: Path, is_async: bool) -> None:
     """update_checksum updates checksum, down_checksum, and optional description."""
@@ -2128,7 +2181,7 @@ async def test_tracker_update_checksum_updates_down_checksum_and_description(tmp
     ids=["oracle", "databricks", "snowflake"],
 )
 def test_explicit_column_trackers_toggle_down_checksum_in_select(
-    tmp_path: Path, tracker_cls: type[SyncMigrationTracker]
+    tmp_path: Path, tracker_cls: type[SyncMigrationTracker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Explicit-column trackers omit down_checksum on legacy tables and select it when present."""
     tracker = tracker_cls()
@@ -2140,21 +2193,32 @@ def test_explicit_column_trackers_toggle_down_checksum_in_select(
     (migrations_dir / "0001_init.sql").write_text(sql_body, encoding="utf-8")
     expected_checksum = MigrationChecksums.from_content(sql_body, dialect="sqlite").up
 
-    driver = MagicMock()
-    driver.data_dictionary.get_tables.return_value = [{"table_name": tracker.version_table_name}]
-    driver.data_dictionary.get_columns.return_value = [{"column_name": "version_num"}, {"column_name": "checksum"}]
-    driver.execute.return_value = SQLResult(data=[{"version_num": "0001", "checksum": expected_checksum}])
+    executed_queries: list[str] = []
+
+    class _ExplicitColumnDriver:
+        dialect = "sqlite"
+        driver_features: dict[str, Any] = {}
+        data_dictionary = _SyncColumnSpy(
+            columns=[{"column_name": "version_num"}, {"column_name": "checksum"}],
+            tables=[{"table_name": tracker.version_table_name}],
+        )
+
+        def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> SQLResult:
+            executed_queries.append(str(stmt))
+            return SQLResult(data=[{"version_num": "0001", "checksum": expected_checksum}])
+
+    driver: Any = _ExplicitColumnDriver()
 
     tracker.get_applied_migrations(driver, include_down_checksum=True)
-    with_down = str(driver.execute.call_args.args[0])
+    with_down = executed_queries[-1]
     tracker.get_applied_migrations(driver, include_down_checksum=False)
-    without_down = str(driver.execute.call_args.args[0])
+    without_down = executed_queries[-1]
 
     assert "down_checksum" in with_down.lower()
     assert "down_checksum" not in without_down.lower()
 
     @contextmanager
-    def _fake_session() -> Iterator[Any]:
+    def _session_ctx() -> Iterator[Any]:
         yield driver
 
     config = SqliteConfig(
@@ -2163,11 +2227,10 @@ def test_explicit_column_trackers_toggle_down_checksum_in_select(
     )
     commands = SyncMigrationCommands(config)
     commands.tracker = tracker
-    driver.execute.reset_mock()
-    config.provide_session = _fake_session  # type: ignore[method-assign]
+    executed_queries.clear()
+    monkeypatch.setattr(config, "provide_session", _session_ctx)
 
     report = commands.verify(echo=False)
 
     assert report["valid"] is True
-    executed_query = str(driver.execute.call_args.args[0])
-    assert "down_checksum" not in executed_query.lower()
+    assert "down_checksum" not in executed_queries[-1].lower()

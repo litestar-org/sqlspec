@@ -21,6 +21,16 @@ from sqlspec.utils.routing import RoutingContext, RoutingEntry
 from tests.unit.driver.test_sync_routing_session import seed_routing_databases
 
 
+@pytest.fixture(autouse=True)
+def _restore_event_loop_policy() -> Any:
+    """Restore the process event loop policy so Sanic uvloop setup does not leak across tests."""
+    original_policy = asyncio.get_event_loop_policy()
+    try:
+        yield
+    finally:
+        asyncio.set_event_loop_policy(original_policy)
+
+
 @pytest.mark.parametrize("async_config", [False, True])
 def test_sanic_read_routing_and_request_scope_reset(tmp_path: Path, async_config: bool) -> None:
     primary, replica = seed_routing_databases(tmp_path)
@@ -133,7 +143,6 @@ def test_sanic_safe_routing_defaults_and_deferred_routing_error(tmp_path: Path) 
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("aborted", [False, True], ids=["response", "abort"])
 async def test_sanic_unawaited_deferred_sessions_are_closed(tmp_path: Path, aborted: bool) -> None:
     """Unawaited primary, read, and routing DeferredAsyncSessions in Sanic are closed after completion or abort."""
@@ -168,7 +177,6 @@ async def test_sanic_unawaited_deferred_sessions_are_closed(tmp_path: Path, abor
             await handle.select_value("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_sanic_routing_commit_failure_rolls_back_before_closing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

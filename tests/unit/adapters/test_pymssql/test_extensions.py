@@ -64,7 +64,6 @@ def test_event_and_litestar_stores_escape_single_quotes_in_metadata_probes() -> 
     assert "CREATE TABLE [auth].[user's_sessions]" in litestar_ddl
 
 
-@pytest.mark.anyio
 async def test_litestar_store_async_methods_bridge_sync_operations(monkeypatch: pytest.MonkeyPatch) -> None:
     """The async Litestar interface should bridge to sync methods through async_."""
     from sqlspec.adapters.pymssql.litestar.store import PymssqlStore

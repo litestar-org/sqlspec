@@ -1101,7 +1101,6 @@ def test_sqlite_stores_same_column_types() -> None:
     assert sync_store._column_types() == async_store._column_types()
 
 
-@pytest.mark.anyio
 async def test_oracle_event_stores_prepare_schema_primes_version_cache_for_23ai_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1257,7 +1256,6 @@ def test_adbc_store_sqlite_companion_index_reconcile_is_idempotent() -> None:
         sqlite_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_native_backend_base_store_defaults_and_aq_channels_runtime_non_restriction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1406,7 +1404,6 @@ def test_native_oracle_target_resolution_and_refusals() -> None:
     assert old_store.native_backend_targets("poll_queue") == ()
 
 
-@pytest.mark.anyio
 async def test_native_oracle_events_reconcile_refuses_before_table_ddl_and_honors_manage_schema() -> None:
     """Events reconcile refuses bad AQ settings or Oracle <21c before table DDL and skips when manage_schema=False."""
     import inspect
@@ -1474,7 +1471,6 @@ async def test_native_oracle_events_reconcile_refuses_before_table_ddl_and_honor
     unmanaged_sync_drv.execute.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_native_oracle_aq_and_txeventq_provisioning_sync_and_async(is_async: bool) -> None:
     """Oracle event stores provision AQ and TxEventQ queues idempotently after table reconcile."""
@@ -1674,7 +1670,6 @@ async def test_native_oracle_aq_and_txeventq_provisioning_sync_and_async(is_asyn
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_native_oracle_create_schema_false_and_privilege_errors_sync_and_async(is_async: bool) -> None:
     """Oracle native provisioning enforces create_schema=False and wraps only DBMS_AQADM privilege errors."""
@@ -1746,7 +1741,6 @@ async def test_native_oracle_create_schema_false_and_privilege_errors_sync_and_a
         await _call(other_drv, create_schema=True)
 
 
-@pytest.mark.anyio
 async def test_spanner_event_store_reconcile_companion_index_and_sharded_target() -> None:
     """Spanner event stores parse sharded DDL without mutating create_statement and repair indexes idempotently."""
     import inspect

@@ -1,10 +1,4 @@
-"""Recording stand-ins for arrow-odbc connections used by the Db2 unit tests.
-
-The fakes mirror the public ``arrow_odbc.Connection`` surface: ``execute`` and
-``read_arrow_batches`` take text parameters, ``read_arrow_batches`` returns a
-batch reader exposing ``schema`` and ``into_pyarrow_record_batch_reader()``,
-and the connection has no ``dbms_name`` or autocommit accessor.
-"""
+"""Recording stand-ins for arrow-odbc connections used by the Db2 and T-SQL unit tests."""
 
 import re
 from collections.abc import Callable, Iterator, Sequence
@@ -23,8 +17,6 @@ __all__ = (
     "MSSQL_CONNECTION_STRING",
     "FakeArrowOdbcConnection",
     "FakeOdbcError",
-    "FakeReader",
-    "Responder",
     "ScriptedResponder",
     "as_connection",
     "db2_error_message",
@@ -35,7 +27,7 @@ DB2_CONNECTION_STRING = "Driver={IBM DB2 ODBC DRIVER};Database=SAMPLE;"
 MSSQL_CONNECTION_STRING = "Driver={ODBC Driver 18 for SQL Server};Server=h;Database=d;"
 EMPTY_RESULT = pa.table({})
 
-Responder = Callable[[str, "list[str | None] | None"], "pa.Table | None"]
+_Responder = Callable[[str, "list[str | None] | None"], "pa.Table | None"]
 
 
 class FakeOdbcError(Exception):
@@ -50,7 +42,7 @@ def db2_error_message(sqlstate: str, native_error: int, detail: str = "Error con
     )
 
 
-class FakeReader:
+class _FakeReader:
     """Batch reader exposing the arrow-odbc ``BatchReader`` surface."""
 
     def __init__(self, table: pa.Table, max_chunksize: int = 2) -> None:
@@ -65,81 +57,63 @@ class FakeReader:
 
 
 class FakeArrowOdbcConnection:
-    """Connection that records every call and answers queries from a responder.
-
-    Args:
-        result: Table returned for any query the responder does not answer.
-        responder: Optional callable receiving the SQL text and text parameters;
-            a returned table answers ``read_arrow_batches``.
-        error: Optional exception raised by ``execute`` and ``read_arrow_batches``.
-    """
+    """Connection double recording calls and answering queries via an optional responder."""
 
     def __init__(
-        self, result: "pa.Table | None" = None, responder: "Responder | None" = None, error: "Exception | None" = None
+        self, result: "pa.Table | None" = None, responder: "_Responder | None" = None, error: "Exception | None" = None
     ) -> None:
         self.result = result if result is not None else pa.table({"id": [1, 2], "name": ["Ada", "Grace"]})
         self.responder = responder
         self.error = error
         self.calls: list[tuple[str, list[str | None] | None]] = []
-        self.executed: list[tuple[str, list[str | None] | None]] = []
         self.read_calls: list[dict[str, Any]] = []
         self.inserts: list[tuple[str, str, int]] = []
         self.commit_calls = 0
-        self.rollback_calls = 0
-        self.closed = False
 
     @property
     def statements(self) -> list[str]:
         """SQL text of every ``execute`` and ``read_arrow_batches`` call, in order."""
         return [entry[0] for entry in self.calls]
 
-    def read_arrow_batches(self, query: str, batch_size: int = 65535, **kwargs: Any) -> FakeReader:
+    def read_arrow_batches(self, query: str, batch_size: int = 65535, **kwargs: Any) -> _FakeReader:
         parameters = _text_parameters(kwargs.get("parameters"))
         self.read_calls.append({"query": query, "batch_size": batch_size, **kwargs})
         self.calls.append((query, parameters))
         if self.error is not None:
             raise self.error
         table = self.responder(query, parameters) if self.responder is not None else None
-        return FakeReader(self.result if table is None else table)
+        return _FakeReader(self.result if table is None else table)
 
     def execute(self, query: str, parameters: "Sequence[str | None] | None" = None, **_: Any) -> None:
         text_parameters = _text_parameters(parameters)
-        self.executed.append((query, text_parameters))
         self.calls.append((query, text_parameters))
         if self.error is not None:
             raise self.error
         if self.responder is not None:
             self.responder(query, text_parameters)
 
-    def insert_into_table(self, reader: Any, table: str, chunk_size: int) -> None:
-        rows = sum(batch.num_rows for batch in reader)
-        self.inserts.append(("insert_into_table", table, rows))
-
     def from_table_to_db(self, source: pa.Table, target: str, chunk_size: int = 1000) -> None:
+        _ = chunk_size
         self.inserts.append(("from_table_to_db", target, source.num_rows))
 
     def commit(self) -> None:
         self.commit_calls += 1
 
     def rollback(self) -> None:
-        self.rollback_calls += 1
+        return None
 
     def close(self) -> None:
-        self.closed = True
+        return None
 
 
 class ScriptedResponder:
-    """Answer queries whose whitespace-normalized text contains a registered fragment.
-
-    Args:
-        rules: ``(fragment, table)`` pairs checked in order; the first fragment
-            found in the query selects the table.
-    """
+    """Answer queries whose whitespace-normalized text contains a registered fragment."""
 
     def __init__(self, *rules: "tuple[str, pa.Table]") -> None:
         self.rules = list(rules)
 
     def __call__(self, query: str, parameters: "list[str | None] | None") -> "pa.Table | None":
+        _ = parameters
         normalized = " ".join(query.split())
         for fragment, table in self.rules:
             if fragment in normalized:

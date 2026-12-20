@@ -179,7 +179,6 @@ def test_invalid_storage_tuning_raises_value_error(bad_settings: dict[str, Any],
         store._table_ddl()
 
 
-@pytest.mark.anyio
 async def test_create_table_executes_ddl_and_reconciles(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify create_table creates the session table and reconciles schema with assume_existing=True."""
     driver = _RecordingSyncDriver()
@@ -209,7 +208,6 @@ async def test_create_table_executes_ddl_and_reconciles(monkeypatch: pytest.Monk
     assert reconcile_calls == [(["litestar_session"], True, True)]
 
 
-@pytest.mark.anyio
 async def test_create_table_skips_ddl_when_create_schema_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify create_table skips DDL and runs reconcile_schema with create_schema=False when disabled."""
     driver = _RecordingSyncDriver()
@@ -238,7 +236,6 @@ async def test_create_table_skips_ddl_when_create_schema_disabled(monkeypatch: p
     assert reconcile_calls == [(["litestar_session"], False, False)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("value", "expected_bytes", "expires_in", "expect_none_expiry", "expect_past_expiry"),
     [
@@ -282,7 +279,6 @@ async def test_set_executes_on_conflict_upsert(
     assert conn.cursor_close_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("renew_for", "expect_update"),
     [
@@ -320,7 +316,6 @@ async def test_get_renewal_boundary(renew_for: "int | dt.timedelta | None", expe
     assert conn.cursor_close_calls == 1
 
 
-@pytest.mark.anyio
 async def test_get_permanent_session_does_not_renew_and_missing_returns_none() -> None:
     """Verify permanent sessions skip renewal UPDATEs and missing keys return None."""
     store, conn = _make_store_and_connection()
@@ -339,7 +334,6 @@ async def test_get_permanent_session_does_not_renew_and_missing_returns_none() -
     assert conn.cursor_calls == conn.cursor_close_calls == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("rows", "expected"), [pytest.param([(1,)], True, id="present"), pytest.param([], False, id="missing")]
 )
@@ -355,7 +349,6 @@ async def test_exists(rows: list[tuple[Any, ...]], expected: bool) -> None:
     assert conn.cursor_calls == conn.cursor_close_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("row_factory", "expected_kind"),
     [
@@ -389,7 +382,6 @@ async def test_expires_in_scenarios(row_factory: Any, expected_kind: str) -> Non
     assert conn.cursor_calls == conn.cursor_close_calls == 1
 
 
-@pytest.mark.anyio
 async def test_delete_and_delete_all() -> None:
     """Verify delete and delete_all execute DELETE statements, commit owned connections, and close cursors."""
     store, conn = _make_store_and_connection()
@@ -405,7 +397,6 @@ async def test_delete_and_delete_all() -> None:
     assert conn.cursor_calls == conn.cursor_close_calls == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("rowcount", "expected_count", "expect_log"),
     [
@@ -433,7 +424,6 @@ async def test_delete_expired_rowcount_and_logging(
     assert len(cleanup_records) == (1 if expect_log else 0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["set", "get_renew", "delete", "delete_all", "delete_expired"])
 @pytest.mark.parametrize("is_borrowed", [pytest.param(False, id="owned"), pytest.param(True, id="borrowed")])
 async def test_owned_vs_borrowed_connection_commit_gating(operation: str, is_borrowed: bool) -> None:
@@ -471,7 +461,6 @@ async def test_owned_vs_borrowed_connection_commit_gating(operation: str, is_bor
     assert target_conn.cursor_calls == target_conn.cursor_close_calls
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["set", "get_renew", "delete", "delete_all", "delete_expired"])
 async def test_owned_autocommit_connection_skips_commit(operation: str) -> None:
     """Verify owned connections with autocommit=True do not send redundant COMMIT."""
@@ -499,7 +488,6 @@ async def test_owned_autocommit_connection_skips_commit(operation: str) -> None:
     assert conn.cursor_calls == conn.cursor_close_calls
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("operation", "expected_result"),
     [
@@ -557,7 +545,6 @@ async def test_borrowed_in_transaction_42p01_uses_savepoint_and_rollback_to_save
     assert active_conn.cursor_calls == active_conn.cursor_close_calls == 1
 
 
-@pytest.mark.anyio
 async def test_borrowed_in_transaction_success_releases_savepoint() -> None:
     """Verify borrowed active transactions release the savepoint cleanly when no 42P01 occurs."""
     store, _unused = _make_store_and_connection()
@@ -581,7 +568,6 @@ async def test_borrowed_in_transaction_success_releases_savepoint() -> None:
     assert not any(sql.startswith("ROLLBACK TO SAVEPOINT") for sql in executed_sql)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("operation", "expected_result"),
     [
@@ -639,7 +625,6 @@ async def test_undefined_table_42p01_recovery_and_rollback(
     assert active_conn.cursor_calls == active_conn.cursor_close_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["get", "delete", "delete_all", "exists", "expires_in", "delete_expired"])
 @pytest.mark.parametrize(
     ("sqlstate", "message"),

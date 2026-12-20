@@ -9,7 +9,7 @@ import pytest
 from sqlspec.adapters.spanner import SpannerAsyncConfig, SpannerAsyncDriver, SpannerSyncDriver
 from tests.integration.adapters.spanner.spanner._modes import SpannerModeConfig, invoke, mode_session
 
-pytestmark = [pytest.mark.spanner, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner]
 
 
 @pytest.mark.parametrize("commit", [False, True])

@@ -8,8 +8,15 @@ import aiomysql  # pyright: ignore
 import pytest
 
 from sqlspec.adapters.aiomysql._typing import AiomysqlCursor, AiomysqlDictCursor, AiomysqlRawCursor
-from sqlspec.adapters.aiomysql.config import AiomysqlConfig, build_connection_config
+from sqlspec.adapters.aiomysql.config import (
+    AiomysqlConfig,
+    AiomysqlConnectionParams,
+    AiomysqlDriverFeatures,
+    AiomysqlPoolParams,
+    build_connection_config,
+)
 from sqlspec.adapters.aiomysql.core import build_statement_config
+from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
 
@@ -176,7 +183,6 @@ def test_aiomysql_connection_kwargs_forwards_supported_current_options() -> None
     assert connect_kwargs["connect_timeout"] == 5.5
 
 
-@pytest.mark.anyio
 async def test_aiomysql_create_pool_forwards_sanitized_pool_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pool creation should receive normalized connection kwargs plus pool-only settings."""
     seen_kwargs: dict[str, object] = {}
@@ -208,7 +214,6 @@ async def test_aiomysql_create_pool_forwards_sanitized_pool_kwargs(monkeypatch: 
     assert "enable_local_infile" not in seen_kwargs
 
 
-@pytest.mark.anyio
 async def test_aiomysql_cursor_omits_class_arg_when_unset() -> None:
     """AiomysqlCursor with cursor_class=None must call conn.cursor() without args.
 
@@ -227,7 +232,6 @@ async def test_aiomysql_cursor_omits_class_arg_when_unset() -> None:
     connection.cursor.assert_awaited_once_with()
 
 
-@pytest.mark.anyio
 async def test_aiomysql_cursor_forwards_class_arg_when_set() -> None:
     """AiomysqlCursor with cursor_class=AiomysqlRawCursor must forward it.
 
@@ -598,3 +602,30 @@ async def test_aiomysql_preserves_explicit_multi_statements_client_flag() -> Non
 
     await config._ensure_connection(conn)
     conn._execute_command.assert_not_awaited()
+
+
+def test_aiomysql_typed_dict_and_custom_statement_config() -> None:
+    """Aiomysql TypedDicts, custom StatementConfig, and default driver features initialize cleanly."""
+    connection_parameters: AiomysqlConnectionParams = {
+        "host": "localhost",
+        "port": 3306,
+        "user": "test_user",
+        "password": "test_password",
+        "db": "test_db",
+    }
+    pool_parameters: AiomysqlPoolParams = {"host": "localhost", "port": 3306, "minsize": 5, "maxsize": 20, "echo": True}
+    features: AiomysqlDriverFeatures = {"json_serializer": lambda value: str(value)}
+
+    custom_statement_config = StatementConfig(dialect="custom")
+    config = AiomysqlConfig(
+        connection_config={**connection_parameters, "custom": "value"},
+        statement_config=custom_statement_config,
+        driver_features={},
+    )
+    partial_config = AiomysqlConfig(connection_config=pool_parameters, driver_features=features)
+
+    assert config.connection_config["custom"] == "value"
+    assert config.statement_config.dialect == "custom"
+    assert callable(config.driver_features["json_serializer"])
+    assert callable(config.driver_features["json_deserializer"])
+    assert partial_config.driver_features["json_serializer"] is features["json_serializer"]

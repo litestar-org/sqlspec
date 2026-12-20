@@ -1715,7 +1715,6 @@ def test_obstore_file_root_refused_even_recursive(tmp_path: Path) -> None:
     assert (tmp_path / "a" / "f.txt").exists()
 
 
-@pytest.mark.anyio
 async def test_obstore_file_root_refused_async(tmp_path: Path) -> None:
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "f.txt").write_text("x")

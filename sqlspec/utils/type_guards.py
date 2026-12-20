@@ -6,13 +6,11 @@ understand type narrowing, replacing defensive hasattr() and duck typing pattern
 
 import inspect
 import sys
-import threading
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
-from itertools import islice
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast, final
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, final, get_origin
 
 from mypy_extensions import mypyc_attr
 from typing_extensions import is_typeddict
@@ -37,9 +35,10 @@ from sqlspec.utils.text import camelize, kebabize, pascalize
 if TYPE_CHECKING:
     from typing import TypeGuard
 
+    from msgspec import Struct
     from sqlglot import exp
 
-    from sqlspec._typing import AttrsInstanceStub, BaseModelStub, DTODataStub, StructStub
+    from sqlspec._typing import AttrsInstanceStub, BaseModelStub, DTODataStub
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.parameters._types import TypedParameter
     from sqlspec.protocols import (
@@ -84,6 +83,11 @@ if TYPE_CHECKING:
         SupportsJsonTypeProtocol,
     )
     from sqlspec.typing import DataclassProtocol, SupportedSchemaModel
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "_reset_msgspec_rename_caches",
@@ -187,13 +191,20 @@ __all__ = (
     "supports_where",
 )
 
-_KT = TypeVar("_KT")
 _CACHE_MISS: Final = object()
 _MSGSPEC_RENAME_CACHE_MAX_SIZE: Final[int] = 1024
 WINDOWS_DRIVE_PATTERN_LENGTH: Final[int] = 3
 
 _MSGSPEC_STRUCT_CLS: "type[Any] | None" = None
 _MSGSPEC_STRUCT_META: "type[Any] | None" = None
+
+
+def _warn_deprecated_type_guard(deprecated_name: str, *, alternative: "str | None" = None) -> None:
+    from sqlspec.utils.deprecation import warn_deprecation
+
+    warn_deprecation(
+        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
+    )
 
 
 def is_readable(obj: Any) -> "TypeGuard[ReadableProtocol]":
@@ -231,7 +242,12 @@ def has_query_result_metadata(obj: Any) -> "TypeGuard[QueryResultProtocol]":
 
 
 def has_array_interface(obj: Any) -> "TypeGuard[SupportsArrayProtocol]":
-    """Check if an object supports the array interface (like NumPy arrays)."""
+    """Check if an object supports the array interface (like NumPy arrays).
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+    """
+    _warn_deprecated_type_guard("has_array_interface")
     return hasattr(obj, "__array__")
 
 
@@ -312,7 +328,12 @@ def has_lastrowid(obj: Any) -> "TypeGuard[HasLastRowIdProtocol]":
 
 
 def has_dtype_str(obj: Any) -> "TypeGuard[SupportsDtypeStrProtocol]":
-    """Check if a dtype exposes string descriptor."""
+    """Check if a dtype exposes string descriptor.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+    """
+    _warn_deprecated_type_guard("has_dtype_str")
     return hasattr(obj, "str")
 
 
@@ -322,12 +343,22 @@ def has_statement_type(obj: Any) -> "TypeGuard[HasStatementTypeProtocol]":
 
 
 def has_typecode(obj: Any) -> "TypeGuard[HasTypecodeProtocol]":
-    """Check if an array-like object exposes typecode."""
+    """Check if an array-like object exposes typecode.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+    """
+    _warn_deprecated_type_guard("has_typecode")
     return hasattr(obj, "typecode")
 
 
 def has_typecode_and_len(obj: Any) -> "TypeGuard[HasTypecodeSizedProtocol]":
-    """Check if an array-like object exposes typecode and length."""
+    """Check if an array-like object exposes typecode and length.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+    """
+    _warn_deprecated_type_guard("has_typecode_and_len")
     return hasattr(obj, "typecode") and hasattr(obj, "__len__")
 
 
@@ -418,7 +449,12 @@ def supports_close(obj: Any) -> "TypeGuard[SupportsCloseProtocol]":
 
 
 def supports_async_delete(obj: Any) -> "TypeGuard[AsyncDeleteProtocol]":
-    """Check if backend supports async delete."""
+    """Check if backend supports async delete.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+    """
+    _warn_deprecated_type_guard("supports_async_delete")
     try:
         return callable(obj.delete_async)
     except AttributeError:
@@ -536,12 +572,16 @@ def has_with_method(obj: Any) -> "TypeGuard[WithMethodProtocol]":
 
     This is a more specific check than hasattr for SQLGlot expressions.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: The object to check
 
     Returns:
         True if the object has a callable ``with_`` method, False otherwise
     """
+    _warn_deprecated_type_guard("has_with_method")
     return isinstance(obj, WithMethodProtocol)
 
 
@@ -570,23 +610,17 @@ def is_dataclass(obj: Any) -> "TypeGuard[DataclassProtocol]":
     return hasattr(cls, "__dataclass_fields__")
 
 
-def is_dataclass_with_field(obj: Any, field_name: str) -> "TypeGuard[DataclassProtocol]":
-    """Check if an object is a dataclass and has a specific field.
-
-    Args:
-        obj: Value to check.
-        field_name: Field name to check for.
-
-    Returns:
-        bool
-    """
+def _is_dataclass_with_field(obj: Any, field_name: str) -> bool:
     if not is_dataclass(obj):
         return False
     return any(field.name == field_name for field in dataclasses_fields(obj))
 
 
-def is_dataclass_without_field(obj: Any, field_name: str) -> "TypeGuard[DataclassProtocol]":
-    """Check if an object is a dataclass and does not have a specific field.
+def is_dataclass_with_field(obj: Any, field_name: str) -> "TypeGuard[DataclassProtocol]":
+    """Check if an object is a dataclass and has a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         obj: Value to check.
@@ -595,6 +629,24 @@ def is_dataclass_without_field(obj: Any, field_name: str) -> "TypeGuard[Dataclas
     Returns:
         bool
     """
+    _warn_deprecated_type_guard("is_dataclass_with_field")
+    return _is_dataclass_with_field(obj, field_name)
+
+
+def is_dataclass_without_field(obj: Any, field_name: str) -> "TypeGuard[DataclassProtocol]":
+    """Check if an object is a dataclass and does not have a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
+    Args:
+        obj: Value to check.
+        field_name: Field name to check for.
+
+    Returns:
+        bool
+    """
+    _warn_deprecated_type_guard("is_dataclass_without_field")
     if not is_dataclass(obj):
         return False
     return all(field.name != field_name for field in dataclasses_fields(obj))
@@ -623,16 +675,7 @@ def is_pydantic_model(obj: Any) -> "TypeGuard[BaseModelStub]":
     return isinstance(obj, base_model)
 
 
-def is_pydantic_model_with_field(obj: Any, field_name: str) -> "TypeGuard[BaseModelStub]":
-    """Check if a pydantic model has a specific field.
-
-    Args:
-        obj: Value to check.
-        field_name: Field name to check for.
-
-    Returns:
-        bool
-    """
+def _is_pydantic_model_with_field(obj: Any, field_name: str) -> bool:
     if not is_pydantic_model(obj):
         return False
     target_cls: Any = obj if isinstance(obj, type) else type(obj)
@@ -644,8 +687,11 @@ def is_pydantic_model_with_field(obj: Any, field_name: str) -> "TypeGuard[BaseMo
     return field_name in fields
 
 
-def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[BaseModelStub]":
-    """Check if a pydantic model does not have a specific field.
+def is_pydantic_model_with_field(obj: Any, field_name: str) -> "TypeGuard[BaseModelStub]":
+    """Check if a pydantic model has a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         obj: Value to check.
@@ -654,6 +700,24 @@ def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[Bas
     Returns:
         bool
     """
+    _warn_deprecated_type_guard("is_pydantic_model_with_field")
+    return _is_pydantic_model_with_field(obj, field_name)
+
+
+def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[BaseModelStub]":
+    """Check if a pydantic model does not have a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
+    Args:
+        obj: Value to check.
+        field_name: Field name to check for.
+
+    Returns:
+        bool
+    """
+    _warn_deprecated_type_guard("is_pydantic_model_without_field")
     if not is_pydantic_model(obj):
         return False
     target_cls: Any = obj if isinstance(obj, type) else type(obj)
@@ -665,8 +729,8 @@ def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[Bas
     return field_name not in fields
 
 
-def is_msgspec_struct(obj: Any) -> "TypeGuard[StructStub]":
-    """Check if a value is a msgspec struct class or instance.
+def is_msgspec_struct(obj: Any) -> "TypeGuard[Struct]":
+    """Check if a value is a msgspec struct class, parameterized generic alias, or instance.
 
     Args:
         obj: Value to check.
@@ -689,12 +753,32 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[StructStub]":
         _MSGSPEC_STRUCT_META = struct_meta
     if isinstance(obj, type):
         return type(obj) is struct_meta or isinstance(obj, struct_meta)
-    return isinstance(obj, struct_cls)
+    if isinstance(obj, struct_cls):
+        return True
+    if getattr(obj, "__origin__", None) is None:
+        return False
+    origin = get_origin(obj)
+    return isinstance(origin, type) and (type(origin) is struct_meta or isinstance(origin, struct_meta))
 
 
-def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[StructStub]":
+def _is_msgspec_struct_with_field(obj: Any, field_name: str) -> bool:
+    if not is_msgspec_struct(obj):
+        return False
+    origin = get_origin(obj)
+    struct_type = origin if isinstance(origin, type) else (obj if isinstance(obj, type) else type(obj))
+    return field_name in getattr(struct_type, "__struct_fields__", ())
+
+
+def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[Struct]":
     """Check if a msgspec struct has a specific field.
 
+    Reads the C-level ``__struct_fields__`` tuple directly from the unwrapped
+    origin class so forward-referenced ``TYPE_CHECKING`` annotations never
+    trigger runtime evaluation errors.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -702,18 +786,20 @@ def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[Struct
     Returns:
         bool
     """
-    if not is_msgspec_struct(obj):
-        return False
-    from msgspec import structs
-
-    struct_type = obj if isinstance(obj, type) else type(obj)
-    fields = structs.fields(cast("Any", struct_type))
-    return any(field.name == field_name for field in fields)
+    _warn_deprecated_type_guard("is_msgspec_struct_with_field")
+    return _is_msgspec_struct_with_field(obj, field_name)
 
 
-def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[StructStub]":
+def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Struct]":
     """Check if a msgspec struct does not have a specific field.
 
+    Reads the C-level ``__struct_fields__`` tuple directly from the unwrapped
+    origin class so forward-referenced ``TYPE_CHECKING`` annotations never
+    trigger runtime evaluation errors.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -721,21 +807,23 @@ def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Str
     Returns:
         bool
     """
+    _warn_deprecated_type_guard("is_msgspec_struct_without_field")
     if not is_msgspec_struct(obj):
         return False
-    from msgspec import structs
-
-    struct_type = obj if isinstance(obj, type) else type(obj)
-    fields = structs.fields(cast("Any", struct_type))
-    return all(field.name != field_name for field in fields)
+    origin = get_origin(obj)
+    struct_type = origin if isinstance(origin, type) else (obj if isinstance(obj, type) else type(obj))
+    return field_name not in getattr(struct_type, "__struct_fields__", ())
 
 
-def get_msgspec_rename_config(schema_type: type) -> "str | None":
+def get_msgspec_rename_config(schema_type: Any) -> "str | None":
     """Extract msgspec rename configuration from a struct type.
 
     Analyzes field name transformations to detect the msgspec rename pattern.
     Since msgspec doesn't store the original rename parameter directly, we infer it
     by comparing field names with their encode_name values.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         schema_type: The msgspec struct type to inspect.
@@ -744,6 +832,7 @@ def get_msgspec_rename_config(schema_type: type) -> "str | None":
         The rename configuration value ("camel", "kebab", "pascal", etc.) if detected,
         None if no rename configuration exists or if not a msgspec struct.
     """
+    _warn_deprecated_type_guard("get_msgspec_rename_config")
     return _MSGSPEC_RENAME_CACHE.get_config(schema_type)
 
 
@@ -778,23 +867,17 @@ def is_attrs_schema(cls: Any) -> "TypeGuard[type[AttrsInstanceStub]]":
     return isinstance(origin, type) and isinstance(getattr(origin, "__attrs_attrs__", None), tuple)
 
 
-def is_attrs_instance_with_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
-    """Check if an attrs instance has a specific field.
-
-    Args:
-        obj: Value to check.
-        field_name: Field name to check for.
-
-    Returns:
-        bool
-    """
+def _is_attrs_instance_with_field(obj: Any, field_name: str) -> bool:
     if not is_attrs_instance(obj):
         return False
     return any(field.name == field_name for field in getattr(type(obj), "__attrs_attrs__", ()))
 
 
-def is_attrs_instance_without_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
-    """Check if an attrs instance does not have a specific field.
+def is_attrs_instance_with_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
+    """Check if an attrs instance has a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         obj: Value to check.
@@ -803,6 +886,24 @@ def is_attrs_instance_without_field(obj: Any, field_name: str) -> "TypeGuard[Att
     Returns:
         bool
     """
+    _warn_deprecated_type_guard("is_attrs_instance_with_field")
+    return _is_attrs_instance_with_field(obj, field_name)
+
+
+def is_attrs_instance_without_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
+    """Check if an attrs instance does not have a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
+    Args:
+        obj: Value to check.
+        field_name: Field name to check for.
+
+    Returns:
+        bool
+    """
+    _warn_deprecated_type_guard("is_attrs_instance_without_field")
     if not is_attrs_instance(obj):
         return False
     return all(field.name != field_name for field in getattr(type(obj), "__attrs_attrs__", ()))
@@ -820,8 +921,15 @@ def is_dict(obj: Any) -> "TypeGuard[dict[str, Any]]":
     return type(obj) is dict
 
 
+def _is_dict_with_field(obj: Any, field_name: str) -> bool:
+    return is_dict(obj) and field_name in obj
+
+
 def is_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any]]":
     """Check if a dictionary has a specific field.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         obj: Value to check.
@@ -830,12 +938,16 @@ def is_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any]]"
     Returns:
         bool
     """
-    return is_dict(obj) and field_name in obj
+    _warn_deprecated_type_guard("is_dict_with_field")
+    return _is_dict_with_field(obj, field_name)
 
 
 def is_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any]]":
     """Check if a dictionary does not have a specific field.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -843,18 +955,11 @@ def is_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any
     Returns:
         bool
     """
+    _warn_deprecated_type_guard("is_dict_without_field")
     return is_dict(obj) and field_name not in obj
 
 
-def is_schema(obj: Any) -> "TypeGuard[SupportedSchemaModel]":
-    """Check if a value is a msgspec Struct, Pydantic model, attrs instance, or schema class.
-
-    Args:
-        obj: Value to check.
-
-    Returns:
-        bool
-    """
+def _is_schema(obj: Any) -> bool:
     return (
         is_msgspec_struct(obj)
         or is_pydantic_model(obj)
@@ -864,8 +969,11 @@ def is_schema(obj: Any) -> "TypeGuard[SupportedSchemaModel]":
     )
 
 
-def is_schema_or_dict(obj: Any) -> "TypeGuard[SupportedSchemaModel | dict[str, Any]]":
-    """Check if a value is a msgspec Struct, Pydantic model, or dict.
+def is_schema(obj: Any) -> "TypeGuard[SupportedSchemaModel]":
+    """Check if a value is a msgspec Struct, Pydantic model, attrs instance, or schema class.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         obj: Value to check.
@@ -873,12 +981,41 @@ def is_schema_or_dict(obj: Any) -> "TypeGuard[SupportedSchemaModel | dict[str, A
     Returns:
         bool
     """
-    return is_schema(obj) or is_dict(obj)
+    _warn_deprecated_type_guard("is_schema")
+    return _is_schema(obj)
+
+
+def is_schema_or_dict(obj: Any) -> "TypeGuard[SupportedSchemaModel | dict[str, Any]]":
+    """Check if a value is a msgspec Struct, Pydantic model, or dict.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
+    Args:
+        obj: Value to check.
+
+    Returns:
+        bool
+    """
+    _warn_deprecated_type_guard("is_schema_or_dict")
+    return _is_schema(obj) or is_dict(obj)
+
+
+def _is_schema_with_field(obj: Any, field_name: str) -> bool:
+    return (
+        _is_msgspec_struct_with_field(obj, field_name)
+        or _is_pydantic_model_with_field(obj, field_name)
+        or _is_dataclass_with_field(obj, field_name)
+        or _is_attrs_instance_with_field(obj, field_name)
+    )
 
 
 def is_schema_with_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchemaModel]":
     """Check if a value is a supported schema model with a specific field.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -886,17 +1023,16 @@ def is_schema_with_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchem
     Returns:
         bool
     """
-    return (
-        is_msgspec_struct_with_field(obj, field_name)
-        or is_pydantic_model_with_field(obj, field_name)
-        or is_dataclass_with_field(obj, field_name)
-        or is_attrs_instance_with_field(obj, field_name)
-    )
+    _warn_deprecated_type_guard("is_schema_with_field")
+    return _is_schema_with_field(obj, field_name)
 
 
 def is_schema_without_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchemaModel]":
     """Check if a value is a supported schema model without a specific field.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -904,12 +1040,20 @@ def is_schema_without_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSc
     Returns:
         bool
     """
-    return is_schema(obj) and not is_schema_with_field(obj, field_name)
+    _warn_deprecated_type_guard("is_schema_without_field")
+    return _is_schema(obj) and not _is_schema_with_field(obj, field_name)
+
+
+def _is_schema_or_dict_with_field(obj: Any, field_name: str) -> bool:
+    return _is_schema_with_field(obj, field_name) or _is_dict_with_field(obj, field_name)
 
 
 def is_schema_or_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchemaModel | dict[str, Any]]":
     """Check if a value is a supported schema model or dict with a specific field.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -917,12 +1061,16 @@ def is_schema_or_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[Suppor
     Returns:
         bool
     """
-    return is_schema_with_field(obj, field_name) or is_dict_with_field(obj, field_name)
+    _warn_deprecated_type_guard("is_schema_or_dict_with_field")
+    return _is_schema_or_dict_with_field(obj, field_name)
 
 
 def is_schema_or_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchemaModel | dict[str, Any]]":
     """Check if a value is a supported schema model or dict without a specific field.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Value to check.
         field_name: Field name to check for.
@@ -930,11 +1078,15 @@ def is_schema_or_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[Sup
     Returns:
         bool
     """
-    return is_schema_or_dict(obj) and not is_schema_or_dict_with_field(obj, field_name)
+    _warn_deprecated_type_guard("is_schema_or_dict_without_field")
+    return (_is_schema(obj) or is_dict(obj)) and not _is_schema_or_dict_with_field(obj, field_name)
 
 
 def is_dto_data(v: Any) -> "TypeGuard[DTODataStub[Any]]":
     """Check if a value is a Litestar DTOData object.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         v: Value to check.
@@ -942,6 +1094,7 @@ def is_dto_data(v: Any) -> "TypeGuard[DTODataStub[Any]]":
     Returns:
         bool
     """
+    _warn_deprecated_type_guard("is_dto_data")
     if not LITESTAR_INSTALLED:
         return False
     data_structures = sys.modules.get("litestar.dto.data_structures")
@@ -973,28 +1126,13 @@ def has_dict_attribute(obj: Any) -> "TypeGuard[DictProtocol]":
     return isinstance(obj, DictProtocol)
 
 
-def extract_dataclass_fields(
+def _extract_dataclass_fields(
     obj: "DataclassProtocol",
     exclude_none: bool = False,
     exclude_empty: bool = False,
     include: "AbstractSet[str] | None" = None,
     exclude: "AbstractSet[str] | None" = None,
 ) -> "tuple[Field[Any], ...]":
-    """Extract dataclass fields.
-
-    Args:
-        obj: A dataclass instance.
-        exclude_none: Whether to exclude None values.
-        exclude_empty: Whether to exclude Empty values.
-        include: An iterable of fields to include.
-        exclude: An iterable of fields to exclude.
-
-    Raises:
-        ValueError: If there are fields that are both included and excluded.
-
-    Returns:
-        A tuple of dataclass fields.
-    """
     include = include or set()
     exclude = exclude or set()
 
@@ -1017,6 +1155,35 @@ def extract_dataclass_fields(
     return tuple(dataclass_fields)
 
 
+def extract_dataclass_fields(
+    obj: "DataclassProtocol",
+    exclude_none: bool = False,
+    exclude_empty: bool = False,
+    include: "AbstractSet[str] | None" = None,
+    exclude: "AbstractSet[str] | None" = None,
+) -> "tuple[Field[Any], ...]":
+    """Extract dataclass fields.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
+    Args:
+        obj: A dataclass instance.
+        exclude_none: Whether to exclude None values.
+        exclude_empty: Whether to exclude Empty values.
+        include: An iterable of fields to include.
+        exclude: An iterable of fields to exclude.
+
+    Raises:
+        ValueError: If there are fields that are both included and excluded.
+
+    Returns:
+        A tuple of dataclass fields.
+    """
+    _warn_deprecated_type_guard("extract_dataclass_fields")
+    return _extract_dataclass_fields(obj, exclude_none, exclude_empty, include, exclude)
+
+
 def extract_dataclass_items(
     obj: "DataclassProtocol",
     exclude_none: bool = False,
@@ -1025,6 +1192,9 @@ def extract_dataclass_items(
     exclude: "AbstractSet[str] | None" = None,
 ) -> "tuple[tuple[str, Any], ...]":
     """Extract name-value pairs from a dataclass instance.
+
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
 
     Args:
         obj: A dataclass instance.
@@ -1036,7 +1206,8 @@ def extract_dataclass_items(
     Returns:
         A tuple of key/value pairs.
     """
-    dataclass_fields = extract_dataclass_fields(obj, exclude_none, exclude_empty, include, exclude)
+    _warn_deprecated_type_guard("extract_dataclass_items")
+    dataclass_fields = _extract_dataclass_fields(obj, exclude_none, exclude_empty, include, exclude)
     return tuple((field.name, object.__getattribute__(obj, field.name)) for field in dataclass_fields)
 
 
@@ -1060,7 +1231,7 @@ def dataclass_to_dict(
         A dictionary of key/value pairs.
     """
     ret = {}
-    for field in extract_dataclass_fields(obj, exclude_none, exclude_empty, exclude=exclude):
+    for field in _extract_dataclass_fields(obj, exclude_none, exclude_empty, exclude=exclude):
         value = object.__getattribute__(obj, field.name)
         if is_dataclass_instance(value) and convert_nested:
             ret[field.name] = dataclass_to_dict(value, exclude_none, exclude_empty)
@@ -1072,6 +1243,9 @@ def dataclass_to_dict(
 def get_node_this(node: "exp.Expr", default: Any | None = None) -> Any:
     """Safely get the 'this' attribute from a SQLGlot node.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         node: The SQLGlot expression node
         default: Default value if 'this' attribute doesn't exist
@@ -1079,6 +1253,7 @@ def get_node_this(node: "exp.Expr", default: Any | None = None) -> Any:
     Returns:
         The value of node.this or the default value
     """
+    _warn_deprecated_type_guard("get_node_this")
     try:
         return node.this
     except AttributeError:
@@ -1088,12 +1263,16 @@ def get_node_this(node: "exp.Expr", default: Any | None = None) -> Any:
 def has_this_attribute(node: "exp.Expr") -> bool:
     """Check if a node has the 'this' attribute without using hasattr().
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         node: The SQLGlot expression node
 
     Returns:
         True if the node has a 'this' attribute, False otherwise
     """
+    _warn_deprecated_type_guard("has_this_attribute")
     try:
         _ = node.this
     except AttributeError:
@@ -1104,6 +1283,9 @@ def has_this_attribute(node: "exp.Expr") -> bool:
 def get_node_expressions(node: "exp.Expression", default: Any | None = None) -> Any:
     """Safely get the 'expressions' attribute from a SQLGlot node.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         node: The SQLGlot expression node
         default: Default value if 'expressions' attribute doesn't exist
@@ -1111,6 +1293,7 @@ def get_node_expressions(node: "exp.Expression", default: Any | None = None) -> 
     Returns:
         The value of node.expressions or the default value
     """
+    _warn_deprecated_type_guard("get_node_expressions")
     try:
         return node.expressions
     except AttributeError:
@@ -1120,12 +1303,16 @@ def get_node_expressions(node: "exp.Expression", default: Any | None = None) -> 
 def has_expressions_attribute(node: "exp.Expression") -> bool:
     """Check if a node has the 'expressions' attribute without using hasattr().
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         node: The SQLGlot expression node
 
     Returns:
         True if the node has an 'expressions' attribute, False otherwise
     """
+    _warn_deprecated_type_guard("has_expressions_attribute")
     try:
         _ = node.expressions
     except AttributeError:
@@ -1136,6 +1323,9 @@ def has_expressions_attribute(node: "exp.Expression") -> bool:
 def get_literal_parent(literal: "exp.Expression", default: Any | None = None) -> Any:
     """Safely get the 'parent' attribute from a SQLGlot literal.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         literal: The SQLGlot expression
         default: Default value if 'parent' attribute doesn't exist
@@ -1143,6 +1333,7 @@ def get_literal_parent(literal: "exp.Expression", default: Any | None = None) ->
     Returns:
         The value of literal.parent or the default value
     """
+    _warn_deprecated_type_guard("get_literal_parent")
     try:
         return literal.parent
     except AttributeError:
@@ -1152,12 +1343,16 @@ def get_literal_parent(literal: "exp.Expression", default: Any | None = None) ->
 def has_parent_attribute(literal: "exp.Expression") -> bool:
     """Check if a literal has the 'parent' attribute without using hasattr().
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         literal: The SQLGlot expression
 
     Returns:
         True if the literal has a 'parent' attribute, False otherwise
     """
+    _warn_deprecated_type_guard("has_parent_attribute")
     try:
         _ = literal.parent
     except AttributeError:
@@ -1168,12 +1363,16 @@ def has_parent_attribute(literal: "exp.Expression") -> bool:
 def is_string_literal(literal: "exp.Literal") -> bool:
     """Check if a literal is a string literal without using hasattr().
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         literal: The SQLGlot Literal expression
 
     Returns:
         True if the literal is a string, False otherwise
     """
+    _warn_deprecated_type_guard("is_string_literal")
     try:
         return bool(literal.is_string)
     except AttributeError:
@@ -1186,12 +1385,16 @@ def is_string_literal(literal: "exp.Literal") -> bool:
 def is_number_literal(literal: "exp.Literal") -> bool:
     """Check if a literal is a number literal without using hasattr().
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         literal: The SQLGlot Literal expression
 
     Returns:
         True if the literal is a number, False otherwise
     """
+    _warn_deprecated_type_guard("is_number_literal")
     try:
         return bool(literal.is_number)
     except AttributeError:
@@ -1207,12 +1410,16 @@ def is_number_literal(literal: "exp.Literal") -> bool:
 def get_initial_expression(context: Any) -> "exp.Expr | None":
     """Safely get initial_expression from context.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         context: SQL processing context
 
     Returns:
         The initial expression or None if not available
     """
+    _warn_deprecated_type_guard("get_initial_expression")
     try:
         return context.initial_expression  # type: ignore[no-any-return]
     except AttributeError:
@@ -1222,12 +1429,16 @@ def get_initial_expression(context: Any) -> "exp.Expr | None":
 def expression_has_limit(expr: "exp.Expression | None") -> bool:
     """Check if an expression has a limit clause.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         expr: SQLGlot expression to check
 
     Returns:
         True if expression has limit in args, False otherwise
     """
+    _warn_deprecated_type_guard("expression_has_limit")
     if expr is None:
         return False
     try:
@@ -1253,12 +1464,16 @@ def get_value_attribute(obj: Any) -> Any:
 def get_param_style_and_name(param: Any) -> "tuple[str | None, str | None]":
     """Safely get style and name attributes from a parameter.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         param: Parameter object
 
     Returns:
         Tuple of (style, name) or (None, None) if attributes don't exist
     """
+    _warn_deprecated_type_guard("get_param_style_and_name")
     try:
         style = param.style
         name = param.name
@@ -1270,12 +1485,16 @@ def get_param_style_and_name(param: Any) -> "tuple[str | None, str | None]":
 def is_copy_statement(expression: Any) -> "TypeGuard[exp.Expr]":
     """Check if the SQL expression is a PostgreSQL COPY statement.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         expression: The SQL expression to check
 
     Returns:
         True if this is a COPY statement, False otherwise
     """
+    _warn_deprecated_type_guard("is_copy_statement")
     if expression is None:
         return False
 
@@ -1300,12 +1519,16 @@ def is_copy_statement(expression: Any) -> "TypeGuard[exp.Expr]":
 def is_typed_parameter(obj: Any) -> "TypeGuard[TypedParameter]":
     """Check if an object is a typed parameter.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: The object to check
 
     Returns:
         True if the object is a TypedParameter, False otherwise
     """
+    _warn_deprecated_type_guard("is_typed_parameter")
     from sqlspec.core.parameters._types import TypedParameter
 
     return isinstance(obj, TypedParameter)
@@ -1388,12 +1611,16 @@ def supports_arrow_results(obj: Any) -> "TypeGuard[SupportsArrowResults]":
     Use this type guard to check if a driver or adapter supports returning
     query results in Apache Arrow format via select_to_arrow() method.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         obj: Object to check for Arrow results support.
 
     Returns:
         True if object implements SupportsArrowResults protocol.
     """
+    _warn_deprecated_type_guard("supports_arrow_results")
     return isinstance(obj, SupportsArrowResults)
 
 
@@ -1449,12 +1676,18 @@ class _MsgspecRenameCache:
 
     def __init__(self, max_size: int = _MSGSPEC_RENAME_CACHE_MAX_SIZE) -> None:
         self._max_size = max_size
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._config_cache: dict[object, str | None] = {}
         self._pattern_cache: dict[tuple[str, str], str | None] = {}
 
-    def get_config(self, schema_type: type) -> "str | None":
-        """Extract and cache rename configuration for a msgspec struct type."""
+    def get_config(self, schema_type: Any) -> "str | None":
+        """Extract and cache rename configuration for a msgspec struct type.
+
+        Reads C-level ``__struct_fields__`` and ``__struct_encode_fields__`` from
+        the unwrapped origin class so parameterized generic aliases and
+        ``TYPE_CHECKING`` forward references resolve without invoking
+        ``msgspec.structs.fields``.
+        """
         cached = self._config_cache.get(schema_type, _CACHE_MISS)
         if cached is not _CACHE_MISS:
             return cast("str | None", cached)
@@ -1462,15 +1695,20 @@ class _MsgspecRenameCache:
         if not MSGSPEC_INSTALLED or not is_msgspec_struct(schema_type):
             return self._store_config(schema_type, None)
 
-        from msgspec import structs
-
-        fields: tuple[Any, ...] = structs.fields(cast("Any", schema_type))
-        if not fields:
+        origin = get_origin(schema_type)
+        struct_type = (
+            origin
+            if isinstance(origin, type)
+            else (schema_type if isinstance(schema_type, type) else type(schema_type))
+        )
+        field_names: tuple[str, ...] = getattr(struct_type, "__struct_fields__", ())
+        encode_names: tuple[str, ...] = getattr(struct_type, "__struct_encode_fields__", ())
+        if not field_names or not encode_names:
             return self._store_config(schema_type, None)
 
-        for field in fields:
-            if field.name != field.encode_name:
-                rename_config = self.detect_pattern(field.name, field.encode_name)
+        for field_name, encode_name in zip(field_names, encode_names, strict=False):
+            if field_name != encode_name:
+                rename_config = self.detect_pattern(field_name, encode_name)
                 return self._store_config(schema_type, rename_config)
 
         return self._store_config(schema_type, None)
@@ -1505,7 +1743,9 @@ class _MsgspecRenameCache:
             existing = current.get(key, _CACHE_MISS)
             if existing is not _CACHE_MISS:
                 return cast("str | None", existing)
-            new_cache = self._copy_or_evict(current)
+            from sqlspec.utils.schema._coercers import partial_evict_dict
+
+            new_cache: dict[tuple[str, str], str | None] = partial_evict_dict(current, self._max_size)
             new_cache[key] = result
             self._pattern_cache = new_cache
         return result
@@ -1522,18 +1762,12 @@ class _MsgspecRenameCache:
             existing = current.get(schema_type, _CACHE_MISS)
             if existing is not _CACHE_MISS:
                 return cast("str | None", existing)
-            new_cache = self._copy_or_evict(current)
+            from sqlspec.utils.schema._coercers import partial_evict_dict
+
+            new_cache: dict[object, str | None] = partial_evict_dict(current, self._max_size)
             new_cache[schema_type] = value
             self._config_cache = new_cache
         return value
-
-    def _copy_or_evict(self, current: "dict[_KT, str | None]") -> "dict[_KT, str | None]":
-        if len(current) < self._max_size:
-            return dict(current)
-        keep = self._max_size // 2
-        if keep <= 0:
-            return {}
-        return dict(islice(current.items(), len(current) - keep, None))
 
 
 _MSGSPEC_RENAME_CACHE: Final[_MsgspecRenameCache] = _MsgspecRenameCache()

@@ -1,19 +1,27 @@
 # pyright: reportPrivateUsage = false
 """Regression tests for structural query-builder cache identity."""
 
+import cProfile
+import pstats
 from collections.abc import Iterator
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialect
 
 from sqlspec import sql
+from sqlspec.adapters.bigquery.driver import BigQueryDriver
+from sqlspec.adapters.oracledb.core import default_statement_config as oracle_default_statement_config
+from sqlspec.adapters.oracledb.driver import _managed_explain_options, _managed_explain_statement
+from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.builder import ExpressionBuilder, QueryBuilder, Select, _base
-from sqlspec.core import CacheConfig, LimitOffsetFilter, NamespacedCache, StatementConfig
+from sqlspec.core import SQL, CacheConfig, LimitOffsetFilter, NamespacedCache, StatementConfig
 from sqlspec.core.cache import get_cache_config, get_cache_instances, set_cache_instances
 from sqlspec.core.parameters import TypedParameter
 from sqlspec.core.sqlcommenter import SQLCommenterContext
+from sqlspec.driver._sql_helpers import convert_to_dialect
 from sqlspec.exceptions import SQLBuilderError, SQLSpecError
 from tests.conftest import requires_patchable_internals
 
@@ -319,24 +327,37 @@ def test_repeated_build_hits_builder_cache_with_independent_parameters(
 
 
 @pytest.mark.parametrize("builder_kind", ["select", "insert", "update", "delete", "merge"])
-def test_build_then_to_statement_keeps_rendered_sql_none_for_normal_builders(
+def test_build_then_to_statement_lazily_populates_rendered_sql_with_shared_expression(
     cache: NamespacedCache, builder_kind: str
 ) -> None:
-
     built = _builder_for_kind(builder_kind, "seed").build()
-    first = _builder_for_kind(builder_kind, "first").to_statement()
-    second = _builder_for_kind(builder_kind, "second").to_statement()
-
-    assert built.sql
-    assert first is not second
-    assert first.raw_expression is not second.raw_expression
-    assert "first" in first.named_parameters.values()
-    assert "second" in second.named_parameters.values()
     entries = list(cache._caches["builder"]._cache.values())
     assert len(entries) == 1
     entry = entries[0][0]
     assert entry.built_sql == built.sql
     assert entry.rendered_sql is None
+
+    first = _builder_for_kind(builder_kind, "first").to_statement()
+    assert entry.rendered_sql == first.sql
+    assert first._raw_sql == entry.rendered_sql
+    assert first._raw_expression is entry.expression
+    assert first._raw_expression_is_shared is True
+
+    second = _builder_for_kind(builder_kind, "second").to_statement()
+    assert first is not second
+    assert second._raw_sql == entry.rendered_sql
+    assert second._raw_expression is entry.expression
+    assert second._raw_expression_is_shared is True
+
+    first_expr = first.raw_expression
+    second_expr = second.raw_expression
+    assert first_expr is not None
+    assert second_expr is not None
+    assert first_expr is not second_expr
+    assert first_expr is not entry.expression
+    assert second_expr is not entry.expression
+    assert "first" in first.named_parameters.values()
+    assert "second" in second.named_parameters.values()
     stats = cache._caches["builder"].get_stats()
     assert (stats.misses, stats.hits) == (1, 2)
 
@@ -351,7 +372,6 @@ def test_build_then_to_statement_keeps_rendered_sql_none_for_normal_builders(
     ],
 )
 def test_to_statement_and_build_share_single_cache_entry(cache: NamespacedCache, order: str, use_hints: bool) -> None:
-
     def make_builder(val: str) -> Select:
         builder = sql.select("id", dialect="mysql").from_("items").where_eq("name", val)
         if use_hints:
@@ -370,11 +390,17 @@ def test_to_statement_and_build_share_single_cache_entry(cache: NamespacedCache,
     entry = entries[0][0]
     assert entry.built_sql == built.sql
     if use_hints:
+        assert entry.has_postprocessing is True
         assert entry.rendered_sql == built.sql
+        assert stmt._raw_expression is None
         assert "USE INDEX (idx_name)" in built.sql
         assert "USE INDEX (idx_name)" in stmt.sql
     else:
-        assert entry.rendered_sql is None
+        assert entry.has_postprocessing is False
+        assert entry.rendered_sql == stmt.sql
+        assert stmt._raw_sql == entry.rendered_sql
+        assert stmt._raw_expression is entry.expression
+        assert stmt._raw_expression_is_shared is True
     stats = cache._caches["builder"].get_stats()
     assert (stats.misses, stats.hits) == (1, 1)
 
@@ -562,3 +588,123 @@ def test_expression_builder_initializes_raw_expr_with_invalidated_shape() -> Non
     assert builder._shape_valid is False
     assert builder.has_expression() is True
     assert builder.build().sql == 'SELECT\n  "users"."id" AS "id"\nFROM "users" AS "users"'
+
+
+def test_warm_builder_select_one_performs_zero_ast_copies_and_preserves_isolation(cache: NamespacedCache) -> None:
+    """Warm QueryBuilder execution performs zero AST copy/sql calls while keeping raw_expression isolated."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            session.execute("INSERT INTO users (id, name) VALUES (1, :name)", {"name": "Alice"})
+
+            for _ in range(3):
+                row = session.select_one(sql.select("id", "name").from_("users").where_eq("id", 1))
+                assert row == {"id": 1, "name": "Alice"}
+
+            profiler = cProfile.Profile()
+            profiler.enable()
+            for _ in range(25):
+                row = session.select_one(sql.select("id", "name").from_("users").where_eq("id", 1))
+                assert row == {"id": 1, "name": "Alice"}
+            profiler.disable()
+
+            stats = pstats.Stats(profiler)
+            ast_calls = [
+                func
+                for func in cast("Any", stats).stats
+                if "Expression" in str(func) or "deepcopy" in str(func) or "Generator" in str(func)
+            ]
+            assert ast_calls == []
+
+            entries = list(cache._caches["builder"]._cache.values())
+            assert len(entries) == 1
+            entry = entries[0][0]
+
+            first = sql.select("id", "name").from_("users").where_eq("id", 1).to_statement(session.statement_config)
+            assert first._raw_expression is entry.expression
+            assert first._raw_expression_is_shared is True
+
+            mutated = first.raw_expression
+            assert mutated is not None
+            assert mutated is not entry.expression
+            mutated.set("limit", exp.Limit(expression=exp.Literal.number(1)))
+
+            assert entry.expression is not None
+            assert entry.expression.args.get("limit") is None
+            second = sql.select("id", "name").from_("users").where_eq("id", 1).to_statement(session.statement_config)
+            assert second.raw_expression is not None
+            assert second.raw_expression.args.get("limit") is None
+    finally:
+        config.close_pool()
+
+
+def test_tsql_limit_to_statement_preserves_cached_expression_for_subsequent_build(cache: NamespacedCache) -> None:
+    """Lazy rendered_sql generation does not let T-SQL LIMIT-to-TOP rewrites mutate cached ASTs."""
+    stmt = sql.select("id", dialect="tsql").from_("users").limit(10).to_statement()
+    built = sql.select("id", dialect="tsql").from_("users").limit(10).build()
+
+    assert "TOP 10" in stmt.sql
+    assert "TOP 10" in built.sql
+    assert stmt.raw_expression is not None
+    assert stmt.raw_expression.args.get("limit") is not None
+
+
+def test_read_only_shared_expression_checks_skip_ast_copy_in_helpers_oracle_and_bigquery() -> None:
+    """Read-only checks in sql_helpers, oracledb, and bigquery inspect shared ASTs without copying."""
+    builder_stmt = sql.select("id", dialect="postgres").from_("users").where_eq("id", 1).to_statement()
+    shared_node = builder_stmt._raw_expression
+    assert shared_node is not None
+    assert builder_stmt._raw_expression_is_shared is True
+
+    converted = convert_to_dialect(builder_stmt, "postgres", "sqlite", pretty=False)
+    assert '"users"."id"' in converted
+    assert builder_stmt._raw_expression is shared_node
+    assert builder_stmt._raw_expression_is_shared is True
+
+    assert _managed_explain_statement(builder_stmt, builder_stmt.sql) is None
+    assert _managed_explain_options(builder_stmt) == (False, "TYPICAL")
+    assert builder_stmt._raw_expression is shared_node
+    assert builder_stmt._raw_expression_is_shared is True
+
+    bq_driver = BigQueryDriver(
+        connection=cast("Any", SimpleNamespace(project="test-project", query_and_wait=lambda *_args, **_kwargs: None))
+    )
+    bq_select = sql.select("id", dialect="bigquery").from_("users").where_eq("id", 1).to_statement()
+    bq_shared = bq_select._raw_expression
+    assert bq_select._raw_expression_is_shared is True
+    assert bq_driver._can_use_query_and_wait(bq_select, bq_select.sql) is True
+    assert bq_select._raw_expression is bq_shared
+    assert bq_select._raw_expression_is_shared is True
+
+    export_expr = parse_one(
+        "EXPORT DATA OPTIONS(uri='gs://b/*.parquet', format='PARQUET') AS SELECT 1", dialect="bigquery"
+    )
+    bq_export = SQL(export_expr, statement_config=bq_driver.statement_config)
+    bq_export._raw_expression_is_shared = True
+    assert bq_driver._can_use_query_and_wait(bq_export, "SELECT 1") is False
+    assert bq_export._raw_expression is export_expr
+    assert bq_export._raw_expression_is_shared is True
+
+    for cfg in (
+        oracle_default_statement_config,
+        oracle_default_statement_config.replace(enable_parsing=False),
+        oracle_default_statement_config.replace(enable_sqlcommenter=True, sqlcommenter_attributes={"app": "sqlspec"}),
+    ):
+        explain_stmt = (
+            sql
+            .select("1", dialect="oracle")
+            .from_("dual")
+            .explain()
+            .display_cursor()
+            .xplan_format("ALLSTATS LAST")
+            .build()
+            .copy(statement_config=cfg)
+        )
+        explain_shared = explain_stmt._raw_expression
+        explain_stmt._raw_expression_is_shared = True
+        compiled_sql, _ = explain_stmt.compile()
+        assert _managed_explain_statement(explain_stmt, compiled_sql) is not None
+        assert _managed_explain_options(explain_stmt) == (True, "ALLSTATS LAST")
+        assert explain_stmt._raw_expression is explain_shared
+        assert explain_stmt._raw_expression_is_shared is True

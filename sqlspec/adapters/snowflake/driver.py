@@ -37,10 +37,16 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.storage._arrow_payload import write_arrow_table_to_parquet
 from sqlspec.storage._staging_sql import build_create_table_from_arrow_schema
-from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
 from sqlspec.typing import ArrowReturnFormat, StatementParameters
-from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close
+from sqlspec.utils.arrow_helpers import (
+    arrow_reader_with_deferred_close,
+    arrow_table_from_pylist,
+    arrow_table_nested_column_names,
+    build_record_batch_reader,
+    concat_arrow_tables,
+)
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.serializers._json import to_json
@@ -113,8 +119,6 @@ def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any
     except NotSupportedError:
         row_fallback = True
     if row_fallback:
-        pa = import_pyarrow()
-
         raw_names = [descriptor_column_name(column) for column in cursor.description or ()]
         names = normalize_column_names(
             raw_names, enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True))
@@ -132,7 +136,7 @@ def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any
                 else dict(zip(names, row, strict=False))
                 for row in rows
             ]
-            yield pa.Table.from_pylist(dictionaries)
+            yield arrow_table_from_pylist(dictionaries)
 
 
 def build_arrow_reader_from_cursor(
@@ -143,7 +147,7 @@ def build_arrow_reader_from_cursor(
     batch_size: int | None = None,
 ) -> Any:
     """Stream Arrow batches and close the cursor on exhaustion or early close."""
-    pa = import_pyarrow()
+    ensure_pyarrow()
 
     tables = iter(_iter_arrow_tables(cursor, driver_features))
     try:
@@ -164,7 +168,7 @@ def build_arrow_reader_from_cursor(
         finally:
             cursor_close_callback()
 
-    reader = pa.RecordBatchReader.from_batches(first.schema, batches())
+    reader = build_record_batch_reader(first.schema, batches())
     return arrow_reader_with_deferred_close(reader, cursor_close_callback)
 
 
@@ -288,7 +292,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any], cached: "CachedQuery"
     ) -> "SQLResult":
         """Apply statement correlation and Snowflake row semantics on cache hits."""
-        statement = self._cached_statement(
+        statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         try:
@@ -590,12 +594,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
                     )
                     reader_owned = True
                 else:
-                    pa = import_pyarrow()
                     tables = list(_iter_arrow_tables(cursor, self.driver_features))
                     if not tables:
                         table = build_empty_arrow_table_from_description(cursor.description, self.driver_features)
                     else:
-                        table = tables[0] if len(tables) == 1 else pa.concat_tables(tables, promote_options="default")
+                        table = concat_arrow_tables(tables, promote_options="default")
                     result = build_arrow_result_from_table(
                         prepared, table, return_format=return_format, batch_size=batch_size, arrow_schema=arrow_schema
                     )
@@ -623,10 +626,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         partitioner: dict[str, object] | None = None,
         format_hint: "StorageFormat | None" = None,
         telemetry: "StorageTelemetry | None" = None,
+        **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Stream a query to object storage through the Arrow bridge."""
         self._require_capability("arrow_export_enabled")
-        result = self._select_for_storage(statement, *parameters, statement_config=statement_config)
+        result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
         payload = self._write_storage_result(
             result, destination, format_hint=format_hint, pipeline=self._storage_pipeline()
         )
@@ -717,9 +721,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         ):
             self._load_parquet_stage(formatted, arrow_table, overwrite=overwrite)
         elif arrow_table.num_rows or overwrite:
-            pa = import_pyarrow()
-
-            nested = {field.name for field in arrow_table.schema if pa.types.is_nested(field.type)}
+            nested = arrow_table_nested_column_names(arrow_table)
             serializer = self.driver_features.get("json_serializer", to_json)
             columns = ", ".join(quote_identifier(name) for name in arrow_table.column_names)
             names = [f"p{index}" for index in range(arrow_table.num_columns)]
@@ -775,15 +777,13 @@ class SnowflakeDriver(SyncDriverAdapterBase):
 
     def _load_parquet_stage(self, table: str, arrow_table: Any, *, overwrite: bool) -> None:
         """Upload Parquet to a user stage, then replace or append rows and copy them in one DML transaction."""
-        pq = import_pyarrow_parquet()
-
         stage = f"@~/sqlspec_stage/{uuid4().hex}/"
         handler = self.handle_database_exceptions()
         with handler, self.with_cursor(self.connection) as cursor:
             try:
                 with TemporaryDirectory(prefix="sqlspec_sf_") as directory:
                     path = Path(directory) / "part_0.parquet"
-                    pq.write_table(arrow_table, path)
+                    write_arrow_table_to_parquet(arrow_table, path)
                     uri = path.as_uri().replace("'", "''")
                     cursor.execute(f"PUT '{uri}' {stage} AUTO_COMPRESS=FALSE OVERWRITE=TRUE")
 

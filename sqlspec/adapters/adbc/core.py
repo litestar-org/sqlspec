@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sqlspec.core.cache import CachedQuery
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.statement import SQL
     from sqlspec.utils.dispatch import TypeDispatcher
 
@@ -89,6 +90,8 @@ __all__ = (
     "driver_profile",
     "enforce_strict_type_coercion",
     "execute_cache_hit",
+    "execute_many_cache_hit",
+    "execute_raw_select_hit",
     "get_statement_config",
     "handle_postgres_rollback",
     "is_postgres_dialect",
@@ -1475,6 +1478,176 @@ def execute_cache_hit(
         raise
 
 
+_ADBC_MULTI_ROW_BIND_UNSUPPORTED: Final[str] = "Binding multiple rows at once is not supported"
+
+
+def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[str | None, dict[str, Any], dict[int, tuple[Any, list[str]]]]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on an ADBC connection and return raw rows.
+
+    Declines when the statement does not return rows, when DuckDB statement profiling
+    is enabled, when strict type coercion or Postgres cast preparation applies to
+    bound parameters, or when the cursor lacks the DB-API execution surface.
+
+    Args:
+        connection: ADBC connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: The session's dialect name, driver features, and column-name cache.
+
+    Returns:
+        Tuple of ``(data, column_names, row_format)``, or ``None`` when declined.
+
+    Raises:
+        SQLSpecError: Mapped from any ADBC error the statement raises.
+        DataError: If Arrow cannot convert a parameter or result value.
+    """
+    _ = (sql, statement_config)
+    if not cached.operation_profile.returns_rows:
+        return None
+    dialect_name = state[0]
+    driver_features = state[1]
+    if dialect_name == "duckdb" and driver_features.get("enable_statement_profiling", False):
+        return None
+    if params and driver_features.get("enable_strict_type_coercion", False):
+        return None
+    if (
+        params
+        and dialect_name
+        and is_postgres_dialect(dialect_name)
+        and driver_features.get("enable_cast_detection", True)
+        and cached.parameter_casts
+    ):
+        return None
+    try:
+        cursor = (
+            _open_snowflake_cache_hit_cursor(connection, driver_features)
+            if dialect_name == "snowflake"
+            else connection.cursor()
+        )
+        try:
+            execute = getattr(cursor, "execute", None)
+            fetchall = getattr(cursor, "fetchall", None)
+            if execute is None or fetchall is None:
+                return None
+            if params:
+                execute(cached.compiled_sql, params)
+            else:
+                execute(cached.compiled_sql)
+            fetched_data = fetchall()
+            description = cursor.description
+            data, column_names = collect_rows(
+                fetched_data,
+                description,
+                column_names=resolve_column_names(description, state[2], driver_features),
+                driver_features=driver_features,
+            )
+            return data, column_names, resolve_row_format(data)
+        finally:
+            _close_cache_hit_cursor(cursor)
+    except AdbcNativeError as exc:
+        if dialect_name == "teradata":
+            mapped_error = create_teradata_mapped_exception(exc)
+            mapped_error.__cause__ = exc
+            raise mapped_error from exc
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    except Exception as exc:
+        if _is_arrow_conversion_error(exc):
+            msg = f"ADBC could not convert a parameter or result value: {exc}"
+            mapped_error = DataError(msg)
+            mapped_error.__cause__ = exc
+            raise mapped_error from exc
+        raise
+
+
+def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[str | None, dict[str, Any], dict[int, tuple[Any, list[str]]]]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via ADBC ``cursor.executemany``.
+
+    Declines for row-returning batches, empty parameter sets, PostgreSQL dialects,
+    strict type coercion mode, cursors lacking ``executemany``, or drivers that reject
+    multi-row binding.
+
+    Args:
+        connection: ADBC connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: The session's dialect name, driver features, and column-name cache.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any ADBC error the statement raises.
+        DataError: If Arrow cannot convert a parameter value.
+    """
+    _ = (sql, statement_config)
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    dialect_name = state[0]
+    driver_features = state[1]
+    if (dialect_name and is_postgres_dialect(dialect_name)) or driver_features.get(
+        "enable_strict_type_coercion", False
+    ):
+        return None
+    param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
+    if not param_list:
+        return None
+    try:
+        cursor = (
+            _open_snowflake_cache_hit_cursor(connection, driver_features)
+            if dialect_name == "snowflake"
+            else connection.cursor()
+        )
+        try:
+            executemany = getattr(cursor, "executemany", None)
+            if executemany is None:
+                return None
+            try:
+                executemany(cached.compiled_sql, param_list)
+            except Exception as exc:
+                if _ADBC_MULTI_ROW_BIND_UNSUPPORTED in str(exc):
+                    return None
+                raise
+            affected_rows = resolve_many_rowcount(cursor, param_list, fallback_count=len(param_list))
+            return DMLResult(cached.operation_type, affected_rows)
+        finally:
+            _close_cache_hit_cursor(cursor)
+    except AdbcNativeError as exc:
+        if dialect_name == "teradata":
+            mapped_error = create_teradata_mapped_exception(exc)
+            mapped_error.__cause__ = exc
+            raise mapped_error from exc
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    except Exception as exc:
+        if _is_arrow_conversion_error(exc):
+            msg = f"ADBC could not convert a parameter or result value: {exc}"
+            mapped_error = DataError(msg)
+            mapped_error.__cause__ = exc
+            raise mapped_error from exc
+        raise
+
+
 def _open_snowflake_cache_hit_cursor(connection: Any, driver_features: "dict[str, Any]") -> Any:
     """Open a Snowflake cursor tagged with the configured query tag and active correlation id."""
     raw_tag = driver_features.get("query_tag")
@@ -1865,9 +2038,6 @@ class _RewriteCacheState:
 
 
 _REWRITE_CACHE_STATE: Final[_RewriteCacheState] = _RewriteCacheState(256)
-_REWRITE_UUID_CACHE: Final[
-    dict[tuple[str, tuple[int, ...], tuple[int, ...], str], tuple[str, tuple[int, ...], tuple[int, ...]]]
-] = _REWRITE_CACHE_STATE.cache
 
 
 def _rewrite_postgres_uuid_placeholders(

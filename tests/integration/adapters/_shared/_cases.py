@@ -10,6 +10,7 @@ from _pytest.mark.structures import Mark, MarkDecorator, ParameterSet
 
 from sqlspec.config import DatabaseConfigProtocol
 from tests.integration.adapters._shared._schema import (
+    DATABRICKS_CONTRACT_TABLE,
     DB2_CONTRACT_TABLE,
     DEFAULT_CONTRACT_TABLE,
     DUCKDB_CONTRACT_TABLE,
@@ -17,6 +18,9 @@ from tests.integration.adapters._shared._schema import (
     MYSQL_CONTRACT_TABLE,
     ORACLE_CONTRACT_TABLE,
     POSTGRES_CONTRACT_TABLE,
+    SQLANYWHERE_CONTRACT_TABLE,
+    SYBASE_CONTRACT_TABLE,
+    TERADATA_CONTRACT_TABLE,
     ContractTable,
 )
 
@@ -74,6 +78,7 @@ class DriverCase:
     supports_json_native: bool = False
     supports_merge: bool = False
     supports_merge_bulk: bool = False
+    supports_table_fixtures_merge: bool = False
     supports_copy: bool = False
     supports_pooling: bool = False
     supports_connection_hook: bool = False
@@ -119,20 +124,24 @@ class DriverCaseContext:
     make_config: "Callable[..., DatabaseConfigProtocol[Any, Any, Any]] | None" = None
 
 
-SQLITE_XDIST_MARK = pytest.mark.xdist_group("sqlite")
-DUCKDB_XDIST_MARK = pytest.mark.xdist_group("duckdb")
-MYSQL_XDIST_MARK = pytest.mark.xdist_group("mysql")
-MSSQL_XDIST_MARK = pytest.mark.xdist_group("mssql")
-POSTGRES_XDIST_MARK = pytest.mark.xdist_group("postgres")
-COCKROACH_XDIST_MARK = pytest.mark.xdist_group("cockroachdb")
 ADBC_MARK = pytest.mark.adbc
 ARROW_ODBC_MARK = pytest.mark.arrow_odbc
 MSSQL_MARK = pytest.mark.mssql
-ORACLE_XDIST_MARK = pytest.mark.xdist_group("oracle")
 BIGQUERY_MARK = pytest.mark.bigquery
 BIGQUERY_XDIST_MARK = pytest.mark.xdist_group("bigquery")
 DB2_MARK = pytest.mark.db2
 DB2_XDIST_MARK = pytest.mark.xdist_group("db2")
+PYDRDA_MARK = pytest.mark.pydrda
+PYDRDA_XDIST_MARK = pytest.mark.xdist_group("db2")
+GIZMOSQL_XDIST_MARK = pytest.mark.xdist_group("gizmosql")
+DATABRICKS_MARK = pytest.mark.databricks
+DATABRICKS_XDIST_MARK = pytest.mark.xdist_group("databricks")
+TERADATA_MARK = pytest.mark.teradata
+TERADATA_XDIST_MARK = pytest.mark.xdist_group("teradata")
+SQLANYWHERE_MARK = pytest.mark.sqlanywhere
+SQLANYWHERE_XDIST_MARK = pytest.mark.xdist_group("sqlanywhere")
+SYBASE_MARK = pytest.mark.sybase
+SYBASE_XDIST_MARK = pytest.mark.xdist_group("sybase")
 SPANNER_MARK = pytest.mark.spanner
 SPANNER_XDIST_MARK = pytest.mark.xdist_group("spanner")
 
@@ -155,12 +164,43 @@ def _db2_case(mode: Literal["sync", "async"], marks: tuple[Mark | MarkDecorator,
         supports_schema_qualified_data_dictionary=True,
         supports_for_update=True,
         supports_merge=True,
+        supports_table_fixtures_merge=mode == "sync",
         supports_native_row_streaming=True,
         supports_pooling=True,
         supports_connection_instance=True,
         supports_connection_hook=True,
         supports_lowercase_columns=True,
         config_factory_fixture=f"lifecycle_config_db2_{mode}",
+        invalid_sql_error_policy="database",
+    )
+
+
+def _pydrda_case(mode: Literal["sync", "async"], marks: tuple[Mark | MarkDecorator, ...]) -> DriverCase:
+    return DriverCase(
+        id=f"pydrda-{mode}",
+        fixture_name=f"contract_pydrda_{mode}_driver",
+        adapter="pydrda",
+        dialect="db2",
+        mode=mode,
+        marks=marks,
+        table=DB2_CONTRACT_TABLE,
+        supports_arrow=True,
+        supports_execute_many=True,
+        supports_savepoints=True,
+        supports_migrations=True,
+        supports_data_dictionary=True,
+        supports_data_dictionary_core=True,
+        supports_data_dictionary_constraints=True,
+        supports_schema_qualified_data_dictionary=True,
+        supports_for_update=True,
+        supports_native_row_streaming=True,
+        supports_pooling=True,
+        supports_connection_instance=True,
+        supports_connection_hook=True,
+        supports_lowercase_columns=True,
+        config_factory_fixture=f"lifecycle_config_pydrda_{mode}",
+        execute_rowcount_policy="unavailable",
+        execute_many_rowcount_policy="unavailable",
         invalid_sql_error_policy="database",
     )
 
@@ -172,7 +212,6 @@ SYNC_DRIVER_CASES = (
         adapter="sqlite",
         dialect="sqlite",
         mode="sync",
-        marks=(SQLITE_XDIST_MARK,),
         supports_arrow=True,
         supports_native_row_streaming=True,
         supports_explain=True,
@@ -182,6 +221,7 @@ SYNC_DRIVER_CASES = (
         supports_data_dictionary=True,
         supports_data_dictionary_topology=True,
         supports_storage_bridge=True,
+        supports_load_from_records=True,
         supports_pooling=True,
         supports_connection_hook=True,
         config_factory_fixture="lifecycle_config_sqlite",
@@ -201,7 +241,6 @@ SYNC_DRIVER_CASES = (
         adapter="duckdb",
         dialect="duckdb",
         mode="sync",
-        marks=(DUCKDB_XDIST_MARK,),
         table=DUCKDB_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -232,7 +271,6 @@ SYNC_DRIVER_CASES = (
         adapter="mysqlconnector",
         dialect="mysql",
         mode="sync",
-        marks=(MYSQL_XDIST_MARK,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -267,7 +305,6 @@ SYNC_DRIVER_CASES = (
         adapter="pymysql",
         dialect="mysql",
         mode="sync",
-        marks=(MYSQL_XDIST_MARK,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -297,7 +334,6 @@ SYNC_DRIVER_CASES = (
         adapter="psycopg",
         dialect="postgres",
         mode="sync",
-        marks=(POSTGRES_XDIST_MARK,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -343,7 +379,6 @@ SYNC_DRIVER_CASES = (
         adapter="cockroach_psycopg",
         dialect="postgres",
         mode="sync",
-        marks=(COCKROACH_XDIST_MARK,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_savepoints=True,
@@ -384,7 +419,7 @@ SYNC_DRIVER_CASES = (
         supports_exception_translation=False,
         execute_rowcount_policy="unavailable",
         stream_chunk_policy="advisory",
-        extra_assertions=("param_codecs:adbc_sqlite",),
+        extra_assertions=("param_codecs:adbc_sqlite", "driver_features:adbc_sqlite_begin"),
     ),
     DriverCase(
         id="adbc-duckdb-sync",
@@ -420,10 +455,11 @@ SYNC_DRIVER_CASES = (
         adapter="adbc",
         dialect="postgres",
         mode="sync",
-        marks=(ADBC_MARK, POSTGRES_XDIST_MARK),
+        marks=(ADBC_MARK,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_savepoints=True,
+        supports_table_fixtures_merge=True,
         supports_storage_bridge=True,
         supports_native_bulk_ingest=True,
         supports_load_from_records=True,
@@ -445,7 +481,6 @@ SYNC_DRIVER_CASES = (
         adapter="oracledb",
         dialect="oracle",
         mode="sync",
-        marks=(ORACLE_XDIST_MARK,),
         table=ORACLE_CONTRACT_TABLE,
         supports_arrow=True,
         supports_execute_many=True,
@@ -458,6 +493,7 @@ SYNC_DRIVER_CASES = (
         supports_connection_instance=True,
         supports_savepoints=True,
         supports_merge=True,
+        supports_table_fixtures_merge=True,
         supports_vector=True,
         supports_lob=True,
         supports_data_dictionary=True,
@@ -487,7 +523,7 @@ SYNC_DRIVER_CASES = (
         adapter="arrow_odbc",
         dialect="mssql",
         mode="sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK, ARROW_ODBC_MARK),
+        marks=(MSSQL_MARK, ARROW_ODBC_MARK),
         table=MSSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_arrow_streaming=True,
@@ -507,9 +543,10 @@ SYNC_DRIVER_CASES = (
         adapter="mssql_python",
         dialect="tsql",
         mode="sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
+        marks=(MSSQL_MARK,),
         table=MSSQL_CONTRACT_TABLE,
         supports_savepoints=True,
+        supports_table_fixtures_merge=True,
         supports_storage_bridge=True,
         supports_data_dictionary=True,
         supports_data_dictionary_core=True,
@@ -530,7 +567,7 @@ SYNC_DRIVER_CASES = (
         adapter="pymssql",
         dialect="tsql",
         mode="sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
+        marks=(MSSQL_MARK,),
         table=MSSQL_CONTRACT_TABLE,
         supports_execute_many=True,
         supports_savepoints=True,
@@ -549,6 +586,31 @@ SYNC_DRIVER_CASES = (
         invalid_sql_error_policy="database",
     ),
     _db2_case("sync", (DB2_MARK, DB2_XDIST_MARK)),
+    _pydrda_case("sync", (PYDRDA_MARK, PYDRDA_XDIST_MARK)),
+    DriverCase(
+        id="adbc-gizmosql-duckdb-sync",
+        fixture_name="contract_adbc_gizmosql_duckdb_driver",
+        adapter="adbc",
+        dialect="duckdb",
+        mode="sync",
+        marks=(ADBC_MARK, GIZMOSQL_XDIST_MARK),
+        integration_status="local-only",
+        table=DUCKDB_CONTRACT_TABLE,
+        supports_arrow=True,
+        supports_arrow_streaming=True,
+        supports_native_arrow=True,
+        supports_native_metadata=True,
+        supports_data_dictionary=True,
+        supports_explain=True,
+        supports_storage_bridge=True,
+        supports_native_bulk_ingest=True,
+        supports_load_from_records=True,
+        supports_native_row_streaming=True,
+        supports_exception_translation=False,
+        execute_rowcount_policy="unavailable",
+        stream_chunk_policy="advisory",
+        deviations=("gizmosql-duckdb-duplicate-key-unreported",),
+    ),
     DriverCase(
         id="bigquery-sync",
         fixture_name="contract_bigquery_driver",
@@ -579,7 +641,7 @@ SYNC_DRIVER_CASES = (
     ),
     DriverCase(
         id="snowflake-sync",
-        fixture_name="snowflake_session",
+        fixture_name="contract_snowflake_driver",
         config_factory_fixture="lifecycle_config_snowflake",
         adapter="snowflake",
         dialect="snowflake",
@@ -598,16 +660,133 @@ SYNC_DRIVER_CASES = (
         supports_arrow=True,
         supports_arrow_streaming=True,
         supports_native_arrow=True,
+        supports_native_row_streaming=True,
         supports_json=True,
         supports_json_native=True,
         supports_merge=True,
         supports_copy=True,
         supports_pooling=True,
+        supports_connection_instance=True,
+        supports_connection_hook=True,
+        supports_lowercase_columns=True,
         supports_multi_schema_migrations=True,
         supports_data_dictionary=True,
         supports_savepoints=False,
         supports_for_update=False,
         invalid_sql_error_policy="database",
+        deviations=("snowflake-embucket-no-savepoints-or-for-update",),
+    ),
+    DriverCase(
+        id="databricks-sync",
+        fixture_name="contract_databricks_driver",
+        config_factory_fixture="lifecycle_config_databricks",
+        adapter="databricks",
+        dialect="databricks",
+        mode="sync",
+        marks=(
+            DATABRICKS_MARK,
+            DATABRICKS_XDIST_MARK,
+            pytest.mark.skipif(
+                find_spec("databricks") is None or find_spec("databricks.sql") is None,
+                reason="databricks-sql-connector is not installed",
+            ),
+        ),
+        integration_status="local-only",
+        table=DATABRICKS_CONTRACT_TABLE,
+        supports_arrow=True,
+        supports_arrow_streaming=True,
+        supports_native_arrow=True,
+        supports_native_row_streaming=True,
+        supports_transactions=False,
+        supports_savepoints=False,
+        supports_exception_translation=False,
+        supports_pooling=True,
+        supports_connection_instance=True,
+        supports_connection_hook=True,
+        supports_lowercase_columns=True,
+        supports_data_dictionary=True,
+        execute_rowcount_policy="unavailable",
+        invalid_sql_error_policy="database",
+        deviations=("databricks-sql-warehouse-autocommit-only",),
+    ),
+    DriverCase(
+        id="teradata-sync",
+        fixture_name="contract_teradata_driver",
+        config_factory_fixture="lifecycle_config_teradata",
+        adapter="teradata",
+        dialect="teradata",
+        mode="sync",
+        marks=(
+            TERADATA_MARK,
+            TERADATA_XDIST_MARK,
+            pytest.mark.skipif(find_spec("teradatasql") is None, reason="teradatasql is not installed"),
+        ),
+        integration_status="local-only",
+        table=TERADATA_CONTRACT_TABLE,
+        supports_arrow=True,
+        supports_native_row_streaming=True,
+        supports_transactions=True,
+        supports_savepoints=False,
+        supports_migrations=True,
+        supports_pooling=True,
+        supports_connection_instance=True,
+        supports_connection_hook=True,
+        supports_lowercase_columns=True,
+        supports_data_dictionary=True,
+        invalid_sql_error_policy="database",
+        deviations=("teradata-multiset-no-savepoints",),
+    ),
+    DriverCase(
+        id="sqlanywhere-sync",
+        fixture_name="contract_sqlanywhere_driver",
+        config_factory_fixture="lifecycle_config_sqlanywhere",
+        adapter="sqlanywhere",
+        dialect="sqlanywhere",
+        mode="sync",
+        marks=(
+            SQLANYWHERE_MARK,
+            SQLANYWHERE_XDIST_MARK,
+            pytest.mark.skipif(find_spec("sqlanydb") is None, reason="sqlanydb is not installed"),
+        ),
+        integration_status="local-only",
+        table=SQLANYWHERE_CONTRACT_TABLE,
+        supports_arrow=True,
+        supports_native_row_streaming=True,
+        supports_transactions=True,
+        supports_savepoints=True,
+        supports_migrations=True,
+        supports_pooling=True,
+        supports_connection_instance=True,
+        supports_connection_hook=True,
+        supports_data_dictionary=True,
+        invalid_sql_error_policy="database",
+        deviations=("sqlanywhere-local-container-only",),
+    ),
+    DriverCase(
+        id="sybase-sync",
+        fixture_name="contract_sybase_driver",
+        config_factory_fixture="lifecycle_config_sybase",
+        adapter="sybase",
+        dialect="sybase",
+        mode="sync",
+        marks=(
+            SYBASE_MARK,
+            SYBASE_XDIST_MARK,
+            pytest.mark.skipif(find_spec("pymssql") is None, reason="pymssql is not installed"),
+        ),
+        integration_status="local-only",
+        table=SYBASE_CONTRACT_TABLE,
+        supports_arrow=True,
+        supports_native_row_streaming=True,
+        supports_transactions=True,
+        supports_savepoints=True,
+        supports_pooling=True,
+        supports_connection_instance=True,
+        supports_connection_hook=True,
+        supports_lowercase_columns=True,
+        supports_data_dictionary=True,
+        invalid_sql_error_policy="database",
+        deviations=("sybase-ase-explicit-nullable-columns",),
     ),
 )
 
@@ -618,7 +797,7 @@ ASYNC_DRIVER_CASES = (
         adapter="aiosqlite",
         dialect="sqlite",
         mode="async",
-        marks=(SQLITE_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         supports_arrow=True,
         supports_native_row_streaming=True,
         supports_explain=True,
@@ -628,6 +807,7 @@ ASYNC_DRIVER_CASES = (
         supports_data_dictionary=True,
         supports_data_dictionary_topology=True,
         supports_storage_bridge=True,
+        supports_load_from_records=True,
         supports_pooling=True,
         supports_connection_hook=True,
         config_factory_fixture="lifecycle_config_aiosqlite",
@@ -636,6 +816,7 @@ ASYNC_DRIVER_CASES = (
         extra_assertions=(
             "driver_basics:noop",
             "arrow_specifics:sqlite",
+            "driver_features:aiosqlite_attach",
             "streaming_native:aiosqlite",
             "stream_cursor_cleanup:start_failure",
         ),
@@ -646,7 +827,7 @@ ASYNC_DRIVER_CASES = (
         adapter="aiomysql",
         dialect="mysql",
         mode="async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -684,7 +865,7 @@ ASYNC_DRIVER_CASES = (
         adapter="asyncmy",
         dialect="mysql",
         mode="async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -722,7 +903,7 @@ ASYNC_DRIVER_CASES = (
         adapter="mysqlconnector",
         dialect="mysql",
         mode="async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -755,7 +936,7 @@ ASYNC_DRIVER_CASES = (
         adapter="asyncpg",
         dialect="postgres",
         mode="async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_native_row_streaming=True,
@@ -798,7 +979,7 @@ ASYNC_DRIVER_CASES = (
         adapter="psqlpy",
         dialect="postgres",
         mode="async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -837,7 +1018,7 @@ ASYNC_DRIVER_CASES = (
         adapter="psycopg",
         dialect="postgres",
         mode="async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -882,7 +1063,7 @@ ASYNC_DRIVER_CASES = (
         adapter="cockroach_asyncpg",
         dialect="postgres",
         mode="async",
-        marks=(COCKROACH_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_native_row_streaming=True,
@@ -908,7 +1089,7 @@ ASYNC_DRIVER_CASES = (
         adapter="cockroach_psycopg",
         dialect="postgres",
         mode="async",
-        marks=(COCKROACH_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -939,7 +1120,7 @@ ASYNC_DRIVER_CASES = (
         adapter="oracledb",
         dialect="oracle",
         mode="async",
-        marks=(ORACLE_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
         table=ORACLE_CONTRACT_TABLE,
         supports_arrow=True,
         supports_execute_many=True,
@@ -980,7 +1161,8 @@ ASYNC_DRIVER_CASES = (
             "stream_cursor_cleanup:start_failure",
         ),
     ),
-    _db2_case("async", (DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)),
+    _db2_case("async", (DB2_MARK, DB2_XDIST_MARK)),
+    _pydrda_case("async", (PYDRDA_MARK, PYDRDA_XDIST_MARK)),
 )
 
 DEFERRED_DRIVER_CASES = (
@@ -1042,6 +1224,21 @@ def sync_driver_params_without(*capability_names: str) -> "tuple[ParameterSet, .
 def async_driver_params_without(*capability_names: str) -> "tuple[ParameterSet, ...]":
     """Return async driver params that opt out of all named capabilities."""
     return _driver_params_without(ASYNC_DRIVER_CASES, *capability_names)
+
+
+def _driver_params_with_extra_scope(cases: tuple[DriverCase, ...], scope: str) -> "tuple[ParameterSet, ...]":
+    prefix = f"{scope}:"
+    return _driver_params(tuple(case for case in cases if any(key.startswith(prefix) for key in case.extra_assertions)))
+
+
+def sync_driver_params_with_extra_scope(scope: str) -> "tuple[ParameterSet, ...]":
+    """Return sync driver params declaring at least one extra assertion under ``scope``."""
+    return _driver_params_with_extra_scope(SYNC_DRIVER_CASES, scope)
+
+
+def async_driver_params_with_extra_scope(scope: str) -> "tuple[ParameterSet, ...]":
+    """Return async driver params declaring at least one extra assertion under ``scope``."""
+    return _driver_params_with_extra_scope(ASYNC_DRIVER_CASES, scope)
 
 
 SYNC_DRIVER_PARAMS = _driver_params(SYNC_DRIVER_CASES)

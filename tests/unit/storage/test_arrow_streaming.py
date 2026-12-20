@@ -267,9 +267,6 @@ def test_obstore_first_batch_does_not_read_later_row_group_data(
     batches = store.stream_arrow_sync("*.parquet", batch_size=2)
     assert next(batches)[0].to_pylist() == ["row-0-" + ("x" * 65_536), "row-1-" + ("x" * 65_536)]
 
-    # Parquet discovery requires a suffix read for footer metadata. Exclude only
-    # that request, then prove the first batch fetched row-group 0 data without
-    # fetching a byte range belonging to either later row group.
     data_reads = [(start, end) for start, end in reader.read_ranges if end != len(payload)]
     first_start, first_end = row_group_ranges[0]
     assert any(read_start < first_end and first_start < read_end for read_start, read_end in data_reads)
@@ -463,3 +460,164 @@ def test_iter_streamed_arrow_batches_reports_cast_error_for_ipc_payload(ipc_form
                 [payload], file_format="arrow-ipc", batch_size=10, arrow_schema=pa.schema([("a", pa.int32())])
             )
         )
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_iter_parquet_row_groups_casts_batches_to_explicit_schema(tmp_path: Path) -> None:
+    """iter_parquet_row_groups casts batches when an explicit arrow_schema is supplied."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    parquet_path = tmp_path / "cast.parquet"
+    pq.write_table(pa.table({"value": [1, 2, 3]}), parquet_path, row_group_size=2)
+    target_schema = pa.schema([("value", pa.float64())])
+
+    batches = list(iter_parquet_row_groups(pq.ParquetFile(parquet_path), batch_size=2, arrow_schema=target_schema))
+
+    assert [batch.schema for batch in batches] == [target_schema, target_schema]
+    assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("batch_size", [0, -5])
+def test_iter_streamed_arrow_batches_rejects_nonpositive_batch_size(batch_size: int) -> None:
+    """iter_streamed_arrow_batches validates batch_size before parsing."""
+    with pytest.raises(ValueError, match="batch_size must be greater than zero"):
+        list(iter_streamed_arrow_batches([b'{"a": 1}\n'], file_format="jsonl", batch_size=batch_size))
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_iter_streamed_arrow_batches_rejects_unsupported_format() -> None:
+    """iter_streamed_arrow_batches raises ValueError for unsupported formats."""
+    with pytest.raises(ValueError, match="Unsupported streaming Arrow format: 'xml'"):
+        list(iter_streamed_arrow_batches([b"<row/>"], file_format="xml", batch_size=10))
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+@pytest.mark.parametrize("file_format", ["jsonl", "ndjson", "csv", "arrow-ipc"])
+def test_iter_streamed_arrow_batches_empty_input_yields_nothing(file_format: str) -> None:
+    """Empty byte chunk streams produce zero RecordBatches across formats."""
+    assert list(iter_streamed_arrow_batches([], file_format=file_format, batch_size=4)) == []
+    assert list(iter_streamed_arrow_batches([b""], file_format=file_format, batch_size=4)) == []
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+@pytest.mark.parametrize("file_format", ["jsonl", "ndjson"])
+def test_iter_streamed_arrow_batches_jsonl_flushes_across_chunk_boundaries(
+    monkeypatch: pytest.MonkeyPatch, file_format: str
+) -> None:
+    """JSONL streaming handles empty chunks, long lines without newlines, whitespace blocks, and schema casting."""
+    import pyarrow as pa
+
+    from sqlspec.storage import _arrow_stream
+
+    monkeypatch.setattr(_arrow_stream, "_JSONL_CHUNK_TARGET_BYTES", 20)
+    fields: list[tuple[str, pa.DataType]] = [("id", pa.int64()), ("score", pa.float32())]
+    schema = pa.schema(fields)
+    chunks = [
+        b"",
+        b"                       \n",
+        b'{"id": 1, "score": 1.5}',
+        b'\n{"id": 2, "score": 2.5}\n',
+        b'{"id": 3, "score": 3.5}\n{"id": 4, "score": 4.5}',
+    ]
+
+    batches = list(iter_streamed_arrow_batches(chunks, file_format=file_format, batch_size=1, arrow_schema=schema))
+
+    assert [batch.num_rows for batch in batches] == [1, 1, 1, 1]
+    assert all(batch.schema == schema for batch in batches)
+    assert [batch.column("id").to_pylist()[0] for batch in batches] == [1, 2, 3, 4]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_iter_streamed_arrow_batches_jsonl_without_schema_and_trailing_whitespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JSONL streaming works without explicit schema and skips whitespace-only trailing data."""
+    from sqlspec.storage import _arrow_stream
+
+    monkeypatch.setattr(_arrow_stream, "_JSONL_CHUNK_TARGET_BYTES", 16)
+    chunks = [b'{"x": 10}\n{"x": 20}\n', b"   \n  "]
+
+    batches = list(iter_streamed_arrow_batches(chunks, file_format="jsonl", batch_size=2))
+
+    assert [v for batch in batches for v in batch.column("x").to_pylist()] == [10, 20]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_iter_streamed_arrow_batches_csv_with_and_without_schema() -> None:
+    """CSV streaming yields bounded RecordBatches with optional explicit schema."""
+    import pyarrow as pa
+
+    csv_payload = [b"id,score\n1,1.5\n", b"2,2.5\n3,3.5\n"]
+
+    untyped = list(iter_streamed_arrow_batches(csv_payload, file_format="csv", batch_size=2))
+    assert [batch.num_rows for batch in untyped] == [2, 1]
+    assert [v for batch in untyped for v in batch.column("id").to_pylist()] == [1, 2, 3]
+
+    fields: list[tuple[str, pa.DataType]] = [("id", pa.int32()), ("score", pa.float32())]
+    schema = pa.schema(fields)
+    typed = list(iter_streamed_arrow_batches(csv_payload, file_format="csv", batch_size=2, arrow_schema=schema))
+    assert all(batch.schema == schema for batch in typed)
+    assert [v for batch in typed for v in batch.column("id").to_pylist()] == [1, 2, 3]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+@pytest.mark.parametrize("ipc_kind", ["file", "stream"])
+@pytest.mark.parametrize("use_schema", [False, True])
+def test_iter_streamed_arrow_batches_ipc_file_and_stream(ipc_kind: str, use_schema: bool) -> None:
+    """Arrow IPC streaming supports both file and stream encodings with optional schema casting."""
+    import pyarrow as pa
+
+    table = pa.table({"id": [1, 2, 3, 4]})
+    sink = pa.BufferOutputStream()
+    writer_factory = pa.ipc.new_file if ipc_kind == "file" else pa.ipc.new_stream
+    with writer_factory(sink, table.schema) as writer:
+        writer.write_table(table)
+    payload = sink.getvalue().to_pybytes()
+    target_schema = pa.schema([("id", pa.float64())]) if use_schema else None
+
+    batches = list(
+        iter_streamed_arrow_batches(
+            [payload[:16], payload[16:]], file_format="ipc", batch_size=2, arrow_schema=target_schema
+        )
+    )
+
+    assert [batch.num_rows for batch in batches] == [2, 2]
+    if target_schema is not None:
+        assert all(batch.schema == target_schema for batch in batches)
+        assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1.0, 2.0, 3.0, 4.0]
+    else:
+        assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1, 2, 3, 4]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_iter_streamed_arrow_batches_ipc_stream_yields_before_draining_all_chunks() -> None:
+    """Arrow IPC stream format yields initial batches without buffering the entire chunk iterator upfront."""
+    import pyarrow as pa
+
+    schema = pa.schema([("id", pa.int64())])
+    batch_one = pa.record_batch([pa.array([1, 2, 3])], schema=schema)
+    batch_two = pa.record_batch([pa.array([4, 5, 6])], schema=schema)
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        writer.write_batch(batch_one)
+        first_offset = sink.tell()
+        writer.write_batch(batch_two)
+    payload = sink.getvalue().to_pybytes()
+
+    yielded_tail = False
+
+    def _chunks() -> Iterator[bytes]:
+        nonlocal yielded_tail
+        yield payload[:first_offset]
+        yielded_tail = True
+        yield payload[first_offset:]
+
+    batches = iter_streamed_arrow_batches(_chunks(), file_format="arrow-ipc", batch_size=2)
+    first = next(batches)
+    assert first.column(0).to_pylist() == [1, 2]
+    assert yielded_tail is False
+
+    rest = list(batches)
+    assert yielded_tail is True
+    assert [v for b in rest for v in b.column(0).to_pylist()] == [3, 4, 5, 6]

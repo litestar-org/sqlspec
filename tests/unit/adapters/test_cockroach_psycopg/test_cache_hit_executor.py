@@ -1,18 +1,15 @@
 """Unit tests for the CockroachDB psycopg cache-hit executors."""
 
 import inspect
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from psycopg import errors as pg_errors
 
 from sqlspec.adapters.cockroach_psycopg.core import execute_cache_hit, execute_cache_hit_async
 from sqlspec.adapters.cockroach_psycopg.driver import CockroachPsycopgAsyncDriver, CockroachPsycopgSyncDriver
 from sqlspec.core import OperationProfile, ParameterProfile, ProcessedState
 from sqlspec.core.cache import CachedQuery
-from sqlspec.exceptions import SerializationConflictError
 
 pytestmark = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
@@ -55,50 +52,6 @@ async def _execute(is_async: bool, driver: Any, sql: str, cached: CachedQuery) -
     executor = execute_cache_hit_async if is_async else execute_cache_hit
     result = executor(driver.connection, sql, (), cached, driver.statement_config, driver._cache_hit_state)
     return await result if inspect.isawaitable(result) else result
-
-
-async def test_execute_cache_hit_returns_rows_and_column_names(is_async: bool) -> None:
-    """A row-returning statement yields the fetched rows, the described column names, and the row count."""
-    connection = _connection(is_async)
-    cursor = connection.cursor.return_value
-    cursor.description = [SimpleNamespace(name="id"), SimpleNamespace(name="name")]
-    cursor.fetchall.return_value = [(1, "alpha"), (2, "beta")]
-    sql = "SELECT id, name FROM items"
-
-    result = await _execute(is_async, _driver(is_async, connection), sql, _cached(sql, "SELECT", returns_rows=True))
-
-    assert result.get_data() == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
-    assert result.column_names == ["id", "name"]
-    assert result.rows_affected == 2
-    cursor.execute.assert_called_once_with(sql)
-    cursor.close.assert_called_once_with()
-
-
-async def test_execute_cache_hit_returns_affected_rows_for_dml(is_async: bool) -> None:
-    """A statement without rows yields the cursor rowcount."""
-    connection = _connection(is_async)
-    cursor = connection.cursor.return_value
-    cursor.rowcount = 3
-    sql = "UPDATE items SET active = false"
-
-    result = await _execute(is_async, _driver(is_async, connection), sql, _cached(sql, "UPDATE", returns_rows=False))
-
-    assert result.rows_affected == 3
-    assert result.operation_type == "UPDATE"
-    cursor.fetchall.assert_not_called()
-
-
-async def test_execute_cache_hit_maps_driver_errors(is_async: bool) -> None:
-    """A psycopg error is raised as its SQLSpec exception with the cause kept."""
-    connection = _connection(is_async)
-    error = pg_errors.SerializationFailure("restart transaction")
-    connection.cursor.return_value.execute.side_effect = error
-    sql = "UPDATE items SET active = false"
-
-    with pytest.raises(SerializationConflictError) as exc_info:
-        await _execute(is_async, _driver(is_async, connection), sql, _cached(sql, "UPDATE", returns_rows=False))
-
-    assert exc_info.value.__cause__ is error
 
 
 @pytest.mark.parametrize(

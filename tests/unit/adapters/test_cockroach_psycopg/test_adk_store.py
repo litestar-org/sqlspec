@@ -50,7 +50,6 @@ def test_cockroach_psycopg_adk_config_types_adapter_local_optimizations() -> Non
         assert get_args(annotation) == (expected_type,)
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_async_adk_tables_use_plain_schema_by_default() -> None:
     """Async Cockroach ADK optimization DDL stays opt-in through adapter-local extension config."""
 
@@ -93,7 +92,6 @@ def test_cockroach_psycopg_sync_adk_tables_use_plain_schema_by_default() -> None
     assert "gin_trgm_ops" not in memory_sql
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_async_adk_tables_apply_locality_hash_and_storing_indexes() -> None:
     """Async Cockroach ADK settings enable CockroachDB-specific table and index DDL."""
 
@@ -140,7 +138,6 @@ def test_cockroach_psycopg_sync_adk_tables_apply_locality_hash_and_storing_index
     assert "STORING (invocation_id, event_data)" in events_sql
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_async_memory_table_applies_trigram_index_and_locality() -> None:
     """Async memory search DDL is enabled from extension_config["adk"], not driver features."""
 

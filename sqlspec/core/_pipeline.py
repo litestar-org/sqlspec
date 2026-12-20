@@ -1,10 +1,9 @@
 """Shared statement pipeline registry and instrumentation."""
 
-import contextlib
 import hashlib
 import os
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Final, cast, final
+from typing import TYPE_CHECKING, Any, Final, final
 
 from mypy_extensions import mypyc_attr
 
@@ -96,19 +95,11 @@ class StatementPipelineRegistry:
                 and not cached_pipeline._evicted
                 and (cached_pipeline._metrics is not None) == record_metrics
             ):
-                return cast(
-                    "CompiledSQL",
-                    cached_pipeline.compile(
-                        sql,
-                        parameters,
-                        is_many,
-                        record_metrics,
-                        expression=expression,
-                        param_fingerprint=param_fingerprint,
-                    ),
+                return cached_pipeline.compile(
+                    sql, parameters, is_many, record_metrics, expression=expression, param_fingerprint=param_fingerprint
                 )
 
-        if not getattr(config, "_is_frozen", False):
+        if not config._is_frozen:
             config.freeze()
         base_key = self._fingerprint_config(config)
         pipeline = self._resolve_pipeline(base_key, config, record_metrics)
@@ -136,9 +127,9 @@ class StatementPipelineRegistry:
         if config._cached_pipeline_epoch == self._epoch:
             cached_pipeline = config._cached_pipeline
             if cached_pipeline is not None and not cached_pipeline._evicted:
-                return cast("SQLProcessor", cached_pipeline._processor)
+                return cached_pipeline._processor
 
-        if not getattr(config, "_is_frozen", False):
+        if not config._is_frozen:
             config.freeze()
         base_key = self._fingerprint_config(config)
         pipeline = self._resolve_pipeline(base_key, config, False)
@@ -203,15 +194,12 @@ class StatementPipelineRegistry:
         return pipeline
 
     @staticmethod
-    def _fingerprint_config(config: "Any") -> str:
-        is_frozen = bool(getattr(config, "_is_frozen", False))
+    def _fingerprint_config(config: "StatementConfig") -> str:
+        is_frozen = config._is_frozen
         if is_frozen:
-            try:
-                cached = config._fingerprint_cache  # pyright: ignore[reportPrivateUsage]
-                if isinstance(cached, str):
-                    return cached
-            except AttributeError:
-                pass
+            cached = config._fingerprint_cache
+            if cached is not None:
+                return cached
 
         config_hash = hash(config)
         converter_type = type(config.parameter_converter) if config.parameter_converter else None
@@ -221,8 +209,7 @@ class StatementPipelineRegistry:
         full_fingerprint = f"pipeline::{fingerprint}"
 
         if is_frozen:
-            with contextlib.suppress(AttributeError):
-                config._fingerprint_cache = full_fingerprint  # pyright: ignore[reportPrivateUsage]
+            config._fingerprint_cache = full_fingerprint
 
         return full_fingerprint
 
@@ -238,7 +225,7 @@ class StatementPipelineRegistry:
 
 
 def compile_with_pipeline(
-    config: "Any",
+    config: "StatementConfig",
     sql: str,
     parameters: Any,
     is_many: bool = False,
@@ -280,8 +267,8 @@ class _StatementPipeline:
         cache_enabled: bool,
         record_metrics: bool,
     ) -> None:
-        self.config = config
-        self._processor = SQLProcessor(
+        self.config: Final[StatementConfig] = config
+        self._processor: Final[SQLProcessor] = SQLProcessor(
             config,
             max_cache_size=cache_size,
             parse_cache_size=parse_cache_size,
@@ -289,10 +276,10 @@ class _StatementPipeline:
             validator_cache_size=parse_cache_size,
             cache_enabled=cache_enabled,
         )
-        self.dialect = str(config.dialect) if config.dialect else "default"
+        self.dialect: Final[str] = str(config.dialect) if config.dialect else "default"
         parameter_style = config.parameter_config.default_parameter_style
-        self.parameter_style = parameter_style.value if parameter_style else "unknown"
-        self._metrics: dict[str, int] | None = dict.fromkeys(_METRIC_KEYS, 0) if record_metrics else None
+        self.parameter_style: Final[str] = parameter_style.value if parameter_style else "unknown"
+        self._metrics: Final[dict[str, int] | None] = dict.fromkeys(_METRIC_KEYS, 0) if record_metrics else None
         self._evicted: bool = False
 
     def compile(

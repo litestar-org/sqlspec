@@ -48,39 +48,37 @@ def disable_connectors_by_default():
 
 
 @pytest.fixture
-def mock_cloud_sql_module():
+def mock_cloud_sql_module(monkeypatch: pytest.MonkeyPatch):
     """Create and register mock google.cloud.sql module."""
     mock_connector_class = MagicMock()
     mock_module = MagicMock()
     mock_module.connector.Connector = mock_connector_class
 
-    sys.modules["google.cloud.sql"] = mock_module
-    sys.modules["google.cloud.sql.connector"] = mock_module.connector
-    reset_dependency_cache("google.cloud.sql.connector")
-
-    yield mock_connector_class
-
-    sys.modules.pop("google.cloud.sql", None)
-    sys.modules.pop("google.cloud.sql.connector", None)
-    reset_dependency_cache("google.cloud.sql.connector")
+    try:
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setitem(sys.modules, "google.cloud.sql", mock_module)
+            patch_ctx.setitem(sys.modules, "google.cloud.sql.connector", mock_module.connector)
+            reset_dependency_cache("google.cloud.sql.connector")
+            yield mock_connector_class
+    finally:
+        reset_dependency_cache("google.cloud.sql.connector")
 
 
 @pytest.fixture
-def mock_alloydb_module():
+def mock_alloydb_module(monkeypatch: pytest.MonkeyPatch):
     """Create and register mock google.cloud.alloydb module."""
     mock_connector_class = MagicMock()
     mock_module = MagicMock()
     mock_module.connector.AsyncConnector = mock_connector_class
 
-    sys.modules["google.cloud.alloydb"] = mock_module
-    sys.modules["google.cloud.alloydb.connector"] = mock_module.connector
-    reset_dependency_cache("google.cloud.alloydb.connector")
-
-    yield mock_connector_class
-
-    sys.modules.pop("google.cloud.alloydb", None)
-    sys.modules.pop("google.cloud.alloydb.connector", None)
-    reset_dependency_cache("google.cloud.alloydb.connector")
+    try:
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setitem(sys.modules, "google.cloud.alloydb", mock_module)
+            patch_ctx.setitem(sys.modules, "google.cloud.alloydb.connector", mock_module.connector)
+            reset_dependency_cache("google.cloud.alloydb.connector")
+            yield mock_connector_class
+    finally:
+        reset_dependency_cache("google.cloud.alloydb.connector")
 
 
 def test_cloud_sql_defaults_to_false() -> None:

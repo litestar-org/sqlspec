@@ -1,4 +1,3 @@
-# pyright: reportAttributeAccessIssue=false
 """Unit tests for StorageRegistry."""
 
 import inspect
@@ -6,7 +5,7 @@ import logging
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, cast, get_type_hints
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,7 +14,9 @@ import sqlspec.storage as storage_pkg
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage import StorageBackendFactory
+from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.storage.backends.local import LocalStore
+from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.storage.pipeline import SyncStoragePipeline
 from sqlspec.storage.registry import StorageBackendFactory as RegistryStorageBackendFactory
 from sqlspec.storage.registry import StorageRegistry
@@ -150,6 +151,7 @@ def test_register_alias_evicts_stale_cache(tmp_path: Path) -> None:
     registry.register_alias("test_store", f"file://{second_root}", backend="local")
     backend_b = registry.get("test_store")
     assert backend_b is not backend_a
+    assert isinstance(backend_b, LocalStore)
     assert str(backend_b.base_path) == str(second_root.resolve())
 
 
@@ -163,6 +165,7 @@ def test_register_alias_evicts_stale_cache_with_kwargs(tmp_path: Path) -> None:
     registry.register_alias("test_store", f"file://{second_root}", backend="local")
     backend_b = registry.get("test_store", cache_label="stable")
     assert backend_b is not backend_a
+    assert isinstance(backend_b, LocalStore)
     assert str(backend_b.base_path) == str(second_root.resolve())
 
 
@@ -259,6 +262,7 @@ def test_alias_named_like_a_scheme_does_not_capture_scheme_uris(tmp_path: Path) 
 
     assert by_alias.protocol == "file"
     assert by_scheme.protocol == "memory"
+    assert isinstance(by_scheme, ObStoreBackend)
     assert by_scheme.store_uri == "memory://bucket/key"
 
 
@@ -983,6 +987,7 @@ def test_register_alias_reregistration_swaps_kind_and_evicts_cache(tmp_path: Pat
     cfg_b = registry.get("swap")
     assert cfg_b is not cfg_a
     assert cfg_b is not inst_one
+    assert isinstance(cfg_b, LocalStore)
     assert str(cfg_b.base_path) == str(root_b.resolve())
     assert registry.get("swap", cache_tag="extra") is not cfg_a_tagged
 
@@ -1283,6 +1288,7 @@ def test_fast_alias_cache_repeated_hits_and_reregistration(tmp_path: Path, alias
         second = registry.get("hot")
         assert second is not first
         assert registry._fast_alias_cache.get("hot") is second
+        assert isinstance(second, LocalStore)
         assert str(second.base_path) == str(root_b.resolve())
     else:
         inst_a = cast("ObjectStoreProtocol", _CustomStoreStub("custom://a"))
@@ -1385,3 +1391,66 @@ def test_fast_alias_cache_eviction_on_backend_override_invalidation(tmp_path: Pa
     assert registry.get("cfg") is base_cfg
     assert registry._fast_alias_cache["cfg"] is base_cfg
     assert oci_override is not base_cfg
+
+
+BackendClass = type[LocalStore] | type[FSSpecBackend] | type[ObStoreBackend]
+
+
+def _slot_names(backend_cls: BackendClass) -> tuple[str, ...]:
+    slots = backend_cls.__slots__
+    if isinstance(slots, str):
+        return (slots,)
+    return tuple(slots)
+
+
+@pytest.mark.parametrize(
+    ("backend_cls", "backend_type", "expected_hint"),
+    (
+        (LocalStore, "local", ClassVar[str]),
+        (FSSpecBackend, "fsspec", ClassVar[str]),
+        (ObStoreBackend, "obstore", ClassVar[str]),
+    ),
+)
+def test_backend_type_is_class_constant(backend_cls: BackendClass, backend_type: str, expected_hint: object) -> None:
+    """Backend type is constant class metadata, not per-instance state."""
+    assert backend_cls.backend_type == backend_type
+    assert get_type_hints(backend_cls)["backend_type"] == expected_hint
+    assert "backend_type" not in _slot_names(backend_cls)
+
+
+@pytest.mark.parametrize("relative_target", ["./data/file.parquet", "data/file.parquet"])
+def test_relative_path_resolution_updates_across_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_target: str
+) -> None:
+    """Relative local paths must never be cached across os.chdir(), while absolute paths and URIs are cached."""
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    (dir_a / "data").mkdir(parents=True)
+    (dir_b / "data").mkdir(parents=True)
+
+    registry = StorageRegistry()
+    pipeline = SyncStoragePipeline(registry=registry)
+
+    monkeypatch.chdir(dir_a)
+    store_a = registry.get(relative_target)
+    resolved_a = pipeline.resolve_destination(relative_target)
+    assert isinstance(store_a, LocalStore)
+    assert store_a.base_path == (dir_a / "data").resolve()
+    assert resolved_a.uri == str((dir_a / "data" / "file.parquet").resolve())
+    assert relative_target not in registry._resolved_uri_cache
+
+    monkeypatch.chdir(dir_b)
+    store_b = registry.get(relative_target)
+    resolved_b = pipeline.resolve_destination(relative_target)
+    assert isinstance(store_b, LocalStore)
+    assert store_b.base_path == (dir_b / "data").resolve()
+    assert store_b is not store_a
+    assert resolved_b.uri == str((dir_b / "data" / "file.parquet").resolve())
+    assert relative_target not in registry._resolved_uri_cache
+
+    abs_target = str((dir_a / "data" / "file.parquet").resolve())
+    _ = registry.get(abs_target)
+    assert abs_target in registry._resolved_uri_cache
+    file_uri = f"file://{abs_target}"
+    _ = registry.get(file_uri)
+    assert file_uri in registry._resolved_uri_cache

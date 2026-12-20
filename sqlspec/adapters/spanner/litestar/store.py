@@ -22,8 +22,7 @@ from sqlspec.adapters.spanner.core import (
 )
 from sqlspec.adapters.spanner.type_converter import bytes_to_spanner, spanner_to_bytes
 from sqlspec.config import LitestarConfig
-from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex
-from sqlspec.utils.sync_tools import async_
+from sqlspec.extensions.litestar.store import BaseSQLSpecStore, BaseSyncSQLSpecStore, CompanionIndex
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -106,12 +105,9 @@ class _SpannerLitestarStoreCommonMixin:
         ]
 
     def _ensure_utc(self, dt: "datetime | None") -> "datetime | None":
-        """Return the datetime as UTC-aware, attaching UTC to a naive value."""
         if dt is None:
             return None
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=UTC)
-        return dt
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
     def _build_params(
         self, key: str, expires_at: "datetime | None" = None, data: "bytes | None" = None
@@ -138,77 +134,54 @@ class _SpannerLitestarStoreCommonMixin:
             types["data"] = param_types.BYTES
         return types
 
-    def _build_select_session_sql(self) -> str:
+    def _shard_prefix(self) -> str:
         if self._shard_count > 1:
-            return f"""
-            SELECT data, expires_at
-            FROM {self._table_name}
-            WHERE shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count})
-            AND session_id = @session_id
-            AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())
-            """
-        return f"""
-        SELECT data, expires_at
-        FROM {self._table_name}
-        WHERE session_id = @session_id
-        AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())
-        """
+            return f"shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count}) AND "
+        return ""
+
+    def _shard_suffix(self) -> str:
+        if self._shard_count > 1:
+            return f" AND shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count})"
+        return ""
+
+    def _build_select_session_sql(self) -> str:
+        return (
+            f"SELECT data, expires_at FROM {self._table_name} "
+            f"WHERE {self._shard_prefix()}session_id = @session_id "
+            "AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())"
+        )
 
     def _build_renew_session_sql(self) -> str:
-        update_sql = f"""
-        UPDATE {self._table_name}
-        SET expires_at = @expires_at, updated_at = PENDING_COMMIT_TIMESTAMP()
-        WHERE session_id = @session_id
-        """
-        if self._shard_count > 1:
-            update_sql = f"{update_sql} AND shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count})"
-        return update_sql
+        return (
+            f"UPDATE {self._table_name} "
+            "SET expires_at = @expires_at, updated_at = PENDING_COMMIT_TIMESTAMP() "
+            f"WHERE session_id = @session_id{self._shard_suffix()}"
+        )
 
     def _build_upsert_sql(self) -> str:
-        return f"""
-        INSERT OR UPDATE INTO {self._table_name} (session_id, data, expires_at, created_at, updated_at)
-        VALUES (@session_id, @data, @expires_at, PENDING_COMMIT_TIMESTAMP(), PENDING_COMMIT_TIMESTAMP())
-        """
+        return (
+            f"INSERT OR UPDATE INTO {self._table_name} (session_id, data, expires_at, created_at, updated_at) "
+            "VALUES (@session_id, @data, @expires_at, PENDING_COMMIT_TIMESTAMP(), PENDING_COMMIT_TIMESTAMP())"
+        )
 
     def _build_delete_sql(self) -> str:
-        sql = f"DELETE FROM {self._table_name} WHERE session_id = @session_id"
-        if self._shard_count > 1:
-            sql = f"{sql} AND shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count})"
-        return sql
+        return f"DELETE FROM {self._table_name} WHERE session_id = @session_id{self._shard_suffix()}"
 
     def _build_delete_all_sql(self) -> str:
         return f"DELETE FROM {self._table_name} WHERE TRUE"
 
     def _build_exists_sql(self) -> str:
-        if self._shard_count > 1:
-            return f"""
-            SELECT 1 FROM {self._table_name}
-            WHERE shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count})
-            AND session_id = @session_id
-            AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())
-            LIMIT 1
-            """
-        return f"""
-        SELECT 1 FROM {self._table_name}
-        WHERE session_id = @session_id
-        AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())
-        LIMIT 1
-        """
+        return (
+            f"SELECT 1 FROM {self._table_name} "
+            f"WHERE {self._shard_prefix()}session_id = @session_id "
+            "AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP()) LIMIT 1"
+        )
 
     def _build_expires_in_sql(self) -> str:
-        sql = f"""
-        SELECT expires_at FROM {self._table_name}
-        WHERE session_id = @session_id
-        """
-        if self._shard_count > 1:
-            sql = f"{sql} AND shard_id = MOD(FARM_FINGERPRINT(@session_id), {self._shard_count})"
-        return sql
+        return f"SELECT expires_at FROM {self._table_name} WHERE session_id = @session_id{self._shard_suffix()}"
 
     def _build_delete_expired_sql(self) -> str:
-        return f"""
-        DELETE FROM {self._table_name}
-        WHERE expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP()
-        """
+        return f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP()"
 
     def _table_ddl(self) -> str:
         shard_column = ""
@@ -216,12 +189,12 @@ class _SpannerLitestarStoreCommonMixin:
         if self._shard_count > 1:
             shard_column = f",\n  shard_id INT64 AS (MOD(FARM_FINGERPRINT(session_id), {self._shard_count})) STORED"
             pk = "PRIMARY KEY (shard_id, session_id)"
-        options = ""
-        if self._table_options:
-            options = f"\nOPTIONS ({self._table_options})"
-        policy = ""
-        if self._enable_row_deletion_policy:
-            policy = ",\nROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+        options = f"\nOPTIONS ({self._table_options})" if self._table_options else ""
+        policy = (
+            ",\nROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+            if self._enable_row_deletion_policy
+            else ""
+        )
         return f"""
 CREATE TABLE IF NOT EXISTS {self._table_name} (
   session_id STRING(128) NOT NULL,
@@ -233,59 +206,25 @@ CREATE TABLE IF NOT EXISTS {self._table_name} (
 """
 
     def _index_ddl(self) -> str:
-        leading = "expires_at"
-        if self._shard_count > 1:
-            leading = "shard_id, expires_at"
-        opts = ""
-        if self._index_options:
-            opts = f" OPTIONS ({self._index_options})"
+        leading = "shard_id, expires_at" if self._shard_count > 1 else "expires_at"
+        opts = f" OPTIONS ({self._index_options})" if self._index_options else ""
         return f"CREATE INDEX IF NOT EXISTS idx_{self._table_name}_expires_at ON {self._table_name}({leading}){opts}"
 
     def _drop_table_sql(self) -> "list[str]":
         return [f"DROP INDEX idx_{self._table_name}_expires_at", f"DROP TABLE {self._table_name}"]
 
 
-class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["SpannerSyncConfig"]):
-    """Spanner-backed Litestar session store using sync driver wrapped as async.
-
-    Note: Cloud Spanner Litestar store currently requires GoogleSQL dialect.
-    """
+class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSyncSQLSpecStore["SpannerSyncConfig"]):
+    """Spanner-backed Litestar session store using sync driver wrapped as async."""
 
     __slots__ = ("_enable_row_deletion_policy", "_index_options", "_shard_count", "_table_options")
+    _use_lease_runner: ClassVar[bool] = False
 
     def __init__(self, config: "SpannerSyncConfig") -> None:
         super().__init__(config)
         (self._shard_count, self._table_options, self._index_options, self._enable_row_deletion_policy) = (
             _extract_spanner_litestar_options(config)
         )
-
-    async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        return await async_(self._get)(key, renew_for)
-
-    async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        await async_(self._set)(key, value, expires_in)
-
-    async def delete(self, key: str) -> None:
-        await async_(self._delete)(key)
-
-    async def delete_all(self) -> None:
-        await async_(self._delete_all)()
-
-    async def exists(self, key: str) -> bool:
-        return await async_(self._exists)(key)
-
-    async def expires_in(self, key: str) -> "int | None":
-        return await async_(self._expires_in)(key)
-
-    async def delete_expired(self) -> int:
-        return await async_(self._delete_expired)()
-
-    async def create_table(self) -> None:
-        if not self.create_schema_enabled:
-            await self.reconcile_schema()
-            return
-        await async_(self._create_table)()
-        await self.reconcile_schema(assume_existing=True)
 
     def _database(self) -> "_SpannerSyncDatabaseProtocol":
         return cast("_SpannerSyncDatabaseProtocol", self._config.get_database())
@@ -297,64 +236,48 @@ class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Spann
             raise create_mapped_exception(exc) from exc
 
     def _get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        sql = self._build_select_session_sql()
         with self._config.provide_replica_session() as driver:
-            result = driver.select_one_or_none(sql, {"session_id": key})
-
+            result = driver.select_one_or_none(self._build_select_session_sql(), {"session_id": key})
         if result is None:
             return None
-
-        data = result.get("data")
         expires_at = self._ensure_utc(result.get("expires_at"))
-
         if self._is_renewal_requested(renew_for) and expires_at is not None:
             new_expires = self._calculate_expires_at(renew_for)
-            update_sql = self._build_renew_session_sql()
-            params = self._build_params(key, new_expires)
-            types = self._get_param_types(expires_at=True)
-            self._run_in_transaction(_SpannerSyncUpdateJob(update_sql, params, types))
-
-        return spanner_to_bytes(data)
+            self._run_in_transaction(
+                _SpannerSyncUpdateJob(
+                    self._build_renew_session_sql(),
+                    self._build_params(key, new_expires),
+                    self._get_param_types(expires_at=True),
+                )
+            )
+        return spanner_to_bytes(result.get("data"))
 
     def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        data = self._value_to_bytes(value)
-        expires_at = self._calculate_expires_at(expires_in)
-        params = self._build_params(key, expires_at, data)
+        params = self._build_params(key, self._calculate_expires_at(expires_in), self._value_to_bytes(value))
         types = self._get_param_types(session_id=True, expires_at=True, data=True)
-        sql = self._build_upsert_sql()
-        self._run_in_transaction(_SpannerSyncUpdateJob(sql, params, types))
+        self._run_in_transaction(_SpannerSyncUpdateJob(self._build_upsert_sql(), params, types))
 
     def _delete(self, key: str) -> None:
-        sql = self._build_delete_sql()
-        params = {"session_id": key}
-        types = self._get_param_types(session_id=True)
-        self._run_in_transaction(_SpannerSyncUpdateJob(sql, params, types))
+        self._run_in_transaction(
+            _SpannerSyncUpdateJob(self._build_delete_sql(), {"session_id": key}, self._get_param_types(session_id=True))
+        )
 
     def _delete_all(self) -> None:
-        database = self._config.get_database()
-        execute_partitioned_dml_sync(database, self._build_delete_all_sql())
+        execute_partitioned_dml_sync(self._config.get_database(), self._build_delete_all_sql())
 
     def _exists(self, key: str) -> bool:
-        sql = self._build_exists_sql()
         with self._config.provide_replica_session() as driver:
-            row = driver.select_one_or_none(sql, {"session_id": key})
-            return row is not None
+            return driver.select_one_or_none(self._build_exists_sql(), {"session_id": key}) is not None
 
     def _expires_in(self, key: str) -> "int | None":
-        sql = self._build_expires_in_sql()
         with self._config.provide_replica_session() as driver:
-            row = driver.select_one_or_none(sql, {"session_id": key})
+            row = driver.select_one_or_none(self._build_expires_in_sql(), {"session_id": key})
             if row is None:
                 return None
-            expires_at = self._ensure_utc(row.get("expires_at"))
-            if expires_at is None:
-                return None
-            delta = expires_at - datetime.now(UTC)
-            return max(int(delta.total_seconds()), 0)
+            return self._seconds_until_expiry(self._ensure_utc(row.get("expires_at")))
 
     def _delete_expired(self) -> int:
-        database = self._config.get_database()
-        return execute_partitioned_dml_sync(database, self._build_delete_expired_sql())
+        return execute_partitioned_dml_sync(self._config.get_database(), self._build_delete_expired_sql())
 
     def _create_table(self) -> None:
         try:
@@ -377,64 +300,50 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
         )
 
     async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        sql = self._build_select_session_sql()
         async with self._config.provide_replica_session() as driver:
-            result = await driver.select_one_or_none(sql, {"session_id": key})
-
+            result = await driver.select_one_or_none(self._build_select_session_sql(), {"session_id": key})
         if result is None:
             return None
-
-        data = result.get("data")
         expires_at = self._ensure_utc(result.get("expires_at"))
-
         if self._is_renewal_requested(renew_for) and expires_at is not None:
             new_expires = self._calculate_expires_at(renew_for)
-            update_sql = self._build_renew_session_sql()
-            params = self._build_params(key, new_expires)
-            types = self._get_param_types(expires_at=True)
-            await self._run_in_transaction(_SpannerAsyncUpdateJob(update_sql, params, types))
-
-        return spanner_to_bytes(data)
+            await self._run_in_transaction(
+                _SpannerAsyncUpdateJob(
+                    self._build_renew_session_sql(),
+                    self._build_params(key, new_expires),
+                    self._get_param_types(expires_at=True),
+                )
+            )
+        return spanner_to_bytes(result.get("data"))
 
     async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        data = self._value_to_bytes(value)
-        expires_at = self._calculate_expires_at(expires_in)
-        params = self._build_params(key, expires_at, data)
+        params = self._build_params(key, self._calculate_expires_at(expires_in), self._value_to_bytes(value))
         types = self._get_param_types(session_id=True, expires_at=True, data=True)
-        sql = self._build_upsert_sql()
-        await self._run_in_transaction(_SpannerAsyncUpdateJob(sql, params, types))
+        await self._run_in_transaction(_SpannerAsyncUpdateJob(self._build_upsert_sql(), params, types))
 
     async def delete(self, key: str) -> None:
-        sql = self._build_delete_sql()
-        params = {"session_id": key}
-        types = self._get_param_types(session_id=True)
-        await self._run_in_transaction(_SpannerAsyncUpdateJob(sql, params, types))
+        await self._run_in_transaction(
+            _SpannerAsyncUpdateJob(
+                self._build_delete_sql(), {"session_id": key}, self._get_param_types(session_id=True)
+            )
+        )
 
     async def delete_all(self) -> None:
-        database = await self._database()
-        await execute_partitioned_dml_async(database, self._build_delete_all_sql())
+        await execute_partitioned_dml_async(await self._database(), self._build_delete_all_sql())
 
     async def exists(self, key: str) -> bool:
-        sql = self._build_exists_sql()
         async with self._config.provide_replica_session() as driver:
-            row = await driver.select_one_or_none(sql, {"session_id": key})
-            return row is not None
+            return (await driver.select_one_or_none(self._build_exists_sql(), {"session_id": key})) is not None
 
     async def expires_in(self, key: str) -> "int | None":
-        sql = self._build_expires_in_sql()
         async with self._config.provide_replica_session() as driver:
-            row = await driver.select_one_or_none(sql, {"session_id": key})
+            row = await driver.select_one_or_none(self._build_expires_in_sql(), {"session_id": key})
             if row is None:
                 return None
-            expires_at = self._ensure_utc(row.get("expires_at"))
-            if expires_at is None:
-                return None
-            delta = expires_at - datetime.now(UTC)
-            return max(int(delta.total_seconds()), 0)
+            return self._seconds_until_expiry(self._ensure_utc(row.get("expires_at")))
 
     async def delete_expired(self) -> int:
-        database = await self._database()
-        return await execute_partitioned_dml_async(database, self._build_delete_expired_sql())
+        return await execute_partitioned_dml_async(await self._database(), self._build_delete_expired_sql())
 
     async def create_table(self) -> None:
         if not self.create_schema_enabled:

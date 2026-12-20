@@ -8,27 +8,24 @@ parsing around comments/empty statements and post-error connection recovery.
 from collections.abc import Generator
 
 import pytest
-from pytest_databases.docker.postgres import PostgresService
+from pytest_databases.types import PostgresServiceProtocol
 
 from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver
 from sqlspec.core import SQLResult
+from tests.integration.fixtures.postgres import _adbc_postgres_uri
 
 
 @pytest.fixture
-def adbc_postgresql_session(postgres_service: "PostgresService") -> Generator[AdbcDriver, None, None]:
+def adbc_postgresql_session(postgres_any_service: PostgresServiceProtocol) -> Generator[AdbcDriver, None, None]:
     """Create an ADBC PostgreSQL session for edge-case testing."""
     config = AdbcConfig(
-        connection_config={
-            "uri": f"postgres://{postgres_service.user}:{postgres_service.password}@{postgres_service.host}:{postgres_service.port}/{postgres_service.database}",
-            "driver_name": "adbc_driver_postgresql",
-        }
+        connection_config={"uri": _adbc_postgres_uri(postgres_any_service), "driver_name": "adbc_driver_postgresql"}
     )
 
     with config.provide_session() as session:
         yield session
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
 def test_execute_script_edge_cases(adbc_postgresql_session: AdbcDriver) -> None:
     """ADBC PostgreSQL handles comments, empty statements, and explicit transaction scripts."""
@@ -80,7 +77,6 @@ def test_execute_script_edge_cases(adbc_postgresql_session: AdbcDriver) -> None:
     adbc_postgresql_session.execute_script("DROP TABLE IF EXISTS script_test_adbc")
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
 def test_connection_resilience(adbc_postgresql_session: AdbcDriver) -> None:
     """ADBC PostgreSQL can recover after syntax and constraint errors."""

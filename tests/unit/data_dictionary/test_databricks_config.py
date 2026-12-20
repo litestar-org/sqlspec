@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlglot
 
+from sqlspec.core.parameters import ParameterValidator
 from sqlspec.data_dictionary import ForeignKeyMetadata, get_dialect_config
 from sqlspec.data_dictionary.dialects import databricks as databricks_dialect
 from sqlspec.data_dictionary.dialects.databricks import (
@@ -25,6 +27,7 @@ from sqlspec.data_dictionary.dialects.databricks import (
     quote_databricks_identifier,
 )
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.loader import SQLFileLoader
 
 
 @pytest.mark.parametrize(
@@ -408,3 +411,195 @@ assert "sqlspec.data_dictionary.dialects.databricks.dictionary" not in sys.modul
     assert "DatabricksSyncDataDictionary" in dir(databricks_dialect)
     with pytest.raises(AttributeError):
         getattr(databricks_dialect, "DoesNotExist")
+
+
+DATABRICKS_SQL_DIR = (
+    Path(__file__).resolve().parents[3] / "sqlspec" / "data_dictionary" / "dialects" / "databricks" / "sql"
+)
+
+
+@pytest.mark.parametrize(
+    ("filename", "query_name", "expected_params", "expected_fragments"),
+    [
+        (
+            "columns.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            (
+                "WITH pk_cols AS",
+                "system.information_schema.columns c",
+                "COALESCE(c.full_data_type, c.data_type) AS data_type",
+                "AS is_primary",
+                "AS is_generated",
+                "c.partition_index",
+                "column_comment",
+            ),
+        ),
+        (
+            "columns.sql",
+            "by_table",
+            {"catalog_name", "schema_name", "table_name"},
+            (
+                "WITH pk_cols AS",
+                "system.information_schema.columns c",
+                "LOWER(c.table_name) = LOWER(:table_name)",
+                "AS is_primary",
+                "is_identity",
+            ),
+        ),
+        (
+            "constraints.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            (
+                "system.information_schema.table_constraints",
+                "system.information_schema.key_column_usage",
+                "AND tc.table_catalog = kcu.table_catalog",
+                "AND tc.table_schema = kcu.table_schema",
+                "system.information_schema.referential_constraints",
+                "referenced_constraint_name",
+            ),
+        ),
+        (
+            "constraints.sql",
+            "by_table",
+            {"catalog_name", "schema_name", "table_name"},
+            (
+                "system.information_schema.table_constraints",
+                "AND tc.table_catalog = kcu.table_catalog",
+                "AND tc.table_schema = kcu.table_schema",
+                "LOWER(tc.table_name) = LOWER(:table_name)",
+            ),
+        ),
+        (
+            "foreign_keys.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            (
+                "system.information_schema.referential_constraints",
+                "system.information_schema.key_column_usage fk",
+                "system.information_schema.key_column_usage pk",
+                "referenced_table",
+                "referenced_column",
+            ),
+        ),
+        (
+            "foreign_keys.sql",
+            "by_table",
+            {"catalog_name", "schema_name", "table_name"},
+            (
+                "COALESCE(fk.position_in_unique_constraint, fk.ordinal_position) = pk.ordinal_position",
+                "LOWER(fk.table_name) = LOWER(:table_name)",
+            ),
+        ),
+    ],
+)
+def test_databricks_columns_and_constraints_sql_queries(
+    filename: str, query_name: str, expected_params: set[str], expected_fragments: tuple[str, ...]
+) -> None:
+    """Load, parse under SQLGlot databricks dialect, and verify named parameter contracts."""
+    loader = SQLFileLoader()
+    loader.load_sql(DATABRICKS_SQL_DIR / filename)
+
+    statement = loader.get_sql(query_name)
+    parsed = sqlglot.parse_one(statement.raw_sql, read="databricks")
+    extracted = ParameterValidator().extract_parameters(statement.raw_sql, dialect="databricks")
+
+    assert parsed is not None
+    assert {parameter.name for parameter in extracted} == expected_params
+    for fragment in expected_fragments:
+        assert fragment in statement.raw_sql
+
+
+@pytest.mark.parametrize(
+    ("filename", "query_name", "expected_params", "expected_fragments"),
+    [
+        ("version.sql", "current", set(), ("current_version().dbr_version", "AS version")),
+        (
+            "schemas.sql",
+            "list",
+            {"catalog_name"},
+            ("system.information_schema.schemata", "information_schema", "owner_name"),
+        ),
+        ("schemas.sql", "current", set(), ("current_catalog()", "current_schema()")),
+        (
+            "tables.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            ("system.information_schema.tables", "STREAMING_TABLE", "dependency_level"),
+        ),
+        (
+            "tables.sql",
+            "by_table",
+            {"catalog_name", "schema_name", "table_name"},
+            ("system.information_schema.tables", "LOWER(table_name) = LOWER(:table_name)"),
+        ),
+    ],
+)
+def test_databricks_core_sql_queries_parse_and_extract_parameters(
+    filename: str, query_name: str, expected_params: set[str], expected_fragments: tuple[str, ...]
+) -> None:
+    """Load, parse under SQLGlot databricks dialect, and validate parameter contracts."""
+    loader = SQLFileLoader()
+    loader.load_sql(DATABRICKS_SQL_DIR / filename)
+
+    statement = loader.get_sql(query_name)
+    parsed = sqlglot.parse_one(statement.raw_sql, read="databricks")
+    extracted = ParameterValidator().extract_parameters(statement.raw_sql, dialect="databricks")
+
+    assert parsed is not None
+    assert {parameter.name for parameter in extracted} == expected_params
+    for fragment in expected_fragments:
+        assert fragment in statement.raw_sql
+
+
+@pytest.mark.parametrize(
+    ("filename", "query_name", "expected_params", "expected_fragments"),
+    [
+        (
+            "objects.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            ("system.information_schema.tables", "object_name", "object_type", "owner_name"),
+        ),
+        (
+            "views.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            ("system.information_schema.views", "view_name", "view_definition AS definition", "is_updatable"),
+        ),
+        (
+            "views.sql",
+            "by_name",
+            {"catalog_name", "schema_name", "view_name"},
+            ("system.information_schema.views", "LOWER(table_name) = LOWER(:view_name)"),
+        ),
+        (
+            "routines.sql",
+            "by_schema",
+            {"catalog_name", "schema_name"},
+            ("system.information_schema.routines", "routine_name", "routine_definition", "owner_name"),
+        ),
+        (
+            "routines.sql",
+            "by_name",
+            {"catalog_name", "schema_name", "routine_name"},
+            ("system.information_schema.routines", "LOWER(routine_name) = LOWER(:routine_name)"),
+        ),
+    ],
+)
+def test_databricks_objects_views_routines_sql_queries(
+    filename: str, query_name: str, expected_params: set[str], expected_fragments: tuple[str, ...]
+) -> None:
+    """Load, parse under SQLGlot databricks dialect, and verify named parameter contracts."""
+    loader = SQLFileLoader()
+    loader.load_sql(DATABRICKS_SQL_DIR / filename)
+
+    statement = loader.get_sql(query_name)
+    parsed = sqlglot.parse_one(statement.raw_sql, read="databricks")
+    extracted = ParameterValidator().extract_parameters(statement.raw_sql, dialect="databricks")
+
+    assert parsed is not None
+    assert {parameter.name for parameter in extracted} == expected_params
+    for fragment in expected_fragments:
+        assert fragment in statement.raw_sql

@@ -16,6 +16,7 @@ __all__ = (
     "test_main_propagates_non_optional_import_error",
     "test_makefile_pgo_local_flags",
     "test_optional_sdk_modules_contract",
+    "test_pgo_training_covers_sqlite_builder_and_warm_many",
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -127,6 +128,7 @@ def test_core_and_optional_workloads_execute_cleanly(
         assert "skipped (librt not installed)" in lines_by_name["librt_probe"]
 
 
+@pytest.mark.repo_meta
 def test_makefile_pgo_local_flags() -> None:
     """Makefile PGO_BASE_CFLAGS and pgo-local Stage 3 match Linux release PGO flags."""
     makefile_text = _MAKEFILE_PATH.read_text(encoding="utf-8")
@@ -139,6 +141,14 @@ def test_makefile_pgo_local_flags() -> None:
     stage3_lines = [line for line in makefile_text.splitlines() if "-fprofile-use=$(PGO_DIR)" in line]
     assert len(stage3_lines) == 1
     assert "-fprofile-partial-training" in stage3_lines[0]
+
+
+def test_pgo_training_covers_sqlite_builder_and_warm_many() -> None:
+    """PGO training includes SqliteDriver raw SQL, select_one(sql.select(...)), and warm execute_many paths."""
+    source = (_REPO_ROOT / "tools" / "scripts" / "pgo_training.py").read_text(encoding="utf-8")
+    assert 'sql.select("id", "value").from_("test").where_eq("id", i % 100)' in source
+    assert "INSERT OR REPLACE INTO test (id, value) VALUES (?, ?);" in source
+    pgo_training._train_builder_and_where()
 
 
 def _noop_workload() -> None:

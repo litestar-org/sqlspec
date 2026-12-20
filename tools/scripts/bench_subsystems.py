@@ -679,6 +679,63 @@ def _build_librt_candidate_benchmarks(iterations: int) -> list[SubsystemBenchmar
     return benchmarks
 
 
+def _build_sqlite_hotpath_benchmarks(spec: Any, config: Any, session: Any, iterations: int) -> list[SubsystemBenchmark]:
+    """Build live SqliteDriver raw-SQL, QueryBuilder, execute_many, and session checkout benchmarks."""
+    from sqlspec import sql
+
+    session.execute("CREATE TABLE IF NOT EXISTS bench_items (id INTEGER PRIMARY KEY, value TEXT)")
+    sqlite_many_sql = "INSERT OR REPLACE INTO bench_items (id, value) VALUES (?, ?)"
+    sqlite_many_batch: list[tuple[int, str]] = [(idx, f"value_{idx}") for idx in range(1, 101)]
+    session.execute_many(sqlite_many_sql, sqlite_many_batch)
+    session.execute_many(sqlite_many_sql, sqlite_many_batch)
+
+    sqlite_select_one_sql = "SELECT id, value FROM bench_items WHERE id = ?"
+    session.select_one(sqlite_select_one_sql, (1,))
+    session.select_one(sql.select("id", "value").from_("bench_items").where_eq("id", 1))
+
+    bounded_sqlite_iters = max(1, min(iterations, 2_000))
+
+    def bench_sqlite_select_one_raw() -> None:
+        session.select_one(sqlite_select_one_sql, (1,))
+
+    def bench_sqlite_select_one_builder() -> None:
+        session.select_one(sql.select("id", "value").from_("bench_items").where_eq("id", 1))
+
+    def bench_sqlite_execute_many_warm() -> None:
+        session.execute_many(sqlite_many_sql, sqlite_many_batch)
+
+    def bench_sqlite_provide_session_select_one() -> None:
+        with spec.provide_session(config) as pooled_session:
+            pooled_session.select_one(sqlite_select_one_sql, (1,))
+
+    return [
+        SubsystemBenchmark(
+            name="SqliteDriver: select_one() raw SQL (warm)",
+            bench_fn=bench_sqlite_select_one_raw,
+            iterations=iterations,
+            description="Warm SqliteDriver.select_one() with raw SQL and positional tuple param",
+        ),
+        SubsystemBenchmark(
+            name="SqliteDriver: select_one(sql.select()) (warm)",
+            bench_fn=bench_sqlite_select_one_builder,
+            iterations=iterations,
+            description="Warm SqliteDriver.select_one() with sql.select() QueryBuilder",
+        ),
+        SubsystemBenchmark(
+            name="SqliteDriver: execute_many() 100 rows (warm)",
+            bench_fn=bench_sqlite_execute_many_warm,
+            iterations=bounded_sqlite_iters,
+            description="Warm SqliteDriver.execute_many() with 100 positional rows",
+        ),
+        SubsystemBenchmark(
+            name="SqliteConfig: provide_session() + select_one() (warm)",
+            bench_fn=bench_sqlite_provide_session_select_one,
+            iterations=bounded_sqlite_iters,
+            description="Pooled SqliteConfig.provide_session() checkout plus warm select_one()",
+        ),
+    ]
+
+
 def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark]:
     """Build the list of subsystem benchmarks.
 
@@ -1049,11 +1106,13 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
         )
     )
 
+    benchmarks.extend(_build_sqlite_hotpath_benchmarks(spec, config, session, iterations))
     benchmarks.extend(_build_stub_driver_benchmarks(iterations))
     benchmarks.extend(_build_librt_candidate_benchmarks(iterations))
 
     def cleanup_benchmarks() -> None:
         _session_ctx.__exit__(None, None, None)
+        config.close_pool()
         raw_conn.close()
         storage_path.unlink(missing_ok=True)
         with suppress(OSError):

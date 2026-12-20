@@ -424,7 +424,6 @@ def test_quoted_and_schema_qualified_version_table_ddl_and_tracker(table_name: s
         assert '""' not in alter_rendered
 
 
-@pytest.mark.anyio
 async def test_async_quoted_and_schema_qualified_version_table_tracker() -> None:
     """AsyncMigrationTracker preserves quoting in DDL while using unquoted catalog identifiers."""
     pg_config = StatementConfig(dialect="postgres")

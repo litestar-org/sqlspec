@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any, Final, TypeAlias, cast, overload
 from uuid import UUID
 
-from sqlspec.exceptions import ImproperConfigurationError, TenantContextError
+from sqlspec.exceptions import ImproperConfigurationError, TenantContextError, with_cause
 
 __all__ = (
     "MAX_TENANT_ID_BYTES",
@@ -34,6 +34,8 @@ _SYNC_RESOLUTION_MESSAGE: Final = (
     "This request resolves its tenant asynchronously; use await TenantContext.get_async() / require_async(), "
     "an async session, or a synchronous tenant_extractor"
 )
+_EMPTY_VARIABLES: Final[Mapping[str, str]] = MappingProxyType({})
+_ASGI_SCOPE_TYPES: Final[frozenset[str]] = frozenset({"http", "websocket"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +55,7 @@ class TenantContextPayload:
             msg = "Tenant identity must be a string or UUID"
             raise TenantContextError(msg)
         normalized_id: str = identity
-        snapshot = dict(cast("Mapping[object, object]", variables or {}))
+        snapshot = dict(cast("Mapping[object, object]", variables)) if variables else None
         if is_bypass:
             if normalized_id or snapshot:
                 msg = "Tenant bypass cannot contain an identity or variables"
@@ -63,18 +65,20 @@ class TenantContextPayload:
                 identity_bytes = normalized_id.encode("utf-8")
             except UnicodeEncodeError as exc:
                 msg = "Tenant identity must be valid UTF-8"
-                error = TenantContextError(msg)
-                error.__cause__ = exc
-                raise error
+                raise with_cause(TenantContextError(msg), exc) from exc
             if not normalized_id.strip() or "\x00" in normalized_id or len(identity_bytes) > MAX_TENANT_ID_BYTES:
                 msg = "Tenant identity must be nonblank, NUL-free, and at most 256 UTF-8 bytes"
                 raise TenantContextError(msg)
-        for key, value in snapshot.items():
-            if not isinstance(key, str) or not isinstance(value, str) or "\x00" in key or "\x00" in value:
-                msg = "Tenant variable keys and values must be NUL-free strings"
-                raise TenantContextError(msg)
+        if snapshot:
+            for key, value in snapshot.items():
+                if not isinstance(key, str) or not isinstance(value, str) or "\x00" in key or "\x00" in value:
+                    msg = "Tenant variable keys and values must be NUL-free strings"
+                    raise TenantContextError(msg)
+            frozen_variables: Mapping[str, str] = MappingProxyType(cast("dict[str, str]", snapshot))
+        else:
+            frozen_variables = _EMPTY_VARIABLES
         object.__setattr__(self, "tenant_id", normalized_id)
-        object.__setattr__(self, "variables", MappingProxyType(cast("dict[str, str]", snapshot)))
+        object.__setattr__(self, "variables", frozen_variables)
         object.__setattr__(self, "is_bypass", is_bypass)
 
     @classmethod
@@ -489,7 +493,7 @@ class SQLSpecTenantMiddleware:
 
     async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
         """Bind HTTP and WebSocket contexts and restore the caller on every exit."""
-        if scope["type"] not in {"http", "websocket"}:
+        if scope["type"] not in _ASGI_SCOPE_TYPES:
             await self.app(scope, receive, send)
             return
         raw = self.extractor(scope)

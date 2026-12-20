@@ -3,9 +3,9 @@
 import asyncio
 import inspect
 import sqlite3
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,7 +29,36 @@ from sqlspec.observability import (
     SamplingConfig,
     StatementEvent,
 )
-from tests.conftest import requires_interpreted, requires_patchable_internals
+from tests.conftest import requires_patchable_internals
+from tests.unit.conftest import FixtureAiosqliteDriver, FixtureSqliteDriver
+
+
+@pytest.fixture
+def real_sqlite_session() -> Generator[SqliteDriver, None, None]:
+    """Provide a real in-memory SQLite session seeded with a users table."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            session.execute("INSERT INTO users (name) VALUES ('test'), ('example')")
+            session.commit()
+            yield session
+    finally:
+        config.close_pool()
+
+
+@pytest.fixture
+async def real_aiosqlite_session() -> AsyncGenerator[Any, None]:
+    """Provide a real in-memory aiosqlite session seeded with a users table."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        async with config.provide_session() as session:
+            await session.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            await session.execute("INSERT INTO users (name) VALUES ('test'), ('example')")
+            await session.commit()
+            yield session
+    finally:
+        await config.close_pool()
 
 
 def test_as_script_embeds_parameters_statically() -> None:
@@ -65,43 +94,39 @@ def test_as_script_embeds_distinct_qmark_values_across_statements() -> None:
     assert "SET value = 99 WHERE name = 'embed-two'" in compiled_sql
 
 
-@requires_interpreted
-def test_sync_execute_script_tracks_all_successful_statements(sqlite_sync_driver) -> None:
+def test_sync_execute_script_tracks_all_successful_statements(real_sqlite_session: SqliteDriver) -> None:
     """Sync execute_script should report all statements as successful."""
-    result = sqlite_sync_driver.execute_script("SELECT * FROM users; SELECT * FROM users; SELECT * FROM users;")
+    result = real_sqlite_session.execute_script("SELECT * FROM users; SELECT * FROM users; SELECT * FROM users;")
     assert result.total_statements == 3
     assert result.successful_statements == 3
     assert result.is_success() is True
 
 
-@requires_interpreted
-def test_sync_execute_script_with_parameters_runs_every_statement(sqlite_sync_driver) -> None:
+def test_sync_execute_script_with_parameters_runs_every_statement(real_sqlite_session: SqliteDriver) -> None:
     """A parameterized multi-statement script embeds its params and lands every row."""
-    result = sqlite_sync_driver.execute_script(
+    result = real_sqlite_session.execute_script(
         "INSERT INTO users (name) VALUES (:n); INSERT INTO users (name) VALUES (:n)", n="scripted"
     )
     assert result.successful_statements == 2
 
-    inserted = sqlite_sync_driver.execute("SELECT COUNT(*) FROM users WHERE name = :n", n="scripted").data
+    inserted = real_sqlite_session.execute("SELECT COUNT(*) FROM users WHERE name = :n", n="scripted").data
     assert inserted[0][0] == 2
 
 
-@requires_interpreted
-async def test_async_execute_script_with_parameters_runs_every_statement(aiosqlite_async_driver) -> None:
+async def test_async_execute_script_with_parameters_runs_every_statement(real_aiosqlite_session: Any) -> None:
     """A parameterized multi-statement script embeds its params and lands every row on async drivers."""
-    result = await aiosqlite_async_driver.execute_script(
+    result = await real_aiosqlite_session.execute_script(
         "INSERT INTO users (name) VALUES (:n); INSERT INTO users (name) VALUES (:n)", n="scripted"
     )
     assert result.successful_statements == 2
 
-    inserted = (await aiosqlite_async_driver.execute("SELECT COUNT(*) FROM users WHERE name = :n", n="scripted")).data
+    inserted = (await real_aiosqlite_session.execute("SELECT COUNT(*) FROM users WHERE name = :n", n="scripted")).data
     assert inserted[0][0] == 2
 
 
-@requires_interpreted
-async def test_async_execute_script_tracks_all_successful_statements(aiosqlite_async_driver) -> None:
+async def test_async_execute_script_tracks_all_successful_statements(real_aiosqlite_session: Any) -> None:
     """Async execute_script should report all statements as successful."""
-    result = await aiosqlite_async_driver.execute_script(
+    result = await real_aiosqlite_session.execute_script(
         "SELECT * FROM users; SELECT * FROM users; SELECT * FROM users;"
     )
     assert result.total_statements == 3
@@ -129,9 +154,9 @@ def test_dispatch_script_no_double_prepare_dispatch_execute_script_prepares_para
 
 
 def test_dispatch_script_no_double_prepare_sub_statement_returns_processed_cache_direct_sql(
-    sqlite_sync_driver: Any,
+    real_sqlite_session: SqliteDriver,
 ) -> None:
-    sub_statement = sqlite_sync_driver._sub_statement("SELECT ?", (1,))
+    sub_statement = real_sqlite_session._sub_statement("SELECT ?", (1,))
     assert isinstance(sub_statement, SQL)
     assert sub_statement.is_processed is True
     assert getattr(sub_statement, "_is_cache_direct") is True
@@ -296,7 +321,7 @@ async def test_async_execute_with_observability_emits_error_event_under_zero_sam
     assert events[0].sql == "SELECT * FROM missing_table_async_err"
 
 
-class _Status(str, Enum):  # noqa: UP042
+class _Status(StrEnum):
     ACTIVE = "active"
 
 
@@ -305,8 +330,10 @@ async def _run(result: Any) -> Any:
 
 
 @pytest.fixture(params=["sync", "async"])
-async def script_driver(request: pytest.FixtureRequest, sqlite_sync_driver: Any, aiosqlite_async_driver: Any) -> Any:
-    return sqlite_sync_driver if request.param == "sync" else aiosqlite_async_driver
+async def script_driver(
+    request: pytest.FixtureRequest, real_sqlite_session: SqliteDriver, real_aiosqlite_session: Any
+) -> Any:
+    return real_sqlite_session if request.param == "sync" else real_aiosqlite_session
 
 
 async def _rows(driver: Any, sql: str, *parameters: Any) -> "list[Any]":
@@ -314,7 +341,6 @@ async def _rows(driver: Any, sql: str, *parameters: Any) -> "list[Any]":
     return cast("list[Any]", result.get_data())
 
 
-@requires_interpreted
 async def test_script_binds_named_parameters_per_statement(script_driver: Any) -> None:
     first = "x'; DROP TABLE t; --"
     second = "y\\z"
@@ -332,7 +358,6 @@ async def test_script_binds_named_parameters_per_statement(script_driver: Any) -
     ]
 
 
-@requires_interpreted
 async def test_script_binds_qmark_parameters_in_order(script_driver: Any) -> None:
     result = await _run(
         script_driver.execute_script(
@@ -345,21 +370,18 @@ async def test_script_binds_qmark_parameters_in_order(script_driver: Any) -> Non
     assert await _rows(script_driver, "SELECT v FROM t ORDER BY rowid") == [{"v": 1}, {"v": 2}]
 
 
-@requires_interpreted
 async def test_script_binds_str_enum_value(script_driver: Any) -> None:
     await _run(script_driver.execute_script("CREATE TABLE t(s TEXT); INSERT INTO t VALUES (:s)", s=_Status.ACTIVE))
 
     assert await _rows(script_driver, "SELECT s FROM t") == [{"s": "active"}]
 
 
-@requires_interpreted
 async def test_script_inlines_ddl_placeholders(script_driver: Any) -> None:
     await _run(script_driver.execute_script("CREATE TABLE t (a INT DEFAULT :d); INSERT INTO t DEFAULT VALUES", d=5))
 
     assert await _rows(script_driver, "SELECT a FROM t") == [{"a": 5}]
 
 
-@requires_interpreted
 async def test_script_inlines_pragma_placeholders(script_driver: Any) -> None:
     await _run(script_driver.execute_script("PRAGMA user_version = :v", v=7))
 
@@ -388,11 +410,10 @@ def test_script_inlines_set_placeholders_on_duckdb() -> None:
         config.close_pool()
 
 
-def _asyncpg_script_driver(sqlite_sync_driver: Any) -> Any:
-    return SqliteDriver(sqlite_sync_driver.connection, statement_config=asyncpg_statement_config)
+def _asyncpg_script_driver(real_sqlite_session: SqliteDriver) -> SqliteDriver:
+    return SqliteDriver(real_sqlite_session.connection, statement_config=asyncpg_statement_config)
 
 
-@requires_interpreted
 @pytest.mark.parametrize(
     ("script", "parameters"),
     [
@@ -405,8 +426,10 @@ def _asyncpg_script_driver(sqlite_sync_driver: Any) -> Any:
     ],
     ids=["set", "do", "notify", "copy", "vacuum", "begin"],
 )
-def test_script_inlines_non_dml_statements(sqlite_sync_driver: Any, script: str, parameters: "dict[str, Any]") -> None:
-    driver = _asyncpg_script_driver(sqlite_sync_driver)
+def test_script_inlines_non_dml_statements(
+    real_sqlite_session: SqliteDriver, script: str, parameters: "dict[str, Any]"
+) -> None:
+    driver = _asyncpg_script_driver(real_sqlite_session)
     statement = SQL(script, statement_config=asyncpg_statement_config, **parameters).as_script()
 
     pieces = driver._bound_script_statements(statement) or []
@@ -416,9 +439,8 @@ def test_script_inlines_non_dml_statements(sqlite_sync_driver: Any, script: str,
     assert [bool(piece.compile()[1]) for piece in pieces] == [keyword == "SELECT" for keyword in keywords]
 
 
-@requires_interpreted
-def test_script_binds_dml_statements_on_postgres_profile(sqlite_sync_driver: Any) -> None:
-    driver = _asyncpg_script_driver(sqlite_sync_driver)
+def test_script_binds_dml_statements_on_postgres_profile(real_sqlite_session: SqliteDriver) -> None:
+    driver = _asyncpg_script_driver(real_sqlite_session)
     statement = SQL(
         "INSERT INTO t VALUES (:v); SET search_path = :s", statement_config=asyncpg_statement_config, v=1, s="public"
     ).as_script()
@@ -432,9 +454,8 @@ def test_script_binds_dml_statements_on_postgres_profile(sqlite_sync_driver: Any
     assert list(pieces[0].compile()[1]) == [1]
 
 
-@requires_interpreted
-def test_script_oracle_begin_block_binds(sqlite_sync_driver: Any) -> None:
-    driver = SqliteDriver(sqlite_sync_driver.connection, statement_config=oracle_statement_config)
+def test_script_oracle_begin_block_binds(real_sqlite_session: SqliteDriver) -> None:
+    driver = SqliteDriver(real_sqlite_session.connection, statement_config=oracle_statement_config)
     statement = SQL("BEGIN INSERT INTO t VALUES (:v); END;", statement_config=oracle_statement_config, v=1).as_script()
 
     pieces = driver._bound_script_statements(statement) or []
@@ -442,26 +463,23 @@ def test_script_oracle_begin_block_binds(sqlite_sync_driver: Any) -> None:
     assert [piece.statement_config.parameter_config.needs_static_script_compilation for piece in pieces] == [False]
 
 
-@requires_interpreted
-def test_script_missing_named_parameter_raises(sqlite_sync_driver: Any) -> None:
+def test_script_missing_named_parameter_raises(real_sqlite_session: SqliteDriver) -> None:
     with pytest.raises(SQLSpecError, match="which was not supplied"):
-        sqlite_sync_driver.execute_script(
+        real_sqlite_session.execute_script(
             "CREATE TABLE t(a); INSERT INTO t VALUES (:a); INSERT INTO t VALUES (:b)", a=1
         )
 
 
-@requires_interpreted
-def test_script_extra_positional_parameters_raise(sqlite_sync_driver: Any) -> None:
+def test_script_extra_positional_parameters_raise(real_sqlite_session: SqliteDriver) -> None:
     with pytest.raises(SQLSpecError, match="more parameters"):
-        sqlite_sync_driver.execute_script("CREATE TABLE t(a); INSERT INTO t VALUES (?)", (1, 2))
+        real_sqlite_session.execute_script("CREATE TABLE t(a); INSERT INTO t VALUES (?)", (1, 2))
 
 
-@requires_interpreted
-def test_script_without_parameters_uses_existing_path(sqlite_sync_driver: Any) -> None:
-    statement = SQL("SELECT 1; SELECT 2", statement_config=sqlite_sync_driver.statement_config).as_script()
+def test_script_without_parameters_uses_existing_path(real_sqlite_session: SqliteDriver) -> None:
+    statement = SQL("SELECT 1; SELECT 2", statement_config=real_sqlite_session.statement_config).as_script()
 
-    assert sqlite_sync_driver._bound_script_statements(statement) is None
-    assert sqlite_sync_driver.execute_script("SELECT 1; SELECT 2").total_statements == 2
+    assert real_sqlite_session._bound_script_statements(statement) is None
+    assert real_sqlite_session.execute_script("SELECT 1; SELECT 2").total_statements == 2
 
 
 def test_script_dml_events_carry_bound_parameters(tmp_path: Path) -> None:
@@ -553,7 +571,6 @@ async def test_script_bound_and_unbound_emit_ordinals_and_counts(tmp_path: Path,
         assert "alpha" in sub_events[0].sql
 
 
-@requires_patchable_internals
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
 async def test_driver_happy_path_skips_exception_handler_allocation(
@@ -893,3 +910,21 @@ async def test_observability_guards_lifecycle_context_and_preserves_error_metric
     else:
         assert start_emit_calls == 0
         assert complete_emit_calls == 0
+
+
+def test_sync_empty_execute_many_is_noop_zero(sqlite_sync_driver: FixtureSqliteDriver) -> None:
+    """Empty execute_many should be a silent no-op returning rows_affected=0."""
+    result = sqlite_sync_driver.execute_many("INSERT INTO users (name) VALUES (?)", [])
+    assert result.rows_affected == 0
+
+    remaining = sqlite_sync_driver.execute("SELECT COUNT(*) AS c FROM users").data
+    assert remaining[0][0] == 2
+
+
+async def test_async_empty_execute_many_is_noop_zero(aiosqlite_async_driver: FixtureAiosqliteDriver) -> None:
+    """Empty execute_many should be a silent no-op returning rows_affected=0 on async drivers."""
+    result = await aiosqlite_async_driver.execute_many("INSERT INTO users (name) VALUES (?)", [])
+    assert result.rows_affected == 0
+
+    remaining = (await aiosqlite_async_driver.execute("SELECT COUNT(*) AS c FROM users")).data
+    assert remaining[0][0] == 2

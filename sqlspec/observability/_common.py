@@ -6,6 +6,11 @@ import re
 import sys
 from typing import Any, Final
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "compute_sql_hash",
     "get_trace_context",
@@ -43,26 +48,16 @@ _NUMERIC_LITERAL_PATTERN: Final[str] = (
     r"(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?"
     r")(?![A-Za-z_.]))"
 )
-_SQL_REDACT_BACKSLASH_PATTERN: Final[re.Pattern[str]] = re.compile(
-    f"{_COMMON_SQL_HEAD}"
+_SQL_REDACT_BACKSLASH_PATTERN: re.Pattern[str] | None = None
+_SQL_REDACT_ANSI_PATTERN: re.Pattern[str] | None = None
+_SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN: re.Pattern[str] | None = None
+_SQL_REDACT_DQ_STRING_ANSI_PATTERN: re.Pattern[str] | None = None
+_PATTERN_LOCK: Final = _Lock()
+_SQUOTE_BACKSLASH_ALTERNATIVE: Final[str] = (
     r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^'\\]+|''|\\[\s\S])*(?:'|\\?\Z))"
-    f"{_NUMERIC_LITERAL_PATTERN}"
 )
-_SQL_REDACT_ANSI_PATTERN: Final[re.Pattern[str]] = re.compile(
-    f"{_COMMON_SQL_HEAD}"
-    r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^']+|'')*(?:'|\Z))"
-    f"{_NUMERIC_LITERAL_PATTERN}"
-)
-_SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN: Final[re.Pattern[str]] = re.compile(
-    _COMMON_SQL_HEAD.replace(_DQUOTE_IDENTIFIER_ALTERNATIVE, _DQUOTE_STRING_BACKSLASH_ALTERNATIVE)
-    + r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^'\\]+|''|\\[\s\S])*(?:'|\\?\Z))"
-    + _NUMERIC_LITERAL_PATTERN
-)
-_SQL_REDACT_DQ_STRING_ANSI_PATTERN: Final[re.Pattern[str]] = re.compile(
-    _COMMON_SQL_HEAD.replace(_DQUOTE_IDENTIFIER_ALTERNATIVE, _DQUOTE_STRING_ANSI_ALTERNATIVE)
-    + r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^']+|'')*(?:'|\Z))"
-    + _NUMERIC_LITERAL_PATTERN
-)
+_SQUOTE_ANSI_ALTERNATIVE: Final[str] = r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^']+|'')*(?:'|\Z))"
+_IGNORE_LITERAL_GROUPS: Final[frozenset[str]] = frozenset({"ident", "comment", "dquote", "bquote"})
 _DQUOTE_STRING_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "databricks"})
 
 _DB_SYSTEM_MAP: "tuple[tuple[str, str], ...]" = (
@@ -204,17 +199,65 @@ def redact_sql_literals(sql: str, *, dialect: str | None = None) -> str:
     Returns:
         SQL text with literal values masked.
     """
-    if dialect is not None and resolve_db_system(dialect) in _DQUOTE_STRING_DB_SYSTEMS:
-        backslash_pattern = _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
-        ansi_pattern = _SQL_REDACT_DQ_STRING_ANSI_PATTERN
-    else:
-        backslash_pattern = _SQL_REDACT_BACKSLASH_PATTERN
-        ansi_pattern = _SQL_REDACT_ANSI_PATTERN
+    is_dq_string = dialect is not None and resolve_db_system(dialect) in _DQUOTE_STRING_DB_SYSTEMS
+    backslash_pattern = _get_backslash_redact_pattern(is_dq_string)
     spans, saw_bs_quote = _find_literal_ranges(sql, backslash_pattern)
     if saw_bs_quote:
-        ansi_spans, _ = _find_literal_ranges(sql, ansi_pattern)
+        ansi_spans, _ = _find_literal_ranges(sql, _get_ansi_redact_pattern(is_dq_string))
         spans = _merge_literal_ranges(spans, ansi_spans)
     return _mask_literal_ranges(sql, spans)
+
+
+def _get_backslash_redact_pattern(dq_string: bool) -> re.Pattern[str]:
+    """Lazily compile and cache backslash-aware SQL literal redaction regexes."""
+    global _SQL_REDACT_BACKSLASH_PATTERN, _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
+    if dq_string:
+        pattern = _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
+        if pattern is not None:
+            return pattern
+        with _PATTERN_LOCK:
+            if _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN is None:
+                _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN = re.compile(
+                    _COMMON_SQL_HEAD.replace(_DQUOTE_IDENTIFIER_ALTERNATIVE, _DQUOTE_STRING_BACKSLASH_ALTERNATIVE)
+                    + _SQUOTE_BACKSLASH_ALTERNATIVE
+                    + _NUMERIC_LITERAL_PATTERN
+                )
+            return _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
+    pattern = _SQL_REDACT_BACKSLASH_PATTERN
+    if pattern is not None:
+        return pattern
+    with _PATTERN_LOCK:
+        if _SQL_REDACT_BACKSLASH_PATTERN is None:
+            _SQL_REDACT_BACKSLASH_PATTERN = re.compile(
+                f"{_COMMON_SQL_HEAD}{_SQUOTE_BACKSLASH_ALTERNATIVE}{_NUMERIC_LITERAL_PATTERN}"
+            )
+        return _SQL_REDACT_BACKSLASH_PATTERN
+
+
+def _get_ansi_redact_pattern(dq_string: bool) -> re.Pattern[str]:
+    """Lazily compile and cache ANSI-quote SQL literal redaction regexes."""
+    global _SQL_REDACT_ANSI_PATTERN, _SQL_REDACT_DQ_STRING_ANSI_PATTERN
+    if dq_string:
+        pattern = _SQL_REDACT_DQ_STRING_ANSI_PATTERN
+        if pattern is not None:
+            return pattern
+        with _PATTERN_LOCK:
+            if _SQL_REDACT_DQ_STRING_ANSI_PATTERN is None:
+                _SQL_REDACT_DQ_STRING_ANSI_PATTERN = re.compile(
+                    _COMMON_SQL_HEAD.replace(_DQUOTE_IDENTIFIER_ALTERNATIVE, _DQUOTE_STRING_ANSI_ALTERNATIVE)
+                    + _SQUOTE_ANSI_ALTERNATIVE
+                    + _NUMERIC_LITERAL_PATTERN
+                )
+            return _SQL_REDACT_DQ_STRING_ANSI_PATTERN
+    pattern = _SQL_REDACT_ANSI_PATTERN
+    if pattern is not None:
+        return pattern
+    with _PATTERN_LOCK:
+        if _SQL_REDACT_ANSI_PATTERN is None:
+            _SQL_REDACT_ANSI_PATTERN = re.compile(
+                f"{_COMMON_SQL_HEAD}{_SQUOTE_ANSI_ALTERNATIVE}{_NUMERIC_LITERAL_PATTERN}"
+            )
+        return _SQL_REDACT_ANSI_PATTERN
 
 
 _OTEL_TRACE_MODULE: Any = None
@@ -261,7 +304,7 @@ def _find_literal_ranges(sql: str, pattern: re.Pattern[str]) -> tuple[list[tuple
     saw_bs_quote = False
     for match in pattern.finditer(sql):
         group = match.lastgroup
-        if group in {"ident", "comment", "dquote", "bquote"}:
+        if group in _IGNORE_LITERAL_GROUPS:
             continue
         if group == "number":
             spans.append((match.start(), match.end(), False))

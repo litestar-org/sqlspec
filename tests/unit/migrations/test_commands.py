@@ -1,6 +1,8 @@
 """Unit tests for migration squash validation, tracker recording, and command orchestration."""
 
+from collections.abc import Generator
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,11 +13,13 @@ from sqlspec.adapters.mssql_python.migrations import MssqlPythonSyncMigrationTra
 from sqlspec.adapters.oracledb.migrations import OracleAsyncMigrationTracker, OracleSyncMigrationTracker
 from sqlspec.adapters.pymssql.migrations import PymssqlSyncMigrationTracker
 from sqlspec.adapters.sqlite import SqliteConfig
-from sqlspec.exceptions import SquashValidationError
+from sqlspec.exceptions import MigrationError, SquashValidationError
+from sqlspec.extensions.events import EventMessage, SyncEventChannel
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands, create_migration_commands
 from sqlspec.migrations.runner import SyncMigrationRunner
 from sqlspec.migrations.squash import MigrationSquasher
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
+from sqlspec.utils.routing import RoutingContext
 
 
 def _write_sql_migration(
@@ -303,3 +307,57 @@ async def test_oracle_async_tracker_uses_record_statement() -> None:
         await tracker.record_migration(driver, "0001", "init", 5, "chk")
         spy_stmt.assert_called_once()
     assert driver.execute.await_count == 2
+
+
+def test_replica_migrations_refuse_even_with_direct_connection(tmp_path: Path) -> None:
+    primary = SqliteConfig(
+        connection_config={"database": str(tmp_path / "writer.db")},
+        replicas=[{"database": str(tmp_path / "reader.db")}],
+    )
+    reader = primary.replica_groups["default"].configs[0]
+    with pytest.raises(MigrationError, match="read replica"):
+        SyncMigrationCommands(reader)
+    primary.close_pool()
+
+
+def test_migrations_and_durable_events_keep_primary_in_replica_scope(tmp_path: Path) -> None:
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    primary = SqliteConfig(
+        connection_config={"database": str(tmp_path / "writer.db")},
+        migration_config={"script_location": str(migrations), "include_extensions": ["events"]},
+        replicas=[{"database": str(tmp_path / "reader.db")}],
+    )
+    with RoutingContext.replica():
+        SyncMigrationCommands(primary).upgrade()
+        channel = SyncEventChannel(primary)
+        identity = channel.publish("events", {"value": 7})
+        iterator = channel.iter_events("events", poll_interval=0.01)
+        event = next(iterator)
+        cast("Generator[EventMessage, None, None]", iterator).close()
+        assert event.event_id == identity
+        assert event.payload == {"value": 7}
+        channel.ack(identity)
+    with primary.provide_session() as session:
+        assert session.select_value("SELECT COUNT(*) FROM sqlspec_event_queue") == 1
+    reader = primary.replica_groups["default"].configs[0]
+    with reader.provide_session() as session:
+        assert session.select_value("SELECT COUNT(*) FROM sqlite_master WHERE name='sqlspec_event_queue'") == 0
+    primary.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("dialect", "expects_where_true"), [("spanner", True), ("bigquery", True), ("sqlite", False), ("postgres", False)]
+)
+def test_build_stamp_clear_sql_adds_where_true_for_dialects_requiring_delete_filter(
+    tmp_path: Path, dialect: str, expects_where_true: bool
+) -> None:
+    """_build_stamp_clear_sql emits WHERE TRUE when stamping Spanner or BigQuery without retained rows."""
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "stamp.db")}, migration_config={"script_location": str(tmp_path)}
+    )
+    config.statement_config = config.statement_config.replace(dialect=dialect)
+    commands = SyncMigrationCommands(config)
+    built_sql = " ".join(commands._build_stamp_clear_sql(set()).build().sql.upper().split())
+    assert ("WHERE TRUE" in built_sql) is expects_where_true
+    config.close_pool()

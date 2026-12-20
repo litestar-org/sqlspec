@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Mapping, 
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
+from itertools import count
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, final
 
@@ -84,6 +85,7 @@ PARAMETER_INFO_SLOTS: Final[tuple[str, ...]] = ("name", "ordinal", "placeholder_
 PARAMETER_STYLE_CONFIG_SLOTS: Final[tuple[str, ...]] = (
     "_coercion_dispatcher",
     "_coercion_fallbacks",
+    "_coercion_version",
     "_default_execution_style_value",
     "_default_style_value",
     "_hash_cache",
@@ -128,17 +130,24 @@ DRIVER_PARAMETER_PROFILE_SLOTS: Final[tuple[str, ...]] = (
 PARAMETER_PROFILE_SLOTS: Final[tuple[str, ...]] = (
     "_all_occurrence_keyed",
     "_expected_named_keys",
+    "_explicit_named_parameters",
     "_has_named_style",
     "_has_positional_style",
+    "_index_order",
+    "_ordinal_by_name",
     "_parameters",
     "_placeholder_counts",
     "_simple_positional_count",
+    "_slot_indexes",
+    "_unique_named_parameters",
     "is_positional_only",
     "named_parameters",
     "reused_ordinals",
     "styles",
 )
 PARAMETER_PROCESSING_RESULT_SLOTS: Final[tuple[str, ...]] = (
+    "_coercion_version",
+    "_index_order",
     "applied_wrap_types",
     "input_named_parameters",
     "needs_coercion",
@@ -149,6 +158,143 @@ PARAMETER_PROCESSING_RESULT_SLOTS: Final[tuple[str, ...]] = (
     "sql",
     "sqlglot_sql",
 )
+
+_NEXT_COERCION_VERSION: Final[Callable[[], int]] = count(1).__next__
+
+
+class _CoercionMap(dict[type, Callable[[Any], Any]]):
+    """Tracked coercion mapping that bumps a monotonic version token on mutation.
+
+    Maintains a cached fallback tuple alongside ``_version`` so ``ParameterStyleConfig``
+    and ``type_coercion_fallbacks`` validate coercion dispatchers in O(1) without
+    dict-equality comparisons or stale ``(id, len)`` aliasing.
+    """
+
+    __slots__ = ("_fallbacks", "_version")
+    _fallbacks: "tuple[tuple[type, Callable[[Any], Any]], ...] | None"
+    _version: int
+
+    def __init__(
+        self, mapping: "Mapping[type, Callable[[Any], Any]] | None" = None, *, version: int | None = None
+    ) -> None:
+        if mapping:
+            super().__init__(mapping)
+        else:
+            super().__init__()
+        self._version = version if version is not None else _NEXT_COERCION_VERSION()
+        self._fallbacks = None
+
+    def _bump_version(self) -> None:
+        self._version = _NEXT_COERCION_VERSION()
+        self._fallbacks = None
+
+    def __setitem__(self, key: type, value: "Callable[[Any], Any]") -> None:
+        super().__setitem__(key, value)
+        self._bump_version()
+
+    def __delitem__(self, key: type) -> None:
+        super().__delitem__(key)
+        self._bump_version()
+
+    def clear(self) -> None:
+        super().clear()
+        self._bump_version()
+
+    def pop(self, *args: Any, **kwargs: Any) -> Any:
+        result = super().pop(*args, **kwargs)
+        self._bump_version()
+        return result
+
+    def popitem(self) -> "tuple[type, Callable[[Any], Any]]":
+        result = super().popitem()
+        self._bump_version()
+        return result
+
+    def setdefault(self, key: type, default: Any = None, /) -> Any:
+        if key in self:
+            return self[key]
+        super().__setitem__(key, default)
+        self._bump_version()
+        return default
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        super().update(*args, **kwargs)
+        self._bump_version()
+
+    def __or__(self, value: Any, /) -> Any:
+        return super().__or__(value)
+
+    def __ior__(self, value: Any, /) -> Any:
+        super().__ior__(value)
+        self._bump_version()
+        return self
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_CoercionMap, (dict(self),))
+
+
+def _compute_profile_name_indexes(named_parameters: "tuple[str, ...]") -> "tuple[tuple[int, ...], tuple[int, ...]]":
+    """Return ``(explicit_index_order, repeated_slot_indexes)`` for non-empty named parameters."""
+    explicit_indexes: list[int] = []
+    all_explicit = True
+    slot_map: dict[str, int] = {}
+    slot_order: list[int] = []
+    has_duplicate = False
+    for name in named_parameters:
+        existing_slot = slot_map.get(name)
+        if existing_slot is None:
+            new_slot = len(slot_map)
+            slot_map[name] = new_slot
+            slot_order.append(new_slot)
+        else:
+            has_duplicate = True
+            slot_order.append(existing_slot)
+        if all_explicit:
+            if name and name.isascii() and name.isdigit():
+                parsed = int(name)
+                if parsed > 0:
+                    explicit_indexes.append(parsed - 1)
+                else:
+                    all_explicit = False
+            else:
+                all_explicit = False
+    return (tuple(explicit_indexes) if all_explicit else (), tuple(slot_order) if has_duplicate else ())
+
+
+def _compute_index_order(input_named_parameters: "tuple[str, ...]", all_occurrence_keyed: bool) -> "tuple[int, ...]":
+    """Precompute 0-based positional slot indexes for explicit numbered or repeated named inputs."""
+    if not input_named_parameters:
+        return ()
+    first = input_named_parameters[0]
+    if first and first[0].isdigit():
+        indexes: list[int] = []
+        all_pos_digits = True
+        for name in input_named_parameters:
+            if not name.isascii() or not name.isdigit():
+                all_pos_digits = False
+                break
+            parsed = int(name)
+            if parsed <= 0:
+                all_pos_digits = False
+                break
+            indexes.append(parsed - 1)
+        if all_pos_digits:
+            return tuple(indexes)
+    if all_occurrence_keyed and len(input_named_parameters) > 1:
+        slot_indexes: dict[str, int] = {}
+        order: list[int] = []
+        has_duplicate = False
+        for name in input_named_parameters:
+            slot = slot_indexes.get(name)
+            if slot is None:
+                slot = len(slot_indexes)
+                slot_indexes[name] = slot
+            else:
+                has_duplicate = True
+            order.append(slot)
+        if has_duplicate:
+            return tuple(order)
+    return ()
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -179,7 +325,6 @@ _POSITIONAL_STYLES: Final[frozenset["ParameterStyle"]] = frozenset({
     ParameterStyle.POSITIONAL_COLON,
     ParameterStyle.POSITIONAL_PYFORMAT,
 })
-_NAMED_STYLE_VALUES: Final[frozenset[str]] = frozenset(style.value for style in _NAMED_STYLES)
 _POSITIONAL_STYLE_VALUES: Final[frozenset[str]] = frozenset(style.value for style in _POSITIONAL_STYLES)
 _EXPANDING_POSITIONAL_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
     ParameterStyle.QMARK,
@@ -235,11 +380,11 @@ class ParameterInfo:
     def __init__(
         self, name: "str | None", style: "ParameterStyle", position: int, ordinal: int, placeholder_text: str
     ) -> None:
-        self.name = name
-        self.style = style
-        self.position = position
-        self.ordinal = ordinal
-        self.placeholder_text = placeholder_text
+        self.name: Final[str | None] = name
+        self.style: Final[ParameterStyle] = style
+        self.position: Final[int] = position
+        self.ordinal: Final[int] = ordinal
+        self.placeholder_text: Final[str] = placeholder_text
 
     def __repr__(self) -> str:
         return (
@@ -279,30 +424,37 @@ class ParameterStyleConfig:
         json_deserializer: "Callable[[str], Any] | None" = None,
         strict_named_parameters: bool = True,
     ) -> None:
-        self.default_parameter_style = default_parameter_style
-        self.supported_parameter_styles = frozenset(supported_parameter_styles or (default_parameter_style,))
-        self.supported_execution_parameter_styles = (
+        self.default_parameter_style: Final[ParameterStyle] = default_parameter_style
+        self.supported_parameter_styles: Final[frozenset[ParameterStyle]] = frozenset(
+            supported_parameter_styles or (default_parameter_style,)
+        )
+        self.supported_execution_parameter_styles: Final[frozenset[ParameterStyle] | None] = (
             frozenset(supported_execution_parameter_styles) if supported_execution_parameter_styles else None
         )
-        self.default_execution_parameter_style = default_execution_parameter_style or default_parameter_style
-        self.type_coercion_map = dict(type_coercion_map or {})
-        self.has_native_list_expansion = has_native_list_expansion
-        self.output_transformer = output_transformer
-        self.ast_transformer = ast_transformer
-        self.needs_static_script_compilation = needs_static_script_compilation
-        self.allow_mixed_parameter_styles = allow_mixed_parameter_styles
-        self.preserve_parameter_format = preserve_parameter_format
-        self.preserve_original_params_for_many = preserve_original_params_for_many
-        self.strict_named_parameters = strict_named_parameters
-        self.json_serializer = json_serializer
-        self.json_deserializer = json_deserializer
+        self.default_execution_parameter_style: Final[ParameterStyle] = (
+            default_execution_parameter_style or default_parameter_style
+        )
+        self.type_coercion_map: dict[type, Callable[[Any], Any]] = _CoercionMap(type_coercion_map)
+        self.has_native_list_expansion: Final[bool] = has_native_list_expansion
+        self.output_transformer: Final[Callable[[str, Any], tuple[str, Any]] | None] = output_transformer
+        self.ast_transformer: Final[Callable[[Any, Any, ParameterProfile, bool], tuple[Any, Any]] | None] = (
+            ast_transformer
+        )
+        self.needs_static_script_compilation: Final[bool] = needs_static_script_compilation
+        self.allow_mixed_parameter_styles: Final[bool] = allow_mixed_parameter_styles
+        self.preserve_parameter_format: Final[bool] = preserve_parameter_format
+        self.preserve_original_params_for_many: Final[bool] = preserve_original_params_for_many
+        self.strict_named_parameters: Final[bool] = strict_named_parameters
+        self.json_serializer: Final[Callable[[Any], str] | None] = json_serializer
+        self.json_deserializer: Final[Callable[[str], Any] | None] = json_deserializer
         self._hash_cache: int | None = None
         self._coercion_dispatcher: TypeDispatcher[Callable[[Any], Any]] | None = None
         self._coercion_fallbacks: tuple[tuple[type, Callable[[Any], Any]], ...] | None = None
-        self._default_style_value: str = default_parameter_style.value
-        self._default_execution_style_value: str = self.default_execution_parameter_style.value
-        self._positional_default_execution: bool = self.default_execution_parameter_style in _POSITIONAL_STYLES
-        self._supports_named_execution: bool = bool(
+        self._coercion_version: int = 0
+        self._default_style_value: Final[str] = default_parameter_style.value
+        self._default_execution_style_value: Final[str] = self.default_execution_parameter_style.value
+        self._positional_default_execution: Final[bool] = self.default_execution_parameter_style in _POSITIONAL_STYLES
+        self._supports_named_execution: Final[bool] = bool(
             self.supported_execution_parameter_styles
             and (
                 ParameterStyle.NAMED_PYFORMAT in self.supported_execution_parameter_styles
@@ -393,6 +545,15 @@ class ParameterStyleConfig:
         )
 
     def replace(self, **overrides: Any) -> "ParameterStyleConfig":
+        coercion_map = self.type_coercion_map
+        inherited_version: int | None = None
+        if "type_coercion_map" not in overrides and type(coercion_map) is _CoercionMap:
+            version_before = coercion_map._version
+            copied_coercion_map = dict(coercion_map)
+            if coercion_map._version == version_before:
+                inherited_version = version_before
+        else:
+            copied_coercion_map = dict(coercion_map)
         data: dict[str, Any] = {
             "default_parameter_style": self.default_parameter_style,
             "supported_parameter_styles": set(self.supported_parameter_styles),
@@ -402,7 +563,7 @@ class ParameterStyleConfig:
                 else None
             ),
             "default_execution_parameter_style": self.default_execution_parameter_style,
-            "type_coercion_map": dict(self.type_coercion_map),
+            "type_coercion_map": copied_coercion_map,
             "has_native_list_expansion": self.has_native_list_expansion,
             "needs_static_script_compilation": self.needs_static_script_compilation,
             "allow_mixed_parameter_styles": self.allow_mixed_parameter_styles,
@@ -415,7 +576,10 @@ class ParameterStyleConfig:
             "json_deserializer": self.json_deserializer,
         }
         data.update(overrides)
-        return ParameterStyleConfig(**data)
+        result = ParameterStyleConfig(**data)
+        if inherited_version is not None and type(result.type_coercion_map) is _CoercionMap:
+            result.type_coercion_map._version = inherited_version
+        return result
 
     def with_json_serializers(
         self,
@@ -474,28 +638,34 @@ class DriverParameterProfile:
         statement_kwargs: "Mapping[str, object] | None" = None,
         strict_named_parameters: bool = True,
     ) -> None:
-        self.name = name
-        self.default_style = default_style
-        self.supported_styles = frozenset(supported_styles)
-        self.default_execution_style = default_execution_style
-        self.supported_execution_styles = (
+        self.name: Final[str] = name
+        self.default_style: Final[ParameterStyle] = default_style
+        self.supported_styles: Final[frozenset[ParameterStyle]] = frozenset(supported_styles)
+        self.default_execution_style: Final[ParameterStyle] = default_execution_style
+        self.supported_execution_styles: Final[frozenset[ParameterStyle] | None] = (
             frozenset(supported_execution_styles) if supported_execution_styles is not None else None
         )
-        self.has_native_list_expansion = has_native_list_expansion
-        self.preserve_parameter_format = preserve_parameter_format
-        self.needs_static_script_compilation = needs_static_script_compilation
-        self.allow_mixed_parameter_styles = allow_mixed_parameter_styles
-        self.preserve_original_params_for_many = preserve_original_params_for_many
-        self.strict_named_parameters = strict_named_parameters
-        self.json_serializer_strategy = json_serializer_strategy
-        self.custom_type_coercions = (
+        self.has_native_list_expansion: Final[bool] = has_native_list_expansion
+        self.preserve_parameter_format: Final[bool] = preserve_parameter_format
+        self.needs_static_script_compilation: Final[bool] = needs_static_script_compilation
+        self.allow_mixed_parameter_styles: Final[bool] = allow_mixed_parameter_styles
+        self.preserve_original_params_for_many: Final[bool] = preserve_original_params_for_many
+        self.strict_named_parameters: Final[bool] = strict_named_parameters
+        self.json_serializer_strategy: Final[Literal["driver", "helper", "none"]] = json_serializer_strategy
+        self.custom_type_coercions: Final[Mapping[type, Callable[[Any], Any]]] = (
             MappingProxyType(dict(custom_type_coercions)) if custom_type_coercions else MappingProxyType({})
         )
-        self.default_output_transformer = default_output_transformer
-        self.default_ast_transformer = default_ast_transformer
-        self.extras = MappingProxyType(dict(extras)) if extras else MappingProxyType({})
-        self.default_dialect = default_dialect
-        self.statement_kwargs = MappingProxyType(dict(statement_kwargs)) if statement_kwargs else MappingProxyType({})
+        self.default_output_transformer: Final[Callable[[str, Any], tuple[str, Any]] | None] = (
+            default_output_transformer
+        )
+        self.default_ast_transformer: Final[Callable[[Any, Any, ParameterProfile, bool], tuple[Any, Any]] | None] = (
+            default_ast_transformer
+        )
+        self.extras: Final[Mapping[str, object]] = MappingProxyType(dict(extras)) if extras else MappingProxyType({})
+        self.default_dialect: Final[str | None] = default_dialect
+        self.statement_kwargs: Final[Mapping[str, object]] = (
+            MappingProxyType(dict(statement_kwargs)) if statement_kwargs else MappingProxyType({})
+        )
 
     def __reduce__(self) -> "tuple[Any, ...]":
         """Reconstruct via the public ctor so copy/pickle work on mypyc native classes."""
@@ -530,15 +700,22 @@ class ParameterProfile:
     """Aggregate metadata describing detected parameters."""
 
     __slots__ = PARAMETER_PROFILE_SLOTS
-    _all_occurrence_keyed: bool
-    _expected_named_keys: "frozenset[str] | None"
-    _has_named_style: bool
-    _has_positional_style: bool
-    _simple_positional_count: int
-    is_positional_only: bool
-    named_parameters: tuple[str, ...]
-    reused_ordinals: tuple[int, ...]
-    styles: tuple[str, ...]
+    _all_occurrence_keyed: Final[bool]
+    _expected_named_keys: Final[frozenset[str] | None]
+    _explicit_named_parameters: Final[tuple[str, ...]]
+    _has_named_style: Final[bool]
+    _has_positional_style: Final[bool]
+    _index_order: Final[tuple[int, ...]]
+    _ordinal_by_name: Final[dict[str, int] | None]
+    _parameters: Final[tuple[ParameterInfo, ...]]
+    _placeholder_counts: Final[dict[str, int]]
+    _simple_positional_count: Final[int]
+    _slot_indexes: Final[tuple[int, ...]]
+    _unique_named_parameters: Final[tuple[str, ...]]
+    is_positional_only: Final[bool]
+    named_parameters: Final[tuple[str, ...]]
+    reused_ordinals: Final[tuple[int, ...]]
+    styles: Final[tuple[str, ...]]
 
     def __init__(self, parameters: "Sequence[ParameterInfo] | None" = None) -> None:
         param_tuple: tuple[ParameterInfo, ...] = (
@@ -547,105 +724,146 @@ class ParameterProfile:
         self._parameters = param_tuple
 
         if not param_tuple:
-            self.styles = ()
-            self.is_positional_only = False
-            self._placeholder_counts = {}
-            self.reused_ordinals = ()
-            self.named_parameters = ()
-            self._has_positional_style = False
-            self._has_named_style = False
-            self._all_occurrence_keyed = True
-            self._simple_positional_count = 0
-            self._expected_named_keys = None
-            return
+            styles: tuple[str, ...] = ()
+            is_positional_only = False
+            placeholder_counts: dict[str, int] = {}
+            reused_ordinals_tuple: tuple[int, ...] = ()
+            named_tuple: tuple[str, ...] = ()
+            has_positional = False
+            has_named = False
+            all_occurrence_keyed = True
+            simple_positional_count = 0
+            expected_named_keys: frozenset[str] | None = None
+            index_order: tuple[int, ...] = ()
+            slot_indexes: tuple[int, ...] = ()
+            unique_named_parameters: tuple[str, ...] = ()
+            explicit_named: tuple[str, ...] = ()
+            ordinal_by_name: dict[str, int] | None = None
+        else:
+            first_style = param_tuple[0].style
+            first_style_value = first_style.value
+            unique_styles: set[str] | None = None
+            placeholder_counts = {}
+            reused_ordinals_list: list[int] = []
+            named_parameters_list: list[str] = []
+            ordinal_by_name = None
+            has_positional = False
+            has_named = False
+            all_occurrence_keyed = True
+            all_simple_occurrence = (
+                first_style is ParameterStyle.QMARK or first_style is ParameterStyle.POSITIONAL_PYFORMAT
+            )
+            all_indexed = first_style is ParameterStyle.NUMERIC or first_style is ParameterStyle.POSITIONAL_COLON
+            index_values: set[int] | None = set() if all_indexed else None
+            all_plain_named = first_style in _NAMED_STYLES
 
-        first_style = param_tuple[0].style
-        first_style_value = first_style.value
-        unique_styles: set[str] | None = None
-        placeholder_counts: dict[str, int] = {}
-        reused_ordinals: list[int] = []
-        named_parameters: list[str] = []
-        has_positional = False
-        has_named = False
-        all_occurrence_keyed = True
-        all_simple_occurrence = first_style is ParameterStyle.QMARK or first_style is ParameterStyle.POSITIONAL_PYFORMAT
-        all_indexed = first_style is ParameterStyle.NUMERIC or first_style is ParameterStyle.POSITIONAL_COLON
-        index_values: set[int] | None = set() if all_indexed else None
-        all_plain_named = first_style in _NAMED_STYLES
-
-        for idx, param in enumerate(param_tuple):
-            style = param.style
-            if style is not first_style:
-                all_simple_occurrence = False
-                all_indexed = False
-                if unique_styles is None:
-                    unique_styles = {first_style_value, style.value}
+            for idx, param in enumerate(param_tuple):
+                style = param.style
+                if style is not first_style:
+                    all_simple_occurrence = False
+                    all_indexed = False
+                    if unique_styles is None:
+                        unique_styles = {first_style_value, style.value}
+                    else:
+                        unique_styles.add(style.value)
+                if style in _POSITIONAL_STYLES:
+                    has_positional = True
+                    if style is not ParameterStyle.QMARK and style is not ParameterStyle.POSITIONAL_PYFORMAT:
+                        all_occurrence_keyed = False
                 else:
-                    unique_styles.add(style.value)
-            if style in _POSITIONAL_STYLES:
-                has_positional = True
-                if style is not ParameterStyle.QMARK and style is not ParameterStyle.POSITIONAL_PYFORMAT:
                     all_occurrence_keyed = False
-            else:
-                all_occurrence_keyed = False
-                if style in _NAMED_STYLES:
-                    has_named = True
+                    if style in _NAMED_STYLES:
+                        has_named = True
 
-            placeholder = param.placeholder_text
-            current_count = placeholder_counts.get(placeholder, 0)
-            placeholder_counts[placeholder] = current_count + 1
-            if current_count:
-                reused_ordinals.append(param.ordinal)
+                placeholder = param.placeholder_text
+                current_count = placeholder_counts.get(placeholder, 0)
+                placeholder_counts[placeholder] = current_count + 1
+                if current_count:
+                    reused_ordinals_list.append(param.ordinal)
 
-            name = param.name
-            if name is not None:
-                named_parameters.append(name)
+                name = param.name
+                if name is not None:
+                    named_parameters_list.append(name)
+                    if ordinal_by_name is None:
+                        ordinal_by_name = {name: param.ordinal}
+                    elif name not in ordinal_by_name:
+                        ordinal_by_name[name] = param.ordinal
 
-            if all_simple_occurrence and param.ordinal != idx:
-                all_simple_occurrence = False
-            if all_indexed and index_values is not None:
-                if name and name.isascii() and name.isdigit():
-                    parsed_index = int(name) - 1
-                    if parsed_index >= 0:
-                        index_values.add(parsed_index)
+                if all_simple_occurrence and param.ordinal != idx:
+                    all_simple_occurrence = False
+                if all_indexed and index_values is not None:
+                    if name and name.isascii() and name.isdigit():
+                        parsed_index = int(name) - 1
+                        if parsed_index >= 0:
+                            index_values.add(parsed_index)
+                        else:
+                            all_indexed = False
                     else:
                         all_indexed = False
-                else:
-                    all_indexed = False
-            if all_plain_named and (
-                style not in _NAMED_STYLES or not name or name.startswith("$") or name.isdigit() or placeholder == name
-            ):
-                all_plain_named = False
+                if all_plain_named and (
+                    style not in _NAMED_STYLES
+                    or not name
+                    or name.startswith("$")
+                    or name.isdigit()
+                    or placeholder == name
+                ):
+                    all_plain_named = False
 
-        if unique_styles is None:
-            self.styles = (first_style_value,)
-            self.is_positional_only = has_positional
-        else:
-            self.styles = tuple(sorted(unique_styles))
-            self.is_positional_only = all(style in _POSITIONAL_STYLE_VALUES for style in self.styles)
+            if unique_styles is None:
+                styles = (first_style_value,)
+                is_positional_only = has_positional
+            else:
+                styles = tuple(sorted(unique_styles))
+                is_positional_only = all(style in _POSITIONAL_STYLE_VALUES for style in styles)
 
+            reused_ordinals_tuple = tuple(reused_ordinals_list)
+            named_tuple = tuple(named_parameters_list)
+            explicit_named = tuple(ordinal_by_name) if ordinal_by_name is not None else ()
+            if named_tuple:
+                index_order, slot_indexes = _compute_profile_name_indexes(named_tuple)
+            else:
+                index_order = ()
+                slot_indexes = ()
+
+            if not has_named:
+                unique_named_parameters = ()
+            elif all_plain_named or (len(named_parameters_list) == len(param_tuple) and all(named_parameters_list)):
+                unique_named_parameters = explicit_named
+            else:
+                unique_named_parameters = tuple(
+                    dict.fromkeys([param.name or f"param_{param.ordinal}" for param in param_tuple])
+                )
+
+            if all_simple_occurrence:
+                simple_positional_count = len(param_tuple)
+            elif all_indexed and index_values and min(index_values) == 0 and max(index_values) == len(index_values) - 1:
+                simple_positional_count = len(index_values)
+            else:
+                simple_positional_count = -1
+
+            if all_plain_named:
+                expected_named = frozenset(explicit_named)
+                expected_named_keys = (
+                    None if any(param.placeholder_text in expected_named for param in param_tuple) else expected_named
+                )
+            else:
+                expected_named_keys = None
+
+        self.styles = styles
+        self.is_positional_only = is_positional_only
         self._placeholder_counts = placeholder_counts
-        self.reused_ordinals = tuple(reused_ordinals)
-        self.named_parameters = tuple(named_parameters)
+        self.reused_ordinals = reused_ordinals_tuple
+        self.named_parameters = named_tuple
         self._has_positional_style = has_positional
         self._has_named_style = has_named
         self._all_occurrence_keyed = all_occurrence_keyed
-
-        if all_simple_occurrence:
-            self._simple_positional_count = len(param_tuple)
-        elif all_indexed and index_values and min(index_values) == 0 and max(index_values) == len(index_values) - 1:
-            self._simple_positional_count = len(index_values)
-        else:
-            self._simple_positional_count = -1
-
-        if all_plain_named:
-            expected_named = frozenset(named_parameters)
-            if any(param.placeholder_text in expected_named for param in param_tuple):
-                self._expected_named_keys = None
-            else:
-                self._expected_named_keys = expected_named
-        else:
-            self._expected_named_keys = None
+        self._ordinal_by_name = ordinal_by_name
+        self._explicit_named_parameters = explicit_named
+        self._index_order = index_order
+        self._slot_indexes = slot_indexes
+        self._unique_named_parameters = unique_named_parameters
+        self._simple_positional_count = simple_positional_count
+        self._expected_named_keys = expected_named_keys
 
     def __reduce__(self) -> "tuple[Any, ...]":
         """Reconstruct via ``ParameterProfile(parameters)`` — fully rebuilds derived state."""
@@ -691,16 +909,26 @@ class ParameterProcessingResult:
         applied_wrap_types: bool = False,
         placeholder_only: bool = False,
         needs_coercion: bool = True,
+        coercion_version: int = 0,
+        index_order: "tuple[int, ...] | None" = None,
     ) -> None:
-        self.sql = sql
-        self.parameters = parameters
-        self.parameter_profile = parameter_profile
-        self.sqlglot_sql = sqlglot_sql or sql
-        self.parsed_expression = parsed_expression
-        self.input_named_parameters = input_named_parameters or ()
-        self.applied_wrap_types = applied_wrap_types
-        self.placeholder_only = placeholder_only
-        self.needs_coercion = needs_coercion
+        self.sql: Final[str] = sql
+        self.parameters: Final[Any] = parameters
+        self.parameter_profile: Final[ParameterProfile] = parameter_profile
+        self.sqlglot_sql: Final[str] = sqlglot_sql or sql
+        self.parsed_expression: Final[Any] = parsed_expression
+        named_params = input_named_parameters or ()
+        self.input_named_parameters: Final[tuple[str, ...]] = named_params
+        self.applied_wrap_types: Final[bool] = applied_wrap_types
+        self.placeholder_only: Final[bool] = placeholder_only
+        self.needs_coercion: Final[bool] = needs_coercion
+        self._coercion_version: Final[int] = coercion_version
+        resolved_index_order = (
+            index_order
+            if index_order is not None
+            else _compute_index_order(named_params, parameter_profile._all_occurrence_keyed)
+        )
+        self._index_order: Final[tuple[int, ...]] = resolved_index_order
 
     def __iter__(self) -> "Generator[str | Any, Any, None]":
         yield self.sql

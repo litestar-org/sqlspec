@@ -9,15 +9,19 @@ import math
 import os
 import re
 import secrets
-import time
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
-from typing import Any, final
+from typing import Any, Final, final
 from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
+
+try:
+    from librt import time
+except ImportError:
+    import time  # type: ignore[no-redef]
 
 try:
     from librt.base64 import b64encode as _b64encode
@@ -77,8 +81,11 @@ class DecodedCursor:
     __slots__ = ("backward", "values")
 
     def __init__(self, values: tuple[Any, ...], backward: bool) -> None:
-        self.values = values
-        self.backward = backward
+        self.values: Final[tuple[Any, ...]] = values
+        self.backward: Final[bool] = backward
+
+    def __reduce__(self) -> "tuple[type[DecodedCursor], tuple[tuple[Any, ...], bool]]":
+        return (DecodedCursor, (self.values, self.backward))
 
 
 _ENCODERS: dict[type, tuple[str, Callable[[Any], str]]] = {

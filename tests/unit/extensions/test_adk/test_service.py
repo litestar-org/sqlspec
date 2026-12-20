@@ -402,7 +402,6 @@ def _make_event(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.anyio
 async def test_append_event_calls_append_event_and_update_state() -> None:
     """append_event must call append_event_and_update_state, not the old append_event."""
     store = MockStore()
@@ -417,7 +416,6 @@ async def test_append_event_calls_append_event_and_update_state() -> None:
     )
 
 
-@pytest.mark.anyio
 async def test_append_event_uses_returned_record_no_extra_get_session() -> None:
     """The post-append get_session round-trip must be eliminated.
 
@@ -440,7 +438,6 @@ async def test_append_event_uses_returned_record_no_extra_get_session() -> None:
     )
 
 
-@pytest.mark.anyio
 async def test_append_event_persists_updated_state() -> None:
     """append_event persists the state AFTER applying event.actions.state_delta."""
     store = MockStore()
@@ -456,7 +453,6 @@ async def test_append_event_persists_updated_state() -> None:
     assert last_call["state"]["key"] == "v1"
 
 
-@pytest.mark.anyio
 async def test_append_event_strips_temp_from_persisted_state() -> None:
     """temp: keys are removed before state persistence."""
     store = MockStore()
@@ -473,7 +469,6 @@ async def test_append_event_strips_temp_from_persisted_state() -> None:
     assert persisted_state["key"] == "v"
 
 
-@pytest.mark.anyio
 async def test_append_event_strips_temp_state_delta_from_persisted_state() -> None:
     """temp: keys added via state_delta are also stripped before persisting."""
     store = MockStore()
@@ -490,7 +485,6 @@ async def test_append_event_strips_temp_state_delta_from_persisted_state() -> No
     assert persisted_state["regular"] == "updated"
 
 
-@pytest.mark.anyio
 async def test_append_event_skips_partial_events() -> None:
     """Partial events are not persisted to the store."""
     store = MockStore()
@@ -506,7 +500,6 @@ async def test_append_event_skips_partial_events() -> None:
     assert result.partial is True
 
 
-@pytest.mark.anyio
 async def test_append_event_passes_correct_session_id_to_store() -> None:
     """append_event_and_update_state receives the correct session_id."""
     store = MockStore()
@@ -521,7 +514,6 @@ async def test_append_event_passes_correct_session_id_to_store() -> None:
     assert last_call["session_id"] == "my-unique-session-id"
 
 
-@pytest.mark.anyio
 async def test_append_event_event_record_has_5_keys() -> None:
     """The event_record passed to the store has exactly the clean-break schema keys."""
     store = MockStore()
@@ -544,7 +536,6 @@ async def test_append_event_event_record_has_5_keys() -> None:
     }
 
 
-@pytest.mark.anyio
 async def test_append_event_returns_the_event() -> None:
     """append_event returns the event after persisting."""
     store = MockStore()
@@ -563,7 +554,6 @@ async def test_append_event_returns_the_event() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.anyio
 async def test_create_session_strips_temp_keys_from_initial_state() -> None:
     """create_session filters temp: keys and splits app state before storing."""
     store = MockStore()
@@ -582,7 +572,6 @@ async def test_create_session_strips_temp_keys_from_initial_state() -> None:
     assert store.get_app_state_calls == 0
 
 
-@pytest.mark.anyio
 async def test_create_session_supports_sync_store() -> None:
     """The ADK async service bridges sync stores at the service boundary."""
     store = SyncStore()
@@ -602,7 +591,6 @@ async def test_create_session_supports_sync_store() -> None:
     assert session.state == {"x": 1, "app:mode": "prod", "user:theme": "dark"}
 
 
-@pytest.mark.anyio
 async def test_create_session_with_only_temp_state_persists_empty() -> None:
     """create_session with only temp: state persists empty state dict."""
     store = MockStore()
@@ -613,7 +601,6 @@ async def test_create_session_with_only_temp_state_persists_empty() -> None:
     assert store.create_session_calls[0]["state"] == {}
 
 
-@pytest.mark.anyio
 async def test_create_session_none_state_persists_empty() -> None:
     """create_session with state=None persists empty state dict."""
     store = MockStore()
@@ -624,7 +611,6 @@ async def test_create_session_none_state_persists_empty() -> None:
     assert store.create_session_calls[0]["state"] == {}
 
 
-@pytest.mark.anyio
 async def test_create_session_generates_uuid_if_no_session_id() -> None:
     """create_session generates a UUID if no session_id is provided."""
     store = MockStore()
@@ -636,7 +622,6 @@ async def test_create_session_generates_uuid_if_no_session_id() -> None:
     assert len(session.id) > 0
 
 
-@pytest.mark.anyio
 async def test_create_session_uses_provided_session_id() -> None:
     """create_session uses the caller-provided session_id."""
     store = MockStore()
@@ -647,7 +632,6 @@ async def test_create_session_uses_provided_session_id() -> None:
     assert session.id == "my-id"
 
 
-@pytest.mark.anyio
 async def test_create_session_splits_user_state_from_session_row() -> None:
     """create_session persists user: keys via atomic user_state_delta in the store."""
     store = MockStore()
@@ -664,7 +648,6 @@ async def test_create_session_splits_user_state_from_session_row() -> None:
     assert session.state == {"x": 1, "app:existing": "yes", "user:theme": "dark"}
 
 
-@pytest.mark.anyio
 async def test_append_event_forwards_only_deltas_and_merges_concurrent_store_state() -> None:
     """append_event delegates delta merging to the store without Python pre-reads."""
     store = MockStore()
@@ -692,7 +675,6 @@ async def test_append_event_forwards_only_deltas_and_merges_concurrent_store_sta
     }
 
 
-@pytest.mark.anyio
 async def test_get_session_num_recent_events_zero_returns_no_events_without_store_query() -> None:
     """ADK documents num_recent_events=0 as returning no events."""
     store = MockStore()
@@ -707,7 +689,6 @@ async def test_get_session_num_recent_events_zero_returns_no_events_without_stor
     assert store.get_events_calls == []
 
 
-@pytest.mark.anyio
 async def test_get_user_state_strips_user_prefixes() -> None:
     """BaseSessionService.get_user_state returns unprefixed keys."""
     store = MockStore()
@@ -717,7 +698,6 @@ async def test_get_user_state_strips_user_prefixes() -> None:
     assert await service.get_user_state(app_name="app", user_id="u1") == {"theme": "dark", "raw": "kept"}
 
 
-@pytest.mark.anyio
 async def test_append_event_raises_on_stale_marker() -> None:
     """append_event raises StaleSessionError when _storage_update_marker doesn't match storage."""
     from sqlspec.extensions.adk.converters import compute_update_marker
@@ -735,7 +715,6 @@ async def test_append_event_raises_on_stale_marker() -> None:
     assert not store.append_event_and_update_state_called
 
 
-@pytest.mark.anyio
 async def test_append_event_raises_on_stale_timestamp() -> None:
     """append_event raises StaleSessionError when storage update_time > session.last_update_time."""
     store = StaleDetectionStore(stale_timestamp=True)
@@ -751,7 +730,6 @@ async def test_append_event_raises_on_stale_timestamp() -> None:
     assert not store.append_event_and_update_state_called
 
 
-@pytest.mark.anyio
 async def test_append_event_raises_when_session_not_found() -> None:
     """append_event raises SessionNotFoundError when the session no longer exists in storage."""
     store = MissingSessionStore()
@@ -765,7 +743,6 @@ async def test_append_event_raises_when_session_not_found() -> None:
     assert not store.append_event_and_update_state_called
 
 
-@pytest.mark.anyio
 async def test_append_event_sets_storage_update_marker() -> None:
     """After a successful append, session._storage_update_marker is set."""
     from sqlspec.extensions.adk.converters import compute_update_marker
@@ -781,7 +758,6 @@ async def test_append_event_sets_storage_update_marker() -> None:
     assert session._storage_update_marker == expected_marker
 
 
-@pytest.mark.anyio
 async def test_append_event_updates_inmemory_after_persist() -> None:
     """In-memory session.events is only updated after persistence succeeds."""
 
@@ -813,7 +789,6 @@ async def test_append_event_updates_inmemory_after_persist() -> None:
     assert session.state["key"] == "original"
 
 
-@pytest.mark.anyio
 async def test_create_session_sets_storage_update_marker() -> None:
     """create_session returns a Session with _storage_update_marker set."""
     store = MockStore()
@@ -829,7 +804,6 @@ async def test_create_session_sets_storage_update_marker() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.anyio
 async def test_list_sessions_forwards_explicit_order_and_page() -> None:
     """Explicit ordering and page bounds reach the store unchanged."""
     store = MockStore()
@@ -844,7 +818,6 @@ async def test_list_sessions_forwards_explicit_order_and_page() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_list_sessions_forwards_recent_first_defaults() -> None:
     """Omitting the options keeps the historical recent-first listing."""
     store = MockStore()
@@ -857,7 +830,6 @@ async def test_list_sessions_forwards_recent_first_defaults() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_list_sessions_zero_limit_skips_the_store() -> None:
     """A zero limit answers with an empty response without any store call."""
     store = MockStore()
@@ -881,7 +853,6 @@ async def test_list_sessions_zero_limit_skips_the_store() -> None:
         pytest.param({"offset": 10}, id="unbounded-offset"),
     ],
 )
-@pytest.mark.anyio
 async def test_list_sessions_rejects_invalid_options_before_store_io(options: "dict[str, Any]") -> None:
     """Invalid ordering or paging fails before the store is reached."""
     store = MockStore()
@@ -909,7 +880,6 @@ def test_service_and_store_contracts_share_session_list_options() -> None:
     assert service_options == options(BaseSyncADKStore.list_sessions)
 
 
-@pytest.mark.anyio
 async def test_create_session_strips_whitespace_and_rejects_duplicate_session_id() -> None:
     """create_session strips session_id whitespace and raises AlreadyExistsError when session exists."""
     store = MockStore()
@@ -926,7 +896,6 @@ async def test_create_session_strips_whitespace_and_rejects_duplicate_session_id
     assert blank_session.id != "custom-id"
 
 
-@pytest.mark.anyio
 async def test_create_session_converts_unique_violation_to_already_exists_error() -> None:
     """create_session maps UniqueViolationError on race condition to AlreadyExistsError."""
 
@@ -951,7 +920,6 @@ async def test_create_session_converts_unique_violation_to_already_exists_error(
         await service.create_session(app_name="app", user_id="u1", session_id="raced-id")
 
 
-@pytest.mark.anyio
 async def test_append_event_deduplicates_redelivered_event() -> None:
     """append_event drops re-delivered equal events with matching id without hitting the store again."""
     store = MockStore()
@@ -969,7 +937,6 @@ async def test_append_event_deduplicates_redelivered_event() -> None:
     assert len(session.events) == 1
 
 
-@pytest.mark.anyio
 async def test_append_event_markerless_session_matching_storage_revision_succeeds() -> None:
     """A marker-less session whose events still match stored events adopts the storage marker and succeeds."""
     existing_event = _make_event(invocation_id="inv-0")
@@ -987,7 +954,6 @@ async def test_append_event_markerless_session_matching_storage_revision_succeed
     assert len(session.events) == 2
 
 
-@pytest.mark.anyio
 async def test_create_and_append_coerce_state_via_make_json_safe_state() -> None:
     """create_session and append_event coerce non-JSON-primitive values via make_json_safe_state."""
     store = MockStore()
@@ -1010,7 +976,6 @@ async def test_create_and_append_coerce_state_via_make_json_safe_state() -> None
     assert isinstance(persisted_append["updated_at"], str)
 
 
-@pytest.mark.anyio
 async def test_session_service_context_manager_and_lock_cleanup() -> None:
     """SQLSpecSessionService supports async context manager and cleans up per-session locks."""
 

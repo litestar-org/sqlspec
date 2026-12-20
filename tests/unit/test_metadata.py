@@ -13,6 +13,7 @@ from sqlspec import __metadata__ as sqlspec_metadata
 PYPROJECT_PATH = Path(__file__).resolve().parents[2] / "pyproject.toml"
 
 
+@pytest.mark.repo_meta
 @pytest.mark.parametrize(("metadata_attr", "pyproject_key"), [("__version__", "version"), ("__project__", "name")])
 def test_metadata_matches_pyproject(metadata_attr: str, pyproject_key: str) -> None:
     """Static metadata constants match authoritative pyproject.toml values."""

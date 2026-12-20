@@ -410,7 +410,10 @@ async def test_select_to_storage_routes_through_hook(
     """Client-side select_to_storage routes query execution through _select_for_storage."""
     import pyarrow as pa
 
-    module = importlib.import_module(adapter_module)
+    try:
+        module = importlib.import_module(adapter_module)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"optional adapter dependency unavailable ({adapter_module}): {exc}")
     cls = getattr(module, class_name)
     driver = cls(connection=MagicMock(), driver_features={"storage_capabilities": {"arrow_export_enabled": True}})
     calls: list[Any] = []

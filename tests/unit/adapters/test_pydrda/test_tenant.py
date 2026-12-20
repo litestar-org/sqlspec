@@ -22,8 +22,6 @@ from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, T
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 from tests.unit.adapters.test_pydrda._fakes import FakeSocket
 
-pytestmark = pytest.mark.anyio
-
 
 class GlobalVariableSession:
     """Model Db2 DRDA session global variables at the cursor boundary."""

@@ -245,7 +245,6 @@ def test_cockroach_psycopg_sync_load_from_storage_rejects_read_only_session(monk
     execute_native.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_async_load_from_storage_rejects_read_only_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -306,7 +305,6 @@ def test_cockroach_psycopg_sync_select_to_storage_guards_unsafe_selects(
     execute_native.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "sql", ["WITH d AS (DELETE FROM items RETURNING *) SELECT * FROM d", "SELECT nextval('items_seq')"]
 )
@@ -352,7 +350,6 @@ def test_cockroach_psycopg_native_export_telemetry_sanitizes_uri_credentials() -
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.anyio
 async def test_cockroach_psycopg_select_to_storage_sanitizes_telemetry_but_binds_full_uri(
     monkeypatch: pytest.MonkeyPatch, asynchronous: bool
 ) -> None:

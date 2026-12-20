@@ -1,8 +1,6 @@
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any
 
-import pytest
-
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
 from sqlspec.core import StatementConfig
 from sqlspec.core.config_runtime import (
@@ -22,10 +20,6 @@ from sqlspec.driver import (
     SyncDataDictionaryBase,
     SyncDriverAdapterBase,
 )
-from tests.conftest import requires_interpreted
-
-pytestmark = requires_interpreted
-
 
 if TYPE_CHECKING:
     _NoPoolSyncConfigBase = NoPoolSyncConfig[Any, "_DummyDriver"]
@@ -344,7 +338,6 @@ def test_close_sync_pool_emits_observability_once() -> None:
     assert emitted == [pool]
 
 
-@pytest.mark.anyio
 async def test_create_async_pool_emits_observability_once() -> None:
     emitted: list[object] = []
     created: list[object] = []
@@ -362,7 +355,6 @@ async def test_create_async_pool_emits_observability_once() -> None:
     assert emitted == [pool]
 
 
-@pytest.mark.anyio
 async def test_close_async_pool_emits_observability_once() -> None:
     closed: list[str] = []
     emitted: list[object] = []

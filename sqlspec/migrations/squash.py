@@ -125,7 +125,6 @@ class DDLStateFolder:
         "_current_origin",
         "_current_text",
         "_dialect",
-        "_dialect_impl",
         "_dml",
         "_dml_touched",
         "_dml_written",
@@ -133,6 +132,7 @@ class DDLStateFolder:
         "_order",
         "_schemas",
         "_sequences",
+        "_sqlglot_dialect",
         "_tables",
         "_views",
     )
@@ -140,7 +140,7 @@ class DDLStateFolder:
     def __init__(self, dialect: str | None = None) -> None:
         normalized_dialect = "mysql" if dialect == "mariadb" else dialect
         self._dialect = normalized_dialect
-        self._dialect_impl: Dialect = Dialect.get_or_raise(normalized_dialect)
+        self._sqlglot_dialect: Dialect = Dialect.get_or_raise(normalized_dialect)
         self._schemas: dict[str, _FoldedStatement] = {}
         self._sequences: dict[str, _FoldedStatement] = {}
         self._tables: dict[str, _FoldedStatement] = {}
@@ -207,7 +207,7 @@ class DDLStateFolder:
     def _split_statements(self, sql: str) -> list[tuple[str, exp.Expr, list[Token]]]:
         self._current_text = sql.strip()
         try:
-            tokens = self._dialect_impl.tokenize(sql)
+            tokens = self._sqlglot_dialect.tokenize(sql)
         except TokenError as error:
             msg = f"it could not be tokenized ({error})"
             raise with_cause(self._refusal(msg), error) from error
@@ -226,7 +226,7 @@ class DDLStateFolder:
             text = sql[chunk[0].start : chunk[-1].end + 1]
             self._current_text = text
             try:
-                parsed = self._dialect_impl.parser().parse(chunk, sql)
+                parsed = self._sqlglot_dialect.parser().parse(chunk, sql)
             except ParseError as error:
                 msg = "SQLGlot cannot parse it"
                 raise with_cause(self._refusal(msg), error) from error
@@ -286,7 +286,7 @@ class DDLStateFolder:
         matched: int | None = None
         for last in range(first, min(first + _MAX_TYPE_TOKENS, len(tokens))):
             try:
-                parsed = self._dialect_impl.parser(error_level=ErrorLevel.IMMEDIATE).parse_into(
+                parsed = self._sqlglot_dialect.parser(error_level=ErrorLevel.IMMEDIATE).parse_into(
                     exp.DataType, tokens[first : last + 1], sql
                 )
             except ParseError:
@@ -1510,7 +1510,7 @@ class DDLStateFolder:
         """
         try:
             rendered = expr.sql(dialect=self._dialect, unsupported_level=ErrorLevel.IGNORE)
-            reparsed = [node for node in self._dialect_impl.parse(rendered) if node is not None]
+            reparsed = [node for node in self._sqlglot_dialect.parse(rendered) if node is not None]
         except (ParseError, TokenError):
             return False
         if self._type_signature([expr]) != self._type_signature(reparsed):
@@ -1524,7 +1524,7 @@ class DDLStateFolder:
             for node, arg_key, kind in original_kinds:
                 node.set(arg_key, kind)
         try:
-            masked_tokens = self._dialect_impl.tokenize(masked)
+            masked_tokens = self._sqlglot_dialect.tokenize(masked)
         except TokenError:
             return False
         skipped = {position for _, _, first, last in spans for position in range(first, last + 1)}
@@ -1577,7 +1577,7 @@ class DDLStateFolder:
         return node.name.lower()
 
     def _ident_key(self, ident: exp.Identifier) -> str:
-        return self._dialect_impl.normalize_identifier(ident.copy()).name
+        return self._sqlglot_dialect.normalize_identifier(ident.copy()).name
 
     def _index_catalog_key(self, base_name: str, table_key: str) -> str:
         if (self._dialect or "") in _MYSQL_FAMILY | {"tsql", "mssql"}:

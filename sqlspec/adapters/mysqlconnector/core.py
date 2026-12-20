@@ -40,6 +40,7 @@ from sqlspec.utils.type_guards import has_lastrowid, has_rowcount, has_sqlstate,
 if TYPE_CHECKING:
     from sqlspec.core.cache import CachedQuery
     from sqlspec.core.parameters._validator import ParameterValidator
+    from sqlspec.core.result._base import RowFormat
     from sqlspec.core.statement import StatementConfig
 
 __all__ = (
@@ -61,6 +62,10 @@ __all__ = (
     "encode_records_for_local_infile",
     "execute_cache_hit",
     "execute_cache_hit_async",
+    "execute_many_cache_hit",
+    "execute_many_cache_hit_async",
+    "execute_raw_select_hit",
+    "execute_raw_select_hit_async",
     "format_identifier",
     "merge_derive_overrides",
     "normalize_execute_many_parameters",
@@ -798,6 +803,240 @@ async def execute_cache_hit_async(
         raise mapped_error from exc
     else:
         return cast("SQLResult", result)
+
+
+def execute_raw_select_hit(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[Callable[[Any], Any], set[int], dict[str, Any] | None]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on a sync mysql-connector connection and return raw rows.
+
+    Args:
+        connection: mysql-connector connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: JSON deserializer, JSON column type codes, and cursor options of the owning session.
+
+    Returns:
+        Tuple of ``(data, column_names, row_format)``, or ``None`` when the statement does not return rows.
+
+    Raises:
+        SQLSpecError: Mapped from any mysql-connector error the statement raises.
+    """
+    _ = sql
+    if not cached.operation_profile.returns_rows:
+        return None
+    compiled_sql = cached.compiled_sql
+    deserializer, json_type_codes, cursor_options = state
+    try:
+        cursor = connection.cursor() if cursor_options is None else connection.cursor(**cursor_options)
+        try:
+            if params:
+                exec_sql, exec_params = prepare_execution_statement(
+                    compiled_sql, params, statement_config.parameter_validator
+                )
+                cursor.execute(exec_sql, exec_params)
+            else:
+                cursor.execute(compiled_sql)
+            fetched_data = cursor.fetchall()
+            rows, column_names, _row_format = collect_rows(
+                fetched_data, resolve_row_plan(cursor.description or None, json_type_codes), deserializer, logger=logger
+            )
+            return rows, column_names, resolve_row_format(rows)
+        finally:
+            raw_connection = getattr(connection, "_cnx", None) or connection
+            with contextlib.suppress(Exception):
+                if getattr(raw_connection, "unread_result", False):
+                    raw_connection.consume_results()
+            with contextlib.suppress(Exception):
+                cursor.close()
+    except MysqlConnectorError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+async def execute_raw_select_hit_async(
+    connection: Any,
+    sql: str,
+    params: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[Callable[[Any], Any], set[int], dict[str, Any] | None]",
+) -> "tuple[list[Any], list[str], RowFormat] | None":
+    """Execute a cached row-returning statement on an async mysql-connector connection and return raw rows.
+
+    Args:
+        connection: mysql-connector async connection to execute on.
+        sql: Raw SQL text the caller passed.
+        params: Parameters the caller passed, already valid for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: JSON deserializer, JSON column type codes, and cursor options of the owning session.
+
+    Returns:
+        Tuple of ``(data, column_names, row_format)``, or ``None`` when the statement does not return rows.
+
+    Raises:
+        SQLSpecError: Mapped from any mysql-connector error the statement raises.
+    """
+    _ = sql
+    if not cached.operation_profile.returns_rows:
+        return None
+    compiled_sql = cached.compiled_sql
+    deserializer, json_type_codes, cursor_options = state
+    try:
+        cursor = await (connection.cursor() if cursor_options is None else connection.cursor(**cursor_options))
+        error: BaseException | None = None
+        outcome: tuple[list[Any], list[str], RowFormat] | None = None
+        try:
+            if params:
+                exec_sql, exec_params = prepare_execution_statement(
+                    compiled_sql, params, statement_config.parameter_validator
+                )
+                await cursor.execute(exec_sql, exec_params)
+            else:
+                await cursor.execute(compiled_sql)
+            fetched_data = await cursor.fetchall()
+            rows, column_names, _row_format = collect_rows(
+                fetched_data, resolve_row_plan(cursor.description or None, json_type_codes), deserializer, logger=logger
+            )
+            outcome = (rows, column_names, resolve_row_format(rows))
+        except BaseException as cleanup_trigger:
+            error = cleanup_trigger
+        raw_connection = getattr(connection, "_cnx", None) or connection
+        with contextlib.suppress(Exception):
+            if getattr(raw_connection, "unread_result", False):
+                await raw_connection.consume_results()
+        with contextlib.suppress(Exception):
+            await cursor.close()
+        if error is not None:
+            raise error
+    except MysqlConnectorError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    else:
+        return outcome
+
+
+def execute_many_cache_hit(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[Callable[[Any], Any], set[int], dict[str, Any] | None]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via sync mysql-connector ``cursor.executemany``.
+
+    Args:
+        connection: mysql-connector connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: JSON deserializer, JSON column type codes, and cursor options of the owning session.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any mysql-connector error the statement raises.
+    """
+    _ = sql
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    exec_sql, exec_params = prepare_execute_many_statement(
+        cached.compiled_sql, parameter_sets, statement_config.parameter_validator
+    )
+    if not exec_params:
+        return None
+    parameter_count = len(exec_params) if isinstance(exec_params, Sized) else None
+    cursor_options = state[2]
+    try:
+        cursor = connection.cursor() if cursor_options is None else connection.cursor(**cursor_options)
+        try:
+            cursor.executemany(exec_sql, exec_params)
+            affected_rows = resolve_many_rowcount(cursor, exec_params, fallback_count=parameter_count)
+            return DMLResult(cached.operation_type, affected_rows)
+        finally:
+            raw_connection = getattr(connection, "_cnx", None) or connection
+            with contextlib.suppress(Exception):
+                if getattr(raw_connection, "unread_result", False):
+                    raw_connection.consume_results()
+            with contextlib.suppress(Exception):
+                cursor.close()
+    except MysqlConnectorError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+
+
+async def execute_many_cache_hit_async(
+    connection: Any,
+    sql: str,
+    parameter_sets: Any,
+    cached: "CachedQuery",
+    statement_config: "StatementConfig",
+    state: "tuple[Callable[[Any], Any], set[int], dict[str, Any] | None]",
+) -> "SQLResult | None":
+    """Execute a cached batch statement directly via async mysql-connector ``cursor.executemany``.
+
+    Args:
+        connection: mysql-connector async connection to execute on.
+        sql: Raw SQL text the caller passed.
+        parameter_sets: Parameter sets already prepared for the compiled SQL.
+        cached: Cached compilation of ``sql``.
+        statement_config: Statement configuration for the session.
+        state: JSON deserializer, JSON column type codes, and cursor options of the owning session.
+
+    Returns:
+        A ``DMLResult`` for the batch, or ``None`` to fall back to ``dispatch_execute_many``.
+
+    Raises:
+        SQLSpecError: Mapped from any mysql-connector error the statement raises.
+    """
+    _ = sql
+    if cached.operation_profile.returns_rows or not parameter_sets:
+        return None
+    exec_sql, exec_params = prepare_execute_many_statement(
+        cached.compiled_sql, parameter_sets, statement_config.parameter_validator
+    )
+    if not exec_params:
+        return None
+    parameter_count = len(exec_params) if isinstance(exec_params, Sized) else None
+    cursor_options = state[2]
+    try:
+        cursor = await (connection.cursor() if cursor_options is None else connection.cursor(**cursor_options))
+        error: BaseException | None = None
+        result: SQLResult | None = None
+        try:
+            await cursor.executemany(exec_sql, exec_params)
+            affected_rows = resolve_many_rowcount(cursor, exec_params, fallback_count=parameter_count)
+            result = DMLResult(cached.operation_type, affected_rows)
+        except BaseException as cleanup_trigger:
+            error = cleanup_trigger
+        raw_connection = getattr(connection, "_cnx", None) or connection
+        with contextlib.suppress(Exception):
+            if getattr(raw_connection, "unread_result", False):
+                await raw_connection.consume_results()
+        with contextlib.suppress(Exception):
+            await cursor.close()
+        if error is not None:
+            raise error
+    except MysqlConnectorError as exc:
+        mapped_error = create_mapped_exception(exc)
+        mapped_error.__cause__ = exc
+        raise mapped_error from exc
+    else:
+        return result
 
 
 def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpecError:

@@ -29,8 +29,6 @@ from tests.unit.adapters.test_pydrda._fakes import (
 )
 from tests.unit.adapters.test_pydrda.conftest import PydrdaDriverMode
 
-pytestmark = pytest.mark.anyio
-
 
 def _make_store(
     pydrda_mode: PydrdaDriverMode,
@@ -92,6 +90,7 @@ async def test_get_compares_expiry_with_bound_utc_now_and_coerces_bytes(
     assert result == expected
     assert isinstance(result, bytes)
     [(sql, params)] = connection.executed
+    assert "CAST(DATA AS VARBINARY(32672)) AS DATA" in sql.upper()
     assert "CURRENT TIMESTAMP" not in sql.upper()
     assert params[0] == "session-1"
     _assert_naive_utc_near(params[1], _utc_naive_now())

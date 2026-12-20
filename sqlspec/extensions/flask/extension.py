@@ -10,7 +10,7 @@ from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import has_tenant_strategy
+from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
 from sqlspec.extensions.flask._state import FlaskConfigState
 from sqlspec.extensions.flask._utils import get_or_create_db_session, get_request_tenant, set_request_tenant
@@ -47,6 +47,19 @@ _ROUTING_SCOPE_KEY: Final = "sqlspec_routing_token"
 _RESOURCE_CONTEXTS_KEY: Final = "sqlspec_read_routing_contexts"
 _TENANT_SCOPE_KEY: Final = "sqlspec_tenant_token"
 _TENANT_BINDING_KEY: Final = "sqlspec_tenant_binding"
+_FLASK_PROXIES: tuple[Any, Any, Any] | None = None
+
+
+def _get_flask_proxies() -> tuple[Any, Any, Any]:
+    """Lazily import and cache Flask's ``(g, request, current_app)`` context proxies."""
+    global _FLASK_PROXIES
+    proxies = _FLASK_PROXIES
+    if proxies is None:
+        from flask import current_app, g, request
+
+        proxies = (g, request, current_app)
+        _FLASK_PROXIES = proxies
+    return proxies
 
 
 class SQLSpecPlugin:
@@ -209,43 +222,7 @@ class SQLSpecPlugin:
         name: "str | type[DatabaseConfigProtocol[Any, Any, Any]] | DatabaseConfigProtocol[Any, Any, Any] | None" = None,
     ) -> "DatabaseConfigProtocol[Any, Any, Any]":
         """Return a registered database configuration by identifier, or the sole configuration when omitted."""
-        if name is None:
-            if len(self._config_states) == 1:
-                return self._config_states[0].config
-            if not self._config_states:
-                msg = "No database configurations are registered on SQLSpecPlugin."
-                raise KeyError(msg)
-            msg = "Multiple database configurations are registered on SQLSpecPlugin; specify a key, type, or instance."
-            raise KeyError(msg)
-        if isinstance(name, str):
-            for state in self._config_states:
-                if getattr(state.config, "bind_key", None) == name:
-                    return state.config
-            for state in self._config_states:
-                if name in {
-                    state.session_key,
-                    state.connection_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.routing_session_key,
-                }:
-                    return state.config
-            msg = f"No configuration found for key '{name}'."
-            raise KeyError(msg)
-        if isinstance(name, type):
-            matches = [state.config for state in self._config_states if type(state.config) is name]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                msg = f"Multiple configurations share type '{name.__name__}'; look up by session_key or bind_key."
-                raise KeyError(msg)
-            msg = f"No configuration found for type '{name.__name__}'."
-            raise KeyError(msg)
-        for state in self._config_states:
-            if state.config is name:
-                return state.config
-        msg = f"No configuration found for '{name!r}'."
-        raise KeyError(msg)
+        return cast("DatabaseConfigProtocol[Any, Any, Any]", resolve_plugin_config(self._config_states, name))
 
     @staticmethod
     def set_request_tenant(
@@ -356,7 +333,7 @@ class SQLSpecPlugin:
         )
 
     def _get_read_routing_resource(self, key: Any, kind: str) -> Any:
-        from flask import g
+        g_proxy, _, _ = _get_flask_proxies()
 
         state = self._config_states[0] if key is None else self._config_state_by_key(key)
         resource_key = (
@@ -369,7 +346,7 @@ class SQLSpecPlugin:
         if resource_key is None:
             msg = "routing_session_key must be configured to use routing sessions"
             raise ImproperConfigurationError(msg)
-        g_data = cast("DictProtocol", g).__dict__
+        g_data = cast("DictProtocol", g_proxy).__dict__
         current = g_data.get(resource_key)
         if current is not None:
             return current
@@ -527,11 +504,14 @@ class SQLSpecPlugin:
         Note:
             Imports flask components dynamically at runtime to avoid hard dependency.
         """
-        from flask import g, request
+        g_proxy, request_proxy, _ = _get_flask_proxies()
 
-        g_data = cast("DictProtocol", g).__dict__
+        g_data = cast("DictProtocol", g_proxy).__dict__
+        req_headers: Any = None
 
         if self._routing_states and _ROUTING_SCOPE_KEY not in g_data:
+            req_headers = request_proxy.headers
+            req_cookies = request_proxy.cookies
             payload = RoutingContext.current() or RoutingContextPayload()
             for state in self._routing_states:
                 if state.default_routing_mode == "primary" and payload.get(state.config.bind_key) is None:
@@ -539,10 +519,10 @@ class SQLSpecPlugin:
                 payload = apply_request_routing_hints(
                     payload,
                     bind_key=state.config.bind_key,
-                    routing_header_value=request.headers.get(state.routing_header)
+                    routing_header_value=req_headers.get(state.routing_header)
                     if state.routing_header is not None
                     else None,
-                    cookie_value=request.cookies.get(state.primary_pin_cookie)
+                    cookie_value=req_cookies.get(state.primary_pin_cookie)
                     if state.primary_pin_cookie is not None
                     else None,
                     primary_pin_cookie=state.primary_pin_cookie,
@@ -551,13 +531,15 @@ class SQLSpecPlugin:
             g_data[_ROUTING_SCOPE_KEY] = RoutingContext.set(payload)
 
         if self._enable_correlation and self._extractor is not None:
-            correlation_id = self._extractor.extract(lambda h: request.headers.get(h))
+            if req_headers is None:
+                req_headers = request_proxy.headers
+            correlation_id = self._extractor.extract(req_headers.get)
             g_data["correlation_id"] = correlation_id
             CorrelationContext.set(correlation_id)
 
         if self._enable_sqlcommenter:
-            attrs: dict[str, str] = {"route": request.path, "framework": "flask"}
-            endpoint = request.endpoint
+            attrs: dict[str, str] = {"route": request_proxy.path, "framework": "flask"}
+            endpoint = request_proxy.endpoint
             if endpoint is not None:
                 attrs["action"] = endpoint
             SQLCommenterContext.set(attrs)
@@ -584,9 +566,9 @@ class SQLSpecPlugin:
         Returns:
             Response object with correlation ID header if enabled.
         """
-        from flask import g
+        g_proxy, _, _ = _get_flask_proxies()
 
-        g_data = cast("DictProtocol", g).__dict__
+        g_data = cast("DictProtocol", g_proxy).__dict__
 
         if _TENANT_SCOPE_KEY in g_data:
             binding = TenantContext.current_binding()
@@ -653,9 +635,9 @@ class SQLSpecPlugin:
 
     def _teardown_appcontext_handler(self, _exc: "BaseException | None" = None) -> None:
         """Release request connections and always restore the caller's tenant context."""
-        from flask import g
+        g_proxy, _, _ = _get_flask_proxies()
 
-        g_data = cast("DictProtocol", g).__dict__
+        g_data = cast("DictProtocol", g_proxy).__dict__
         try:
             self._close_request_connections(_exc, g_data)
         finally:
@@ -683,9 +665,9 @@ class SQLSpecPlugin:
             g_data: Pre-resolved ``flask.g`` dictionary when available.
         """
         if g_data is None:
-            from flask import g
+            g_proxy, _, _ = _get_flask_proxies()
 
-            g_data = cast("DictProtocol", g).__dict__
+            g_data = cast("DictProtocol", g_proxy).__dict__
 
         if self._enable_correlation:
             CorrelationContext.clear()
@@ -856,29 +838,29 @@ class SQLSpecPlugin:
 
     def _resolve_route_tenant(self, key: Any) -> TenantContextPayload | None:
         """Resolve the route bypass marker, request receipt, or extractor for a configuration."""
-        from flask import current_app, request
+        _, request_proxy, current_app_proxy = _get_flask_proxies()
 
         config_state = self._tenant_state_for(key)
-        endpoint = request.endpoint
-        if endpoint is not None and is_tenant_bypass_route(current_app.view_functions.get(endpoint)):
+        endpoint = request_proxy.endpoint
+        if endpoint is not None and is_tenant_bypass_route(current_app_proxy.view_functions.get(endpoint)):
             return TenantContextPayload.bypass()
         receipt = get_request_tenant(config_state)
         if receipt is not None:
             return coerce_tenant_payload(receipt)
         if config_state.tenant_extractor is not None:
-            return self._invoke_extractor(config_state, request)
+            return self._invoke_extractor(config_state, request_proxy)
         return None
 
     def _ensure_request_connection(self, config_state: FlaskConfigState) -> Any:
-        from flask import current_app, g
+        g_proxy, _, current_app_proxy = _get_flask_proxies()
 
-        g_data = cast("DictProtocol", g).__dict__
+        g_data = cast("DictProtocol", g_proxy).__dict__
         if config_state.disable_di or config_state.connection_key in g_data:
             return g_data.get(config_state.connection_key)
         if not config_state.has_tenant_strategy:
-            return self._acquire_config_connection(current_app, g_data, config_state, None, bind_payload=False)
+            return self._acquire_config_connection(current_app_proxy, g_data, config_state, None, bind_payload=False)
         payload = TenantContext.require(config_state.config)
-        return self._acquire_config_connection(current_app, g_data, config_state, payload, bind_payload=True)
+        return self._acquire_config_connection(current_app_proxy, g_data, config_state, payload, bind_payload=True)
 
     def _acquire_config_connection(
         self,
@@ -1092,9 +1074,9 @@ class SQLSpecPlugin:
     @staticmethod
     def _rebind_streamed_tenant(_app: Any, **_: Any) -> None:
         """Rebind the frozen request binding when ``stream_with_context`` pushes the context again."""
-        from flask import g
+        g_proxy, _, _ = _get_flask_proxies()
 
-        g_data = cast("DictProtocol", g).__dict__
+        g_data = cast("DictProtocol", g_proxy).__dict__
         binding = g_data.get(_TENANT_BINDING_KEY)
         if isinstance(binding, TenantRequestBinding) and _TENANT_SCOPE_KEY not in g_data:
             g_data[_TENANT_SCOPE_KEY] = TenantContext.bind_request(binding)
@@ -1102,10 +1084,10 @@ class SQLSpecPlugin:
     @staticmethod
     def _reject_missing_tenant(_key: Any) -> NoReturn:
         """Raise the Flask response for a request without an authorized tenant."""
-        from flask import g
         from werkzeug.exceptions import Forbidden, Unauthorized
 
-        user = g.get("user", None) or g.get("_login_user", None)
+        g_proxy, _, _ = _get_flask_proxies()
+        user = g_proxy.get("user", None) or g_proxy.get("_login_user", None)
         if user is None or not bool(getattr(user, "is_authenticated", True)):
             raise Unauthorized(description="Authentication required")
         raise Forbidden(description="An authorized tenant is required")

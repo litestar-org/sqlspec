@@ -31,7 +31,7 @@ from sqlspec.extensions.adk.migrations.reconcile import reconcile
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.utils import validate_builtin_reconcile_adapter
 
-pytestmark = [pytest.mark.xdist_group("sqlite"), pytest.mark.adbc, pytest.mark.integration]
+pytestmark = [pytest.mark.xdist_group("sqlite"), pytest.mark.adbc]
 
 
 def test_detect_dialect_postgresql() -> None:

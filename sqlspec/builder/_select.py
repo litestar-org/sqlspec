@@ -434,7 +434,7 @@ class OrderByClauseMixin:
             tuple[Any, ...],
         ],
         desc: bool = False,
-        nulls: "NullsPlacement | None" = None,
+        nulls: object = None,
     ) -> Self:
         """Add one or more ORDER BY items to the SELECT statement.
 

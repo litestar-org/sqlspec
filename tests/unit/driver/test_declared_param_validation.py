@@ -5,80 +5,48 @@ original user params before style conversion, for every adapter and every
 execution method. Declared => validated (present + typed); undeclared => untouched.
 """
 
+from collections.abc import Generator
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.core import ParameterDeclaration, StatementConfig
 from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.core.statement import SQL
-from sqlspec.driver import SyncDriverAdapterBase
 from sqlspec.driver._common import _check_declared_parameters
 from sqlspec.exceptions import SQLSpecError
-from tests.conftest import requires_interpreted
-
-# pyright: reportPrivateUsage=false
-
-pytestmark = requires_interpreted
-
-
-class _MockDriver(SyncDriverAdapterBase):
-    def __init__(self) -> None:
-        self.statement_config = StatementConfig()
-
-    @property
-    def connection(self) -> "Any":
-        return None
-
-    @property
-    def data_dictionary(self) -> "Any":
-        raise NotImplementedError
-
-    def dispatch_execute(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError
-
-    def dispatch_execute_many(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError
-
-    def with_cursor(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError
-
-    def handle_database_exceptions(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError
-
-    def begin(self) -> None:
-        raise NotImplementedError
-
-    def rollback(self) -> None:
-        raise NotImplementedError
-
-    def commit(self) -> None:
-        raise NotImplementedError
 
 
 @pytest.fixture
-def driver() -> _MockDriver:
-    return _MockDriver()
+def driver() -> Generator[SqliteDriver, None, None]:
+    """Provide a real in-memory SQLite driver with default StatementConfig."""
+    config = SqliteConfig(connection_config={"database": ":memory:"}, statement_config=StatementConfig())
+    try:
+        with config.provide_session() as session:
+            yield session
+    finally:
+        config.close_pool()
 
 
 def _declared(*decls: ParameterDeclaration) -> "tuple[ParameterDeclaration, ...]":
     return decls
 
 
-def test_required_missing_raises(driver: _MockDriver) -> None:
+def test_required_missing_raises(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int")))
     with pytest.raises(SQLSpecError, match="a"):
         driver.prepare_statement(sql, ())
 
 
-def test_optional_missing_is_bound_as_none(driver: _MockDriver) -> None:
+def test_optional_missing_is_bound_as_none(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int", required=False)))
     prepared = driver.prepare_statement(sql, ())
     assert prepared.named_parameters == {"a": None}
 
 
-def test_optional_missing_preserves_supplied_params(driver: _MockDriver) -> None:
+def test_optional_missing_preserves_supplied_params(driver: SqliteDriver) -> None:
     sql = SQL(
         "select :a, :b",
         declared_parameters=_declared(
@@ -89,7 +57,7 @@ def test_optional_missing_preserves_supplied_params(driver: _MockDriver) -> None
     assert prepared.named_parameters == {"b": "kept", "a": None}
 
 
-def test_execute_many_optional_missing_is_bound_as_none_for_each_row(driver: _MockDriver) -> None:
+def test_execute_many_optional_missing_is_bound_as_none_for_each_row(driver: SqliteDriver) -> None:
     sql = SQL(
         "select :a, :b",
         [{"b": "first"}, {"a": 2, "b": "second"}],
@@ -103,19 +71,19 @@ def test_execute_many_optional_missing_is_bound_as_none_for_each_row(driver: _Mo
     assert prepared.positional_parameters == [{"b": "first", "a": None}, {"a": 2, "b": "second"}]
 
 
-def test_required_present_passes(driver: _MockDriver) -> None:
+def test_required_present_passes(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int")))
     prepared = driver.prepare_statement(sql, ({"a": 1},))
     assert prepared.named_parameters == {"a": 1}
 
 
-def test_type_mismatch_raises(driver: _MockDriver) -> None:
+def test_type_mismatch_raises(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int")))
     with pytest.raises(SQLSpecError, match="a"):
         driver.prepare_statement(sql, ({"a": "not-an-int"},))
 
 
-def test_type_match_passes(driver: _MockDriver) -> None:
+def test_type_match_passes(driver: SqliteDriver) -> None:
     sql = SQL(
         "select :a, :b",
         declared_parameters=_declared(ParameterDeclaration("a", "int"), ParameterDeclaration("b", "str")),
@@ -124,73 +92,73 @@ def test_type_match_passes(driver: _MockDriver) -> None:
     assert prepared.named_parameters == {"a": 1, "b": "x"}
 
 
-def test_uuid_type_match_passes(driver: _MockDriver) -> None:
+def test_uuid_type_match_passes(driver: SqliteDriver) -> None:
     value = uuid4()
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "uuid")))
     prepared = driver.prepare_statement(sql, ({"a": value},))
     assert prepared.named_parameters == {"a": value}
 
 
-def test_uuid_type_mismatch_raises(driver: _MockDriver) -> None:
+def test_uuid_type_mismatch_raises(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "uuid")))
     with pytest.raises(SQLSpecError, match="a"):
         driver.prepare_statement(sql, ({"a": "not-a-uuid"},))
 
 
-def test_dict_type_match_passes(driver: _MockDriver) -> None:
+def test_dict_type_match_passes(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "dict")))
     prepared = driver.prepare_statement(sql, ({"a": {"ok": True}},))
     assert prepared.named_parameters == {"a": {"ok": True}}
 
 
-def test_json_type_accepts_json_container_and_scalar_values(driver: _MockDriver) -> None:
+def test_json_type_accepts_json_container_and_scalar_values(driver: SqliteDriver) -> None:
     for value in ({"ok": True}, ["ok"], "ok", 1, 1.5, True):
         sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "json")))
         prepared = driver.prepare_statement(sql, ({"a": value},))
         assert prepared.named_parameters == {"a": value}
 
 
-def test_json_type_mismatch_raises(driver: _MockDriver) -> None:
+def test_json_type_mismatch_raises(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "json")))
     with pytest.raises(SQLSpecError, match="a"):
         driver.prepare_statement(sql, ({"a": object()},))
 
 
-def test_none_value_allowed_when_present(driver: _MockDriver) -> None:
+def test_none_value_allowed_when_present(driver: SqliteDriver) -> None:
     """None means SQL NULL; the key is present so the param is supplied; type check skipped."""
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int")))
     prepared = driver.prepare_statement(sql, ({"a": None},))
     assert prepared.named_parameters == {"a": None}
 
 
-def test_unresolved_type_is_skipped(driver: _MockDriver) -> None:
+def test_unresolved_type_is_skipped(driver: SqliteDriver) -> None:
     """A type string not in the registry is documentation-only; no isinstance check."""
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "Money")))
     prepared = driver.prepare_statement(sql, ({"a": object()},))
     assert "a" in prepared.named_parameters
 
 
-def test_extra_params_tolerated(driver: _MockDriver) -> None:
+def test_extra_params_tolerated(driver: SqliteDriver) -> None:
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int")))
     prepared = driver.prepare_statement(sql, ({"a": 1, "unexpected": 99},))
     assert prepared.named_parameters["a"] == 1
 
 
-def test_filter_injected_params_do_not_trip_validation(driver: _MockDriver) -> None:
+def test_filter_injected_params_do_not_trip_validation(driver: SqliteDriver) -> None:
     """LimitOffsetFilter adds limit/offset after validation; they are never declared."""
     sql = SQL("select :a", declared_parameters=_declared(ParameterDeclaration("a", "int")))
     prepared = driver.prepare_statement(sql, ({"a": 1}, LimitOffsetFilter(limit=10, offset=0)))
     assert prepared.named_parameters["a"] == 1
 
 
-def test_undeclared_query_is_untouched(driver: _MockDriver) -> None:
+def test_undeclared_query_is_untouched(driver: SqliteDriver) -> None:
     """No declarations => no validation, even with empty params."""
     sql = SQL("select :a")
     prepared = driver.prepare_statement(sql, ())
     assert prepared.declared_parameters == ()
 
 
-def test_positional_binding_skips_name_checks(driver: _MockDriver) -> None:
+def test_positional_binding_skips_name_checks(driver: SqliteDriver) -> None:
     """Positional binding can't be name-matched; arity was checked at load (Ch4)."""
     sql = SQL(
         "select ?",
@@ -202,7 +170,7 @@ def test_positional_binding_skips_name_checks(driver: _MockDriver) -> None:
     assert prepared.positional_parameters == [1]
 
 
-def test_execute_many_validates_first_row(driver: _MockDriver) -> None:
+def test_execute_many_validates_first_row(driver: SqliteDriver) -> None:
     bad = SQL(
         "select :a",
         [{"b": 2}, {"a": 1}],
@@ -214,7 +182,7 @@ def test_execute_many_validates_first_row(driver: _MockDriver) -> None:
         driver.prepare_statement(bad, ())
 
 
-def test_execute_many_first_row_valid_passes(driver: _MockDriver) -> None:
+def test_execute_many_first_row_valid_passes(driver: SqliteDriver) -> None:
     good = SQL(
         "select :a",
         [{"a": 1}, {"a": 2}],
@@ -226,7 +194,7 @@ def test_execute_many_first_row_valid_passes(driver: _MockDriver) -> None:
     assert prepared.is_many
 
 
-def test_execute_many_validates_subsequent_rows_and_preserves_caller_dicts(driver: _MockDriver) -> None:
+def test_execute_many_validates_subsequent_rows_and_preserves_caller_dicts(driver: SqliteDriver) -> None:
     row_one: dict[str, Any] = {"a": 1}
     row_two: dict[str, Any] = {}
     bad = SQL(
@@ -241,7 +209,7 @@ def test_execute_many_validates_subsequent_rows_and_preserves_caller_dicts(drive
     assert row_two == {}
 
 
-def test_prepare_from_sql_does_not_mutate_caller_statement(driver: _MockDriver) -> None:
+def test_prepare_from_sql_does_not_mutate_caller_statement(driver: SqliteDriver) -> None:
     original = SQL("SELECT * FROM users", statement_config=StatementConfig())
     prepared = driver.prepare_statement(original, (LimitOffsetFilter(limit=10, offset=5),))
     assert prepared is not original
@@ -285,7 +253,7 @@ def test_declared_validation_preserves_identity_when_optional_present(is_many: b
     ids=["missing-first", "missing-second", "missing-middle", "missing-all"],
 )
 def test_declared_validation_copies_only_rows_missing_optional_default(
-    driver: _MockDriver, rows: list[dict[str, Any]], copied_indices: set[int]
+    driver: SqliteDriver, rows: list[dict[str, Any]], copied_indices: set[int]
 ) -> None:
     declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
     snapshots = [dict(row) for row in rows]
@@ -301,7 +269,7 @@ def test_declared_validation_copies_only_rows_missing_optional_default(
             assert out is orig
 
 
-def test_single_row_missing_optional_copies_without_mutating_caller_dict(driver: _MockDriver) -> None:
+def test_single_row_missing_optional_copies_without_mutating_caller_dict(driver: SqliteDriver) -> None:
     declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
     caller_dict = {"b": "kept"}
     sql = SQL("select :a, :b", declared_parameters=declarations)
@@ -327,7 +295,7 @@ def test_single_row_missing_optional_copies_without_mutating_caller_dict(driver:
     ],
 )
 def test_declared_validation_errors_after_optional_default_preserve_caller_dicts(
-    driver: _MockDriver, is_many: bool, params: Any, expected_match: str
+    driver: SqliteDriver, is_many: bool, params: Any, expected_match: str
 ) -> None:
     declarations = _declared(ParameterDeclaration("a", "int", required=False), ParameterDeclaration("b", "str"))
     if is_many:

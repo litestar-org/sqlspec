@@ -417,3 +417,56 @@ async def assert_adk_list_sessions_option_validation_contract(make_store: Any) -
             raise AssertionError(f"list_sessions accepted invalid options: {options}")
     finally:
         await _aclose(config)
+
+
+async def assert_adk_owner_id_column_contract(make_store: Any) -> None:
+    """ADK stores parse, create, and persist optional owner_id_column definitions cleanly."""
+    default_config, default_store = make_store()
+    try:
+        assert default_store.owner_id_column_name is None
+        assert default_store.owner_id_column_ddl is None
+        await _resolve(default_store.create_tables())
+        plain = await _resolve(default_store.create_session("session-no-owner", "app", "user", {"k": "v"}))
+        assert plain["id"] == "session-no-owner"
+    finally:
+        await _aclose(default_config)
+
+    owner_ddl = "tenant_id INTEGER"
+    config, store = make_store(owner_id_column=owner_ddl)
+    try:
+        assert store.owner_id_column_name == "tenant_id"
+        assert store.owner_id_column_ddl == owner_ddl
+
+        ddl_builder = getattr(store, "_sessions_table_ddl", None)
+        if callable(ddl_builder):
+            ddl = await _resolve(ddl_builder())
+            assert isinstance(ddl, str)
+            assert owner_ddl in ddl
+
+        await _resolve(store.create_tables())
+
+        first = await _resolve(store.create_session("session-owner-1", "app", "user", {"tenant": "one"}, owner_id=1))
+        second = await _resolve(store.create_session("session-owner-2", "app", "user", {"tenant": "two"}, owner_id=2))
+        without_value = await _resolve(store.create_session("session-owner-none", "app", "user", {"tenant": "none"}))
+
+        assert first["state"] == {"tenant": "one"}
+        assert second["state"] == {"tenant": "two"}
+        assert without_value["id"] == "session-owner-none"
+
+        fetched_first = await _resolve(store.get_session("app", "user", "session-owner-1"))
+        fetched_second = await _resolve(store.get_session("app", "user", "session-owner-2"))
+        assert fetched_first is not None
+        assert fetched_second is not None
+        assert fetched_first["state"] == {"tenant": "one"}
+        assert fetched_second["state"] == {"tenant": "two"}
+
+        query = f"SELECT tenant_id FROM {store.session_table} WHERE id = :session_id"
+        if getattr(config, "is_async", False):
+            async with config.provide_session() as driver:
+                stored_owner = await driver.select_value(query, session_id="session-owner-1")
+        else:
+            with config.provide_session() as driver:
+                stored_owner = driver.select_value(query, session_id="session-owner-1")
+        assert int(stored_owner) == 1
+    finally:
+        await _aclose(config)

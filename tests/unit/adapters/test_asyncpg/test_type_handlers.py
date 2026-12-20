@@ -17,7 +17,6 @@ from sqlspec.exceptions import (
 from sqlspec.utils.serializers import from_json, to_json
 
 
-@pytest.mark.anyio
 async def test_register_json_codecs_success() -> None:
     """Test successful JSON codec registration."""
     connection = AsyncMock()
@@ -66,7 +65,6 @@ async def test_register_json_codecs_success() -> None:
     assert jsonb_call.kwargs["decoder"](b'\x01{"value":1}') == {"value": 1}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scalar", ["", "123", "-45.6", "true", "false", "null", "[1, 2]", '{"a": 1}'])
 async def test_register_json_codecs_invokes_custom_serializer_for_string_scalars(scalar: str) -> None:
     """Plain Python strings serialize as JSON string scalars and invoke custom serializers."""
@@ -92,7 +90,6 @@ async def test_register_json_codecs_invokes_custom_serializer_for_string_scalars
     assert seen == [scalar, scalar]
 
 
-@pytest.mark.anyio
 async def test_asyncpg_connection_error_mapping() -> None:
     """ConnectionDoesNotExistError and CannotConnectNowError map to DatabaseConnectionError."""
     exc1 = asyncpg.exceptions.ConnectionDoesNotExistError("connection lost")
@@ -104,7 +101,6 @@ async def test_asyncpg_connection_error_mapping() -> None:
     assert isinstance(mapped2, DatabaseConnectionError)
 
 
-@pytest.mark.anyio
 async def test_register_json_codecs_handles_exception() -> None:
     """Test that JSON codec registration handles exceptions gracefully."""
     connection = AsyncMock()
@@ -118,7 +114,6 @@ async def test_register_json_codecs_handles_exception() -> None:
 
 
 @patch("sqlspec.adapters.asyncpg.config.PGVECTOR_INSTALLED", False)
-@pytest.mark.anyio
 async def test_register_pgvector_support_not_installed() -> None:
     """Test pgvector registration when library not installed."""
     connection = AsyncMock()
@@ -129,7 +124,6 @@ async def test_register_pgvector_support_not_installed() -> None:
 
 
 @patch("sqlspec.adapters.asyncpg.config.PGVECTOR_INSTALLED", True)
-@pytest.mark.anyio
 async def test_register_pgvector_support_success() -> None:
     """Test successful pgvector registration."""
     connection = AsyncMock()
@@ -140,7 +134,6 @@ async def test_register_pgvector_support_success() -> None:
 
 
 @patch("sqlspec.adapters.asyncpg.config.PGVECTOR_INSTALLED", True)
-@pytest.mark.anyio
 async def test_register_pgvector_support_handles_exception() -> None:
     """Test that pgvector registration handles exceptions gracefully."""
     connection = AsyncMock()

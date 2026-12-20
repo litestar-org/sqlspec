@@ -1,11 +1,12 @@
 # pyright: reportPrivateUsage = false
 """Tests for SQL dialect helper functions."""
 
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 
 from sqlglot import exp, parse_one
 
 from sqlspec.core import SQL
+from sqlspec.core.compiler import ProcessedState
 from sqlspec.driver._sql_helpers import convert_to_dialect
 
 
@@ -51,12 +52,15 @@ def test_convert_to_dialect_expr_object_skips_parse_one() -> None:
     assert "SELECT" in result.upper()
 
 
-def test_convert_to_dialect_sql_object_reads_expression_once() -> None:
-    """The SQL-object fast path should dispatch the expression property once."""
-    expression = exp.select("1")
+def test_convert_to_dialect_sql_object_uses_shared_expression_without_copy() -> None:
+    """The SQL-object fast path reads the shared expression without copying the AST."""
+    statement = SQL("SELECT 1")
+    statement.compile()
 
-    with patch.object(SQL, "expression", new_callable=PropertyMock, return_value=expression) as mock_expression:
-        result = convert_to_dialect(SQL("SELECT 1"), source_dialect="sqlite")
+    with patch.object(SQL, "_get_shared_expression", wraps=statement._get_shared_expression) as mock_shared_expression:
+        result = convert_to_dialect(statement, source_dialect="sqlite")
 
     assert "SELECT" in result.upper()
-    mock_expression.assert_called_once()
+    mock_shared_expression.assert_called_once()
+    assert isinstance(statement._processed_state, ProcessedState)
+    assert statement._processed_state.expression_is_shared is True

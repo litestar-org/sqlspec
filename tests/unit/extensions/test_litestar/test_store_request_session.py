@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 from litestar import Litestar, Request, get
 from litestar.di import NamedDependency, Provide
@@ -28,8 +27,6 @@ from sqlspec.extensions.litestar._utils import (
     request_session_scope,
     resolve_store_lease,
 )
-
-pytestmark = pytest.mark.anyio
 
 TABLE = "litestar_session"
 KINDS = ["aiosqlite", "sqlite"]
@@ -130,7 +127,7 @@ class Harness:
 
             async def write_after_release() -> None:
                 try:
-                    await anyio.to_thread.run_sync(outer.release.wait, 20)
+                    await asyncio.to_thread(outer.release.wait, 20)
                     await outer.store.set("background", b"kept")
                 except BaseException as exc:
                     outer.background_errors.append(exc)
@@ -328,7 +325,7 @@ async def test_task_spawned_during_failed_request_writes_through_own_session(har
     async with AsyncTestClient(harness.app) as client:
         response = await asyncio.wait_for(client.get("/spawn-fail"), timeout=20)
         harness.release.set()
-        assert await anyio.to_thread.run_sync(harness.background_done.wait, 20)
+        assert await asyncio.to_thread(harness.background_done.wait, 20)
     assert response.status_code == 400
     assert harness.background_errors == []
     assert harness.row_count() == 1

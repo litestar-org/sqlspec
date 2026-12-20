@@ -1025,7 +1025,6 @@ def test_spanner_adk_reconcile_memory_companions_search_vector_and_graph() -> No
     upper_driver.execute_script.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_spanner_adk_reconcile_sync_and_async_parity() -> None:
     """Sync and async Spanner ADK stores emit identical targets and DDL order without committing."""
     settings: dict[str, Any] = {
@@ -1090,7 +1089,6 @@ async def test_spanner_adk_reconcile_sync_and_async_parity() -> None:
     async_driver.commit.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("renew_for", "expects_renew"),
@@ -1129,7 +1127,6 @@ async def test_spanner_get_session_renews_only_for_positive_duration(
         assert (run_write.call_count == 1) is expects_renew
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("owner_exists", [True, False])
 async def test_spanner_append_event_checks_session_ownership_in_transaction(is_async: bool, owner_exists: bool) -> None:
@@ -1219,7 +1216,6 @@ async def test_spanner_append_event_checks_session_ownership_in_transaction(is_a
         assert executed_updates == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_spanner_append_event_and_update_state_rejects_mismatch_and_missing_session(is_async: bool) -> None:
     """append_event_and_update_state rejects mismatched records without DB work and aborts before insert when missing."""
@@ -1285,7 +1281,6 @@ async def test_spanner_append_event_and_update_state_rejects_mismatch_and_missin
     assert executed_updates[0].startswith("UPDATE adk_session")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_spanner_memory_deduplicates_by_composite_owner_tuple(is_async: bool) -> None:
     """Memory batch deduplication and lookup compare (app_name, user_id, event_id) tuples."""
@@ -1364,7 +1359,6 @@ async def test_spanner_memory_deduplicates_by_composite_owner_tuple(is_async: bo
     assert (executed_writes[0]["app_name"], executed_writes[0]["user_id"]) == ("app-b", "u2")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("app_name", "user_id", "expected_where", "expected_params"),

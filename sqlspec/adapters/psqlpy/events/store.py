@@ -5,7 +5,7 @@ from typing import NotRequired
 from sqlspec.adapters.psqlpy.config import PsqlpyConfig
 from sqlspec.adapters.psqlpy.core import build_postgres_storage_params_sql
 from sqlspec.config import EventsConfig
-from sqlspec.extensions.events import BaseEventQueueStore
+from sqlspec.extensions.events._store import PostgresEventQueueStoreBase
 
 __all__ = ("PsqlpyEventQueueStore", "PsqlpyEventsConfig")
 
@@ -23,23 +23,13 @@ class PsqlpyEventsConfig(EventsConfig):
     """PostgreSQL queue analyze threshold fraction; omitted to use the server default."""
 
 
-class PsqlpyEventQueueStore(BaseEventQueueStore[PsqlpyConfig]):
-    """Provide PostgreSQL column mappings for the queue table.
-
-    PostgreSQL uses JSONB for efficient binary JSON storage with indexing support,
-    and TIMESTAMPTZ for timezone-aware timestamps.
-    """
+class PsqlpyEventQueueStore(PostgresEventQueueStoreBase[PsqlpyConfig]):
+    """Provide PostgreSQL column mappings for the queue table."""
 
     __slots__ = ()
-    extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
-        "autovacuum_analyze_scale_factor",
-        "autovacuum_vacuum_scale_factor",
-        "fillfactor",
-    })
-
-    def _column_types(self) -> "tuple[str, str, str]":
-        """Return PostgreSQL-optimized column types for the event queue."""
-        return "JSONB", "JSONB", "TIMESTAMPTZ"
+    extension_config_options = (
+        PostgresEventQueueStoreBase.extension_config_options | PostgresEventQueueStoreBase.postgres_storage_options
+    )
 
     def _table_clause(self) -> str:
         """Return explicitly configured PostgreSQL table tuning options."""

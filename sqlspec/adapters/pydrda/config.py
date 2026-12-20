@@ -289,7 +289,7 @@ class PydrdaSyncConfig(SyncDatabaseConfig[PydrdaSyncConnection, PydrdaSyncConnec
             on_connection_create=self._user_connection_hook,
         )
 
-    def _provide_session_impl(
+    def _build_session_context(
         self, *args: Any, statement_config: "StatementConfig | None" = None, transaction: bool = False, **kwargs: Any
     ) -> "PydrdaSyncSessionContext":
         """Build a session context that restores the connection's autocommit baseline on exit.
@@ -530,7 +530,7 @@ class PydrdaAsyncConfig(AsyncDatabaseConfig[PydrdaAsyncConnection, PydrdaAsyncCo
             on_connection_create=self._user_connection_hook,
         )
 
-    def _provide_session_impl(
+    def _build_session_context(
         self, *args: Any, statement_config: "StatementConfig | None" = None, transaction: bool = False, **kwargs: Any
     ) -> "PydrdaAsyncSessionContext":
         """Build a session context that restores the connection's autocommit baseline on exit.

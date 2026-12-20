@@ -18,8 +18,6 @@ from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.sanic import SQLSpecPlugin
 from sqlspec.extensions.sanic._utils import get_or_create_db_session, has_context_value, set_context_value
 
-pytestmark = pytest.mark.anyio
-
 
 async def _touch_connections(plugin: Any, request: Any) -> None:
     """Check out every request connection, as a handler's first database access does."""

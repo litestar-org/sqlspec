@@ -16,14 +16,6 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NamedTuple, NoReturn, ParamSpec, TypeVar, cast, overload
 
-import sqlglot
-from rich.console import Console
-from rich.prompt import Confirm, Prompt
-from rich.table import Table
-from sqlglot import exp
-from sqlglot.errors import SqlglotError
-
-from sqlspec.builder import CreateTable, sql
 from sqlspec.exceptions import MigrationError, SQLBuilderError, SQLSpecError, SquashValidationError
 from sqlspec.migrations.base import (
     BaseMigrationCommands,
@@ -33,7 +25,6 @@ from sqlspec.migrations.base import (
 )
 from sqlspec.migrations.checksum import AuditDirection, MigrationChecksums, match_migration_checksums
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.migrations.fix import MigrationFixer
 from sqlspec.migrations.runner import (
     AsyncMigrationRunner,
     BaseMigrationRunner,
@@ -41,10 +32,8 @@ from sqlspec.migrations.runner import (
     _driver_in_transaction_async,
     extract_replaces_versions,
 )
-from sqlspec.migrations.squash import MigrationSquasher, schema_ddl_statements
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 from sqlspec.migrations.utils import create_migration_file, read_git_ref_migration_files
-from sqlspec.migrations.validation import validate_migration_order, validate_squash_range
 from sqlspec.migrations.version import (
     extract_migration_version,
     generate_conversion_map,
@@ -64,7 +53,7 @@ if TYPE_CHECKING:
     from sqlspec.config import AsyncConfigT, DatabaseConfigProtocol, SyncConfigT
     from sqlspec.data_dictionary import TableMetadata
     from sqlspec.migrations.base import AppliedMigrationRecord, LoadedMigrationMetadata
-    from sqlspec.migrations.squash import SquashPlan
+    from sqlspec.migrations.squash import MigrationSquasher, SquashPlan
 
 __all__ = (
     "SUPPORTED_DATA_FILE_SUFFIXES",
@@ -77,8 +66,60 @@ __all__ = (
     "create_migration_commands",
 )
 
+
+class _LazyConsole:
+    """Lazy proxy that imports and instantiates ``rich.console.Console`` on first use."""
+
+    __slots__ = ("_console", "print")
+
+    def __init__(self) -> None:
+        self._console: Any = None
+        self.print = self._print
+
+    def _get_console(self) -> Any:
+        if self._console is None:
+            from rich.console import Console
+
+            self._console = Console()
+        return self._console
+
+    def _print(self, *args: Any, **kwargs: Any) -> None:
+        self._get_console().print(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._get_console(), name)
+
+
+class _LazyConfirm:
+    """Lazy proxy deferring ``rich.prompt.Confirm`` import until interactive prompt invocation."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def ask(*args: Any, **kwargs: Any) -> bool:
+        """Forward ``Confirm.ask`` to Rich on demand."""
+        from rich.prompt import Confirm as RichConfirm
+
+        return bool(RichConfirm.ask(*args, **kwargs))
+
+
+class _LazyPrompt:
+    """Lazy proxy deferring ``rich.prompt.Prompt`` import until interactive prompt invocation."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def ask(*args: Any, **kwargs: Any) -> str:
+        """Forward ``Prompt.ask`` to Rich on demand."""
+        from rich.prompt import Prompt as RichPrompt
+
+        return str(RichPrompt.ask(*args, **kwargs))
+
+
 logger = get_logger("sqlspec.migrations.commands")
-console = Console()
+console = _LazyConsole()
+Confirm = _LazyConfirm
+Prompt = _LazyPrompt
 P = ParamSpec("P")
 R = TypeVar("R")
 CommandConfigT = TypeVar("CommandConfigT", bound="DatabaseConfigProtocol[Any, Any, Any]")
@@ -119,7 +160,6 @@ _OTHER_DATA_FILE_SUFFIXES: Final[tuple[str, ...]] = (
     ".tar",
 )
 _GENERIC_DIALECTS: Final[frozenset[str]] = frozenset({"", "generic", "unknown"})
-_AUTO_DUMP_ERRORS: Final[tuple[type[Exception], ...]] = (OSError, SQLSpecError, SqlglotError, ValueError)
 _VERIFY_CHECKSUMS_ENV_VAR: Final[str] = "SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS"
 _SHORT_CHECKSUM_LENGTH: Final[int] = 12
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
@@ -130,6 +170,13 @@ _SECTION_LABELS: Final[dict[str, str]] = {
     "both": "upgrade and downgrade sections",
     "unknown": "unknown section",
 }
+
+
+def _auto_dump_errors() -> tuple[type[Exception], ...]:
+    """Return exception types treated as non-fatal when post-upgrade schema auto-dump fails."""
+    from sqlglot.errors import SqlglotError
+
+    return (OSError, SQLSpecError, SqlglotError, ValueError)
 
 
 MetadataBuilder = Callable[[dict[str, Any]], tuple[str | None, dict[str, Any]]]
@@ -377,6 +424,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
         console.print(f"[green]Current version:[/] {current}")
         if verbose:
+            from rich.table import Table
+
             table = Table(title="Applied Migrations")
             table.add_column("Version", style="cyan")
             table.add_column("Description")
@@ -411,6 +460,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         """Render a Rich table of configured extension reconcilers for verbose current output."""
         if not self.extension_reconcilers:
             return
+        from rich.table import Table
+
         table = Table(title="Configured reconcilers (run on upgrade; drop at base downgrade)")
         table.add_column("Order", style="cyan", justify="right")
         table.add_column("Extension", style="green")
@@ -525,6 +576,11 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         Raises:
             MigrationError: When the file cannot be read or no DDL can be inferred from it.
         """
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+
+        from sqlspec.builder._ddl import CreateTable
+
         suffix = cast("str", self._data_file_suffix(data_path))
         table_name = target_table or data_path.name[: -len(suffix)]
         dialect = self._context_dialect()
@@ -633,6 +689,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         Returns:
             The rendered schema SQL.
         """
+        from sqlspec.migrations.squash import schema_ddl_statements
+
         up_ddl, _ = schema_ddl_statements(create_res, ())
         lines: list[str] = ["-- SQLSpec Schema Dump", f"-- Dialect: {dialect_label}"]
         if schema:
@@ -952,6 +1010,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
     @staticmethod
     def _render_conversion_table(renames: "Sequence[Any]") -> None:
         """Render the timestamp-to-sequential migration conversion preview table."""
+        from rich.table import Table
+
         table = Table(title="Migration Conversions")
         table.add_column("Current Version", style="cyan")
         table.add_column("New Version", style="green")
@@ -1033,6 +1093,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         mismatches: "Sequence[dict[str, Any]]", *, title: str = "Checksum Mismatches"
     ) -> None:
         """Render a Rich summary table of checksum mismatches."""
+        from rich.table import Table
+
         table = Table(title=title)
         table.add_column("Version", style="cyan")
         table.add_column("Section", style="yellow")
@@ -1272,8 +1334,10 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                 rich_message=f"[cyan]{verb} {plan.change_count} version record(s)[/]",
             )
 
-    def _create_squasher(self, runner: SyncMigrationRunner, strategy: str) -> MigrationSquasher:
+    def _create_squasher(self, runner: SyncMigrationRunner, strategy: str) -> "MigrationSquasher":
         """Create a squasher bound to a synchronous migration runner and the configured version table."""
+        from sqlspec.migrations.squash import MigrationSquasher
+
         return MigrationSquasher(
             self.migrations_path,
             runner,
@@ -1308,6 +1372,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
     def _print_squash_plan(self, plans: "list[SquashPlan]") -> None:
         """Print the source-to-target table for a squash plan."""
+        from rich.table import Table
+
         table = Table(title="Squash Plan")
         table.add_column("Version", style="cyan")
         table.add_column("File")
@@ -1323,7 +1389,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             f"\n[yellow]{total_migrations} migrations will be squashed into {len(plans)} file(s): {target_files}[/]"
         )
 
-    def _print_squash_dry_run(self, squasher: MigrationSquasher, plans: "list[SquashPlan]") -> None:
+    def _print_squash_dry_run(self, squasher: "MigrationSquasher", plans: "list[SquashPlan]") -> None:
         """Extract and print the planned UP and DOWN SQL for each squash plan in dry-run mode."""
         for plan in plans:
             up_sql, down_sql = squasher.extract_plan_sql(plan)
@@ -1347,6 +1413,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         applied_migrations: "list[AppliedMigrationRecord]",
     ) -> None:
         """Ensure every migration in a ``schema`` squash range is already applied in the database."""
+        from sqlspec.migrations.validation import validate_squash_range
+
         source_migrations = validate_squash_range(all_migrations, start_version, end_version, allow_gaps=allow_gaps)
         covered_versions: set[str] = set()
         for record in applied_migrations:
@@ -1370,7 +1438,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             )
             raise SquashValidationError(msg)
 
-    def _apply_squash_files(self, squasher: MigrationSquasher, plans: "list[SquashPlan]") -> None:
+    def _apply_squash_files(self, squasher: "MigrationSquasher", plans: "list[SquashPlan]") -> None:
         """Write squashed migration files, keeping the backup until the caller commits or rolls back."""
         squasher.apply_squash(plans, cleanup_backup=False)
         for plan in plans:
@@ -1382,7 +1450,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             plan.target_path.read_text(encoding="utf-8"), suffix=plan.target_path.suffix
         )
 
-    def _finish_squash(self, squasher: MigrationSquasher) -> None:
+    def _finish_squash(self, squasher: "MigrationSquasher") -> None:
         """Remove the squash backup, drop stale migration caches, and report completion."""
         squasher.cleanup_backup()
         self.runner.clear_caches()
@@ -1707,6 +1775,10 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         Raises:
             MigrationError: When the statement cannot be parsed as CREATE TABLE.
         """
+        import sqlglot
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+
         try:
             parsed = sqlglot.parse_one(create_statement, read=dialect)
         except SqlglotError as exc:
@@ -1720,6 +1792,277 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             raise MigrationError(msg)
         drop = exp.Drop(kind="TABLE", tables=[target], exists=True)
         return MigrationCommandsCore._terminate_statement(drop.sql(dialect=dialect, copy=False))
+
+    def _configure_command_output(
+        self, use_logger: bool, echo: bool | None, summary_only: bool | None
+    ) -> tuple[bool, bool, bool]:
+        """Resolve and propagate command output policy to the runner and tracker."""
+        use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, summary_only)
+        self.runner.set_use_logger(use_logger_value)
+        self.runner.set_summary_only(summary_value)
+        self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
+        return (use_logger_value, echo_value, summary_value)
+
+    @staticmethod
+    def _announce_dry_run_mode(*, use_logger: bool, echo: bool, summary_only: bool) -> None:
+        _output_info(
+            use_logger,
+            echo,
+            summary_only,
+            "DRY RUN MODE: No database changes will be applied",
+            rich_message="[bold yellow]DRY RUN MODE:[/] No database changes will be applied\n",
+        )
+
+    @staticmethod
+    def _announce_dry_run_complete(*, use_logger: bool, echo: bool, summary_only: bool) -> None:
+        _output_info(
+            use_logger,
+            echo,
+            summary_only,
+            "Dry run complete. No changes were made to the database.",
+            rich_message="\n[bold yellow]Dry run complete.[/] No changes were made to the database.",
+        )
+
+    @staticmethod
+    def _announce_migration_step(
+        action_verb: str,
+        version: str,
+        description: str,
+        file_path: Path,
+        *,
+        dry_run: bool,
+        use_logger: bool,
+        echo: bool,
+        summary_only: bool,
+    ) -> None:
+        _output_info(
+            use_logger,
+            echo,
+            summary_only,
+            "%s %s: %s",
+            action_verb,
+            version,
+            description,
+            rich_message=f"\n[cyan]{action_verb} {version}:[/] {description}",
+        )
+        if dry_run:
+            _output_info(
+                use_logger,
+                echo,
+                summary_only,
+                "Migration file: %s",
+                file_path,
+                rich_message=f"[dim]Migration file: {file_path}[/]",
+            )
+
+    def _validate_pending_migration_order(
+        self,
+        pending: "list[tuple[str, Path]]",
+        applied_versions: "list[str]",
+        *,
+        allow_missing: bool,
+        use_logger: bool,
+        echo: bool,
+        summary_only: bool,
+    ) -> None:
+        from sqlspec.migrations.validation import validate_migration_order
+
+        migration_config = cast("dict[str, Any]", self.config.migration_config) or {}
+        strict_ordering = migration_config.get("strict_ordering", False) and not allow_missing
+        validate_migration_order(
+            [v for v, _ in pending],
+            applied_versions,
+            strict_ordering,
+            use_logger=use_logger,
+            echo=echo,
+            summary_only=summary_only,
+        )
+
+    def _finalize_command_summary(
+        self,
+        *,
+        command: str,
+        revision: str,
+        dry_run: bool,
+        pending_count: int,
+        applied_count: int | None,
+        reverted_count: int | None,
+        start_time: float,
+        db_system: str | None,
+        error: Exception | None,
+        use_logger: bool,
+        summary_only: bool,
+        allow_missing: bool | None = None,
+        auto_sync: bool | None = None,
+        reconcilers_invoked: int | None = None,
+    ) -> None:
+        effective_error = error or self._last_command_error
+        if not dry_run:
+            if applied_count:
+                self._record_command_metric("applied", float(applied_count))
+            if reverted_count:
+                self._record_command_metric("reverted", float(reverted_count))
+        duration_ms = int((time.perf_counter() - start_time) * 1000)
+        _log_command_summary(
+            use_logger=use_logger,
+            summary_only=summary_only,
+            command=command,
+            status="failed" if effective_error else "complete",
+            revision=revision,
+            dry_run=dry_run,
+            pending_count=pending_count,
+            applied_count=applied_count,
+            reverted_count=reverted_count,
+            duration_ms=duration_ms,
+            db_system=db_system,
+            bind_key=getattr(self.config, "bind_key", None),
+            config_name=type(self.config).__name__,
+            error=effective_error,
+            allow_missing=allow_missing,
+            auto_sync=auto_sync,
+            reconcilers_invoked=reconcilers_invoked,
+        )
+
+    def _build_stamp_clear_sql(self, retained: "AbstractSet[str]") -> Any:
+        from sqlspec.builder import sql
+
+        if retained:
+            return sql.delete().from_(self.tracker.version_table).where_not_in("version_num", sorted(retained))
+        delete_query = sql.delete().from_(self.tracker.version_table)
+        statement_config = getattr(self.config, "statement_config", None)
+        dialect = str(getattr(statement_config, "dialect", "") or "").lower()
+        if dialect in {"bigquery", "spanner"}:
+            return delete_query.where("TRUE")
+        return delete_query
+
+    @staticmethod
+    def _plan_stamp_targets(
+        all_migrations_list: "list[tuple[str, Path]]", revision: str
+    ) -> "tuple[str, list[tuple[str, Path]]]":
+        target_version: str | None = None
+        try:
+            parsed_target = parse_version(revision)
+        except ValueError:
+            parsed_target = None
+
+        for v, _ in all_migrations_list:
+            if v == revision:
+                target_version = v
+                break
+            if parsed_target is not None:
+                try:
+                    if parse_version(v) == parsed_target:
+                        target_version = v
+                        break
+                except ValueError:
+                    continue
+
+        if target_version is None:
+            msg = f"Unknown revision: {revision}"
+            raise MigrationError(msg)
+
+        target_parsed = parse_version(target_version) if parsed_target is not None else None
+        targets: list[tuple[str, Path]] = []
+        for v, path in all_migrations_list:
+            should_record = False
+            if target_parsed is not None:
+                try:
+                    v_parsed = parse_version(v)
+                    if v_parsed.extension == target_parsed.extension and v_parsed <= target_parsed:
+                        should_record = True
+                except ValueError:
+                    should_record = v == target_version
+            elif v == target_version:
+                should_record = True
+            if should_record:
+                targets.append((v, path))
+        return (target_version, targets)
+
+    @staticmethod
+    def _report_reconciler_failure(
+        descriptor_name: str, exc: Exception, *, downgrade: bool, use_logger: bool, echo: bool, summary_only: bool
+    ) -> None:
+        status_label = "downgrade failed" if downgrade else "failed"
+        _output_error(
+            use_logger,
+            echo,
+            summary_only,
+            "Reconciler %s (mode=%s) %s",
+            descriptor_name,
+            "reconcile",
+            status_label,
+            rich_message=f"[red]✗ Reconciler {descriptor_name} (mode=reconcile) {status_label}: {exc}[/]",
+        )
+
+    @staticmethod
+    def _report_reconciler_outcome(
+        descriptor_name: str, execution_time: int, *, downgrade: bool, use_logger: bool, echo: bool, summary_only: bool
+    ) -> None:
+        status_label = "downgrade complete" if downgrade else "complete"
+        _output_info(
+            use_logger,
+            echo,
+            summary_only,
+            "Reconciler %s (mode=%s) %s in %dms",
+            descriptor_name,
+            "reconcile",
+            status_label,
+            execution_time,
+            rich_message=f"[green]✓ Reconciler {descriptor_name} (mode=reconcile) {status_label} in {execution_time}ms[/]",
+        )
+
+    def _report_missing_downgrade_file(self, version: str, *, use_logger: bool, echo: bool, summary_only: bool) -> None:
+        _output_error(
+            use_logger,
+            echo,
+            summary_only,
+            "Migration file not found for %s",
+            version,
+            rich_message=f"[red]Migration file not found for {version}[/]",
+        )
+        if self._runtime is not None:
+            self._runtime.increment_metric("migrations.command.downgrade.missing_files")
+        self._last_command_error = MigrationError(f"Migration file not found for {version}")
+
+    def _report_missing_downgrade_support(
+        self, version: str, *, use_logger: bool, echo: bool, summary_only: bool
+    ) -> None:
+        missing_exc = MigrationError(f"Migration {version} does not support downgrade")
+        _output_error(
+            use_logger,
+            echo,
+            summary_only,
+            "Migration %s failed",
+            version,
+            rich_message=f"[red]✗ Failed: {missing_exc}[/]",
+        )
+        self._last_command_error = missing_exc
+
+    @staticmethod
+    def _has_down_checksum_column(columns: "Sequence[Any]") -> bool:
+        return (
+            True if not columns else any(str(col.get("column_name", "")).lower() == "down_checksum" for col in columns)
+        )
+
+    @staticmethod
+    def _handle_missing_tracking_table_for_fix(
+        requested_versions: "list[str] | None", *, had_renames: bool, accept_checksums: bool, dry_run: bool
+    ) -> None:
+        if requested_versions:
+            msg = f"Requested version(s) not applied: {', '.join(requested_versions)}"
+            raise MigrationError(msg)
+        if not had_renames and not accept_checksums:
+            console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
+        elif dry_run:
+            console.print("[yellow][Preview Mode - No changes made][/]")
+
+    @staticmethod
+    def _report_unaccepted_fix_checksums(mismatches: "Sequence[dict[str, Any]]") -> None:
+        version_csv = ",".join(str(item["version"]) for item in mismatches)
+        console.print(
+            f"[yellow]Warning: {len(mismatches)} applied migration file(s) differ from recorded checksums. "
+            f"To accept them, run: sqlspec fix --accept-checksums --versions {version_csv}[/]"
+        )
 
 
 class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRunner]):
@@ -1821,10 +2164,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         has_reconcilers = False
         db_system: str | None = None
         error: Exception | None = None
-        use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, summary_only)
-        self.runner.set_use_logger(use_logger_value)
-        self.runner.set_summary_only(summary_value)
-        self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
+        use_logger_value, echo_value, summary_value = self._configure_command_output(use_logger, echo, summary_only)
         output_info = functools.partial(_output_info, use_logger_value, echo_value, summary_value)
         start_time = time.perf_counter()
 
@@ -1832,10 +2172,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             self.ensure_reconcilers_allow("upgrade", revision)
             has_reconcilers = bool(self.extension_reconcilers)
             if dry_run:
-                output_info(
-                    "DRY RUN MODE: No database changes will be applied",
-                    rich_message="[bold yellow]DRY RUN MODE:[/] No database changes will be applied\n",
-                )
+                self._announce_dry_run_mode(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
 
             with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
                 db_system = resolve_db_system(type(driver).__name__)
@@ -1870,12 +2207,10 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     runtime.increment_metric("migrations.command.upgrade.pending", float(len(pending)))
 
                 if pending:
-                    migration_config = cast("dict[str, Any]", self.config.migration_config) or {}
-                    strict_ordering = migration_config.get("strict_ordering", False) and not allow_missing
-                    validate_migration_order(
-                        [v for v, _ in pending],
+                    self._validate_pending_migration_order(
+                        pending,
                         applied_versions,
-                        strict_ordering,
+                        allow_missing=allow_missing,
                         use_logger=use_logger_value,
                         echo=echo_value,
                         summary_only=summary_value,
@@ -1908,19 +2243,17 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
 
                 for version, file_path in pending:
                     migration = self.runner.load_migration(file_path, version)
-                    action_verb = "Would apply" if dry_run else "Applying"
-                    output_info(
-                        "%s %s: %s",
-                        action_verb,
+                    self._announce_migration_step(
+                        "Would apply" if dry_run else "Applying",
                         version,
                         migration["description"],
-                        rich_message=f"\n[cyan]{action_verb} {version}:[/] {migration['description']}",
+                        file_path,
+                        dry_run=dry_run,
+                        use_logger=use_logger_value,
+                        echo=echo_value,
+                        summary_only=summary_value,
                     )
-
                     if dry_run:
-                        output_info(
-                            "Migration file: %s", file_path, rich_message=f"[dim]Migration file: {file_path}[/]"
-                        )
                         continue
 
                     result = self._apply_single_migration(
@@ -1934,25 +2267,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             error = exc
             raise
         finally:
-            effective_error = error or self._last_command_error
-            if not dry_run and applied_count:
-                self._record_command_metric("applied", float(applied_count))
-            duration_ms = int((time.perf_counter() - start_time) * 1000)
-            _log_command_summary(
-                use_logger=use_logger_value,
-                summary_only=summary_value,
+            self._finalize_command_summary(
                 command="upgrade",
-                status="failed" if effective_error else "complete",
                 revision=revision,
                 dry_run=dry_run,
                 pending_count=pending_count,
                 applied_count=applied_count,
                 reverted_count=None,
-                duration_ms=duration_ms,
+                start_time=start_time,
                 db_system=db_system,
-                bind_key=getattr(self.config, "bind_key", None),
-                config_name=type(self.config).__name__,
-                error=effective_error,
+                error=error,
+                use_logger=use_logger_value,
+                summary_only=summary_value,
                 allow_missing=allow_missing,
                 auto_sync=auto_sync,
                 reconcilers_invoked=len(reconcilers_invoked) if has_reconcilers else None,
@@ -1963,16 +2289,13 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             _raise_as_migration_error(recorded_error)
 
         if dry_run:
-            output_info(
-                "Dry run complete. No changes were made to the database.",
-                rich_message="\n[bold yellow]Dry run complete.[/] No changes were made to the database.",
-            )
+            self._announce_dry_run_complete(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
         elif applied_count > 0 and self._last_command_error is None:
             auto_dump_path = self._auto_dump_path()
             if auto_dump_path is not None:
                 try:
                     self.dump_schema(output_path=auto_dump_path, echo=echo_value)
-                except _AUTO_DUMP_ERRORS as exc:
+                except _auto_dump_errors() as exc:
                     self._report_auto_dump_failure(auto_dump_path, exc, use_logger=use_logger_value, echo=echo_value)
 
     @_with_command_span("downgrade", metadata_fn=_command_metadata)
@@ -2005,22 +2328,15 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         reaches_base = False
         db_system: str | None = None
         error: Exception | None = None
-        use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, summary_only)
-        self.runner.set_use_logger(use_logger_value)
-        self.runner.set_summary_only(summary_value)
-        self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
+        use_logger_value, echo_value, summary_value = self._configure_command_output(use_logger, echo, summary_only)
         output_info = functools.partial(_output_info, use_logger_value, echo_value, summary_value)
-        output_error = functools.partial(_output_error, use_logger_value, echo_value, summary_value)
         start_time = time.perf_counter()
 
         try:
             self.ensure_reconcilers_allow("downgrade", revision)
             has_reconcilers = bool(self.extension_reconcilers)
             if dry_run:
-                output_info(
-                    "DRY RUN MODE: No database changes will be applied",
-                    rich_message="[bold yellow]DRY RUN MODE:[/] No database changes will be applied\n",
-                )
+                self._announce_dry_run_mode(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
 
             with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
                 db_system = resolve_db_system(type(driver).__name__)
@@ -2068,32 +2384,23 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     for migration_record in to_revert:
                         version = migration_record["version_num"]
                         if version not in all_files:
-                            output_error(
-                                "Migration file not found for %s",
-                                version,
-                                rich_message=f"[red]Migration file not found for {version}[/]",
+                            self._report_missing_downgrade_file(
+                                version, use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
                             )
-                            if runtime is not None:
-                                runtime.increment_metric("migrations.command.downgrade.missing_files")
-                            self._last_command_error = MigrationError(f"Migration file not found for {version}")
                             break
 
                         migration = self.runner.load_migration(all_files[version], version)
-                        action_verb = "Would revert" if dry_run else "Reverting"
-                        output_info(
-                            "%s %s: %s",
-                            action_verb,
+                        self._announce_migration_step(
+                            "Would revert" if dry_run else "Reverting",
                             version,
                             migration["description"],
-                            rich_message=f"\n[cyan]{action_verb} {version}:[/] {migration['description']}",
+                            all_files[version],
+                            dry_run=dry_run,
+                            use_logger=use_logger_value,
+                            echo=echo_value,
+                            summary_only=summary_value,
                         )
-
                         if dry_run:
-                            output_info(
-                                "Migration file: %s",
-                                all_files[version],
-                                rich_message=f"[dim]Migration file: {all_files[version]}[/]",
-                            )
                             continue
 
                         result = self._revert_single_migration(
@@ -2122,25 +2429,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             error = exc
             raise
         finally:
-            effective_error = error or self._last_command_error
-            if not dry_run and reverted_count:
-                self._record_command_metric("reverted", float(reverted_count))
-            duration_ms = int((time.perf_counter() - start_time) * 1000)
-            _log_command_summary(
-                use_logger=use_logger_value,
-                summary_only=summary_value,
+            self._finalize_command_summary(
                 command="downgrade",
-                status="failed" if effective_error else "complete",
                 revision=revision,
                 dry_run=dry_run,
                 pending_count=pending_count,
                 applied_count=None,
                 reverted_count=reverted_count,
-                duration_ms=duration_ms,
+                start_time=start_time,
                 db_system=db_system,
-                bind_key=getattr(self.config, "bind_key", None),
-                config_name=type(self.config).__name__,
-                error=effective_error,
+                error=error,
+                use_logger=use_logger_value,
+                summary_only=summary_value,
                 reconcilers_invoked=len(reconcilers_invoked) if (reaches_base and has_reconcilers) else None,
             )
 
@@ -2149,10 +2449,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             _raise_as_migration_error(recorded_error)
 
         if dry_run:
-            output_info(
-                "Dry run complete. No changes were made to the database.",
-                rich_message="\n[bold yellow]Dry run complete.[/] No changes were made to the database.",
-            )
+            self._announce_dry_run_complete(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
 
     def stamp(self, revision: str) -> None:
         """Mark database as being at a specific revision without running migrations.
@@ -2163,12 +2460,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         with self.config.provide_session() as driver, self._hold_migration_lock(driver):
             self.tracker.ensure_tracking_table(driver)
             applied = self.tracker.get_applied_migrations(driver) if self.extension_reconcilers else []
-            retained = self._retained_reconcile_versions(applied)
-            clear_sql = (
-                sql.delete().from_(self.tracker.version_table).where_not_in("version_num", sorted(retained))
-                if retained
-                else sql.delete().from_(self.tracker.version_table)
-            )
+            clear_sql = self._build_stamp_clear_sql(self._retained_reconcile_versions(applied))
             if revision == "base":
                 driver.execute(clear_sql)
                 if isinstance(self.tracker, SyncMigrationTracker):
@@ -2176,53 +2468,19 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                 console.print("[green]Database stamped at revision base[/]")
                 return
 
-            all_migrations_list = self.runner.get_migration_files()
-            target_version: str | None = None
-            try:
-                parsed_target = parse_version(revision)
-            except ValueError:
-                parsed_target = None
-
-            for v, _ in all_migrations_list:
-                if v == revision:
-                    target_version = v
-                    break
-                if parsed_target is not None:
-                    try:
-                        if parse_version(v) == parsed_target:
-                            target_version = v
-                            break
-                    except ValueError:
-                        continue
-
-            if target_version is None:
-                msg = f"Unknown revision: {revision}"
-                raise MigrationError(msg)
-
-            target_parsed = parse_version(target_version) if parsed_target is not None else None
+            target_version, targets = self._plan_stamp_targets(self.runner.get_migration_files(), revision)
             driver.execute(clear_sql)
-            for v, path in all_migrations_list:
-                should_record = False
-                if target_parsed is not None:
-                    try:
-                        v_parsed = parse_version(v)
-                        if v_parsed.extension == target_parsed.extension and v_parsed <= target_parsed:
-                            should_record = True
-                    except ValueError:
-                        should_record = v == target_version
-                elif v == target_version:
-                    should_record = True
-                if should_record:
-                    if path.exists():
-                        migration = self.runner.load_migration(path, v)
-                        description = migration["description"] or f"Stamped to {v}"
-                        checksum = migration["checksum"]
-                        down_checksum = migration.get("down_checksum")
-                    else:
-                        description = f"Stamped to {v}"
-                        checksum = "manual-stamp"
-                        down_checksum = None
-                    self.tracker.record_migration(driver, v, description, 0, checksum, down_checksum=down_checksum)
+            for v, path in targets:
+                if path.exists():
+                    migration = self.runner.load_migration(path, v)
+                    description = migration["description"] or f"Stamped to {v}"
+                    checksum = migration["checksum"]
+                    down_checksum = migration.get("down_checksum")
+                else:
+                    description = f"Stamped to {v}"
+                    checksum = "manual-stamp"
+                    down_checksum = None
+                self.tracker.record_migration(driver, v, description, 0, checksum, down_checksum=down_checksum)
             console.print(f"[green]Database stamped at revision {target_version}[/]")
 
     def revision(
@@ -2259,6 +2517,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         up_sql: Sequence[str] | None = None
         down_sql: Sequence[str] | None = None
         if from_schema:
+            from sqlspec.migrations.squash import schema_ddl_statements
+
             excluded = self._version_table_exclusion()
             with self.config.provide_session() as driver:
                 _ensure_schema_extraction_safe_sync(driver, schema=schema, exclude_tables=excluded)
@@ -2273,6 +2533,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         elif isinstance(source, Path):
             up_sql, down_sql = self._data_file_revision_sql(source, schema=schema, target_table=target_table)
         elif isinstance(source, str):
+            from sqlglot.errors import SqlglotError
+
             source_table, source_schema = self._split_qualified_table(source, schema)
             with self.config.provide_session() as driver:
                 try:
@@ -2460,6 +2722,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     applied_migrations=self._read_applied_migrations(driver),
                 )
                 _ensure_schema_extraction_safe_sync(driver, exclude_tables=excluded)
+                from sqlspec.migrations.squash import schema_ddl_statements
+
                 schema_ddl = schema_ddl_statements(
                     driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="create"),
                     driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="drop"),
@@ -2543,6 +2807,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         )
 
         if conversion_map:
+            from sqlspec.migrations.fix import MigrationFixer
+
             fixer = MigrationFixer(self.migrations_path)
             try:
                 renames = fixer.plan_renames(conversion_map)
@@ -2637,13 +2903,9 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
             tables = driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
             if not self._tracking_table_exists(tables):
-                if requested_versions:
-                    msg = f"Requested version(s) not applied: {', '.join(requested_versions)}"
-                    raise MigrationError(msg)
-                if not had_renames and not accept_checksums:
-                    console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
-                elif dry_run:
-                    console.print("[yellow][Preview Mode - No changes made][/]")
+                self._handle_missing_tracking_table_for_fix(
+                    requested_versions, had_renames=had_renames, accept_checksums=accept_checksums, dry_run=dry_run
+                )
                 return
 
             if dry_run:
@@ -2677,11 +2939,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                 not yes and Confirm.ask("Accept updated checksums for these applied migrations?", default=False)
             )
             if not should_accept:
-                version_csv = ",".join(str(item["version"]) for item in mismatches)
-                console.print(
-                    f"[yellow]Warning: {len(mismatches)} applied migration file(s) differ from recorded checksums. "
-                    f"To accept them, run: sqlspec fix --accept-checksums --versions {version_csv}[/]"
-                )
+                self._report_unaccepted_fix_checksums(mismatches)
                 return
 
             for item in mismatches:
@@ -2701,28 +2959,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             try:
                 execution_time = self.runner.execute_reconciliation(driver, descriptor)
             except Exception as exc:
-                _output_error(
-                    use_logger,
-                    echo,
-                    summary_only,
-                    "Reconciler %s (mode=%s) %s",
-                    descriptor.name,
-                    "reconcile",
-                    "failed",
-                    rich_message=f"[red]✗ Reconciler {descriptor.name} (mode=reconcile) failed: {exc}[/]",
+                self._report_reconciler_failure(
+                    descriptor.name, exc, downgrade=False, use_logger=use_logger, echo=echo, summary_only=summary_only
                 )
                 raise
             invoked.append(descriptor.name)
-            _output_info(
-                use_logger,
-                echo,
-                summary_only,
-                "Reconciler %s (mode=%s) %s in %dms",
+            self._report_reconciler_outcome(
                 descriptor.name,
-                "reconcile",
-                "complete",
                 execution_time,
-                rich_message=f"[green]✓ Reconciler {descriptor.name} (mode=reconcile) complete in {execution_time}ms[/]",
+                downgrade=False,
+                use_logger=use_logger,
+                echo=echo,
+                summary_only=summary_only,
             )
 
     def _run_reconciler_downgrades(
@@ -2741,28 +2989,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             try:
                 execution_time = self.runner.execute_reconciliation_downgrade(driver, descriptor)
             except Exception as exc:
-                _output_error(
-                    use_logger,
-                    echo,
-                    summary_only,
-                    "Reconciler %s (mode=%s) %s",
-                    descriptor.name,
-                    "reconcile",
-                    "downgrade failed",
-                    rich_message=f"[red]✗ Reconciler {descriptor.name} (mode=reconcile) downgrade failed: {exc}[/]",
+                self._report_reconciler_failure(
+                    descriptor.name, exc, downgrade=True, use_logger=use_logger, echo=echo, summary_only=summary_only
                 )
                 raise
             invoked.append(descriptor.name)
-            _output_info(
-                use_logger,
-                echo,
-                summary_only,
-                "Reconciler %s (mode=%s) %s in %dms",
+            self._report_reconciler_outcome(
                 descriptor.name,
-                "reconcile",
-                "downgrade complete",
                 execution_time,
-                rich_message=f"[green]✓ Reconciler {descriptor.name} (mode=reconcile) downgrade complete in {execution_time}ms[/]",
+                downgrade=True,
+                use_logger=use_logger,
+                echo=echo,
+                summary_only=summary_only,
             )
         for version_num in sorted(retained_reconcile):
             self.tracker.remove_migration(driver, version_num)
@@ -2904,11 +3142,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             columns = driver.data_dictionary.get_columns(
                 driver, self.tracker.version_table_name, schema=self.tracker.catalog_schema_name()
             )
-            include_down_checksum = (
-                True
-                if not columns
-                else any(str(col.get("column_name", "")).lower() == "down_checksum" for col in columns)
-            )
+            include_down_checksum = self._has_down_checksum_column(columns)
             return cast(
                 "list[AppliedMigrationRecord]",
                 self.tracker.get_applied_migrations(driver, include_down_checksum=include_down_checksum),
@@ -3101,16 +3335,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             self._record_step_failure(version, exc, use_txn, use_logger, echo, summary_only)
             return None
         if not reverted:
-            missing_exc = MigrationError(f"Migration {version} does not support downgrade")
-            _output_error(
-                use_logger,
-                echo,
-                summary_only,
-                "Migration %s failed",
-                version,
-                rich_message=f"[red]✗ Failed: {missing_exc}[/]",
-            )
-            self._last_command_error = missing_exc
+            self._report_missing_downgrade_support(version, use_logger=use_logger, echo=echo, summary_only=summary_only)
             return None
         _output_info(
             use_logger,
@@ -3223,10 +3448,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         has_reconcilers = False
         db_system: str | None = None
         error: Exception | None = None
-        use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, summary_only)
-        self.runner.set_use_logger(use_logger_value)
-        self.runner.set_summary_only(summary_value)
-        self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
+        use_logger_value, echo_value, summary_value = self._configure_command_output(use_logger, echo, summary_only)
         output_info = functools.partial(_output_info, use_logger_value, echo_value, summary_value)
         start_time = time.perf_counter()
 
@@ -3234,10 +3456,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             self.ensure_reconcilers_allow("upgrade", revision)
             has_reconcilers = bool(self.extension_reconcilers)
             if dry_run:
-                output_info(
-                    "DRY RUN MODE: No database changes will be applied",
-                    rich_message="[bold yellow]DRY RUN MODE:[/] No database changes will be applied\n",
-                )
+                self._announce_dry_run_mode(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
 
             async with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
                 db_system = resolve_db_system(type(driver).__name__)
@@ -3272,12 +3491,10 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     runtime.increment_metric("migrations.command.upgrade.pending", float(len(pending)))
 
                 if pending:
-                    migration_config = cast("dict[str, Any]", self.config.migration_config) or {}
-                    strict_ordering = migration_config.get("strict_ordering", False) and not allow_missing
-                    validate_migration_order(
-                        [v for v, _ in pending],
+                    self._validate_pending_migration_order(
+                        pending,
                         applied_versions,
-                        strict_ordering,
+                        allow_missing=allow_missing,
                         use_logger=use_logger_value,
                         echo=echo_value,
                         summary_only=summary_value,
@@ -3310,19 +3527,17 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
 
                 for version, file_path in pending:
                     migration = await self.runner.load_migration(file_path, version)
-                    action_verb = "Would apply" if dry_run else "Applying"
-                    output_info(
-                        "%s %s: %s",
-                        action_verb,
+                    self._announce_migration_step(
+                        "Would apply" if dry_run else "Applying",
                         version,
                         migration["description"],
-                        rich_message=f"\n[cyan]{action_verb} {version}:[/] {migration['description']}",
+                        file_path,
+                        dry_run=dry_run,
+                        use_logger=use_logger_value,
+                        echo=echo_value,
+                        summary_only=summary_value,
                     )
-
                     if dry_run:
-                        output_info(
-                            "Migration file: %s", file_path, rich_message=f"[dim]Migration file: {file_path}[/]"
-                        )
                         continue
 
                     result = await self._apply_single_migration(
@@ -3336,25 +3551,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             error = exc
             raise
         finally:
-            effective_error = error or self._last_command_error
-            if not dry_run and applied_count:
-                self._record_command_metric("applied", float(applied_count))
-            duration_ms = int((time.perf_counter() - start_time) * 1000)
-            _log_command_summary(
-                use_logger=use_logger_value,
-                summary_only=summary_value,
+            self._finalize_command_summary(
                 command="upgrade",
-                status="failed" if effective_error else "complete",
                 revision=revision,
                 dry_run=dry_run,
                 pending_count=pending_count,
                 applied_count=applied_count,
                 reverted_count=None,
-                duration_ms=duration_ms,
+                start_time=start_time,
                 db_system=db_system,
-                bind_key=getattr(self.config, "bind_key", None),
-                config_name=type(self.config).__name__,
-                error=effective_error,
+                error=error,
+                use_logger=use_logger_value,
+                summary_only=summary_value,
                 allow_missing=allow_missing,
                 auto_sync=auto_sync,
                 reconcilers_invoked=len(reconcilers_invoked) if has_reconcilers else None,
@@ -3365,16 +3573,13 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             _raise_as_migration_error(recorded_error)
 
         if dry_run:
-            output_info(
-                "Dry run complete. No changes were made to the database.",
-                rich_message="\n[bold yellow]Dry run complete.[/] No changes were made to the database.",
-            )
+            self._announce_dry_run_complete(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
         elif applied_count > 0 and self._last_command_error is None:
             auto_dump_path = self._auto_dump_path()
             if auto_dump_path is not None:
                 try:
                     await self.dump_schema(output_path=auto_dump_path, echo=echo_value)
-                except _AUTO_DUMP_ERRORS as exc:
+                except _auto_dump_errors() as exc:
                     self._report_auto_dump_failure(auto_dump_path, exc, use_logger=use_logger_value, echo=echo_value)
 
     @_with_command_span("downgrade", metadata_fn=_command_metadata)
@@ -3407,22 +3612,15 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         reaches_base = False
         db_system: str | None = None
         error: Exception | None = None
-        use_logger_value, echo_value, summary_value = self._resolve_output_policy(use_logger, echo, summary_only)
-        self.runner.set_use_logger(use_logger_value)
-        self.runner.set_summary_only(summary_value)
-        self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
+        use_logger_value, echo_value, summary_value = self._configure_command_output(use_logger, echo, summary_only)
         output_info = functools.partial(_output_info, use_logger_value, echo_value, summary_value)
-        output_error = functools.partial(_output_error, use_logger_value, echo_value, summary_value)
         start_time = time.perf_counter()
 
         try:
             self.ensure_reconcilers_allow("downgrade", revision)
             has_reconcilers = bool(self.extension_reconcilers)
             if dry_run:
-                output_info(
-                    "DRY RUN MODE: No database changes will be applied",
-                    rich_message="[bold yellow]DRY RUN MODE:[/] No database changes will be applied\n",
-                )
+                self._announce_dry_run_mode(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
 
             async with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
                 db_system = resolve_db_system(type(driver).__name__)
@@ -3471,32 +3669,23 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     for migration_record in to_revert:
                         version = migration_record["version_num"]
                         if version not in all_files:
-                            output_error(
-                                "Migration file not found for %s",
-                                version,
-                                rich_message=f"[red]Migration file not found for {version}[/]",
+                            self._report_missing_downgrade_file(
+                                version, use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
                             )
-                            if runtime is not None:
-                                runtime.increment_metric("migrations.command.downgrade.missing_files")
-                            self._last_command_error = MigrationError(f"Migration file not found for {version}")
                             break
 
                         migration = await self.runner.load_migration(all_files[version], version)
-                        action_verb = "Would revert" if dry_run else "Reverting"
-                        output_info(
-                            "%s %s: %s",
-                            action_verb,
+                        self._announce_migration_step(
+                            "Would revert" if dry_run else "Reverting",
                             version,
                             migration["description"],
-                            rich_message=f"\n[cyan]{action_verb} {version}:[/] {migration['description']}",
+                            all_files[version],
+                            dry_run=dry_run,
+                            use_logger=use_logger_value,
+                            echo=echo_value,
+                            summary_only=summary_value,
                         )
-
                         if dry_run:
-                            output_info(
-                                "Migration file: %s",
-                                all_files[version],
-                                rich_message=f"[dim]Migration file: {all_files[version]}[/]",
-                            )
                             continue
 
                         result = await self._revert_single_migration(
@@ -3525,25 +3714,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             error = exc
             raise
         finally:
-            effective_error = error or self._last_command_error
-            if not dry_run and reverted_count:
-                self._record_command_metric("reverted", float(reverted_count))
-            duration_ms = int((time.perf_counter() - start_time) * 1000)
-            _log_command_summary(
-                use_logger=use_logger_value,
-                summary_only=summary_value,
+            self._finalize_command_summary(
                 command="downgrade",
-                status="failed" if effective_error else "complete",
                 revision=revision,
                 dry_run=dry_run,
                 pending_count=pending_count,
                 applied_count=None,
                 reverted_count=reverted_count,
-                duration_ms=duration_ms,
+                start_time=start_time,
                 db_system=db_system,
-                bind_key=getattr(self.config, "bind_key", None),
-                config_name=type(self.config).__name__,
-                error=effective_error,
+                error=error,
+                use_logger=use_logger_value,
+                summary_only=summary_value,
                 reconcilers_invoked=len(reconcilers_invoked) if (reaches_base and has_reconcilers) else None,
             )
 
@@ -3552,10 +3734,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             _raise_as_migration_error(recorded_error)
 
         if dry_run:
-            output_info(
-                "Dry run complete. No changes were made to the database.",
-                rich_message="\n[bold yellow]Dry run complete.[/] No changes were made to the database.",
-            )
+            self._announce_dry_run_complete(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
 
     async def stamp(self, revision: str) -> None:
         """Mark database as being at a specific revision without running migrations.
@@ -3566,12 +3745,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         async with self.config.provide_session() as driver, self._hold_migration_lock(driver):
             await self.tracker.ensure_tracking_table(driver)
             applied = await self.tracker.get_applied_migrations(driver) if self.extension_reconcilers else []
-            retained = self._retained_reconcile_versions(applied)
-            clear_sql = (
-                sql.delete().from_(self.tracker.version_table).where_not_in("version_num", sorted(retained))
-                if retained
-                else sql.delete().from_(self.tracker.version_table)
-            )
+            clear_sql = self._build_stamp_clear_sql(self._retained_reconcile_versions(applied))
             if revision == "base":
                 await driver.execute(clear_sql)
                 if isinstance(self.tracker, AsyncMigrationTracker):
@@ -3579,55 +3753,19 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                 console.print("[green]Database stamped at revision base[/]")
                 return
 
-            all_migrations_list = await self.runner.get_migration_files()
-            target_version: str | None = None
-            try:
-                parsed_target = parse_version(revision)
-            except ValueError:
-                parsed_target = None
-
-            for v, _ in all_migrations_list:
-                if v == revision:
-                    target_version = v
-                    break
-                if parsed_target is not None:
-                    try:
-                        if parse_version(v) == parsed_target:
-                            target_version = v
-                            break
-                    except ValueError:
-                        continue
-
-            if target_version is None:
-                msg = f"Unknown revision: {revision}"
-                raise MigrationError(msg)
-
-            target_parsed = parse_version(target_version) if parsed_target is not None else None
+            target_version, targets = self._plan_stamp_targets(await self.runner.get_migration_files(), revision)
             await driver.execute(clear_sql)
-            for v, path in all_migrations_list:
-                should_record = False
-                if target_parsed is not None:
-                    try:
-                        v_parsed = parse_version(v)
-                        if v_parsed.extension == target_parsed.extension and v_parsed <= target_parsed:
-                            should_record = True
-                    except ValueError:
-                        should_record = v == target_version
-                elif v == target_version:
-                    should_record = True
-                if should_record:
-                    if path.exists():
-                        migration = await self.runner.load_migration(path, v)
-                        description = migration["description"] or f"Stamped to {v}"
-                        checksum = migration["checksum"]
-                        down_checksum = migration.get("down_checksum")
-                    else:
-                        description = f"Stamped to {v}"
-                        checksum = "manual-stamp"
-                        down_checksum = None
-                    await self.tracker.record_migration(
-                        driver, v, description, 0, checksum, down_checksum=down_checksum
-                    )
+            for v, path in targets:
+                if path.exists():
+                    migration = await self.runner.load_migration(path, v)
+                    description = migration["description"] or f"Stamped to {v}"
+                    checksum = migration["checksum"]
+                    down_checksum = migration.get("down_checksum")
+                else:
+                    description = f"Stamped to {v}"
+                    checksum = "manual-stamp"
+                    down_checksum = None
+                await self.tracker.record_migration(driver, v, description, 0, checksum, down_checksum=down_checksum)
             console.print(f"[green]Database stamped at revision {target_version}[/]")
 
     async def revision(
@@ -3664,6 +3802,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         up_sql: Sequence[str] | None = None
         down_sql: Sequence[str] | None = None
         if from_schema:
+            from sqlspec.migrations.squash import schema_ddl_statements
+
             excluded = self._version_table_exclusion()
             async with self.config.provide_session() as driver:
                 await _ensure_schema_extraction_safe_async(driver, schema=schema, exclude_tables=excluded)
@@ -3678,6 +3818,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         elif isinstance(source, Path):
             up_sql, down_sql = self._data_file_revision_sql(source, schema=schema, target_table=target_table)
         elif isinstance(source, str):
+            from sqlglot.errors import SqlglotError
+
             source_table, source_schema = self._split_qualified_table(source, schema)
             async with self.config.provide_session() as driver:
                 try:
@@ -3868,6 +4010,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     applied_migrations=await self._read_applied_migrations(driver),
                 )
                 await _ensure_schema_extraction_safe_async(driver, exclude_tables=excluded)
+                from sqlspec.migrations.squash import schema_ddl_statements
+
                 schema_ddl = schema_ddl_statements(
                     await driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="create"),
                     await driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="drop"),
@@ -3953,6 +4097,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         )
 
         if conversion_map:
+            from sqlspec.migrations.fix import MigrationFixer
+
             fixer = MigrationFixer(self.migrations_path)
             try:
                 renames = fixer.plan_renames(conversion_map)
@@ -4047,13 +4193,9 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         async with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
             tables = await driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
             if not self._tracking_table_exists(tables):
-                if requested_versions:
-                    msg = f"Requested version(s) not applied: {', '.join(requested_versions)}"
-                    raise MigrationError(msg)
-                if not had_renames and not accept_checksums:
-                    console.print("[yellow]No timestamp migrations found - nothing to convert[/]")
-                elif dry_run:
-                    console.print("[yellow][Preview Mode - No changes made][/]")
+                self._handle_missing_tracking_table_for_fix(
+                    requested_versions, had_renames=had_renames, accept_checksums=accept_checksums, dry_run=dry_run
+                )
                 return
 
             if dry_run:
@@ -4090,11 +4232,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                 )
             )
             if not should_accept:
-                version_csv = ",".join(str(item["version"]) for item in mismatches)
-                console.print(
-                    f"[yellow]Warning: {len(mismatches)} applied migration file(s) differ from recorded checksums. "
-                    f"To accept them, run: sqlspec fix --accept-checksums --versions {version_csv}[/]"
-                )
+                self._report_unaccepted_fix_checksums(mismatches)
                 return
 
             for item in mismatches:
@@ -4114,28 +4252,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             try:
                 execution_time = await self.runner.execute_reconciliation(driver, descriptor)
             except Exception as exc:
-                _output_error(
-                    use_logger,
-                    echo,
-                    summary_only,
-                    "Reconciler %s (mode=%s) %s",
-                    descriptor.name,
-                    "reconcile",
-                    "failed",
-                    rich_message=f"[red]✗ Reconciler {descriptor.name} (mode=reconcile) failed: {exc}[/]",
+                self._report_reconciler_failure(
+                    descriptor.name, exc, downgrade=False, use_logger=use_logger, echo=echo, summary_only=summary_only
                 )
                 raise
             invoked.append(descriptor.name)
-            _output_info(
-                use_logger,
-                echo,
-                summary_only,
-                "Reconciler %s (mode=%s) %s in %dms",
+            self._report_reconciler_outcome(
                 descriptor.name,
-                "reconcile",
-                "complete",
                 execution_time,
-                rich_message=f"[green]✓ Reconciler {descriptor.name} (mode=reconcile) complete in {execution_time}ms[/]",
+                downgrade=False,
+                use_logger=use_logger,
+                echo=echo,
+                summary_only=summary_only,
             )
 
     async def _run_reconciler_downgrades(
@@ -4154,28 +4282,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             try:
                 execution_time = await self.runner.execute_reconciliation_downgrade(driver, descriptor)
             except Exception as exc:
-                _output_error(
-                    use_logger,
-                    echo,
-                    summary_only,
-                    "Reconciler %s (mode=%s) %s",
-                    descriptor.name,
-                    "reconcile",
-                    "downgrade failed",
-                    rich_message=f"[red]✗ Reconciler {descriptor.name} (mode=reconcile) downgrade failed: {exc}[/]",
+                self._report_reconciler_failure(
+                    descriptor.name, exc, downgrade=True, use_logger=use_logger, echo=echo, summary_only=summary_only
                 )
                 raise
             invoked.append(descriptor.name)
-            _output_info(
-                use_logger,
-                echo,
-                summary_only,
-                "Reconciler %s (mode=%s) %s in %dms",
+            self._report_reconciler_outcome(
                 descriptor.name,
-                "reconcile",
-                "downgrade complete",
                 execution_time,
-                rich_message=f"[green]✓ Reconciler {descriptor.name} (mode=reconcile) downgrade complete in {execution_time}ms[/]",
+                downgrade=True,
+                use_logger=use_logger,
+                echo=echo,
+                summary_only=summary_only,
             )
         for version_num in sorted(retained_reconcile):
             await self.tracker.remove_migration(driver, version_num)
@@ -4319,11 +4437,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             columns = await driver.data_dictionary.get_columns(
                 driver, self.tracker.version_table_name, schema=self.tracker.catalog_schema_name()
             )
-            include_down_checksum = (
-                True
-                if not columns
-                else any(str(col.get("column_name", "")).lower() == "down_checksum" for col in columns)
-            )
+            include_down_checksum = self._has_down_checksum_column(columns)
             return cast(
                 "list[AppliedMigrationRecord]",
                 await self.tracker.get_applied_migrations(driver, include_down_checksum=include_down_checksum),
@@ -4535,16 +4649,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             self._record_step_failure(version, exc, use_txn, use_logger, echo, summary_only)
             return None
         if not reverted:
-            missing_exc = MigrationError(f"Migration {version} does not support downgrade")
-            _output_error(
-                use_logger,
-                echo,
-                summary_only,
-                "Migration %s failed",
-                version,
-                rich_message=f"[red]✗ Failed: {missing_exc}[/]",
-            )
-            self._last_command_error = missing_exc
+            self._report_missing_downgrade_support(version, use_logger=use_logger, echo=echo, summary_only=summary_only)
             return None
         _output_info(
             use_logger,

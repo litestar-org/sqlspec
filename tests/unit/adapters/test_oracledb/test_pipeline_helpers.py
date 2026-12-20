@@ -425,7 +425,6 @@ async def test_pipeline_materializes_async_and_sync_lob_cells() -> None:
     assert await coerce_pipeline_rows_async([(1, "value")], {}) == [(1, "value")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_session_context_restores_none_initial_transaction_priority_on_release(is_async: bool) -> None:
     """Session context hook rolls back and restores DEFAULT when initial transaction_priority was None."""

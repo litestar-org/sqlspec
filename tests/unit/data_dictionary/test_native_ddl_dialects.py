@@ -90,7 +90,6 @@ def test_sqlite_native_object_ddl_returns_stored_statements() -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_native_object_ddl_returns_stored_statements() -> None:
     """Async SQLite object DDL returns the stored sqlite_schema statement."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
@@ -563,7 +562,6 @@ def test_sqlite_schema_ddl_replays_and_drops_cleanly(tmp_path: Path, prefer_nati
     assert _sqlite_user_objects(replay) == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("prefer_native", [True, False], ids=["native", "synthesized"])
 async def test_aiosqlite_schema_ddl_replays_and_drops_cleanly(tmp_path: Path, prefer_native: bool) -> None:
     """Async SQLite create DDL rebuilds an identical schema and drop DDL removes every user object."""

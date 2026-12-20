@@ -7,7 +7,7 @@ import pytest
 from sqlspec.driver._tenant import await_owned_disposal, await_owned_release
 from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, TenantContextError
 from sqlspec.utils.tenant import TenantContext
-from tests.unit.driver.test_tenant_lifecycle import make_async_lease
+from tests.unit.driver.test_sync_tenant_lease import make_async_lease
 
 
 async def test_async_missing_context_before_pool() -> None:

@@ -13,7 +13,7 @@ from collections import UserDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, TypeVar, Union, cast
 from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
@@ -27,6 +27,7 @@ from sqlspec.typing import ATTRS_INSTALLED, PYARROW_INSTALLED, PYDANTIC_INSTALLE
 from sqlspec.utils.config_tools import parse_mysql_dsn
 from sqlspec.utils.correlation import CorrelationContext, get_correlation_adapter
 from sqlspec.utils.deprecation import deprecated
+from sqlspec.utils.schema import _TUPLE_HYDRATE_FALLBACK, to_schema, try_hydrate_tuple_row, try_hydrate_tuple_rows
 from sqlspec.utils.serializers import (
     get_collection_serializer,
     get_serializer_metrics,
@@ -941,22 +942,19 @@ def test_get_msgspec_rename_config(schema_type: Any, expected: "str | None") -> 
 
 
 def test_get_msgspec_rename_config_caches_per_type(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Repeated rename-config lookups for one type should hit the cache."""
-    original_fields = msgspec.structs.fields
-    call_count = 0
+    """Repeated rename-config lookups hit the cache and never call msgspec.structs.fields."""
+    from sqlspec.utils import type_guards as tg_module
 
     class CachedMsgspecStruct(msgspec.Struct, rename="camel"):
         test_name: str = "test"
 
-    def count_fields(schema_type: Any) -> Any:
-        nonlocal call_count
-        call_count += 1
-        return original_fields(schema_type)
+    def fail_fields(_schema_type: Any) -> Any:
+        pytest.fail("get_msgspec_rename_config must not invoke msgspec.structs.fields")
 
-    monkeypatch.setattr(msgspec.structs, "fields", count_fields)
+    monkeypatch.setattr(msgspec.structs, "fields", fail_fields)
     assert get_msgspec_rename_config(CachedMsgspecStruct) == "camel"
+    assert CachedMsgspecStruct in tg_module._MSGSPEC_RENAME_CACHE._config_cache
     assert get_msgspec_rename_config(CachedMsgspecStruct) == "camel"
-    assert call_count == 1
 
 
 def test_get_msgspec_rename_config_performance() -> None:
@@ -1294,8 +1292,8 @@ def test_type_guards_defers_sqlglot_import_in_subprocess() -> None:
 
 
 @pytest.mark.skipif(not PYDANTIC_INSTALLED, reason="Pydantic not installed")
-def test_pydantic_field_guards_emit_zero_deprecation_warnings() -> None:
-    """Pydantic v2.11+ instance and class field checks emit zero DeprecationWarnings."""
+def test_pydantic_field_guards_emit_zero_pydantic_deprecation_warnings() -> None:
+    """Pydantic v2.11+ instance and class field checks emit zero Pydantic DeprecationWarnings."""
     import pydantic
 
     class _SamplePydanticModel(pydantic.BaseModel):
@@ -1315,15 +1313,25 @@ def test_pydantic_field_guards_emit_zero_deprecation_warnings() -> None:
         (pydantic.BaseModel, "name", False, True),
     ]
 
-    with warnings.catch_warnings(record=True) as caught:
+    with warnings.catch_warnings(record=True) as model_caught:
+        warnings.simplefilter("always")
+        for target, _, _, _ in cases:
+            assert is_pydantic_model(target) is True
+
+    assert [item for item in model_caught if issubclass(item.category, DeprecationWarning)] == []
+
+    with warnings.catch_warnings(record=True) as field_caught:
         warnings.simplefilter("always")
         for target, field_name, expected_with, expected_without in cases:
-            assert is_pydantic_model(target) is True
             assert is_pydantic_model_with_field(target, field_name) is expected_with
             assert is_pydantic_model_without_field(target, field_name) is expected_without
 
-    deprecations = [item for item in caught if issubclass(item.category, DeprecationWarning)]
-    assert deprecations == []
+    non_sqlspec_deprecations = [
+        item
+        for item in field_caught
+        if issubclass(item.category, DeprecationWarning) and "Deprecated in SQLSpec 0.77.0" not in str(item.message)
+    ]
+    assert non_sqlspec_deprecations == []
 
 
 @pytest.mark.skipif(not ATTRS_INSTALLED, reason="attrs not installed")
@@ -1420,23 +1428,107 @@ def test_msgspec_rename_cache_partial_eviction_above_max_size(monkeypatch: pytes
         assert len(tg_module._MSGSPEC_RENAME_CACHE._config_cache) == 513
         assert len(tg_module._MSGSPEC_RENAME_CACHE._pattern_cache) == 513
 
-        original_fields = msgspec.structs.fields
-        call_count = 0
+        def fail_fields(_schema_type: Any) -> Any:
+            pytest.fail("get_msgspec_rename_config must not invoke msgspec.structs.fields")
 
-        def counting_fields(schema_type: Any) -> Any:
-            nonlocal call_count
-            call_count += 1
-            return original_fields(schema_type)
+        monkeypatch.setattr(msgspec.structs, "fields", fail_fields)
 
-        monkeypatch.setattr(msgspec.structs, "fields", counting_fields)
+        assert classes[-1] in tg_module._MSGSPEC_RENAME_CACHE._config_cache
+        assert classes[512] in tg_module._MSGSPEC_RENAME_CACHE._config_cache
+        assert classes[0] not in tg_module._MSGSPEC_RENAME_CACHE._config_cache
+        assert classes[511] not in tg_module._MSGSPEC_RENAME_CACHE._config_cache
 
         assert get_msgspec_rename_config(classes[-1]) == "camel"
         assert get_msgspec_rename_config(classes[512]) == "camel"
-        assert call_count == 0
+        assert len(tg_module._MSGSPEC_RENAME_CACHE._config_cache) == 513
 
         assert get_msgspec_rename_config(classes[0]) == "camel"
-        assert call_count == 1
+        assert classes[0] in tg_module._MSGSPEC_RENAME_CACHE._config_cache
+        assert len(tg_module._MSGSPEC_RENAME_CACHE._config_cache) == 514
     finally:
         _reset_msgspec_rename_caches()
         assert len(tg_module._MSGSPEC_RENAME_CACHE._config_cache) == 0
         assert len(tg_module._MSGSPEC_RENAME_CACHE._pattern_cache) == 0
+
+
+if TYPE_CHECKING:
+
+    class _TypeCheckingOnlyRef:
+        pass
+
+
+class _ForwardRefCamelStruct(msgspec.Struct, rename="camel"):
+    item_ref: "_TypeCheckingOnlyRef | None" = None
+    display_name: str = "ok"
+
+
+class _GenericMsgspecBox(msgspec.Struct, Generic[_T]):
+    value: _T
+
+
+class _GenericCamelMsgspecBox(msgspec.Struct, Generic[_T], rename="camel"):
+    item_value: _T
+
+
+class _TaggedStructA(msgspec.Struct, tag="a"):
+    x: int
+
+
+class _TaggedStructB(msgspec.Struct, tag="b"):
+    y: str
+
+
+def test_msgspec_field_and_rename_guards_use_c_struct_fields_without_eval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Field and rename guards handle TYPE_CHECKING forward refs and GenericAlias without structs.fields."""
+    _reset_msgspec_rename_caches()
+
+    def fail_fields(_schema_type: Any) -> Any:
+        pytest.fail("type_guards must read __struct_fields__/__struct_encode_fields__ instead of structs.fields")
+
+    monkeypatch.setattr(msgspec.structs, "fields", fail_fields)
+
+    instance = _ForwardRefCamelStruct()
+    assert is_msgspec_struct(_ForwardRefCamelStruct) is True
+    assert is_msgspec_struct(instance) is True
+    assert is_msgspec_struct_with_field(_ForwardRefCamelStruct, "item_ref") is True
+    assert is_msgspec_struct_with_field(instance, "display_name") is True
+    assert is_msgspec_struct_with_field(_ForwardRefCamelStruct, "missing") is False
+    assert is_msgspec_struct_without_field(_ForwardRefCamelStruct, "missing") is True
+    assert is_msgspec_struct_without_field(instance, "item_ref") is False
+    assert get_msgspec_rename_config(_ForwardRefCamelStruct) == "camel"
+
+    assert is_msgspec_struct(_GenericMsgspecBox) is True
+    assert is_msgspec_struct(_GenericMsgspecBox[int]) is True
+    assert is_msgspec_struct(_GenericMsgspecBox(value=1)) is True
+    assert is_msgspec_struct_with_field(_GenericMsgspecBox[int], "value") is True
+    assert is_msgspec_struct_with_field(_GenericMsgspecBox[int], "missing") is False
+    assert is_msgspec_struct_without_field(_GenericMsgspecBox[int], "missing") is True
+    assert is_msgspec_struct_without_field(_GenericMsgspecBox[int], "value") is False
+    assert get_msgspec_rename_config(_GenericMsgspecBox[int]) is None
+    assert get_msgspec_rename_config(_GenericCamelMsgspecBox[int]) == "camel"
+
+
+def test_msgspec_union_and_annotated_guard_boundaries_and_schema_conversion() -> None:
+    """is_msgspec_struct returns False for Unions and Annotated while to_schema converts them cleanly."""
+    union_pipe = _TaggedStructA | _TaggedStructB
+    union_typing: Any = Union[_TaggedStructA, _TaggedStructB]  # noqa: UP007
+    annotated_target = Annotated[_TaggedStructA, msgspec.Meta(title="A")]
+
+    assert is_msgspec_struct(union_pipe) is False
+    assert is_msgspec_struct(union_typing) is False
+    assert is_msgspec_struct(annotated_target) is False
+    assert is_msgspec_struct_with_field(union_pipe, "x") is False
+    assert get_msgspec_rename_config(union_pipe) is None
+
+    assert to_schema({"type": "a", "x": 1}, schema_type=cast("Any", union_pipe)) == _TaggedStructA(x=1)
+    assert to_schema({"type": "b", "y": "hi"}, schema_type=cast("Any", union_typing)) == _TaggedStructB(y="hi")
+    assert to_schema([{"type": "a", "x": 1}, {"type": "b", "y": "hi"}], schema_type=cast("Any", union_pipe)) == [
+        _TaggedStructA(x=1),
+        _TaggedStructB(y="hi"),
+    ]
+    assert to_schema({"type": "a", "x": 3}, schema_type=cast("Any", annotated_target)) == _TaggedStructA(x=3)
+
+    assert try_hydrate_tuple_row(("a", 1), ["type", "x"], union_pipe) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows([("a", 1)], ["type", "x"], union_pipe) is None
+    assert try_hydrate_tuple_row(("a", 1), ["type", "x"], annotated_target) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows([("a", 1)], ["type", "x"], annotated_target) is None

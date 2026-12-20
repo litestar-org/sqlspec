@@ -1,31 +1,20 @@
-# pyright: reportPrivateImportUsage = false, reportPrivateUsage = false
-"""Unit tests for migration execution.
-
-Tests migration execution including:
-- Migration tracking table creation and management
-- Upgrade and downgrade execution with mocked dependencies
-- Migration state tracking and version management
-- Error handling and validation scenarios
-- Migration file processing
-"""
+"""Unit tests for migration execution using real SQLite and aiosqlite sessions."""
 
 import ast
 import os
 import stat
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.builder._ddl import CreateTable
-from sqlspec.driver import ExecutionResult
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations import MigrationLoadError
 from sqlspec.migrations._backup import create_backup, restore_backup
-from sqlspec.migrations.base import AppliedMigrationRecord, BaseMigrationTracker, LoadedMigrationMetadata
 from sqlspec.migrations.commands import SyncMigrationCommands
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.fix import MigrationFixer
@@ -38,134 +27,20 @@ from sqlspec.migrations.tracker import SyncMigrationTracker
 from sqlspec.migrations.utils import create_migration_file
 from sqlspec.migrations.validation import validate_squash_idempotency, validate_squash_range
 from sqlspec.migrations.version import extract_migration_version, parse_version
+from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 
 
 @pytest.fixture
 def temp_workspace_with_migrations(tmp_path: Path) -> Path:
-    """Create a temporary workspace with migrations directory for tests."""
+    """Create a temporary workspace with a migrations directory."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     return tmp_path
 
 
-class MockMigrationTracker(BaseMigrationTracker):
-    """Mock migration tracker for testing."""
-
-    def __init__(self, version_table_name: str = "test_migrations") -> None:
-        super().__init__(version_table_name)
-        self._applied_migrations: dict[str, AppliedMigrationRecord] = {}
-
-    def ensure_tracking_table(self, driver: Any) -> None:
-        """Mock ensure tracking table."""
-        pass
-
-    def renew_lock(self, driver: Any) -> None:
-        """Mock lease renewal."""
-        _ = driver
-
-    def get_current_version(self, driver: Any) -> str | None:
-        """Mock get current version."""
-        if not self._applied_migrations:
-            return None
-        return max(self._applied_migrations.keys())
-
-    def get_applied_migrations(
-        self, driver: Any, *, include_down_checksum: bool = True
-    ) -> list[AppliedMigrationRecord]:
-        """Mock get applied migrations."""
-        _ = driver, include_down_checksum
-        return list(self._applied_migrations.values())
-
-    def record_migration(
-        self,
-        driver: Any,
-        version: str,
-        description: str,
-        execution_time_ms: int,
-        checksum: str,
-        *,
-        down_checksum: str | None = None,
-        commit: bool = True,
-    ) -> None:
-        """Mock record migration."""
-        _ = driver, commit
-        self._applied_migrations[version] = cast(
-            "AppliedMigrationRecord",
-            {
-                "version_num": version,
-                "description": description,
-                "execution_time_ms": execution_time_ms,
-                "checksum": checksum,
-                "down_checksum": down_checksum,
-            },
-        )
-
-    def remove_migration(self, driver: Any, version: str, *, commit: bool = True) -> None:
-        """Mock remove migration."""
-        _ = commit
-        if version in self._applied_migrations:
-            del self._applied_migrations[version]
-
-
-class MockMigrationRunner(SyncMigrationRunner):
-    """Mock migration runner for testing."""
-
-    def __init__(self, migrations_path: Path) -> None:
-        super().__init__(migrations_path)
-        self._executed_migrations: list[dict[str, Any]] = []
-
-    def get_migration_files(self) -> list[tuple[str, Path]]:
-        """Mock get migration files."""
-        return super().get_migration_files()
-
-    def load_migration(self, file_path: Path, version: str | None = None) -> LoadedMigrationMetadata:
-        """Mock load migration."""
-        return super().load_migration(file_path, version)
-
-    def execute_upgrade(
-        self,
-        driver: Any,
-        migration: LoadedMigrationMetadata,
-        *,
-        use_transaction: bool | None = None,
-        on_success: Callable[[int], None] | None = None,
-    ) -> Any:
-        """Mock execute upgrade."""
-        _ = driver, use_transaction, on_success
-        sql = self._migration_sql(migration, "up")
-        if sql:
-            self._executed_migrations.append({"version": migration["version"], "direction": "up", "sql": sql})
-            return Mock(spec=ExecutionResult)
-        raise ValueError(f"No upgrade SQL for migration {migration['version']}")
-
-    def execute_downgrade(
-        self,
-        driver: Any,
-        migration: LoadedMigrationMetadata,
-        *,
-        use_transaction: bool | None = None,
-        on_success: Callable[[int], None] | None = None,
-    ) -> Any:
-        """Mock execute downgrade."""
-        _ = driver, use_transaction, on_success
-        sql = self._migration_sql(migration, "down")
-        if sql:
-            self._executed_migrations.append({"version": migration["version"], "direction": "down", "sql": sql})
-            return Mock(spec=ExecutionResult)
-        return Mock(spec=ExecutionResult)
-
-    def load_all_migrations(self) -> Any:
-        """Mock load all migrations."""
-        pass
-
-    def get_executed_migrations(self) -> list[dict[str, Any]]:
-        """Get executed migrations for testing."""
-        return self._executed_migrations
-
-
 def test_tracking_table_sql_generation() -> None:
     """Test migration tracking table SQL generation."""
-    tracker = MockMigrationTracker("test_migrations")
+    tracker = SyncMigrationTracker("test_migrations")
 
     create_sql = tracker._tracking_table_ddl()
 
@@ -183,7 +58,7 @@ def test_tracking_table_sql_generation() -> None:
 
 def test_current_version_sql_generation() -> None:
     """Test current version query SQL generation."""
-    tracker = MockMigrationTracker("test_migrations")
+    tracker = SyncMigrationTracker("test_migrations")
 
     version_sql = tracker._current_version_query()
 
@@ -198,7 +73,7 @@ def test_current_version_sql_generation() -> None:
 
 def test_applied_migrations_sql_generation() -> None:
     """Test applied migrations query SQL generation."""
-    tracker = MockMigrationTracker("test_migrations")
+    tracker = SyncMigrationTracker("test_migrations")
 
     applied_sql = tracker._applied_migrations_query()
 
@@ -213,7 +88,7 @@ def test_applied_migrations_sql_generation() -> None:
 
 def test_record_migration_sql_generation() -> None:
     """Test migration recording SQL generation."""
-    tracker = MockMigrationTracker("test_migrations")
+    tracker = SyncMigrationTracker("test_migrations")
 
     record_sql = tracker._record_migration_statement(
         version="0001",
@@ -238,7 +113,7 @@ def test_record_migration_sql_generation() -> None:
 
 def test_remove_migration_sql_generation() -> None:
     """Test migration removal SQL generation."""
-    tracker = MockMigrationTracker("test_migrations")
+    tracker = SyncMigrationTracker("test_migrations")
 
     remove_sql = tracker._remove_migration_statement("0001")
 
@@ -251,11 +126,11 @@ def test_remove_migration_sql_generation() -> None:
 
 
 def test_single_migration_upgrade_execution(temp_workspace_with_migrations: Path) -> None:
-    """Test execution of a single migration upgrade."""
+    """Test execution of a single migration upgrade against a real SQLite database."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migration_file = migrations_dir / "0001_create_users.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 -- name: migrate-0001-up
 CREATE TABLE users (
     id INTEGER PRIMARY KEY,
@@ -265,50 +140,29 @@ CREATE TABLE users (
 
 -- name: migrate-0001-down
 DROP TABLE users;
-"""
-    migration_file.write_text(migration_content)
+""",
+        encoding="utf-8",
+    )
 
-    runner = MockMigrationRunner(migrations_dir)
-    MockMigrationTracker()
-    mock_driver = Mock()
-
-    with (
-        patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader,
-        patch.object(type(runner.loader), "clear_cache"),
-        patch.object(type(runner.loader), "load_sql"),
-        patch.object(type(runner.loader), "has_query", return_value=True),
-    ):
-        mock_loader = Mock()
-        mock_loader.validate_migration_file = Mock()
-        mock_get_loader.return_value = mock_loader
-
-        migration = runner.load_migration(migration_file)
-
-    from unittest.mock import AsyncMock
-
-    with patch.object(migration["loader"], "get_up_sql", new_callable=AsyncMock) as mock_get_up_sql:
-        mock_get_up_sql.return_value = [
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL);"
-        ]
-
-        result = runner.execute_upgrade(mock_driver, migration)
-
-        assert result is not None
-
-        executed = runner.get_executed_migrations()
-        assert len(executed) == 1
-        assert executed[0]["version"] == "0001"
-        assert executed[0]["direction"] == "up"
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(migrations_dir, context=MigrationContext.from_config(config))
+    migration = runner.load_migration(migration_file)
+    try:
+        with config.provide_session() as driver:
+            _, elapsed_ms = runner.execute_upgrade(driver, migration)
+            assert elapsed_ms >= 0
+            tables = {row["name"] for row in driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            assert "users" in tables
+    finally:
+        config.close_pool()
 
 
 def test_single_migration_downgrade_execution(temp_workspace_with_migrations: Path) -> None:
-    """Test execution of a single migration downgrade."""
-    from unittest.mock import AsyncMock
-
+    """Test execution of a single migration downgrade against a real SQLite database."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migration_file = migrations_dir / "0001_create_users.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 -- name: migrate-0001-up
 CREATE TABLE users (
     id INTEGER PRIMARY KEY,
@@ -318,43 +172,27 @@ CREATE TABLE users (
 
 -- name: migrate-0001-down
 DROP TABLE users;
-"""
-    migration_file.write_text(migration_content)
+""",
+        encoding="utf-8",
+    )
 
-    runner = MockMigrationRunner(migrations_dir)
-    mock_driver = Mock()
-
-    with (
-        patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader,
-        patch.object(type(runner.loader), "clear_cache"),
-        patch.object(type(runner.loader), "load_sql"),
-        patch.object(type(runner.loader), "has_query", return_value=True),
-    ):
-        mock_loader = Mock()
-        mock_loader.validate_migration_file = Mock()
-        mock_get_loader.return_value = mock_loader
-
-        migration = runner.load_migration(migration_file)
-
-    with patch.object(migration["loader"], "get_down_sql", new_callable=AsyncMock) as mock_get_down_sql:
-        mock_get_down_sql.return_value = ["DROP TABLE users;"]
-
-        result = runner.execute_downgrade(mock_driver, migration)
-
-        assert result is not None
-
-        executed = runner.get_executed_migrations()
-        assert len(executed) == 1
-        assert executed[0]["version"] == "0001"
-        assert executed[0]["direction"] == "down"
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(migrations_dir, context=MigrationContext.from_config(config))
+    migration = runner.load_migration(migration_file)
+    try:
+        with config.provide_session() as driver:
+            runner.execute_upgrade(driver, migration)
+            _, elapsed_ms = runner.execute_downgrade(driver, migration)
+            assert elapsed_ms >= 0
+            tables = {row["name"] for row in driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            assert "users" not in tables
+    finally:
+        config.close_pool()
 
 
 def test_multiple_migrations_execution_order(temp_workspace_with_migrations: Path) -> None:
-    """Test execution order of multiple migrations."""
-    from unittest.mock import AsyncMock
-
+    """Test discovery ordering and sequential execution of multiple migrations on SQLite."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migrations = [
         ("0003_add_indexes.sql", "CREATE INDEX idx_users_email ON users(email);", "DROP INDEX idx_users_email;"),
         (
@@ -368,389 +206,331 @@ def test_multiple_migrations_execution_order(temp_workspace_with_migrations: Pat
             "DROP TABLE products;",
         ),
     ]
-
     for filename, up_sql, down_sql in migrations:
-        migration_file = migrations_dir / filename
         version = filename.split("_")[0]
-        content = f"""
--- name: migrate-{version}-up
-{up_sql}
+        (migrations_dir / filename).write_text(
+            f"-- name: migrate-{version}-up\n{up_sql}\n\n-- name: migrate-{version}-down\n{down_sql}\n",
+            encoding="utf-8",
+        )
 
--- name: migrate-{version}-down
-{down_sql}
-"""
-        migration_file.write_text(content)
-
-    runner = MockMigrationRunner(migrations_dir)
-    mock_driver = Mock()
-
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(migrations_dir, context=MigrationContext.from_config(config))
     migration_files = runner.get_migration_files()
+    assert [version for version, _ in migration_files] == ["0001", "0002", "0003"]
 
-    assert len(migration_files) == 3
-    assert migration_files[0][0] == "0001"
-    assert migration_files[1][0] == "0002"
-    assert migration_files[2][0] == "0003"
-
-    with patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader:
-        mock_loader = Mock()
-        mock_loader.validate_migration_file = Mock()
-        mock_get_loader.return_value = mock_loader
-
-        # Use patch.object to mock methods due to __slots__
-        with (
-            patch.object(type(runner.loader), "clear_cache"),
-            patch.object(type(runner.loader), "load_sql"),
-            patch.object(type(runner.loader), "has_query", return_value=True),
-        ):
-            sql_statements = [
-                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT);",
-                "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL);",
-                "CREATE INDEX idx_users_email ON users(email);",
-            ]
-
-            for i, (version, file_path) in enumerate(migration_files):
+    try:
+        with config.provide_session() as driver:
+            for _, file_path in migration_files:
                 migration = runner.load_migration(file_path)
-
-                with patch.object(migration["loader"], "get_up_sql", new_callable=AsyncMock) as mock_get_up_sql:
-                    mock_get_up_sql.return_value = [sql_statements[i]]
-                    result = runner.execute_upgrade(mock_driver, migration)
-                    assert result is not None
-
-        executed = runner.get_executed_migrations()
-        assert len(executed) == 3
-        assert executed[0]["version"] == "0001"
-        assert executed[1]["version"] == "0002"
-        assert executed[2]["version"] == "0003"
+                runner.execute_upgrade(driver, migration)
+            objects = {
+                (row["type"], row["name"])
+                for row in driver.select("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')")
+            }
+            assert ("table", "users") in objects
+            assert ("table", "products") in objects
+            assert ("index", "idx_users_email") in objects
+    finally:
+        config.close_pool()
 
 
 def test_migration_with_no_downgrade(temp_workspace_with_migrations: Path) -> None:
-    """Test migration execution when no downgrade is available."""
+    """Test migration execution when no downgrade query is defined."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migration_file = migrations_dir / "0001_irreversible.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 -- name: migrate-0001-up
-CREATE TABLE irreversible_data AS
-SELECT DISTINCT column1, column2 FROM legacy_table;
-"""
-    migration_file.write_text(migration_content)
+CREATE TABLE irreversible_data (id INTEGER PRIMARY KEY);
+""",
+        encoding="utf-8",
+    )
 
-    runner = MockMigrationRunner(migrations_dir)
-    mock_driver = Mock()
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(migrations_dir, context=MigrationContext.from_config(config))
     migration = runner.load_migration(migration_file)
 
     assert migration["has_upgrade"] is True
     assert migration["has_downgrade"] is False
 
-    result = runner.execute_upgrade(mock_driver, migration)
-    assert result is not None
-
-    result = runner.execute_downgrade(mock_driver, migration)
-    assert result is not None
+    try:
+        with config.provide_session() as driver:
+            runner.execute_upgrade(driver, migration)
+            result = runner.execute_downgrade(driver, migration)
+            assert result == (None, 0)
+            tables = {row["name"] for row in driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            assert "irreversible_data" in tables
+    finally:
+        config.close_pool()
 
 
 def test_migration_state_recording() -> None:
-    """Test recording migration state."""
-    tracker = MockMigrationTracker()
-    mock_driver = Mock()
-
-    tracker.record_migration(
-        mock_driver, version="0001", description="create users table", execution_time_ms=150, checksum="abc123def456"
-    )
-
-    applied_migrations = tracker.get_applied_migrations(mock_driver)
-    assert len(applied_migrations) == 1
-
-    migration = applied_migrations[0]
-    assert migration["version_num"] == "0001"
-    assert migration["description"] == "create users table"
-    assert migration["execution_time_ms"] == 150
-    assert migration["checksum"] == "abc123def456"
+    """Test recording migration state in a real SQLite tracking table."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    tracker = SyncMigrationTracker()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(
+                driver, version="0001", description="create users table", execution_time_ms=150, checksum="abc123def456"
+            )
+            applied_migrations = tracker.get_applied_migrations(driver)
+            assert len(applied_migrations) == 1
+            migration = applied_migrations[0]
+            assert migration["version_num"] == "0001"
+            assert migration["description"] == "create users table"
+            assert migration["execution_time_ms"] == 150
+            assert migration["checksum"] == "abc123def456"
+    finally:
+        config.close_pool()
 
 
 def test_current_version_tracking() -> None:
-    """Test current version tracking."""
-    tracker = MockMigrationTracker()
-    mock_driver = Mock()
-
-    assert tracker.get_current_version(mock_driver) is None
-
-    migrations = [
-        ("0001", "initial schema", 100, "hash1"),
-        ("0002", "add users", 150, "hash2"),
-        ("0003", "add indexes", 75, "hash3"),
-    ]
-
-    for version, desc, time_ms, checksum in migrations:
-        tracker.record_migration(mock_driver, version, desc, time_ms, checksum)
-
-    current = tracker.get_current_version(mock_driver)
-    assert current == "0003"
+    """Test current version tracking across multiple recorded migrations in SQLite."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    tracker = SyncMigrationTracker()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            assert tracker.get_current_version(driver) is None
+            for version, desc, time_ms, checksum in [
+                ("0001", "initial schema", 100, "hash1"),
+                ("0002", "add users", 150, "hash2"),
+                ("0003", "add indexes", 75, "hash3"),
+            ]:
+                tracker.record_migration(driver, version, desc, time_ms, checksum)
+            assert tracker.get_current_version(driver) == "0003"
+    finally:
+        config.close_pool()
 
 
 def test_migration_removal() -> None:
-    """Test migration removal from tracking."""
-    tracker = MockMigrationTracker()
-    mock_driver = Mock()
+    """Test migration removal from a real SQLite tracking table."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    tracker = SyncMigrationTracker()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "0001", "first", 100, "hash1")
+            tracker.record_migration(driver, "0002", "second", 150, "hash2")
+            tracker.record_migration(driver, "0003", "third", 75, "hash3")
 
-    tracker.record_migration(mock_driver, "0001", "first", 100, "hash1")
-    tracker.record_migration(mock_driver, "0002", "second", 150, "hash2")
-    tracker.record_migration(mock_driver, "0003", "third", 75, "hash3")
+            assert len(tracker.get_applied_migrations(driver)) == 3
+            assert tracker.get_current_version(driver) == "0003"
 
-    assert len(tracker.get_applied_migrations(mock_driver)) == 3
-    assert tracker.get_current_version(mock_driver) == "0003"
+            tracker.remove_migration(driver, "0003")
+            assert len(tracker.get_applied_migrations(driver)) == 2
+            assert tracker.get_current_version(driver) == "0002"
 
-    tracker.remove_migration(mock_driver, "0003")
-
-    assert len(tracker.get_applied_migrations(mock_driver)) == 2
-    assert tracker.get_current_version(mock_driver) == "0002"
-
-    tracker.remove_migration(mock_driver, "0001")
-
-    migrations = tracker.get_applied_migrations(mock_driver)
-    assert len(migrations) == 1
-    assert migrations[0]["version_num"] == "0002"
+            tracker.remove_migration(driver, "0001")
+            remaining = tracker.get_applied_migrations(driver)
+            assert [row["version_num"] for row in remaining] == ["0002"]
+    finally:
+        config.close_pool()
 
 
 def test_applied_migrations_ordering() -> None:
-    """Test that applied migrations are returned in correct order."""
-    tracker = MockMigrationTracker()
-    mock_driver = Mock()
-
-    migrations_data = [("0003", "third migration"), ("0001", "first migration"), ("0002", "second migration")]
-
-    for version, desc in migrations_data:
-        tracker.record_migration(mock_driver, version, desc, 100, f"hash_{version}")
-
-    applied = tracker.get_applied_migrations(mock_driver)
-
-    assert len(applied) == 3
-
-    versions = [m["version_num"] for m in applied]
-    assert "0001" in versions
-    assert "0002" in versions
-    assert "0003" in versions
+    """Test that applied migrations are returned ordered by execution_sequence."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    tracker = SyncMigrationTracker()
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            for version, desc in [
+                ("0003", "third migration"),
+                ("0001", "first migration"),
+                ("0002", "second migration"),
+            ]:
+                tracker.record_migration(driver, version, desc, 100, f"hash_{version}")
+            applied = tracker.get_applied_migrations(driver)
+            assert [m["version_num"] for m in applied] == ["0003", "0001", "0002"]
+    finally:
+        config.close_pool()
 
 
 def test_migration_execution_failure(temp_workspace_with_migrations: Path) -> None:
-    """Test handling of migration execution failures."""
+    """Test that invalid SQL inside an upgrade migration fails and rolls back on SQLite."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migration_file = migrations_dir / "0001_broken.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 -- name: migrate-0001-up
+CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);
 INVALID SQL STATEMENT THAT SHOULD FAIL;
 
 -- name: migrate-0001-down
 DROP TABLE IF EXISTS nonexistent_table;
-"""
-    migration_file.write_text(migration_content)
+""",
+        encoding="utf-8",
+    )
 
-    runner = MockMigrationRunner(migrations_dir)
-    mock_driver = Mock()
-
-    with patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader:
-        mock_loader = Mock()
-        mock_loader.validate_migration_file = Mock()
-        mock_get_loader.return_value = mock_loader
-
-        # Use patch on class methods since __slots__ prevents instance attribute assignment
-        with (
-            patch.object(type(runner.loader), "clear_cache"),
-            patch.object(type(runner.loader), "load_sql"),
-            patch.object(type(runner.loader), "has_query", return_value=True),
-        ):
-            migration = runner.load_migration(migration_file)
-
-    async def mock_get_up_error(_file_path: Path) -> None:
-        raise Exception("SQL syntax error")
-
-    with patch.object(migration["loader"], "get_up_sql", new=mock_get_up_error):
-        with pytest.raises(ValueError) as exc_info:
-            runner.execute_upgrade(mock_driver, migration)
-
-        assert "Failed to load upgrade for migration 0001" in str(exc_info.value)
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(migrations_dir, context=MigrationContext.from_config(config))
+    migration = runner.load_migration(migration_file)
+    try:
+        with config.provide_session() as driver:
+            with pytest.raises(Exception):
+                runner.execute_upgrade(driver, migration, use_transaction=True)
+            tables = {row["name"] for row in driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            assert "should_rollback" not in tables
+    finally:
+        config.close_pool()
 
 
 def test_missing_upgrade_migration(temp_workspace_with_migrations: Path) -> None:
-    """Test handling of missing upgrade migrations."""
+    """Test handling of migration files missing the required up query."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migration_file = migrations_dir / "0001_downgrade_only.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 -- name: migrate-0001-down
 DROP TABLE legacy_table;
-"""
-    migration_file.write_text(migration_content)
+""",
+        encoding="utf-8",
+    )
 
-    runner = MockMigrationRunner(migrations_dir)
-
+    runner = SyncMigrationRunner(migrations_dir)
     with pytest.raises(MigrationLoadError, match="missing required 'up' query"):
         runner.load_migration(migration_file)
 
 
 def test_corrupted_migration_file(temp_workspace_with_migrations: Path) -> None:
-    """Test handling of corrupted migration files."""
+    """Test handling of corrupted migration files with no valid migrate-*-up query."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
-
     migration_file = migrations_dir / "0001_corrupted.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 This is not a valid migration file format.
 It has no proper named query structure.
 -- name: incomplete
 SELECT * FROM
-"""
-    migration_file.write_text(migration_content)
+""",
+        encoding="utf-8",
+    )
 
-    runner = MockMigrationRunner(migrations_dir)
-
-    with patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader:
-        mock_loader = Mock()
-        mock_loader.validate_migration_file.side_effect = Exception("File validation failed")
-        mock_get_loader.return_value = mock_loader
-
-        with pytest.raises(Exception):
-            runner.load_migration(migration_file)
+    runner = SyncMigrationRunner(migrations_dir)
+    with pytest.raises(MigrationLoadError):
+        runner.load_migration(migration_file)
 
 
 def test_duplicate_version_detection(temp_workspace_with_migrations: Path) -> None:
     """Test detection of duplicate migration versions."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
+    (migrations_dir / "0001_first.sql").write_text("-- name: migrate-0001-up\nCREATE TABLE first (id INTEGER);\n")
+    (migrations_dir / "0001_second.sql").write_text("-- name: migrate-0001-up\nCREATE TABLE second (id INTEGER);\n")
 
-    file1 = migrations_dir / "0001_first.sql"
-    file1.write_text("""
--- name: migrate-0001-up
-CREATE TABLE first (id INTEGER);
-""")
-
-    file2 = migrations_dir / "0001_second.sql"
-    file2.write_text("""
--- name: migrate-0001-up
-CREATE TABLE second (id INTEGER);
-""")
-
-    runner = MockMigrationRunner(migrations_dir)
-
+    runner = SyncMigrationRunner(migrations_dir)
     with pytest.raises(MigrationError, match="Duplicate migration version '0001'"):
         runner.get_migration_files()
 
 
 def test_upgrade_records_migration_returning_no_statements(temp_workspace_with_migrations: Path) -> None:
-    """A migration whose up() returns no statements is recorded and never re-applied."""
-    from sqlspec.adapters.sqlite.config import SqliteConfig
-    from sqlspec.migrations.commands import SyncMigrationCommands
-
+    """A migration whose up() returns no statements is recorded in real SQLite and never re-applied."""
     migrations_dir = temp_workspace_with_migrations / "migrations"
     (migrations_dir / "0001_create_table.py").write_text(
-        '''"""Create the example table."""
-
-
-def up() -> list[str]:
-    return ["CREATE TABLE example (id INTEGER)"]
-
-
-def down() -> list[str]:
-    return ["DROP TABLE example"]
-'''
+        '"""Create the example table."""\n\n\n'
+        "def up() -> list[str]:\n"
+        '    return ["CREATE TABLE example (id INTEGER)"]\n\n\n'
+        "def down() -> list[str]:\n"
+        '    return ["DROP TABLE example"]\n',
+        encoding="utf-8",
     )
     (migrations_dir / "0002_conditional_noop.py").write_text(
-        '''"""Conditional migration with nothing to do."""
-
-
-def up() -> list[str]:
-    return []
-
-
-def down() -> list[str]:
-    return []
-'''
+        '"""Conditional migration with nothing to do."""\n\n\n'
+        "def up() -> list[str]:\n"
+        "    return []\n\n\n"
+        "def down() -> list[str]:\n"
+        "    return []\n",
+        encoding="utf-8",
     )
 
+    db_path = temp_workspace_with_migrations / "noop_migration.db"
     config = SqliteConfig(
-        connection_config={"database": ":memory:"}, migration_config={"script_location": str(migrations_dir)}
+        connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
     )
     commands = SyncMigrationCommands(config)
-    commands.tracker = MockMigrationTracker()
+    try:
+        commands.upgrade(echo=False)
 
-    commands.upgrade()
+        with config.provide_session() as driver:
+            applied = {record["version_num"] for record in commands.tracker.get_applied_migrations(driver)}
+        assert applied == {"0001", "0002"}
 
-    with config.provide_session() as driver:
-        applied = {record["version_num"] for record in commands.tracker.get_applied_migrations(driver)}
-    assert applied == {"0001", "0002"}
+        commands.upgrade(echo=False)
 
-    commands.upgrade()
+        with config.provide_session() as driver:
+            all_migrations = commands.runner.get_migration_files()
+            applied_after = {record["version_num"] for record in commands.tracker.get_applied_migrations(driver)}
+            pending = commands._collect_pending_migrations(all_migrations, applied_after, "head")
+        assert applied_after == {"0001", "0002"}
+        assert pending == []
 
-    with config.provide_session() as driver:
-        all_migrations = commands.runner.get_migration_files()
-        applied_after = {record["version_num"] for record in commands.tracker.get_applied_migrations(driver)}
-        pending = commands._collect_pending_migrations(all_migrations, applied_after, "head")
-    assert applied_after == {"0001", "0002"}
-    assert pending == []
+        commands.downgrade("0001", echo=False)
 
-    commands.downgrade("0001")
-
-    with config.provide_session() as driver:
-        remaining = {record["version_num"] for record in commands.tracker.get_applied_migrations(driver)}
-    assert remaining == {"0001"}
+        with config.provide_session() as driver:
+            remaining = {record["version_num"] for record in commands.tracker.get_applied_migrations(driver)}
+        assert remaining == {"0001"}
+    finally:
+        config.close_pool()
 
 
 def test_squash_update_database_reads_target_file_and_retains_backup_until_commit(tmp_path: Path) -> None:
-    """Verify squash(update_database=True) does not fail with FileNotFoundError and rolls back on DB error."""
-    f1 = tmp_path / "0001_first.sql"
-    f1.write_text("-- name: migrate-0001-up\nSELECT 1;\n-- name: migrate-0001-down\nSELECT 1;\n", encoding="utf-8")
-    f2 = tmp_path / "0002_second.sql"
-    f2.write_text("-- name: migrate-0002-up\nSELECT 2;\n-- name: migrate-0002-down\nSELECT 2;\n", encoding="utf-8")
+    """Verify squash(update_database=True) updates real SQLite tracking records and creates the squashed file."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_first.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE t1 (id INTEGER PRIMARY KEY);\n-- name: migrate-0001-down\nDROP TABLE t1;\n",
+        encoding="utf-8",
+    )
+    (migrations_dir / "0002_second.sql").write_text(
+        "-- name: migrate-0002-up\nCREATE TABLE t2 (id INTEGER PRIMARY KEY);\n-- name: migrate-0002-down\nDROP TABLE t2;\n",
+        encoding="utf-8",
+    )
 
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
-
-    driver = MagicMock()
-    driver.driver_features = {"autocommit": False}
-    config.provide_session.return_value.__enter__.return_value = driver
-
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "squash.db")},
+        migration_config={"script_location": str(migrations_dir)},
+    )
     commands = SyncMigrationCommands(config)
-    commands.tracker.ensure_tracking_table = MagicMock()
-    commands.tracker.is_squash_already_applied = MagicMock(return_value=True)
-    commands.tracker.replace_with_squash = MagicMock()
+    try:
+        commands.upgrade(echo=False)
+        commands.squash("0001", "0002", "release", yes=True, update_database=True)
 
-    commands.squash("0001", "0002", "release", yes=True, update_database=True)
-    commands.tracker.replace_with_squash.assert_called_once()
-    assert (tmp_path / "0001_release.sql").exists()
+        assert (migrations_dir / "0001_release.sql").exists()
+        assert not (migrations_dir / "0002_second.sql").exists()
+        with config.provide_session() as driver:
+            rows = commands.tracker.get_applied_migrations(driver)
+        assert [row["version_num"] for row in rows] == ["0001"]
+        assert rows[0]["replaces"] == "0001,0002"
+    finally:
+        config.close_pool()
 
 
 def test_stamp_records_all_ancestor_migrations_and_supports_base(tmp_path: Path) -> None:
-    """Verify stamp(revision) records all ancestor migrations up to revision and supports 'base'."""
-    f1 = tmp_path / "0001_first.sql"
-    f1.write_text("-- name: migrate-0001-up\nSELECT 1;\n", encoding="utf-8")
-    f2 = tmp_path / "0002_second.sql"
-    f2.write_text("-- name: migrate-0002-up\nSELECT 2;\n", encoding="utf-8")
-    f3 = tmp_path / "0003_third.sql"
-    f3.write_text("-- name: migrate-0003-up\nSELECT 3;\n", encoding="utf-8")
+    """Verify stamp(revision) records all ancestor migrations in SQLite and stamp('base') clears them."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_first.sql").write_text("-- name: migrate-0001-up\nSELECT 1;\n", encoding="utf-8")
+    (migrations_dir / "0002_second.sql").write_text("-- name: migrate-0002-up\nSELECT 2;\n", encoding="utf-8")
+    (migrations_dir / "0003_third.sql").write_text("-- name: migrate-0003-up\nSELECT 3;\n", encoding="utf-8")
 
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
-
-    driver = MagicMock()
-    driver.driver_features = {"autocommit": False}
-    config.provide_session.return_value.__enter__.return_value = driver
-
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "stamp.db")},
+        migration_config={"script_location": str(migrations_dir)},
+    )
     commands = SyncMigrationCommands(config)
-    commands.tracker.ensure_tracking_table = MagicMock()
-    commands.tracker.record_migration = MagicMock()
+    try:
+        commands.stamp("0002")
+        with config.provide_session() as driver:
+            recorded = [row["version_num"] for row in commands.tracker.get_applied_migrations(driver)]
+        assert recorded == ["0001", "0002"]
 
-    commands.stamp("0002")
-    recorded_versions = [call.args[1] for call in commands.tracker.record_migration.call_args_list]
-    assert recorded_versions == ["0001", "0002"]
-
-    driver.execute.reset_mock()
-    commands.stamp("base")
-    assert driver.execute.called
+        commands.stamp("base")
+        with config.provide_session() as driver:
+            after_base = commands.tracker.get_applied_migrations(driver)
+        assert after_base == []
+    finally:
+        config.close_pool()
 
 
 def test_calculate_checksum_strips_version_headers_across_fix(tmp_path: Path) -> None:
@@ -779,48 +559,69 @@ def test_migration_version_equality_and_ordering_antisymmetry() -> None:
 
 
 def test_downgrade_aborts_when_migration_lacks_downgrade(tmp_path: Path) -> None:
-    """Verify downgrade aborts and does not remove tracking record when migration has no down SQL."""
-    f1 = tmp_path / "0001_first.sql"
-    f1.write_text("-- name: migrate-0001-up\nCREATE TABLE t1 (id INT);\n-- name: migrate-0001-down\nDROP TABLE t1;\n")
-    f2 = tmp_path / "0002_second.sql"
-    f2.write_text("-- name: migrate-0002-up\nCREATE TABLE t2 (id INT);\n")
-
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
-
-    driver = MagicMock()
-    driver.driver_features = {"autocommit": False}
-    config.provide_session.return_value.__enter__.return_value = driver
-
-    commands = SyncMigrationCommands(config)
-    commands.tracker.ensure_tracking_table = MagicMock()
-    commands.tracker.get_applied_migrations = MagicMock(
-        return_value=[{"version_num": "0001", "description": "first"}, {"version_num": "0002", "description": "second"}]
+    """Verify downgrade aborts and leaves SQLite tracking records intact when a migration has no down SQL."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_first.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE t1 (id INT);\n-- name: migrate-0001-down\nDROP TABLE t1;\n",
+        encoding="utf-8",
     )
-    commands.tracker.remove_migration = MagicMock()
+    (migrations_dir / "0002_second.sql").write_text(
+        "-- name: migrate-0002-up\nCREATE TABLE t2 (id INT);\n", encoding="utf-8"
+    )
 
-    with pytest.raises(MigrationError):
-        commands.downgrade(revision="base", echo=False)
-    commands.tracker.remove_migration.assert_not_called()
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "no_down.db")},
+        migration_config={"script_location": str(migrations_dir)},
+    )
+    commands = SyncMigrationCommands(config)
+    try:
+        commands.upgrade(echo=False)
+        with pytest.raises(MigrationError):
+            commands.downgrade(revision="base", echo=False)
+        with config.provide_session() as driver:
+            applied = [row["version_num"] for row in commands.tracker.get_applied_migrations(driver)]
+        assert applied == ["0001", "0002"]
+    finally:
+        config.close_pool()
 
 
 def test_execute_migration_sql_resets_session_schema_before_on_success(tmp_path: Path) -> None:
     """Verify _execute_migration_sql resets session schema before invoking on_success."""
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.supports_migration_schemas = True
-    runner = SyncMigrationRunner(tmp_path, context=MigrationContext(config=config))
-    driver = MagicMock()
-    driver.has_schema.return_value = True
     call_order: list[str] = []
-    driver.set_migration_session_schema.side_effect = lambda s: call_order.append(f"set:{s}")
-    driver.reset_migration_session_schema.side_effect = lambda: call_order.append("reset")
 
+    class _SchemaConfig:
+        supports_migration_schemas = True
+        supports_transactional_ddl = True
+        migration_config: dict[str, Any] = {}
+
+    class _SchemaRecordingDriver:
+        def has_schema(self, schema: str) -> bool:
+            call_order.append(f"has:{schema}")
+            return True
+
+        def begin(self) -> None:
+            call_order.append("begin")
+
+        def set_migration_session_schema(self, schema: str) -> None:
+            call_order.append(f"set:{schema}")
+
+        def execute_script(self, sql: str) -> None:
+            call_order.append(f"exec:{sql}")
+
+        def reset_migration_session_schema(self) -> None:
+            call_order.append("reset")
+
+        def commit(self) -> None:
+            call_order.append("commit")
+
+        def rollback(self) -> None:
+            call_order.append("rollback")
+
+    runner = SyncMigrationRunner(tmp_path, context=MigrationContext(config=cast("Any", _SchemaConfig())))
     migration: Any = {"version": "0001", "schema": "custom_schema"}
     runner._execute_migration_sql(
-        driver,
+        cast("Any", _SchemaRecordingDriver()),
         ["CREATE TABLE t (id INT)"],
         migration=migration,
         use_transaction=True,
@@ -830,59 +631,65 @@ def test_execute_migration_sql_resets_session_schema_before_on_success(tmp_path:
     assert call_order.index("reset") < call_order.index("on_success")
 
 
-def test_upgrade_failure_logs_failed_summary_and_records_partial_metrics(tmp_path: Path) -> None:
-    """Verify upgrade logs status='failed' when a migration fails inside _apply_single_migration."""
-    f1 = tmp_path / "0001_first.sql"
-    f1.write_text("-- name: migrate-0001-up\nSELECT 1;\n", encoding="utf-8")
+def test_upgrade_failure_logs_failed_summary_and_records_partial_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify upgrade logs status='failed' when a real SQLite migration fails."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_broken.sql").write_text(
+        "-- name: migrate-0001-up\nINVALID SQL SYNTAX FOR FAILURE TEST;\n", encoding="utf-8"
+    )
 
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
+    recorded_summaries: list[dict[str, Any]] = []
 
-    driver = MagicMock()
-    driver.driver_features = {"autocommit": False}
-    config.provide_session.return_value.__enter__.return_value = driver
+    def _capture_summary(*_args: Any, **kwargs: Any) -> None:
+        recorded_summaries.append(kwargs)
 
+    monkeypatch.setattr("sqlspec.migrations.commands._log_command_summary", _capture_summary)
+
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "fail_summary.db")},
+        migration_config={"script_location": str(migrations_dir)},
+    )
     commands = SyncMigrationCommands(config)
-    commands.tracker.ensure_tracking_table = MagicMock()
-    commands.tracker.get_applied_migrations = MagicMock(return_value=[])
-    commands.runner.execute_upgrade = MagicMock(side_effect=RuntimeError("boom"))
-
-    with patch("sqlspec.migrations.commands._log_command_summary") as mock_summary:
-        with pytest.raises(MigrationError, match="boom"):
+    try:
+        with pytest.raises(MigrationError):
             commands.upgrade(echo=False)
-        assert mock_summary.call_args.kwargs["status"] == "failed"
-        assert isinstance(mock_summary.call_args.kwargs["error"], RuntimeError)
+        assert recorded_summaries
+        assert recorded_summaries[-1]["status"] == "failed"
+        assert recorded_summaries[-1]["error"] is not None
+    finally:
+        config.close_pool()
 
 
 def test_synchronize_version_records_reconciles_with_pending_timestamp_present(tmp_path: Path) -> None:
-    """Verify upgrade reconciliation renames fixed migrations even when another timestamp exists."""
-    f1 = tmp_path / "0001_init.sql"
+    """Verify upgrade reconciliation renames fixed migrations in SQLite even when another timestamp exists."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    f1 = migrations_dir / "0001_init.sql"
     f1.write_text("-- name: migrate-0001-up\nCREATE TABLE t1 (id INT);\n", encoding="utf-8")
-    f2 = tmp_path / "20251011150000_new.sql"
-    f2.write_text("-- name: migrate-20251011150000-up\nCREATE TABLE t2 (id INT);\n", encoding="utf-8")
+    (migrations_dir / "20251011150000_new.sql").write_text(
+        "-- name: migrate-20251011150000-up\nCREATE TABLE t2 (id INT);\n", encoding="utf-8"
+    )
 
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
-
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "sync_versions.db")},
+        migration_config={"script_location": str(migrations_dir)},
+    )
     commands = SyncMigrationCommands(config)
     checksum_0001 = commands.runner.calculate_checksum(f1.read_text(encoding="utf-8"))
-    commands.tracker.ensure_tracking_table = MagicMock()
-    commands.tracker.get_applied_migrations = MagicMock(
-        return_value=[{"version_num": "20251011120000", "checksum": checksum_0001}]
-    )
-    commands.tracker.update_version_record = MagicMock()
-
-    commands._synchronized_applied_versions(
-        MagicMock(), auto_sync=True, dry_run=False, use_logger=False, echo=False, summary_only=False
-    )
-    commands.tracker.update_version_record.assert_called_once()
-    assert commands.tracker.update_version_record.call_args.args[1:] == ("20251011120000", "0001")
+    try:
+        with config.provide_session() as driver:
+            commands.tracker.ensure_tracking_table(driver)
+            commands.tracker.record_migration(driver, "20251011120000", "init", 10, checksum_0001)
+            commands._synchronized_applied_versions(
+                driver, auto_sync=True, dry_run=False, use_logger=False, echo=False, summary_only=False
+            )
+            versions = [row["version_num"] for row in commands.tracker.get_applied_migrations(driver)]
+        assert versions == ["0001"]
+    finally:
+        config.close_pool()
 
 
 def test_squash_when_target_filename_matches_first_source_file(tmp_path: Path) -> None:
@@ -905,19 +712,18 @@ def test_squash_when_target_filename_matches_first_source_file(tmp_path: Path) -
 
 def test_downgrade_to_core_revision_does_not_revert_extension_migrations(tmp_path: Path) -> None:
     """Verify _collect_revert_migrations('0001') ignores applied ext_* migrations."""
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
-
+    config = SqliteConfig(
+        connection_config={"database": ":memory:"}, migration_config={"script_location": str(tmp_path)}
+    )
     commands = SyncMigrationCommands(config)
-    applied: list[Any] = [{"version_num": "0001"}, {"version_num": "0002"}, {"version_num": "ext_adk_0001"}]
-    to_revert = commands._collect_revert_migrations(applied, "0001")
-    assert [m["version_num"] for m in to_revert] == ["0002"]
+    try:
+        applied: list[Any] = [{"version_num": "0001"}, {"version_num": "0002"}, {"version_num": "ext_adk_0001"}]
+        to_revert = commands._collect_revert_migrations(applied, "0001")
+        assert [m["version_num"] for m in to_revert] == ["0002"]
+    finally:
+        config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_python_squash_with_none_downgrade_loads_cleanly(tmp_path: Path) -> None:
     """Verify generate_python_squash with down_sql=[] emits valid Python that PythonFileLoader loads."""
     runner = SyncMigrationRunner(tmp_path)
@@ -953,35 +759,73 @@ def test_load_migration_does_not_execute_python_down_function(tmp_path: Path) ->
 
 
 def test_is_squash_already_applied_raises_on_partial_overlap() -> None:
-    """Verify SyncMigrationTracker.is_squash_already_applied raises MigrationError on partial overlap."""
+    """Verify SyncMigrationTracker.is_squash_already_applied raises MigrationError on partial overlap in SQLite."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
     tracker = SyncMigrationTracker()
-    driver = MagicMock()
-    res = MagicMock()
-    res.data = [{"version_num": "0001"}]
-    res.get_data.return_value = res.data
-    driver.execute.return_value = res
+    try:
+        with config.provide_session() as driver:
+            tracker.ensure_tracking_table(driver)
+            tracker.record_migration(driver, "0001", "first", 10, "a" * 64)
+            with pytest.raises(MigrationError, match="Partial squash state detected"):
+                tracker.is_squash_already_applied(driver, "0001", ["0001", "0002"])
+    finally:
+        config.close_pool()
 
-    with pytest.raises(MigrationError, match="Partial squash state detected"):
-        tracker.is_squash_already_applied(driver, "0001", ["0001", "0002"])
 
-
-@pytest.mark.anyio
 async def test_ensure_schema_respects_autocommit() -> None:
     """Verify ensure_schema_sync and ensure_schema_async skip commit when autocommit=True."""
     ddl = CreateTable("test_tbl").column("id", "INTEGER")
     target = SchemaTarget("test_tbl", ddl)
 
-    sync_driver = MagicMock()
-    sync_driver.driver_features = {"autocommit": True}
-    sync_driver.data_dictionary.get_tables.return_value = []
-    ensure_schema_sync(sync_driver, [target], manage_schema=True, create_schema=True)
-    sync_driver.commit.assert_not_called()
+    class _SyncCommitProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.driver_features = {**inner.driver_features, "autocommit": True}
+            self.commits = 0
 
-    async_driver = AsyncMock()
-    async_driver.driver_features = {"autocommit": True}
-    async_driver.data_dictionary.get_tables.return_value = []
-    await ensure_schema_async(async_driver, [target], manage_schema=True, create_schema=True)
-    async_driver.commit.assert_not_called()
+        def commit(self) -> None:
+            self.commits += 1
+            self._inner.commit()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    class _AsyncCommitProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.driver_features = {**inner.driver_features, "autocommit": True}
+            self.commits = 0
+
+        async def commit(self) -> None:
+            self.commits += 1
+            await self._inner.commit()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    sync_config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        with sync_config.provide_session() as sync_driver:
+            sync_proxy = _SyncCommitProxy(sync_driver)
+            ensure_schema_sync(cast("Any", sync_proxy), [target], manage_schema=True, create_schema=True)
+            assert sync_proxy.commits == 0
+            assert "test_tbl" in {
+                row["name"] for row in sync_driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+    finally:
+        sync_config.close_pool()
+
+    async_config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        async with async_config.provide_session() as async_driver:
+            async_proxy = _AsyncCommitProxy(async_driver)
+            await ensure_schema_async(cast("Any", async_proxy), [target], manage_schema=True, create_schema=True)
+            assert async_proxy.commits == 0
+            assert "test_tbl" in {
+                row["name"] for row in await async_driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+    finally:
+        await async_config.close_pool()
 
 
 def test_squash_preserves_transactional_and_schema_directives_and_extension_versions(tmp_path: Path) -> None:
@@ -1019,7 +863,6 @@ def test_extract_migration_version_zero_pads_extension_versions() -> None:
     assert extract_migration_version("1_init") == "0001"
 
 
-@pytest.mark.anyio
 async def test_python_loader_accepts_context_when_none_and_handles_keyword_only(tmp_path: Path) -> None:
     """Verify PythonFileLoader passes None to required positional context and skips keyword-only defaults."""
     f1 = tmp_path / "0001_ctx.py"
@@ -1034,33 +877,30 @@ async def test_python_loader_accepts_context_when_none_and_handles_keyword_only(
 
 
 def test_downgrade_records_reverted_metric(tmp_path: Path) -> None:
-    """Verify downgrade records the 'reverted' metric."""
-    f1 = tmp_path / "0001_first.sql"
-    f1.write_text("-- name: migrate-0001-up\nSELECT 1;\n-- name: migrate-0001-down\nSELECT 1;\n", encoding="utf-8")
-
-    config = MagicMock(driver_features={}, is_replica=False)
-    config.migration_config = {"script_location": str(tmp_path)}
-    config.extension_config = {}
-    config.get_observability_runtime.return_value = None
-    config.migration_tracker_type = SyncMigrationTracker
-
-    driver = MagicMock()
-    driver.driver_features = {"autocommit": False}
-    config.provide_session.return_value.__enter__.return_value = driver
-
-    commands = SyncMigrationCommands(config)
-    commands.tracker.ensure_tracking_table = MagicMock()
-    checksums = commands.runner.calculate_checksums(f1.read_text(encoding="utf-8"), suffix=f1.suffix)
-    commands.tracker.get_applied_migrations = MagicMock(
-        return_value=[
-            {"version_num": "0001", "description": "first", "checksum": checksums.up, "down_checksum": checksums.down}
-        ]
+    """Verify downgrade records the 'reverted' metric on a real SQLite migration lifecycle."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_first.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE metric_t (id INTEGER PRIMARY KEY);\n"
+        "-- name: migrate-0001-down\nDROP TABLE metric_t;\n",
+        encoding="utf-8",
     )
-    commands.tracker.remove_migration = MagicMock()
-    commands._record_command_metric = MagicMock()
 
-    commands.downgrade(revision="-1", echo=False)
-    commands._record_command_metric.assert_called_once_with("reverted", 1.0)
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "reverted_metric.db")},
+        migration_config={"script_location": str(migrations_dir)},
+        observability_config=ObservabilityConfig(),
+    )
+    runtime = ObservabilityRuntime(config_name="downgrade_metric_test")
+    commands = SyncMigrationCommands(config)
+    commands._runtime = runtime
+    try:
+        commands.upgrade(echo=False)
+        commands.downgrade(revision="-1", echo=False)
+        metrics = runtime.metrics_snapshot()
+        assert any(key.endswith(".reverted") and value == 1.0 for key, value in metrics.items())
+    finally:
+        config.close_pool()
 
 
 def test_load_metadata_cache_hit_respects_explicit_version(tmp_path: Path) -> None:

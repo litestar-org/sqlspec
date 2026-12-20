@@ -8,8 +8,8 @@ runtime-visible and backwards coherent. Move small pure helpers into compiled
 modules only after proving the boundary with installed-wheel smoke coverage.
 """
 
-import asyncio
 import datetime as dt
+import importlib
 import sys
 import threading
 import time
@@ -28,7 +28,7 @@ from difflib import get_close_matches
 from inspect import Signature, isawaitable, iscoroutinefunction, signature
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NotRequired, Self, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, NotRequired, Self, TypeAlias, TypeVar, cast
 
 from typing_extensions import TypedDict
 
@@ -60,8 +60,6 @@ from sqlspec.exceptions import (
     ReplicaUnavailableError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
-from sqlspec.migrations.utils import ExtensionMigrationMode, resolve_extension_migration_mode
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 from sqlspec.typing import ConnectionT, PoolT
 from sqlspec.utils.deprecation import warn_deprecation
@@ -146,6 +144,96 @@ _ReadSyncContext = ReadSyncContext
 _ReadAsyncContext = ReadAsyncContext
 _DriverFeatureHookWrapper = DriverFeatureHookWrapper
 _get_reusable_primary_session = get_reusable_primary_session
+_UNSET: Final = object()
+_SESSION_CONTEXT_DRIVER_PARAM: "dict[type[Any], str | None]" = {}
+_STATELESS_SESSION_FACTORIES: "dict[type[Any], bool]" = {}
+
+ExtensionMigrationMode: TypeAlias = Literal["versioned", "reconcile"]
+
+
+class _LazyMigrationTrackerDescriptor:
+    """Non-data descriptor resolving a default migration tracker class on first access."""
+
+    __slots__ = ("_attr_name", "_cached", "_module_path")
+
+    def __init__(self, module_path: str, attr_name: str) -> None:
+        self._module_path = module_path
+        self._attr_name = attr_name
+        self._cached: type[Any] | None = None
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> type[Any]:
+        cached = self._cached
+        if cached is None:
+            module = importlib.import_module(self._module_path)
+            cached = cast("type[Any]", getattr(module, self._attr_name))
+            self._cached = cached
+        return cached
+
+
+def resolve_extension_migration_mode(
+    explicit_mode: ExtensionMigrationMode | None, settings: "Mapping[str, Any] | None", *, extension_name: str
+) -> ExtensionMigrationMode:
+    """Resolve and validate the effective migration mode for an extension.
+
+    Args:
+        explicit_mode: Mode passed directly to ``add_extension_migrations``, or ``None``.
+        settings: Extension configuration mapping that may contain ``migration_mode``.
+        extension_name: Extension identifier used in validation error messages.
+
+    Returns:
+        Effective validated migration mode, defaulting to ``"reconcile"``.
+    """
+    if explicit_mode is None and (not isinstance(settings, Mapping) or "migration_mode" not in settings):
+        return "reconcile"
+    from sqlspec.migrations.utils import resolve_extension_migration_mode as _resolve_mode
+
+    return _resolve_mode(explicit_mode, settings, extension_name=extension_name)
+
+
+def _resolve_session_context_driver_param(context_cls: "type[Any]") -> "str | None":
+    """Return the keyword parameter name accepting ``driver_type``, or ``None`` if unsupported.
+
+    Checks the class-level ``_accepts_driver_class`` marker first so compiled
+    ``SyncDriverSessionContext`` and ``AsyncDriverSessionContext`` subclasses
+    avoid ``inspect.signature`` on C extension slot wrappers, then inspects
+    interpreted session context initializers once per class.
+    """
+    if getattr(context_cls, "_accepts_driver_class", False):
+        return "driver_class"
+    try:
+        params = signature(context_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return None
+    if "driver_class" in params:
+        return "driver_class"
+    if "driver_cls" in params:
+        return "driver_cls"
+    return None
+
+
+def _is_stateless_session_factory(factory_cls: "type[Any]") -> bool:
+    """Return whether a session factory class carries no per-checkout mutable state.
+
+    A factory is treated as stateless only when it explicitly sets
+    ``_is_stateless_session_factory = True`` or when every class in its MRO
+    uses ``__slots__`` without ``__dict__`` and declares at most a read-only
+    config reference slot.
+    """
+    if getattr(factory_cls, "_is_stateless_session_factory", False):
+        return True
+    slots: set[str] = set()
+    for base in factory_cls.__mro__:
+        if base is object:
+            continue
+        base_dict = base.__dict__
+        if "__dict__" in base_dict or "__slots__" not in base_dict:
+            return False
+        raw_slots = base_dict["__slots__"]
+        if isinstance(raw_slots, str):
+            slots.add(raw_slots)
+        else:
+            slots.update(raw_slots)
+    return slots <= {"config", "_config"}
 
 
 class LifecycleConfig(TypedDict):
@@ -1015,6 +1103,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
     """
 
     __slots__ = (
+        "_cached_session_handler",
         "_is_replica",
         "_migration_commands",
         "_migration_config",
@@ -1034,6 +1123,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         "statement_config",
     )
 
+    _cached_session_handler: Any
     _tenant_key: Any
     _is_replica: bool
     _replica_groups: "dict[str, ReplicaGroup[Any]]"
@@ -2126,6 +2216,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         ``default_dialect``, seeds runtime driver features from storage
         capabilities, and attaches lifecycle and observability extensions.
         """
+        self._cached_session_handler = None
         self._is_replica = is_replica
         self._replica_groups = {}
         self._replica_pools_initialized = False
@@ -2164,19 +2255,60 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         self._configure_observability_extensions()
         self._replica_groups = self._normalize_replicas(replicas)
 
-    def _provide_connection_impl(self, *args: Any, **kwargs: Any) -> Any:
+    def _resolve_session_handler(self) -> Any:
+        """Return a cached stateless session handler when safe, else a fresh per-checkout instance."""
+        factory_cls = self._session_factory_class
+        if self.driver_features.get("tenant_strategy") is not None:
+            return factory_cls(self)
+        is_stateless = _STATELESS_SESSION_FACTORIES.get(factory_cls)
+        if is_stateless is None:
+            is_stateless = _is_stateless_session_factory(factory_cls)
+            _STATELESS_SESSION_FACTORIES[factory_cls] = is_stateless
+        if not is_stateless:
+            return factory_cls(self)
+        cached = self._cached_session_handler
+        if cached is None or type(cached) is not factory_cls:
+            cached = factory_cls(self)
+            self._cached_session_handler = cached
+        return cached
+
+    def _build_connection_context(self, *args: Any, **kwargs: Any) -> Any:
         """Build the connection context manager shared by pooled configs."""
         return self._connection_context_class(self)
 
-    def _provide_session_impl(
+    def _build_session_context(
         self, *args: Any, statement_config: "StatementConfig | None" = None, **kwargs: Any
     ) -> Any:
         """Build the session context manager shared by pooled configs."""
-        handler = self._session_factory_class(self)
-        return self._session_context_class(
+        handler = self._resolve_session_handler()
+        context_cls = self._session_context_class
+        resolved_statement_config = statement_config or self.statement_config or self._default_statement_config
+        driver_param = _SESSION_CONTEXT_DRIVER_PARAM.get(context_cls, _UNSET)
+        if driver_param is _UNSET:
+            driver_param = _resolve_session_context_driver_param(context_cls)
+            _SESSION_CONTEXT_DRIVER_PARAM[context_cls] = driver_param
+        if driver_param == "driver_class":
+            return context_cls(
+                acquire_connection=handler.acquire_connection,
+                release_connection=handler.release_connection,
+                statement_config=resolved_statement_config,
+                driver_features=self.driver_features,
+                prepare_driver=self._prepare_driver,
+                driver_class=self.driver_type,
+            )
+        if driver_param == "driver_cls":
+            return context_cls(
+                acquire_connection=handler.acquire_connection,
+                release_connection=handler.release_connection,
+                statement_config=resolved_statement_config,
+                driver_features=self.driver_features,
+                prepare_driver=self._prepare_driver,
+                driver_cls=self.driver_type,
+            )
+        return context_cls(
             acquire_connection=handler.acquire_connection,
             release_connection=handler.release_connection,
-            statement_config=statement_config or self.statement_config or self._default_statement_config,
+            statement_config=resolved_statement_config,
             driver_features=self.driver_features,
             prepare_driver=self._prepare_driver,
         )
@@ -2318,7 +2450,9 @@ class NoPoolSyncConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, 
     __slots__ = ()
     is_async: "ClassVar[bool]" = False
     supports_connection_pooling: "ClassVar[bool]" = False
-    migration_tracker_type: "ClassVar[type[Any]]" = SyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "SyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2439,7 +2573,9 @@ class NoPoolAsyncConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
     __slots__ = ()
     is_async: "ClassVar[bool]" = True
     supports_connection_pooling: "ClassVar[bool]" = False
-    migration_tracker_type: "ClassVar[type[Any]]" = AsyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "AsyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2560,7 +2696,9 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
     __slots__ = ("_pool_lock",)
     is_async: "ClassVar[bool]" = False
     supports_connection_pooling: "ClassVar[bool]" = True
-    migration_tracker_type: "ClassVar[type[Any]]" = SyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "SyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2638,7 +2776,7 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> "AbstractContextManager[ConnectionT]":
         """Provide a database connection context manager."""
-        return cast("AbstractContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
+        return cast("AbstractContextManager[ConnectionT]", self._build_connection_context(*args, **kwargs))
 
     def provide_replica_connection(
         self, *args: Any, replica_group: str | None = None, **kwargs: Any
@@ -2724,7 +2862,7 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
             return self._provide_sync_tenant_session(tenant, *args, statement_config=statement_config, **kwargs)
         return cast(
             "AbstractContextManager[DriverT]",
-            self._provide_session_impl(*args, statement_config=statement_config, **kwargs),
+            self._build_session_context(*args, statement_config=statement_config, **kwargs),
         )
 
     @abstractmethod
@@ -2744,7 +2882,9 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
     __slots__ = ("_pool_lock",)
     is_async: "ClassVar[bool]" = True
     supports_connection_pooling: "ClassVar[bool]" = True
-    migration_tracker_type: "ClassVar[type[Any]]" = AsyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "AsyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2775,6 +2915,8 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
             is_replica=is_replica,
             default_dialect="postgres",
         )
+        import asyncio
+
         self._pool_lock = asyncio.Lock()
 
     async def create_pool(self) -> PoolT:
@@ -2822,7 +2964,7 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> "AbstractAsyncContextManager[ConnectionT]":
         """Provide a database connection context manager."""
-        return cast("AbstractAsyncContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
+        return cast("AbstractAsyncContextManager[ConnectionT]", self._build_connection_context(*args, **kwargs))
 
     def provide_replica_connection(
         self, *args: Any, replica_group: str | None = None, **kwargs: Any
@@ -2908,7 +3050,7 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
             return self._provide_async_tenant_session(tenant, *args, statement_config=statement_config, **kwargs)
         return cast(
             "AbstractAsyncContextManager[DriverT]",
-            self._provide_session_impl(*args, statement_config=statement_config, **kwargs),
+            self._build_session_context(*args, statement_config=statement_config, **kwargs),
         )
 
     @abstractmethod

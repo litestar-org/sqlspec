@@ -4,11 +4,7 @@ import asyncio
 import inspect
 import sys
 from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, suppress
-from typing import TYPE_CHECKING, Any, NoReturn, cast
-
-from anyio import CancelScope
-from starlette.datastructures import MutableHeaders
-from starlette.requests import HTTPConnection, Request
+from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
@@ -24,6 +20,7 @@ from sqlspec.extensions.starlette._utils import (
     pop_state_value,
     set_state_value,
 )
+from sqlspec.utils.concurrency import shield_cleanup
 from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.routing import (
     RoutingContext,
@@ -38,6 +35,7 @@ from sqlspec.utils.type_guards import has_name
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Sequence
 
+    from starlette.requests import Request
     from starlette.responses import Response
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -57,6 +55,46 @@ __all__ = (
 )
 
 
+_ASGI_SCOPE_TYPES: Final[frozenset[str]] = frozenset({"http", "websocket"})
+_CORRELATION_HEADER_BYTES: Final[bytes] = b"x-correlation-id"
+_CORRELATION_HEADER_LEN: Final[int] = len(_CORRELATION_HEADER_BYTES)
+_REQUEST_LEASE_KEY: Final[str] = "_sqlspec_request_lease"
+
+
+def _scope_state_dict(scope: "Scope") -> dict[str, Any]:
+    """Return the mutable backing dictionary for an ASGI scope's Starlette state."""
+    raw_state = scope.get("state")
+    if raw_state is None:
+        state_data: dict[str, Any] = {}
+        scope["state"] = state_data
+        return state_data
+    if isinstance(raw_state, dict):
+        return raw_state
+    try:
+        return cast("dict[str, Any]", object.__getattribute__(raw_state, "_state"))
+    except AttributeError:
+        return cast("dict[str, Any]", raw_state.__dict__)
+
+
+def _request_state_dict(state: Any) -> dict[str, Any]:
+    """Return the underlying dictionary for a Starlette ``request.state`` instance."""
+    try:
+        return cast("dict[str, Any]", object.__getattribute__(state, "_state"))
+    except AttributeError:
+        return cast("dict[str, Any]", state.__dict__)
+
+
+def _ensure_request_holder(state_data: dict[str, Any]) -> "_RequestResourceHolder | None":
+    """Lazily instantiate the per-request resource holder when transaction middleware is active."""
+    if _REQUEST_LEASE_KEY not in state_data:
+        return None
+    holder = cast("_RequestResourceHolder | None", state_data[_REQUEST_LEASE_KEY])
+    if holder is None:
+        holder = _RequestResourceHolder()
+        state_data[_REQUEST_LEASE_KEY] = holder
+    return holder
+
+
 class SQLSpecTransactionMiddleware:
     """Own each request's database connection and transaction through response streaming and background tasks."""
 
@@ -71,11 +109,11 @@ class SQLSpecTransactionMiddleware:
             (
                 state,
                 tuple(
-                    (resource_key, _RequestResourceSlot.slot_key(resource_key), f"{resource_key}_deferred", kind)
-                    for resource_key, kind in (
-                        (state.replica_connection_key, "connection"),
-                        (state.replica_session_key, "session"),
-                        (state.routing_session_key, "routing"),
+                    (resource_key, f"{resource_key}_deferred")
+                    for resource_key in (
+                        state.replica_connection_key,
+                        state.replica_session_key,
+                        state.routing_session_key,
                     )
                     if resource_key is not None
                 ),
@@ -84,11 +122,11 @@ class SQLSpecTransactionMiddleware:
         )
 
     @staticmethod
-    def _has_active_transaction(request: "Request", state: "SQLSpecConfigState") -> bool:
-        if get_state_value(request.state, state.connection_key, None) is not None:
+    def _has_active_transaction(scope_state: dict[str, Any], state: "SQLSpecConfigState") -> bool:
+        if scope_state.get(state.connection_key) is not None:
             return True
         if state.routing_session_key is not None:
-            facade = get_state_value(request.state, state.routing_session_key, None)
+            facade = scope_state.get(state.routing_session_key)
             return bool(facade is not None and facade.pinned_to_primary)
         return False
 
@@ -100,7 +138,7 @@ class SQLSpecTransactionMiddleware:
             deferred._mark_closed()
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        if scope["type"] not in {"http", "websocket"}:
+        if scope["type"] not in _ASGI_SCOPE_TYPES:
             await self.app(scope, receive, send)
             return
         if self._routing_states:
@@ -126,14 +164,10 @@ class SQLSpecTransactionMiddleware:
         await self._run_request(scope, receive, send)
 
     async def _run_request(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        request = (
-            Request(scope, receive=receive, send=send)
-            if scope["type"] == "http"
-            else cast("Request", HTTPConnection(scope))
-        )
+        scope_state = _scope_state_dict(scope)
         status_code = 500
         response_complete = False
-        completions: list[_ResponseCompletion] = []
+        completion = _ResponseCompletion()
 
         async def tracked_send(message: "Message") -> None:
             nonlocal status_code, response_complete
@@ -142,41 +176,35 @@ class SQLSpecTransactionMiddleware:
             await send(message)
             if _completes_response(message):
                 response_complete = True
-                for completion in completions:
-                    completion.complete = True
+                completion.complete = True
 
-        holder = _RequestResourceHolder()
-        for state, resource_specs in self._state_entries:
-            completion = _ResponseCompletion()
-            completions.append(completion)
-            set_state_value(request.state, state.response_completion_key, completion)
-            set_state_value(
-                request.state, state.deferred_connection_key, _DeferredConnectionSlot(holder, request, state)
-            )
-            for resource_key, slot_key, _deferred_key, kind in resource_specs:
-                set_state_value(request.state, slot_key, _RequestResourceSlot(holder, state, resource_key, kind))
+        scope_state[_REQUEST_LEASE_KEY] = None
+        for state in self.config_states:
+            scope_state[state.response_completion_key] = completion
 
         request_error: BaseException | None = None
         active_error: BaseException | None = None
+        holder: _RequestResourceHolder | None = None
         try:
             try:
                 await self.app(scope, receive, tracked_send)
             except BaseException as body_error:
                 request_error = body_error
-                for state, _ in self._state_entries:
-                    if self._has_active_transaction(request, state):
+                for state in self.config_states:
+                    if self._has_active_transaction(scope_state, state):
                         try:
-                            with CancelScope(shield=True):
-                                await self._finalize(request, state, False)
+                            await shield_cleanup(self._finalize(scope_state, state, False))
                         except BaseException as cleanup_error:
                             body_error.add_note(f"Request transaction rollback failed ({type(cleanup_error).__name__})")
                 raise
             else:
                 finalize_error: BaseException | None = None
-                for state, _ in self._state_entries:
-                    if self._has_active_transaction(request, state):
+                for state in self.config_states:
+                    if self._has_active_transaction(scope_state, state):
                         try:
-                            await self._finalize(request, state, response_complete and state.should_commit(status_code))
+                            await self._finalize(
+                                scope_state, state, response_complete and state.should_commit(status_code)
+                            )
                         except BaseException as exc:
                             if finalize_error is None:
                                 finalize_error = exc
@@ -184,47 +212,47 @@ class SQLSpecTransactionMiddleware:
                     request_error = finalize_error
                     raise finalize_error
             finally:
-                for state, resource_specs in self._state_entries:
-                    pop_state_value(request.state, state.response_completion_key)
-                    pop_state_value(request.state, state.deferred_connection_key)
-                    deferred = pop_state_value(request.state, state.deferred_session_key)
-                    if deferred is not None:
-                        await self._close_deferred_session(deferred, error=request_error is not None)
-                    for resource_key, slot_key, deferred_key, _ in resource_specs:
-                        pop_state_value(request.state, slot_key)
-                        pop_state_value(request.state, resource_key)
-                        deferred_resource = pop_state_value(request.state, deferred_key)
-                        if deferred_resource is not None:
-                            await self._close_deferred_session(deferred_resource, error=request_error is not None)
+                holder = cast("_RequestResourceHolder | None", scope_state.pop(_REQUEST_LEASE_KEY, None))
+                for state, resource_keys in self._state_entries:
+                    scope_state.pop(state.response_completion_key, None)
+                    if holder is not None:
+                        deferred = scope_state.pop(state.deferred_session_key, None)
+                        if deferred is not None:
+                            await self._close_deferred_session(deferred, error=request_error is not None)
+                        for resource_key, deferred_key in resource_keys:
+                            scope_state.pop(resource_key, None)
+                            deferred_resource = scope_state.pop(deferred_key, None)
+                            if deferred_resource is not None:
+                                await self._close_deferred_session(deferred_resource, error=request_error is not None)
         except BaseException as exc:
             active_error = exc
 
-        if holder.has_resources:
+        if holder is not None and holder.has_resources:
             await holder.aclose(active_error)
         elif active_error is not None:
             raise active_error
 
-    async def _finalize(self, request: "Request", state: "SQLSpecConfigState", commit: bool) -> None:
+    async def _finalize(self, scope_state: dict[str, Any], state: "SQLSpecConfigState", commit: bool) -> None:
         should_commit = commit and state.commit_mode != "manual"
         primary_error: BaseException | None = None
-        connection = get_state_value(request.state, state.connection_key, None)
+        connection = scope_state.get(state.connection_key)
         try:
             if connection is not None:
                 if should_commit:
                     try:
-                        await _finalize_request_transaction(request, state, connection, commit=True)
+                        await _finalize_request_transaction(scope_state, state, connection, commit=True)
                     except BaseException:
                         with suppress(Exception):
-                            await _finalize_request_transaction(request, state, connection, commit=False)
+                            await _finalize_request_transaction(scope_state, state, connection, commit=False)
                         raise
                 else:
-                    await _finalize_request_transaction(request, state, connection, commit=False)
+                    await _finalize_request_transaction(scope_state, state, connection, commit=False)
         except BaseException as exc:
             primary_error = exc
             raise
         finally:
             if state.routing_session_key is not None:
-                facade = get_state_value(request.state, state.routing_session_key, None)
+                facade = scope_state.get(state.routing_session_key)
                 if facade is not None and facade.pinned_to_primary:
                     if should_commit and primary_error is None:
                         try:
@@ -264,7 +292,7 @@ class CorrelationMiddleware:
         5. Cleans up the context on request completion
     """
 
-    __slots__ = ("_extractor", "app")
+    __slots__ = ("_extractor", "_header_bytes", "_header_lengths", "app")
 
     def __init__(
         self,
@@ -291,27 +319,69 @@ class CorrelationMiddleware:
             auto_trace_headers=auto_trace_headers,
             max_length=max_length,
         )
+        self._header_bytes: dict[bytes, str] = {header.encode("latin-1"): header for header in self._extractor.headers}
+        self._header_lengths: frozenset[int] = frozenset(len(raw_header) for raw_header in self._header_bytes)
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        connection = HTTPConnection(scope)
-        correlation_id = self._extractor.extract(lambda name: connection.headers.get(name))
+        raw_headers = scope.get("headers")
+        matched_headers: dict[str, str] = {}
+        if raw_headers:
+            header_bytes = self._header_bytes
+            header_lengths = self._header_lengths
+            for raw_name, raw_value in raw_headers:
+                if len(raw_name) not in header_lengths:
+                    continue
+                header_name = header_bytes.get(raw_name)
+                if header_name is None:
+                    header_name = header_bytes.get(raw_name.lower())
+                if header_name is not None and header_name not in matched_headers:
+                    matched_headers[header_name] = raw_value.decode("latin-1")
+        correlation_id = (
+            self._extractor.extract(matched_headers.get) if matched_headers else CorrelationContext.generate()
+        )
         previous = CorrelationContext.get()
         CorrelationContext.set(correlation_id)
-        set_state_value(connection.state, "correlation_id", correlation_id)
+        scope_state = _scope_state_dict(scope)
+        scope_state["correlation_id"] = correlation_id
+        encoded_correlation_id = correlation_id.encode("latin-1")
 
         async def tracked_send(message: "Message") -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["X-Correlation-ID"] = correlation_id
+                raw_resp_headers = message.get("headers")
+                if raw_resp_headers is None:
+                    message["headers"] = [(_CORRELATION_HEADER_BYTES, encoded_correlation_id)]
+                else:
+                    headers_list = raw_resp_headers if isinstance(raw_resp_headers, list) else list(raw_resp_headers)
+                    replaced = False
+                    write_idx = 0
+                    for idx, (header_key, header_val) in enumerate(headers_list):
+                        if len(header_key) == _CORRELATION_HEADER_LEN and (
+                            header_key == _CORRELATION_HEADER_BYTES or header_key.lower() == _CORRELATION_HEADER_BYTES
+                        ):
+                            if not replaced:
+                                headers_list[write_idx] = (_CORRELATION_HEADER_BYTES, encoded_correlation_id)
+                                write_idx += 1
+                                replaced = True
+                        else:
+                            if write_idx != idx:
+                                headers_list[write_idx] = (header_key, header_val)
+                            write_idx += 1
+                    if replaced:
+                        del headers_list[write_idx:]
+                    else:
+                        headers_list.append((_CORRELATION_HEADER_BYTES, encoded_correlation_id))
+                    if headers_list is not raw_resp_headers:
+                        message["headers"] = headers_list
             await send(message)
 
         try:
             await self.app(scope, receive, tracked_send)
         finally:
             CorrelationContext.set(previous)
-            pop_state_value(connection.state, "correlation_id")
+            scope_state.pop("correlation_id", None)
 
     async def dispatch(self, request: "Request", call_next: Any) -> "Response":
         """Extract correlation ID and propagate through request lifecycle.
@@ -323,7 +393,7 @@ class CorrelationMiddleware:
         Returns:
             HTTP response with X-Correlation-ID header.
         """
-        correlation_id = self._extractor.extract(lambda h: request.headers.get(h))
+        correlation_id = self._extractor.extract(request.headers.get)
         previous_id = CorrelationContext.get()
 
         CorrelationContext.set(correlation_id)
@@ -439,7 +509,7 @@ class SQLSpecTenantRequestMiddleware:
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
         """Bind the lazy resolver for the downstream call and restore the caller afterwards."""
-        if scope["type"] not in {"http", "websocket"} or self._default_state is None:
+        if scope["type"] not in _ASGI_SCOPE_TYPES or self._default_state is None:
             await self.app(scope, receive, send)
             return
         binding = TenantRequestBinding(
@@ -479,13 +549,13 @@ class SQLSpecTenantRequestMiddleware:
 
 async def ensure_request_connection_async(request: "Request", config_state: "SQLSpecConfigState") -> Any:
     """Acquire the deferred request connection asynchronously if not yet checked out."""
-    if has_state_value(request.state, config_state.connection_key):
+    state_data = _request_state_dict(request.state)
+    if config_state.connection_key in state_data:
+        return state_data[config_state.connection_key]
+    holder = _ensure_request_holder(state_data)
+    if holder is None:
         return get_state_value(request.state, config_state.connection_key)
-    pending_key = config_state.deferred_connection_key
-    pending = cast("_DeferredConnectionSlot | None", get_state_value(request.state, pending_key, None))
-    if pending is None:
-        return get_state_value(request.state, config_state.connection_key)
-    return await pending.acquire_async(pending_key)
+    return await holder.get_connection_slot(request, config_state).acquire_async()
 
 
 def ensure_request_connection_sync(request: "Request", config_state: "SQLSpecConfigState") -> Any:
@@ -494,13 +564,13 @@ def ensure_request_connection_sync(request: "Request", config_state: "SQLSpecCon
     Raises:
         ImproperConfigurationError: The configuration is asynchronous and its connection is not open.
     """
-    if has_state_value(request.state, config_state.connection_key):
+    state_data = _request_state_dict(request.state)
+    if config_state.connection_key in state_data:
+        return state_data[config_state.connection_key]
+    holder = _ensure_request_holder(state_data)
+    if holder is None:
         return get_state_value(request.state, config_state.connection_key)
-    pending_key = config_state.deferred_connection_key
-    pending = cast("_DeferredConnectionSlot | None", get_state_value(request.state, pending_key, None))
-    if pending is None:
-        return get_state_value(request.state, config_state.connection_key)
-    return pending.acquire_sync(pending_key)
+    return holder.get_connection_slot(request, config_state).acquire_sync()
 
 
 def create_deferred_request_session(request: "Request", config_state: "SQLSpecConfigState") -> DeferredAsyncSession:
@@ -513,7 +583,9 @@ def create_deferred_request_session(request: "Request", config_state: "SQLSpecCo
     Returns:
         A deferred session bound to the request's pending connection.
     """
-    if get_state_value(request.state, config_state.deferred_connection_key, None) is None:
+    state_data = _request_state_dict(request.state)
+    holder = _ensure_request_holder(state_data)
+    if holder is None:
         get_state_value(request.state, config_state.connection_key)
 
     async def open_session() -> Any:
@@ -532,18 +604,19 @@ def create_deferred_request_session(request: "Request", config_state: "SQLSpecCo
 
 def get_request_resource(request: "Request", config_state: "SQLSpecConfigState", key: str, kind: str) -> Any:
     """Return a lazy read or routing resource owned by the request lease stack."""
-    current = get_state_value(request.state, key, None)
+    state_data = _request_state_dict(request.state)
+    current = state_data.get(key)
     if current is not None:
         return current
-    slot = cast("_RequestResourceSlot | None", get_state_value(request.state, _RequestResourceSlot.slot_key(key), None))
-    if slot is None:
+    holder = _ensure_request_holder(state_data)
+    if holder is None:
         msg = "Request lease middleware is required before accessing database resources"
         raise ImproperConfigurationError(msg)
     if config_state.is_async:
         if kind == "connection":
             raise_async_connection_required("await plugin.get_replica_connection_async(request)")
         deferred_key = f"{key}_deferred"
-        current = get_state_value(request.state, deferred_key, None)
+        current = state_data.get(deferred_key)
         if current is None:
             accessor = (
                 "await plugin.get_db_routing_session_async(request)"
@@ -557,10 +630,11 @@ def get_request_resource(request: "Request", config_state: "SQLSpecConfigState",
                 accessor,
                 target_type=AsyncRoutingSession if kind == "routing" else None,
             )
-            set_state_value(request.state, deferred_key, current)
+            state_data[deferred_key] = current
         return current
+    slot = holder.get_resource_slot(config_state, key, kind)
     current = slot.acquire_sync()
-    set_state_value(request.state, key, current)
+    state_data[key] = current
     return current
 
 
@@ -568,28 +642,53 @@ async def get_request_resource_async(
     request: "Request", config_state: "SQLSpecConfigState", key: str, kind: str
 ) -> Any:
     """Acquire one request-owned resource under its per-slot asynchronous lock."""
-    current = get_state_value(request.state, key, None)
+    state_data = _request_state_dict(request.state)
+    current = state_data.get(key)
     if current is not None:
         return current
-    slot = cast("_RequestResourceSlot | None", get_state_value(request.state, _RequestResourceSlot.slot_key(key), None))
-    if slot is None:
+    holder = _ensure_request_holder(state_data)
+    if holder is None:
         msg = "Request lease middleware is required before accessing database resources"
         raise ImproperConfigurationError(msg)
-    return await slot.acquire_async(request)
+    return await holder.get_resource_slot(config_state, key, kind).acquire_async(request)
 
 
 class _RequestResourceHolder:
-    """Lazy per-request owner for async and sync exit stacks."""
+    """Lazy per-request owner for async and sync exit stacks and resource slots."""
 
-    __slots__ = ("_exit_stack", "_sync_stack")
+    __slots__ = ("_connection_slots", "_exit_stack", "_resource_slots", "_sync_stack")
 
     def __init__(self) -> None:
         self._exit_stack: AsyncExitStack | None = None
         self._sync_stack: ExitStack | None = None
+        self._connection_slots: dict[str, _DeferredConnectionSlot] | None = None
+        self._resource_slots: dict[str, _RequestResourceSlot] | None = None
 
     @property
     def has_resources(self) -> bool:
         return self._exit_stack is not None or self._sync_stack is not None
+
+    def get_connection_slot(self, request: "Request", config_state: "SQLSpecConfigState") -> "_DeferredConnectionSlot":
+        slots = self._connection_slots
+        if slots is None:
+            slots = {}
+            self._connection_slots = slots
+        slot = slots.get(config_state.connection_key)
+        if slot is None:
+            slot = _DeferredConnectionSlot(self, request, config_state)
+            slots[config_state.connection_key] = slot
+        return slot
+
+    def get_resource_slot(self, config_state: "SQLSpecConfigState", key: str, kind: str) -> "_RequestResourceSlot":
+        slots = self._resource_slots
+        if slots is None:
+            slots = {}
+            self._resource_slots = slots
+        slot = slots.get(key)
+        if slot is None:
+            slot = _RequestResourceSlot(self, config_state, key, kind)
+            slots[key] = slot
+        return slot
 
     def ensure_async_stack(self) -> AsyncExitStack:
         if self._exit_stack is None:
@@ -632,15 +731,13 @@ class _DeferredConnectionSlot:
         self.request = request
         self.config_state = config_state
 
-    async def acquire_async(self, pending_key: str) -> Any:
+    async def acquire_async(self) -> Any:
         async with self._get_lock():
             if has_state_value(self.request.state, self.config_state.connection_key):
                 return get_state_value(self.request.state, self.config_state.connection_key)
-            connection = await self._holder.ensure_async_stack().enter_async_context(self._open_config_connection())
-            pop_state_value(self.request.state, pending_key)
-            return connection
+            return await self._holder.ensure_async_stack().enter_async_context(self._open_config_connection())
 
-    def acquire_sync(self, pending_key: str) -> Any:
+    def acquire_sync(self) -> Any:
         config_state = self.config_state
         config = config_state.config
         if config_state.is_async:
@@ -685,7 +782,6 @@ class _DeferredConnectionSlot:
 
             self._holder.ensure_async_stack().push_async_exit(_close_sync_conn)
 
-        pop_state_value(request.state, pending_key)
         return connection
 
     def _get_lock(self) -> asyncio.Lock:
@@ -890,10 +986,14 @@ def _completes_response(message: "Message") -> bool:
 
 
 async def _finalize_request_transaction(
-    request: "Request", config_state: "SQLSpecConfigState", connection: Any, *, commit: bool
+    request_or_state: Any, config_state: "SQLSpecConfigState", connection: Any, *, commit: bool
 ) -> None:
     """Finalize the injected driver transaction, falling back to the connection."""
-    session = get_state_value(request.state, config_state.session_instance_key, None)
+    session = (
+        request_or_state.get(config_state.session_instance_key)
+        if isinstance(request_or_state, dict)
+        else get_state_value(request_or_state.state, config_state.session_instance_key, None)
+    )
     if (
         config_state.auto_begin_on_write
         and session is not None

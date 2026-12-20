@@ -1,6 +1,6 @@
 """SQLGlot generator registration helpers."""
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from sqlglot import Dialect
 from sqlglot.generator import Generator
@@ -8,8 +8,16 @@ from sqlglot.generator import Generator
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
-__all__ = ("generator_class_for_dialect", "invalidate_generator_dispatch")
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
+__all__ = ("GENERATOR_TRANSFORMS_LOCK", "generator_class_for_dialect", "invalidate_generator_dispatch")
+
+GENERATOR_TRANSFORMS_LOCK: Final = _Lock()
+_GENERATOR_CLASS_CACHE_LOCK: Final = _Lock()
+_DISPATCH_CACHE_LOCK: Final = _Lock()
 _GENERATOR_CLASS_CACHE: dict[str, type[Generator]] = {}
 
 
@@ -22,6 +30,8 @@ def generator_class_for_dialect(dialect: "DialectType | str | None") -> "type[Ge
     Returns:
         The dialect's generator class.
     """
+    global _GENERATOR_CLASS_CACHE
+
     if dialect is None:
         return Generator
 
@@ -30,7 +40,13 @@ def generator_class_for_dialect(dialect: "DialectType | str | None") -> "type[Ge
         if cached is not None:
             return cached
         generator_class = type(Dialect.get_or_raise(dialect)).generator_class
-        _GENERATOR_CLASS_CACHE[dialect] = generator_class
+        with _GENERATOR_CLASS_CACHE_LOCK:
+            cached = _GENERATOR_CLASS_CACHE.get(dialect)
+            if cached is not None:
+                return cached
+            updated = dict(_GENERATOR_CLASS_CACHE)
+            updated[dialect] = generator_class
+            _GENERATOR_CLASS_CACHE = updated
         return generator_class
 
     dialect_class: type[Dialect]
@@ -44,7 +60,13 @@ def generator_class_for_dialect(dialect: "DialectType | str | None") -> "type[Ge
         if cached is not None:
             return cached
         generator_class = type(Dialect.get_or_raise(dialect_key)).generator_class
-        _GENERATOR_CLASS_CACHE[dialect_key] = generator_class
+        with _GENERATOR_CLASS_CACHE_LOCK:
+            cached = _GENERATOR_CLASS_CACHE.get(dialect_key)
+            if cached is not None:
+                return cached
+            updated = dict(_GENERATOR_CLASS_CACHE)
+            updated[dialect_key] = generator_class
+            _GENERATOR_CLASS_CACHE = updated
         return generator_class
 
     return dialect_class.generator_class
@@ -65,5 +87,6 @@ def invalidate_generator_dispatch(*generator_classes: "type[object]") -> None:
     except ImportError:
         return
 
-    for generator_class in generator_classes:
-        _DISPATCH_CACHE.pop(cast("type[Generator]", generator_class), None)
+    with _DISPATCH_CACHE_LOCK:
+        for generator_class in generator_classes:
+            _DISPATCH_CACHE.pop(cast("type[Generator]", generator_class), None)

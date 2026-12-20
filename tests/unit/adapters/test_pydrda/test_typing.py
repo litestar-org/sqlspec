@@ -224,7 +224,6 @@ def test_sync_cursor_lifecycle(raise_in_body: bool, fail_close: bool) -> None:
     assert fake_cursor.close_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("async_factory", "async_close", "raise_in_body", "fail_close"),
     [
@@ -362,7 +361,6 @@ def test_sync_session_context_marks_closed_on_cleanup_errors(fail_on: str) -> No
     assert any(name == "release" for name, _ in events)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("autocommit_baseline", "begin_transaction", "raise_in_body"),
     [(True, False, False), (False, False, False), (True, True, False), (False, True, True)],
@@ -429,7 +427,6 @@ async def test_async_session_context_lifecycle(
     assert events == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("fail_on", ["begin", "close_open_streams", "release_open_work", "release"])
 async def test_async_session_context_marks_closed_on_cleanup_errors(fail_on: str) -> None:
     """Async session context always releases connection and marks driver closed on errors."""

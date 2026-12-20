@@ -1,6 +1,5 @@
 """Regression test verifying that Spanner dialects do not mutate base dialect behavior."""
 
-import importlib
 import subprocess
 import sys
 
@@ -9,8 +8,6 @@ from sqlglot import Dialect, exp, parse_one
 from sqlglot.generators.bigquery import BigQueryGenerator
 from sqlglot.generators.postgres import PostgresGenerator
 
-import sqlspec.dialects.postgres._generators as pg_gen
-import sqlspec.dialects.postgres._operators as pg_ops
 import sqlspec.dialects.spanner
 from sqlspec.builder._vector_distance import VectorDistance
 from sqlspec.dialects.spanner import _parsers
@@ -92,10 +89,18 @@ def test_spangres_vector_distance_renders_functions_not_pgvector_operators() -> 
 
 def test_postgres_generators_and_operators_reload_idempotent() -> None:
     """Verify importlib.reload on postgres._generators and postgres._operators is idempotent."""
-    importlib.reload(pg_ops)
-    importlib.reload(pg_gen)
-    assert parse_one("SELECT a <=> b FROM t", dialect="pgvector").sql(dialect="pgvector") == "SELECT a <=> b FROM t"
-    assert parse_one("SELECT 1", dialect="postgres").sql(dialect="postgres") == "SELECT 1"
+    script = (
+        "import importlib; "
+        "from sqlglot import parse_one; "
+        "import sqlspec.dialects.postgres._generators as pg_gen; "
+        "import sqlspec.dialects.postgres._operators as pg_ops; "
+        "importlib.reload(pg_ops); "
+        "importlib.reload(pg_gen); "
+        "assert parse_one('SELECT a <=> b FROM t', dialect='pgvector').sql(dialect='pgvector') == 'SELECT a <=> b FROM t'; "
+        "assert parse_one('SELECT 1', dialect='postgres').sql(dialect='postgres') == 'SELECT 1'"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.parametrize(

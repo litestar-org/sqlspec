@@ -419,18 +419,28 @@ def validate_async_pool_options(max_size: Any = 10, acquire_timeout: Any = 30.0)
     return max_size, timeout_float
 
 
+_FORCE_CLOSE_TIMEOUT_SECONDS: Final[float] = 2.0
+
+
 def force_close_sync_connection(connection: Any, *, suppress_errors: bool = True) -> None:
     """Close a synchronous pyDRDA connection and guarantee its underlying socket is closed.
 
     ``pydrda`` sends ``RDBRLLBCK`` inside ``Connection.close()`` before closing ``self.sock``
-    without a ``try...finally`` guard. If the protocol close fails on a broken socket, this helper
-    still closes ``connection.sock`` and suppresses secondary transport errors during teardown.
+    without a ``try...finally`` guard or socket timeout. Setting a short socket timeout prevents
+    teardown from blocking indefinitely on a wedged DRDA connection, and this helper still closes
+    ``connection.sock`` and suppresses secondary transport errors during teardown.
 
     Args:
         connection: Synchronous pyDRDA connection instance.
         suppress_errors: When ``True`` (default), suppress ``Exception`` raised by
             ``connection.close()`` after closing the socket.
     """
+    sock = getattr(connection, "sock", None)
+    if sock is not None:
+        settimeout = getattr(sock, "settimeout", None)
+        if callable(settimeout):
+            with contextlib.suppress(Exception):
+                settimeout(_FORCE_CLOSE_TIMEOUT_SECONDS)
     close_error: BaseException | None = None
     try:
         close_fn = getattr(connection, "close", None)
@@ -438,7 +448,7 @@ def force_close_sync_connection(connection: Any, *, suppress_errors: bool = True
             close_fn()
     except BaseException as exc:
         close_error = exc
-    sock = getattr(connection, "sock", None)
+    sock = getattr(connection, "sock", None) or sock
     if sock is not None:
         sock_close = getattr(sock, "close", None)
         if callable(sock_close):
@@ -452,8 +462,9 @@ async def force_close_async_connection(connection: Any, *, suppress_errors: bool
     """Close an asynchronous pyDRDA connection and guarantee its underlying transport is closed.
 
     ``pydrda`` sends ``RDBRLLBCK`` inside ``AsyncConnection.close()`` before closing ``self.sock``
-    without a ``try...finally`` guard. If the protocol close fails on a broken socket, this helper
-    closes ``connection.sock`` and any still-open stream writers outside ``except`` blocks while
+    without a ``try...finally`` guard. Bounding the protocol close with a short timeout prevents
+    teardown from hanging indefinitely on a wedged transport, and this helper closes
+    ``connection.sock`` and any still-open stream writers outside ``except`` blocks while
     suppressing secondary transport errors.
 
     Args:
@@ -461,13 +472,15 @@ async def force_close_async_connection(connection: Any, *, suppress_errors: bool
         suppress_errors: When ``True`` (default), suppress ``Exception`` raised by
             ``connection.close()`` after closing the transport.
     """
+    import asyncio
+
     close_error: BaseException | None = None
     try:
         close_fn = getattr(connection, "close", None)
         if callable(close_fn):
             close_result = close_fn()
             if inspect.isawaitable(close_result):
-                await close_result
+                await asyncio.wait_for(close_result, timeout=_FORCE_CLOSE_TIMEOUT_SECONDS)
     except BaseException as exc:
         close_error = exc
     sock = getattr(connection, "sock", None)

@@ -24,13 +24,10 @@ class SqliteEventsConfig(EventsConfig):
 
 
 class SqliteEventQueueStore(BaseEventQueueStore[SqliteConfig]):
-    """Provide SQLite-specific column types for the events queue.
-
-    SQLite stores JSON as TEXT since it lacks a native JSON column type.
-    JSON functions can still operate on TEXT columns containing valid JSON.
-    """
+    """Provide SQLite-specific column types for the events queue."""
 
     __slots__ = ("_pragma_statements",)
+    column_types = ("TEXT", "TEXT", "TIMESTAMP")
     extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
         "pragma_overrides",
         "pragma_profile",
@@ -48,7 +45,3 @@ class SqliteEventQueueStore(BaseEventQueueStore[SqliteConfig]):
         """Apply configured SQLite PRAGMAs and reconcile queue schema."""
         self.prepare_schema_sync(driver)
         return super().reconcile_schema_sync(driver)
-
-    def _column_types(self) -> "tuple[str, str, str]":
-        """Return SQLite-compatible column types for the event queue."""
-        return "TEXT", "TEXT", "TIMESTAMP"

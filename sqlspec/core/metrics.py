@@ -1,6 +1,6 @@
 """Telemetry helper objects for stack execution."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, final
 
 from mypy_extensions import mypyc_attr
 
@@ -10,7 +10,8 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = ("StackExecutionMetrics",)
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class StackExecutionMetrics:
     """Capture telemetry facts about a stack execution."""
 

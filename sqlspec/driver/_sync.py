@@ -19,22 +19,8 @@ from sqlspec.core.cache import CachedQuery
 from sqlspec.core.result._base import DMLResult, RowFormat, StackResult, create_arrow_result
 from sqlspec.core.stack import StackOperation, StatementStack
 from sqlspec.core.statement import SQL
-from sqlspec.data_dictionary._capabilities import (
-    DEFAULT_SYSTEM_METADATA_DOMAINS,
-    ensure_system_metadata_request,
-    system_metadata_capabilities_from_domains,
-    system_metadata_gated_result,
-    unsupported_system_metadata_capability,
-)
 from sqlspec.data_dictionary._index_ddl import SyncWithoutIndexesContext
-from sqlspec.data_dictionary._types import (
-    ColumnProfileMetadata,
-    DDLResult,
-    MetadataCapabilityProfile,
-    MetadataResult,
-    MetadataSupport,
-    ObjectIdentity,
-)
+from sqlspec.data_dictionary._types import ColumnProfileMetadata, DDLResult, MetadataResult, MetadataSupport
 from sqlspec.driver._common import (
     _CLOSED_CONNECTION,
     CommonDriverAttributesMixin,
@@ -44,10 +30,10 @@ from sqlspec.driver._common import (
     StackExecutionObserver,
     SyncCachedStatementExecutor,
     SyncExceptionHandler,
+    _build_sql_from_statement_seed,
     _has_active_observability,
     _raise_database_exception,
     _resolve_fast_params,
-    _sqlglot_dialect,
     describe_stack_statement,
     handle_single_row_error,
     operation_requires_transaction,
@@ -58,21 +44,11 @@ from sqlspec.driver._common import (
 )
 from sqlspec.driver._exception_handler import _run_with_sync_exception_handler
 from sqlspec.driver._sql_helpers import DEFAULT_PRETTY
-from sqlspec.driver._sql_helpers import convert_to_dialect as _convert_to_dialect_impl
+from sqlspec.driver._sql_helpers import convert_to_dialect as _convert_to_dialect
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, SyncRowStream, _LazyEagerSyncRowSource
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, StackExecutionError
 from sqlspec.observability import _runtime as observability_runtime
 from sqlspec.observability._common import redact_sql_literals
-from sqlspec.storage._ingest import execute_load_from_storage_sync, execute_staged_load_sync
-from sqlspec.storage.pipeline import (
-    StorageBridgeJob,
-    StorageDestination,
-    StorageFormat,
-    StorageTelemetry,
-    SyncStoragePipeline,
-    close_sync_arrow_source,
-    stringify_storage_target,
-)
 from sqlspec.utils.arrow_helpers import arrow_batches_from_rows, convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.schema import (
@@ -99,11 +75,19 @@ if TYPE_CHECKING:
         ColumnMetadata,
         ForeignKeyMetadata,
         IndexMetadata,
+        MetadataCapabilityProfile,
         SystemMetadataCapability,
         SystemMetadataRequest,
         SystemMetadataResult,
         TableMetadata,
         VersionInfo,
+    )
+    from sqlspec.storage.pipeline import (
+        StorageBridgeJob,
+        StorageDestination,
+        StorageFormat,
+        StorageTelemetry,
+        SyncStoragePipeline,
     )
     from sqlspec.typing import ArrowReturnFormat, ArrowTable, SchemaT, StatementParameters
 
@@ -203,6 +187,21 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
     dialect: "DialectType | None" = None
     native_arrow_export: ClassVar[bool] = False
     export_integers_may_widen: ClassVar[bool] = False
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete sync driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            getattr(cls, "execute", None) is SyncDriverAdapterBase.execute,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            getattr(cls, "_execute_cache_hit", None) is SyncDriverAdapterBase._execute_cache_hit
+            and getattr(cls, "_execute_cache_hit_with_cursor", None)
+            is SyncDriverAdapterBase._execute_cache_hit_with_cursor,
+        )
 
     @property
     @abstractmethod
@@ -531,8 +530,14 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             fast_params = _resolve_fast_params(parameters, kwargs)
             if fast_params is not None:
                 if self._auto_begin_on_write:
-                    self._ensure_transaction_for_cached_sql(statement, fast_params)
-                fast_result = run_cached_execution(self, statement, fast_params)
+                    cached = self._ensure_transaction_for_cached_sql(statement, fast_params)
+                    fast_result = (
+                        run_cached_execution(self, statement, fast_params, cached=cached)
+                        if cached is not None
+                        else None
+                    )
+                else:
+                    fast_result = run_cached_execution(self, statement, fast_params)
                 if fast_result is not None:
                     return cast("SQLResult", fast_result)
         sql_statement = self.prepare_statement(
@@ -571,12 +576,14 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         if isinstance(statement, str) and not filters and not kwargs:
             sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
         elif isinstance(statement, SQL):
-            statement_seed = statement.raw_expression or statement.raw_sql
-            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
+            sql_statement = _build_sql_from_statement_seed(
+                statement, (parameters,), config, is_many=True, kwargs=kwargs
+            )
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
-            statement_seed = base_statement.raw_expression or base_statement.raw_sql
-            sql_statement = SQL(statement_seed, parameters, statement_config=config, is_many=True, **kwargs)
+            sql_statement = _build_sql_from_statement_seed(
+                base_statement, (parameters,), config, is_many=True, kwargs=kwargs
+            )
 
         return self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 
@@ -623,9 +630,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
-        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         return result.get_data(schema_type=schema_type)
 
@@ -667,9 +675,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select(): Primary method with identical behavior
         """
         if getattr(type(self), "select", None) is SyncDriverAdapterBase.select:
-            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
             result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             return result.get_data(schema_type=schema_type)
         return self.select(statement, *parameters, schema_type=schema_type, statement_config=statement_config, **kwargs)
@@ -707,9 +716,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         Raises an exception if no rows or more than one row is returned.
         """
-        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         try:
             return result.one(schema_type=schema_type)
@@ -756,9 +766,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_one(): Primary method with identical behavior
         """
         if getattr(type(self), "select_one", None) is SyncDriverAdapterBase.select_one:
-            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
             result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             try:
                 return result.one(schema_type=schema_type)
@@ -804,9 +815,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         is returned. Any database or SQL execution errors raised by the driver are
         propagated unchanged.
         """
-        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         return result.one_or_none(schema_type=schema_type)
 
@@ -851,9 +863,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_one_or_none(): Primary method with identical behavior
         """
         if getattr(type(self), "select_one_or_none", None) is SyncDriverAdapterBase.select_one_or_none:
-            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
             result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             return result.one_or_none(schema_type=schema_type)
         return self.select_one_or_none(
@@ -907,9 +920,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value, optionally converted to the specified type.
         """
-        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         try:
             value = result.scalar()
@@ -961,9 +975,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_value(): Primary method with identical behavior
         """
         if getattr(type(self), "select_value", None) is SyncDriverAdapterBase.select_value:
-            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
             result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             try:
                 value = result.scalar()
@@ -1025,9 +1040,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value (optionally converted), or None if no rows found.
         """
-        raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-        if raw_hit is not None:
-            return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+            if raw_hit is not None:
+                return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
         result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
         value = result.scalar_or_none()
 
@@ -1079,9 +1095,10 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_value_or_none(): Primary method with identical behavior
         """
         if getattr(type(self), "select_value_or_none", None) is SyncDriverAdapterBase.select_value_or_none:
-            raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
-            if raw_hit is not None:
-                return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
+            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+                raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
+                if raw_hit is not None:
+                    return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
             result = self.execute(statement, *parameters, statement_config=statement_config, **kwargs)
             value = result.scalar_or_none()
 
@@ -1610,6 +1627,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         if type(self).load_from_arrow is SyncDriverAdapterBase.load_from_arrow:
             self._raise_storage_not_implemented("load_from_storage")
+        from sqlspec.storage._ingest import execute_load_from_storage_sync
+
         return execute_load_from_storage_sync(
             self,
             table,
@@ -1677,6 +1696,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         prepared_records = self._prepare_records_for_arrow(records)
         arrow_table = self._records_to_arrow_table(prepared_records, columns)
         if stage_table or conflict_keys or drop_indexes:
+            from sqlspec.storage._ingest import execute_staged_load_sync
+
             return execute_staged_load_sync(
                 self,
                 table,
@@ -1708,7 +1729,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             SQL string in target dialect.
         """
-        return _convert_to_dialect_impl(statement, self.dialect, to_dialect, pretty)
+        return _convert_to_dialect(statement, self.dialect, to_dialect, pretty)
 
     @staticmethod
     def _check_pending_exception(exc_handler: SyncExceptionHandler) -> None:
@@ -2120,14 +2141,12 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         kwargs: "dict[str, Any]",
     ) -> "tuple[list[Any], list[str], RowFormat] | None":
         """Execute a warm cached SELECT directly into raw rows without allocating a SQLResult."""
-        if not self._stmt_cache_enabled or (
-            statement_config is not None and statement_config is not self.statement_config
+        if (
+            not self._can_raw_select
+            or not self._stmt_cache_enabled
+            or (statement_config is not None and statement_config is not self.statement_config)
+            or type(statement) is not str
         ):
-            return None
-        if type(statement) is not str:
-            return None
-        driver_type = type(self)
-        if getattr(driver_type, "execute", None) is not SyncDriverAdapterBase.execute:
             return None
         fast_params = _resolve_fast_params(parameters, kwargs)
         if fast_params is None:
@@ -2154,13 +2173,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         if _has_active_observability(self):
             return None
         raw_executor = self._raw_select_executor
-        if raw_executor is None and (
-            self._cache_hit_executor is not None
-            or getattr(driver_type, "_execute_cache_hit", None) is not SyncDriverAdapterBase._execute_cache_hit
-            or getattr(driver_type, "_execute_cache_hit_with_cursor", None)
-            is not SyncDriverAdapterBase._execute_cache_hit_with_cursor
-        ):
-            return None
         if self.connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._auto_begin_on_write:
@@ -2276,19 +2288,24 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         return result
 
     def _execute_cache_hit_observed(
-        self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: CachedQuery
+        self,
+        sql: str,
+        params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+        cached: CachedQuery,
+        *,
+        wire_sql: str | None = None,
     ) -> "SQLResult":
         """Execute a fast-path cache hit wrapped in observability instrumentation."""
         obs_params = list(params) if isinstance(params, tuple) else params
-        wire_sql = self._format_wire_sql(cached.compiled_sql)
+        effective_wire_sql = self._format_wire_sql(cached.compiled_sql) if wire_sql is None else wire_sql
         sql_hash: str | None = None
         if not self.statement_config.enable_sqlcommenter:
             sql_hash = cached._sql_hash
             if sql_hash is None:
-                sql_hash = observability_runtime.compute_sql_hash(wire_sql)
+                sql_hash = observability_runtime.compute_sql_hash(effective_wire_sql)
                 cached._sql_hash = sql_hash
         return self._execute_with_observability_sync(
-            compiled_sql=wire_sql,
+            compiled_sql=effective_wire_sql,
             execution_parameters=obs_params,
             operation=cached.operation_type,
             is_many=False,
@@ -2428,7 +2445,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                                 else None
                             )
                             return DMLResult(cached.operation_type, affected_rows, last_inserted_id)
-                direct_statement = self._cached_statement(
+                direct_statement = self._build_cached_statement(
                     sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
                 )
                 execution_result = self.dispatch_execute(cursor, direct_statement)
@@ -2481,15 +2498,20 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         return False
 
     def _ensure_transaction_for_cached_sql(
-        self, statement: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]"
-    ) -> None:
+        self,
+        statement: str,
+        params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+        *,
+        cached: "CachedQuery | None" = None,
+    ) -> "CachedQuery | None":
         """Open a transaction before a cached positional statement when lazy write begin is armed."""
-        cached = self._stmt_cache.get(statement)
-        if cached is None or cached.param_count != len(params) or cached.input_named_parameters:
-            return
+        entry = self._stmt_cache.get(statement) if cached is None else cached
+        if entry is None or entry.param_count != len(params) or entry.input_named_parameters:
+            return entry
         if self.statement_config.parameter_config.ast_transformer is not None:
-            return
-        self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+            return entry
+        self._ensure_transaction_for_operation(entry.operation_type, entry.operation_profile.modifies_rows)
+        return entry
 
     def _ensure_transaction_for_operation(self, operation_type: "OperationType", modifies_rows: bool) -> None:
         """Open a transaction before a mutating statement when lazy write begin is armed."""
@@ -2550,6 +2572,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         factory = self.storage_pipeline_factory
         if factory is None:
+            from sqlspec.storage.pipeline import SyncStoragePipeline
+
             return SyncStoragePipeline()
         return cast("SyncStoragePipeline", factory())
 
@@ -2574,6 +2598,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             StorageTelemetry with write metrics.
         """
+        from sqlspec.storage.pipeline import close_sync_arrow_source, stringify_storage_target
+
         result_metadata = result.metadata
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         try:
@@ -2662,6 +2688,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             Tuple of (ArrowTable, StorageTelemetry).
         """
+        from sqlspec.storage.pipeline import stringify_storage_target
+
         runtime = self.observability
         span = runtime.start_storage_span(
             "read", destination=stringify_storage_target(source), format_label=file_format
@@ -2704,22 +2732,7 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         Returns:
             Capability profile. Base implementations report requested domains as unsupported.
         """
-        requested_domains: tuple[str, ...] = (
-            "schemas",
-            "objects",
-            "tables",
-            "columns",
-            "constraints",
-            "indexes",
-            "views",
-            "routines",
-            "privileges",
-            "dependencies",
-            "ddl",
-        )
-        if domains is not None:
-            requested_domains = tuple(domains)
-        return MetadataCapabilityProfile.from_domains(self.dialect, type(self).__name__, requested_domains)
+        return self._default_metadata_capabilities(domains)
 
     def get_system_metadata_capabilities(
         self, driver: Any, domains: "Sequence[str] | None" = None
@@ -2733,8 +2746,7 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         Returns:
             System metadata capabilities. Base implementations report requested domains as unsupported.
         """
-        requested_domains = DEFAULT_SYSTEM_METADATA_DOMAINS if domains is None else tuple(domains)
-        return system_metadata_capabilities_from_domains(requested_domains)
+        return self._default_system_metadata_capabilities(domains)
 
     def get_schemas(self, driver: Any) -> "MetadataResult":
         """Get schema metadata or an unsupported-domain result."""
@@ -3001,9 +3013,7 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         self, driver: Any, request: "SystemMetadataRequest | str | None" = None, **kwargs: Any
     ) -> "SystemMetadataResult":
         """Get opt-in system metadata or a gated/unsupported result."""
-        metadata_request = ensure_system_metadata_request(request, **kwargs)
-        capability = unsupported_system_metadata_capability(metadata_request.domain)
-        return system_metadata_gated_result(metadata_request, capability)
+        return self._unsupported_system_metadata(request, **kwargs)
 
     @abstractmethod
     def get_version(self, driver: Any) -> "VersionInfo | None":
@@ -3170,40 +3180,13 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         self, driver: Any, schema: "str | None", items: "list[DDLResult]", warnings: "list[str]"
     ) -> "list[DDLResult]":
         """Replace unsupported native table items with DDL synthesized from schema-wide catalog queries."""
-        replace_names = [
-            item.identity.name
-            for item in items
-            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED
-        ]
+        replace_names = self._unfaithful_native_table_names(items)
         if not replace_names:
             return items
         catalog = self._load_table_catalog(driver, schema, replace_names, warnings)
-        source_dialect = type(self).resolve_ddl_dialect(self, driver)
-        resolved: list[DDLResult] = []
-        replaced_tables: set[tuple[str, str]] = set()
-        for item in items:
-            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED:
-                table_schema = (
-                    None
-                    if schema is None
-                    and item.identity.schema is not None
-                    and item.identity.schema.lower() == "main"
-                    and _sqlglot_dialect(source_dialect) in {"sqlite", "duckdb"}
-                    else item.identity.schema
-                )
-                synthesized = self._synthesize_table_from_catalog(
-                    item.identity.name,
-                    table_schema,
-                    catalog,
-                    source_dialect=source_dialect,
-                    target_dialect=None,
-                    warnings=item.warnings,
-                )
-                resolved.append(self._with_dependencies(synthesized, item.dependencies))
-                replaced_tables.add(((item.identity.schema or "").lower(), item.identity.name.lower()))
-                continue
-            resolved.append(item)
-        return self._replace_synthesized_table_dependents(resolved, replaced_tables)
+        return self._apply_synthesized_native_tables(
+            schema, items, catalog, type(self).resolve_ddl_dialect(self, driver)
+        )
 
     def _collect_synthesized_schema_ddl(
         self,
@@ -3233,16 +3216,13 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         loaded_foreign_keys: list[Any] | None = None
         grouped_columns: dict[str, list[Any]] = {}
         if "types" in domains:
-            types = self.get_types(driver, schema=schema)
-            if types.capability.support == MetadataSupport.SUPPORTED:
-                for row in types.items:
-                    type_ddl = self._build_type_ddl_from_row(
-                        row, default_schema=resolved_default_schema, dialect=source_dialect
-                    )
-                    if type_ddl is not None:
-                        results.append(type_ddl)
-            else:
-                warnings.append(self._uncollected_domain_warning("types", source_dialect))
+            self._append_type_ddl_rows(
+                self.get_types(driver, schema=schema),
+                default_schema=resolved_default_schema,
+                source_dialect=source_dialect,
+                results=results,
+                warnings=warnings,
+            )
         if "sequences" in domains:
             sequences = self.get_sequences(driver, schema=schema)
             if sequences.capability.support == MetadataSupport.SUPPORTED:
@@ -3282,20 +3262,13 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
             )
             results.extend(table_results)
         if "views" in domains:
-            views = self.get_views(driver, schema=schema)
-            if views.capability.support == MetadataSupport.SUPPORTED:
-                for view_row in views.items:
-                    view_ddl = self._build_view_ddl_from_row(
-                        view_row, default_schema=resolved_default_schema, dialect=source_dialect
-                    )
-                    if view_ddl is None:
-                        warnings.append(
-                            f"Omitted a view from schema DDL because its definition is unavailable: {view_row!r}"
-                        )
-                        continue
-                    results.append(view_ddl)
-            else:
-                warnings.append(self._uncollected_domain_warning("views", source_dialect))
+            self._append_view_ddl_rows(
+                self.get_views(driver, schema=schema),
+                default_schema=resolved_default_schema,
+                source_dialect=source_dialect,
+                results=results,
+                warnings=warnings,
+            )
         return (
             self._link_schema_references(results, self._column_reference_text(grouped_columns)),
             loaded_foreign_keys,
@@ -3325,13 +3298,11 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         results: list[DDLResult] = []
         loaded_foreign_keys: list[Any] | None = None
         grouped_columns: dict[str, list[Any]] = {}
-        table_refs: list[tuple[str, str | None]] = []
-        for table_item in self.get_tables(driver, schema=schema):
-            table_name, table_schema = self._extract_table_name_and_schema(
-                table_item, default_schema=resolved_default_schema
-            )
-            if table_name and table_name.lower() not in excluded_names:
-                table_refs.append((table_name, table_schema))
+        table_refs = self._collect_filtered_table_refs(
+            self.get_tables(driver, schema=schema),
+            default_schema=resolved_default_schema,
+            excluded_names=excluded_names,
+        )
         table_names = [name for name, _ in table_refs]
         if direction == "drop":
             columns = self.get_columns(driver, table=None, schema=schema)
@@ -3364,18 +3335,16 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
                 grouped_columns = catalog["columns"]
                 if len(pending) == len(table_names):
                     loaded_foreign_keys = [fk for rows in catalog["foreign_keys"].values() for fk in rows]
-            for name, table_schema in table_refs:
-                table_result = native_tables.get(name)
-                if table_result is None:
-                    table_result = self._synthesize_table_from_catalog(
-                        name,
-                        table_schema,
-                        catalog,
-                        source_dialect=source_dialect,
-                        target_dialect=target_dialect,
-                        warnings=native_warnings.get(name, ()),
-                    )
-                results.append(table_result)
+            results.extend(
+                self._assemble_schema_table_ddl_results(
+                    table_refs,
+                    native_tables=native_tables,
+                    native_warnings=native_warnings,
+                    catalog=catalog,
+                    source_dialect=source_dialect,
+                    target_dialect=target_dialect,
+                )
+            )
         return (results, grouped_columns, loaded_foreign_keys)
 
     def _load_table_catalog(
@@ -3457,18 +3426,8 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
             warnings=warnings,
         )
 
-    def _unsupported_metadata(self, domain: str) -> "MetadataResult":
-        return MetadataResult.unsupported(domain)
 
-    def _unsupported_ddl(
-        self, object_name: str, *, schema: "str | None", object_type: str, warnings: tuple[str, ...] = ()
-    ) -> "DDLResult":
-        return DDLResult.unsupported(
-            ObjectIdentity(object_name, object_type, schema=schema, dialect=self.dialect),
-            warnings=(*warnings, f"{self.dialect} DDL extraction is not implemented"),
-        )
-
-
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _SyncDriverTransaction(Generic[_SyncDriverT]):
     """Context manager that commits on success and rolls back on error.

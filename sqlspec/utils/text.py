@@ -10,18 +10,25 @@ from functools import lru_cache
 from importlib.machinery import EXTENSION_SUFFIXES
 from typing import TYPE_CHECKING, Final
 
+from mypy_extensions import i32, i64, u8
+
 from sqlspec.exceptions import AmbiguousIdentifierError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from librt.strings import BytesWriter as _LibrtBytesWriter
-    from mypy_extensions import i64
+    from librt.strings import StringWriter
+    from librt.vecs import append as _vec_append
+    from librt.vecs import vec
 
 try:
-    from librt.strings import BytesWriter
+    from librt.strings import StringWriter
+    from librt.vecs import append as _vec_append
+    from librt.vecs import vec
+
+    _HAS_LIBRT_TEXT = True
 except ImportError:
-    BytesWriter = None  # type: ignore[assignment,misc]
+    _HAS_LIBRT_TEXT = False
 
 __all__ = (
     "camelize",
@@ -404,8 +411,69 @@ def _slugify_separator_patterns(separator: str) -> "tuple[re.Pattern[str], re.Pa
 
 def _snake_case_ascii_native(string: str) -> str:
     """Convert an ASCII string to snake_case using an unboxed index loop."""
+    if _HAS_LIBRT_TEXT:
+        return _snake_case_ascii_librt(string)
+    return _snake_case_ascii_bytearray(string)
+
+
+def _snake_case_ascii_librt(string: str) -> str:
+    """Encode ASCII text to snake_case using ``librt.vecs.vec[u8]`` and ``librt.strings.StringWriter``."""
     length: i64 = len(string)
-    cleaned: list[int] = []
+    cleaned: vec[u8] = vec[u8]()
+    idx: i64 = 0
+    while idx < length:
+        code: i64 = ord(string[idx])
+        if (
+            (_ORD_A_UPPER <= code <= _ORD_Z_UPPER)
+            or (_ORD_A_LOWER <= code <= _ORD_Z_LOWER)
+            or (_ORD_ZERO <= code <= _ORD_NINE)
+            or code == _ORD_UNDERSCORE
+        ):
+            cleaned = _vec_append(cleaned, u8(code))
+        elif code == _ORD_AT or (code < _ASCII_LOW_MASK_LIMIT and ((_ASCII_SEP_LOW_MASK >> code) & 1) != 0):
+            cleaned = _vec_append(cleaned, u8(_ORD_UNDERSCORE))
+        idx += 1
+
+    cleaned_len: i64 = len(cleaned)
+    if cleaned_len == 0:
+        return ""
+    writer = StringWriter()
+    prev_was_underscore = True
+    idx = 0
+    while idx < cleaned_len:
+        ch: u8 = cleaned[idx]
+        if ch == _ORD_UNDERSCORE:
+            if not prev_was_underscore:
+                writer.append(_ORD_UNDERSCORE)
+                prev_was_underscore = True
+            idx += 1
+            continue
+        if _ORD_A_UPPER <= ch <= _ORD_Z_UPPER:
+            if idx > 0 and not prev_was_underscore:
+                prev_code: u8 = cleaned[idx - 1]
+                if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
+                    writer.append(_ORD_UNDERSCORE)
+                elif (_ORD_A_UPPER <= prev_code <= _ORD_Z_UPPER) and idx + 1 < cleaned_len:
+                    next_code: u8 = cleaned[idx + 1]
+                    if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
+                        writer.append(_ORD_UNDERSCORE)
+            writer.append(i32(ch) + _ASCII_CASE_OFFSET)
+            prev_was_underscore = False
+        else:
+            writer.append(i32(ch))
+            prev_was_underscore = False
+        idx += 1
+
+    result = writer.getvalue()
+    if result.endswith("_"):
+        return result[:-1]
+    return result
+
+
+def _snake_case_ascii_bytearray(string: str) -> str:
+    """Encode ASCII text to snake_case using pure-Python ``bytearray`` buffers."""
+    length: i64 = len(string)
+    cleaned = bytearray()
     idx: i64 = 0
     while idx < length:
         code: i64 = ord(string[idx])
@@ -423,59 +491,18 @@ def _snake_case_ascii_native(string: str) -> str:
     cleaned_len: i64 = len(cleaned)
     if cleaned_len == 0:
         return ""
-    if BytesWriter is not None:
-        return _encode_snake_case_librt(BytesWriter(), cleaned, cleaned_len)
-    return _encode_snake_case_bytearray(cleaned, cleaned_len)
-
-
-def _encode_snake_case_librt(writer: "_LibrtBytesWriter", cleaned: "list[int]", cleaned_len: "i64") -> str:
-    """Encode cleaned ASCII code points into snake_case using ``librt.strings.BytesWriter``."""
-    prev_was_underscore = True
-    idx: i64 = 0
-    while idx < cleaned_len:
-        code: i64 = cleaned[idx]
-        if code == _ORD_UNDERSCORE:
-            if not prev_was_underscore:
-                writer.append(_ORD_UNDERSCORE)
-                prev_was_underscore = True
-            idx += 1
-            continue
-        if _ORD_A_UPPER <= code <= _ORD_Z_UPPER:
-            if idx > 0 and not prev_was_underscore:
-                prev_code: i64 = cleaned[idx - 1]
-                if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
-                    writer.append(_ORD_UNDERSCORE)
-                elif (_ORD_A_UPPER <= prev_code <= _ORD_Z_UPPER) and idx + 1 < cleaned_len:
-                    next_code: i64 = cleaned[idx + 1]
-                    if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
-                        writer.append(_ORD_UNDERSCORE)
-            writer.append(code + _ASCII_CASE_OFFSET)
-            prev_was_underscore = False
-        else:
-            writer.append(code)
-            prev_was_underscore = False
-        idx += 1
-
-    raw = writer.getvalue()
-    if raw.endswith(b"_"):
-        raw = raw[:-1]
-    return raw.decode("ascii")
-
-
-def _encode_snake_case_bytearray(cleaned: "list[int]", cleaned_len: "i64") -> str:
-    """Encode cleaned ASCII code points into snake_case using a pure-Python ``bytearray``."""
     out = bytearray()
     prev_was_underscore = True
-    idx: i64 = 0
+    idx = 0
     while idx < cleaned_len:
-        code: i64 = cleaned[idx]
-        if code == _ORD_UNDERSCORE:
+        ch: i64 = cleaned[idx]
+        if ch == _ORD_UNDERSCORE:
             if not prev_was_underscore:
                 out.append(_ORD_UNDERSCORE)
                 prev_was_underscore = True
             idx += 1
             continue
-        if _ORD_A_UPPER <= code <= _ORD_Z_UPPER:
+        if _ORD_A_UPPER <= ch <= _ORD_Z_UPPER:
             if idx > 0 and not prev_was_underscore:
                 prev_code: i64 = cleaned[idx - 1]
                 if (_ORD_A_LOWER <= prev_code <= _ORD_Z_LOWER) or (_ORD_ZERO <= prev_code <= _ORD_NINE):
@@ -484,10 +511,10 @@ def _encode_snake_case_bytearray(cleaned: "list[int]", cleaned_len: "i64") -> st
                     next_code: i64 = cleaned[idx + 1]
                     if _ORD_A_LOWER <= next_code <= _ORD_Z_LOWER:
                         out.append(_ORD_UNDERSCORE)
-            out.append(code + _ASCII_CASE_OFFSET)
+            out.append(ch + _ASCII_CASE_OFFSET)
             prev_was_underscore = False
         else:
-            out.append(code)
+            out.append(ch)
             prev_was_underscore = False
         idx += 1
 

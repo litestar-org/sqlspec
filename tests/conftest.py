@@ -1,17 +1,28 @@
 """Root pytest configuration and shared test hooks."""
 
+import asyncio
+import functools
 import importlib.machinery
+import inspect
 import logging
 import os
 import warnings
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
 
 import pytest
 from sqlglot.expressions import core as _sqlglot_expression_core
 
-from sqlspec.core.cache import clear_all_caches
+from sqlspec.core._pipeline import _PIPELINE_REGISTRY
+from sqlspec.core.cache import _holders_lock, _statement_cache_holders, clear_all_caches, get_cache_instances
+from sqlspec.core.parameters import _processor as _processor_module
+from sqlspec.core.parameters._transformers import _NULL_PRUNING_TRANSFORMS
+from sqlspec.utils.concurrency import create_runner
 from tests.fixtures.modules import module_is_available as _module_is_available
+
+if TYPE_CHECKING:
+    from _pytest.nodes import Node
 
 warnings.filterwarnings(
     "ignore", message="You are using a Python version.*which Google will stop supporting", category=FutureWarning
@@ -27,8 +38,9 @@ for _logger_name, _level in {
 }.items():
     logging.getLogger(_logger_name).setLevel(_level)
 
-pytestmark = pytest.mark.anyio
 here = Path(__file__).parent
+_ASYNC_RUNNER_KEY: Final[pytest.StashKey[asyncio.Runner]] = pytest.StashKey()
+_ASYNC_RUNNER_PLUGIN_NAME: Final[str] = "sqlspec_async_runner"
 
 COMPILED_EXTENSION_SUFFIXES: tuple[str, ...] = tuple(
     dict.fromkeys((*importlib.machinery.EXTENSION_SUFFIXES, ".so", ".pyd"))
@@ -154,7 +166,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--run-compiled-adbc",
         action="store_true",
         default=False,
-        help="Enable targeted ADBC validation against an installed compiled wheel; explicit interpreted-only skips remain active.",
+        help="Deprecated no-op flag retained for CLI compatibility; ADBC tests now run against compiled wheels by default.",
     )
 
 
@@ -196,37 +208,222 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 if matches_path or item.get_closest_marker(marker_name) is not None:
                     item.add_marker(skip_marker)
 
-    if not is_compiled() or config.getoption("--run-compiled-adbc", default=False):
-        return
 
-    skip_adbc = pytest.mark.skip(reason="Skip ADBC tests when running against mypyc-compiled modules.")
-    for item in items:
-        if item.get_closest_marker("adbc") is not None:
-            item.add_marker(skip_adbc)
+def _find_active_runner(node: "Node") -> asyncio.Runner | None:
+    """Return the active asyncio.Runner stashed on ``node`` or any enclosing collector."""
+    current: Node | None = node
+    while current is not None:
+        runner = current.stash.get(_ASYNC_RUNNER_KEY, None)
+        if runner is not None:
+            return runner
+        current = current.parent
+    return None
 
 
-@pytest.fixture(scope="session")
-def anyio_backend() -> str:
-    """Session-scoped asyncio-only anyio backend.
+def _acquire_scope_runner(request: pytest.FixtureRequest) -> asyncio.Runner:
+    """Reuse an enclosing scope's runner or create and bind one to the owning scope node.
 
-    Trio is not tested. Session scope is required so session-scoped
-    async fixtures (pool configs, etc.) share a single event loop.
+    Non-function async fixtures (session, package, module, class) share a single session-bound
+    runner so narrower collector fixtures created before a session fixture never split event loops.
     """
-    return "asyncio"
+    node: Node = request.session if request.scope != "function" else request.node
+    existing = _find_active_runner(node)
+    if existing is not None:
+        return existing
+
+    runner = create_runner()
+    runner.__enter__()
+    node.stash[_ASYNC_RUNNER_KEY] = runner
+
+    def _close_runner() -> None:
+        try:
+            if _ASYNC_RUNNER_KEY in node.stash:
+                del node.stash[_ASYNC_RUNNER_KEY]
+        finally:
+            runner.close()
+
+    node.addfinalizer(_close_runner)
+    return runner
 
 
-@pytest.fixture(autouse=True)
-def disable_sync_to_thread_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Suppress Litestar implicit sync-to-thread warnings during tests."""
-    monkeypatch.setenv("LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD", "0")
+async def _finish_async_fixture(agen: AsyncGenerator[Any, Any], fixturename: str) -> None:
+    """Advance an async-generator fixture to completion and close it cleanly."""
+    try:
+        try:
+            await agen.__anext__()
+        except StopAsyncIteration:
+            return
+        msg = f"fixture {fixturename!r} has more than one 'yield'"
+        raise RuntimeError(msg)
+    finally:
+        await agen.aclose()
+
+
+class _AsyncRunnerPlugin:
+    """Global pytest plugin executing async fixtures and tests on scoped asyncio.Runner instances."""
+
+    __slots__ = ()
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_fixture_setup(
+        self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest
+    ) -> Generator[None, Any, Any]:
+        """Run async coroutine and async-generator fixtures on their owning scope's asyncio.Runner."""
+        original_func = fixturedef.func
+        is_async_gen = inspect.isasyncgenfunction(original_func)
+        is_coro = inspect.iscoroutinefunction(original_func)
+        if not is_async_gen and not is_coro:
+            return (yield)
+
+        target_func: Any = original_func
+        instance = request.instance
+        raw_func = getattr(original_func, "__func__", None)
+        if instance is not None and raw_func is not None:
+            bound_self = getattr(original_func, "__self__", None)
+            if bound_self is None or isinstance(instance, bound_self.__class__):
+                target_func = raw_func.__get__(instance)
+
+        fixturename = fixturedef.argname
+        if is_async_gen:
+
+            @functools.wraps(original_func)
+            def _async_gen_wrapper(*args: Any, **kwargs: Any) -> Any:
+                runner = _acquire_scope_runner(request)
+                agen: AsyncGenerator[Any, Any] = target_func(*args, **kwargs)
+
+                async def _setup() -> Any:
+                    try:
+                        return await agen.__anext__()
+                    except StopAsyncIteration:
+                        msg = f"{fixturename} did not yield a value"
+                        raise ValueError(msg) from None
+
+                try:
+                    value = runner.run(_setup())
+                except BaseException:
+                    runner.run(agen.aclose())
+                    raise
+
+                request.addfinalizer(lambda: runner.run(_finish_async_fixture(agen, fixturename)))
+                return value
+
+            setattr(fixturedef, "func", _async_gen_wrapper)
+        else:
+
+            @functools.wraps(original_func)
+            def _coro_wrapper(*args: Any, **kwargs: Any) -> Any:
+                runner = _acquire_scope_runner(request)
+                return runner.run(target_func(*args, **kwargs))
+
+            setattr(fixturedef, "func", _coro_wrapper)
+
+        try:
+            return (yield)
+        finally:
+            setattr(fixturedef, "func", original_func)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_pyfunc_call(self, pyfuncitem: pytest.Function) -> bool | None:
+        """Run async test functions on the active scope's asyncio.Runner or a fresh runner."""
+        testfunction = pyfuncitem.obj
+        if not inspect.iscoroutinefunction(testfunction):
+            return None
+        funcargs = pyfuncitem.funcargs
+        testargs = {arg: funcargs[arg] for arg in pyfuncitem._fixtureinfo.argnames}
+        runner = _find_active_runner(pyfuncitem)
+        if runner is not None:
+            runner.run(testfunction(**testargs))
+        else:
+            with create_runner() as fresh_runner:
+                fresh_runner.run(testfunction(**testargs))
+        return True
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Register the global asyncio.Runner plugin so session-scoped async fixtures are intercepted."""
+    if not config.pluginmanager.has_plugin(_ASYNC_RUNNER_PLUGIN_NAME):
+        config.pluginmanager.register(_AsyncRunnerPlugin(), name=_ASYNC_RUNNER_PLUGIN_NAME)
+
+
+_GLOBAL_PARAMETER_CACHES: tuple[dict[object, object], ...] = tuple(
+    cache
+    for attr in (
+        "_REBIND_PROCESSORS",
+        "_TYPE_COERCION_DISPATCHERS",
+        "_TYPE_COERCION_DISPATCHERS_BY_ID",
+        "_TYPE_COERCION_PASSTHROUGH",
+        "_TYPE_COERCION_FALLBACKS_CACHE",
+    )
+    if isinstance(cache := getattr(_processor_module, attr, None), dict)
+)
+
+
+def _has_populated_sql_caches() -> bool:
+    """Return True when any global or L1 SQL cache has entries or recorded metrics."""
+    default_cache, namespaced_cache = get_cache_instances()
+    if default_cache is not None:
+        default_stats = default_cache.get_stats()
+        if (
+            len(default_cache)
+            or default_stats.total_operations
+            or default_stats.evictions
+            or default_stats.memory_usage
+        ):
+            return True
+    if namespaced_cache is not None:
+        for sub_cache in namespaced_cache._caches.values():
+            sub_stats = sub_cache.get_stats()
+            if len(sub_cache) or sub_stats.total_operations or sub_stats.evictions or sub_stats.memory_usage:
+                return True
+    if _PIPELINE_REGISTRY._pipelines or _NULL_PRUNING_TRANSFORMS or any(_GLOBAL_PARAMETER_CACHES):
+        return True
+    if _statement_cache_holders:
+        with _holders_lock:
+            holders = list(_statement_cache_holders)
+        for holder in holders:
+            query_cache = holder.query_cache
+            execute_many_cache = holder._execute_many_cache
+            if (
+                query_cache._cache
+                or query_cache._last_item is not None
+                or query_cache._hits
+                or query_cache._misses
+                or query_cache._evictions
+                or execute_many_cache._cache
+                or execute_many_cache._last_item is not None
+                or execute_many_cache._hits
+                or execute_many_cache._misses
+                or execute_many_cache._evictions
+                or holder._statement_cache
+                or holder._row_count_hints
+                or holder._bulk_insert_sql
+            ):
+                return True
+    return False
+
+
+@pytest.fixture(scope="session", autouse=True)
+def disable_sync_to_thread_warning() -> Generator[None, None, None]:
+    """Suppress Litestar implicit sync-to-thread warnings for the test session."""
+    previous = os.environ.get("LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD")
+    os.environ["LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD"] = "0"
+    if _has_populated_sql_caches():
+        clear_all_caches()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD", None)
+        else:
+            os.environ["LITESTAR_WARN_IMPLICIT_SYNC_TO_THREAD"] = previous
 
 
 @pytest.fixture(autouse=True)
 def clear_sql_caches() -> Generator[None, None, None]:
-    """Clear SQL caches before each test to ensure isolation."""
-    clear_all_caches()
+    """Clear SQL caches once at post-test teardown when any cache was touched."""
     yield
-    clear_all_caches()
+    if _has_populated_sql_caches():
+        clear_all_caches()
 
 
 def _env_flag_enabled(name: str) -> bool:

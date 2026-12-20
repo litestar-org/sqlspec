@@ -4,23 +4,41 @@ Provides a fluent interface for building SQL INSERT queries with
 parameter binding and validation.
 """
 
-from typing import TYPE_CHECKING, Any, Final, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, cast
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
 
 from sqlspec.builder._base import QueryBuilder
-from sqlspec.builder._dml import InsertFromSelectMixin, InsertIntoClauseMixin, InsertValuesMixin, ReturningClauseMixin
+from sqlspec.builder._dml import (
+    _RETURNING_WORD_RE,
+    InsertFromSelectMixin,
+    InsertIntoClauseMixin,
+    InsertValuesMixin,
+    ReturningClauseMixin,
+    _is_bare_table_identifier,
+    _is_scalar_update_value,
+)
 from sqlspec.builder._explain import ExplainMixin
-from sqlspec.builder._parsing_utils import resolve_value_expression
+from sqlspec.builder._parsing_utils import (
+    _SIMPLE_IDENTIFIER_RE,
+    _parse_table_reference,
+    _simple_column_expression,
+    resolve_value_expression,
+)
 from sqlspec.core.query_modifiers import parse_column_for_condition
 from sqlspec.exceptions import SQLBuilderError, SQLSpecError, with_cause
 from sqlspec.utils.serializers._schema import schema_dump, serialize_collection
+from sqlspec.utils.type_guards import is_dict
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from sqlglot.dialects.dialect import DialectType
+
+    from sqlspec.builder._column import Column
+    from sqlspec.builder._expression_wrappers import ExpressionWrapper
+    from sqlspec.builder._select import Case
 
 
 __all__ = ("ConflictBuilder", "Insert")
@@ -40,6 +58,8 @@ class Insert(
     """
 
     __slots__ = ("_columns",)
+
+    _SUPPORTS_LAZY_SHAPE: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -79,6 +99,79 @@ class Insert(
 
         if table:
             self.into(table)
+
+    def into(self, table: str) -> Self:
+        """Set target table, recording lazily for bare table identifiers."""
+        if (
+            self._shape_valid
+            and self._raw_expr is None
+            and self._shape_ops
+            and self._shape_ops[0] == ("insert",)
+            and _is_bare_table_identifier(table)
+        ):
+            self._shape_ops.append(("insert_into", table))
+            return self
+        InsertIntoClauseMixin.into(self, table)
+        return self
+
+    def columns(self, *columns: str | exp.Expr) -> Self:
+        """Set target column list, recording lazily for plain string column names."""
+        if (
+            columns
+            and self._shape_valid
+            and self._raw_expr is None
+            and self._shape_ops
+            and self._shape_ops[0] == ("insert",)
+            and self._has_lazy_table()
+            and all(type(col) is str for col in columns)
+        ):
+            col_names = cast("tuple[str, ...]", columns)
+            self._shape_ops.append(("insert_columns", col_names))
+            self._columns[:] = col_names
+            return self
+        InsertValuesMixin.columns(self, *columns)
+        return self
+
+    def values(self, *values: Any, **kwargs: Any) -> Self:
+        """Bind a row of values, recording lazily when all values are bound parameters."""
+        if (
+            self._shape_valid
+            and self._raw_expr is None
+            and self._shape_ops
+            and self._shape_ops[0] == ("insert",)
+            and self._has_lazy_table()
+        ):
+            if len(values) == 1 and is_dict(values[0]) and not kwargs:
+                mapping_values = cast("Mapping[str, Any]", values[0])
+                if mapping_values and all(type(key) is str for key in mapping_values):
+                    return self._record_lazy_mapping_values(mapping_values)
+            elif kwargs and not values:
+                return self._record_lazy_mapping_values(kwargs)
+            elif values and not kwargs:
+                return self._record_lazy_positional_values(values)
+        InsertValuesMixin.values(self, *values, **kwargs)
+        return self
+
+    def returning(self, *columns: "str | exp.Expr | Column | ExpressionWrapper | Case") -> Self:
+        """Add RETURNING clause, recording lazily for simple identifier or star projections."""
+        if (
+            columns
+            and self._shape_valid
+            and self._raw_expr is None
+            and self._shape_ops
+            and self._shape_ops[0] == ("insert",)
+        ):
+            normalized: list[str] = []
+            for col in columns:
+                simple_col = _normalize_lazy_returning_column(col)
+                if simple_col is None:
+                    ReturningClauseMixin.returning(self, *columns)
+                    return self
+                normalized.append(simple_col)
+            self._shape_ops.append(("insert_returning", tuple(normalized)))
+            return self
+        ReturningClauseMixin.returning(self, *columns)
+        return self
 
     def get_insert_expression(self) -> exp.Insert:
         """Get the insert expression (public API)."""
@@ -172,6 +265,115 @@ class Insert(
 
         return self
 
+    def _initialize_expression(self) -> None:
+        """Initialize lazy shape state for INSERT without allocating an AST."""
+        self._raw_expr = None
+        self._shape_ops = [("insert",)]
+        self._shape_valid = True
+
+    def _materialize_expression(self) -> exp.Insert:
+        """Materialize a SQLGlot Insert AST from recorded shape operations."""
+        expr = exp.Insert()
+        ops = self._shape_ops
+        if not ops:
+            return expr
+        for op in ops:
+            if len(op) == 1:
+                continue
+            op_name = op[0]
+            if op_name == "insert_into":
+                expr.set("this", _parse_table_reference(op[1], dialect=self.dialect))
+            elif op_name == "insert_columns":
+                current_this = expr.args.get("this")
+                if current_this is not None:
+                    identifiers = [exp.to_identifier(col) for col in op[1]]
+                    table_expression = current_this.this if isinstance(current_this, exp.Schema) else current_this
+                    expr.set("this", exp.Schema(this=table_expression.copy(), expressions=identifiers))
+            elif op_name == "insert_values":
+                row_expressions: list[exp.Expr] = [exp.Placeholder(this=param_name) for param_name in op[1]]
+                tuple_expression = exp.Tuple(expressions=row_expressions)
+                values_node = expr.args.get("expression")
+                if isinstance(values_node, exp.Values):
+                    values_node.append("expressions", tuple_expression)
+                else:
+                    expr.set("expression", exp.Values(expressions=[tuple_expression]))
+            elif op_name == "insert_returning":
+                returning_exprs: list[exp.Expr] = [
+                    exp.Star()
+                    if col == "*"
+                    else (
+                        _simple_column_expression(col)
+                        if _SIMPLE_IDENTIFIER_RE.fullmatch(col)
+                        else exp.column(*col.split(".")[::-1], copy=False)
+                    )
+                    for col in op[1]
+                ]
+                expr.set("returning", exp.Returning(expressions=returning_exprs))
+        return expr
+
+    def _has_lazy_table(self) -> bool:
+        """Return whether a lazy ``insert_into`` op has already been recorded."""
+        ops = self._shape_ops
+        if not ops or len(ops) <= 1:
+            return False
+        if ops[1][0] == "insert_into":
+            return True
+        return any(op[0] == "insert_into" for op in ops)
+
+    def _has_target_table(self) -> bool:
+        """Return whether a target table is configured without prematurely materializing lazy state."""
+        if self._shape_valid and self._raw_expr is None and self._shape_ops is not None:
+            return self._has_lazy_table()
+        insert_expr = self._insert_expression()
+        return insert_expr.args.get("this") is not None
+
+    def _record_lazy_mapping_values(self, mapping: "Mapping[str, Any]") -> Self:
+        """Record mapping values lazily when every value is a plain bound parameter."""
+        if not all(_is_scalar_update_value(val) for val in mapping.values()):
+            InsertValuesMixin.values(self, mapping)
+            return self
+
+        column_defs = self._columns
+        if not column_defs:
+            self.columns(*mapping.keys())
+            ordered_items = list(mapping.items())
+        else:
+            ordered_items = self._align_mapping_to_columns(mapping, column_defs)
+
+        param_names: list[str] = []
+        for col, val in ordered_items:
+            column_name = col.split(".")[-1]
+            param_names.append(self._bind_unique_parameter(val, column_name))
+
+        assert self._shape_ops is not None
+        self._shape_ops.append(("insert_values", tuple(param_names)))
+        return self
+
+    def _record_lazy_positional_values(self, values: tuple[Any, ...]) -> Self:
+        """Record positional values lazily when every value is a plain bound parameter."""
+        if not all(_is_scalar_update_value(val) for val in values):
+            InsertValuesMixin.values(self, *values)
+            return self
+
+        column_defs = self._columns
+        if column_defs and len(values) != len(column_defs):
+            msg = (
+                f"Number of values ({len(values)}) does not match the number of specified columns ({len(column_defs)})."
+            )
+            raise SQLBuilderError(msg)
+
+        param_names: list[str] = []
+        for index, raw_value in enumerate(values):
+            if column_defs and index < len(column_defs):
+                column_name = column_defs[index].rsplit(".", maxsplit=1)[-1]
+            else:
+                column_name = f"value_{index + 1}"
+            param_names.append(self._bind_unique_parameter(raw_value, column_name))
+
+        assert self._shape_ops is not None
+        self._shape_ops.append(("insert_values", tuple(param_names)))
+        return self
+
     def _create_base_expression(self) -> exp.Insert:
         """Create a base INSERT expression.
 
@@ -199,8 +401,7 @@ class Insert(
 
     def _bind_mapping_values(self, data: "Mapping[str, Any]") -> "Self":
         """Bind a single mapping row."""
-        insert_expr = self._insert_expression()
-        if insert_expr.args.get("this") is None:
+        if not self._has_target_table():
             raise SQLBuilderError(ERR_MSG_TABLE_NOT_SET)
 
         data_keys = list(data.keys())
@@ -330,3 +531,13 @@ def _build_conflict_set_expressions(builder: "Insert", kwargs: dict[str, Any]) -
 
         set_expressions.append(exp.EQ(this=target, expression=value_expr))
     return set_expressions
+
+
+def _normalize_lazy_returning_column(column: Any) -> str | None:
+    """Return normalized column text when ``.returning()`` can stay on the lazy shape path."""
+    if type(column) is not str:
+        return None
+    stripped = column.strip()
+    if stripped == "*" or _SIMPLE_IDENTIFIER_RE.fullmatch(stripped) or _RETURNING_WORD_RE.fullmatch(stripped):
+        return stripped
+    return None

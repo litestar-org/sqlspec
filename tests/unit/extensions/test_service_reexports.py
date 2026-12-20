@@ -270,7 +270,6 @@ def test_adk_memory_store_validates_table_name_and_commits_drop() -> None:
     driver.commit.assert_called_once()
 
 
-@pytest.mark.anyio
 async def test_adk_async_memory_store_drop_tables_commits_and_bridges_sync_session() -> None:
     class _DummyAsyncMemoryStore(BaseAsyncADKMemoryStore[Any]):
         async def create_tables(self) -> None:
@@ -333,7 +332,6 @@ def test_adk_memory_service_accepts_embeddings_parameter() -> None:
         assert "embeddings" in inspect.signature(cls.add_memory).parameters
 
 
-@pytest.mark.anyio
 async def test_adk_session_service_list_sessions_merges_scoped_state() -> None:
     store = AsyncMock()
     now = datetime.now(UTC)
@@ -424,7 +422,6 @@ def test_sync_event_channel_survives_transient_dequeue_error() -> None:
     assert calls >= 2
 
 
-@pytest.mark.anyio
 async def test_async_event_channel_nacks_on_handler_failure() -> None:
     config = MagicMock()
     config.is_async = True

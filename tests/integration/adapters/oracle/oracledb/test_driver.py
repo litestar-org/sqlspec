@@ -191,6 +191,8 @@ async def test_tenant_identifier_reuse_clear_hooks_and_tracing(mode: str, oracle
             "password": oracle_26ai_service.password,
             "min": 1,
             "max": 1,
+            "retry_count": 8,
+            "retry_delay": 1,
         },
         driver_features={
             "tenant_strategy": strategy_cls(hook),
@@ -267,6 +269,8 @@ async def test_tenant_bypass_applies_session_context_hook(mode: str, oracle_26ai
             "password": oracle_26ai_service.password,
             "min": 1,
             "max": 1,
+            "retry_count": 8,
+            "retry_delay": 1,
         },
         driver_features={"tenant_strategy": "identifier", "session_context_hook": hook},
     )
@@ -319,6 +323,8 @@ async def test_tenant_failed_reset_replaces_physical_session(mode: str, oracle_2
             "password": oracle_26ai_service.password,
             "min": 1,
             "max": 1,
+            "retry_count": 8,
+            "retry_delay": 1,
         },
         driver_features={"tenant_strategy": strategy_cls()},
     )
@@ -398,7 +404,7 @@ async def test_tenant_vpd_policy_enforces_row_isolation(mode: str, oracle_tenant
     strategy_cls = OracleSyncVPDStrategy if mode == "sync" else OracleAsyncVPDStrategy
     owner = params["user"]
     config = config_cls(
-        connection_config={**params, "min": 1, "max": 1},
+        connection_config={**params, "min": 1, "max": 1, "retry_count": 8, "retry_delay": 1},
         driver_features={
             "tenant_strategy": strategy_cls(
                 set_procedure=f"{owner}.tenant_ctx_pkg.set_tenant",

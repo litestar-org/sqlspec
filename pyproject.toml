@@ -143,14 +143,12 @@ lint = [
 test = [
   "aiohttp",
   "requests",
-  "anyio",
-  "sniffio",
   "coverage>=7.6.1",
   "covdefaults",
   "pytest>=8.0.0,<9.2",
 
   "pytest-cov>=5.0.0",
-  "pytest-databases>=0.20.0",
+  "pytest-databases>=0.22.0",
   "pytest-mock>=3.14.0",
   "pytest-sugar>=1.0.0",
   "pytest-xdist>=3.6.1",
@@ -251,6 +249,7 @@ exclude = [
   "sqlspec/dialects/spanner/_spangres.py",  # interpreted: Dialect subclass needs sqlglot's metaclass
   "sqlspec/driver/_wire_arrow.py",          # PyArrow/NumPy PG COPY framing boundary stays interpreted
   "sqlspec/storage/_arrow_payload.py",      # PyArrow conversion boundary stays interpreted
+  "sqlspec/storage/_arrow_stream.py",       # Direct PyArrow batch streaming boundary stays interpreted
   "sqlspec/extensions/events/_store.py",    # Adapter-local event stores subclass this base
   "sqlspec/extensions/adk/converters.py",   # Optional ADK Pydantic model reconstruction stays interpreted
   "sqlspec/adapters/**/data_dictionary.py", # Cross-module inheritance causes mypyc segfaults
@@ -284,7 +283,6 @@ include = [
   "sqlspec/storage/_paths.py",                     # Pure storage path handling
   "sqlspec/storage/_staging_sql.py",               # Pure staged/checkpoint SQL and worker budget helpers
   "sqlspec/storage/_ingest.py",                    # Compiled staged and multi-shard storage ingestion orchestration
-  "sqlspec/storage/_arrow_stream.py",              # Pure Parquet streaming validation and row-group iteration
   "sqlspec/storage/pipeline.py",                   # Storage bridge orchestration with Arrow boundary split out
   "sqlspec/storage/backends/base.py",              # Storage backend runtime base classes
   "sqlspec/storage/backends/fsspec.py",            # fsspec backend import surface
@@ -343,7 +341,8 @@ include = [
   "sqlspec/adapters/oracledb/_storage.py",         # Pure extension-table storage capability and DDL gates
   "sqlspec/utils/text.py",                         # Text utilities
   "sqlspec/utils/adapters.py",                     # Adapter and extension store resolution helpers
-  "sqlspec/utils/sync_tools.py",                   # Synchronous utility functions
+  "sqlspec/utils/concurrency/**/*.py",             # Event loop discovery, portal, thread pool, and shielded task helpers
+  "sqlspec/utils/sync_tools.py",                   # Compiled compatibility shim for concurrency._pool
   "sqlspec/utils/env.py",                          # Environment variable parsing utilities
   "sqlspec/utils/module_loader.py",                # Optional dependency loader helpers
   "sqlspec/utils/type_guards.py",                  # Type guard utilities
@@ -442,6 +441,7 @@ omit = ["*/tests/*"]
 parallel = true
 plugins = ["covdefaults"]
 relative_files = true
+sigterm = true
 source = ["sqlspec"]
 
 [tool.coverage.report]
@@ -467,8 +467,7 @@ exclude_lines = [
 ]
 
 [tool.pytest.ini_options]
-addopts = ["-q", "-ra", "--capture=sys"]
-anyio_mode = "auto"
+addopts = ["-q", "-ra", "--capture=sys", "-p", "no:anyio"]
 faulthandler_timeout = 240
 filterwarnings = [
   "error::pytest.PytestUnhandledThreadExceptionWarning",
@@ -628,6 +627,18 @@ module = "sqlspec.extensions.litestar.providers"
 [[tool.mypy.overrides]]
 disable_error_code = "ignore-without-code,method-assign,attr-defined,unused-ignore,assignment,no-untyped-def,return-value"
 module = "tests.*"
+
+[[tool.mypy.overrides]]
+disable_error_code = "ignore-without-code,method-assign,attr-defined,assignment"
+disallow_untyped_defs = true
+enable_error_code = "no-untyped-def,return-value,unused-ignore"
+module = [
+  "tests.unit.adapters._contracts",
+  "tests.unit.adapters._contracts.*",
+  "tests.integration.adapters._shared",
+  "tests.integration.adapters._shared.*",
+]
+warn_unused_ignores = true
 
 
 [tool.pyright]
@@ -793,3 +804,4 @@ ban-relative-imports = "all"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "__future__.annotations" = { msg = "Use Python 3.11+ PEP 604 annotations instead of from __future__ import annotations" }
+"anyio" = { msg = "Use standard-library asyncio and sqlspec.utils.concurrency instead of anyio" }

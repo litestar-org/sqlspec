@@ -5,20 +5,22 @@ import pytest
 
 from sqlspec import config as config_module
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig, AiosqliteConnectionContext
-from sqlspec.adapters.aiosqlite.driver import AiosqliteSessionContext
+from sqlspec.adapters.aiosqlite.driver import AiosqliteDriver, AiosqliteSessionContext
 from sqlspec.adapters.asyncmy.config import AsyncmyConfig
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
 from sqlspec.adapters.cockroach_asyncpg import CockroachAsyncpgConfig
 from sqlspec.adapters.cockroach_psycopg import CockroachPsycopgAsyncConfig, CockroachPsycopgSyncConfig
 from sqlspec.adapters.duckdb.config import DuckDBConfig
 from sqlspec.adapters.mysqlconnector.config import MysqlConnectorSyncConfig
+from sqlspec.adapters.oracledb import _typing as oracledb_typing
 from sqlspec.adapters.oracledb.config import OracleAsyncConfig, OracleSyncConfig
-from sqlspec.adapters.psqlpy.config import PsqlpyConfig
+from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
+from sqlspec.adapters.psqlpy import PsqlpyConfig
 from sqlspec.adapters.psycopg.config import PsycopgAsyncConfig, PsycopgSyncConfig
 from sqlspec.adapters.pymysql.config import PyMysqlConfig
 from sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
 from sqlspec.adapters.sqlite.config import SqliteConfig, SqliteConnectionContext
-from sqlspec.adapters.sqlite.driver import SqliteSessionContext
+from sqlspec.adapters.sqlite.driver import SqliteDriver, SqliteSessionContext
 from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.core import StatementConfig
 from sqlspec.driver import (
@@ -27,9 +29,9 @@ from sqlspec.driver import (
     SyncDataDictionaryBase,
     SyncDriverAdapterBase,
 )
+from sqlspec.driver._session import AsyncDriverSessionContext, SyncDriverSessionContext
 from sqlspec.loader import SQLFileLoader
 from sqlspec.observability import ObservabilityConfig
-from tests.conftest import requires_interpreted
 
 if TYPE_CHECKING:
     _SyncPoolConfigBase = SyncDatabaseConfig[Any, object, "_DummySyncDriver"]
@@ -233,7 +235,6 @@ class _AsyncTemplateConfig(_AsyncPoolConfigBase):
         return None
 
 
-@requires_interpreted
 def test_sync_database_config_template_provides_connection_and_session() -> None:
     config = _SyncTemplateConfig(
         statement_config=StatementConfig(dialect="postgres"), driver_features={"enable_events": True}
@@ -250,7 +251,6 @@ def test_sync_database_config_template_provides_connection_and_session() -> None
     assert session_context.prepare_driver.__self__ is config
 
 
-@requires_interpreted
 def test_sync_database_config_template_uses_default_statement_config_when_unset() -> None:
     config = _SyncTemplateConfig(statement_config=None)
     cast(Any, config).statement_config = None
@@ -260,8 +260,6 @@ def test_sync_database_config_template_uses_default_statement_config_when_unset(
     assert session_context.statement_config.dialect == "sqlite"
 
 
-@pytest.mark.anyio
-@requires_interpreted
 async def test_async_database_config_template_provides_connection_and_session() -> None:
     config = _AsyncTemplateConfig(
         statement_config=StatementConfig(dialect="postgres"), driver_features={"enable_events": True}
@@ -278,8 +276,6 @@ async def test_async_database_config_template_provides_connection_and_session() 
     assert session_context.prepare_driver.__self__ is config
 
 
-@pytest.mark.anyio
-@requires_interpreted
 async def test_async_database_config_template_uses_explicit_statement_override() -> None:
     config = _AsyncTemplateConfig(statement_config=None)
     explicit_config = StatementConfig(dialect="mysql")
@@ -301,7 +297,6 @@ def test_sqlite_config_inherited_base_methods_build_expected_contexts() -> None:
     assert session_context._statement_config is config.statement_config  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_config_inherited_base_methods_build_expected_contexts() -> None:
     config = AiosqliteConfig()
     config.statement_config = config.statement_config.replace(dialect="sqlite")
@@ -431,3 +426,265 @@ def test_config_defers_sql_file_loader_import_until_migration_loader_is_requeste
     config = SqliteConfig()
     loader = config.get_migration_loader()
     assert isinstance(loader, SQLFileLoader)
+
+
+def test_sqlite_provide_session_passes_driver_class_and_skips_resolve_driver_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled sync session checkout passes driver_class and avoids per-entry _resolve_driver_class lookups."""
+    resolve_calls = 0
+
+    def fail_resolve(self: Any) -> type[Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        msg = "_resolve_driver_class should not be called when driver_class is passed"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(SqliteSessionContext, "_resolve_driver_class", fail_resolve)
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        for _ in range(3):
+            ctx = config.provide_session()
+            assert isinstance(ctx, SqliteSessionContext)
+            assert ctx._driver_class is SqliteDriver
+            with ctx as session:
+                assert session.select_value("SELECT 1") == 1
+        assert resolve_calls == 0
+    finally:
+        config.close_pool()
+
+
+async def test_aiosqlite_provide_session_passes_driver_class_and_skips_resolve_driver_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled async session checkout passes driver_class and avoids per-entry _resolve_driver_class lookups."""
+    resolve_calls = 0
+
+    def fail_resolve(self: Any) -> type[Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        msg = "_resolve_driver_class should not be called when driver_class is passed"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(AiosqliteSessionContext, "_resolve_driver_class", fail_resolve)
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        for _ in range(3):
+            ctx = config.provide_session()
+            assert isinstance(ctx, AiosqliteSessionContext)
+            assert ctx._driver_class is AiosqliteDriver
+            async with ctx as session:
+                assert await session.select_value("SELECT 1") == 1
+        assert resolve_calls == 0
+    finally:
+        await config.close_pool()
+
+
+def test_duckdb_provide_session_handles_five_arg_session_context_without_driver_class() -> None:
+    """Configs with session contexts that omit driver_class build and execute cleanly."""
+    config = DuckDBConfig(connection_config={"database": ":memory:"})
+    try:
+        with config.provide_session() as session:
+            assert session.select_value("SELECT 1") == 1
+    finally:
+        config.close_pool()
+
+
+def test_driver_session_context_skips_resolver_when_driver_class_passed() -> None:
+    """Passing driver_class explicitly bypasses _resolve_driver_class while omitting it resolves dynamically."""
+    resolve_calls = 0
+
+    class _CountingSyncSessionContext(SyncDriverSessionContext):
+        __slots__ = ()
+
+        def _resolve_driver_class(self) -> type[Any]:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return _DummySyncDriver
+
+    config = StatementConfig(dialect="sqlite")
+    for _ in range(3):
+        ctx = _CountingSyncSessionContext(
+            acquire_connection=object,
+            release_connection=lambda _conn, **_kw: None,
+            statement_config=config,
+            driver_features={},
+            prepare_driver=lambda drv: drv,
+            driver_class=_DummySyncDriver,
+        )
+        with ctx as driver:
+            assert isinstance(driver, _DummySyncDriver)
+    assert resolve_calls == 0
+
+    fallback_ctx = _CountingSyncSessionContext(
+        acquire_connection=object,
+        release_connection=lambda _conn, **_kw: None,
+        statement_config=config,
+        driver_features={},
+        prepare_driver=lambda drv: drv,
+    )
+    with fallback_ctx as driver:
+        assert isinstance(driver, _DummySyncDriver)
+    assert resolve_calls == 1
+
+
+async def test_async_driver_session_context_skips_resolver_when_driver_class_passed() -> None:
+    """Passing driver_class explicitly bypasses async _resolve_driver_class while omitting it resolves dynamically."""
+    resolve_calls = 0
+
+    class _CountingAsyncSessionContext(AsyncDriverSessionContext):
+        __slots__ = ()
+
+        def _resolve_driver_class(self) -> type[Any]:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return _DummyAsyncDriver
+
+    async def _acquire() -> object:
+        return object()
+
+    async def _release(_conn: object, **_kw: Any) -> None:
+        return None
+
+    config = StatementConfig(dialect="sqlite")
+    for _ in range(3):
+        ctx = _CountingAsyncSessionContext(
+            acquire_connection=_acquire,
+            release_connection=_release,
+            statement_config=config,
+            driver_features={},
+            prepare_driver=lambda drv: drv,
+            driver_class=_DummyAsyncDriver,
+        )
+        async with ctx as driver:
+            assert isinstance(driver, _DummyAsyncDriver)
+    assert resolve_calls == 0
+
+    fallback_ctx = _CountingAsyncSessionContext(
+        acquire_connection=_acquire,
+        release_connection=_release,
+        statement_config=config,
+        driver_features={},
+        prepare_driver=lambda drv: drv,
+    )
+    async with fallback_ctx as driver:
+        assert isinstance(driver, _DummyAsyncDriver)
+    assert resolve_calls == 1
+
+
+def test_stateless_session_handler_reused_per_config_instance() -> None:
+    """Stateless session handlers are cached per config while stateful pool handlers stay isolated."""
+    config = _SyncTemplateConfig(statement_config=StatementConfig(dialect="sqlite"))
+    first_ctx = cast(_SyncSessionContext, config.provide_session())
+    second_ctx = cast(_SyncSessionContext, config.provide_session())
+    assert first_ctx.acquire_connection.__self__ is second_ctx.acquire_connection.__self__
+    assert first_ctx.release_connection.__self__ is second_ctx.release_connection.__self__
+
+    sqlite_config = SqliteConfig(connection_config={"database": ":memory:"})
+    try:
+        outer_ctx = sqlite_config.provide_session()
+        inner_ctx = sqlite_config.provide_session()
+        assert isinstance(outer_ctx, SqliteSessionContext)
+        assert isinstance(inner_ctx, SqliteSessionContext)
+        assert getattr(outer_ctx._acquire_connection, "__self__") is not getattr(
+            inner_ctx._acquire_connection, "__self__"
+        )
+        with outer_ctx as outer_session, inner_ctx as inner_session:
+            assert outer_session.select_value("SELECT 1") == 1
+            assert inner_session.select_value("SELECT 2") == 2
+    finally:
+        sqlite_config.close_pool()
+
+
+def test_oracle_sync_provide_session_passes_driver_class_and_skips_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OracleSyncConfig passes driver_class so repeated entries never call _resolve_sync_driver_type."""
+    import importlib
+
+    def fail_resolve() -> Any:
+        msg = "_resolve_sync_driver_type should not be called when driver_class is passed"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(oracledb_typing, "_resolve_sync_driver_type", fail_resolve)
+    config = OracleSyncConfig()
+    ctx = config.provide_session()
+    assert isinstance(ctx, oracledb_typing.OracleSyncSessionContext)
+    assert ctx._driver_class is OracleSyncDriver
+
+    for _ in range(3):
+        session_ctx = oracledb_typing.OracleSyncSessionContext(
+            acquire_connection=object,
+            release_connection=lambda _conn, **_kw: None,
+            statement_config=config.statement_config,
+            driver_features={},
+            prepare_driver=lambda drv: drv,
+            driver_class=_DummySyncDriver,
+        )
+        with session_ctx as driver:
+            assert isinstance(driver, _DummySyncDriver)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(oracledb_typing, "_SYNC_DRIVER_CLS", None)
+    import_calls = 0
+    original_import_module = importlib.import_module
+
+    def counted_import(name: str, package: str | None = None) -> Any:
+        nonlocal import_calls
+        if name == "sqlspec.adapters.oracledb.driver":
+            import_calls += 1
+        return original_import_module(name, package)
+
+    monkeypatch.setattr(oracledb_typing.importlib, "import_module", counted_import)
+    assert oracledb_typing._resolve_sync_driver_type() is OracleSyncDriver
+    assert oracledb_typing._resolve_sync_driver_type() is OracleSyncDriver
+    assert import_calls == 1
+
+
+async def test_oracle_async_provide_session_passes_driver_class_and_skips_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OracleAsyncConfig passes driver_class so repeated entries never call _resolve_async_driver_type."""
+    import importlib
+
+    def fail_resolve() -> Any:
+        msg = "_resolve_async_driver_type should not be called when driver_class is passed"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(oracledb_typing, "_resolve_async_driver_type", fail_resolve)
+    config = OracleAsyncConfig()
+    ctx = config.provide_session()
+    assert isinstance(ctx, oracledb_typing.OracleAsyncSessionContext)
+    assert ctx._driver_class is OracleAsyncDriver
+
+    async def _acquire() -> object:
+        return object()
+
+    async def _release(_conn: object, **_kw: Any) -> None:
+        return None
+
+    for _ in range(3):
+        session_ctx = oracledb_typing.OracleAsyncSessionContext(
+            acquire_connection=_acquire,
+            release_connection=_release,
+            statement_config=config.statement_config,
+            driver_features={},
+            prepare_driver=lambda drv: drv,
+            driver_class=_DummyAsyncDriver,
+        )
+        async with session_ctx as driver:
+            assert isinstance(driver, _DummyAsyncDriver)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(oracledb_typing, "_ASYNC_DRIVER_CLS", None)
+    import_calls = 0
+    original_import_module = importlib.import_module
+
+    def counted_import(name: str, package: str | None = None) -> Any:
+        nonlocal import_calls
+        if name == "sqlspec.adapters.oracledb.driver":
+            import_calls += 1
+        return original_import_module(name, package)
+
+    monkeypatch.setattr(oracledb_typing.importlib, "import_module", counted_import)
+    assert oracledb_typing._resolve_async_driver_type() is OracleAsyncDriver
+    assert oracledb_typing._resolve_async_driver_type() is OracleAsyncDriver
+    assert import_calls == 1

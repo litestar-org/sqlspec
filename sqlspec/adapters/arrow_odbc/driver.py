@@ -5,7 +5,6 @@ import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
-from itertools import chain
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
@@ -29,9 +28,14 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import DataError, ImproperConfigurationError, SQLSpecError
-from sqlspec.storage._utils import import_pyarrow
 from sqlspec.typing import ArrowException
-from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close
+from sqlspec.utils.arrow_helpers import (
+    arrow_reader_with_deferred_close,
+    arrow_table_to_return_format,
+    coerce_arrow_reader,
+    coerce_arrow_reader_to_table,
+    rename_record_batch_reader_columns,
+)
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 
@@ -43,7 +47,7 @@ if TYPE_CHECKING:
     from sqlspec.core.statement import SQL, Statement, StatementConfig
     from sqlspec.driver._common import ExecutionResult
     from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
-    from sqlspec.typing import ArrowRecordBatch, ArrowRecordBatchReader, ArrowReturnFormat, StatementParameters
+    from sqlspec.typing import ArrowRecordBatchReader, ArrowReturnFormat, StatementParameters
 
 __all__ = ("ArrowOdbcCursor", "ArrowOdbcDriver", "ArrowOdbcExceptionHandler", "resolve_dialect_from_dbms_name")
 
@@ -677,17 +681,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
         names = normalize_column_names(schema.names, self._lowercase_column_names)
         if names == schema.names:
             return reader
-        renamed = schema
-        for index, name in enumerate(names):
-            renamed = renamed.set(index, renamed.field(index).with_name(name))
-        pa = import_pyarrow()
-
-        return arrow_reader_with_deferred_close(
-            pa.RecordBatchReader.from_batches(
-                renamed, (pa.RecordBatch.from_arrays(batch.columns, schema=renamed) for batch in reader)
-            ),
-            reader.close,
-        )
+        return arrow_reader_with_deferred_close(rename_record_batch_reader_columns(reader, names), reader.close)
 
     @staticmethod
     def _resolve_dbms_name(features: "dict[str, Any]") -> str | None:
@@ -826,54 +820,15 @@ def _odbc_parameters(parameters: Any, *, naive_utc_datetimes: bool = False) -> "
 
 
 def _reader_to_table(reader: Any) -> Any:
-    pa = import_pyarrow()
-
-    if isinstance(reader, pa.Table):
-        return reader
-    if hasattr(reader, "read_all"):
-        return reader.read_all()
-    into_reader = getattr(reader, "into_pyarrow_record_batch_reader", None)
-    if callable(into_reader):
-        return cast("Any", into_reader()).read_all()
-    schema = getattr(reader, "schema", None)
-    batches = list(reader)
-    if not batches:
-        if isinstance(schema, pa.Schema):
-            return pa.Table.from_batches([], schema=schema)
-        return pa.table({})
-    return pa.Table.from_batches(batches)
+    return coerce_arrow_reader_to_table(reader)
 
 
 def _to_pyarrow_reader(reader: Any) -> "ArrowRecordBatchReader":
-    pa = import_pyarrow()
-
-    if isinstance(reader, pa.RecordBatchReader):
-        return cast("ArrowRecordBatchReader", reader)
-    if isinstance(reader, pa.Table):
-        return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(reader.schema, reader.to_batches()))
-    into_reader = getattr(reader, "into_pyarrow_record_batch_reader", None)
-    if callable(into_reader):
-        return cast("ArrowRecordBatchReader", into_reader())
-    schema = getattr(reader, "schema", None)
-    if isinstance(schema, pa.Schema):
-        return cast(
-            "ArrowRecordBatchReader",
-            pa.RecordBatchReader.from_batches(schema, cast("Iterable[ArrowRecordBatch]", reader)),
-        )
-    iterator = iter(cast("Iterable[ArrowRecordBatch]", reader))
-    try:
-        first_batch = next(iterator)
-    except StopIteration:
-        return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(pa.schema([]), []))
-    return cast(
-        "ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(first_batch.schema, chain((first_batch,), iterator))
-    )
+    return coerce_arrow_reader(reader)
 
 
 def _table_to_reader(table: Any, chunk_size: int) -> Any:
-    pa = import_pyarrow()
-
-    return pa.RecordBatchReader.from_batches(table.schema, table.to_batches(max_chunksize=chunk_size))
+    return arrow_table_to_return_format(table, return_format="reader", batch_size=chunk_size)
 
 
 register_driver_profile("arrow_odbc", driver_profile)

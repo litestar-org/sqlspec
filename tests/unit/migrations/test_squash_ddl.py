@@ -758,6 +758,295 @@ def test_cross_schema_index_and_sequence_operations_stay_isolated() -> None:
     assert "ON s2.orders" not in joined
 
 
+def test_ddl_fold_mysql_rename_table_drop_index_and_positioning_refusals() -> None:
+    """MySQL RENAME TABLE, DROP INDEX (standalone and inline), and positioning refusals behave accurately."""
+    up_sql, _ = _fold(
+        [
+            "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(64), INDEX idx_inline (email));",
+            "CREATE INDEX idx_standalone ON users (email);",
+            "RENAME TABLE users TO accounts;",
+            "ALTER TABLE accounts DROP INDEX idx_standalone;",
+            "ALTER TABLE accounts DROP INDEX idx_inline;",
+        ],
+        "mysql",
+    )
+    assert len(up_sql) == 1
+    assert "CREATE TABLE accounts" in up_sql[0]
+    assert "idx_inline" not in up_sql[0]
+
+    with pytest.raises(SquashValidationError, match="not defined on"):
+        _fold(["CREATE TABLE users (id INT PRIMARY KEY);", "ALTER TABLE users DROP INDEX missing_idx;"], "mysql")
+
+    with pytest.raises(SquashValidationError, match="column positioning"):
+        _fold(
+            ["CREATE TABLE users (id INT PRIMARY KEY);", "ALTER TABLE users ADD COLUMN name VARCHAR(32) FIRST;"],
+            "mysql",
+        )
+
+    with pytest.raises(SquashValidationError, match="column positioning"):
+        _fold(
+            [
+                "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(32));",
+                "ALTER TABLE users MODIFY COLUMN name VARCHAR(64) FIRST;",
+            ],
+            "mysql",
+        )
+
+    with pytest.raises(SquashValidationError, match="does not exist"):
+        _fold(["CREATE TABLE users (id INT PRIMARY KEY);", "ALTER TABLE users MODIFY COLUMN ghost INT;"], "mysql")
+
+    with pytest.raises(SquashValidationError, match="already exists"):
+        _fold(
+            ["CREATE TABLE users (id INT PRIMARY KEY, a INT, b INT);", "ALTER TABLE users CHANGE COLUMN a b INT;"],
+            "mysql",
+        )
+
+    with pytest.raises(SquashValidationError, match="no primary key"):
+        _fold(["CREATE TABLE logs (msg VARCHAR(64));", "ALTER TABLE logs DROP PRIMARY KEY;"], "mysql")
+
+
+def test_ddl_fold_schema_view_sequence_and_create_collision_rules() -> None:
+    """Schema, view, sequence, temporary table, and duplicate object rules are enforced."""
+    up_sql, down_sql = _fold(
+        [
+            "CREATE SCHEMA app;",
+            "CREATE SCHEMA IF NOT EXISTS app;",
+            "CREATE TABLE app.items (id INT PRIMARY KEY);",
+            "CREATE VIEW app.v_items AS WITH cte AS (SELECT id FROM app.items) SELECT id FROM cte;",
+            "CREATE VIEW IF NOT EXISTS app.v_items AS SELECT 1 AS id;",
+            "CREATE VIEW app.v_items_top AS SELECT id FROM app.v_items;",
+            "DROP VIEW app.v_items CASCADE;",
+            "DROP TABLE app.items;",
+            "DROP SCHEMA app;",
+        ],
+        "postgres",
+    )
+    assert up_sql == []
+    assert down_sql == []
+
+    with pytest.raises(SquashValidationError, match="temporary objects"):
+        _fold(["CREATE TEMPORARY TABLE tmp_items (id INT);"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="already a view"):
+        _fold(["CREATE VIEW dup AS SELECT 1 AS id;", "CREATE TABLE dup (id INT);"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="already a table"):
+        _fold(["CREATE TABLE dup (id INT);", "CREATE VIEW dup AS SELECT 1 AS id;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="already created earlier"):
+        _fold(["CREATE TABLE dup (id INT);", "CREATE TABLE dup (id INT);"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="may replace"):
+        _fold(["CREATE OR REPLACE VIEW ext_v AS SELECT 1;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="without a column list"):
+        _fold(["CREATE TABLE copy_t LIKE orig_t;"], "mysql")
+
+    with pytest.raises(SquashValidationError, match="already created earlier"):
+        _fold(
+            ["CREATE TABLE t (id INT);", "CREATE INDEX idx_t ON t (id);", "CREATE INDEX idx_t ON t (id);"], "postgres"
+        )
+
+    up_idx_noop, _ = _fold(
+        ["CREATE TABLE t (id INT);", "CREATE INDEX idx_t ON t (id);", "CREATE INDEX IF NOT EXISTS idx_t ON t (id);"],
+        "postgres",
+    )
+    assert len(up_idx_noop) == 2
+
+    with pytest.raises(SquashValidationError, match="still exist in it"):
+        _fold(["CREATE SCHEMA app;", "CREATE TABLE app.t (id INT);", "DROP SCHEMA app;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["DROP SCHEMA ext_schema;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["DROP VIEW ext_view;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="without CASCADE"):
+        _fold(
+            [
+                "CREATE TABLE t (id INT);",
+                "CREATE VIEW v1 AS SELECT id FROM t;",
+                "CREATE VIEW v2 AS SELECT id FROM v1;",
+                "DROP VIEW v1;",
+            ],
+            "postgres",
+        )
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["DROP INDEX ext_idx;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["DROP SEQUENCE ext_seq;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="cannot be folded"):
+        _fold(["DROP FUNCTION my_func;"], "postgres")
+
+
+def test_ddl_fold_alter_index_constraints_comments_rename_and_truncate() -> None:
+    """ALTER INDEX, DROP CONSTRAINT, ALTER COLUMN, COMMENT propagation, RENAME, and TRUNCATE fold cleanly."""
+    up_sql, _ = _fold(
+        [
+            "CREATE SCHEMA app;",
+            "CREATE TABLE app.other (id INT PRIMARY KEY);",
+            "CREATE INDEX idx_other ON app.other (id);",
+            "COMMENT ON TABLE app.other IS 'other table';",
+            (
+                "CREATE TABLE app.items ("
+                "id INT PRIMARY KEY, "
+                "code TEXT CONSTRAINT nn_code NOT NULL DEFAULT 'a', "
+                "amount INT, "
+                "CONSTRAINT ck_amount CHECK (amount >= 0)"
+                ");"
+            ),
+            "CREATE INDEX idx_items_code ON app.items (code);",
+            "COMMENT ON TABLE app.items IS 'items table';",
+            "COMMENT ON COLUMN app.items.code IS 'item code';",
+            "COMMENT ON INDEX app.idx_items_code IS 'code lookup';",
+            "ALTER INDEX app.idx_items_code RENAME TO idx_items_code_v2;",
+            "ALTER TABLE app.items ALTER COLUMN code SET DEFAULT 'b';",
+            "ALTER TABLE app.items ALTER COLUMN code DROP DEFAULT;",
+            "ALTER TABLE app.items DROP CONSTRAINT ck_amount;",
+            "ALTER TABLE app.items DROP CONSTRAINT nn_code;",
+            "ALTER TABLE app.items ALTER COLUMN code DROP NOT NULL;",
+            "ALTER TABLE app.items RENAME COLUMN IF EXISTS nonexistent TO still_gone;",
+            "ALTER TABLE app.items RENAME COLUMN code TO sku;",
+            "ALTER TABLE app.items RENAME TO items;",
+            "ALTER TABLE app.items RENAME TO products;",
+            "TRUNCATE TABLE app.products;",
+        ],
+        "postgres",
+    )
+    joined = "\n".join(up_sql)
+    assert "CREATE TABLE app.products" in joined
+    assert "idx_items_code_v2" in joined
+    assert "COMMENT ON TABLE app.products IS 'items table'" in joined
+    assert "COMMENT ON COLUMN app.products.sku IS 'item code'" in joined
+    assert "COMMENT ON INDEX app.idx_items_code_v2 IS 'code lookup'" in joined
+    assert "TRUNCATE TABLE app.products" in joined
+    assert "ck_amount" not in joined
+
+    up_drop_comment, _ = _fold(
+        [
+            "CREATE TABLE temp_a (id INT PRIMARY KEY);",
+            "COMMENT ON TABLE temp_a IS 'gone';",
+            "CREATE TABLE temp_b AS SELECT id FROM temp_a;",
+            "DROP TABLE temp_b;",
+            "DROP TABLE temp_a;",
+        ],
+        "postgres",
+    )
+    assert up_drop_comment == []
+
+
+def test_ddl_fold_alter_comment_sequence_and_ambiguous_index_refusals() -> None:
+    """Unsupported ALTER/COMMENT variants, CTAS ALTER, sequence references, and ambiguous index drops are refused."""
+    with pytest.raises(SquashValidationError, match="NOT VALID"):
+        _fold(["CREATE TABLE t (id INT);", "ALTER TABLE t ADD CONSTRAINT ck CHECK (id > 0) NOT VALID;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="ALTER SEQUENCE"):
+        _fold(["CREATE SEQUENCE s;", "ALTER SEQUENCE s RESTART WITH 5;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="CREATE TABLE AS SELECT"):
+        _fold(
+            [
+                "CREATE TABLE src (id INT);",
+                "CREATE TABLE dst AS SELECT id FROM src;",
+                "ALTER TABLE dst ADD COLUMN extra INT;",
+            ],
+            "postgres",
+        )
+
+    with pytest.raises(SquashValidationError, match="only ALTER INDEX"):
+        _fold(
+            [
+                "CREATE TABLE t (id INT);",
+                "CREATE INDEX idx_t ON t (id);",
+                "ALTER INDEX idx_t SET TABLESPACE pg_default;",
+            ],
+            "postgres",
+        )
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["ALTER INDEX ext_idx RENAME TO ext_idx2;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="already created earlier"):
+        _fold(
+            [
+                "CREATE TABLE t (id INT, b INT);",
+                "CREATE INDEX i1 ON t (id);",
+                "CREATE INDEX i2 ON t (b);",
+                "ALTER INDEX i1 RENAME TO i2;",
+            ],
+            "postgres",
+        )
+
+    with pytest.raises(SquashValidationError, match="already exists"):
+        _fold(["CREATE TABLE t (id INT);", "ALTER TABLE t ADD COLUMN id INT;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="does not exist"):
+        _fold(["CREATE TABLE t (id INT);", "ALTER TABLE t RENAME COLUMN missing TO x;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="already exists"):
+        _fold(["CREATE TABLE t (id INT, x INT);", "ALTER TABLE t RENAME COLUMN id TO x;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="does not exist"):
+        _fold(["CREATE TABLE t (id INT);", "ALTER TABLE t ALTER COLUMN missing SET NOT NULL;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="does not reproduce it faithfully"):
+        _fold(["CREATE TABLE t (id TEXT);", "ALTER TABLE t ALTER COLUMN id TYPE INT USING id::INT;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="cannot be folded"):
+        _fold(["CREATE TABLE t (id INT);", "ALTER TABLE t ALTER COLUMN id COMMENT 'doc';"], "snowflake")
+
+    with pytest.raises(SquashValidationError, match="already exists"):
+        _fold(["CREATE TABLE a (id INT);", "CREATE TABLE b (id INT);", "ALTER TABLE a RENAME TO b;"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="does not exist"):
+        _fold(["CREATE TABLE t (id INT);", "COMMENT ON COLUMN t.missing IS 'x';"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["COMMENT ON INDEX missing_idx IS 'x';"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="not created within"):
+        _fold(["COMMENT ON TABLE missing_tbl IS 'x';"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="cannot be folded"):
+        _fold(["COMMENT ON FUNCTION my_fn IS 'x';"], "postgres")
+
+    with pytest.raises(SquashValidationError, match="ambiguous"):
+        _fold(
+            [
+                "CREATE TABLE s1.t (id INT);",
+                "CREATE TABLE s2.t (id INT);",
+                "CREATE INDEX shared_idx ON s1.t (id);",
+                "CREATE INDEX shared_idx ON s2.t (id);",
+                "DROP INDEX shared_idx;",
+            ],
+            "postgres",
+        )
+
+    with pytest.raises(SquashValidationError, match="still reference it"):
+        _fold(
+            [
+                "CREATE SEQUENCE item_seq;",
+                "CREATE TABLE items (id INT DEFAULT NEXT VALUE FOR item_seq);",
+                "DROP SEQUENCE item_seq;",
+            ],
+            "tsql",
+        )
+
+    with pytest.raises(SquashValidationError, match="still reference it"):
+        _fold(
+            [
+                "CREATE SEQUENCE item_seq;",
+                "CREATE TABLE items (id NUMBER DEFAULT item_seq.NEXTVAL);",
+                "DROP SEQUENCE item_seq;",
+            ],
+            "oracle",
+        )
+
+
 def _fold(migrations: Sequence[str], dialect: str) -> tuple[list[str], list[str]]:
     return fold_migration_ddl(
         migrations, dialect=dialect, origins=[f"{position:04d}" for position in range(1, len(migrations) + 1)]

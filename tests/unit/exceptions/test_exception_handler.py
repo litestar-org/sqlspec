@@ -49,7 +49,6 @@ def test_base_sync_exception_handler_defaults_to_passthrough() -> None:
     assert handler.pending_exception is None
 
 
-@pytest.mark.anyio
 async def test_base_async_exception_handler_defaults_to_passthrough() -> None:
     """Base async handler should not suppress or map without an override."""
     handler = BaseAsyncExceptionHandler()
@@ -60,7 +59,6 @@ async def test_base_async_exception_handler_defaults_to_passthrough() -> None:
     assert handler.pending_exception is None
 
 
-@pytest.mark.anyio
 async def test_async_exception_runner_ignores_ambient_exception() -> None:
     """A successful operation should not re-raise the exception being handled by its caller."""
     handler = _AsyncOnlyExceptionHandler()
@@ -77,7 +75,6 @@ async def test_async_exception_runner_ignores_ambient_exception() -> None:
     assert handler.events == ["enter", "exit"]
 
 
-@pytest.mark.anyio
 async def test_async_exception_runner_preserves_async_only_mapping() -> None:
     """An async-only custom handler should still be able to defer a mapped exception."""
     mapped = UniqueViolationError("mapped")
@@ -93,7 +90,6 @@ async def test_async_exception_runner_preserves_async_only_mapping() -> None:
     assert handler.events == ["enter", "exit"]
 
 
-@pytest.mark.anyio
 async def test_async_exception_runner_preserves_passthrough_identity() -> None:
     """An unsuppressed operation error should retain its identity and traceback."""
     handler = _AsyncOnlyExceptionHandler()
@@ -150,7 +146,6 @@ def test_duckdb_exception_handler_maps_native_error(monkeypatch: pytest.MonkeyPa
     assert seen == {"exc_val": error}
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_exception_handler_preserves_serialization_conflicts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -187,7 +182,6 @@ def test_sync_handler_does_not_remap_sqlspec_error() -> None:
     assert handler.pending_exception is None
 
 
-@pytest.mark.anyio
 async def test_async_handler_does_not_remap_sqlspec_error() -> None:
     """Passing an already-mapped SQLSpecError through an async handler should NOT re-map it."""
     from sqlspec.exceptions import UniqueViolationError
@@ -211,7 +205,6 @@ def test_sync_adapter_handler_does_not_remap_sqlspec_error() -> None:
     assert handler.pending_exception is None
 
 
-@pytest.mark.anyio
 async def test_async_adapter_handler_does_not_remap_sqlspec_error() -> None:
     """Adapter-level async handlers should also pass through SQLSpecError unchanged."""
     from sqlspec.adapters.aiosqlite.driver import AiosqliteExceptionHandler
@@ -270,7 +263,6 @@ def test_sqlite_handler_ignores_non_sqlite_errors() -> None:
     assert handler.pending_exception is None
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_handler_maps_sqlite_error() -> None:
     """AIOSQLite handler should map sqlite3.Error variants."""
     import sqlite3
@@ -324,7 +316,6 @@ def test_psycopg_sync_handler_maps_psycopg_error(monkeypatch: pytest.MonkeyPatch
     assert handler.pending_exception is sentinel
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_handler_maps_psycopg_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """psycopg async handler should map psycopg.Error to SQLSpecError."""
     psycopg = pytest.importorskip("psycopg")
@@ -342,7 +333,6 @@ async def test_psycopg_async_handler_maps_psycopg_error(monkeypatch: pytest.Monk
     assert handler.pending_exception is sentinel
 
 
-@pytest.mark.anyio
 async def test_asyncpg_handler_maps_postgres_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """asyncpg handler should map asyncpg.PostgresError to SQLSpecError."""
     pytest.importorskip("asyncpg")
@@ -379,7 +369,6 @@ def test_oracledb_sync_handler_maps_database_error(monkeypatch: pytest.MonkeyPat
     assert handler.pending_exception is sentinel
 
 
-@pytest.mark.anyio
 async def test_oracledb_async_handler_maps_database_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """oracledb async handler should map oracledb.DatabaseError."""
     oracledb = pytest.importorskip("oracledb")
@@ -403,7 +392,6 @@ def test_handler_none_exc_val_returns_false() -> None:
     assert handler.__exit__(None, None, None) is False
 
 
-@pytest.mark.anyio
 async def test_async_handler_none_exc_val_returns_false() -> None:
     """All async handlers should return False when exc_val is None."""
     handler = BaseAsyncExceptionHandler()
@@ -432,7 +420,6 @@ def test_check_pending_exception_noop_when_none() -> None:
     SyncDriverAdapterBase._check_pending_exception(handler)
 
 
-@pytest.mark.anyio
 async def test_async_check_pending_exception_raises_when_set() -> None:
     """Async _check_pending_exception should raise the pending exception."""
     handler = BaseAsyncExceptionHandler()
@@ -442,7 +429,6 @@ async def test_async_check_pending_exception_raises_when_set() -> None:
         AsyncDriverAdapterBase._check_pending_exception(handler)
 
 
-@pytest.mark.anyio
 async def test_async_check_pending_exception_noop_when_none() -> None:
     """Async _check_pending_exception should be a no-op when pending_exception is None."""
     handler = BaseAsyncExceptionHandler()

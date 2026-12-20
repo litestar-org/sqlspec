@@ -22,6 +22,7 @@ import pytest
 # Detect whether the sync_tools module is mypyc-compiled.
 # When compiled, `patch.object` / `patch()` on C-extension modules is a no-op,
 # so tests that assert mock call counts must be skipped.
+import sqlspec.utils.concurrency._pool as _pool_module
 import sqlspec.utils.sync_tools as _sync_tools_module
 from sqlspec.exceptions import MissingDependencyError
 from sqlspec.utils.portal import PortalManager
@@ -36,7 +37,9 @@ from sqlspec.utils.sync_tools import (
     with_ensure_async_,
 )
 
-_SYNC_TOOLS_COMPILED = (_sync_tools_module.__file__ or "").endswith((".so", ".pyd"))
+_SYNC_TOOLS_COMPILED = (_sync_tools_module.__file__ or "").endswith((".so", ".pyd")) or (
+    _pool_module.__file__ or ""
+).endswith((".so", ".pyd"))
 
 
 def test_capacity_limiter_basic() -> None:
@@ -815,7 +818,7 @@ def test_await_portal_fallback_when_current_task_exists() -> None:
 
     with (
         patch("asyncio.get_running_loop", side_effect=AssertionError("should not probe loop")),
-        patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal) as mock_get_portal,
+        patch("sqlspec.utils.concurrency._pool.get_global_portal", return_value=mock_portal) as mock_get_portal,
     ):
         sync_double = await_(async_double, raise_sync_error=False)
         result = sync_double(21, timeout=5)
@@ -851,7 +854,7 @@ def test_await_portal_fallback_propagates_exceptions() -> None:
     mock_portal = MagicMock()
     mock_portal._call_with_args.side_effect = ValueError("test error from async")
 
-    with patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal):
+    with patch("sqlspec.utils.concurrency._pool.get_global_portal", return_value=mock_portal):
         sync_explode = await_(async_explode, raise_sync_error=False)
         with pytest.raises(ValueError, match="test error from async"):
             sync_explode()
@@ -867,7 +870,7 @@ def test_await_delegates_to_portal_when_no_current_task() -> None:
     mock_portal = MagicMock()
     mock_portal._call_with_args.return_value = 7
 
-    with patch("sqlspec.utils.sync_tools.get_global_portal", return_value=mock_portal):
+    with patch("sqlspec.utils.concurrency._pool.get_global_portal", return_value=mock_portal):
         sync_add = await_(async_add, raise_sync_error=False)
         result = sync_add(3, 4)
 

@@ -5,7 +5,6 @@ import re
 from typing import Any, Final, Literal, cast
 
 from sqlglot import Dialect, exp
-from sqlglot.dialects.postgres import Postgres
 from sqlglot.generator import Generator
 from sqlglot.tokenizer_core import TokenType
 
@@ -285,8 +284,13 @@ def apply_direction(item: exp.Expr, desc: bool, nulls: "NullsPlacement | None" =
     return item
 
 
+def _is_postgres_dialect(dialect: object) -> bool:
+    """Return True when ``dialect`` is a SQLGlot Postgres dialect or subclass without eager dialect import."""
+    return any(cls.__name__ == "Postgres" for cls in type(dialect).__mro__)
+
+
 def _ordered_sql(generator: Generator, expression: exp.Ordered) -> str:
-    explicit_postgres = has_explicit_nulls(expression) and isinstance(generator.dialect, Postgres)
+    explicit_postgres = has_explicit_nulls(expression) and _is_postgres_dialect(generator.dialect)
     if not has_default_nulls(expression) and not explicit_postgres:
         return generator.ordered_sql(expression)
     desc = expression.args.get("desc")

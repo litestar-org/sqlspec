@@ -6,31 +6,14 @@ Provides abstract base classes and core functionality for SQL query builders.
 import re
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, ClassVar, Final, NoReturn, Self, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Self, cast, final
 
 import sqlglot
 from mypy_extensions import mypyc_attr
 from sqlglot import Dialect, exp
-from sqlglot import optimizer as sqlglot_optimizer
-from sqlglot.dialects.athena import Athena
 from sqlglot.dialects.dialect import DialectType
-from sqlglot.dialects.presto import Presto
 from sqlglot.errors import OptimizeError as SQLGlotOptimizeError
 from sqlglot.errors import ParseError as SQLGlotParseError
-from sqlglot.optimizer import RULES
-from sqlglot.optimizer.eliminate_ctes import eliminate_ctes as _eliminate_ctes_rule
-from sqlglot.optimizer.merge_subqueries import merge_subqueries as _merge_subqueries_rule
-from sqlglot.optimizer.normalize import normalized as _is_normalized_condition
-from sqlglot.optimizer.normalize_identifiers import normalize_identifiers as _normalize_identifiers_rule
-from sqlglot.optimizer.optimize_joins import optimize_joins as _optimize_joins_rule
-from sqlglot.optimizer.pushdown_predicates import pushdown_cnf as _pushdown_cnf
-from sqlglot.optimizer.pushdown_predicates import pushdown_dnf as _pushdown_dnf
-from sqlglot.optimizer.pushdown_predicates import pushdown_predicates as _pushdown_predicates_rule
-from sqlglot.optimizer.pushdown_projections import pushdown_projections as _pushdown_projections_rule
-from sqlglot.optimizer.qualify_columns import quote_identifiers as _quote_identifiers_rule
-from sqlglot.optimizer.scope import Scope, build_scope
-from sqlglot.optimizer.simplify import simplify as _simplify_rule
-from sqlglot.schema import MappingSchema
 
 from sqlspec.builder._locking import register_lock_generator
 from sqlspec.builder._parsing_utils import (
@@ -55,6 +38,10 @@ from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import has_expression_and_parameters, is_expression
 from sqlspec.utils.uuids import uuid4
 
+if TYPE_CHECKING:
+    from sqlglot.optimizer.scope import Scope
+    from sqlglot.schema import MappingSchema
+
 __all__ = (
     "SUBQUERY_PARAMETERS_META_KEY",
     "BuiltQuery",
@@ -67,6 +54,7 @@ MAX_PARAMETER_COLLISION_ATTEMPTS = 1000
 PARAMETER_INDEX_PATTERN = re.compile(r"\A(?:.+_)?param_(?P<index>\d+)\Z")
 _PARAMETER_SUFFIX_PATTERN = re.compile(r"\A(?P<base>.+)_(?P<index>\d+)\Z")
 _UPPER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"oracle", "db2"})
+_UNNEST_CROSS_JOIN_DIALECT_CLASSES: Final[frozenset[str]] = frozenset({"Athena", "Presto"})
 _UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][\w$#]*$")
 SUBQUERY_PARAMETERS_META_KEY: Final[str] = "sqlspec_subquery_parameters"
 _SUBQUERY_FRAGMENTS_ISSUED = False
@@ -88,9 +76,9 @@ class BuiltQuery:
     __slots__ = ("dialect", "parameters", "sql")
 
     def __init__(self, sql: str, parameters: dict[str, Any] | None = None, dialect: DialectType | None = None) -> None:
-        self.sql = sql
-        self.parameters = parameters if parameters is not None else {}
-        self.dialect = dialect
+        self.sql: Final[str] = sql
+        self.parameters: Final[dict[str, Any]] = parameters if parameters is not None else {}
+        self.dialect: Final[DialectType | None] = dialect
 
     def __repr__(self) -> str:
         parameter_keys = sorted(self.parameters.keys())
@@ -103,6 +91,10 @@ class BuiltQuery:
 
     def __hash__(self) -> int:
         return hash((self.sql, frozenset(self.parameters.items()), self.dialect))
+
+    def __reduce__(self) -> "tuple[type[BuiltQuery], tuple[str, dict[str, Any], DialectType | None]]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (BuiltQuery, (self.sql, self.parameters, self.dialect))
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -394,9 +386,6 @@ class QueryBuilder:
             entry = cast("_BuilderCacheEntry", cached_entry)
             if entry.built_sql is not None:
                 return BuiltQuery(sql=entry.built_sql, parameters=self._parameters.copy(), dialect=entry.dialect)
-            if entry.rendered_sql is not None:
-                entry.built_sql = entry.rendered_sql
-                return BuiltQuery(sql=entry.built_sql, parameters=self._parameters.copy(), dialect=entry.dialect)
             sql_string = self._render_entry_built_sql(entry, dialect)
             entry.built_sql = sql_string
             return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=entry.dialect)
@@ -411,6 +400,7 @@ class QueryBuilder:
                 target_dialect,
                 rendered_sql=sql_string if has_postprocessing else None,
                 built_sql=sql_string,
+                has_postprocessing=has_postprocessing,
             )
             cache.put_builder(cache_key, entry)
         return BuiltQuery(sql=sql_string, parameters=self._parameters.copy(), dialect=target_dialect)
@@ -503,9 +493,7 @@ class QueryBuilder:
             SQL statement with all filters applied.
         """
         sql_statement = self.to_statement(config)
-        for filter_obj in filters:
-            sql_statement = filter_obj.append_to_statement(sql_statement)
-        return sql_statement
+        return sql_statement._apply_filters(filters)
 
     def set_parameters(self, parameters: dict[str, Any]) -> None:
         """Set query parameters (public API)."""
@@ -1301,6 +1289,15 @@ class QueryBuilder:
         if any(isinstance(cte.this, exp.Values) and cte.alias_column_names for cte in expression.find_all(exp.CTE)):
             return expression
 
+        from sqlglot import optimizer as sqlglot_optimizer
+        from sqlglot.optimizer import RULES
+        from sqlglot.optimizer.eliminate_ctes import eliminate_ctes as _eliminate_ctes_rule
+        from sqlglot.optimizer.merge_subqueries import merge_subqueries as _merge_subqueries_rule
+        from sqlglot.optimizer.optimize_joins import optimize_joins as _optimize_joins_rule
+        from sqlglot.optimizer.pushdown_predicates import pushdown_predicates as _pushdown_predicates_rule
+        from sqlglot.optimizer.pushdown_projections import pushdown_projections as _pushdown_projections_rule
+        from sqlglot.optimizer.simplify import simplify as _simplify_rule
+
         excluded_rules = set()
         if not self.optimize_joins:
             excluded_rules.add(_optimize_joins_rule)
@@ -1375,6 +1372,9 @@ class QueryBuilder:
         if optimized is expression:
             return expression
 
+        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers as _normalize_identifiers_rule
+        from sqlglot.optimizer.qualify_columns import quote_identifiers as _quote_identifiers_rule
+
         quoted_conflict = _quote_identifiers_rule(
             _normalize_identifiers_rule(conflict.copy(), dialect=dialect), dialect=dialect
         )
@@ -1420,18 +1420,36 @@ class QueryBuilder:
         register_vector_distance_generator(resolved_dialect)
         if self._folds_unquoted_to_upper(resolved_dialect):
             statement_expression = self._unquote_identifiers(statement_expression)
-        rendered_sql: str | None = None
-        if self._has_sql_postprocessing():
+        has_postprocessing = self._has_sql_postprocessing()
+        if has_postprocessing:
             validate_placeholder_names(statement_expression)
             identify = self._should_identify(resolved_dialect)
             raw_sql = statement_expression.sql(dialect=resolved_dialect, pretty=True, identify=identify, copy=False)
             rendered_sql = self._postprocess_built_sql(raw_sql, dialect=resolved_dialect)
-        return _BuilderCacheEntry(statement_expression, resolved_dialect, rendered_sql)
+            return _BuilderCacheEntry(
+                statement_expression,
+                resolved_dialect,
+                rendered_sql=rendered_sql,
+                built_sql=rendered_sql,
+                has_postprocessing=True,
+            )
+        return _BuilderCacheEntry(statement_expression, resolved_dialect)
 
     def _statement_from_cache_entry(self, cache_entry: "_BuilderCacheEntry", config: "StatementConfig | None") -> "SQL":
+        """Build a SQL statement from a cached builder entry without re-rendering on warm hits.
+
+        Lazily renders ``cache_entry.rendered_sql`` once on first statement creation using a
+        defensive copy so dialect generator transforms (such as T-SQL LIMIT-to-TOP rewrites)
+        cannot mutate ``cache_entry.expression`` in place. Attaches the shared expression with
+        copy-on-write ownership so ``SQL.raw_expression`` remains isolated on mutation.
+        """
         rendered_sql = cache_entry.rendered_sql
-        is_shared_expr = rendered_sql is None
-        statement_target: exp.Expr | str = cache_entry.expression if rendered_sql is None else rendered_sql
+        if rendered_sql is None:
+            dialect_str = str(cache_entry.dialect) if cache_entry.dialect else None
+            rendered_sql = cache_entry.expression.sql(dialect=dialect_str, copy=True)
+            cache_entry.rendered_sql = rendered_sql
+
+        attach_shared_expr = not cache_entry.has_postprocessing
 
         statement_config = config
         if statement_config is not None and statement_config.dialect != cache_entry.dialect:
@@ -1439,8 +1457,9 @@ class QueryBuilder:
         if statement_config is None:
             statement_config = QueryBuilder._get_default_statement_config(cache_entry.dialect)
 
-        statement = SQL(statement_target, statement_config=statement_config)
-        if is_shared_expr:
+        statement = SQL(rendered_sql, statement_config=statement_config)
+        if attach_shared_expr:
+            statement._raw_expression = cache_entry.expression
             statement._raw_expression_is_shared = True
         if self._parameters:
             if type(self._parameters) is dict:
@@ -1450,8 +1469,9 @@ class QueryBuilder:
                 if kwargs:
                     statement._named_parameters.update(kwargs)
                 elif parameters:
-                    statement = SQL(statement_target, *parameters, statement_config=statement_config)
-                    if is_shared_expr:
+                    statement = SQL(rendered_sql, *parameters, statement_config=statement_config)
+                    if attach_shared_expr:
+                        statement._raw_expression = cache_entry.expression
                         statement._raw_expression_is_shared = True
         return statement
 
@@ -1532,8 +1552,11 @@ class QueryBuilder:
         return StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
 
     @staticmethod
-    def _infer_single_table_schema(expression: exp.Expr, dialect: DialectType = None) -> MappingSchema | None:
+    def _infer_single_table_schema(expression: exp.Expr, dialect: DialectType = None) -> "MappingSchema | None":
         """Synthesize a lightweight MappingSchema for single-table scopes when no schema is provided."""
+        from sqlglot.optimizer.scope import build_scope
+        from sqlglot.schema import MappingSchema
+
         try:
             root = build_scope(expression)
             if root is None:
@@ -1742,7 +1765,7 @@ def register_subquery_fragment(expression: exp.Expr, parameters: "Mapping[str, A
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _BuilderCacheEntry:
-    __slots__ = ("built_sql", "dialect", "expression", "rendered_sql")
+    __slots__ = ("built_sql", "dialect", "expression", "has_postprocessing", "rendered_sql")
 
     def __init__(
         self,
@@ -1750,11 +1773,13 @@ class _BuilderCacheEntry:
         dialect: "DialectType | None",
         rendered_sql: str | None = None,
         built_sql: str | None = None,
+        has_postprocessing: bool = False,
     ) -> None:
-        self.expression = expression
-        self.dialect = dialect
+        self.expression: Final[exp.Expr] = expression
+        self.dialect: Final[DialectType | None] = dialect
         self.rendered_sql = rendered_sql
         self.built_sql = built_sql
+        self.has_postprocessing: Final[bool] = has_postprocessing
 
 
 @final
@@ -1805,6 +1830,8 @@ class _PlaceholderReplacer:
 
 def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
     """Push down predicates into JOIN and subquery scopes without invoking ``simplify()``."""
+    from sqlglot.optimizer.scope import build_scope
+
     root = build_scope(expression)
     if not root:
         return expression
@@ -1817,7 +1844,9 @@ def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: Dialect
         resolved_dialect = dialect
     else:
         resolved_dialect = Dialect.get_or_raise(dialect)
-    unnest_requires_cross_join = isinstance(resolved_dialect, (Athena, Presto))
+    unnest_requires_cross_join = any(
+        cls.__name__ in _UNNEST_CROSS_JOIN_DIALECT_CLASSES for cls in type(resolved_dialect).__mro__
+    )
     scope_ref_count = root.ref_count()
 
     scopes = list(root.traverse())
@@ -1893,6 +1922,10 @@ def _pushdown_condition_without_simplify(
     source_positions: "Mapping[str, int] | None" = None,
 ) -> None:
     """Push down a predicate using the position map accepted by SQLGlot's CNF and DNF rules."""
+    from sqlglot.optimizer.normalize import normalized as _is_normalized_condition
+    from sqlglot.optimizer.pushdown_predicates import pushdown_cnf as _pushdown_cnf
+    from sqlglot.optimizer.pushdown_predicates import pushdown_dnf as _pushdown_dnf
+
     unwrapped = condition
     while isinstance(unwrapped, exp.Paren):
         unwrapped = unwrapped.this

@@ -12,16 +12,19 @@ other's callbacks mid-iteration.
 
 import asyncio
 import contextlib
-import logging
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
 from sqlspec.core.statement import SQL
-from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.events._buffer import enqueue_with_capacity, resolve_listener_queue_capacity
-from sqlspec.extensions.events._store import normalize_event_channel_name
-from sqlspec.utils.logging import get_logger, log_with_context
+from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
+from sqlspec.extensions.events._store import (
+    dispatch_listener_queues,
+    normalize_event_channel_name,
+    record_listener_queue_depth,
+    record_postgres_listener_lifecycle,
+    resolve_postgres_listener_config,
+)
+from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.type_guards import is_notification
 from sqlspec.utils.uuids import uuid4
@@ -242,27 +245,8 @@ class PsqlpyListenerHub:
         return consumer_queue
 
     def _resolve_listener_config(self) -> "PsqlpyConfig":
-        if self._listener_config is not None:
-            return self._listener_config
-        raw_features = getattr(self._config, "driver_features", None)
-        driver_features = raw_features if isinstance(raw_features, dict) else {}
-        pooler_mode = str(driver_features.get("pooler_mode") or "session").lower()
-        raw_direct_dsn = driver_features.get("direct_dsn")
-        direct_dsn = raw_direct_dsn if isinstance(raw_direct_dsn, (str, Mapping)) and raw_direct_dsn else None
-        if pooler_mode in {"transaction", "statement"} and not direct_dsn:
-            logger.warning(
-                "PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode=%r without configuring driver_features['direct_dsn']",
-                pooler_mode,
-            )
-            msg = (
-                f"PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode={pooler_mode!r} without "
-                "configuring driver_features['direct_dsn']"
-            )
-            raise ImproperConfigurationError(msg)
-        derive_fn = getattr(self._config, "derive_direct_config", None)
-        self._listener_config = (
-            cast("PsqlpyConfig", derive_fn()) if direct_dsn and callable(derive_fn) else self._config
-        )
+        if self._listener_config is None:
+            self._listener_config = cast("PsqlpyConfig", resolve_postgres_listener_config(self._config, logger))
         return self._listener_config
 
     async def _ensure_listener_locked(self) -> "PsqlpyListener":
@@ -348,24 +332,18 @@ class PsqlpyListenerHub:
         queues = self._queues.get(channel)
         if queues is None:
             return
-        for queue in list(queues.values()):
-            if enqueue_with_capacity(queue, payload, self._listener_queue_capacity, empty_error=asyncio.QueueEmpty):
-                self._config.get_observability_runtime().increment_metric("events.listener.queue.dropped")
+        dispatch_listener_queues(
+            self._config,
+            list(queues.values()),
+            payload,
+            capacity=self._listener_queue_capacity,
+            empty_error=asyncio.QueueEmpty,
+        )
         self._record_queue_depth()
 
     def _record_queue_depth(self) -> None:
-        depth = sum(queue.qsize() for queues in self._queues.values() for queue in queues.values())
-        self._config.get_observability_runtime().record_metric("events.listener.queue.depth", depth)
+        record_listener_queue_depth(self._config, self._queues.values())
 
 
 def _record_listener_lifecycle(config: "PsqlpyConfig", backend_name: str, status: str) -> None:
-    config.get_observability_runtime().increment_metric(f"events.listener.{status}")
-    log_with_context(
-        logger,
-        logging.DEBUG,
-        "event.listener.connection",
-        adapter_name="psqlpy",
-        backend_name=backend_name,
-        connection_role="listener",
-        status=status,
-    )
+    record_postgres_listener_lifecycle(config, logger, adapter_name="psqlpy", backend_name=backend_name, status=status)

@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypeAlias, cast, final, overload
 from urllib.parse import urlparse
 
 from mypy_extensions import mypyc_attr
@@ -18,8 +18,9 @@ from sqlspec.storage._arrow_payload import (
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
     join_shielded,
+    read_parquet_table,
 )
-from sqlspec.storage._arrow_stream import iter_parquet_row_groups, validate_parquet_stream_options
+from sqlspec.storage._arrow_stream import iter_parquet_row_groups, open_parquet_file, validate_parquet_stream_options
 from sqlspec.storage._paths import (
     _GLOB_MAGIC,
     check_local_delete_target,
@@ -601,7 +602,7 @@ class FSSpecBackend:
             )
             with file_handle as stream:
                 parquet_file = execute_sync_storage_operation(
-                    partial(pq.ParquetFile, stream),
+                    partial(open_parquet_file, stream, pq_module=pq),
                     backend=self.backend_type,
                     operation="stream_arrow",
                     path=str(obj_path),
@@ -789,7 +790,7 @@ class FSSpecBackend:
 
     def _read_parquet_table(self, resolved_path: str, pq: Any, options: "dict[str, Any]") -> Any:
         with self.fs.open(resolved_path, mode="rb", **options) as file_obj:
-            return pq.read_table(file_obj)
+            return read_parquet_table(file_obj, pq_module=pq)
 
 
 def _is_within_local_root(candidate: str | Path, root: str | Path) -> bool:
@@ -1076,6 +1077,7 @@ async def _abort_fsspec_stream_async(strategy: "_FsspecStrategy", fs: Any, stage
         return
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _FsspecSink:
     """Write to one fsspec file, normalizing storage failures."""
@@ -1117,6 +1119,7 @@ class _FsspecSink:
         self._closed = True
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncFsspecSink:
     """Run fsspec file writes off the event loop, normalizing storage failures."""
@@ -1158,6 +1161,7 @@ class _AsyncFsspecSink:
         self._closed = True
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _FsspecWriteStream:
     """Synchronous fsspec write stream context manager."""
@@ -1244,6 +1248,7 @@ class _FsspecWriteStream:
             _abort_fsspec_stream(self._strategy, self._fs, self._stage, file_obj)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncFsspecWriteStream:
     """Asynchronous fsspec write stream context manager with shielded completion."""

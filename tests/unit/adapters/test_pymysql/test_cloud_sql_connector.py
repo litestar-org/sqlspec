@@ -26,21 +26,20 @@ def disable_cloud_sql_by_default() -> Generator[None, None, None]:
 
 
 @pytest.fixture
-def mock_cloud_sql_module() -> Generator[MagicMock, None, None]:
+def mock_cloud_sql_module(monkeypatch: pytest.MonkeyPatch) -> Generator[MagicMock, None, None]:
     """Create and register mock google.cloud.sql module."""
     mock_connector_class = MagicMock()
     mock_module = MagicMock()
     mock_module.connector.Connector = mock_connector_class
 
-    sys.modules["google.cloud.sql"] = mock_module
-    sys.modules["google.cloud.sql.connector"] = mock_module.connector
-    reset_dependency_cache("google.cloud.sql.connector")
-
-    yield mock_connector_class
-
-    sys.modules.pop("google.cloud.sql", None)
-    sys.modules.pop("google.cloud.sql.connector", None)
-    reset_dependency_cache("google.cloud.sql.connector")
+    try:
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setitem(sys.modules, "google.cloud.sql", mock_module)
+            patch_ctx.setitem(sys.modules, "google.cloud.sql.connector", mock_module.connector)
+            reset_dependency_cache("google.cloud.sql.connector")
+            yield mock_connector_class
+    finally:
+        reset_dependency_cache("google.cloud.sql.connector")
 
 
 def test_cloud_sql_defaults_to_false() -> None:

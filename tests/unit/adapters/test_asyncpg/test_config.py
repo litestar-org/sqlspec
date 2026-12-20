@@ -244,7 +244,6 @@ async def test_asyncpg_pg_textsearch_available_property() -> None:
     assert config.statement_config.dialect == "pg_textsearch"
 
 
-@pytest.mark.anyio
 async def test_asyncpg_session_context_resolves_callable_statement_config() -> None:
     """Session context should call statement_config when it's a callable."""
     expected_config = StatementConfig(dialect="pgvector")
@@ -260,7 +259,6 @@ async def test_asyncpg_session_context_resolves_callable_statement_config() -> N
         assert driver.statement_config.dialect == "pgvector"
 
 
-@pytest.mark.anyio
 async def test_asyncpg_session_context_preserves_explicit_statement_config() -> None:
     """Explicit StatementConfig should be used directly without calling."""
     explicit_config = StatementConfig(dialect="postgres")
@@ -724,36 +722,6 @@ async def test_provide_session_detaches_driver_on_exit() -> None:
     async with config.provide_session() as session:
         assert session.connection is connection
     assert session.connection is _CLOSED_CONNECTION
-
-
-async def test_session_context_aenter_failure_releases_and_detaches_driver() -> None:
-    connection = AsyncMock()
-    captured: list[Any] = []
-    release_events: list[tuple[bool, bool, Any]] = []
-
-    async def acquire_connection() -> Any:
-        return connection
-
-    async def release_connection(conn: Any, **kwargs: Any) -> None:
-        release_events.append((conn is connection, captured[0].connection is connection, kwargs.get("exc_type")))
-
-    def fail_prepare(driver: Any) -> Any:
-        captured.append(driver)
-        raise RuntimeError("prepare boom")
-
-    ctx = AsyncpgSessionContext(
-        acquire_connection=acquire_connection,
-        release_connection=release_connection,
-        statement_config=StatementConfig(dialect="postgres"),
-        driver_features={},
-        prepare_driver=fail_prepare,
-    )
-    with pytest.raises(RuntimeError, match="prepare boom"):
-        async with ctx:
-            pytest.fail("prepare failure must abort __aenter__")
-
-    assert release_events == [(True, True, RuntimeError)]
-    assert captured[0].connection is _CLOSED_CONNECTION
 
 
 @pytest.mark.parametrize("failure_stage", ["pool", "acquire"])

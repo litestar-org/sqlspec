@@ -732,7 +732,7 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
         self._like_table = source_table
         return self
 
-    def tablespace(self, name: str) -> "Self":
+    def tablespace(self, name: object) -> "Self":
         """Set tablespace for the table."""
         self._tablespace = _validate_clause_identifier(name, label="tablespace")
         return self
@@ -893,7 +893,7 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
         self._constraints.append(constraint)
         return self
 
-    def engine(self, engine_name: str) -> "Self":
+    def engine(self, engine_name: object) -> "Self":
         """Set storage engine (MySQL/MariaDB)."""
         self._table_options["engine"] = _validate_clause_identifier(engine_name, label="table engine")
         return self
@@ -913,7 +913,7 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
         self._table_options["comment"] = comment_text
         return self
 
-    def with_option(self, key: str, value: "Any") -> "Self":
+    def with_option(self, key: object, value: "Any") -> "Self":
         """Add custom table option."""
         self._table_options[_validate_clause_identifier(key, label="table option key")] = value
         return self
@@ -1635,7 +1635,7 @@ class CreateIndex(DDLBuilder, _IfNotExistsDDLMixin):
         self._unique = True
         return self
 
-    def using(self, method: str) -> Self:
+    def using(self, method: object) -> Self:
         self._using = _validate_clause_identifier(method, label="index method")
         return self
 
@@ -2156,15 +2156,15 @@ class CreateMaterializedView(DDLBuilder, _IfNotExistsDDLMixin):
         self._refresh_mode = mode
         return self
 
-    def storage_parameter(self, key: str, value: Any) -> Self:
+    def storage_parameter(self, key: object, value: Any) -> Self:
         self._storage_parameters[_validate_clause_identifier(key, label="storage parameter key")] = value
         return self
 
-    def tablespace(self, name: str) -> Self:
+    def tablespace(self, name: object) -> Self:
         self._tablespace = _validate_clause_identifier(name, label="tablespace")
         return self
 
-    def using_index(self, index_name: str) -> Self:
+    def using_index(self, index_name: object) -> Self:
         self._using_index = _validate_clause_identifier(index_name, label="index name")
         return self
 
@@ -2722,12 +2722,12 @@ class CreateSequence(DDLBuilder):
         sequence_name: str,
         schema: "str | None" = None,
         if_not_exists: bool = False,
-        start_with: "int | None" = None,
-        increment_by: "int | None" = None,
-        min_value: "int | None" = None,
-        max_value: "int | None" = None,
+        start_with: object = None,
+        increment_by: object = None,
+        min_value: object = None,
+        max_value: object = None,
         cycle: bool = False,
-        cache: "int | None" = None,
+        cache: object = None,
         dialect: "DialectType" = None,
     ) -> None:
         super().__init__(dialect=dialect)
@@ -2758,22 +2758,22 @@ class CreateSequence(DDLBuilder):
         self._if_not_exists = True
         return self
 
-    def start_with(self, value: int) -> Self:
+    def start_with(self, value: object) -> Self:
         """Set the START WITH value for the sequence."""
         self._start_with = self._coerce_int_argument(value, name="start_with")
         return self
 
-    def increment_by(self, value: int) -> Self:
+    def increment_by(self, value: object) -> Self:
         """Set the INCREMENT BY value for the sequence."""
         self._increment_by = self._coerce_int_argument(value, name="increment_by")
         return self
 
-    def min_value(self, value: int) -> Self:
+    def min_value(self, value: object) -> Self:
         """Set the MINVALUE for the sequence."""
         self._min_value = self._coerce_int_argument(value, name="min_value")
         return self
 
-    def max_value(self, value: int) -> Self:
+    def max_value(self, value: object) -> Self:
         """Set the MAXVALUE for the sequence."""
         self._max_value = self._coerce_int_argument(value, name="max_value")
         return self
@@ -2788,7 +2788,7 @@ class CreateSequence(DDLBuilder):
         self._cycle = False
         return self
 
-    def cache(self, value: int) -> Self:
+    def cache(self, value: object) -> Self:
         """Set the CACHE size for the sequence."""
         self._cache = self._coerce_int_argument(value, name="cache")
         return self
@@ -3117,14 +3117,14 @@ def _normalize_metadata_row(item: Any) -> dict[str, Any]:
     """Normalize a metadata mapping, ObjectMetadata, or ForeignKeyMetadata into a dict."""
     if type(item) is dict and "attributes" not in item and "identity" not in item and all(type(k) is str for k in item):
         return item
-    if isinstance(item, Mapping):
+    if type(item) is dict or isinstance(item, Mapping):
         result: dict[str, Any] = {str(k): v for k, v in item.items()}
         nested_attrs = result.get("attributes")
-        if isinstance(nested_attrs, Mapping):
+        if type(nested_attrs) is dict or isinstance(nested_attrs, Mapping):
             for k, v in nested_attrs.items():
                 result.setdefault(str(k), v)
         nested_ident = result.get("identity")
-        if isinstance(nested_ident, Mapping):
+        if type(nested_ident) is dict or isinstance(nested_ident, Mapping):
             if nested_ident.get("name") is not None:
                 result.setdefault("name", nested_ident["name"])
             if nested_ident.get("schema") is not None:
@@ -3150,7 +3150,7 @@ def _normalize_metadata_row(item: Any) -> dict[str, Any]:
 
     ident = getattr(item, "identity", None)
     attrs = getattr(item, "attributes", None)
-    if isinstance(ident, ObjectIdentity) and isinstance(attrs, Mapping):
+    if isinstance(ident, ObjectIdentity) and (type(attrs) is dict or isinstance(attrs, Mapping)):
         result = {str(k): v for k, v in attrs.items()}
         result.setdefault("name", ident.name)
         if ident.schema is not None:
@@ -3160,7 +3160,7 @@ def _normalize_metadata_row(item: Any) -> dict[str, Any]:
     asdict_fn = getattr(item, "_asdict", None)
     if callable(asdict_fn):
         asdict_res = asdict_fn()
-        if isinstance(asdict_res, Mapping):
+        if type(asdict_res) is dict or isinstance(asdict_res, Mapping):
             return {str(k): v for k, v in asdict_res.items()}
 
     field_names = getattr(type(item), "__struct_fields__", None) or getattr(type(item), "__slots__", None)
@@ -3209,7 +3209,7 @@ def _split_metadata_columns(value: Any) -> list[str]:
             for part in value.split(",")
             if part.strip()
         ]
-    if isinstance(value, Sequence):
+    if type(value) is list or type(value) is tuple or isinstance(value, Sequence):
         return [str(part).strip() for part in value if str(part).strip()]
     return [str(value).strip()] if str(value).strip() else []
 
@@ -3891,7 +3891,7 @@ def _metadata_index_descending_flags(row: Mapping[str, Any], count: int) -> list
         raw_orders.split(",")
         if isinstance(raw_orders, str)
         else list(raw_orders)
-        if isinstance(raw_orders, Sequence)
+        if (type(raw_orders) is list or type(raw_orders) is tuple or isinstance(raw_orders, Sequence))
         else [raw_orders]
     )
     flags = [
@@ -4395,7 +4395,10 @@ def _infer_value_category(values: "Sequence[Any]") -> str:
         return "interval"
     if all(isinstance(val, (bytes, bytearray, memoryview)) for val in values):
         return "blob"
-    if all(isinstance(val, (Mapping, list, tuple)) for val in values):
+    if all(
+        type(val) is dict or type(val) is list or type(val) is tuple or isinstance(val, (Mapping, list, tuple))
+        for val in values
+    ):
         return "json"
     return "text"
 
@@ -4464,7 +4467,12 @@ def _validate_clause_identifier(value: Any, *, label: str) -> str:
     return value
 
 
-_FORBIDDEN_CLAUSE_NODES: Final = (*_FORBIDDEN_STATEMENT_NODES, exp.Select, exp.Subquery, exp.SetOperation)
+_FORBIDDEN_CLAUSE_NODES: Final[tuple[type[exp.Expr], ...]] = (
+    *_FORBIDDEN_STATEMENT_NODES,
+    exp.Select,
+    exp.Subquery,
+    exp.SetOperation,
+)
 
 
 def _check_ddl_expression_nodes(expression: exp.Expr, *, label: str, text: Any) -> exp.Expr:

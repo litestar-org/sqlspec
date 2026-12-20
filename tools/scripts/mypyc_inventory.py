@@ -43,6 +43,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Deferred request sessions compile with the driver package; attribute forwarding uses explicit getattr.",
     },
+    "sqlspec/driver/_pool.py": {
+        "classification": "compile_now",
+        "reason": "Shared compiled sync bounded, task-scoped, and async bounded connection pool bases using librt.threading.Lock and librt.time.time.",
+    },
     "sqlspec/adapters/oracledb/_plugins.py": {
         "classification": "keep_interpreted",
         "reason": "Cold-path Oracle cloud plugin loaders and SDK hook registry mutate dynamic module registries under RLock.",
@@ -122,6 +126,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
     "sqlspec/storage/_arrow_payload.py": {
         "classification": "hard_block",
         "reason": "Direct PyArrow encode/decode boundary remains interpreted.",
+    },
+    "sqlspec/storage/_arrow_stream.py": {
+        "classification": "hard_block",
+        "reason": "Direct PyArrow batch streaming and Parquet/CSV/JSONL/IPC boundary stays interpreted.",
     },
     "sqlspec/storage/registry.py": {
         "classification": "compile_now",
@@ -694,9 +702,29 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Schema dump and struct-aware conversion are already compiled and actively optimized.",
     },
+    "sqlspec/utils/concurrency/_loops.py": {
+        "classification": "compile_now",
+        "reason": "Universal lazy event loop backend discovery, GIL quarantine, and asyncio.Runner helpers compile without eager third-party loop imports.",
+    },
+    "sqlspec/utils/concurrency/_portal.py": {
+        "classification": "compile_now",
+        "reason": "Thread-safe background event-loop portal provider and singleton manager compile natively.",
+    },
+    "sqlspec/utils/concurrency/_pool.py": {
+        "classification": "compile_now",
+        "reason": "Hot async/sync bridge, managed executor pool, loop-sharded resources, and CapacityLimiter compile natively.",
+    },
+    "sqlspec/utils/concurrency/_tasks.py": {
+        "classification": "compile_now",
+        "reason": "Native asyncio cleanup shielding and cancellation checkpoint helpers compile natively.",
+    },
+    "sqlspec/utils/portal.py": {
+        "classification": "compile_now",
+        "reason": "Compiled compatibility shim re-exporting sqlspec.utils.concurrency._portal.",
+    },
     "sqlspec/utils/sync_tools.py": {
         "classification": "compile_now",
-        "reason": "Hot async bridge helpers are already in the include set.",
+        "reason": "Compiled compatibility shim re-exporting sqlspec.utils.concurrency._pool.",
     },
     "sqlspec/utils/env.py": {
         "classification": "compile_now",
@@ -786,6 +814,7 @@ PRESERVED_EXCLUSIONS: frozenset[str] = frozenset({
     "sqlspec/driver/_wire_arrow.py",
     "sqlspec/utils/arrow_helpers.py",
     "sqlspec/storage/_arrow_payload.py",
+    "sqlspec/storage/_arrow_stream.py",
     "sqlspec/adapters/**/data_dictionary.py",
     "sqlspec/data_dictionary/dialects/**/dictionary.py",
     "sqlspec/migrations/commands.py",

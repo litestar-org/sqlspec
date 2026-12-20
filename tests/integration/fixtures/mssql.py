@@ -1,9 +1,11 @@
 """Shared SQL Server integration fixtures."""
 
 import contextlib
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import filelock
 import pytest
 from pytest_databases.docker.mssql import MSSQLService
 
@@ -49,8 +51,14 @@ _STORE_EXTENSION_CONFIG: dict[str, Any] = {"litestar": {"session_table": _STORE_
 
 
 def ensure_mssql_migration_login(mssql_service: MSSQLService) -> None:
-    """Ensure SQL Server migration login and database user exist with db_owner membership."""
-    mssql_service.ensure_login(MSSQL_MIGRATION_LOGIN, MSSQL_MIGRATION_PASSWORD)
+    """Ensure SQL Server migration login and database user exist with db_owner membership.
+
+    Serializes server-scoped login creation across xdist workers with a host-local file lock so
+    concurrent worker databases never race on ``CREATE LOGIN``.
+    """
+    lock_path = Path(tempfile.gettempdir()) / f"sqlspec-mssql-login-{mssql_service.host}-{mssql_service.port}.lock"
+    with filelock.FileLock(str(lock_path)):
+        mssql_service.ensure_login(MSSQL_MIGRATION_LOGIN, MSSQL_MIGRATION_PASSWORD)
 
 
 @pytest.fixture(scope="session")
@@ -134,7 +142,7 @@ def events_config_pymssql(mssql_service: MSSQLService, tmp_path: Path) -> "Calla
 
 @pytest.fixture
 async def contract_mssql_python_store(mssql_service: MSSQLService) -> "AsyncGenerator[MssqlPythonStore, None]":
-    """Provide a ready mssql-python Litestar store for contract tests."""
+    """Provide a clean mssql-python Litestar store with an isolated table schema per test."""
     pytest.importorskip("mssql_python")
     pytest.importorskip("litestar")
     config = MssqlPythonConfig(
@@ -144,23 +152,28 @@ async def contract_mssql_python_store(mssql_service: MSSQLService) -> "AsyncGene
     with contextlib.suppress(Exception):
         with config.provide_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
+                cur.execute(
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks; "
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}"
+                )
             conn.commit()
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    with contextlib.suppress(Exception):
-        with config.provide_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
-            conn.commit()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        with contextlib.suppress(Exception):
+            with config.provide_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
+                conn.commit()
+        config.close_pool()
 
 
 @pytest.fixture
 async def contract_pymssql_store(mssql_service: MSSQLService) -> "AsyncGenerator[PymssqlStore, None]":
-    """Provide a ready pymssql Litestar store for contract tests."""
+    """Provide a clean pymssql Litestar store with an isolated table schema per test."""
     pytest.importorskip("pymssql")
     pytest.importorskip("litestar")
     config = PymssqlConfig(
@@ -170,18 +183,23 @@ async def contract_pymssql_store(mssql_service: MSSQLService) -> "AsyncGenerator
     with contextlib.suppress(Exception):
         with config.provide_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
+                cur.execute(
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks; "
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}"
+                )
             conn.commit()
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    with contextlib.suppress(Exception):
-        with config.provide_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
-            conn.commit()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        with contextlib.suppress(Exception):
+            with config.provide_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
+                conn.commit()
+        config.close_pool()
 
 
 @pytest.fixture(scope="session")

@@ -30,6 +30,11 @@ if TYPE_CHECKING:
 
     from sqlspec.adapters.aiosqlite._typing import AiosqliteConnection
 
+try:
+    from librt.time import time as _now
+except ImportError:
+    from time import time as _now
+
 __all__ = (
     "AiosqliteConnectTimeoutError",
     "AiosqliteConnectionPool",
@@ -92,7 +97,7 @@ class AiosqlitePoolConnection:
         """
         if self.idle_since is None:
             return 0.0
-        return time.time() - self.idle_since
+        return _now() - self.idle_since
 
     @property
     def is_closed(self) -> bool:
@@ -118,7 +123,7 @@ class AiosqlitePoolConnection:
 
     def mark_as_idle(self) -> None:
         """Mark connection as idle."""
-        self.idle_since = time.time()
+        self.idle_since = _now()
 
     def mark_unhealthy(self) -> None:
         """Mark connection as unhealthy."""
@@ -484,7 +489,7 @@ class AiosqliteConnectionPool:
             await end_transaction(raw_conn, commit=False)
             if self._reset_session_on_release:
                 await self._reset_connection(raw_conn)
-            connection.idle_since = time.time()
+            connection.idle_since = _now()
             self._queue.put_nowait(connection)
         except BaseException as e:
             reset_error = e
@@ -617,7 +622,7 @@ class AiosqliteConnectionPool:
         ):
             await self._retire_connection(connection)
             return
-        connection.idle_since = time.time()
+        connection.idle_since = _now()
         queue_full = False
         try:
             self._queue.put_nowait(connection)
@@ -1048,7 +1053,7 @@ class AiosqliteConnectionPool:
         connection = self._queue.get_nowait()
         idle_since = connection.idle_since
         if idle_since is not None and connection.is_healthy:
-            idle_time = time.time() - idle_since
+            idle_time = _now() - idle_since
             if idle_time <= self._health_check_interval and idle_time <= self._idle_timeout:
                 connection.idle_since = None
                 return connection
@@ -1074,7 +1079,7 @@ class AiosqliteConnectionPool:
         while not self._queue.empty():
             connection = self._queue.get_nowait()
             if connection.idle_since is not None:
-                idle_time = time.time() - connection.idle_since
+                idle_time = _now() - connection.idle_since
                 if idle_time <= self._health_check_interval and connection.is_healthy:
                     connection.idle_since = None
                     return connection

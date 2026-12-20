@@ -302,7 +302,6 @@ def test_adk_store_registration_validator_fails_fast_for_broken_store_mapping(mo
         SqliteConfig(connection_config={"database": ":memory:"}, extension_config={"adk": {}})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("store_path", "expected_table"),
     [

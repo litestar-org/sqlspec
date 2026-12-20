@@ -5,7 +5,7 @@ database dialects.
 """
 
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, final
 
 from mypy_extensions import mypyc_attr
 
@@ -61,7 +61,8 @@ class ExplainFormat(StrEnum):
     TRADITIONAL = "traditional"
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class ExplainOptions:
     """Configuration options for EXPLAIN statements.
 
@@ -135,26 +136,25 @@ class ExplainOptions:
             display_cursor: Use Oracle DBMS_XPLAN.DISPLAY_CURSOR instead of PLAN_TABLE
             xplan_format: Custom Oracle DBMS_XPLAN format string
         """
-        self.analyze = analyze
-        self.verbose = verbose
-        self.costs = costs
-        self.buffers = buffers
-        self.timing = timing
-        self.summary = summary
-        self.memory = memory
-        self.settings = settings
-        self.wal = wal
-        self.generic_plan = generic_plan
-        self.display_cursor = display_cursor
-        self.xplan_format = xplan_format
+        self.analyze: Final[bool] = analyze
+        self.verbose: Final[bool] = verbose
+        self.costs: Final[bool | None] = costs
+        self.buffers: Final[bool | None] = buffers
+        self.timing: Final[bool | None] = timing
+        self.summary: Final[bool | None] = summary
+        self.memory: Final[bool | None] = memory
+        self.settings: Final[bool | None] = settings
+        self.wal: Final[bool | None] = wal
+        self.generic_plan: Final[bool | None] = generic_plan
+        self.display_cursor: Final[bool | None] = display_cursor
+        self.xplan_format: Final[str | None] = xplan_format
 
+        resolved_format: ExplainFormat | None
         if format is not None:
-            if isinstance(format, ExplainFormat):
-                self.format: ExplainFormat | None = format
-            else:
-                self.format = ExplainFormat(format.lower())
+            resolved_format = format if isinstance(format, ExplainFormat) else ExplainFormat(format.lower())
         else:
-            self.format = None
+            resolved_format = None
+        self.format: Final[ExplainFormat | None] = resolved_format
 
     def __repr__(self) -> str:
         """String representation of ExplainOptions."""
@@ -180,6 +180,10 @@ class ExplainOptions:
     def __hash__(self) -> int:
         """Hash computation."""
         return hash(self._key())
+
+    def __reduce__(self) -> "tuple[type[ExplainOptions], tuple[Any, ...]]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (ExplainOptions, self._key())
 
     def copy(
         self,

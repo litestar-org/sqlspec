@@ -162,7 +162,6 @@ def test_coerce_json_parameters_sync_explicit_clob_remains_clob_on_oracle_18c(sy
     assert result["payload"] is sync_connection.createlob.return_value
 
 
-@pytest.mark.anyio
 async def test_coerce_json_parameters_async_oracle_18c_creates_utf8_blob_locator(async_connection: AsyncMock) -> None:
     """The async path awaits creation of the same textual JSON BLOB locator."""
     payload = {"kind": "async"}
@@ -237,7 +236,6 @@ def test_coerce_many_parameters_sync_resolves_json_storage_once(sync_connection:
     resolve_major.assert_called_once_with(sync_connection, None)
 
 
-@pytest.mark.anyio
 async def test_coerce_many_parameters_async_applies_json_coercion_to_every_row(async_connection: AsyncMock) -> None:
     """Async executemany coercion awaits locator creation for every row."""
     async_connection._sqlspec_oracle_major = 18
@@ -256,7 +254,6 @@ async def test_coerce_many_parameters_async_applies_json_coercion_to_every_row(a
     assert all(row["payload"] is async_connection.createlob.return_value for row in result)
 
 
-@pytest.mark.anyio
 async def test_coerce_many_parameters_async_preserves_unchanged_rows_without_version_resolution(
     async_connection: AsyncMock,
 ) -> None:
@@ -278,7 +275,6 @@ async def test_coerce_many_parameters_async_preserves_unchanged_rows_without_ver
     resolve_major.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_coerce_many_parameters_async_resolves_json_storage_once(async_connection: AsyncMock) -> None:
     """Async batches share one server-storage decision across JSON values."""
     rows = [{"id": 1, "payload": {"row": 1}}, {"id": 2, "payload": [{"row": 2}]}]
@@ -313,7 +309,6 @@ def test_oracle_sync_stream_source_coerces_json_filter_before_execute() -> None:
     assert parameters["payload"] is locator
 
 
-@pytest.mark.anyio
 async def test_oracle_async_stream_source_coerces_json_filter_before_execute() -> None:
     """Native async streaming awaits the same Oracle 18c BLOB locator bind path."""
     locator = MagicMock(name="BLOB")
@@ -703,7 +698,6 @@ def test_coerce_large_parameters_sync_positional_empty_tuple_passthrough(sync_co
     sync_connection.createlob.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_none_parameters_passthrough(async_connection: AsyncMock) -> None:
     result = await coerce_large_parameters_async(
         async_connection,
@@ -716,7 +710,6 @@ async def test_coerce_large_parameters_async_none_parameters_passthrough(async_c
     assert result is None
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_string_over_threshold_becomes_clob(async_connection: AsyncMock) -> None:
     params = {"content": "a" * 4001}
     result = await coerce_large_parameters_async(
@@ -733,7 +726,6 @@ async def test_coerce_large_parameters_async_string_over_threshold_becomes_clob(
     assert params["content"] == "a" * 4001
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_bytes_over_threshold_becomes_blob(async_connection: AsyncMock) -> None:
     params = {"data": b"\x00" * 2001}
     await coerce_large_parameters_async(
@@ -747,7 +739,6 @@ async def test_coerce_large_parameters_async_bytes_over_threshold_becomes_blob(a
     async_connection.createlob.assert_called_once_with(BLOB_TYPE, b"\x00" * 2001)
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_multibyte_string_byte_threshold(async_connection: AsyncMock) -> None:
     value = "一" * 2000
     params = {"content": value}
@@ -762,7 +753,6 @@ async def test_coerce_large_parameters_async_multibyte_string_byte_threshold(asy
     async_connection.createlob.assert_called_once_with(CLOB_TYPE, value)
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_clob_wrapper_short_value_routed_to_clob(
     async_connection: AsyncMock,
 ) -> None:
@@ -781,7 +771,6 @@ async def test_coerce_large_parameters_async_oracle_clob_wrapper_short_value_rou
     async_connection.createlob.assert_called_once_with(CLOB_TYPE, "short text")
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_clob_wrapper_bytes_decoded_to_str(
     async_connection: AsyncMock,
 ) -> None:
@@ -800,7 +789,6 @@ async def test_coerce_large_parameters_async_oracle_clob_wrapper_bytes_decoded_t
     async_connection.createlob.assert_called_once_with(CLOB_TYPE, "some bytes")
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_blob_wrapper_short_value_routed_to_blob(
     async_connection: AsyncMock,
 ) -> None:
@@ -819,7 +807,6 @@ async def test_coerce_large_parameters_async_oracle_blob_wrapper_short_value_rou
     async_connection.createlob.assert_called_once_with(BLOB_TYPE, b"short")
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_blob_wrapper_str_encoded_to_bytes(
     async_connection: AsyncMock,
 ) -> None:
@@ -838,7 +825,6 @@ async def test_coerce_large_parameters_async_oracle_blob_wrapper_str_encoded_to_
     async_connection.createlob.assert_called_once_with(BLOB_TYPE, b"text")
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_json_wrapper_unwrapped_to_value(
     async_connection: AsyncMock,
 ) -> None:
@@ -859,7 +845,6 @@ async def test_coerce_large_parameters_async_oracle_json_wrapper_unwrapped_to_va
     async_connection.createlob.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_threshold_override_keeps_5000_byte_str_as_varchar2(
     async_connection: AsyncMock,
 ) -> None:
@@ -878,7 +863,6 @@ async def test_coerce_large_parameters_async_threshold_override_keeps_5000_byte_
     async_connection.createlob.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_clob_wrapper_unwrapped_in_positional_tuple(
     async_connection: AsyncMock,
 ) -> None:
@@ -897,7 +881,6 @@ async def test_coerce_large_parameters_async_oracle_clob_wrapper_unwrapped_in_po
     assert result[0] == 1
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_blob_wrapper_unwrapped_in_positional_list(
     async_connection: AsyncMock,
 ) -> None:
@@ -916,7 +899,6 @@ async def test_coerce_large_parameters_async_oracle_blob_wrapper_unwrapped_in_po
     assert result[0] == 1
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_oracle_json_wrapper_unwrapped_in_positional_tuple(
     async_connection: AsyncMock,
 ) -> None:
@@ -936,7 +918,6 @@ async def test_coerce_large_parameters_async_oracle_json_wrapper_unwrapped_in_po
     assert result[1] is wrapped
 
 
-@pytest.mark.anyio
 async def test_coerce_large_parameters_async_positional_tuple_str_over_threshold_becomes_clob(
     async_connection: AsyncMock,
 ) -> None:

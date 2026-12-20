@@ -11,7 +11,7 @@ from sqlspec.core.config_runtime import (
     is_postgres_extension_active,
     resolve_postgres_extension_state,
 )
-from sqlspec.core.statement import StatementConfig
+from sqlspec.core.statement import StatementConfig, get_default_config
 
 
 def test_build_postgres_extension_probe_names_pg_textsearch() -> None:
@@ -96,3 +96,24 @@ def test_resolve_postgres_extension_state_preserves_explicit_dialect() -> None:
     assert pdb_avail is True
     assert features["active_extensions"] == detected
     assert is_postgres_extension_active(features, "pg_textsearch") is True
+
+
+def test_get_default_config_is_cached() -> None:
+    """Verify repeated calls to ``get_default_config`` return the same cached instance."""
+    config1 = get_default_config()
+    config2 = get_default_config()
+
+    assert config1 is config2
+
+
+def test_default_config_immutability_check() -> None:
+    """Verify mutations to the shared cached default config are visible across calls and restored afterward."""
+    config1 = get_default_config()
+    original_parsing = config1.enable_parsing
+
+    try:
+        config1.enable_parsing = not original_parsing
+        config2 = get_default_config()
+        assert config2.enable_parsing == config1.enable_parsing
+    finally:
+        config1.enable_parsing = original_parsing

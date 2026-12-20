@@ -39,8 +39,6 @@ from tests.unit.adapters.test_db2._fakes import (
 
 VERSION_COLUMNS = ("service_level", "bld_level", "fixpack_num", "inst_name")
 
-pytestmark = pytest.mark.anyio
-
 
 class DictionaryCase:
     """One data dictionary (sync or async) called through the matching driver.

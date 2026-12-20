@@ -1,7 +1,6 @@
 """Compiled schema converter registry, value coercion, and unified tuple hydration."""
 
 import datetime as dt
-import threading
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -31,12 +30,17 @@ from sqlspec.utils.schema._coercers import (
     partial_evict_dict,
 )
 from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
-from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK, MSGSPEC_CODEC
+from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK, MSGSPEC_CODEC, _is_msgspec_target
 from sqlspec.utils.schema._pydantic import PYDANTIC_CODEC
-from sqlspec.utils.type_guards import is_attrs_schema, is_dataclass, is_msgspec_struct, is_pydantic_model, is_typed_dict
+from sqlspec.utils.type_guards import is_attrs_schema, is_dataclass, is_pydantic_model, is_typed_dict
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary._types import ForeignKeyMetadata
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "SCHEMA_CONVERTER_REGISTRY",
@@ -67,12 +71,13 @@ _TYPED_DICT_CONVERT: Final[Callable[[Any, Any], Any]] = DATACLASS_CODEC.convert_
 _FOREIGN_KEY_METADATA_CONVERT: Final[Callable[[Any, Any], Any]] = DATACLASS_CODEC.convert_foreign_key_metadata
 _ATTRS_CONVERT: Final[Callable[[Any, Any], Any]] = ATTRS_CODEC.convert
 
-_HYDRATOR_UNKNOWN: Final[int] = -1
-_HYDRATOR_NONE: Final[int] = 0
-_HYDRATOR_MSGSPEC: Final[int] = 1
-_HYDRATOR_PYDANTIC: Final[int] = 2
-_HYDRATOR_DATACLASS: Final[int] = 3
-_HYDRATOR_ATTRS: Final[int] = 4
+_HydratorDispatch = tuple[
+    Callable[[Any, list[str], Any], Any], Callable[[list[Any], list[str], Any], "list[Any] | None"]
+]
+_MSGSPEC_HYDRATORS: Final[_HydratorDispatch] = (MSGSPEC_CODEC.hydrate_row, MSGSPEC_CODEC.hydrate_rows)
+_PYDANTIC_HYDRATORS: Final[_HydratorDispatch] = (PYDANTIC_CODEC.hydrate_row, PYDANTIC_CODEC.hydrate_rows)
+_DATACLASS_HYDRATORS: Final[_HydratorDispatch] = (DATACLASS_CODEC.hydrate_row, DATACLASS_CODEC.hydrate_rows)
+_ATTRS_HYDRATORS: Final[_HydratorDispatch] = (ATTRS_CODEC.hydrate_row, ATTRS_CODEC.hydrate_rows)
 
 
 @final
@@ -83,8 +88,8 @@ class SchemaConverterRegistry:
     __slots__ = ("_cache", "_foreign_key_metadata_type", "_lock")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cache: dict[type, Callable[[Any, Any], Any] | None] = {}
+        self._lock: Final = _Lock()
+        self._cache: dict[Any, Callable[[Any, Any], Any] | None] = {}
         self._foreign_key_metadata_type: type[ForeignKeyMetadata] | None = None
 
     def reset_cache(self) -> None:
@@ -92,7 +97,7 @@ class SchemaConverterRegistry:
         with self._lock:
             self._cache = {}
 
-    def set_converter(self, schema_type: type, converter: "Callable[[Any, Any], Any] | None") -> None:
+    def set_converter(self, schema_type: Any, converter: "Callable[[Any, Any], Any] | None") -> None:
         """Register or override a converter entry for ``schema_type`` under the COW lock.
 
         Args:
@@ -100,13 +105,13 @@ class SchemaConverterRegistry:
             converter: Converter callable or ``None`` for unsupported types.
         """
         with self._lock:
-            new_cache: dict[type, Callable[[Any, Any], Any] | None] = partial_evict_dict(
+            new_cache: dict[Any, Callable[[Any, Any], Any] | None] = partial_evict_dict(
                 self._cache, _SCHEMA_CACHE_MAX_SIZE
             )
             new_cache[schema_type] = converter
             self._cache = new_cache
 
-    def get_converter(self, schema_type: type) -> "Callable[[Any, Any], Any] | None":
+    def get_converter(self, schema_type: Any) -> "Callable[[Any, Any], Any] | None":
         """Get the converter function for a schema type with bounded COW caching.
 
         Args:
@@ -115,7 +120,7 @@ class SchemaConverterRegistry:
         Returns:
             Converter callable if ``schema_type`` is a supported schema, ``None`` otherwise.
         """
-        cache_key: type = schema_type
+        cache_key: Any = schema_type
         cached = self._cache.get(cache_key, _CACHE_MISS)
         if cached is not _CACHE_MISS:
             return cast("Callable[[Any, Any], Any] | None", cached)
@@ -124,7 +129,7 @@ class SchemaConverterRegistry:
             conv: Callable[[Any, Any], Any] | None = _TYPED_DICT_CONVERT
         elif is_dataclass(schema_type):
             conv = _DATACLASS_CONVERT
-        elif is_msgspec_struct(schema_type):
+        elif _is_msgspec_target(schema_type):
             conv = _MSGSPEC_CONVERT
         elif is_pydantic_model(schema_type):
             conv = _PYDANTIC_CONVERT
@@ -140,9 +145,7 @@ class SchemaConverterRegistry:
             existing = current.get(cache_key, _CACHE_MISS)
             if existing is not _CACHE_MISS:
                 return cast("Callable[[Any, Any], Any] | None", existing)
-            new_cache: dict[type, Callable[[Any, Any], Any] | None] = partial_evict_dict(
-                current, _SCHEMA_CACHE_MAX_SIZE
-            )
+            new_cache: dict[Any, Callable[[Any, Any], Any] | None] = partial_evict_dict(current, _SCHEMA_CACHE_MAX_SIZE)
             new_cache[cache_key] = conv
             self._cache = new_cache
         return conv
@@ -168,16 +171,16 @@ class TupleHydrator:
     __slots__ = ("_kind_cache", "_lock", "_registry")
 
     def __init__(self, registry: SchemaConverterRegistry) -> None:
-        self._registry = registry
-        self._lock = threading.Lock()
-        self._kind_cache: dict[type[Any], int] = {}
+        self._registry: Final[SchemaConverterRegistry] = registry
+        self._lock: Final = _Lock()
+        self._kind_cache: dict[Any, _HydratorDispatch | None] = {}
 
     def reset_cache(self) -> None:
         """Clear all cached tuple hydrator dispatch entries."""
         with self._lock:
             self._kind_cache = {}
 
-    def hydrate_rows(self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]) -> "list[Any] | None":
+    def hydrate_rows(self, rows: "list[Any]", column_names: "list[str]", schema_type: Any) -> "list[Any] | None":
         """Directly hydrate tuple rows into schema instances across supported schema libraries.
 
         Args:
@@ -188,18 +191,15 @@ class TupleHydrator:
         Returns:
             List of hydrated schema instances, or ``None`` when fallback is required.
         """
-        kind = self._get_kind(schema_type)
-        if kind == _HYDRATOR_MSGSPEC:
-            return MSGSPEC_CODEC.hydrate_rows(rows, column_names, schema_type) if MSGSPEC_INSTALLED else None
-        if kind == _HYDRATOR_PYDANTIC:
-            return PYDANTIC_CODEC.hydrate_rows(rows, column_names, schema_type)
-        if kind == _HYDRATOR_DATACLASS:
-            return DATACLASS_CODEC.hydrate_rows(rows, column_names, schema_type)
-        if kind == _HYDRATOR_ATTRS:
-            return ATTRS_CODEC.hydrate_rows(rows, column_names, schema_type)
-        return None
+        cached = self._kind_cache.get(schema_type, _CACHE_MISS)
+        dispatch = (
+            self._resolve_dispatch(schema_type) if cached is _CACHE_MISS else cast("_HydratorDispatch | None", cached)
+        )
+        if dispatch is None:
+            return None
+        return dispatch[1](rows, column_names, schema_type)
 
-    def hydrate_row(self, row: Any, column_names: "list[str]", schema_type: type[Any]) -> Any:
+    def hydrate_row(self, row: Any, column_names: "list[str]", schema_type: Any) -> Any:
         """Directly hydrate one tuple row into a schema instance across supported schema libraries.
 
         Args:
@@ -210,47 +210,35 @@ class TupleHydrator:
         Returns:
             Hydrated schema instance, or ``_TUPLE_HYDRATE_FALLBACK`` when fallback is required.
         """
-        if type(row) is not tuple:
+        cached = self._kind_cache.get(schema_type, _CACHE_MISS)
+        dispatch = (
+            self._resolve_dispatch(schema_type) if cached is _CACHE_MISS else cast("_HydratorDispatch | None", cached)
+        )
+        if dispatch is None:
             return _TUPLE_HYDRATE_FALLBACK
-        kind = self._get_kind(schema_type)
-        if kind == _HYDRATOR_MSGSPEC:
-            return (
-                MSGSPEC_CODEC.hydrate_row(row, column_names, schema_type)
-                if MSGSPEC_INSTALLED
-                else _TUPLE_HYDRATE_FALLBACK
-            )
-        if kind == _HYDRATOR_PYDANTIC:
-            return PYDANTIC_CODEC.hydrate_row(row, column_names, schema_type)
-        if kind == _HYDRATOR_DATACLASS:
-            return DATACLASS_CODEC.hydrate_row(row, column_names, schema_type)
-        if kind == _HYDRATOR_ATTRS:
-            return ATTRS_CODEC.hydrate_row(row, column_names, schema_type)
-        return _TUPLE_HYDRATE_FALLBACK
+        return dispatch[0](row, column_names, schema_type)
 
-    def _get_kind(self, schema_type: type[Any]) -> int:
-        cached = self._kind_cache.get(schema_type, _HYDRATOR_UNKNOWN)
-        if cached != _HYDRATOR_UNKNOWN:
-            return cached
+    def _resolve_dispatch(self, schema_type: Any) -> "_HydratorDispatch | None":
         conv = self._registry.get_converter(schema_type)
         if conv is _MSGSPEC_CONVERT or conv == _MSGSPEC_CONVERT:
-            kind = _HYDRATOR_MSGSPEC
+            dispatch: _HydratorDispatch | None = _MSGSPEC_HYDRATORS if MSGSPEC_INSTALLED else None
         elif conv is _PYDANTIC_CONVERT or conv == _PYDANTIC_CONVERT:
-            kind = _HYDRATOR_PYDANTIC
+            dispatch = _PYDANTIC_HYDRATORS
         elif conv is _DATACLASS_CONVERT or conv == _DATACLASS_CONVERT:
-            kind = _HYDRATOR_DATACLASS
+            dispatch = _DATACLASS_HYDRATORS
         elif conv is _ATTRS_CONVERT or conv == _ATTRS_CONVERT:
-            kind = _HYDRATOR_ATTRS
+            dispatch = _ATTRS_HYDRATORS
         else:
-            kind = _HYDRATOR_NONE
+            dispatch = None
         with self._lock:
             current = self._kind_cache
-            existing = current.get(schema_type, _HYDRATOR_UNKNOWN)
-            if existing != _HYDRATOR_UNKNOWN:
-                return existing
-            new_cache: dict[type[Any], int] = partial_evict_dict(current, _SCHEMA_CACHE_MAX_SIZE)
-            new_cache[schema_type] = kind
+            existing = current.get(schema_type, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("_HydratorDispatch | None", existing)
+            new_cache: dict[Any, _HydratorDispatch | None] = partial_evict_dict(current, _SCHEMA_CACHE_MAX_SIZE)
+            new_cache[schema_type] = dispatch
             self._kind_cache = new_cache
-        return kind
+        return dispatch
 
 
 SCHEMA_CONVERTER_REGISTRY: Final[SchemaConverterRegistry] = SchemaConverterRegistry()
@@ -365,6 +353,10 @@ def to_value_type(value: Any, value_type: "type[ValueT]") -> "ValueT":
 
     schema_converter = SCHEMA_CONVERTER_REGISTRY.get_converter(value_type)
     if schema_converter is not None:
+        if isinstance(value, (str, bytes, bytearray, memoryview)) and (
+            schema_converter is _MSGSPEC_CONVERT or schema_converter == _MSGSPEC_CONVERT
+        ):
+            return cast("ValueT", MSGSPEC_CODEC.decode_json_value(value, value_type))
         if isinstance(value, (str, bytes)) and (
             schema_converter is _PYDANTIC_CONVERT or schema_converter == _PYDANTIC_CONVERT
         ):
@@ -379,7 +371,7 @@ def to_value_type(value: Any, value_type: "type[ValueT]") -> "ValueT":
         raise with_cause(TypeError(msg), e) from e
 
 
-def try_hydrate_tuple_rows(rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]) -> "list[Any] | None":
+def try_hydrate_tuple_rows(rows: "list[Any]", column_names: "list[str]", schema_type: Any) -> "list[Any] | None":
     """Directly hydrate tuple rows into flat schema instances across supported libraries.
 
     Dispatches across msgspec Structs, Pydantic v2 BaseModels, flat positional
@@ -397,7 +389,7 @@ def try_hydrate_tuple_rows(rows: "list[Any]", column_names: "list[str]", schema_
     return TUPLE_HYDRATOR.hydrate_rows(rows, column_names, schema_type)
 
 
-def try_hydrate_tuple_row(row: Any, column_names: "list[str]", schema_type: type[Any]) -> Any:
+def try_hydrate_tuple_row(row: Any, column_names: "list[str]", schema_type: Any) -> Any:
     """Directly hydrate one tuple row into a flat schema instance across supported libraries.
 
     Returns ``_TUPLE_HYDRATE_FALLBACK`` when direct hydration is not applicable
@@ -414,14 +406,26 @@ def try_hydrate_tuple_row(row: Any, column_names: "list[str]", schema_type: type
     return TUPLE_HYDRATOR.hydrate_row(row, column_names, schema_type)
 
 
+def _warn_deprecated_msgspec_hydrator(deprecated_name: str, alternative: str) -> None:
+    from sqlspec.utils.deprecation import warn_deprecation
+
+    warn_deprecation(
+        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
+    )
+
+
 def try_hydrate_tuple_rows_to_msgspec(
-    rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]
+    rows: "list[Any]", column_names: "list[str]", schema_type: Any
 ) -> "list[Any] | None":
     """Directly hydrate tuple rows into flat ``msgspec.Struct`` instances without temporary dicts.
+
+    .. deprecated:: 0.77.0
+        Use :func:`try_hydrate_tuple_rows` instead. Will be removed in SQLSpec 0.78.0.
 
     Returns ``None`` when direct hydration is not applicable or structural preconditions fail
     so the caller falls back to :func:`to_schema`.
     """
+    _warn_deprecated_msgspec_hydrator("try_hydrate_tuple_rows_to_msgspec", "try_hydrate_tuple_rows")
     if not MSGSPEC_INSTALLED:
         return None
     conv = SCHEMA_CONVERTER_REGISTRY.get_converter(schema_type)
@@ -430,13 +434,15 @@ def try_hydrate_tuple_rows_to_msgspec(
     return MSGSPEC_CODEC.hydrate_rows(rows, column_names, schema_type)
 
 
-def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema_type: type[Any]) -> Any:
+def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema_type: Any) -> Any:
     """Directly hydrate one tuple row into a flat ``msgspec.Struct`` instance.
+
+    .. deprecated:: 0.77.0
+        Use :func:`try_hydrate_tuple_row` instead. Will be removed in SQLSpec 0.78.0.
 
     Returns ``_TUPLE_HYDRATE_FALLBACK`` when direct hydration is not applicable or fails validation.
     """
-    if type(row) is not tuple:
-        return _TUPLE_HYDRATE_FALLBACK
+    _warn_deprecated_msgspec_hydrator("try_hydrate_tuple_row_to_msgspec", "try_hydrate_tuple_row")
     if not MSGSPEC_INSTALLED:
         return _TUPLE_HYDRATE_FALLBACK
     conv = SCHEMA_CONVERTER_REGISTRY.get_converter(schema_type)
@@ -445,7 +451,7 @@ def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema
     return MSGSPEC_CODEC.hydrate_row(row, column_names, schema_type)
 
 
-def _get_schema_converter(schema_type: type) -> "Callable[[Any, Any], Any] | None":
+def _get_schema_converter(schema_type: Any) -> "Callable[[Any, Any], Any] | None":
     """Get the cached converter function for a schema type."""
     return SCHEMA_CONVERTER_REGISTRY.get_converter(schema_type)
 

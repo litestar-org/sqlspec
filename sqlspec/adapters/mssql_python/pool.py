@@ -1,7 +1,6 @@
 """mssql-python pool facade."""
 
 import contextlib
-import threading
 import warnings
 import weakref
 from typing import TYPE_CHECKING, Any, cast
@@ -15,6 +14,7 @@ from sqlspec.adapters.mssql_python._typing import (
     MssqlPythonPoolingManager,
 )
 from sqlspec.adapters.mssql_python.core import create_mapped_exception
+from sqlspec.driver._pool import SyncBoundedConnectionPool, _Lock
 from sqlspec.exceptions import (
     DatabaseConnectionError,
     ImproperConfigurationError,
@@ -29,18 +29,16 @@ if TYPE_CHECKING:
 __all__ = ("MssqlPythonConnectionPool",)
 
 _POOLING_PARAMS: "tuple[int, int, bool] | None" = None
-_POOL_LOCK = threading.Lock()
+_POOL_LOCK = _Lock()
 _ACTIVE_ENABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.WeakSet()
 _ACTIVE_DISABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.WeakSet()
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, weakrefs=True)
-class MssqlPythonConnectionPool:
+class MssqlPythonConnectionPool(SyncBoundedConnectionPool):
     """Small SQLSpec pool facade over mssql-python's driver-level pooling."""
 
     __slots__ = (
-        "__weakref__",
-        "_closed",
         "connect_kwargs",
         "connection_string",
         "enabled",
@@ -63,15 +61,21 @@ class MssqlPythonConnectionPool:
     ) -> None:
         """Initialize the pool facade and synchronize process-global mssql-python pooling state.
 
-        ``mssql-python`` auto-enables native DDBC connection pooling on the first
-        ``connect()`` call unless ``mssql_python.pooling(enabled=False)`` has been
-        called explicitly, so disabled pools must still initialize the driver state.
-        A pool created with ``require_unpooled=True`` refuses to start while native pooling is
-        enabled, and blocks enabled pools from starting while it remains open.
+        All instance attributes and inherited container slots are assigned before publishing
+        the pool instance to process-global weak sets.
 
         Raises:
             ImproperConfigurationError: Native pooling conflicts with an unpooled tenant pool.
         """
+        super().__init__(
+            min_size=0,
+            max_size=max_size,
+            timeout=0.0,
+            recycle_seconds=0,
+            health_check_interval=0.0,
+            enforce_fork_guard=False,
+            validate_bounds=False,
+        )
         self.connection_string = connection_string
         self.connect_kwargs = connect_kwargs or {}
         self.max_size = max_size
@@ -79,7 +83,6 @@ class MssqlPythonConnectionPool:
         self.enabled = enabled
         self.require_unpooled = require_unpooled
         self.on_connection_create = on_connection_create
-        self._closed = False
         global _POOLING_PARAMS
         new_params = (max_size, idle_timeout, True) if enabled else (0, 0, False)
         with _POOL_LOCK:
@@ -132,7 +135,7 @@ class MssqlPythonConnectionPool:
                 setattr(connection, "_sqlspec_initialized", True)
         return connection
 
-    def release(self, connection: "MssqlPythonConnection") -> None:
+    def release(self, connection: "MssqlPythonConnection", *, discard: bool = False) -> None:
         connection.close()
 
     def close(self) -> None:

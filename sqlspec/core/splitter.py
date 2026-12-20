@@ -15,7 +15,6 @@ MySQL, SQLite, DuckDB, BigQuery, Snowflake, and Databricks.
 
 import logging
 import re
-import threading
 from abc import abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable
@@ -29,6 +28,11 @@ from mypy_extensions import i64, mypyc_attr
 from sqlspec.core.cache import CacheKey, LRUCache
 from sqlspec.exceptions import SQLParsingError
 from sqlspec.utils.logging import get_logger
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "MAX_CACHEABLE_SCRIPT_BYTES",
@@ -123,10 +127,6 @@ _ORD_NINE: Final[i64] = 57
 _ORD_COLON: Final[i64] = 58
 _ORD_SEMI: Final[i64] = 59
 _ORD_UPPER_A: Final[i64] = 65
-_ORD_UPPER_E: Final[i64] = 69
-_ORD_UPPER_G: Final[i64] = 71
-_ORD_UPPER_N: Final[i64] = 78
-_ORD_UPPER_Q: Final[i64] = 81
 _ORD_UPPER_Z: Final[i64] = 90
 _ORD_LBRACKET: Final[i64] = 91
 _ORD_BACKSLASH: Final[i64] = 92
@@ -139,11 +139,6 @@ _ORD_LOWER_G: Final[i64] = 103
 _ORD_LOWER_N: Final[i64] = 110
 _ORD_LOWER_Q: Final[i64] = 113
 _ORD_LOWER_Z: Final[i64] = 122
-_ORD_E_PAIR: Final[frozenset[i64]] = frozenset({_ORD_UPPER_E, _ORD_LOWER_E})
-_ORD_G_PAIR: Final[frozenset[i64]] = frozenset({_ORD_UPPER_G, _ORD_LOWER_G})
-_ORD_N_PAIR: Final[frozenset[i64]] = frozenset({_ORD_UPPER_N, _ORD_LOWER_N})
-_ORD_Q_PAIR: Final[frozenset[i64]] = frozenset({_ORD_UPPER_Q, _ORD_LOWER_Q})
-_ORD_ORACLE_Q_STARTS: Final[frozenset[i64]] = frozenset({_ORD_UPPER_Q, _ORD_LOWER_Q, _ORD_UPPER_N, _ORD_LOWER_N})
 _WS_MASK_LO: Final[i64] = (
     (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31) | (1 << 32)
 )
@@ -327,6 +322,7 @@ class DialectConfig:
         return []
 
 
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _EagerDialectConfig(DialectConfig):
     """Private eager base for built-in dialect configurations."""
 
@@ -390,8 +386,12 @@ class _EagerDialectConfig(DialectConfig):
         return dict(self._SPECIAL_TERMINATORS)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class OracleDialectConfig(_EagerDialectConfig):
     """Configuration for Oracle PL/SQL dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "oracle"
     _BLOCK_STARTERS = ("BEGIN", "DECLARE", "CASE")
@@ -519,8 +519,12 @@ class OracleDialectConfig(_EagerDialectConfig):
         return True
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class TSQLDialectConfig(_EagerDialectConfig):
     """Configuration for T-SQL (SQL Server) dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "tsql"
     _BLOCK_STARTERS = ("BEGIN", "TRY")
@@ -536,8 +540,12 @@ class TSQLDialectConfig(_EagerDialectConfig):
         return [(TokenType.QUOTED_IDENTIFIER, _BRACKET_IDENTIFIER_PATTERN)]
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class PostgreSQLDialectConfig(_EagerDialectConfig):
     """Configuration for PostgreSQL dialect with dollar-quoted strings."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "postgresql"
     _BLOCK_STARTERS = ("CASE", "BEGIN ATOMIC")
@@ -557,8 +565,11 @@ class PostgreSQLDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class GenericDialectConfig(_EagerDialectConfig):
     """Generic SQL dialect configuration for standard SQL."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "generic"
     _BLOCK_STARTERS = ("BEGIN", "DECLARE", "CASE")
@@ -574,8 +585,11 @@ class GenericDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class MySQLDialectConfig(_EagerDialectConfig):
     """Configuration for MySQL dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "mysql"
     _BLOCK_STARTERS = ("BEGIN", "DECLARE", "CASE")
@@ -603,16 +617,22 @@ class MySQLDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SQLiteDialectConfig(_EagerDialectConfig):
     """Configuration for SQLite dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "sqlite"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DuckDBDialectConfig(_EagerDialectConfig):
     """Configuration for DuckDB dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "duckdb"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
@@ -630,14 +650,18 @@ class DuckDBDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class BigQueryDialectConfig(_EagerDialectConfig):
     """Configuration for BigQuery dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "bigquery"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DatabricksDialectConfig(_EagerDialectConfig):
     """Configuration for Databricks SQL and SQL Scripting blocks."""
 
@@ -659,14 +683,18 @@ class DatabricksDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class Db2DialectConfig(_EagerDialectConfig):
     """Configuration for IBM Db2 LUW scripts."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "db2"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SnowflakeDialectConfig(_EagerDialectConfig):
     """Configuration for Snowflake SQL and Snowflake Scripting blocks."""
 
@@ -1093,7 +1121,7 @@ def _build_ascii_masks(chars: str) -> "tuple[int, int]":
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False)
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _DialectScanFlags:
     """Precomputed lexical scan flags and trigger masks for built-in dialects."""
 
@@ -1243,9 +1271,9 @@ _DIALECT_CLASS_MAP: Final[dict[str, type[DialectConfig]]] = {
 
 _pattern_cache: LRUCache | None = None
 _result_cache: LRUCache | None = None
-_cache_lock = threading.Lock()
-_splitter_cache_lock = threading.Lock()
-_unknown_dialect_warning_lock = threading.Lock()
+_cache_lock: Final = _Lock()
+_splitter_cache_lock: Final = _Lock()
+_unknown_dialect_warning_lock: Final = _Lock()
 _MAX_WARNED_UNKNOWN_DIALECTS: Final[int] = 256
 _warned_unknown_dialects: OrderedDict[str, None] = OrderedDict()
 _splitter_cache: dict[tuple[str, bool], "StatementSplitter"] = {}
@@ -1477,12 +1505,12 @@ def _skip_oracle_q_string(sql: str, start: i64, length: i64) -> i64:
     if start > 0 and _is_ascii_ident_char(sql[start - 1]):
         return -1
     q_pos: i64 = start
-    c0: i64 = ord(sql[q_pos])
-    if c0 in _ORD_N_PAIR:
+    c0_lower: i64 = ord(sql[q_pos]) | _ASCII_CASE_BIT
+    if c0_lower == _ORD_LOWER_N:
         q_pos += 1
-        if q_pos >= length or ord(sql[q_pos]) not in _ORD_Q_PAIR:
+        if q_pos >= length or (ord(sql[q_pos]) | _ASCII_CASE_BIT) != _ORD_LOWER_Q:
             return -1
-    elif c0 not in _ORD_Q_PAIR:
+    elif c0_lower != _ORD_LOWER_Q:
         return -1
     if q_pos + 2 >= length or ord(sql[q_pos + 1]) != _ORD_SQUOTE:
         return -1
@@ -1574,7 +1602,7 @@ def _try_skip_literal_or_comment(sql: str, pos: i64, length: i64, code: i64, fla
         if flags.dollar_quote:
             return max(0, _skip_dollar_quoted(sql, pos, length))
         return 0
-    if code in _ORD_E_PAIR and flags.escape_strings:
+    if flags.escape_strings and (code | _ASCII_CASE_BIT) == _ORD_LOWER_E:
         if (
             pos + 1 < length
             and ord(sql[pos + 1]) == _ORD_SQUOTE
@@ -1582,8 +1610,12 @@ def _try_skip_literal_or_comment(sql: str, pos: i64, length: i64, code: i64, fla
         ):
             return _skip_quoted_backslash(sql, pos + 1, length, _ORD_SQUOTE)
         return 0
-    if flags.oracle_q_strings and code in _ORD_ORACLE_Q_STARTS:
-        return max(0, _skip_oracle_q_string(sql, pos, length))
+    if flags.oracle_q_strings:
+        lower_code: i64 = code | _ASCII_CASE_BIT
+        if lower_code == _ORD_LOWER_Q:
+            return max(0, _skip_oracle_q_string(sql, pos, length))
+        if lower_code == _ORD_LOWER_N:
+            return max(0, _skip_oracle_q_string(sql, pos, length))
     return 0
 
 
@@ -1840,10 +1872,15 @@ def _scan_split_fast(
             pos += 1
             continue
 
-        if code in {_ORD_LPAREN, _ORD_RPAREN}:
-            if code == _ORD_LPAREN:
-                paren_depth += 1
-            elif paren_depth > 0:
+        if code == _ORD_LPAREN:
+            paren_depth += 1
+            has_executable = True
+            last_non_ws_was_end = False
+            pos += 1
+            continue
+
+        if code == _ORD_RPAREN:
+            if paren_depth > 0:
                 paren_depth -= 1
             has_executable = True
             last_non_ws_was_end = False
@@ -1865,7 +1902,12 @@ def _scan_split_fast(
             pos += 1
             continue
 
-        if code == _ORD_BACKSLASH and has_mysql_g and pos + 1 < length and ord(sql[pos + 1]) in _ORD_G_PAIR:
+        if (
+            code == _ORD_BACKSLASH
+            and has_mysql_g
+            and pos + 1 < length
+            and (ord(sql[pos + 1]) | _ASCII_CASE_BIT) == _ORD_LOWER_G
+        ):
             if not block_stack and paren_depth == 0:
                 _append_trimmed_statement(
                     statements, sql, stmt_start, pos if strip_trailing_semicolon else pos + 2, has_executable
@@ -2023,12 +2065,14 @@ def _build_literal_or_comment_token(
         if "\n" in value:
             new_line = line + value.count("\n")
             new_line_start = pos + value.rfind("\n") + 1
-        if code in {_ORD_SQUOTE, _ORD_DOLLAR}:
+        if code == _ORD_SQUOTE:
             tok_type = TokenType.STRING_LITERAL
         elif code == _ORD_DQUOTE:
             tok_type = (
                 TokenType.STRING_LITERAL if (backslash_strings and not is_snowflake) else TokenType.QUOTED_IDENTIFIER
             )
+        elif code == _ORD_DOLLAR:
+            tok_type = TokenType.STRING_LITERAL
         else:
             tok_type = TokenType.QUOTED_IDENTIFIER
         return Token(tok_type, value, line, col, pos), skipped, new_line, new_line_start
@@ -2083,7 +2127,12 @@ def _tokenize_fast(sql: str, flags: _DialectScanFlags, dialect_cfg: DialectConfi
             continue
 
         if _MASK_LOW_LIMIT <= code < _MASK_HIGH_LIMIT and ((_WORD_START_MASK_HI >> (code - _MASK_LOW_LIMIT)) & 1) != 0:
-            if (escape_strings and code in _ORD_E_PAIR) or (oracle_q_strings and code in _ORD_ORACLE_Q_STARTS):
+            lower_code: i64 = code | _ASCII_CASE_BIT
+            if (
+                (escape_strings and lower_code == _ORD_LOWER_E)
+                or (oracle_q_strings and lower_code == _ORD_LOWER_Q)
+                or (oracle_q_strings and lower_code == _ORD_LOWER_N)
+            ):
                 skipped: i64 = _try_skip_literal_or_comment(sql, pos, length, code, flags)
                 if skipped > 0:
                     value = sql[pos:skipped]
@@ -2097,7 +2146,7 @@ def _tokenize_fast(sql: str, flags: _DialectScanFlags, dialect_cfg: DialectConfi
 
             if (
                 code != _ORD_UNDERSCORE
-                and ((kw_initial_mask >> ((code | _ASCII_CASE_BIT) - _ORD_LOWER_A)) & 1) != 0
+                and ((kw_initial_mask >> (lower_code - _ORD_LOWER_A)) & 1) != 0
                 and (pos == 0 or not _is_word_boundary_char(sql[pos - 1]))
             ):
                 kw_token, kw_end, is_batch_candidate = _scan_keyword_token_fast(sql, pos, length, flags, line, col)
@@ -2147,7 +2196,12 @@ def _tokenize_fast(sql: str, flags: _DialectScanFlags, dialect_cfg: DialectConfi
             pos += 1
             continue
 
-        if code == _ORD_BACKSLASH and has_mysql_g and pos + 1 < length and ord(sql[pos + 1]) in _ORD_G_PAIR:
+        if (
+            code == _ORD_BACKSLASH
+            and has_mysql_g
+            and pos + 1 < length
+            and (ord(sql[pos + 1]) | _ASCII_CASE_BIT) == _ORD_LOWER_G
+        ):
             append(Token(TokenType.TERMINATOR, sql[pos : pos + 2], line, col, pos))
             has_normalizable = True
             pos += 2

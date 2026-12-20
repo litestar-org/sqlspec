@@ -7,14 +7,9 @@ interpreted adapter sources can feed compiled stream classes):
   list[dict[str, Any]]`` returns the next chunk (empty list signals exhaustion),
   ``close() -> None`` is idempotent and safe at any state including pre-start.
 - async source: same names, all coroutines.
-
-``_StopAsync`` dynamically subclasses ``StopAsyncIteration`` via ``builtins`` to
-bypass mypyc's coroutine transformation of literal ``raise StopAsyncIteration``
-statements inside compiled ``__anext__`` methods.
 """
 
-import builtins
-from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, Self, TypeVar, cast, final, overload
 
 from mypy_extensions import mypyc_attr
 
@@ -46,8 +41,6 @@ _CLOSED_CONNECTION_MESSAGE: Final[str] = "Database session has already closed an
 
 logger = get_logger("sqlspec.driver")
 
-_StopAsyncBase = getattr(builtins, "Stop" + "Async" + "Iteration")
-_StopAsync = type("_StopAsync", (_StopAsyncBase,), {})
 RowT = TypeVar("RowT")
 SchemaRowT = TypeVar("SchemaRowT")
 
@@ -116,6 +109,7 @@ def rows_to_dicts(rows: "list[Any]", column_names: "list[str]") -> "list[dict[st
     return [dict(zip(column_names, row, strict=False)) for row in rows]
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class SyncRowStream(Generic[RowT]):
     """Bounded-memory iterator backed by a chunk source."""
@@ -143,6 +137,10 @@ class SyncRowStream(Generic[RowT]):
         return self
 
     def __next__(self) -> RowT:
+        if not self._closed and self._buffer_index < len(self._buffer):
+            row = self._buffer[self._buffer_index]
+            self._buffer_index += 1
+            return row
         if self._session_closed:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._closed:
@@ -154,20 +152,17 @@ class SyncRowStream(Generic[RowT]):
             except BaseException:
                 self._close(error=True)
                 raise
-        if self._buffer_index >= len(self._buffer):
-            try:
-                chunk = self._source.fetch_chunk()
-            except BaseException:
-                self._close(error=True)
-                raise
-            if not chunk:
-                self.close()
-                raise StopIteration
-            self._buffer = self._coerce_chunk(chunk)
-            self._buffer_index = 0
-        row = self._buffer[self._buffer_index]
-        self._buffer_index += 1
-        return row
+        try:
+            chunk = self._source.fetch_chunk()
+        except BaseException:
+            self._close(error=True)
+            raise
+        if not chunk:
+            self.close()
+            raise StopIteration
+        self._buffer = self._coerce_chunk(chunk)
+        self._buffer_index = 1
+        return self._buffer[0]
 
     def close(self) -> None:
         self._close(error=False)
@@ -212,6 +207,7 @@ class SyncRowStream(Generic[RowT]):
             logger.debug("SyncRowStream source close failed: %s", exc)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class AsyncRowStream(Generic[RowT]):
     """Async bounded-memory iterator backed by an async chunk source."""
@@ -239,10 +235,14 @@ class AsyncRowStream(Generic[RowT]):
         await self._aclose(error=exc_type is not None)
 
     async def __anext__(self) -> RowT:
+        if not self._closed and self._buffer_index < len(self._buffer):
+            row = self._buffer[self._buffer_index]
+            self._buffer_index += 1
+            return row
         if self._session_closed:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._closed:
-            raise _StopAsync
+            raise StopAsyncIteration
         if not self._started:
             self._started = True
             start_error: BaseException | None = None
@@ -253,24 +253,21 @@ class AsyncRowStream(Generic[RowT]):
             if start_error is not None:
                 await self._aclose(error=True)
                 raise start_error
-        if self._buffer_index >= len(self._buffer):
-            chunk: list[dict[str, Any]] = []
-            fetch_error: BaseException | None = None
-            try:
-                chunk = await self._source.fetch_chunk()
-            except BaseException as exc:
-                fetch_error = exc
-            if fetch_error is not None:
-                await self._aclose(error=True)
-                raise fetch_error
-            if not chunk:
-                await self.aclose()
-                raise _StopAsync
-            self._buffer = self._coerce_chunk(chunk)
-            self._buffer_index = 0
-        row = self._buffer[self._buffer_index]
-        self._buffer_index += 1
-        return row
+        chunk: list[dict[str, Any]] = []
+        fetch_error: BaseException | None = None
+        try:
+            chunk = await self._source.fetch_chunk()
+        except BaseException as exc:
+            fetch_error = exc
+        if fetch_error is not None:
+            await self._aclose(error=True)
+            raise fetch_error
+        if not chunk:
+            await self.aclose()
+            raise StopAsyncIteration
+        self._buffer = self._coerce_chunk(chunk)
+        self._buffer_index = 1
+        return self._buffer[0]
 
     async def aclose(self) -> None:
         await self._aclose(error=False)
@@ -283,6 +280,8 @@ class AsyncRowStream(Generic[RowT]):
     def _mark_session_closed(self) -> None:
         if not self._closed:
             self._session_closed = True
+            self._buffer = []
+            self._buffer_index = 0
 
     @property
     def column_types(self) -> "dict[str, str] | None":
@@ -319,6 +318,7 @@ class AsyncRowStream(Generic[RowT]):
             logger.debug("AsyncRowStream source close failed: %s", exc)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class EagerSyncRowSource:
     """Chunk source over pre-materialized rows (eager fallback; not bounded-memory)."""
@@ -342,6 +342,7 @@ class EagerSyncRowSource:
         self._rows = []
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class EagerAsyncRowSource:
     """Async chunk source over pre-materialized rows (eager fallback; not bounded-memory)."""
@@ -365,6 +366,7 @@ class EagerAsyncRowSource:
         self._rows = []
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LazyEagerSyncRowSource:
     """Sync eager fallback source that materializes via the driver on first fetch."""
@@ -391,6 +393,7 @@ class _LazyEagerSyncRowSource:
         self._rows = []
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LazyEagerAsyncRowSource:
     """Async eager fallback source that materializes via the driver on first fetch."""

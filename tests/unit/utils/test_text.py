@@ -388,17 +388,37 @@ def test_sanitize_single_line_rejects_values_outside_pattern() -> None:
         "!@#$%^&*()",
     ],
 )
-def test_snake_case_dual_mode_parity(monkeypatch: pytest.MonkeyPatch, sample: str) -> None:
-    """Native ASCII scanner (BytesWriter and bytearray fallback) matches the regex pipeline."""
+def test_snake_case_dual_mode_parity(sample: str) -> None:
+    """Native ASCII scanner (vec[u8]/StringWriter and bytearray fallback) matches the regex pipeline."""
     native = text_utils._snake_case_ascii_native(sample)  # pyright: ignore[reportPrivateUsage]
     regex = text_utils._snake_case_ascii_regex(sample)  # pyright: ignore[reportPrivateUsage]
+    fallback = text_utils._snake_case_ascii_bytearray(sample)  # pyright: ignore[reportPrivateUsage]
     assert native == regex
-    monkeypatch.setattr(text_utils, "BytesWriter", None)
-    fallback = text_utils._snake_case_ascii_native(sample)  # pyright: ignore[reportPrivateUsage]
     assert fallback == native
-    monkeypatch.undo()
     snake_case.cache_clear()
     assert snake_case(sample) == native
+
+
+def test_text_pure_python_fallback_without_librt() -> None:
+    """utils/text.py imports and converts ASCII strings cleanly when librt is absent."""
+    import subprocess
+    import sys
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    if (text_utils.__file__ or "").endswith(tuple(EXTENSION_SUFFIXES)):
+        pytest.skip("Fallback import path only applies to interpreted modules")
+
+    script = (
+        "import sys; "
+        "sys.modules['librt'] = None; "
+        "sys.modules['librt.strings'] = None; "
+        "sys.modules['librt.vecs'] = None; "
+        "from sqlspec.utils import text as text_mod; "
+        "assert text_mod._HAS_LIBRT_TEXT is False; "
+        "assert text_mod._snake_case_ascii_native('getHTTPResponseCode') == 'get_http_response_code'; "
+        "assert text_mod._snake_case_ascii_native('___') == ''"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.mark.parametrize(

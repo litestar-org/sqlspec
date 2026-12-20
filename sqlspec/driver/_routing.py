@@ -329,6 +329,94 @@ class _RoutingSessionState:
             or primary_features.get("enable_follower_reads")
         )
 
+    def _require_primary_for_savepoint(self) -> Any:
+        self._ensure_open()
+        if self._primary_driver is None:
+            msg = "No active primary transaction for savepoint operation"
+            raise TransactionError(msg)
+        return self._primary_driver
+
+    def _guard_open_replica_streams(self) -> None:
+        if self._replica_streams:
+            msg = "Cannot change replica policy or acquire a writer while a replica stream is open"
+            raise RoutingContextError(msg)
+
+    def _guard_primary_replica_stream(self) -> None:
+        if self._replica_streams and self._primary_driver is self._replica_driver:
+            msg = "Cannot change replica policy or acquire a writer while a replica stream is open"
+            raise RoutingContextError(msg)
+
+    def _resolve_replica_policy(self) -> tuple[str | None, str | None, float | None, bool]:
+        entry = RoutingContext.get_entry(self._config.bind_key)
+        replica_group = (
+            entry.replica_group if entry is not None and entry.replica_group is not None else self._replica_group
+        )
+        causal_token = entry.causal_token if entry is not None else None
+        max_staleness = entry.max_staleness_seconds if entry is not None else None
+        strict_replica = entry is not None and entry.mode == "replica"
+        return (replica_group, causal_token, max_staleness, strict_replica)
+
+    def _needs_replica_refresh(
+        self, replica_group: str | None, causal_token: str | None, max_staleness: float | None, strict_replica: bool
+    ) -> bool:
+        return (
+            self._replica_driver is None
+            or replica_group != self._active_replica_group
+            or causal_token != self._replica_causal_token
+            or max_staleness != self._replica_max_staleness
+            or strict_replica != self._replica_strict
+        )
+
+    def _record_replica_policy(
+        self, replica_group: str | None, causal_token: str | None, max_staleness: float | None, strict_replica: bool
+    ) -> None:
+        self._active_replica_group = replica_group
+        self._replica_causal_token = causal_token
+        self._replica_max_staleness = max_staleness
+        self._replica_strict = strict_replica
+
+    def _should_detach_replica_without_closing(self) -> bool:
+        return self._replica_driver is self._primary_driver and (self._pinned_primary or self.in_transaction())
+
+    def _finalize_replica_lease(
+        self,
+        driver: Any,
+        selection_receipt: Any,
+        replica_group: str | None,
+        causal_token: str | None,
+        max_staleness: float | None,
+        strict_replica: bool,
+    ) -> bool:
+        self._replica_driver = driver
+        uses_primary_read_stack = False
+        managed_replicas = self._config.has_replicas
+        if getattr(selection_receipt, "config", None) is self._config:
+            features = self._replica_driver.driver_features
+            if features.get("read_only_session") or features.get("enable_follower_reads"):
+                uses_primary_read_stack = True
+            elif managed_replicas and self._primary_driver is None:
+                self._primary_driver = self._replica_driver
+        self._record_replica_policy(replica_group, causal_token, max_staleness, strict_replica)
+        return uses_primary_read_stack
+
+    def _prepare_and_cache(
+        self,
+        statement: "SQL | Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[SQL, bool]:
+        sql = self._prepare(statement, parameters, statement_config, kwargs)
+        read_only = sql.is_read_only()
+        if (
+            type(statement) is str
+            and (statement_config is None or statement_config is self._statement_config)
+            and (not kwargs or "dialect" not in kwargs)
+            and (not parameters or not any(is_statement_filter(param) for param in parameters))
+        ):
+            self._get_preparer()._cache_statement(sql)
+        return (sql, read_only)
+
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
@@ -414,19 +502,11 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
 
     def release_savepoint(self, name: str) -> None:
         """Release a savepoint on an already acquired primary."""
-        self._ensure_open()
-        if self._primary_driver is None:
-            msg = "No active primary transaction for savepoint operation"
-            raise TransactionError(msg)
-        self._primary_driver.release_savepoint(name)
+        self._require_primary_for_savepoint().release_savepoint(name)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Roll back to a savepoint on an already acquired primary."""
-        self._ensure_open()
-        if self._primary_driver is None:
-            msg = "No active primary transaction for savepoint operation"
-            raise TransactionError(msg)
-        self._primary_driver.rollback_to_savepoint(name)
+        self._require_primary_for_savepoint().rollback_to_savepoint(name)
 
     @contextmanager
     def transaction(self) -> Generator[Self, None, None]:
@@ -1262,18 +1342,15 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
 
     def _release_replica(self) -> None:
         if self._replica_stack is not None or self._replica_driver is not None:
-            if self._replica_streams:
-                msg = "Cannot change replica policy or acquire a writer while a replica stream is open"
-                raise RoutingContextError(msg)
-            if self._replica_stack is None or (
-                self._replica_driver is self._primary_driver and (self._pinned_primary or self.in_transaction())
-            ):
+            self._guard_open_replica_streams()
+            replica_stack = self._replica_stack
+            if replica_stack is None or self._should_detach_replica_without_closing():
                 self._primary_read_stack = None
                 self._replica_stack = None
                 self._replica_driver = None
                 return
             try:
-                self._replica_stack.close()
+                replica_stack.close()
             finally:
                 if self._replica_driver is self._primary_driver:
                     self._primary_driver = None
@@ -1298,27 +1375,14 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
 
                     context = _RuntimeSyncContext(context, self._config.get_observability_runtime(), self._config)
                 self._primary_driver = self._stack.enter_context(context)
-        elif self._replica_streams and self._primary_driver is self._replica_driver:
-            msg = "Cannot change replica policy or acquire a writer while a replica stream is open"
-            raise RoutingContextError(msg)
+        else:
+            self._guard_primary_replica_stream()
         return cast("SyncDriverT", self._primary_driver)
 
     def _acquire_replica(self) -> SyncDriverT:
         self._ensure_open()
-        entry = RoutingContext.get_entry(self._config.bind_key)
-        replica_group = (
-            entry.replica_group if entry is not None and entry.replica_group is not None else self._replica_group
-        )
-        causal_token = entry.causal_token if entry is not None else None
-        max_staleness = entry.max_staleness_seconds if entry is not None else None
-        strict_replica = entry is not None and entry.mode == "replica"
-        if (
-            self._replica_driver is None
-            or replica_group != self._active_replica_group
-            or causal_token != self._replica_causal_token
-            or max_staleness != self._replica_max_staleness
-            or strict_replica != self._replica_strict
-        ):
+        replica_group, causal_token, max_staleness, strict_replica = self._resolve_replica_policy()
+        if self._needs_replica_refresh(replica_group, causal_token, max_staleness, strict_replica):
             context = self._config.provide_replica_session(
                 replica_group=replica_group,
                 statement_config=self._statement_config,
@@ -1337,10 +1401,7 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
                 if driver is self._primary_driver:
                     context.__exit__(None, None, None)
                     self._replica_driver = self._primary_driver
-                    self._active_replica_group = replica_group
-                    self._replica_causal_token = causal_token
-                    self._replica_max_staleness = max_staleness
-                    self._replica_strict = strict_replica
+                    self._record_replica_policy(replica_group, causal_token, max_staleness, strict_replica)
                     return cast("SyncDriverT", self._replica_driver)
                 entered_context = _EnteredReadSyncContext(context, driver, selection_receipt)
                 context = entered_context
@@ -1359,19 +1420,11 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
                     lease_stack.close()
                 raise
             self._stack.enter_context(lease_stack)
-            self._replica_driver = driver
             self._replica_stack = lease_stack
-            managed_replicas = self._config.has_replicas
-            if getattr(selection_receipt, "config", None) is self._config:
-                features = self._replica_driver.driver_features
-                if features.get("read_only_session") or features.get("enable_follower_reads"):
-                    self._primary_read_stack = lease_stack
-                elif managed_replicas and self._primary_driver is None:
-                    self._primary_driver = self._replica_driver
-            self._active_replica_group = replica_group
-            self._replica_causal_token = causal_token
-            self._replica_max_staleness = max_staleness
-            self._replica_strict = strict_replica
+            if self._finalize_replica_lease(
+                driver, selection_receipt, replica_group, causal_token, max_staleness, strict_replica
+            ):
+                self._primary_read_stack = lease_stack
         return cast("SyncDriverT", self._replica_driver)
 
     def _resolve_raw_driver(
@@ -1394,15 +1447,7 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
         statement_config: StatementConfig | None,
         kwargs: dict[str, Any],
     ) -> tuple[SyncDriverT, SQL]:
-        sql = self._prepare(statement, parameters, statement_config, kwargs)
-        read_only = sql.is_read_only()
-        if (
-            type(statement) is str
-            and (statement_config is None or statement_config is self._statement_config)
-            and (not kwargs or "dialect" not in kwargs)
-            and (not parameters or not any(is_statement_filter(param) for param in parameters))
-        ):
-            self._get_preparer()._cache_statement(sql)
+        sql, read_only = self._prepare_and_cache(statement, parameters, statement_config, kwargs)
         driver = self._acquire_replica() if self._choose_replica(read_only) else self._acquire_primary()
         return driver, sql
 
@@ -1490,19 +1535,11 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
 
     async def release_savepoint(self, name: str) -> None:
         """Release a savepoint on an already acquired primary."""
-        self._ensure_open()
-        if self._primary_driver is None:
-            msg = "No active primary transaction for savepoint operation"
-            raise TransactionError(msg)
-        await self._primary_driver.release_savepoint(name)
+        await self._require_primary_for_savepoint().release_savepoint(name)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Roll back to a savepoint on an already acquired primary."""
-        self._ensure_open()
-        if self._primary_driver is None:
-            msg = "No active primary transaction for savepoint operation"
-            raise TransactionError(msg)
-        await self._primary_driver.rollback_to_savepoint(name)
+        await self._require_primary_for_savepoint().rollback_to_savepoint(name)
 
     def transaction(self) -> AbstractAsyncContextManager[Self]:
         """Own a primary transaction while preserving nested savepoint behavior.
@@ -2333,18 +2370,15 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
 
     async def _release_replica(self) -> None:
         if self._replica_stack is not None or self._replica_driver is not None:
-            if self._replica_streams:
-                msg = "Cannot change replica policy or acquire a writer while a replica stream is open"
-                raise RoutingContextError(msg)
-            if self._replica_stack is None or (
-                self._replica_driver is self._primary_driver and (self._pinned_primary or self.in_transaction())
-            ):
+            self._guard_open_replica_streams()
+            replica_stack = self._replica_stack
+            if replica_stack is None or self._should_detach_replica_without_closing():
                 self._primary_read_stack = None
                 self._replica_stack = None
                 self._replica_driver = None
                 return
             try:
-                await self._replica_stack.aclose()
+                await replica_stack.aclose()
             finally:
                 if self._replica_driver is self._primary_driver:
                     self._primary_driver = None
@@ -2369,27 +2403,14 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
 
                     context = _RuntimeAsyncContext(context, self._config.get_observability_runtime(), self._config)
                 self._primary_driver = await self._stack.enter_async_context(context)
-        elif self._replica_streams and self._primary_driver is self._replica_driver:
-            msg = "Cannot change replica policy or acquire a writer while a replica stream is open"
-            raise RoutingContextError(msg)
+        else:
+            self._guard_primary_replica_stream()
         return cast("AsyncDriverT", self._primary_driver)
 
     async def _acquire_replica(self) -> AsyncDriverT:
         self._ensure_open()
-        entry = RoutingContext.get_entry(self._config.bind_key)
-        replica_group = (
-            entry.replica_group if entry is not None and entry.replica_group is not None else self._replica_group
-        )
-        causal_token = entry.causal_token if entry is not None else None
-        max_staleness = entry.max_staleness_seconds if entry is not None else None
-        strict_replica = entry is not None and entry.mode == "replica"
-        if (
-            self._replica_driver is None
-            or replica_group != self._active_replica_group
-            or causal_token != self._replica_causal_token
-            or max_staleness != self._replica_max_staleness
-            or strict_replica != self._replica_strict
-        ):
+        replica_group, causal_token, max_staleness, strict_replica = self._resolve_replica_policy()
+        if self._needs_replica_refresh(replica_group, causal_token, max_staleness, strict_replica):
             context = self._config.provide_replica_session(
                 replica_group=replica_group,
                 statement_config=self._statement_config,
@@ -2408,10 +2429,7 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
                 if driver is self._primary_driver:
                     await context.__aexit__(None, None, None)
                     self._replica_driver = self._primary_driver
-                    self._active_replica_group = replica_group
-                    self._replica_causal_token = causal_token
-                    self._replica_max_staleness = max_staleness
-                    self._replica_strict = strict_replica
+                    self._record_replica_policy(replica_group, causal_token, max_staleness, strict_replica)
                     return cast("AsyncDriverT", self._replica_driver)
                 entered_context = _EnteredReadAsyncContext(context, driver, selection_receipt)
                 context = entered_context
@@ -2439,19 +2457,11 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
                 if enter_exc_info[1] is not None:
                     raise enter_exc_info[1]
             await self._stack.enter_async_context(lease_stack)
-            self._replica_driver = driver
             self._replica_stack = lease_stack
-            managed_replicas = self._config.has_replicas
-            if getattr(selection_receipt, "config", None) is self._config:
-                features = self._replica_driver.driver_features
-                if features.get("read_only_session") or features.get("enable_follower_reads"):
-                    self._primary_read_stack = lease_stack
-                elif managed_replicas and self._primary_driver is None:
-                    self._primary_driver = self._replica_driver
-            self._active_replica_group = replica_group
-            self._replica_causal_token = causal_token
-            self._replica_max_staleness = max_staleness
-            self._replica_strict = strict_replica
+            if self._finalize_replica_lease(
+                driver, selection_receipt, replica_group, causal_token, max_staleness, strict_replica
+            ):
+                self._primary_read_stack = lease_stack
         return cast("AsyncDriverT", self._replica_driver)
 
     async def _resolve_raw_driver(
@@ -2474,15 +2484,7 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
         statement_config: StatementConfig | None,
         kwargs: dict[str, Any],
     ) -> tuple[AsyncDriverT, SQL]:
-        sql = self._prepare(statement, parameters, statement_config, kwargs)
-        read_only = sql.is_read_only()
-        if (
-            type(statement) is str
-            and (statement_config is None or statement_config is self._statement_config)
-            and (not kwargs or "dialect" not in kwargs)
-            and (not parameters or not any(is_statement_filter(param) for param in parameters))
-        ):
-            self._get_preparer()._cache_statement(sql)
+        sql, read_only = self._prepare_and_cache(statement, parameters, statement_config, kwargs)
         driver = await self._acquire_replica() if self._choose_replica(read_only) else await self._acquire_primary()
         return driver, sql
 

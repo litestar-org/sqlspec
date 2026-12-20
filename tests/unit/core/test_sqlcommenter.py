@@ -771,7 +771,6 @@ def test_format_wire_and_append_sqlcomment_skip_strip_without_comment_marker(mon
     assert strip_calls == 2
 
 
-@requires_patchable_internals
 def test_format_wire_sqlcomment_lazy_caches_statement_config_cls(monkeypatch: pytest.MonkeyPatch) -> None:
     """_STATEMENT_CONFIG_CLS is lazily populated from sys.modules on first StatementConfig call."""
     monkeypatch.setattr(sqlcommenter_module, "_STATEMENT_CONFIG_CLS", None)

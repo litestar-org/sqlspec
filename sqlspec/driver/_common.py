@@ -39,9 +39,6 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.tokenizer_core import TokenType
 
-from sqlspec.builder._base import QueryBuilder
-from sqlspec.builder._ddl import compile_table_ddl_results
-from sqlspec.builder._parsing_utils import _normalize_dialect
 from sqlspec.core._pool import ObjectPool, get_processed_state_pool, get_sql_pool
 from sqlspec.core.cache import (
     CachedQuery,
@@ -56,7 +53,6 @@ from sqlspec.core.compiler import (
     OperationProfile,
     _split_leading_keyword,  # pyright: ignore[reportPrivateUsage]
 )
-from sqlspec.core.filters import find_filter as _find_filter_impl
 from sqlspec.core.metrics import StackExecutionMetrics
 from sqlspec.core.parameters._converter import ambiguous_index_message
 from sqlspec.core.parameters._declared import ParameterDeclaration, matches_param_type
@@ -73,6 +69,13 @@ from sqlspec.core.result._base import RowFormat, SQLResult
 from sqlspec.core.splitter import split_sql_script
 from sqlspec.core.sqlcommenter import format_wire_sqlcomment, strip_sqlcomment
 from sqlspec.core.statement import SQL, ProcessedState, Statement, StatementConfig, _is_uncacheable_callable
+from sqlspec.data_dictionary._capabilities import (
+    DEFAULT_SYSTEM_METADATA_DOMAINS,
+    ensure_system_metadata_request,
+    system_metadata_capabilities_from_domains,
+    system_metadata_gated_result,
+    unsupported_system_metadata_capability,
+)
 from sqlspec.data_dictionary._dependencies import (
     DependencyEdge,
     DependencyEdgeKind,
@@ -89,6 +92,7 @@ from sqlspec.data_dictionary._types import (
     DDLResult,
     ForeignKeyMetadata,
     MetadataCapability,
+    MetadataCapabilityProfile,
     MetadataFidelity,
     MetadataResult,
     MetadataSource,
@@ -109,13 +113,6 @@ from sqlspec.exceptions import (
 from sqlspec.observability._common import get_trace_context, redact_sql_literals, resolve_db_system
 from sqlspec.observability._runtime import ObservabilityRuntime
 from sqlspec.protocols import StatementProtocol
-from sqlspec.storage._ingest import execute_staged_load_async, execute_staged_load_sync
-from sqlspec.storage.pipeline import (
-    CAPABILITY_HINTS,
-    attach_partition_telemetry,
-    create_storage_job,
-    ingest_telemetry_from_batches,
-)
 from sqlspec.utils.arrow_helpers import (
     arrow_batch_to_rows,
     arrow_table_needs_parameter_preparation,
@@ -126,7 +123,7 @@ from sqlspec.utils.arrow_helpers import (
     records_to_arrow_table,
 )
 from sqlspec.utils.logging import get_logger, log_with_context
-from sqlspec.utils.schema import to_schema as _to_schema_impl
+from sqlspec.utils.schema import to_schema as _to_schema
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import (
@@ -142,12 +139,18 @@ if TYPE_CHECKING:
     from collections import OrderedDict, abc
     from types import TracebackType
 
+    from sqlspec.builder._base import QueryBuilder
     from sqlspec.core.compiler import OperationType
     from sqlspec.core.filters import FilterTypeT, StatementFilter
     from sqlspec.core.parameters._types import ConvertedParameters
     from sqlspec.core.result._base import ArrowResult
     from sqlspec.core.stack import StatementStack
-    from sqlspec.data_dictionary._types import DialectConfig
+    from sqlspec.data_dictionary._types import (
+        DialectConfig,
+        SystemMetadataCapability,
+        SystemMetadataRequest,
+        SystemMetadataResult,
+    )
     from sqlspec.storage.pipeline import (
         AsyncStoragePipeline,
         StorageBridgeJob,
@@ -187,6 +190,19 @@ __all__ = (
 
 logger = get_logger("sqlspec.driver")
 
+_DEFAULT_METADATA_DOMAINS: Final[tuple[str, ...]] = (
+    "schemas",
+    "objects",
+    "tables",
+    "columns",
+    "constraints",
+    "indexes",
+    "views",
+    "routines",
+    "privileges",
+    "dependencies",
+    "ddl",
+)
 _SAVEPOINT_NAME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 VERSION_GROUPS_MIN_FOR_MINOR = 1
@@ -229,6 +245,10 @@ _POSITIONAL_DRIVER_STYLES: Final[frozenset[ParameterStyle]] = frozenset((
     ParameterStyle.QMARK,
     ParameterStyle.POSITIONAL_COLON,
     ParameterStyle.POSITIONAL_PYFORMAT,
+))
+_PYFORMAT_EXECUTION_STYLES: Final[frozenset[ParameterStyle]] = frozenset((
+    ParameterStyle.POSITIONAL_PYFORMAT,
+    ParameterStyle.NAMED_PYFORMAT,
 ))
 _TOP_LIMIT_DIALECTS: Final[frozenset[str]] = frozenset({"tsql", "mssql"})
 _LINE_COMMENT_MARKERS: Final[dict[str, str]] = {"snowflake": "//", "mysql": "#", "mariadb": "#"}
@@ -718,6 +738,8 @@ class DataDictionaryMixin:
         Returns:
             Generated table DDL result.
         """
+        from sqlspec.builder._ddl import compile_table_ddl_results
+
         resolved_source = _ddl_dialect_or_none(source_dialect or type(self).dialect)
         return compile_table_ddl_results(
             table_name,
@@ -745,7 +767,7 @@ class DataDictionaryMixin:
         engine_family = getattr(driver, "engine_family", None)
         if not isinstance(engine_family, str) or not engine_family.strip():
             engine_cache = getattr(self, "_engine_version_cache", None)
-            if isinstance(engine_cache, Mapping) and id(driver) in engine_cache:
+            if (type(engine_cache) is dict or isinstance(engine_cache, Mapping)) and id(driver) in engine_cache:
                 engine_family = getattr(engine_cache[id(driver)], "engine_family", None)
             else:
                 get_engine_version = getattr(self, "_get_engine_version", None)
@@ -848,7 +870,7 @@ class DataDictionaryMixin:
         """Extract table name and schema from a table metadata row or object."""
         resolved_name: str | None = None
         resolved_schema: str | None = default_schema
-        if isinstance(item, Mapping):
+        if type(item) is dict or isinstance(item, Mapping):
             name = item.get("table_name") or item.get("name") or item.get("object_name")
             tbl_schema = item.get("schema_name") or item.get("table_schema") or default_schema
             resolved_name = str(name) if name else None
@@ -904,13 +926,13 @@ class DataDictionaryMixin:
         attrs: Mapping[str, Any]
         ident = getattr(row, "identity", None)
         raw_attrs = getattr(row, "attributes", None)
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             attrs = row
             view_name_raw = (
                 attrs.get("view_name") or attrs.get("table_name") or attrs.get("object_name") or attrs.get("name")
             )
             view_schema_raw = attrs.get("schema_name") or attrs.get("table_schema") or default_schema
-        elif isinstance(ident, ObjectIdentity) and isinstance(raw_attrs, Mapping):
+        elif isinstance(ident, ObjectIdentity) and (type(raw_attrs) is dict or isinstance(raw_attrs, Mapping)):
             attrs = raw_attrs
             view_name_raw = ident.name
             view_schema_raw = ident.schema or default_schema
@@ -962,11 +984,11 @@ class DataDictionaryMixin:
         attrs: Mapping[str, Any]
         ident = getattr(row, "identity", None)
         raw_attrs = getattr(row, "attributes", None)
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             attrs = row
             name_raw = attrs.get("sequence_name") or attrs.get("object_name") or attrs.get("name")
             schema_raw = attrs.get("schema_name") or attrs.get("sequence_schema") or default_schema
-        elif isinstance(ident, ObjectIdentity) and isinstance(raw_attrs, Mapping):
+        elif isinstance(ident, ObjectIdentity) and (type(raw_attrs) is dict or isinstance(raw_attrs, Mapping)):
             attrs = raw_attrs
             name_raw = ident.name
             schema_raw = ident.schema or default_schema
@@ -1018,7 +1040,7 @@ class DataDictionaryMixin:
         Only enum types can be rebuilt from catalog rows; other kinds return an explicit
         unsupported result with a warning.
         """
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             return None
         name_raw = row.get("type_name") or row.get("name")
         if not name_raw:
@@ -1090,7 +1112,11 @@ class DataDictionaryMixin:
         """
         grouped: dict[str, list[Any]] = {name: [] for name in table_names}
         for row in rows:
-            table_name = row.get("table_name") if isinstance(row, Mapping) else getattr(row, "table_name", None)
+            table_name = (
+                row.get("table_name")
+                if (type(row) is dict or isinstance(row, Mapping))
+                else getattr(row, "table_name", None)
+            )
             if not table_name:
                 return None
             bucket = grouped.get(str(table_name))
@@ -1117,7 +1143,7 @@ class DataDictionaryMixin:
         for table_name, columns in grouped_columns.items():
             parts: list[str] = []
             for column in columns:
-                if isinstance(column, Mapping):
+                if type(column) is dict or isinstance(column, Mapping):
                     parts.extend(str(column.get(key) or "") for key in ("data_type", "column_default"))
             texts[table_name] = " ".join(parts)
         return texts
@@ -1184,7 +1210,7 @@ class DataDictionaryMixin:
         """Extract (table_name, schema, referenced_table, referenced_schema) from a foreign key item."""
         if isinstance(fk, ForeignKeyMetadata):
             return (fk.table_name, fk.schema, fk.referenced_table, fk.referenced_schema or fk.schema)
-        if isinstance(fk, Mapping):
+        if type(fk) is dict or isinstance(fk, Mapping):
             t_name = fk.get("table_name")
             s_name = fk.get("schema") or fk.get("schema_name") or fk.get("table_schema")
             r_table = fk.get("referenced_table") or fk.get("references_table") or fk.get("referenced_table_name")
@@ -1204,7 +1230,7 @@ class DataDictionaryMixin:
         ident = getattr(dep, "identity", None)
         raw_attrs = getattr(dep, "attributes", None)
         attrs: Mapping[str, Any]
-        if isinstance(dep, Mapping):
+        if type(dep) is dict or isinstance(dep, Mapping):
             attrs = dep
             from_name = (
                 attrs.get("object_name")
@@ -1216,7 +1242,7 @@ class DataDictionaryMixin:
                 attrs.get("schema_name") or attrs.get("dependent_schema") or attrs.get("referencing_schema_name")
             )
             from_type = attrs.get("object_type") or attrs.get("dependent_type")
-        elif isinstance(ident, ObjectIdentity) and isinstance(raw_attrs, Mapping):
+        elif isinstance(ident, ObjectIdentity) and (type(raw_attrs) is dict or isinstance(raw_attrs, Mapping)):
             attrs = raw_attrs
             from_name = ident.name
             from_schema = ident.schema
@@ -1502,16 +1528,17 @@ class DataDictionaryMixin:
             exp.Alias(this=exp.Count(this=exp.Star()), alias=exp.to_identifier("__row_count"))
         ]
         for idx, col_item in enumerate(columns):
+            is_col_mapping = type(col_item) is dict or isinstance(col_item, Mapping)
             col_name = (
                 str(col_item.get("column_name") or col_item.get("name") or "")
-                if isinstance(col_item, Mapping)
+                if is_col_mapping
                 else str(getattr(col_item, "column_name", None) or getattr(col_item, "name", None) or "")
             )
             if not col_name:
                 continue
             col_type = (
                 str(col_item.get("data_type") or col_item.get("type") or "")
-                if isinstance(col_item, Mapping)
+                if is_col_mapping
                 else str(getattr(col_item, "data_type", None) or getattr(col_item, "type", None) or "")
             )
             col_expr = exp.column(col_name, quoted=True)
@@ -1660,7 +1687,7 @@ class DataDictionaryMixin:
 
         profiles: list[ColumnProfileMetadata] = []
         for idx, col_item in enumerate(columns):
-            if isinstance(col_item, Mapping):
+            if type(col_item) is dict or isinstance(col_item, Mapping):
                 col_name = str(col_item.get("column_name") or col_item.get("name") or "")
                 declared_type = str(col_item.get("data_type") or col_item.get("type") or "TEXT")
                 is_null_raw = col_item.get("is_nullable")
@@ -1755,6 +1782,8 @@ class DataDictionaryMixin:
                 "is_primary": is_pk,
             })
 
+        from sqlspec.builder._ddl import compile_table_ddl_results
+
         return compile_table_ddl_results(
             target_table or table_name,
             synthesized_columns,
@@ -1845,6 +1874,162 @@ class DataDictionaryMixin:
             operation=operation,
         )
 
+    def _default_metadata_capabilities(self, domains: "abc.Sequence[str] | None" = None) -> "MetadataCapabilityProfile":
+        """Build the default unsupported metadata capability profile."""
+        requested_domains = _DEFAULT_METADATA_DOMAINS if domains is None else tuple(domains)
+        return MetadataCapabilityProfile.from_domains(self.dialect, type(self).__name__, requested_domains)
+
+    @staticmethod
+    def _default_system_metadata_capabilities(
+        domains: "abc.Sequence[str] | None" = None,
+    ) -> "tuple[SystemMetadataCapability, ...]":
+        """Build default unsupported system metadata capability disclosures."""
+        requested_domains = DEFAULT_SYSTEM_METADATA_DOMAINS if domains is None else tuple(domains)
+        return system_metadata_capabilities_from_domains(requested_domains)
+
+    @staticmethod
+    def _unsupported_system_metadata(
+        request: "SystemMetadataRequest | str | None" = None, **kwargs: Any
+    ) -> "SystemMetadataResult":
+        """Build a gated unsupported system metadata result."""
+        metadata_request = ensure_system_metadata_request(request, **kwargs)
+        capability = unsupported_system_metadata_capability(metadata_request.domain)
+        return system_metadata_gated_result(metadata_request, capability)
+
+    def _unsupported_metadata(self, domain: str) -> "MetadataResult":
+        """Return an unsupported-domain metadata result."""
+        return MetadataResult.unsupported(domain)
+
+    def _unsupported_ddl(
+        self, object_name: str, *, schema: "str | None", object_type: str, warnings: tuple[str, ...] = ()
+    ) -> "DDLResult":
+        """Return an unsupported DDL result carrying the dialect warning."""
+        return DDLResult.unsupported(
+            ObjectIdentity(object_name, object_type, schema=schema, dialect=self.dialect),
+            warnings=(*warnings, f"{self.dialect} DDL extraction is not implemented"),
+        )
+
+    def _unfaithful_native_table_names(self, items: "list[DDLResult]") -> "list[str]":
+        """Return table names whose native DDL results are not supported."""
+        return [
+            item.identity.name
+            for item in items
+            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED
+        ]
+
+    def _apply_synthesized_native_tables(
+        self,
+        schema: "str | None",
+        items: "list[DDLResult]",
+        catalog: "dict[str, dict[str, list[Any]]]",
+        source_dialect: "str | None",
+    ) -> "list[DDLResult]":
+        """Replace unsupported native table items with synthesized DDL from ``catalog``."""
+        resolved: list[DDLResult] = []
+        replaced_tables: set[tuple[str, str]] = set()
+        for item in items:
+            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED:
+                table_schema = (
+                    None
+                    if schema is None
+                    and item.identity.schema is not None
+                    and item.identity.schema.lower() == "main"
+                    and _sqlglot_dialect(source_dialect) in {"sqlite", "duckdb"}
+                    else item.identity.schema
+                )
+                synthesized = self._synthesize_table_from_catalog(
+                    item.identity.name,
+                    table_schema,
+                    catalog,
+                    source_dialect=source_dialect,
+                    target_dialect=None,
+                    warnings=item.warnings,
+                )
+                resolved.append(self._with_dependencies(synthesized, item.dependencies))
+                replaced_tables.add(((item.identity.schema or "").lower(), item.identity.name.lower()))
+                continue
+            resolved.append(item)
+        return self._replace_synthesized_table_dependents(resolved, replaced_tables)
+
+    def _append_type_ddl_rows(
+        self,
+        types: "MetadataResult",
+        *,
+        default_schema: "str | None",
+        source_dialect: "str | None",
+        results: "list[DDLResult]",
+        warnings: "list[str]",
+    ) -> None:
+        """Append synthesized user-defined type DDL results or an uncollected-domain warning."""
+        if types.capability.support == MetadataSupport.SUPPORTED:
+            for row in types.items:
+                type_ddl = self._build_type_ddl_from_row(row, default_schema=default_schema, dialect=source_dialect)
+                if type_ddl is not None:
+                    results.append(type_ddl)
+            return
+        warnings.append(self._uncollected_domain_warning("types", source_dialect))
+
+    def _append_view_ddl_rows(
+        self,
+        views: "MetadataResult",
+        *,
+        default_schema: "str | None",
+        source_dialect: "str | None",
+        results: "list[DDLResult]",
+        warnings: "list[str]",
+    ) -> None:
+        """Append synthesized view DDL results or warnings for unavailable views."""
+        if views.capability.support == MetadataSupport.SUPPORTED:
+            for view_row in views.items:
+                view_ddl = self._build_view_ddl_from_row(
+                    view_row, default_schema=default_schema, dialect=source_dialect
+                )
+                if view_ddl is None:
+                    warnings.append(
+                        f"Omitted a view from schema DDL because its definition is unavailable: {view_row!r}"
+                    )
+                    continue
+                results.append(view_ddl)
+            return
+        warnings.append(self._uncollected_domain_warning("views", source_dialect))
+
+    def _collect_filtered_table_refs(
+        self, tables: "abc.Sequence[Any]", *, default_schema: "str | None", excluded_names: "set[str]"
+    ) -> "list[tuple[str, str | None]]":
+        """Extract non-excluded ``(table_name, table_schema)`` tuples from catalog table rows."""
+        table_refs: list[tuple[str, str | None]] = []
+        for table_item in tables:
+            table_name, table_schema = self._extract_table_name_and_schema(table_item, default_schema=default_schema)
+            if table_name and table_name.lower() not in excluded_names:
+                table_refs.append((table_name, table_schema))
+        return table_refs
+
+    def _assemble_schema_table_ddl_results(
+        self,
+        table_refs: "list[tuple[str, str | None]]",
+        *,
+        native_tables: "dict[str, DDLResult]",
+        native_warnings: "dict[str, tuple[str, ...]]",
+        catalog: "dict[str, dict[str, list[Any]]]",
+        source_dialect: "str | None",
+        target_dialect: "str | None",
+    ) -> "list[DDLResult]":
+        """Merge native and synthesized table DDL results in original table order."""
+        results: list[DDLResult] = []
+        for name, table_schema in table_refs:
+            table_result = native_tables.get(name)
+            if table_result is None:
+                table_result = self._synthesize_table_from_catalog(
+                    name,
+                    table_schema,
+                    catalog,
+                    source_dialect=source_dialect,
+                    target_dialect=target_dialect,
+                    warnings=native_warnings.get(name, ()),
+                )
+            results.append(table_result)
+        return results
+
 
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _ClosedConnection:
@@ -1881,6 +2066,7 @@ class CommonDriverAttributesMixin:
         "_cache_hit_executor",
         "_cache_hit_state",
         "_cache_holder",
+        "_execute_many_cache",
         "_execute_many_hit_executor",
         "_has_active_observability",
         "_observability",
@@ -1892,6 +2078,9 @@ class CommonDriverAttributesMixin:
         "_stmt_cache_enabled",
         "_stmt_cache_max_size",
         "_transaction_depth",
+        "_uses_default_cache_hit",
+        "_uses_default_execute",
+        "_uses_default_prepare_params",
         "connection",
         "driver_features",
         "statement_config",
@@ -1937,6 +2126,7 @@ class CommonDriverAttributesMixin:
         else:
             self._cache_holder = StatementCacheHolder(self.statement_config, self._stmt_cache_max_size)
         self._stmt_cache: QueryCache = self._cache_holder.query_cache
+        self._execute_many_cache: QueryCache = self._cache_holder._execute_many_cache
         self._stmt_cache_enabled = False
         self._cache_hit_executor: (
             Callable[[Any, str, Any, CachedQuery, StatementConfig, Any], SQLResult | Awaitable[SQLResult | None] | None]
@@ -1958,7 +2148,37 @@ class CommonDriverAttributesMixin:
         ) = None
         self._has_active_observability = False
         self._observability_generation = -1
+        driver_type = type(self)
+        class_flags = _DRIVER_CLASS_FLAGS_CACHE.get(driver_type)
+        if class_flags is None:
+            class_flags = driver_type._resolve_driver_class_flags()
+            if len(_DRIVER_CLASS_FLAGS_CACHE) >= _DRIVER_CLASS_FLAGS_MAX_SIZE:
+                _DRIVER_CLASS_FLAGS_CACHE.clear()
+            _DRIVER_CLASS_FLAGS_CACHE[driver_type] = class_flags
+        self._uses_default_execute = class_flags[0]
+        self._uses_default_prepare_params = class_flags[1]
+        self._uses_default_cache_hit = class_flags[2]
         self._refresh_statement_cache_state()
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            False,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            False,
+        )
+
+    @property
+    def _can_raw_select(self) -> bool:
+        """Return whether this driver instance can run the raw-select fast path."""
+        return self._uses_default_execute and (
+            self._raw_select_executor is not None or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+        )
 
     @property
     def observability(self) -> "ObservabilityRuntime":
@@ -2103,7 +2323,7 @@ class CommonDriverAttributesMixin:
         Returns:
             Converted data in the specified schema type, or original data if schema_type is None.
         """
-        return _to_schema_impl(data, schema_type=schema_type, normalize_nested=normalize_nested)
+        return _to_schema(data, schema_type=schema_type, normalize_nested=normalize_nested)
 
     def create_execution_result(
         self,
@@ -2182,6 +2402,7 @@ class CommonDriverAttributesMixin:
                 total_statements=execution_result.statement_count or 0,
                 successful_statements=execution_result.successful_statements or 0,
                 metadata=execution_result.special_data or _DEFAULT_DML_METADATA,
+                trusted_row_format=True,
             )
 
         if execution_result.is_select_result:
@@ -2197,6 +2418,7 @@ class CommonDriverAttributesMixin:
                 metadata=select_metadata,
                 row_format=execution_result.row_format,
                 last_inserted_id=execution_result.last_inserted_id,
+                trusted_row_format=True,
             )
 
         return SQLResult(
@@ -2206,6 +2428,7 @@ class CommonDriverAttributesMixin:
             operation_type=statement.operation_type,
             last_inserted_id=execution_result.last_inserted_id,
             metadata=execution_result.special_data or _DEFAULT_DML_METADATA,
+            trusted_row_format=True,
         )
 
     def prepare_statement(
@@ -2243,23 +2466,22 @@ class CommonDriverAttributesMixin:
         kwargs = kwargs or {}
         filters, data_parameters = self._split_parameters(parameters)
 
-        if isinstance(statement, QueryBuilder):
-            sql_statement = self._prepare_from_builder(statement, data_parameters, statement_config, kwargs)
-        elif isinstance(statement, SQL):
+        if isinstance(statement, SQL):
             pending_filters = statement.filters
             sql_statement = self._prepare_from_sql(statement, data_parameters, statement_config, kwargs)
             sql_statement, _ = sql_statement._take_pending_filters()
             filters = [*pending_filters, *filters]
-        else:
+        elif isinstance(statement, str):
             sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
-            if (
-                use_default_cache
-                and not filters
-                and not kwargs
-                and isinstance(statement, str)
-                and self._stmt_cache_max_size > 0
-            ):
+            if use_default_cache and not filters and not kwargs and self._stmt_cache_max_size > 0:
                 self._cache_holder.set_statement(statement, sql_statement, max_size=self._stmt_cache_max_size)
+        else:
+            from sqlspec.builder._base import QueryBuilder
+
+            if isinstance(statement, QueryBuilder):
+                sql_statement = self._prepare_from_builder(statement, data_parameters, statement_config, kwargs)
+            else:
+                sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
 
         _check_declared_parameters(sql_statement)
         return self._apply_filters(sql_statement, filters)
@@ -2367,7 +2589,9 @@ class CommonDriverAttributesMixin:
         Returns:
             The match filter instance or None
         """
-        return _find_filter_impl(filter_type, filters)
+        from sqlspec.core.filters import find_filter as _find_filter
+
+        return _find_filter(filter_type, filters)
 
     def build_cached_select_result(
         self,
@@ -2471,6 +2695,8 @@ class CommonDriverAttributesMixin:
         capabilities = self.storage_capabilities()
         if capabilities.get(capability_flag, False):
             return
+        from sqlspec.storage.pipeline import CAPABILITY_HINTS
+
         human_label = CAPABILITY_HINTS.get(capability_flag, capability_flag)
         remediation = "Check adapter supports this capability or stage artifacts via storage pipeline."
         msg = f"{human_label} is not available for this adapter"
@@ -2499,7 +2725,7 @@ class CommonDriverAttributesMixin:
         if statement._pooled:
             get_sql_pool().release(statement)
 
-    def _cached_statement(
+    def _build_cached_statement(
         self,
         sql: str,
         _params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
@@ -2758,7 +2984,7 @@ class CommonDriverAttributesMixin:
         routing through _execute_cached_statement. Subclasses may override with adapter-specific
         implementations that bypass SQL object construction entirely.
         """
-        prepared = self._cached_statement(
+        prepared = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
         return self._execute_cached_statement(prepared)
@@ -2795,8 +3021,14 @@ class CommonDriverAttributesMixin:
         return True
 
     def _execute_cache_hit_observed(
-        self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
+        self,
+        sql: str,
+        params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+        cached: "CachedQuery",
+        *,
+        wire_sql: str | None = None,
     ) -> "SQLResult | Awaitable[SQLResult]":
+        _ = wire_sql
         return self._execute_cache_hit(sql, params, cached)
 
     def _cache_statement(self, statement: "SQL") -> None:
@@ -2821,7 +3053,7 @@ class CommonDriverAttributesMixin:
             return
         if statement.is_script:
             return
-        if statement.raw_expression is not None:
+        if statement._raw_expression is not None:
             return
         if not statement.raw_sql:
             return
@@ -2831,14 +3063,15 @@ class CommonDriverAttributesMixin:
         is_many = statement.is_many
         if is_many and param_config.preserve_original_params_for_many:
             return
-        if len(statement.get_filters_view()) > 0:
+        if statement._filters:
             return
         if not statement.is_processed:
             return
         if param_config.ast_transformer is not None:
             return
-        cache_key = f"\x00many:{statement.raw_sql}" if is_many else statement.raw_sql
-        if self._stmt_cache.get(cache_key) is not None:
+        target_cache = self._execute_many_cache if is_many else self._stmt_cache
+        cache_key = statement.raw_sql
+        if target_cache.get(cache_key) is not None:
             return
 
         processed = cast("ProcessedState", statement.get_processed_state())
@@ -2871,7 +3104,7 @@ class CommonDriverAttributesMixin:
             processed_state=cached_state,
             simple_wire_fast_path=not stmt_config._has_output_transformer and not stmt_config.enable_sqlcommenter,
         )
-        self._stmt_cache.set(cache_key, cached)
+        target_cache.set(cache_key, cached)
 
     def _should_force_select(self, statement: "SQL", cursor: object) -> bool:
         """Determine if a statement with unknown type should be treated as SELECT.
@@ -2926,10 +3159,9 @@ class CommonDriverAttributesMixin:
             merged_parameters = (
                 (*sql_statement.positional_parameters, *tuple(data_parameters))
                 if data_parameters
-                else sql_statement.positional_parameters
+                else tuple(sql_statement.positional_parameters)
             )
-            statement_seed = sql_statement.raw_expression or sql_statement.raw_sql
-            return SQL(statement_seed, *merged_parameters, statement_config=statement_config, **kwargs)
+            return _build_sql_from_statement_seed(sql_statement, merged_parameters, statement_config, kwargs=kwargs)
         return sql_statement
 
     def _prepare_from_sql(
@@ -2943,33 +3175,28 @@ class CommonDriverAttributesMixin:
         if data_parameters or kwargs:
             bound_named = sql_statement.named_parameters
             extra_mapping = data_parameters[0] if len(data_parameters) == 1 else None
-            if (
-                bound_named
-                and not sql_statement.positional_parameters
-                and (not data_parameters or isinstance(extra_mapping, Mapping))
-            ):
+            extra_is_mapping = extra_mapping is not None and (
+                type(extra_mapping) is dict
+                or (
+                    type(extra_mapping) is not list
+                    and type(extra_mapping) is not tuple
+                    and isinstance(extra_mapping, Mapping)
+                )
+            )
+            if bound_named and not sql_statement.positional_parameters and (not data_parameters or extra_is_mapping):
                 merged_named = dict(bound_named)
-                if isinstance(extra_mapping, Mapping):
-                    merged_named.update(extra_mapping)
-                return SQL(
-                    sql_statement.raw_expression or sql_statement.raw_sql,
-                    merged_named,
-                    statement_config=statement_config,
-                    declared_parameters=declared,
-                    **kwargs,
+                if extra_is_mapping:
+                    merged_named.update(cast("Mapping[str, Any]", extra_mapping))
+                return _build_sql_from_statement_seed(
+                    sql_statement, (merged_named,), statement_config, declared_parameters=declared, kwargs=kwargs
                 )
             merged_parameters = (
                 (*sql_statement.positional_parameters, *tuple(data_parameters))
                 if data_parameters
-                else sql_statement.positional_parameters
+                else tuple(sql_statement.positional_parameters)
             )
-            statement_seed = sql_statement.raw_expression or sql_statement.raw_sql
-            merged = SQL(
-                statement_seed,
-                *merged_parameters,
-                statement_config=statement_config,
-                declared_parameters=declared,
-                **kwargs,
+            merged = _build_sql_from_statement_seed(
+                sql_statement, merged_parameters, statement_config, declared_parameters=declared, kwargs=kwargs
             )
             merged._named_parameters.update({
                 key: value for key, value in bound_named.items() if key not in merged._named_parameters
@@ -2990,19 +3217,18 @@ class CommonDriverAttributesMixin:
             needs_rebuild = True
 
         if needs_rebuild:
-            statement_seed = sql_statement.raw_expression or sql_statement.raw_sql
             if sql_statement.is_many and sql_statement.parameters:
-                return SQL(
-                    statement_seed,
-                    sql_statement.parameters,
-                    statement_config=statement_config,
+                return _build_sql_from_statement_seed(
+                    sql_statement,
+                    (sql_statement.parameters,),
+                    statement_config,
                     is_many=True,
                     declared_parameters=declared,
                 )
-            rebuilt = SQL(
-                statement_seed,
-                *sql_statement.positional_parameters,
-                statement_config=statement_config,
+            rebuilt = _build_sql_from_statement_seed(
+                sql_statement,
+                tuple(sql_statement.positional_parameters),
+                statement_config,
                 declared_parameters=declared,
             )
             rebuilt._named_parameters.update(sql_statement.named_parameters)
@@ -3021,6 +3247,10 @@ class CommonDriverAttributesMixin:
         return SQL(statement, *tuple(data_parameters), statement_config=statement_config, **kwargs)
 
     def _apply_filters(self, sql_statement: "SQL", filters: "list[StatementFilter]") -> "SQL":
+        if not filters:
+            return sql_statement
+        if isinstance(sql_statement, SQL):
+            return sql_statement._apply_filters(filters)
         for filter_obj in filters:
             sql_statement = filter_obj.append_to_statement(sql_statement)
         return sql_statement
@@ -3201,7 +3431,7 @@ class CommonDriverAttributesMixin:
             if (
                 statement.is_many
                 and isinstance(execution_parameters, list)
-                and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
+                and self._uses_default_prepare_params
                 and self._many_parameters_already_prepared(
                     execution_parameters, statement_config, processed.applied_wrap_types
                 )
@@ -3305,7 +3535,7 @@ class CommonDriverAttributesMixin:
         if (
             statement.is_many
             and isinstance(execution_parameters, list)
-            and type(self).prepare_driver_parameters is CommonDriverAttributesMixin.prepare_driver_parameters
+            and self._uses_default_prepare_params
             and self._many_parameters_already_prepared(
                 execution_parameters, statement_config, processed.applied_wrap_types
             )
@@ -3658,6 +3888,8 @@ class CommonDriverAttributesMixin:
         wal_bytes: int | None = None,
     ) -> "StorageTelemetry":
         """Build telemetry dict from accumulated batch metrics."""
+        from sqlspec.storage.pipeline import ingest_telemetry_from_batches
+
         return ingest_telemetry_from_batches(
             rows_processed,
             bytes_processed,
@@ -3683,12 +3915,16 @@ class CommonDriverAttributesMixin:
         self, telemetry: "StorageTelemetry", partitioner: "dict[str, object] | None"
     ) -> None:
         """Attach partitioner info to telemetry dict."""
+        from sqlspec.storage.pipeline import attach_partition_telemetry
+
         attach_partition_telemetry(telemetry, partitioner)
 
     def _storage_job(
         self, produced: "StorageTelemetry", provided: "StorageTelemetry | None" = None, *, status: str = "completed"
     ) -> "StorageBridgeJob":
         """Create a StorageBridgeJob from telemetry data."""
+        from sqlspec.storage.pipeline import create_storage_job
+
         return create_storage_job(produced, provided, status=status)
 
     def _requires_regular_stage_table(self) -> bool:
@@ -3718,6 +3954,8 @@ class CommonDriverAttributesMixin:
         type_casts: "abc.Mapping[str, str] | None" = None,
     ) -> "StorageBridgeJob":
         """Execute a staged or index-free bulk load synchronously."""
+        from sqlspec.storage._ingest import execute_staged_load_sync
+
         return execute_staged_load_sync(
             self,
             table,
@@ -3755,6 +3993,8 @@ class CommonDriverAttributesMixin:
         type_casts: "abc.Mapping[str, str] | None" = None,
     ) -> "StorageBridgeJob":
         """Execute a staged or index-free bulk load asynchronously."""
+        from sqlspec.storage._ingest import execute_staged_load_async
+
         return await execute_staged_load_async(
             self,
             table,
@@ -3776,6 +4016,43 @@ class CommonDriverAttributesMixin:
 
 _PASSTHROUGH_TYPES_MAX_SIZE: Final[int] = 256
 _PASSTHROUGH_TYPES_CACHE: "dict[int, tuple[dict[type, Any], int, set[type]]]" = {}
+_DRIVER_CLASS_FLAGS_MAX_SIZE: Final[int] = 256
+_DRIVER_CLASS_FLAGS_CACHE: "dict[type, tuple[bool, bool, bool]]" = {}
+
+
+def _build_sql_from_statement_seed(
+    source: "SQL",
+    parameters: "tuple[Any, ...]",
+    statement_config: "StatementConfig",
+    *,
+    is_many: bool | None = None,
+    declared_parameters: "tuple[ParameterDeclaration, ...]" = (),
+    kwargs: "dict[str, Any] | None" = None,
+) -> "SQL":
+    """Construct a new SQL from ``source`` without cloning a shared raw expression."""
+    raw_expr = source._raw_expression
+    statement_seed: str | exp.Expr = raw_expr if raw_expr is not None else source.raw_sql
+    if kwargs:
+        rebuilt = SQL(
+            statement_seed,
+            *parameters,
+            statement_config=statement_config,
+            is_many=is_many,
+            declared_parameters=declared_parameters,
+            **kwargs,
+        )
+    else:
+        rebuilt = SQL(
+            statement_seed,
+            *parameters,
+            statement_config=statement_config,
+            is_many=is_many,
+            declared_parameters=declared_parameters,
+        )
+    if raw_expr is not None and rebuilt._raw_expression is raw_expr:
+        source._raw_expression_is_shared = True
+        rebuilt._raw_expression_is_shared = True
+    return rebuilt
 
 
 _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
@@ -3784,6 +4061,7 @@ _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
     "build_cached_select_result",
     "collect_rows",
     "handle_database_exceptions",
+    "prepare_driver_parameters",
     "resolve_last_inserted_id",
     "resolve_rowcount",
     "with_cursor",
@@ -3813,8 +4091,33 @@ def cache_hit_hooks_unchanged(driver_type: type, owner: type) -> bool:
     return all(getattr(driver_type, name, None) is getattr(owner, name, None) for name in _CACHE_HIT_HOOKS)
 
 
+def _run_cached_sqlcommenter_hit(
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    cached: "CachedQuery",
+    wire_sql: str,
+) -> "SQLResult | Awaitable[SQLResult | None]":
+    """Execute a cache hit with wire-level sqlcommenter formatting without cloning CachedQuery."""
+    param_config = driver.statement_config.parameter_config
+    if "%" in wire_sql and param_config.default_execution_parameter_style in _PYFORMAT_EXECUTION_STYLES:
+        prepared = driver._build_cached_statement(
+            statement, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
+        )
+        if _has_active_observability(driver):
+            return driver._execute_cached_statement_observed(prepared, wire_sql, params, cached.operation_type)
+        return driver._execute_cached_statement(prepared)
+    if _has_active_observability(driver):
+        return driver._execute_cache_hit_observed(statement, params, cached, wire_sql=wire_sql)
+    return driver._execute_cache_hit(statement, params, cached)
+
+
 def run_cached_execution(
-    driver: "CommonDriverAttributesMixin", statement: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]"
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    *,
+    cached: "CachedQuery | None" = None,
 ) -> "SQLResult | Awaitable[SQLResult | None] | None":
     """Execute a raw SQL string through the driver's compiled-statement cache.
 
@@ -3827,19 +4130,19 @@ def run_cached_execution(
         driver: Driver owning the statement cache and connection.
         statement: Raw SQL string.
         params: Query parameters.
+        cached: Optional pre-fetched ``CachedQuery`` entry to avoid a redundant cache lookup.
 
     Returns:
         SQLResult (sync) or Awaitable[SQLResult] (async) if cache hit, None if cache miss.
     """
     if not driver._stmt_cache_enabled:
         return None
-    cached = driver._stmt_cache.get(statement)
     if cached is None:
-        return None
-    param_count = len(params)
-    if cached.param_count != param_count:
+        cached = driver._stmt_cache.get(statement)
+    if cached is None or cached.param_count != len(params):
         return None
 
+    param_count = cached.param_count
     config = driver.statement_config
     param_config = config.parameter_config
     params_type = type(params)
@@ -3881,32 +4184,18 @@ def run_cached_execution(
         )
 
     if not needs_rebind and not config._has_output_transformer:
-        effective_cached = cached
         if config.enable_sqlcommenter:
             wire_sql = driver._format_wire_sql(cached.compiled_sql)
             if wire_sql != cached.compiled_sql:
-                effective_cached = CachedQuery(
-                    compiled_sql=wire_sql,
-                    parameter_profile=cached.parameter_profile,
-                    input_named_parameters=cached.input_named_parameters,
-                    applied_wrap_types=cached.applied_wrap_types,
-                    parameter_casts=cached.parameter_casts,
-                    operation_type=cached.operation_type,
-                    operation_profile=cached.operation_profile,
-                    param_count=cached.param_count,
-                    processed_state=cached.processed_state,
-                    needs_style_remap=cached.needs_style_remap,
-                    positional_passthrough=cached.positional_passthrough,
-                    simple_wire_fast_path=False,
-                )
+                return _run_cached_sqlcommenter_hit(driver, statement, params, cached, wire_sql)
         if _has_active_observability(driver):
-            return driver._execute_cache_hit_observed(statement, params, effective_cached)
+            return driver._execute_cache_hit_observed(statement, params, cached)
         executor = driver._cache_hit_executor
         if executor is None:
-            return driver._execute_cache_hit(statement, params, effective_cached)
-        outcome = executor(driver.connection, statement, params, effective_cached, config, driver._cache_hit_state)
+            return driver._execute_cache_hit(statement, params, cached)
+        outcome = executor(driver.connection, statement, params, cached, config, driver._cache_hit_state)
         if outcome is None:
-            return driver._execute_cache_hit(statement, params, effective_cached)
+            return driver._execute_cache_hit(statement, params, cached)
         return outcome
 
     if needs_rebind:
@@ -3922,7 +4211,7 @@ def run_cached_execution(
         compiled_sql, rebound_params = output_transformer(compiled_sql, rebound_params)
         params_are_simple = False
 
-    prepared = driver._cached_statement(
+    prepared = driver._build_cached_statement(
         statement, params, cached, rebound_params, params_are_simple=params_are_simple, compiled_sql=compiled_sql
     )
     if _has_active_observability(driver):
@@ -3954,10 +4243,12 @@ def run_cached_execute_many(
         return None
     config = driver.statement_config
     param_config = config.parameter_config
+    uses_default_prepare_params = driver._uses_default_prepare_params
+    many_executor = None if config.enable_sqlcommenter else driver._execute_many_hit_executor
     if (
         param_config.ast_transformer is not None
         or config._has_output_transformer
-        or type(driver).prepare_driver_parameters is not CommonDriverAttributesMixin.prepare_driver_parameters
+        or (not uses_default_prepare_params and many_executor is None)
     ):
         return None
     runtime = driver._observability
@@ -3968,7 +4259,7 @@ def run_cached_execute_many(
         if driver._has_active_observability:
             return None
 
-    cached = driver._stmt_cache.get(f"\x00many:{statement}")
+    cached = driver._execute_many_cache.get(statement)
     if cached is None:
         return None
 
@@ -4021,11 +4312,13 @@ def run_cached_execute_many(
     if type(prepared_sets) is tuple:
         prepared_sets = list(prepared_sets)
 
-    many_executor = driver._execute_many_hit_executor
-    if many_executor is not None and not config.enable_sqlcommenter:
+    if many_executor is not None:
         outcome = many_executor(driver.connection, statement, prepared_sets, cached, config, driver._cache_hit_state)
         if outcome is not None:
             return outcome
+
+    if not uses_default_prepare_params:
+        return None
 
     wire_sql = driver._format_wire_sql(cached.compiled_sql)
     return driver._execute_cached_many(statement, prepared_sets, cached, wire_sql)
@@ -4564,7 +4857,7 @@ def _pagination_names(original_sql: "SQL", *, include_select_expressions: bool =
         Set of placeholder names found exclusively in stripped clauses.
     """
     has_input_named = _has_named_input_parameters(original_sql)
-    stmt_expr = original_sql.statement_expression
+    stmt_expr = original_sql._get_shared_expression()
     if stmt_expr is not None:
         placeholders = _pagination_names_in_expression(stmt_expr, include_select_expressions=include_select_expressions)
         if placeholders:
@@ -4812,6 +5105,8 @@ def _ddl_dialect_or_none(dialect: str | None) -> str | None:
 
 def _sqlglot_dialect(dialect: str | None) -> str | None:
     """Map a data dictionary dialect name to the SQLGlot dialect used to parse and render it."""
+    from sqlspec.builder._parsing_utils import _normalize_dialect
+
     return _normalize_dialect(_ddl_dialect_or_none(dialect))
 
 
@@ -4959,7 +5254,8 @@ def _is_valid_profile_datetime(value: Any) -> bool:
 
 
 def _is_valid_profile_json(value: Any) -> bool:
-    if isinstance(value, (Mapping, list)):
+    value_type = type(value)
+    if value_type is dict or value_type is list or isinstance(value, (Mapping, list)):
         return True
     if not isinstance(value, str):
         return False
@@ -4972,4 +5268,5 @@ def _is_valid_profile_json(value: Any) -> bool:
         parsed = from_json(stripped)
     except ValueError:
         return False
-    return isinstance(parsed, (Mapping, list))
+    parsed_type = type(parsed)
+    return parsed_type is dict or parsed_type is list or isinstance(parsed, (Mapping, list))

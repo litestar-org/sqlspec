@@ -10,6 +10,11 @@ from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_opentelemetry
 from sqlspec.utils.type_guards import has_tracer_provider
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("SpanManager", "resolve_db_system")
 
 
@@ -24,6 +29,7 @@ class SpanManager:
         "_context_api",
         "_enabled",
         "_is_enabled",
+        "_lock",
         "_provider_factory",
         "_resource_attributes",
         "_span_db_systems",
@@ -37,6 +43,7 @@ class SpanManager:
 
     def __init__(self, telemetry: TelemetryConfig | None = None) -> None:
         telemetry = telemetry or TelemetryConfig()
+        self._lock = _Lock()
         self._enabled = bool(telemetry.enable_spans)
         self._is_enabled: bool = False
         self._provider_factory = telemetry.provider_factory
@@ -109,8 +116,10 @@ class SpanManager:
 
         if span is None:
             return
-        token = self._span_tokens.pop(id(span), None)
-        db_system = self._span_db_systems.pop(id(span), None)
+        span_id = id(span)
+        with self._lock:
+            token = self._span_tokens.pop(span_id, None)
+            db_system = self._span_db_systems.pop(span_id, None)
         if token is not None and self._context_api is not None:
             try:
                 self._context_api.detach(token)
@@ -141,33 +150,49 @@ class SpanManager:
             else tracer.start_span(name=name, attributes=attributes, kind=span_kind)
         )
         db_system = attributes.get("db.system")
-        if span is not None and isinstance(db_system, str):
-            self._span_db_systems[id(span)] = db_system
-        if span is not None and self._context_api is not None and self._trace_api is not None:
-            set_span = getattr(self._trace_api, "set_span_in_context", None)
-            if callable(set_span):
-                try:
-                    token = self._context_api.attach(set_span(span))
-                    self._span_tokens[id(span)] = token
-                except Exception as exc:  # pragma: no cover
-                    logger.debug("Failed to attach span context: %s", exc)
+        if span is not None:
+            span_id = id(span)
+            token: Any = None
+            has_token = False
+            if self._context_api is not None and self._trace_api is not None:
+                set_span = getattr(self._trace_api, "set_span_in_context", None)
+                if callable(set_span):
+                    try:
+                        token = self._context_api.attach(set_span(span))
+                        has_token = True
+                    except Exception as exc:  # pragma: no cover
+                        logger.debug("Failed to attach span context: %s", exc)
+            if isinstance(db_system, str) or has_token:
+                with self._lock:
+                    if isinstance(db_system, str):
+                        self._span_db_systems[span_id] = db_system
+                    if has_token:
+                        self._span_tokens[span_id] = token
         return span
 
     def _get_tracer(self) -> Any:
         if not self._enabled:
             return None
-        if self._tracer is None:
-            self._resolve_api()
+        tracer = self._tracer
+        if tracer is not None:
+            return tracer
+        self._resolve_api()
         return self._tracer
 
     def _resolve_api(self) -> None:
+        with self._lock:
+            if not self._enabled or self._tracer is not None:
+                return
+            provider_factory = self._provider_factory
+
         try:
             ensure_opentelemetry()
         except MissingDependencyError:
             logger.debug("OpenTelemetry dependency missing - disabling spans")
-            self._enabled = False
-            self._tracer = None
-            self._is_enabled = False
+            with self._lock:
+                self._enabled = False
+                self._tracer = None
+                self._is_enabled = False
             return
 
         try:
@@ -175,35 +200,43 @@ class SpanManager:
             status_module = import_module("opentelemetry.trace.status")
         except ImportError:
             logger.debug("OpenTelemetry import failed - disabling spans")
-            self._enabled = False
-            self._tracer = None
-            self._is_enabled = False
+            with self._lock:
+                self._enabled = False
+                self._tracer = None
+                self._is_enabled = False
             return
 
         try:
-            self._context_api = import_module("opentelemetry.context")
+            context_api: Any | None = import_module("opentelemetry.context")
         except ImportError:
-            self._context_api = None
+            context_api = None
 
         span_kind_cls = trace.SpanKind
         status_cls = status_module.Status
         status_code_cls = status_module.StatusCode
 
         provider = None
-        if self._provider_factory is not None:
+        if provider_factory is not None:
             try:
-                provider = self._provider_factory()
+                provider = provider_factory()
             except Exception as exc:  # pragma: no cover
                 logger.debug("Tracer provider factory failed: %s", exc)
-        if provider and has_tracer_provider(provider):
-            self._tracer = provider.get_tracer("sqlspec.observability")
-        else:
-            self._tracer = trace.get_tracer("sqlspec.observability")
-        self._trace_api = trace
-        self._status_cls = status_cls
-        self._status_code_cls = status_code_cls
-        self._span_kind = span_kind_cls.CLIENT
-        self._is_enabled = bool(self._enabled and self._tracer)
+        tracer = (
+            provider.get_tracer("sqlspec.observability")
+            if provider and has_tracer_provider(provider)
+            else trace.get_tracer("sqlspec.observability")
+        )
+
+        with self._lock:
+            if not self._enabled or self._tracer is not None:
+                return
+            self._context_api = context_api
+            self._trace_api = trace
+            self._status_cls = status_cls
+            self._status_code_cls = status_code_cls
+            self._span_kind = span_kind_cls.CLIENT
+            self._tracer = tracer
+            self._is_enabled = bool(self._enabled and tracer)
 
     @staticmethod
     def _sanitize_span_error(error: Exception, message: str) -> tuple[Exception, str]:

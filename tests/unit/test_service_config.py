@@ -24,8 +24,6 @@ from sqlspec.loader import SQLFileLoader
 from sqlspec.service import SQLSpecAsyncService, SQLSpecSyncService
 from sqlspec.service._core import _TRANSACTIONS
 
-pytestmark = pytest.mark.anyio
-
 
 @pytest.fixture
 def sync_config(

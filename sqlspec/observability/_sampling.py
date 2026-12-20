@@ -6,16 +6,25 @@ Sampling can significantly reduce cloud logging costs while maintaining
 visibility into errors and slow queries.
 """
 
-import random
 import secrets
 import zlib
-from typing import ClassVar, Final
+from typing import ClassVar, Final, final
+
+from mypy_extensions import mypyc_attr
+
+try:
+    from librt.random import random as _random_float
+except ImportError:
+    from random import random as _random_float
 
 __all__ = ("SamplingConfig",)
 
 _PROCESS_SALT: Final[bytes] = secrets.token_bytes(16)
+_PROCESS_SALT_CRC: Final[int] = zlib.crc32(_PROCESS_SALT)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SamplingConfig:
     """Configuration for log and metric sampling.
 
@@ -147,11 +156,11 @@ class SamplingConfig:
             return False
 
         if self.deterministic and correlation_id:
-            hash_value = zlib.crc32(_PROCESS_SALT + correlation_id.encode("utf-8")) % self.HASH_MODULUS
+            hash_value = zlib.crc32(correlation_id.encode("utf-8"), _PROCESS_SALT_CRC) % self.HASH_MODULUS
             threshold = int(self.sample_rate * self.HASH_MODULUS)
             return hash_value < threshold
 
-        return random.random() < self.sample_rate  # noqa: S311
+        return _random_float() < self.sample_rate  # noqa: S311
 
     def copy(self) -> "SamplingConfig":
         """Return a copy of the sampling configuration.

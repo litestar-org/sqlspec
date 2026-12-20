@@ -91,7 +91,26 @@ async def test_postgres_users(postgres_service: PostgresService) -> None:
         await config.close_pool()
 ```
 
-`pytest-databases` provides ready-to-use Docker/Podman service fixtures for PostgreSQL (`postgres_service`, `pgvector_service`, `paradedb_service`, `alloydb_omni_service`), MySQL, MariaDB, CockroachDB, Oracle (`oracle_23ai_service`), SQL Server, Db2, Spanner emulator, BigQuery emulator, MinIO/RustFS, and Floci cloud storage emulators.
+`pytest-databases` (`>=0.22.0`) provides ready-to-use Docker/Podman service fixtures for PostgreSQL (`postgres_service`, `pgvector_service`, `paradedb_service`, `alloydb_omni_service`), MySQL, MariaDB, CockroachDB, Oracle (`oracle_23ai_service`), SQL Server, Db2, Spanner emulator, BigQuery emulator, MinIO/RustFS, and Floci cloud storage emulators.
+
+For local PostgreSQL integration tests without Docker, pass `--postgres-backend=embedded` so `pytest-databases` launches an embedded PostgreSQL instance while exposing the same `postgres_service` fixture. Under `pytest-xdist`, PostgreSQL workers isolate tests through template database cloning so parallel workers do not collide on shared tables or extensions.
+
+## Async Execution and Concurrency Utilities
+
+SQLSpec's async runtime and test suite run directly on standard-library `asyncio` via `sqlspec.utils.concurrency`, with no `anyio` dependency:
+
+| Symbol | Purpose |
+| --- | --- |
+| `create_event_loop(backend=None)` | Builds an event loop for the resolved backend (`SQLSPEC_LOOP`, defaulting to `auto`). |
+| `create_runner(debug=None, backend=None)` | Creates an `asyncio.Runner` bound to `create_event_loop` for Python 3.11+. |
+| `run_async(coro, ...)` | Runs a coroutine to completion via `create_runner()`. |
+| `shield_cleanup(coro)` | Shields async teardown and pool-close operations from outer task cancellation. |
+| `PortalProvider` | Manages background event-loop portals when synchronous callers bridge into async pools or drivers. |
+| `CapacityLimiter` | Bounds concurrent worker-thread and async task execution without third-party concurrency libraries. |
+
+Set `SQLSPEC_LOOP` to select a loop backend explicitly (`auto`, `asyncio`, `uvloop`, `winloop`, `rloop`, `zuvloop`, or `module:factory`). On free-threaded Python runtimes (`PYTHON_GIL=0`), backends that re-enable the GIL are automatically quarantined and fall back to stdlib `asyncio`.
+
+In pytest, SQLSpec disables the third-party `anyio` plugin (`-p no:anyio` in `pyproject.toml`) and executes async fixtures and tests on scoped `asyncio.Runner(loop_factory=create_event_loop)` instances registered by `tests/conftest.py`.
 
 ## Seeding Deterministic Table Fixtures
 
@@ -137,8 +156,22 @@ with spec.provide_session(config) as session:
 
 Multiple key sets use dialect-native `MERGE` on PostgreSQL 15+, DuckDB 1.4+, Oracle (joining on `ROWID` so natural keys can be renamed in place), SQL Server, IBM Db2, BigQuery, and Snowflake. SQLite 3.35+ uses chained `ON CONFLICT` clauses, and MySQL and MariaDB use `ON DUPLICATE KEY UPDATE`. Primary-key columns, identity columns, and `exclude_update_columns` are preserved on match.
 
+## Repository Test Architecture & CI Gates
+
+SQLSpec organizes its own test suite around shared contracts and automated CI gates:
+
+- **Adapter unit contracts**: `tests/unit/adapters/_contracts/` drives parameterized contract suites from a frozen `AdapterSpec` registry covering every adapter package under `sqlspec/adapters/`.
+- **Modular integration contracts**: `tests/integration/adapters/_shared/behaviors/` holds domain behavior assertions (`crud`, `transactions`, `types`, `arrow`, `storage`, `streaming`, `merge`, `routing`, `events`, `data_dictionary`, `explain`, `tenant`) paired with engine-family fixture factories in `tests/integration/fixtures/cases/`. Every database family collects its contracts through `tests/integration/adapters/<family>/test_shared.py`, and `CONTRACT_OWNED_REMOVED_TEST_PATHS` verifies that retired duplicate adapter tests stay absent.
+- **Integration shards**: `Makefile` and GitHub Actions divide integration runs into `SHARD_EMBEDDED` (containerless SQLite, DuckDB, embedded ADBC, CLI, builder, and migrations), containerized database shards (`SHARD_POSTGRES_COCKROACH`, `SHARD_MYSQL_MARIADB`, `SHARD_ORACLE`, `SHARD_MSSQL_DB2`, `SHARD_CLOUD_ADBC_STORAGE`), and `SHARD_LOCAL_ENTERPRISE` (Databricks, SQL Anywhere, Sybase, and Teradata).
+- **Import boundary gate**: `tests/unit/test_import_boundaries.py` (`@pytest.mark.repo_meta`) runs a two-tier AST check enforcing cross-adapter isolation, cross-extension isolation, dynamic loading of guarded optional dependencies, and upward package-layer ordering.
+- **Compiled-wheel, coverage, typing, and free-threading gates**:
+  - `canary-mypyc` builds a Linux MyPyC wheel (`mypy>=2.5.0`), verifies `mypyc_smoke.py --require-compiled` and `pgo_training.py --strict`, and runs compiled-compatible unit suites alongside containerless `sqlite`, `duckdb`, `adbc`, `cli`, `builder`, and `migrations` integration suites against the compiled wheel with ADBC enabled by default.
+  - Coverage runs with `branch = true`, `parallel = true`, `sigterm = true`, and `concurrency = ["multiprocessing", "thread"]` so `pytest-xdist` workers combine cleanly, enforcing real coverage floors on the unit + embedded canary job.
+  - `pyproject.toml` progressively enforces `mypy` `no-untyped-def`, `return-value`, and `unused-ignore` checks on `tests/unit/adapters/_contracts/` and `tests/integration/adapters/_shared/`.
+  - `.github/workflows/ci-full.yml` runs a non-blocking pure-Python `3.14t` job (`PYTHON_GIL=0`, `--only-binary :all:`) exercising `tests/unit/core/test_free_threading.py` and core, driver, builder, and utility unit suites.
+
 ## Recap
 
 - Test portable query and service behavior against isolated per-test `SqliteConfig` or `AiosqliteConfig` instances for instant feedback.
-- Verify engine-specific SQL, pooler modes, and vector/JSON codecs against real containers with `pytest-databases`.
-- Always call `config.close_pool()` / `await config.close_pool()` in fixture teardown so background pool tasks exit cleanly.
+- Verify engine-specific SQL, pooler modes, and vector/JSON codecs against real containers (or `--postgres-backend=embedded`) with `pytest-databases>=0.22.0`.
+- Use `sqlspec.utils.concurrency` and scoped `asyncio.Runner` execution for async tests and runtime bridges, and always call `config.close_pool()` / `await config.close_pool()` in fixture teardown so background pool tasks exit cleanly.

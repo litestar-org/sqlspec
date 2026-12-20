@@ -54,21 +54,20 @@ def disable_alloydb_by_default() -> Generator[None, None, None]:
 
 
 @pytest.fixture
-def mock_alloydb_module() -> Generator[MagicMock, None, None]:
+def mock_alloydb_module(monkeypatch: pytest.MonkeyPatch) -> Generator[MagicMock, None, None]:
     """Create and register a mock google.cloud.alloydb module."""
     mock_connector_class = MagicMock()
     mock_module = MagicMock()
     mock_module.connector.Connector = mock_connector_class
 
-    sys.modules["google.cloud.alloydb"] = mock_module
-    sys.modules["google.cloud.alloydb.connector"] = mock_module.connector
-    reset_dependency_cache("google.cloud.alloydb.connector")
-
-    yield mock_connector_class
-
-    sys.modules.pop("google.cloud.alloydb", None)
-    sys.modules.pop("google.cloud.alloydb.connector", None)
-    reset_dependency_cache("google.cloud.alloydb.connector")
+    try:
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setitem(sys.modules, "google.cloud.alloydb", mock_module)
+            patch_ctx.setitem(sys.modules, "google.cloud.alloydb.connector", mock_module.connector)
+            reset_dependency_cache("google.cloud.alloydb.connector")
+            yield mock_connector_class
+    finally:
+        reset_dependency_cache("google.cloud.alloydb.connector")
 
 
 def test_alloydb_defaults_to_false() -> None:

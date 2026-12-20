@@ -285,7 +285,6 @@ def test_invalid_target_resolution() -> None:
         prune_memory_sync("invalid_target_string")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("helper", "target_factory", "expected_name"),
     [

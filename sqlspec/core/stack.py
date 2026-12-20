@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, final
 
 from mypy_extensions import mypyc_attr
 
@@ -17,6 +17,7 @@ __all__ = ("StackOperation", "StatementStack")
 ALLOWED_METHODS: Final[tuple[str, ...]] = ("execute", "execute_many", "execute_script", "execute_arrow")
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class StackOperation:
     """Single SQL operation captured inside a statement stack."""
@@ -33,12 +34,16 @@ class StackOperation:
         if method not in ALLOWED_METHODS:
             msg = f"Unsupported stack method {method!r}"
             raise ValueError(msg)
-        self.method = method
-        self.statement = statement
-        self.arguments = arguments if arguments is not None else ()
-        self.keyword_arguments = keyword_arguments
+        self.method: Final[str] = method
+        self.statement: Final[Any] = statement
+        self.arguments: Final[tuple[Any, ...]] = arguments if arguments is not None else ()
+        self.keyword_arguments: Final[Mapping[str, Any] | None] = keyword_arguments
+
+    def __reduce__(self) -> "tuple[type[StackOperation], tuple[str, Any, tuple[Any, ...], Mapping[str, Any] | None]]":
+        return (StackOperation, (self.method, self.statement, self.arguments, self.keyword_arguments))
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class StatementStack:
     """Immutable builder that preserves ordered SQL operations."""
@@ -46,7 +51,7 @@ class StatementStack:
     __slots__ = ("_operations",)
 
     def __init__(self, operations: "tuple[StackOperation, ...] | None" = None) -> None:
-        self._operations = operations if operations is not None else ()
+        self._operations: Final[tuple[StackOperation, ...]] = operations if operations is not None else ()
 
     def __iter__(self) -> "Iterator[StackOperation]":
         return iter(self._operations)
@@ -59,6 +64,9 @@ class StatementStack:
 
     def __repr__(self) -> str:
         return f"StatementStack(size={len(self._operations)})"
+
+    def __reduce__(self) -> "tuple[type[StatementStack], tuple[tuple[StackOperation, ...]]]":
+        return (StatementStack, (self._operations,))
 
     @property
     def operations(self) -> "tuple[StackOperation, ...]":

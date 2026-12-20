@@ -7,6 +7,7 @@ import sqlglot
 
 from sqlspec.core import SQL, StatementConfig
 from sqlspec.core.compiler import OperationType, SQLProcessor
+from sqlspec.core.explain import ExplainFormat, ExplainOptions
 from sqlspec.core.statement import RETURNS_ROWS_OPERATIONS
 
 ROW_RETURNING_EXPLAIN_DIALECTS = ("postgres", "mysql", "sqlite", "duckdb", "bigquery", "tsql", "spanner")
@@ -143,3 +144,15 @@ def test_postgres_returning_keeps_client_rows(sql: str) -> None:
     statement = SQL(sql, statement_config=StatementConfig(dialect="postgres"))
 
     assert statement.returns_rows() is True
+
+
+def test_explain_options_value_semantics() -> None:
+    options = ExplainOptions(analyze=True, verbose=True, format=ExplainFormat.JSON, costs=False, buffers=True)
+    same = ExplainOptions(analyze=True, verbose=True, format="json", costs=False, buffers=True)
+    different = ExplainOptions(analyze=False, verbose=True, format=ExplainFormat.JSON, costs=False, buffers=True)
+
+    assert options == same
+    assert options != different
+    assert hash(options) == hash(same)
+    assert repr(options) == "ExplainOptions(analyze=True, verbose=True, format='json', costs=False, buffers=True)"
+    assert options.to_dict() == {"analyze": True, "verbose": True, "format": "JSON", "costs": False, "buffers": True}

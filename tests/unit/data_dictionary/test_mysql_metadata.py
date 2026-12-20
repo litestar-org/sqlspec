@@ -195,7 +195,6 @@ def test_sync_mysql_dictionary_reports_supported_replacement_domains(dictionary_
 
 
 @pytest.mark.parametrize("dictionary_type", (AiomysqlDataDictionary, AsyncmyDataDictionary))
-@pytest.mark.anyio
 async def test_async_mysql_dictionary_reports_supported_replacement_domains(dictionary_type: type[Any]) -> None:
     """Async MySQL-family dictionaries expose the same replacement-domain capabilities."""
     profile = await dictionary_type().get_metadata_capabilities(object())

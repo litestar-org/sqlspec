@@ -5,8 +5,6 @@ import copy
 from pathlib import Path
 from unittest.mock import Mock
 
-import pytest
-
 from sqlspec.adapters.psycopg.config import PsycopgSyncConfig
 from sqlspec.adapters.sqlite.config import SqliteConfig
 from sqlspec.migrations.context import MigrationContext
@@ -135,7 +133,6 @@ def test_validate_async_usage_with_async_function() -> None:
     context.validate_async_usage(async_migration)
 
 
-@pytest.mark.anyio
 async def test_validate_async_usage_with_sync_function(aiosqlite_async_driver) -> None:
     """Test sync function validation in async context."""
     context = MigrationContext()

@@ -23,6 +23,8 @@ from sqlspec.config import MIGRATION_CONFIG_KEYS
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+pytestmark = pytest.mark.repo_meta
+
 CONFIG_NAME = "migration_config"
 PACKAGE_ROOT = Path(sqlspec.__file__).parent
 
@@ -53,7 +55,7 @@ def _is_config_expr(node: ast.expr, tracked: "set[str]") -> bool:
     return isinstance(root, ast.Attribute) and root.attr == CONFIG_NAME
 
 
-def _tracked_names(scope: ast.AST) -> "set[str]":
+def _tracked_names(nodes: "list[ast.AST]") -> "set[str]":
     """Collect local names bound to a migration configuration within one scope.
 
     Only direct rebindings are tracked. A name bound to the *result* of a lookup,
@@ -63,7 +65,7 @@ def _tracked_names(scope: ast.AST) -> "set[str]":
     tracked = {CONFIG_NAME}
     for _ in range(3):
         before = len(tracked)
-        for node in ast.walk(scope):
+        for node in nodes:
             targets: list[ast.expr] = []
             if isinstance(node, ast.Assign):
                 targets = list(node.targets)
@@ -85,9 +87,9 @@ def _literal(node: ast.expr) -> "str | None":
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _reads_in_scope(scope: ast.AST, tracked: "set[str]") -> "Iterator[str]":
+def _reads_in_scope(nodes: "list[ast.AST]", tracked: "set[str]") -> "Iterator[str]":
     """Yield string-literal keys read from a tracked configuration mapping."""
-    for node in ast.walk(scope):
+    for node in nodes:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
             if node.func.attr in {"get", "pop"} and _is_config_expr(node.func.value, tracked):
                 key = _literal(node.args[0])
@@ -106,6 +108,8 @@ def _reads_in_scope(scope: ast.AST, tracked: "set[str]") -> "Iterator[str]":
 
 def collect_consumed_keys(source: str) -> "set[str]":
     """Collect every migration_config key a module reads by string literal."""
+    if CONFIG_NAME not in source:
+        return set()
     tree = ast.parse(source)
     scopes: list[ast.AST] = [tree]
     scopes.extend(
@@ -113,7 +117,8 @@ def collect_consumed_keys(source: str) -> "set[str]":
     )
     consumed: set[str] = set()
     for scope in scopes:
-        consumed.update(_reads_in_scope(scope, _tracked_names(scope)))
+        nodes = list(ast.walk(scope))
+        consumed.update(_reads_in_scope(nodes, _tracked_names(nodes)))
     return consumed
 
 

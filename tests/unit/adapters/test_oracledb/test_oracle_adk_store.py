@@ -80,7 +80,6 @@ def _memory_entry() -> StoredMemory:
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("error_code", [1, 1400, 12899, 51803])
 async def test_memory_batch_errors_commit_only_duplicate_skips(is_async: bool, error_code: int) -> None:
@@ -121,7 +120,6 @@ async def test_memory_batch_errors_commit_only_duplicate_skips(is_async: bool, e
         connection.rollback.assert_called_once()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("use_fts", [False, True])
 @pytest.mark.parametrize(
@@ -481,7 +479,6 @@ def test_oracle_sync_adk_memory_rows_to_records_deserializes_json_fields() -> No
     assert records[0]["embedding"] is None
 
 
-@pytest.mark.anyio
 async def test_oracle_adk_memory_ddl_declares_embedding_vector() -> None:
     """Memory table DDL declares an embedding VECTOR column with configured dimensions."""
     config = _config_for_vectors()
@@ -998,7 +995,6 @@ def test_oracle_sync_adk_memory_fts_sanitizes_query_and_hybrid_rrf_fuses_candida
     assert rrf_params["top_k"] == 5
 
 
-@pytest.mark.anyio
 async def test_oracle_async_adk_memory_fts_sanitizes_query_and_hybrid_rrf_fuses_candidates() -> None:
     cursor = _AsyncRecordingCursor()
     conn = _RecordingConnection(cursor)
@@ -1042,7 +1038,6 @@ def test_oracle_sync_adk_memory_hybrid_rrf_near_and_exact_fallback() -> None:
     assert "FETCH FIRST :top_k ROWS ONLY" in vec_sql
 
 
-@pytest.mark.anyio
 async def test_oracle_async_adk_memory_hybrid_rrf_near_and_exact_fallback() -> None:
     """Async ADK memory store forwards fts_operator='NEAR' and approximate=False."""
     cursor = _AsyncRecordingCursor()
@@ -1089,7 +1084,6 @@ async def _run_companion_hook(store: Any, driver: Any, *, is_async: bool) -> Non
         store.reconcile_companion_objects_sync(driver)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_companions_create_only_missing_index(is_async: bool) -> None:
     config = _mock_config({})
@@ -1111,7 +1105,6 @@ async def test_oracle_companions_create_only_missing_index(is_async: bool) -> No
     assert driver.commit.call_count == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_companions_repeat_is_noop(is_async: bool) -> None:
     config = _mock_config({})
@@ -1132,7 +1125,6 @@ async def test_oracle_companions_repeat_is_noop(is_async: bool) -> None:
     assert config._oracle_version_cache.resolved is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_companions_propagate_name_owned_by_other_table(is_async: bool) -> None:
     config = _mock_config({})
@@ -1149,7 +1141,6 @@ async def test_oracle_companions_propagate_name_owned_by_other_table(is_async: b
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_memory_companions_create_context_index(is_async: bool) -> None:
     config = _mock_config({"memory_use_fts": True})
@@ -1169,7 +1160,6 @@ async def test_oracle_memory_companions_create_context_index(is_async: bool) -> 
     assert driver.commit.call_count == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_memory_companions_omit_context_index_without_fts(is_async: bool) -> None:
     config = _mock_config({})
@@ -1184,7 +1174,6 @@ async def test_oracle_memory_companions_omit_context_index_without_fts(is_async:
     assert config._oracle_version_cache.resolved is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_memory_companions_skip_disabled_store(is_async: bool) -> None:
     config = _mock_config({"enable_memory": False})
@@ -1329,7 +1318,6 @@ def _oracle_session_store_with_mocks(
     return OracleSyncADKStore(config), conn, cursor
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("renew_for", "expects_update"),
@@ -1359,7 +1347,6 @@ async def test_oracle_adk_get_session_renews_only_for_positive_duration(
     assert has_update is expects_update
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("owner_exists", [True, False])
 async def test_oracle_adk_append_event_verifies_session_ownership_before_insert(
@@ -1396,7 +1383,6 @@ async def test_oracle_adk_append_event_verifies_session_ownership_before_insert(
         assert conn.rollback.call_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_adk_append_event_and_update_state_rejects_mismatch_and_scopes_queries(is_async: bool) -> None:
     """Mismatched event scope fails before acquiring a connection; get_events and delete_session scope by owner."""
@@ -1430,7 +1416,6 @@ async def test_oracle_adk_append_event_and_update_state_rejects_mismatch_and_sco
     assert conn.commit.call_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("app_name", "user_id", "expected_where", "expected_params"),
@@ -1480,7 +1465,6 @@ def test_oracle_normalize_event_data_docstring_has_no_version_tag() -> None:
     assert _normalize_event_data_for_storage({"actions": None, "text": "ok"}) == {"text": "ok"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("app_delta", "user_delta", "expected_state", "expect_for_update"),
@@ -1521,7 +1505,6 @@ async def test_oracle_adk_create_session_merges_and_reads_scoped_state(
     assert conn.commit.call_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_adk_append_event_and_update_state_locks_and_retries_ora00001(is_async: bool) -> None:
     """append_event_and_update_state uses FOR UPDATE locks and retries ORA-00001 unique insert races."""
@@ -1586,7 +1569,6 @@ async def test_oracle_adk_append_event_and_update_state_locks_and_retries_ora000
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_adk_get_events_limit_reverses_desc_rows_to_chronological(is_async: bool) -> None:
     """Bounded get_events queries descending rows and restores chronological ascending order."""
@@ -1616,7 +1598,6 @@ async def test_oracle_adk_get_events_limit_reverses_desc_rows_to_chronological(i
             await maybe_bool
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_cls", [OracleSyncADKStore, OracleAsyncADKStore])
 async def test_oracle_adk_create_tables_logs_storage_type_at_debug(
     store_cls: type[OracleSyncADKStore | OracleAsyncADKStore], caplog: pytest.LogCaptureFixture
@@ -1637,7 +1618,6 @@ async def test_oracle_adk_create_tables_logs_storage_type_at_debug(
     assert levels == [logging.DEBUG]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(("query", "expected_pattern"), [("100%_X", "%100!%!_x%"), ("a!b", "%a!!b%")])
 async def test_oracle_memory_simple_search_escapes_like_wildcards(

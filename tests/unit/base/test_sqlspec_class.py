@@ -11,14 +11,14 @@ This module tests the centralized cache configuration management functionality. 
 7. Configuration validation - Invalid configuration handling
 
 The SQLSpec class serves as the centralized manager for all cache configuration
-across the entire SQLSpec system.
-"""
+across the entire SQLSpec system."""
 
 import concurrent.futures
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,6 +28,16 @@ from sqlspec.core import CacheConfig
 from sqlspec.loader import SQLFileLoader
 from sqlspec.observability._runtime import ObservabilityRuntime
 from tests.conftest import requires_interpreted
+
+
+@pytest.fixture(autouse=True)
+def _restore_global_cache_config() -> Generator[None, None, None]:
+    """Snapshot and restore global SQLSpec cache configuration around every test."""
+    original_config = SQLSpec.get_cache_config()
+    try:
+        yield
+    finally:
+        SQLSpec.update_cache_config(original_config)
 
 
 def test_get_cache_config_returns_default_configuration() -> None:
@@ -190,6 +200,7 @@ def test_update_cache_config_clears_all_caches() -> None:
     """Test that updating cache configuration clears all existing caches."""
     import sqlspec.core.cache as cache_module
 
+    original_config = SQLSpec.get_cache_config()
     mock_default_cache = MagicMock()
     mock_namespaced_cache = MagicMock()
     original_default, original_namespaced = cache_module.get_cache_instances()
@@ -205,6 +216,7 @@ def test_update_cache_config_clears_all_caches() -> None:
         assert default_cache is None
         assert namespaced_cache is None
     finally:
+        SQLSpec.update_cache_config(original_config)
         cache_module.set_cache_instances(original_default, original_namespaced)
 
 
@@ -313,19 +325,22 @@ def test_concurrent_statistics_access_is_thread_safe() -> None:
 
 def test_default_cache_configuration_values() -> None:
     """Test that default cache configuration has expected values."""
-
+    original_config = SQLSpec.get_cache_config()
     default_config = CacheConfig()
-    SQLSpec.update_cache_config(default_config)
+    try:
+        SQLSpec.update_cache_config(default_config)
 
-    config = SQLSpec.get_cache_config()
+        config = SQLSpec.get_cache_config()
 
-    assert config.sql_cache_enabled is True
-    assert config.fragment_cache_enabled is True
-    assert config.optimized_cache_enabled is True
-    assert config.compiled_cache_enabled is True
-    assert config.sql_cache_size >= 1000
-    assert config.fragment_cache_size >= 1000
-    assert config.optimized_cache_size >= 1000
+        assert config.sql_cache_enabled is True
+        assert config.fragment_cache_enabled is True
+        assert config.optimized_cache_enabled is True
+        assert config.compiled_cache_enabled is True
+        assert config.sql_cache_size >= 1000
+        assert config.fragment_cache_size >= 1000
+        assert config.optimized_cache_size >= 1000
+    finally:
+        SQLSpec.update_cache_config(original_config)
 
 
 def test_cache_configuration_persistence_across_instances() -> None:
@@ -577,6 +592,7 @@ def test_statistics_collection_during_configuration_changes() -> None:
 
 def test_logging_during_concurrent_operations() -> None:
     """Test logging functionality during concurrent cache operations."""
+    original_config = SQLSpec.get_cache_config()
     errors = []
 
     def log_stats_worker() -> None:
@@ -596,13 +612,16 @@ def test_logging_during_concurrent_operations() -> None:
         except Exception as e:
             errors.append(e)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(log_stats_worker) for _ in range(2)] + [
-            executor.submit(config_update_worker) for _ in range(2)
-        ]
-        concurrent.futures.wait(futures)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(log_stats_worker) for _ in range(2)] + [
+                executor.submit(config_update_worker) for _ in range(2)
+            ]
+            concurrent.futures.wait(futures)
 
-    assert len(errors) == 0, f"Concurrent operation errors: {errors}"
+        assert len(errors) == 0, f"Concurrent operation errors: {errors}"
+    finally:
+        SQLSpec.update_cache_config(original_config)
 
 
 def test_provide_session_and_connection_bypass_runtime_wrapper_when_lifecycle_idle() -> None:
@@ -719,3 +738,35 @@ def test_deferred_diagnostics_imports_not_loaded_on_module_import(module_name: s
         f"assert {deferred_module!r} not in sys.modules, {deferred_module!r}"
     )
     subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+
+
+def test_duckdb_shutdown_preserves_application_connections() -> None:
+    """An earlier application hook can query DuckDB after SQLSpec drains its own pool."""
+    pytest.importorskip("duckdb")
+    program = """
+import atexit
+import duckdb
+
+application_connection = duckdb.connect()
+
+@atexit.register
+def verify():
+    try:
+        assert pool.size() == 0
+        assert application_connection.sql("SELECT 42").fetchall() == [(42,)]
+        print("application query succeeded")
+    finally:
+        application_connection.close()
+
+from sqlspec import SQLSpec
+from sqlspec.adapters.duckdb import DuckDBConfig
+
+manager = SQLSpec()
+config = manager.add_config(DuckDBConfig())
+pool = config.provide_pool()
+with manager.provide_connection(config) as conn:
+    assert conn.execute("SELECT 1").fetchone() == (1,)
+assert pool.size() == 1
+"""
+    result = subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True, timeout=30)
+    assert "application query succeeded" in result.stdout, result.stderr

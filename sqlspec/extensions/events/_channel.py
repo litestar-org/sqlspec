@@ -6,10 +6,12 @@ import inspect
 import logging
 import threading
 from collections.abc import AsyncIterator, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import EventChannelError, ImproperConfigurationError, MissingDependencyError
 from sqlspec.extensions.events._buffer import validate_queue_capacity
@@ -24,12 +26,15 @@ from sqlspec.utils.type_guards import has_span_attribute
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
     from sqlspec.extensions.events._hints import EventRuntimeHints
     from sqlspec.extensions.events._protocols import AsyncEventHandler, SyncEventHandler
     from sqlspec.observability._runtime import ObservabilityRuntime
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "AsyncEventChannel",
@@ -236,6 +241,7 @@ class SyncEventChannel:
         "_config",
         "_event_poll_interval",
         "_listeners",
+        "_listeners_lock",
         "_poll_interval_default",
         "_runtime",
     )
@@ -272,6 +278,7 @@ class SyncEventChannel:
             event_poll_interval=self._event_poll_interval,
         )
         self._listeners: dict[str, SyncEventListener] = {}
+        self._listeners_lock = _Lock()
 
     @property
     def backend_name(self) -> str:
@@ -389,7 +396,8 @@ class SyncEventChannel:
             target=self._run_listener, args=(listener_id, channel, handler, stop_event, interval, auto_ack), daemon=True
         )
         listener = SyncEventListener(listener_id, channel, thread, stop_event, interval)
-        self._listeners[listener_id] = listener
+        with self._listeners_lock:
+            self._listeners[listener_id] = listener
         self._runtime.increment_metric("events.listener.start")
         log_with_context(
             logger,
@@ -407,7 +415,8 @@ class SyncEventChannel:
 
     def stop_listener(self, listener_id: str) -> None:
         """Stop a running listener."""
-        listener = self._listeners.pop(listener_id, None)
+        with self._listeners_lock:
+            listener = self._listeners.pop(listener_id, None)
         if listener is None:
             return
         listener.stop()
@@ -444,8 +453,9 @@ class SyncEventChannel:
         """Shutdown the event channel and release backend resources."""
         started_at = perf_counter()
         span = _start_event_span(self._runtime, "shutdown", self._backend_name, self._adapter_name, mode="sync")
-        listeners = list(self._listeners.values())
-        self._listeners.clear()
+        with self._listeners_lock:
+            listeners = list(self._listeners.values())
+            self._listeners.clear()
         for listener in listeners:
             listener.stop_event.set()
         try:
@@ -532,7 +542,8 @@ class SyncEventChannel:
                         event_type=_resolve_event_type(event.payload, event.metadata),
                     )
         finally:
-            self._listeners.pop(listener_id, None)
+            with self._listeners_lock:
+                self._listeners.pop(listener_id, None)
 
 
 class AsyncEventChannel:
@@ -545,6 +556,7 @@ class AsyncEventChannel:
         "_config",
         "_event_poll_interval",
         "_listeners",
+        "_listeners_lock",
         "_poll_interval_default",
         "_runtime",
     )
@@ -581,6 +593,7 @@ class AsyncEventChannel:
             event_poll_interval=self._event_poll_interval,
         )
         self._listeners: dict[str, AsyncEventListener] = {}
+        self._listeners_lock = _Lock()
 
     @property
     def backend_name(self) -> str:
@@ -709,7 +722,8 @@ class AsyncEventChannel:
         listener_id = uuid4().hex
         task = loop.create_task(self._run_listener(listener_id, channel, handler, stop_event, interval, auto_ack))
         listener = AsyncEventListener(listener_id, channel, task, stop_event, interval)
-        self._listeners[listener_id] = listener
+        with self._listeners_lock:
+            self._listeners[listener_id] = listener
         self._runtime.increment_metric("events.listener.start")
         log_with_context(
             logger,
@@ -726,7 +740,8 @@ class AsyncEventChannel:
 
     async def stop_listener(self, listener_id: str) -> None:
         """Stop a running listener."""
-        listener = self._listeners.pop(listener_id, None)
+        with self._listeners_lock:
+            listener = self._listeners.pop(listener_id, None)
         if listener is None:
             return
         await listener.stop()
@@ -763,8 +778,9 @@ class AsyncEventChannel:
         """Shutdown the event channel and release backend resources."""
         started_at = perf_counter()
         span = _start_event_span(self._runtime, "shutdown", self._backend_name, self._adapter_name, mode="async")
-        listeners = list(self._listeners.values())
-        self._listeners.clear()
+        with self._listeners_lock:
+            listeners = list(self._listeners.values())
+            self._listeners.clear()
         try:
             await asyncio.gather(*(listener.stop() for listener in listeners))
             await self._backend.shutdown()
@@ -849,7 +865,8 @@ class AsyncEventChannel:
                         event_type=_resolve_event_type(event.payload, event.metadata),
                     )
         finally:
-            self._listeners.pop(listener_id, None)
+            with self._listeners_lock:
+                self._listeners.pop(listener_id, None)
 
 
 def _resolve_event_type(payload: "dict[str, Any]", metadata: "dict[str, Any] | None") -> "str | None":
@@ -980,7 +997,52 @@ def _end_event_span(
     runtime.end_span(span, error=error)
 
 
-@contextmanager
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _EventSpanScope:
+    """Slotted context manager managing an observability span around one event operation."""
+
+    __slots__ = ("_adapter_name", "_backend_name", "_channel", "_mode", "_operation", "_result", "_runtime", "_span")
+
+    def __init__(
+        self,
+        runtime: "ObservabilityRuntime",
+        operation: str,
+        backend_name: str,
+        adapter_name: "str | None",
+        channel: "str | None" = None,
+        *,
+        mode: str = "sync",
+        result: str,
+    ) -> None:
+        self._runtime = runtime
+        self._operation = operation
+        self._backend_name = backend_name
+        self._adapter_name = adapter_name
+        self._channel = channel
+        self._mode = mode
+        self._result = result
+        self._span: Any = None
+
+    def __enter__(self) -> Any:
+        span = _start_event_span(
+            self._runtime, self._operation, self._backend_name, self._adapter_name, self._channel, mode=self._mode
+        )
+        self._span = span
+        return span
+
+    def __exit__(self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: Any) -> None:
+        span = self._span
+        if span is None:
+            return
+        if isinstance(exc_val, Exception):
+            _end_event_span(self._runtime, span, error=exc_val)
+        elif exc_val is None:
+            _end_event_span(self._runtime, span, result=self._result)
+        else:
+            _end_event_span(self._runtime, span)
+
+
 def _event_span(
     runtime: "ObservabilityRuntime",
     operation: str,
@@ -990,22 +1052,9 @@ def _event_span(
     *,
     mode: str = "sync",
     result: str,
-) -> "Generator[Any, None, None]":
-    """Manage an observability span around one event operation.
-
-    Starts a span, ends it with ``error`` when the wrapped operation raises,
-    and ends it with ``result`` when the operation completes.
-
-    Yields:
-        The active event span.
-    """
-    span = _start_event_span(runtime, operation, backend_name, adapter_name, channel, mode=mode)
-    try:
-        yield span
-    except Exception as error:
-        _end_event_span(runtime, span, error=error)
-        raise
-    _end_event_span(runtime, span, result=result)
+) -> _EventSpanScope:
+    """Manage an observability span around one event operation."""
+    return _EventSpanScope(runtime, operation, backend_name, adapter_name, channel, mode=mode, result=result)
 
 
 def _record_event_delivery(

@@ -2,8 +2,6 @@
 
 from typing import Any, cast
 
-import pytest
-
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.config import ExtensionConfigs
@@ -47,7 +45,6 @@ def test_sync_runtime_register_hook_works_without_existing_pool() -> None:
     assert events == []
 
 
-@pytest.mark.anyio
 async def test_async_close_pool_awaits_on_pool_destroying_coroutine() -> None:
     """AsyncDatabaseConfig.close_pool awaits awaitable hooks before draining the pool."""
 
@@ -68,7 +65,6 @@ async def test_async_close_pool_awaits_on_pool_destroying_coroutine() -> None:
     assert config.connection_instance is None
 
 
-@pytest.mark.anyio
 async def test_async_close_pool_supports_sync_hooks_mixed_with_async() -> None:
     """Async close_pool tolerates sync hooks alongside async ones."""
 

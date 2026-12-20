@@ -36,7 +36,7 @@ SQLSpec's schema dispatcher supports five model families out of the box without 
 Choose the extra matching your model library; they can be combined with a driver
 extra in the same requirement. The `pydantic` extra includes `pydantic-extra-types`;
 the `attrs` extra includes `cattrs`. `TypedDict` and dataclasses need no model-library extra.
-Flat `msgspec.Struct`, Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas hydrate directly from cursor tuples on `SQLResult` and warm `select*`/`fetch*` calls without intermediate dictionary allocation.
+Flat `msgspec.Struct` (including `rename=` aliases, `kw_only=True`, and parameterized generic `Struct[T]` targets), Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas hydrate directly from cursor tuples on `SQLResult` and warm `select*`/`fetch*` calls without intermediate dictionary allocation. Constrained fields (`Annotated[..., msgspec.Meta(...)]`), `__post_init__`, `tag`/`tag_field`, and `array_like=True` route through `msgspec.convert()` so validation rules always execute.
 
 ## Comparing Schema Definitions
 
@@ -132,6 +132,51 @@ Python field names in nested values.
 The option follows declared Struct fields through optional fields, lists, tuples,
 and mapping values. Use encoded names inside tagged unions. When the Python and
 encoded names both appear, the encoded name wins.
+
+## Single-Pass JSON Decoding, Rename and Keyword-Only Structs, Generics, and Tagged Unions
+
+When converting JSON columns or wire payloads with `sqlspec.utils.schema.to_value_type()`, `msgspec.Struct` targets decode `str`, `bytes`, `bytearray`, and `memoryview` values in a single C-level `msgspec.json.Decoder.decode()` pass without materializing an intermediate dictionary. When a `rename=` Struct receives Python field names in JSON, `to_value_type()` falls back cleanly to alias normalization.
+
+Flat `msgspec.Struct` schemas also support direct cursor-tuple hydration for:
+
+- **`rename=` and explicit field aliases**: Columns match both Python field names and encoded aliases (`rename="camel"`, `rename="kebab"`, `msgspec.field(name=...)`), preserving encoded-name precedence when both columns appear and honoring `forbid_unknown_fields=True`.
+- **`kw_only=True` Structs**: Cached `(schema_type, column_names)` layout plans validate leaf types and construct instances via keyword arguments, automatically applying defaults and `default_factory` for omitted columns.
+- **Parameterized generic Structs**: Targets such as `Box[int]` resolve their concrete field types for both `to_schema()` and direct tuple hydration.
+
+`to_schema()` and `to_value_type()` also accept `Annotated[MyStruct, ...]` and tagged unions (`StructA | StructB` or `Union[StructA, StructB]`), routing them through `msgspec.convert()` and `msgspec.json.Decoder` while disabling direct tuple-construction bypass so `Meta` constraints and discriminators always run:
+
+```python
+from typing import Generic, TypeVar
+
+import msgspec
+
+from sqlspec.utils.schema import to_schema, to_value_type
+
+T = TypeVar("T")
+
+
+class Box(msgspec.Struct, Generic[T]):
+    value: T
+
+
+class CreatedEvent(msgspec.Struct, tag="created"):
+    id: int
+
+
+class DeletedEvent(msgspec.Struct, tag="deleted"):
+    id: int
+    reason: str
+
+
+box = to_value_type(b'{"value": 42}', Box[int])
+events = to_schema(
+    [
+        {"type": "created", "id": 1},
+        {"type": "deleted", "id": 2, "reason": "expired"},
+    ],
+    schema_type=CreatedEvent | DeletedEvent,
+)
+```
 
 ## Recap
 

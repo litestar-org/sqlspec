@@ -2,7 +2,6 @@
 
 import contextlib
 import math
-import os
 import threading
 import time
 from typing import TYPE_CHECKING, final
@@ -11,6 +10,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.adbc._typing import AdbcNativeError
 from sqlspec.adapters.adbc.core import create_mapped_exception
+from sqlspec.driver._pool import SyncBoundedConnectionPool, _Lock
 from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, ImproperConfigurationError, with_cause
 
 if TYPE_CHECKING:
@@ -23,26 +23,14 @@ __all__ = ("AdbcConnectionPool",)
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class AdbcConnectionPool:
+class AdbcConnectionPool(SyncBoundedConnectionPool):
     """Own one original seed and bounded exclusive native clone leases.
 
     Native creation, cloning and cleanup run outside the bookkeeping condition.
     Failed cleanup retains ownership until a subsequent close retries it.
     """
 
-    __slots__ = (
-        "_clones",
-        "_condition",
-        "_create_connection",
-        "_max_size",
-        "_pid",
-        "_reservations",
-        "_reset_mode",
-        "_seed",
-        "_seed_lock",
-        "_state",
-        "_timeout",
-    )
+    __slots__ = ("_clones", "_create_connection_fn", "_reservations", "_reset_mode", "_seed", "_seed_lock", "_state")
 
     def __init__(
         self,
@@ -52,10 +40,7 @@ class AdbcConnectionPool:
         timeout: float = 30.0,
         reset_mode: str = "postgres",
     ) -> None:
-        """Configure a lazy pool without opening any native connections.
-
-        Raw capacity validation runs before compiled integer argument coercion.
-        """
+        """Configure a lazy pool without opening any native connections."""
         if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0:
             msg = "ADBC pool max_size must be a positive integer."
             raise ImproperConfigurationError(msg)
@@ -65,13 +50,19 @@ class AdbcConnectionPool:
         if reset_mode not in {"postgres", "rollback"}:
             msg = f"Unsupported ADBC pool reset mode: {reset_mode!r}."
             raise ImproperConfigurationError(msg)
-        self._create_connection = create_connection
-        self._max_size = max_size
-        self._timeout = timeout
+        super().__init__(
+            min_size=0,
+            max_size=max_size,
+            timeout=timeout,
+            recycle_seconds=0,
+            health_check_interval=0.0,
+            allow_zero_timeout=True,
+            enforce_fork_guard=True,
+            validate_bounds=False,
+        )
+        self._create_connection_fn = create_connection
         self._reset_mode = reset_mode
-        self._pid = os.getpid()
-        self._condition = threading.Condition(threading.Lock())
-        self._seed_lock = threading.Lock()
+        self._seed_lock = _Lock()
         self._seed: AdbcConnection | None = None
         self._clones: dict[int, tuple[AdbcConnection, str]] = {}
         self._reservations = 0
@@ -84,6 +75,24 @@ class AdbcConnectionPool:
         with self._condition:
             return self._state == "CLOSED"
 
+    def size(self) -> int:
+        """Return the number of tracked clones plus active reservations."""
+        self.check_pid()
+        with self._condition:
+            return len(self._clones) + self._reservations
+
+    def checked_out(self) -> int:
+        """Return the number of active exclusive clone leases."""
+        self.check_pid()
+        with self._condition:
+            return sum(1 for _, state in self._clones.values() if state == "active")
+
+    def idle(self) -> int:
+        """Return the number of idle reusable clones."""
+        self.check_pid()
+        with self._condition:
+            return sum(1 for _, state in self._clones.values() if state == "idle")
+
     def acquire(self) -> "AdbcConnection":
         """Acquire an exclusive clone or wait up to the configured timeout."""
         self.check_pid()
@@ -91,8 +100,7 @@ class AdbcConnectionPool:
         with self._condition:
             while True:
                 if self._state != "OPEN":
-                    msg = "ADBC pool is closed to new acquisitions."
-                    raise DatabaseConnectionError(msg)
+                    raise self._build_closed_error(during_acquire=False)
                 for key, (connection, state) in self._clones.items():
                     if state == "idle":
                         self._clones[key] = (connection, "active")
@@ -102,13 +110,12 @@ class AdbcConnectionPool:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    msg = "Timed out waiting for an exclusive ADBC connection."
-                    raise ConnectionTimeoutError(msg)
+                    raise self._build_timeout_error()
                 self._condition.wait(min(remaining, threading.TIMEOUT_MAX))
         try:
             with self._seed_lock:
                 if self._seed is None:
-                    self._seed = self._create_connection()
+                    self._seed = self._create_connection_fn()
                 try:
                     connection = self._seed.adbc_clone()
                 except AdbcNativeError as exc:
@@ -128,8 +135,7 @@ class AdbcConnectionPool:
         if not accepted:
             self._close_clone(connection)
             self._finish_close()
-            msg = "ADBC pool closed during connection acquisition."
-            raise DatabaseConnectionError(msg)
+            raise self._build_closed_error(during_acquire=True)
         return connection
 
     def release(self, connection: "AdbcConnection", *, discard: bool = False) -> None:
@@ -144,7 +150,7 @@ class AdbcConnectionPool:
             self._clones[id(connection)] = (connection, "resetting" if reset else "closing")
         try:
             if reset:
-                self._reset_connection(connection)
+                self._reset_clone(connection)
             elif discard:
                 connection.rollback()
         except BaseException:
@@ -197,13 +203,23 @@ class AdbcConnectionPool:
         with self._condition:
             return self._state == "CLOSED"
 
-    def check_pid(self) -> None:
-        """Reject inherited pool use before acquiring any lock or native handle."""
-        if os.getpid() != self._pid:
-            msg = "ADBC pools cannot be used after fork; create a new configuration in the child."
-            raise DatabaseConnectionError(msg)
+    def _build_fork_error(self) -> Exception:
+        msg = "ADBC pools cannot be used after fork; create a new configuration in the child."
+        return DatabaseConnectionError(msg)
 
-    def _reset_connection(self, connection: "AdbcConnection") -> None:
+    def _build_timeout_error(self) -> Exception:
+        msg = "Timed out waiting for an exclusive ADBC connection."
+        return ConnectionTimeoutError(msg)
+
+    def _build_closed_error(self, *, during_acquire: bool = False) -> Exception:
+        msg = (
+            "ADBC pool closed during connection acquisition."
+            if during_acquire
+            else "ADBC pool is closed to new acquisitions."
+        )
+        return DatabaseConnectionError(msg)
+
+    def _reset_clone(self, connection: "AdbcConnection") -> None:
         if self._reset_mode == "rollback":
             connection.rollback()
             return

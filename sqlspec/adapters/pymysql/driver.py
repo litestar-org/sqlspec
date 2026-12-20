@@ -30,6 +30,8 @@ from sqlspec.adapters.pymysql.core import (
     encode_records_for_local_infile,
     escape_literal_percent,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     format_identifier,
     normalize_execute_many_parameters,
     normalize_execute_parameters,
@@ -109,7 +111,14 @@ class PyMysqlDriver(SyncDriverAdapterBase):
         self._json_deserializer: Callable[[Any], Any] = cast(
             "Callable[[Any], Any]", features.get("json_deserializer", from_json)
         )
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), PyMysqlDriver) else None
+        if cache_hit_hooks_unchanged(type(self), PyMysqlDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self._json_deserializer, PYMYSQL_JSON_TYPE_CODES)
 
     @property
@@ -335,15 +344,14 @@ class PyMysqlDriver(SyncDriverAdapterBase):
     def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
         if (
-            "%" in cached.compiled_sql
-            and escape_literal_percent(
-                cached.compiled_sql, params or (None,), self.statement_config.parameter_validator
-            )
-            != cached.compiled_sql
+            "%" in wire_sql
+            and escape_literal_percent(wire_sql, params or (None,), self.statement_config.parameter_validator)
+            != wire_sql
         ):
-            statement = self._cached_statement(
-                sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
+            statement = self._build_cached_statement(
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )
             return self._execute_cached_statement(statement)
         return super()._execute_cache_hit(sql, params, cached)

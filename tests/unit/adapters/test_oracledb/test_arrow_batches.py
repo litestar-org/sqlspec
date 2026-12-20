@@ -124,7 +124,6 @@ def test_sync_empty_native_reader_keeps_schema(use_schema: bool) -> None:
     assert len(connection.fetch_batch_calls) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", (False, True))
 async def test_native_reader_without_frames_honors_explicit_schema(is_async: bool) -> None:
     schema = pa.schema((("id", pa.int64()), ("value", pa.string())), metadata={b"source": b"caller"})
@@ -164,7 +163,6 @@ def test_sync_select_to_arrow_table_omits_fetch_lobs_from_fetch_df_all() -> None
     assert "fetch_lobs" not in connection.fetch_all_calls[0]
 
 
-@pytest.mark.anyio
 async def test_async_select_to_arrow_reader_uses_fetch_df_batches() -> None:
     connection = _OracleAsyncBatchConnection()
     driver = OracleAsyncDriver(
@@ -181,7 +179,6 @@ async def test_async_select_to_arrow_reader_uses_fetch_df_batches() -> None:
     assert "fetch_lobs" not in connection.fetch_batch_calls[0]
 
 
-@pytest.mark.anyio
 async def test_async_select_to_arrow_table_omits_fetch_lobs_from_fetch_df_all() -> None:
     connection = _OracleAsyncAllConnection()
     driver = OracleAsyncDriver(
@@ -242,7 +239,6 @@ def test_select_to_arrow_consumes_arrow_c_stream_pycapsule_sync() -> None:
     assert coerce_oracle_df_to_arrow_table(stream_df, pa).num_rows == 2
 
 
-@pytest.mark.anyio
 async def test_select_to_arrow_consumes_arrow_c_stream_pycapsule_async() -> None:
     raw_table = pa.table({"ID": [1, 2], "VALUE": [10, 20]})
     stream_df = _StreamOnlyOracleDataFrame(raw_table)
@@ -304,7 +300,6 @@ def test_select_to_arrow_maps_native_database_error() -> None:
         driver.select_to_arrow("SELECT * FROM non_existent", return_format="table")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("return_format", ["batches", "reader"])
 async def test_arrow_batch_failure_preserves_database_error(is_async: bool, return_format: Any) -> None:
@@ -426,7 +421,6 @@ def test_oracle_async_driver_declares_export_integers_may_widen() -> None:
     assert OracleAsyncDriver.export_integers_may_widen is True
 
 
-@pytest.mark.anyio
 async def test_async_select_for_storage_fetches_frames_lazily_and_closes_on_aclose() -> None:
     """OracleAsyncDriver._select_for_storage yields batches lazily on demand and closes inner stream on aclose."""
     frames_consumed = 0
@@ -462,7 +456,6 @@ async def test_async_select_for_storage_fetches_frames_lazily_and_closes_on_aclo
     assert finalized is True
 
 
-@pytest.mark.anyio
 async def test_async_select_for_storage_empty_frame_preserves_schema() -> None:
     """OracleAsyncDriver._select_for_storage yields a zero-row batch preserving schema for empty frames."""
     empty_frame = pa.Table.from_pylist([], schema=pa.schema([("A", pa.int64())]))
@@ -479,7 +472,6 @@ async def test_async_select_for_storage_empty_frame_preserves_schema() -> None:
     assert collected[0].schema.names == ["A"]
 
 
-@pytest.mark.anyio
 async def test_async_select_for_storage_explicit_return_format_and_no_frame_support(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -513,7 +505,6 @@ async def test_async_select_for_storage_explicit_return_format_and_no_frame_supp
     assert super_calls == ["SELECT 1"]
 
 
-@pytest.mark.anyio
 async def test_async_select_for_storage_maps_mid_stream_oracle_error() -> None:
     """OracleAsyncDriver._select_for_storage maps mid-stream OracleError to SQLSpec exceptions."""
     import oracledb
@@ -535,7 +526,6 @@ async def test_async_select_for_storage_maps_mid_stream_oracle_error() -> None:
     assert isinstance(exc_info.value.__cause__, oracledb.DatabaseError)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_select_to_arrow_batches_maps_error_and_closes_iterator(is_async: bool) -> None:
     """OracleSyncDriver/OracleAsyncDriver.select_to_arrow(batches) maps mid-stream OracleError and closes dfs."""

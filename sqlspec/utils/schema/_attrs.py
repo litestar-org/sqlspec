@@ -1,9 +1,8 @@
 """Compiled attrs and cattrs conversion, plan caching, and tuple hydration codec."""
 
 import inspect
-import threading
-from collections.abc import Callable, Mapping
-from types import GenericAlias, ModuleType, UnionType
+from collections.abc import Callable, Mapping, Sized
+from types import GenericAlias, UnionType
 from typing import Annotated, Any, Final, Union, cast, final, get_args, get_origin
 
 from mypy_extensions import mypyc_attr
@@ -15,6 +14,11 @@ from sqlspec.utils.schema._coercers import is_sequence_input, partial_evict_dict
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
 from sqlspec.utils.type_guards import is_attrs_instance, is_dict
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("ATTRS_CODEC", "AttrsCodec")
 
 _NONE_TYPE: Final[type[None]] = type(None)
@@ -25,6 +29,7 @@ _TWO_FIELDS: Final[int] = 2
 _THREE_FIELDS: Final[int] = 3
 _FOUR_FIELDS: Final[int] = 4
 _FIVE_FIELDS: Final[int] = 5
+_CACHE_MISS: Final = object()
 
 
 @final
@@ -39,17 +44,27 @@ class AttrsCodec:
     ``_AttrsPlan`` entries under a copy-on-write lock with partial eviction.
     """
 
-    __slots__ = ("_lock", "_plan_cache", "_runtime_state")
+    __slots__ = (
+        "_lock",
+        "_mapped_plan_cache_allow_extra",
+        "_mapped_plan_cache_strict",
+        "_plan_cache",
+        "_runtime_state",
+    )
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._plan_cache: dict[type[Any], _AttrsPlan] = {}
+        self._mapped_plan_cache_allow_extra: dict[tuple[type[Any], tuple[str, ...]], _AttrsMappedPlan | None] = {}
+        self._mapped_plan_cache_strict: dict[tuple[type[Any], tuple[str, ...]], _AttrsMappedPlan | None] = {}
         self._runtime_state: _AttrsRuntimeState | None = None
 
     def reset_cache(self) -> None:
-        """Clear cached attrs plans and resolved runtime dependency callables."""
+        """Clear cached attrs plans, mapped-column plans, and resolved runtime dependency callables."""
         with self._lock:
             self._plan_cache = {}
+            self._mapped_plan_cache_allow_extra = {}
+            self._mapped_plan_cache_strict = {}
             self._runtime_state = None
 
     def get_plan(self, schema_type: type[Any]) -> "_AttrsPlan":
@@ -159,11 +174,17 @@ class AttrsCodec:
         tuple_plan = plan.tuple_plan
         if tuple_plan is None:
             return _TUPLE_HYDRATE_FALLBACK
-        if tuple(column_names) == tuple_plan.field_names:
-            return _hydrate_single_exact_row(row, schema_type, tuple_plan)
-        return _hydrate_single_mapped_row(
-            row, column_names, schema_type, tuple_plan, allow_extra=state.cattrs_installed
+        is_exact = (
+            column_names == tuple_plan.field_names_list
+            if type(column_names) is list
+            else tuple(column_names) == tuple_plan.field_names
         )
+        if is_exact:
+            return _hydrate_single_exact_row(row, schema_type, tuple_plan)
+        mapped_plan = self._get_mapped_plan(schema_type, column_names, tuple_plan, allow_extra=state.cattrs_installed)
+        if mapped_plan is None:
+            return _TUPLE_HYDRATE_FALLBACK
+        return _hydrate_single_mapped_row(row, schema_type, mapped_plan)
 
     def hydrate_rows(self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]) -> "list[Any] | None":
         """Directly hydrate tuple rows into flat primitive attrs instances.
@@ -190,23 +211,18 @@ class AttrsCodec:
         tuple_plan = plan.tuple_plan
         if tuple_plan is None:
             return None
-        if tuple(column_names) == tuple_plan.field_names:
+        is_exact = (
+            column_names == tuple_plan.field_names_list
+            if type(column_names) is list
+            else tuple(column_names) == tuple_plan.field_names
+        )
+        if is_exact:
             return self._hydrate_exact_rows(rows, column_names, schema_type, tuple_plan)
-        col_index = {col: idx for idx, col in enumerate(column_names)}
-        if len(col_index) != len(column_names):
+        mapped_plan = self._get_mapped_plan(schema_type, column_names, tuple_plan, allow_extra=state.cattrs_installed)
+        if mapped_plan is None:
             return None
-        if not state.cattrs_installed and any(col not in tuple_plan.field_names_set for col in col_index):
-            return None
-        mapping: list[tuple[bool, int, tuple[type[Any], ...], Any]] = []
-        for field_name, allowed_types, has_default, default_value in tuple_plan.field_specs:
-            idx = col_index.get(field_name)
-            if idx is not None:
-                mapping.append((True, idx, allowed_types, None))
-            elif has_default:
-                mapping.append((False, 0, allowed_types, default_value))
-            else:
-                return None
-        expected_len = len(column_names)
+        expected_len = mapped_plan.expected_len
+        mapping = mapped_plan.mapping
         result: list[Any] = []
         append = result.append
         for row in rows:
@@ -221,6 +237,30 @@ class AttrsCodec:
             except Exception:
                 append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
         return result
+
+    def _get_mapped_plan(
+        self, schema_type: type[Any], column_names: "list[str]", tuple_plan: "_AttrsTuplePlan", *, allow_extra: bool
+    ) -> "_AttrsMappedPlan | None":
+        cache_key = (schema_type, tuple(column_names))
+        cache = self._mapped_plan_cache_allow_extra if allow_extra else self._mapped_plan_cache_strict
+        cached = cache.get(cache_key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            return cast("_AttrsMappedPlan | None", cached)
+        mapped_plan = _build_attrs_mapped_plan(column_names, tuple_plan, allow_extra=allow_extra)
+        with self._lock:
+            current = self._mapped_plan_cache_allow_extra if allow_extra else self._mapped_plan_cache_strict
+            existing = current.get(cache_key, _CACHE_MISS)
+            if existing is not _CACHE_MISS:
+                return cast("_AttrsMappedPlan | None", existing)
+            new_cache: dict[tuple[type[Any], tuple[str, ...]], _AttrsMappedPlan | None] = partial_evict_dict(
+                current, _SCHEMA_CACHE_MAX_SIZE
+            )
+            new_cache[cache_key] = mapped_plan
+            if allow_extra:
+                self._mapped_plan_cache_allow_extra = new_cache
+            else:
+                self._mapped_plan_cache_strict = new_cache
+        return mapped_plan
 
     def _get_runtime_state(self) -> "_AttrsRuntimeState":
         generation = module_loader._dependency_cache_generation
@@ -403,26 +443,36 @@ class _AttrsRuntimeState:
         "attrs_asdict",
         "attrs_factory_type",
         "attrs_nothing",
-        "cattrs_base_converter_cls",
-        "cattrs_converter_cls",
         "cattrs_installed",
-        "cattrs_mod",
+        "cattrs_mod_dict",
         "cattrs_structure",
         "cattrs_unstructure",
         "default_handler_count",
         "default_single_registry",
         "generation",
+        "global_converter",
+        "global_converter_valid",
+        "global_function_dispatch",
+        "global_handler_pairs",
+        "global_single_registry",
+        "global_structure_func",
+        "has_union_registry",
     )
 
     def __init__(
         self,
         generation: int,
         cattrs_installed: bool,
-        cattrs_mod: "ModuleType | None",
+        cattrs_mod_dict: "dict[str, Any] | None",
         cattrs_structure: "Callable[[Any, Any], Any] | None",
         cattrs_unstructure: "Callable[[Any], Any] | None",
-        cattrs_converter_cls: "type[Any] | None",
-        cattrs_base_converter_cls: "type[Any] | None",
+        global_converter: Any,
+        global_converter_valid: bool,
+        global_structure_func: Any,
+        global_single_registry: Any,
+        global_function_dispatch: Any,
+        global_handler_pairs: "Sized | None",
+        has_union_registry: bool,
         default_single_registry: "dict[Any, Any] | None",
         default_handler_count: int,
         attrs_asdict: "Callable[[Any], dict[str, Any]] | None",
@@ -431,11 +481,16 @@ class _AttrsRuntimeState:
     ) -> None:
         self.generation = generation
         self.cattrs_installed = cattrs_installed
-        self.cattrs_mod = cattrs_mod
+        self.cattrs_mod_dict = cattrs_mod_dict
         self.cattrs_structure = cattrs_structure
         self.cattrs_unstructure = cattrs_unstructure
-        self.cattrs_converter_cls = cattrs_converter_cls
-        self.cattrs_base_converter_cls = cattrs_base_converter_cls
+        self.global_converter = global_converter
+        self.global_converter_valid = global_converter_valid
+        self.global_structure_func = global_structure_func
+        self.global_single_registry = global_single_registry
+        self.global_function_dispatch = global_function_dispatch
+        self.global_handler_pairs = global_handler_pairs
+        self.has_union_registry = has_union_registry
         self.default_single_registry = default_single_registry
         self.default_handler_count = default_handler_count
         self.attrs_asdict = attrs_asdict
@@ -448,7 +503,7 @@ class _AttrsRuntimeState:
 class _AttrsTuplePlan:
     """Precomputed safe positional tuple-hydration plan for a flat primitive attrs class."""
 
-    __slots__ = ("allowed_types_seq", "field_names", "field_names_set", "field_specs")
+    __slots__ = ("allowed_types_seq", "field_names", "field_names_list", "field_names_set", "field_specs")
 
     def __init__(
         self,
@@ -458,9 +513,22 @@ class _AttrsTuplePlan:
         field_specs: "tuple[tuple[str, tuple[type[Any], ...], bool, Any], ...]",
     ) -> None:
         self.field_names = field_names
+        self.field_names_list = list(field_names)
         self.field_names_set = field_names_set
         self.allowed_types_seq = allowed_types_seq
         self.field_specs = field_specs
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _AttrsMappedPlan:
+    """Precomputed mapped-column hydration plan for a flat primitive attrs class."""
+
+    __slots__ = ("expected_len", "mapping")
+
+    def __init__(self, expected_len: int, mapping: "tuple[tuple[bool, int, tuple[type[Any], ...], Any], ...]") -> None:
+        self.expected_len = expected_len
+        self.mapping = mapping
 
 
 @final
@@ -477,6 +545,7 @@ class _AttrsPlan:
 
 def _build_runtime_state(generation: int, cattrs_installed: bool) -> _AttrsRuntimeState:
     cattrs_mod = import_optional("cattrs") if cattrs_installed else None
+    cattrs_mod_dict: dict[str, Any] | None = cattrs_mod.__dict__ if cattrs_mod is not None else None
     cattrs_structure = (
         cast("Callable[[Any, Any], Any] | None", import_optional_attr("cattrs", "structure"))
         if cattrs_installed
@@ -485,40 +554,75 @@ def _build_runtime_state(generation: int, cattrs_installed: bool) -> _AttrsRunti
     cattrs_unstructure = (
         cast("Callable[[Any], Any] | None", import_optional_attr("cattrs", "unstructure")) if cattrs_installed else None
     )
-    cattrs_converter_cls: type[Any] | None = None
-    cattrs_base_converter_cls: type[Any] | None = None
     default_single_registry: dict[Any, Any] | None = None
     default_handler_count = -1
-    if cattrs_mod is not None:
+    global_converter: Any = None
+    global_converter_valid = False
+    global_structure_func: Any = None
+    global_single_registry: Any = None
+    global_function_dispatch: Any = None
+    global_handler_pairs: Sized | None = None
+    has_union_registry = False
+    if cattrs_mod is not None and cattrs_structure is not None:
         converter_cls = getattr(cattrs_mod, "Converter", None)
         base_converter_cls = getattr(cattrs_mod, "BaseConverter", None)
         if isinstance(converter_cls, type) and isinstance(base_converter_cls, type):
-            cattrs_converter_cls = converter_cls
-            cattrs_base_converter_cls = base_converter_cls
             try:
                 fresh = converter_cls()
-                structure_func = getattr(fresh, "_structure_func", None)
-                single_dispatch = getattr(structure_func, "_single_dispatch", None)
-                function_dispatch = getattr(structure_func, "_function_dispatch", None)
-                registry = getattr(single_dispatch, "registry", None)
-                handler_pairs = getattr(function_dispatch, "_handler_pairs", None)
-                if registry is not None and handler_pairs is not None:
-                    default_single_registry = dict(registry)
-                    default_handler_count = len(handler_pairs)
+                fresh_structure_func = getattr(fresh, "_structure_func", None)
+                fresh_single_dispatch = getattr(fresh_structure_func, "_single_dispatch", None)
+                fresh_function_dispatch = getattr(fresh_structure_func, "_function_dispatch", None)
+                fresh_registry = getattr(fresh_single_dispatch, "registry", None)
+                fresh_handler_pairs = getattr(fresh_function_dispatch, "_handler_pairs", None)
+                if fresh_registry is not None and fresh_handler_pairs is not None:
+                    default_single_registry = dict(fresh_registry)
+                    default_handler_count = len(fresh_handler_pairs)
             except Exception:
                 default_single_registry = None
                 default_handler_count = -1
+            if default_single_registry is not None and default_handler_count >= 0:
+                candidate_converter = getattr(cattrs_mod, "global_converter", None)
+                if (
+                    type(candidate_converter) is converter_cls
+                    and hasattr(candidate_converter, "forbid_extra_keys")
+                    and getattr(cattrs_structure, "__self__", None) is candidate_converter
+                    and getattr(cattrs_structure, "__func__", None) is getattr(base_converter_cls, "structure", None)
+                ):
+                    structure_func = getattr(candidate_converter, "_structure_func", None)
+                    single_dispatch = getattr(structure_func, "_single_dispatch", None)
+                    function_dispatch = getattr(structure_func, "_function_dispatch", None)
+                    registry = getattr(single_dispatch, "registry", None)
+                    handler_pairs = getattr(function_dispatch, "_handler_pairs", None)
+                    if (
+                        structure_func is not None
+                        and hasattr(structure_func, "_direct_dispatch")
+                        and registry is not None
+                        and function_dispatch is not None
+                        and isinstance(handler_pairs, Sized)
+                    ):
+                        global_converter = candidate_converter
+                        global_structure_func = structure_func
+                        global_single_registry = registry
+                        global_function_dispatch = function_dispatch
+                        global_handler_pairs = handler_pairs
+                        has_union_registry = hasattr(candidate_converter, "_union_struct_registry")
+                        global_converter_valid = True
     attrs_asdict = cast("Callable[[Any], dict[str, Any]] | None", import_optional_attr("attrs", "asdict"))
     attrs_nothing = import_optional_attr("attrs", "NOTHING")
     attrs_factory_type = cast("type[Any] | None", import_optional_attr("attrs", "Factory"))
     return _AttrsRuntimeState(
         generation=generation,
         cattrs_installed=cattrs_installed,
-        cattrs_mod=cattrs_mod,
+        cattrs_mod_dict=cattrs_mod_dict,
         cattrs_structure=cattrs_structure,
         cattrs_unstructure=cattrs_unstructure,
-        cattrs_converter_cls=cattrs_converter_cls,
-        cattrs_base_converter_cls=cattrs_base_converter_cls,
+        global_converter=global_converter,
+        global_converter_valid=global_converter_valid,
+        global_structure_func=global_structure_func,
+        global_single_registry=global_single_registry,
+        global_function_dispatch=global_function_dispatch,
+        global_handler_pairs=global_handler_pairs,
+        has_union_registry=has_union_registry,
         default_single_registry=default_single_registry,
         default_handler_count=default_handler_count,
         attrs_asdict=attrs_asdict,
@@ -528,46 +632,39 @@ def _build_runtime_state(generation: int, cattrs_installed: bool) -> _AttrsRunti
 
 
 def _is_unmodified_global_converter(state: _AttrsRuntimeState) -> bool:
+    """Return whether ``cattrs.global_converter`` matches an unmodified default converter.
+
+    Verifies cached converter identity, ``forbid_extra_keys``, direct and union
+    dispatch maps, function-dispatch handler count, and C-level single-dispatch
+    registry equality in O(1) without Python-level registry iteration, while
+    immediately triggering fallback when custom structure hooks are registered.
+    """
     if not state.cattrs_installed:
         return True
-    cattrs_mod = state.cattrs_mod
+    if not state.global_converter_valid:
+        return False
+    mod_dict = state.cattrs_mod_dict
+    if mod_dict is None or mod_dict.get("structure") is not state.cattrs_structure:
+        return False
+    global_converter = state.global_converter
+    if mod_dict.get("global_converter") is not global_converter or global_converter is None:
+        return False
+    if global_converter.forbid_extra_keys:
+        return False
+    structure_func = state.global_structure_func
+    if global_converter._structure_func is not structure_func:
+        return False
+    if structure_func._direct_dispatch:
+        return False
+    if state.has_union_registry and global_converter._union_struct_registry:
+        return False
+    handler_pairs = state.global_handler_pairs
+    if handler_pairs is None or len(handler_pairs) != state.default_handler_count:
+        return False
+    if state.global_function_dispatch._handler_pairs is not handler_pairs:
+        return False
     default_registry = state.default_single_registry
-    if (
-        cattrs_mod is None
-        or state.cattrs_structure is None
-        or state.cattrs_converter_cls is None
-        or state.cattrs_base_converter_cls is None
-        or default_registry is None
-        or state.default_handler_count < 0
-    ):
-        return False
-    global_converter = getattr(cattrs_mod, "global_converter", None)
-    current_structure = getattr(cattrs_mod, "structure", None)
-    if current_structure != state.cattrs_structure:
-        return False
-    if type(global_converter) is not state.cattrs_converter_cls:
-        return False
-    if getattr(current_structure, "__self__", None) is not global_converter:
-        return False
-    if getattr(current_structure, "__func__", None) is not getattr(state.cattrs_base_converter_cls, "structure", None):
-        return False
-    if getattr(global_converter, "forbid_extra_keys", False):
-        return False
-    structure_func = getattr(global_converter, "_structure_func", None)
-    if structure_func is None:
-        return False
-    if getattr(structure_func, "_direct_dispatch", None):
-        return False
-    single_dispatch = getattr(structure_func, "_single_dispatch", None)
-    registry = getattr(single_dispatch, "registry", None)
-    if registry is None or len(registry) != len(default_registry):
-        return False
-    for key, expected_fn in default_registry.items():
-        if registry.get(key) is not expected_fn:
-            return False
-    function_dispatch = getattr(structure_func, "_function_dispatch", None)
-    handler_pairs = getattr(function_dispatch, "_handler_pairs", None)
-    return handler_pairs is not None and len(handler_pairs) == state.default_handler_count
+    return default_registry is not None and bool(state.global_single_registry == default_registry)
 
 
 def _build_attrs_plan(schema_type: type[Any], attrs_nothing: Any, attrs_factory_type: "type[Any] | None") -> _AttrsPlan:
@@ -659,7 +756,12 @@ def _resolve_attrs_tuple_field_types(annotation: Any, *, depth: int = 0) -> "tup
 
 
 def _all_exact_dicts(items: Any) -> bool:
-    return all(type(item) is dict for item in items)
+    exact = True
+    for item in items:
+        if type(item) is not dict:
+            exact = False
+            break
+    return exact
 
 
 def _coerce_attrs_item(item: Any, schema_type: Any, attrs_asdict: "Callable[[Any], dict[str, Any]]") -> Any:
@@ -742,34 +844,35 @@ def _hydrate_single_exact_row(row: "tuple[Any, ...]", schema_type: type[Any], tu
         return _TUPLE_HYDRATE_FALLBACK
 
 
-def _hydrate_single_mapped_row(
-    row: "tuple[Any, ...]",
-    column_names: "list[str]",
-    schema_type: type[Any],
-    tuple_plan: _AttrsTuplePlan,
-    *,
-    allow_extra: bool,
-) -> Any:
-    if len(row) != len(column_names):
-        return _TUPLE_HYDRATE_FALLBACK
+def _build_attrs_mapped_plan(
+    column_names: "list[str]", tuple_plan: _AttrsTuplePlan, *, allow_extra: bool
+) -> "_AttrsMappedPlan | None":
     col_index = {col: idx for idx, col in enumerate(column_names)}
     if len(col_index) != len(column_names):
-        return _TUPLE_HYDRATE_FALLBACK
-    if not allow_extra and any(col not in tuple_plan.field_names_set for col in col_index):
-        return _TUPLE_HYDRATE_FALLBACK
-    args: list[Any] = []
-    append = args.append
+        return None
+    if not allow_extra:
+        field_names_set = tuple_plan.field_names_set
+        for col in col_index:
+            if col not in field_names_set:
+                return None
+    mapping: list[tuple[bool, int, tuple[type[Any], ...], Any]] = []
     for field_name, allowed_types, has_default, default_value in tuple_plan.field_specs:
         idx = col_index.get(field_name)
         if idx is not None:
-            val = row[idx]
-            if type(val) not in allowed_types:
-                return _TUPLE_HYDRATE_FALLBACK
-            append(val)
+            mapping.append((True, idx, allowed_types, None))
         elif has_default:
-            append(default_value)
+            mapping.append((False, 0, allowed_types, default_value))
         else:
-            return _TUPLE_HYDRATE_FALLBACK
+            return None
+    return _AttrsMappedPlan(len(column_names), tuple(mapping))
+
+
+def _hydrate_single_mapped_row(row: "tuple[Any, ...]", schema_type: type[Any], mapped_plan: _AttrsMappedPlan) -> Any:
+    if len(row) != mapped_plan.expected_len:
+        return _TUPLE_HYDRATE_FALLBACK
+    args = _build_mapped_row_args(row, mapped_plan.mapping)
+    if args is None:
+        return _TUPLE_HYDRATE_FALLBACK
     try:
         return schema_type(*args)
     except Exception:
@@ -777,7 +880,7 @@ def _hydrate_single_mapped_row(
 
 
 def _build_mapped_row_args(
-    row: "tuple[Any, ...]", mapping: "list[tuple[bool, int, tuple[type[Any], ...], Any]]"
+    row: "tuple[Any, ...]", mapping: "tuple[tuple[bool, int, tuple[type[Any], ...], Any], ...]"
 ) -> "list[Any] | None":
     args: list[Any] = []
     append = args.append

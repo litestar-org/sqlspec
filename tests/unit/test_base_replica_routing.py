@@ -83,7 +83,6 @@ def test_replica_connection_emits_balanced_selected_events(fail: bool) -> None:
         asyncio.run(spec.close_all_pools())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("outcome", ["normal", "error", "cancel"])
 async def test_async_replica_session_emits_balanced_selected_events(outcome: str) -> None:
     replica = AiosqliteConfig()

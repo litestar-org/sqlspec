@@ -26,9 +26,9 @@ __all__ = (
 
 @pytest.fixture
 def lifecycle_config_snowflake(
-    snowflake_connection_config: dict[str, Any],
+    snowflake_live_connection_config: dict[str, Any],
 ) -> Generator[Callable[..., SnowflakeConfig], None, None]:
-    """Create tracked configs for common connection lifecycle contracts."""
+    """Create tracked live Snowflake configs for common connection lifecycle contracts."""
     configs: list[SnowflakeConfig] = []
 
     def make(
@@ -38,7 +38,7 @@ def lifecycle_config_snowflake(
         connection_overrides: dict[str, Any] | None = None,
         connection_instance: object | None = None,
     ) -> SnowflakeConfig:
-        parameters = {**snowflake_connection_config, **(connection_overrides or {})}
+        parameters = {**snowflake_live_connection_config, **(connection_overrides or {})}
         if pooled:
             parameters.update(pool_min_size=2, pool_max_size=5)
         config = SnowflakeConfig(

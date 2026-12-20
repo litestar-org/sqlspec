@@ -17,12 +17,24 @@ from sqlspec.typing import PYARROW_INSTALLED
 from sqlspec.utils.arrow_helpers import (
     arrow_batches_from_async_rows,
     arrow_batches_from_rows,
+    arrow_schema_supports_direct_path,
+    arrow_table_from_positional_rows,
+    arrow_table_from_pylist,
+    arrow_table_nested_column_names,
     arrow_table_to_return_format,
     arrow_type_from_token,
+    build_arrow_schema_from_tokens,
+    build_record_batch_reader,
     coerce_arrow_batches,
+    coerce_arrow_reader,
+    coerce_arrow_reader_to_table,
     coerce_arrow_table,
+    concat_arrow_tables,
     convert_dict_to_arrow,
     convert_dict_to_arrow_with_schema,
+    empty_record_batch,
+    is_arrow_schema,
+    rename_record_batch_reader_columns,
     sql_type_for_category,
     sql_type_from_arrow_type,
 )
@@ -1152,3 +1164,99 @@ def test_pgcopy_binary_hoists_to_json_lookup_outside_row_loop(monkeypatch: pytes
     assert b'{"k":"r3"}' in payload
     assert b'{"k":"c3"}' in payload
     assert import_calls == ["sqlspec.utils.serializers._json"]
+
+
+def test_build_record_batch_reader_wraps_generator_and_handles_empty() -> None:
+    """build_record_batch_reader streams batches lazily and defaults None schema to empty."""
+    import pyarrow as pa
+
+    schema = pa.schema((("id", pa.int64()), ("name", pa.string())))
+    batches = [
+        pa.RecordBatch.from_pylist([{"id": 1, "name": "a"}], schema=schema),
+        pa.RecordBatch.from_pylist([{"id": 2, "name": "b"}], schema=schema),
+    ]
+
+    def _gen() -> Iterator[pa.RecordBatch]:
+        yield from batches
+
+    reader = build_record_batch_reader(schema, _gen())
+    assert isinstance(reader, pa.RecordBatchReader)
+    table = reader.read_all()
+    assert table.schema == schema
+    assert table.to_pylist() == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+
+    empty_reader = build_record_batch_reader(None, ())
+    assert empty_reader.schema == pa.schema([])
+    assert empty_reader.read_all().num_rows == 0
+
+
+def test_rename_record_batch_reader_columns_preserves_metadata() -> None:
+    """rename_record_batch_reader_columns renames columns while preserving schema and field metadata."""
+    import pyarrow as pa
+
+    schema = pa.schema(
+        (pa.field("ID", pa.int64(), metadata={b"pk": b"1"}), pa.field("NAME", pa.string())),
+        metadata={b"table": b"users"},
+    )
+    batch = pa.RecordBatch.from_arrays([pa.array([1, 2]), pa.array(["a", "b"])], schema=schema)
+    source = build_record_batch_reader(schema, [batch])
+
+    renamed = rename_record_batch_reader_columns(source, ["id", "name"])
+    assert renamed.schema.names == ["id", "name"]
+    assert renamed.schema.metadata == {b"table": b"users"}
+    assert renamed.schema.field("id").metadata == {b"pk": b"1"}
+    table = renamed.read_all()
+    assert table.column_names == ["id", "name"]
+    assert table.schema.metadata == {b"table": b"users"}
+    assert table.to_pylist() == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+
+
+def test_coerce_arrow_reader_and_reader_to_table() -> None:
+    """coerce_arrow_reader and coerce_arrow_reader_to_table normalize tables, readers, and iterables."""
+    import pyarrow as pa
+
+    schema = pa.schema([("id", pa.int64())])
+    batch = pa.RecordBatch.from_pylist([{"id": 10}], schema=schema)
+    table = pa.Table.from_batches([batch])
+
+    from_table = coerce_arrow_reader(table)
+    assert isinstance(from_table, pa.RecordBatchReader)
+    assert from_table.read_all().to_pylist() == [{"id": 10}]
+
+    from_iter = coerce_arrow_reader(iter([batch]))
+    assert from_iter.read_all().to_pylist() == [{"id": 10}]
+
+    from_empty = coerce_arrow_reader(iter(()))
+    assert from_empty.schema == pa.schema([])
+    assert from_empty.read_all().num_rows == 0
+
+    materialized = coerce_arrow_reader_to_table(iter([batch]))
+    assert materialized.to_pylist() == [{"id": 10}]
+
+
+def test_interpreted_arrow_table_and_schema_helpers() -> None:
+    """Interpreted Arrow table, schema, nested-column, and direct-path helpers match PyArrow semantics."""
+    import pyarrow as pa
+
+    built_schema = build_arrow_schema_from_tokens([("id", "int64"), ("amount", "decimal(10,2)"), ("missing", "null")])
+    assert is_arrow_schema(built_schema) is True
+    assert is_arrow_schema({"id": "int64"}) is False
+    assert built_schema.field("id").type == pa.int64()
+    assert built_schema.field("amount").type == pa.decimal128(10, 2)
+    assert built_schema.field("missing").type == pa.null()
+
+    t1 = arrow_table_from_pylist([{"id": 1, "tags": ["x"]}])
+    t2 = arrow_table_from_pylist([{"id": 2, "tags": ["y"]}])
+    combined = concat_arrow_tables([t1, t2])
+    assert combined.num_rows == 2
+    assert arrow_table_nested_column_names(combined) == {"tags"}
+    assert arrow_schema_supports_direct_path(combined.schema) is False
+
+    positional = arrow_table_from_positional_rows([(1, "a"), (2, "b")], ["id", "label"])
+    assert positional.to_pylist() == [{"id": 1, "label": "a"}, {"id": 2, "label": "b"}]
+    assert arrow_schema_supports_direct_path(positional.schema) is True
+
+    empty = empty_record_batch(positional.schema)
+    assert isinstance(empty, pa.RecordBatch)
+    assert empty.num_rows == 0
+    assert empty.schema == positional.schema

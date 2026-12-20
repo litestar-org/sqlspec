@@ -24,7 +24,7 @@ from sqlspec.utils.tenant import TenantContext
 
 __all__ = ()
 
-pytestmark = [pytest.mark.pydrda, pytest.mark.integration, pytest.mark.xdist_group("db2"), pytest.mark.anyio]
+pytestmark = [pytest.mark.pydrda, pytest.mark.integration, pytest.mark.xdist_group("db2")]
 
 
 @pytest.fixture

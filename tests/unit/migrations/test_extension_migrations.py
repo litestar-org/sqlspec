@@ -633,7 +633,6 @@ def test_adbc_driver_and_runner_implicit_transaction_detection() -> None:
     assert _driver_in_transaction_sync(probe_none) is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_reconciler_downgrade_runs_only_at_base_not_step_back(tmp_path: Path, is_async: bool) -> None:
     """downgrade('-1') preserves reconciled extension tables while downgrade('base') drops them."""
@@ -741,7 +740,6 @@ def downgrade(context):
     assert "ext_demo_t" not in tables_after_base
 
 
-@pytest.mark.anyio
 async def test_async_runner_implicit_transaction_helpers_and_reconciler_nontransactional_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -807,7 +805,6 @@ async def test_async_runner_implicit_transaction_helpers_and_reconciler_nontrans
     assert events == ["tx_open", "rollback"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_reconciler_savepoint_start_discards_stale_recovery_marker(
     tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch

@@ -80,6 +80,7 @@ __all__ = (
 )
 
 JSON_COLUMN_TYPE: Final[str] = "CLOB(1M)"
+_INLINE_CLOB_CAST_TYPE: Final[str] = "VARCHAR(32672)"
 MISSING_OBJECT_SQLSTATE: Final[str] = "42704"
 MAX_STATE_MERGE_ATTEMPTS: Final[int] = 8
 
@@ -214,9 +215,12 @@ def upsert_state_sql(table: str, key_columns: tuple[str, ...]) -> str:
 
 
 def select_state_for_update_sql(table: str, key_columns: tuple[str, ...]) -> str:
-    """Return a Db2 SELECT FOR UPDATE WITH RS statement locking a scoped state row."""
+    """Return a Db2 SELECT WITH RS USE AND KEEP UPDATE LOCKS statement locking a scoped state row."""
     where_clause = " AND ".join(f"{column} = ?" for column in key_columns)
-    return f"SELECT state FROM {table} WHERE {where_clause} FETCH FIRST 1 ROWS ONLY FOR UPDATE WITH RS"
+    return (
+        f"SELECT CAST(state AS {_INLINE_CLOB_CAST_TYPE}) AS state FROM {table} "
+        f"WHERE {where_clause} FETCH FIRST 1 ROWS ONLY WITH RS USE AND KEEP UPDATE LOCKS"
+    )
 
 
 def insert_state_sql(table: str, key_columns: tuple[str, ...]) -> str:
@@ -264,7 +268,8 @@ def events_query(
     limit_clause = f" FETCH FIRST {int(limit)} ROWS ONLY" if limit is not None else ""
     order_by = "ORDER BY e.timestamp DESC, e.id DESC" if limit is not None else "ORDER BY e.timestamp ASC, e.id ASC"
     sql = f"""
-    SELECT e.id, e.app_name, e.user_id, e.session_id, e.invocation_id, e.timestamp, e.event_data
+    SELECT e.id, e.app_name, e.user_id, e.session_id, e.invocation_id, e.timestamp,
+           CAST(e.event_data AS {_INLINE_CLOB_CAST_TYPE}) AS event_data
     FROM {events_table} e
     JOIN {session_table} s ON e.session_id = s.id AND e.app_name = s.app_name AND e.user_id = s.user_id
     WHERE s.app_name = ? AND s.user_id = ? AND s.id = ?{after_clause}
@@ -299,9 +304,9 @@ def session_record_from_row(row: Any) -> StoredSession:
 
 
 def session_select_sql(table: str) -> str:
-    """Return the single-session SELECT statement."""
+    """Return the single-session SELECT statement with inline VARCHAR projection for pyDRDA."""
     return f"""
-    SELECT id, app_name, user_id, state, create_time, update_time
+    SELECT id, app_name, user_id, CAST(state AS {_INLINE_CLOB_CAST_TYPE}) AS state, create_time, update_time
     FROM {table}
     WHERE app_name = ? AND user_id = ? AND id = ?
     FETCH FIRST 1 ROWS ONLY
@@ -436,7 +441,7 @@ def session_list_query(
         page_clause = "\n            OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
 
     sql = f"""
-    SELECT id, app_name, user_id, state, create_time, update_time
+    SELECT id, app_name, user_id, CAST(state AS {_INLINE_CLOB_CAST_TYPE}) AS state, create_time, update_time
     FROM {session_table}
     WHERE {where_clause}
     ORDER BY {column} {direction}, id {direction}{page_clause}
@@ -608,14 +613,14 @@ def retention_statements(
 
 
 def select_app_state_sql(table: str) -> str:
-    """Return the SELECT statement fetching app-scoped state."""
-    return f"SELECT state FROM {table} WHERE app_name = ? FETCH FIRST 1 ROWS ONLY"
+    """Return the SELECT statement fetching app-scoped state with inline VARCHAR projection."""
+    return f"SELECT CAST(state AS {_INLINE_CLOB_CAST_TYPE}) AS state FROM {table} WHERE app_name = ? FETCH FIRST 1 ROWS ONLY"
 
 
 def select_user_state_sql(table: str) -> str:
-    """Return the SELECT statement fetching user-scoped state."""
+    """Return the SELECT statement fetching user-scoped state with inline VARCHAR projection."""
     return f"""
-    SELECT state
+    SELECT CAST(state AS {_INLINE_CLOB_CAST_TYPE}) AS state
     FROM {table}
     WHERE app_name = ? AND user_id = ?
     FETCH FIRST 1 ROWS ONLY
@@ -724,7 +729,11 @@ def memory_search_statement(
         scope_params = (app_name,)
     sql = f"""
     SELECT id, session_id, app_name, user_id, scope, event_id, author,
-           timestamp, content_json, content_text, metadata_json, inserted_at
+           timestamp,
+           CAST(content_json AS {_INLINE_CLOB_CAST_TYPE}) AS content_json,
+           CAST(content_text AS {_INLINE_CLOB_CAST_TYPE}) AS content_text,
+           CAST(metadata_json AS {_INLINE_CLOB_CAST_TYPE}) AS metadata_json,
+           inserted_at
     FROM {table}
     WHERE {where_scope}
       AND LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0

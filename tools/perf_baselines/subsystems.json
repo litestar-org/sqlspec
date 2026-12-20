@@ -23,6 +23,10 @@
     "raw sqlite3 cursor create+close",
     "session.execute() - full path",
     "raw sqlite3 conn.execute()",
+    "SqliteDriver: select_one() raw SQL (warm)",
+    "SqliteDriver: select_one(sql.select()) (warm)",
+    "SqliteDriver: execute_many() 100 rows (warm)",
+    "SqliteConfig: provide_session() + select_one() (warm)",
     "stub driver: fast-path execute(SELECT, tuple)",
     "stub driver: fast-path execute(INSERT, tuple)",
     "stub driver: fast-path fetch_one_or_none(SELECT, tuple)",
@@ -40,11 +44,11 @@
     "librt psqlpy copy StringWriter"
   ],
   "metadata": {
-    "git_sha": "5f3b7057",
+    "git_sha": "17ee5bbf",
     "iterations": 5000,
     "mypyc_compiled": true,
     "profile": false,
-    "timestamp": "2026-12-13T00:27:12+0000",
+    "timestamp": "2026-12-19T22:47:22-0600",
     "warmup": 100
   },
   "results": [
@@ -52,305 +56,337 @@
       "description": "Time SQL('INSERT INTO test (value) VALUES (?)')",
       "iterations": 5000,
       "name": "SQL() construction (no params)",
-      "ops_per_sec": 4401060.357236636,
-      "time_per_op_us": 0.22721796995028853,
-      "total_time": 0.0011452559847384691
+      "ops_per_sec": 6575313.579494204,
+      "time_per_op_us": 0.15208400145638734,
+      "total_time": 0.0007577919895993546
     },
     {
       "description": "Time SQL('INSERT ...', ('hello',))",
       "iterations": 5000,
       "name": "SQL() construction (with params)",
-      "ops_per_sec": 3487662.388461962,
-      "time_per_op_us": 0.2867250004783273,
-      "total_time": 0.0014484729617834091
+      "ops_per_sec": 5581385.186247661,
+      "time_per_op_us": 0.1791669928934425,
+      "total_time": 0.0008970829949248582
     },
     {
       "description": "Time SQL('SELECT ... WHERE ...', param)",
       "iterations": 5000,
       "name": "SQL() construction (SELECT + param)",
-      "ops_per_sec": 3576666.297616294,
-      "time_per_op_us": 0.27958996361121535,
-      "total_time": 0.001432131975889206
+      "ops_per_sec": 5599636.83047386,
+      "time_per_op_us": 0.17858300998341292,
+      "total_time": 0.000893876000191085
     },
     {
       "description": "Convert same-shape UPDATE builders while parameter values vary",
       "iterations": 5000,
       "name": "QueryBuilder.to_statement() - same shape varying values",
-      "ops_per_sec": 329274.58462691505,
-      "time_per_op_us": 3.0369790038093925,
-      "total_time": 0.015137640933971852
+      "ops_per_sec": 803966.447997125,
+      "time_per_op_us": 1.243833001353778,
+      "total_time": 0.006199873998411931
     },
     {
       "description": "Compile simple INSERT statement",
       "iterations": 5000,
       "name": "SQL.compile() - INSERT",
-      "ops_per_sec": 1976167.467089602,
-      "time_per_op_us": 0.5060299881733954,
-      "total_time": 0.002771736995782703
+      "ops_per_sec": 3895476.6684282986,
+      "time_per_op_us": 0.25670799368526787,
+      "total_time": 0.0012823740107705817
     },
     {
       "description": "Compile simple SELECT statement",
       "iterations": 5000,
       "name": "SQL.compile() - SELECT",
-      "ops_per_sec": 1926644.8697699269,
-      "time_per_op_us": 0.5190370138734579,
-      "total_time": 0.002630775037687272
+      "ops_per_sec": 3947373.660305346,
+      "time_per_op_us": 0.2533329970901832,
+      "total_time": 0.0012727919965982437
     },
     {
       "description": "Compile complex JOIN with multiple params",
       "iterations": 5000,
       "name": "SQL.compile() - complex JOIN",
-      "ops_per_sec": 1632610.3751373785,
-      "time_per_op_us": 0.6125160143710673,
-      "total_time": 0.0030489599448628724
+      "ops_per_sec": 3029531.9780953294,
+      "time_per_op_us": 0.33008398895617574,
+      "total_time": 0.0016507099935552105
     },
     {
       "description": "Cache lookup with cache miss (early return, no execution)",
       "iterations": 5000,
       "name": "QC _cached_execution() - cache miss",
-      "ops_per_sec": 10759980.574266665,
-      "time_per_op_us": 0.09293697075918317,
-      "total_time": 0.0004910779534839094
+      "ops_per_sec": 14981273.643810531,
+      "time_per_op_us": 0.06674999895039946,
+      "total_time": 0.00033541802258696407
     },
     {
       "description": "Full stmt_cache lookup -> prepare -> execute cycle",
       "iterations": 5000,
       "name": "QC _cached_execution() - full cycle",
-      "ops_per_sec": 40631.99818534884,
-      "time_per_op_us": 24.611145025119185,
-      "total_time": 0.12484298209892586
+      "ops_per_sec": 86170.37069331201,
+      "time_per_op_us": 11.60491700284183,
+      "total_time": 0.057756958005484194
     },
     {
       "description": "Prepare a single positional parameter tuple",
       "iterations": 5000,
       "name": "prepare_driver_parameters (tuple)",
-      "ops_per_sec": 2992113.019831347,
-      "time_per_op_us": 0.33421197440475225,
-      "total_time": 0.0018195229931734502
+      "ops_per_sec": 4516364.864858648,
+      "time_per_op_us": 0.2214170090155676,
+      "total_time": 0.0010922920046141371
     },
     {
       "description": "Prepare a single named parameter dict",
       "iterations": 5000,
       "name": "prepare_driver_parameters (dict)",
-      "ops_per_sec": 1931594.4111060104,
-      "time_per_op_us": 0.5177070270292461,
-      "total_time": 0.0029827210237272084
+      "ops_per_sec": 3911980.4936875002,
+      "time_per_op_us": 0.2556249964982271,
+      "total_time": 0.0012667499977396801
     },
     {
       "description": "Format a 3-element positional parameter set",
       "iterations": 5000,
       "name": "_driver_parameters (3 params)",
-      "ops_per_sec": 2118486.8591158516,
-      "time_per_op_us": 0.47203502617776394,
-      "total_time": 0.0023538489476777613
+      "ops_per_sec": 3000750.1380521506,
+      "time_per_op_us": 0.33325000549666584,
+      "total_time": 0.0016458759928354993
     },
     {
       "description": "Validate a named statement carrying two parameter declarations",
       "iterations": 5000,
       "name": "_check_declared_parameters (2 declared)",
-      "ops_per_sec": 6736318.634218642,
-      "time_per_op_us": 0.1484490348957479,
-      "total_time": 0.0007900480995886028
+      "ops_per_sec": 12409409.758688234,
+      "time_per_op_us": 0.08058400999289006,
+      "total_time": 0.0004061680083395913
     },
     {
       "description": "Short-circuit declared-parameter validation when no declarations exist",
       "iterations": 5000,
       "name": "_check_declared_parameters (none declared)",
-      "ops_per_sec": 19841256.249812327,
-      "time_per_op_us": 0.05040003452450037,
-      "total_time": 0.00025586201809346676
+      "ops_per_sec": 24514609.789865527,
+      "time_per_op_us": 0.0407920015277341,
+      "total_time": 0.00020437498460523784
     },
     {
       "description": "Construct SQLResult for an INSERT operation",
       "iterations": 5000,
       "name": "SQLResult.__init__() - DML",
-      "ops_per_sec": 1420196.3195803328,
-      "time_per_op_us": 0.7041280041448772,
-      "total_time": 0.0036787010612897575
+      "ops_per_sec": 6631695.280159895,
+      "time_per_op_us": 0.15079100558068603,
+      "total_time": 0.0007605400023749098
     },
     {
       "description": "Construct SQLResult for a SELECT with 100 rows",
       "iterations": 5000,
       "name": "SQLResult.__init__() - SELECT (100 rows)",
-      "ops_per_sec": 1019677.7451916309,
-      "time_per_op_us": 0.980701996013522,
-      "total_time": 0.004967643006239086
+      "ops_per_sec": 4835800.163962459,
+      "time_per_op_us": 0.20679100998677313,
+      "total_time": 0.001041417010128498
     },
     {
       "description": "Resolve a cached storage alias through the registry hot path",
       "iterations": 5000,
       "name": "StorageRegistry.get() - cached alias",
-      "ops_per_sec": 5405200.983137406,
-      "time_per_op_us": 0.18500699661672115,
-      "total_time": 0.0009555629803799093
+      "ops_per_sec": 8661158.54666367,
+      "time_per_op_us": 0.11545799497980624,
+      "total_time": 0.0005746240058215335
     },
     {
       "description": "Encode rows and route them through the sync local storage pipeline",
       "iterations": 5000,
       "name": "SyncStoragePipeline.write_rows() - local jsonl",
-      "ops_per_sec": 2575.587704142484,
-      "time_per_op_us": 388.26089998474345,
-      "total_time": 1.8978464169776998
+      "ops_per_sec": 22052.11466338095,
+      "time_per_op_us": 45.34712499298621,
+      "total_time": 0.2252755820081802
     },
     {
       "description": "Decode JSONL bytes through the Arrow boundary helper",
       "iterations": 5000,
       "name": "_decode_arrow_payload() - jsonl",
-      "ops_per_sec": 7907.074727967046,
-      "time_per_op_us": 126.46902102278547,
-      "total_time": 0.6219725470873527
+      "ops_per_sec": 20786.185503364526,
+      "time_per_op_us": 48.10887499479577,
+      "total_time": 0.23908408397983294
     },
     {
       "description": "Enter/exit SqliteCursor context manager",
       "iterations": 5000,
       "name": "SqliteCursor context manager",
-      "ops_per_sec": 1683544.2957792303,
-      "time_per_op_us": 0.5939849652349949,
-      "total_time": 0.003092109924182296
+      "ops_per_sec": 2505480.7530252035,
+      "time_per_op_us": 0.3991249977843836,
+      "total_time": 0.0021027499897172675
     },
     {
       "description": "Raw sqlite3 cursor() + close() for comparison",
       "iterations": 5000,
       "name": "raw sqlite3 cursor create+close",
-      "ops_per_sec": 4039930.5220721103,
-      "time_per_op_us": 0.24752900935709474,
-      "total_time": 0.0013374779373407364
+      "ops_per_sec": 6700167.4407212995,
+      "time_per_op_us": 0.14925000141374767,
+      "total_time": 0.0007765830087009817
     },
     {
       "description": "Full sqlspec execute() including QC, dispatch, result",
       "iterations": 5000,
       "name": "session.execute() - full path",
-      "ops_per_sec": 38957.10276260593,
-      "time_per_op_us": 25.66926000872627,
-      "total_time": 0.12925301608629525
+      "ops_per_sec": 83095.30000698238,
+      "time_per_op_us": 12.034374987706542,
+      "total_time": 0.060455168000771664
     },
     {
       "description": "Raw sqlite3 execute for comparison baseline",
       "iterations": 5000,
       "name": "raw sqlite3 conn.execute()",
-      "ops_per_sec": 2425.8570509106307,
-      "time_per_op_us": 412.22544404445216,
-      "total_time": 2.03766578406794
+      "ops_per_sec": 27087.578013567636,
+      "time_per_op_us": 36.9172909995541,
+      "total_time": 0.18410062498878688
+    },
+    {
+      "description": "Warm SqliteDriver.select_one() with raw SQL and positional tuple param",
+      "iterations": 5000,
+      "name": "SqliteDriver: select_one() raw SQL (warm)",
+      "ops_per_sec": 325954.0592430093,
+      "time_per_op_us": 3.067917001317255,
+      "total_time": 0.015319666010327637
+    },
+    {
+      "description": "Warm SqliteDriver.select_one() with sql.select() QueryBuilder",
+      "iterations": 5000,
+      "name": "SqliteDriver: select_one(sql.select()) (warm)",
+      "ops_per_sec": 123184.94684548788,
+      "time_per_op_us": 8.117874996969476,
+      "total_time": 0.04056762500840705
+    },
+    {
+      "description": "Warm SqliteDriver.execute_many() with 100 positional rows",
+      "iterations": 2000,
+      "name": "SqliteDriver: execute_many() 100 rows (warm)",
+      "ops_per_sec": 1023.3004436747852,
+      "time_per_op_us": 977.2301049815724,
+      "total_time": 1.952927500984515
+    },
+    {
+      "description": "Pooled SqliteConfig.provide_session() checkout plus warm select_one()",
+      "iterations": 2000,
+      "name": "SqliteConfig: provide_session() + select_one() (warm)",
+      "ops_per_sec": 139874.42030216136,
+      "time_per_op_us": 7.149270022637211,
+      "total_time": 0.014381167013198137
     },
     {
       "description": "Pure-Python driver overhead on warm fast-path SELECT with 1-tuple param",
       "iterations": 5000,
       "name": "stub driver: fast-path execute(SELECT, tuple)",
-      "ops_per_sec": 858480.3454974962,
-      "time_per_op_us": 1.1648490326479077,
-      "total_time": 0.005940462986472994
+      "ops_per_sec": 2281365.3602906545,
+      "time_per_op_us": 0.43833399831783026,
+      "total_time": 0.0021874160011066124
     },
     {
       "description": "Pure-Python driver overhead on warm fast-path INSERT with 1-tuple param",
       "iterations": 5000,
       "name": "stub driver: fast-path execute(INSERT, tuple)",
-      "ops_per_sec": 719855.8661597581,
-      "time_per_op_us": 1.3891669805161655,
-      "total_time": 0.007980019901879132
+      "ops_per_sec": 1487448.8885444892,
+      "time_per_op_us": 0.6722920079482719,
+      "total_time": 0.0033465840097051114
     },
     {
       "description": "Pure-Python driver overhead on warm fetch_one_or_none with 1-tuple param",
       "iterations": 5000,
       "name": "stub driver: fast-path fetch_one_or_none(SELECT, tuple)",
-      "ops_per_sec": 743895.3969454764,
-      "time_per_op_us": 1.3442750205285847,
-      "total_time": 0.006642010936047882
+      "ops_per_sec": 1900840.7145035833,
+      "time_per_op_us": 0.5260830075712875,
+      "total_time": 0.0026132509956369177
     },
     {
       "description": "Pure-Python driver overhead on parameterless SELECT 1",
       "iterations": 5000,
       "name": "stub driver: parameterless execute(SELECT)",
-      "ops_per_sec": 906585.4320532527,
-      "time_per_op_us": 1.1030400055460632,
-      "total_time": 0.005507469002623111
+      "ops_per_sec": 2343061.7188363853,
+      "time_per_op_us": 0.4267920012352988,
+      "total_time": 0.0021454169909702614
     },
     {
       "description": "Pure-Python driver overhead on SELECT with scalar positional param",
       "iterations": 5000,
       "name": "stub driver: scalar-param execute(SELECT, int)",
-      "ops_per_sec": 665906.6635942218,
-      "time_per_op_us": 1.501711958553642,
-      "total_time": 0.0075816448661498725
+      "ops_per_sec": 2194989.7424013633,
+      "time_per_op_us": 0.4555829946184531,
+      "total_time": 0.0023024999973131344
     },
     {
       "description": "Pure-Python driver overhead on CTE + 2-join query with scalar param",
       "iterations": 2000,
       "name": "stub driver: complex CTE+2-join execute(SELECT, int)",
-      "ops_per_sec": 645282.0222796771,
-      "time_per_op_us": 1.5497099957428873,
-      "total_time": 0.003127009083982557
+      "ops_per_sec": 2154882.1327725747,
+      "time_per_op_us": 0.46406250476138666,
+      "total_time": 0.0009396249952260405
     },
     {
       "description": "New driver instance per request executing simple SELECT",
       "iterations": 2000,
       "name": "stub driver: session-per-request simple SELECT",
-      "ops_per_sec": 524722.9605534679,
-      "time_per_op_us": 1.905767567222938,
-      "total_time": 0.004033736127894372
+      "ops_per_sec": 1553904.9476658262,
+      "time_per_op_us": 0.6435400064219721,
+      "total_time": 0.0012919159926241264
     },
     {
       "description": "New driver instance per request executing CTE + 2-join SELECT",
       "iterations": 2000,
       "name": "stub driver: session-per-request complex CTE SELECT",
-      "ops_per_sec": 440818.94376103015,
-      "time_per_op_us": 2.268505049869418,
-      "total_time": 0.004660199978388846
+      "ops_per_sec": 1486988.8670489944,
+      "time_per_op_us": 0.6724999911966734,
+      "total_time": 0.0013328329951036721
     },
     {
       "description": "Pure-Python driver overhead on execute_many with 100 parameter rows",
       "iterations": 2000,
       "name": "stub driver: execute_many 100 rows",
-      "ops_per_sec": 185223.51634213762,
-      "time_per_op_us": 5.398882494773716,
-      "total_time": 0.011219382926356047
+      "ops_per_sec": 212257.89319124343,
+      "time_per_op_us": 4.711250003310852,
+      "total_time": 0.009371125997859053
     },
     {
       "description": "Current list-join placeholder assembly shape from ParameterConverter",
       "iterations": 5000,
       "name": "librt ParameterConverter baseline",
-      "ops_per_sec": 1034405.3288536859,
-      "time_per_op_us": 0.9667390258982778,
-      "total_time": 0.004963893094100058
+      "ops_per_sec": 1470858.6214567972,
+      "time_per_op_us": 0.6798749964218587,
+      "total_time": 0.003476539990515448
     },
     {
       "description": "librt.strings.StringWriter candidate for ParameterConverter assembly",
       "iterations": 5000,
       "name": "librt ParameterConverter StringWriter",
-      "ops_per_sec": 1064341.5593478398,
-      "time_per_op_us": 0.9395480155944824,
-      "total_time": 0.005419619963504374
+      "ops_per_sec": 1491333.1062606585,
+      "time_per_op_us": 0.670541005092673,
+      "total_time": 0.003349209000589326
     },
     {
       "description": "Current list-join statement assembly shape from StatementSplitter",
       "iterations": 5000,
       "name": "librt splitter join baseline",
-      "ops_per_sec": 331257.4538845332,
-      "time_per_op_us": 3.0187999946065247,
-      "total_time": 0.015234580030664802
+      "ops_per_sec": 313811.6339270095,
+      "time_per_op_us": 3.1866250064922497,
+      "total_time": 0.015927250002278015
     },
     {
       "description": "librt.strings.StringWriter candidate for StatementSplitter assembly",
       "iterations": 5000,
       "name": "librt splitter StringWriter",
-      "ops_per_sec": 298113.5081551584,
-      "time_per_op_us": 3.3544269972480834,
-      "total_time": 0.01758839300600812
+      "ops_per_sec": 313352.7115676311,
+      "time_per_op_us": 3.191291994880885,
+      "total_time": 0.015947417967254296
     },
     {
       "description": "Current StringIO row assembly shape from psqlpy binary copy encoding",
       "iterations": 5000,
       "name": "librt psqlpy copy baseline",
-      "ops_per_sec": 61549.396489599814,
-      "time_per_op_us": 16.247113002464175,
-      "total_time": 0.0808011360350065
+      "ops_per_sec": 80667.11708575969,
+      "time_per_op_us": 12.396624995744787,
+      "total_time": 0.062299457989865914
     },
     {
       "description": "librt.strings.StringWriter candidate for psqlpy binary copy encoding",
       "iterations": 5000,
       "name": "librt psqlpy copy StringWriter",
-      "ops_per_sec": 89791.81105200521,
-      "time_per_op_us": 11.13687304314226,
-      "total_time": 0.056139081076253206
+      "ops_per_sec": 103237.35837390753,
+      "time_per_op_us": 9.686416000477038,
+      "total_time": 0.048542916018050164
     }
   ]
 }

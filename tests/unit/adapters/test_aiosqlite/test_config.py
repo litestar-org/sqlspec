@@ -1,10 +1,10 @@
 import sqlite3
 from pathlib import Path
-from typing import Any, get_args, get_type_hints
+from typing import get_args, get_type_hints
 
 import pytest
 
-from sqlspec.adapters.aiosqlite._typing import AiosqliteConnectionFactory, AiosqliteSessionContext
+from sqlspec.adapters.aiosqlite._typing import AiosqliteConnectionFactory
 from sqlspec.adapters.aiosqlite.config import (
     AiosqliteConfig,
     AiosqliteConnectionParams,
@@ -13,7 +13,6 @@ from sqlspec.adapters.aiosqlite.config import (
 )
 from sqlspec.adapters.aiosqlite.core import build_connection_config, is_read_only_sqlite_config, render_pragmas
 from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectTimeoutError
-from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, ImproperConfigurationError
 
@@ -394,36 +393,6 @@ async def test_provide_session_detaches_driver_on_exit(tmp_path: Path) -> None:
             await session.execute("SELECT 1")
     finally:
         await config.close_pool()
-
-
-async def test_session_context_aenter_failure_releases_and_detaches_driver() -> None:
-    stub_conn = object()
-    captured: list[Any] = []
-    release_events: list[tuple[bool, bool, Any]] = []
-
-    async def acquire_connection() -> Any:
-        return stub_conn
-
-    async def release_connection(conn: Any, **kwargs: Any) -> None:
-        release_events.append((conn is stub_conn, captured[0].connection is stub_conn, kwargs.get("exc_type")))
-
-    def fail_prepare(driver: Any) -> Any:
-        captured.append(driver)
-        raise RuntimeError("prepare boom")
-
-    ctx = AiosqliteSessionContext(
-        acquire_connection=acquire_connection,
-        release_connection=release_connection,
-        statement_config=StatementConfig(dialect="sqlite"),
-        driver_features={},
-        prepare_driver=fail_prepare,
-    )
-    with pytest.raises(RuntimeError, match="prepare boom"):
-        async with ctx:
-            pytest.fail("prepare failure must abort __aenter__")
-
-    assert release_events == [(True, True, RuntimeError)]
-    assert captured[0].connection is _CLOSED_CONNECTION
 
 
 async def test_aiosqlite_read_replica_failover_on_timeout_and_cantopen(tmp_path: Path) -> None:

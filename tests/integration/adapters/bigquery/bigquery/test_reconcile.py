@@ -115,7 +115,6 @@ def _emulator_column_names(config: BigQueryConfig, project: str, dataset: str, t
     return {str(row["column_name"]) for row in rows}
 
 
-@pytest.mark.anyio
 async def test_bigquery_emulator_reconcile_convergence_crud_and_strict_refusal(
     bigquery_service: "BigQueryService",
 ) -> None:

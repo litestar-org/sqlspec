@@ -48,7 +48,6 @@ def _stack() -> StatementStack:
     )
 
 
-@pytest.mark.anyio
 async def test_native_stack_continue_on_error_commits_successes() -> None:
     """Continue-on-error execution must commit when the stack owns the transaction."""
     results = [_FakeOpResult(), _FakeOpResult(ValueError("duplicate")), _FakeOpResult()]
@@ -65,7 +64,6 @@ async def test_native_stack_continue_on_error_commits_successes() -> None:
     assert connection.rollback_count == 0
 
 
-@pytest.mark.anyio
 async def test_native_stack_fail_fast_reports_operation_index() -> None:
     """Fail-fast execution must raise StackExecutionError carrying the failing op index."""
     from sqlspec.exceptions import StackExecutionError
@@ -82,7 +80,6 @@ async def test_native_stack_fail_fast_reports_operation_index() -> None:
     assert connection.commit_count == 0
 
 
-@pytest.mark.anyio
 async def test_native_stack_inside_user_transaction_does_not_commit() -> None:
     """When already inside a user transaction the stack must not commit for the user."""
     results = [_FakeOpResult(), _FakeOpResult(ValueError("duplicate")), _FakeOpResult()]
@@ -97,7 +94,6 @@ async def test_native_stack_inside_user_transaction_does_not_commit() -> None:
     assert connection.rollback_count == 0
 
 
-@pytest.mark.anyio
 async def test_native_stack_inside_an_implicit_transaction_does_not_commit() -> None:
     """DML issued before the stack opens a transaction the stack does not own."""
     results = [_FakeOpResult(), _FakeOpResult()]
@@ -110,7 +106,6 @@ async def test_native_stack_inside_an_implicit_transaction_does_not_commit() -> 
     assert connection.rollback_count == 0
 
 
-@pytest.mark.anyio
 async def test_native_stack_wraps_mapped_error() -> None:
     """Stack execution errors wrap mapped SQLSpec exceptions, not raw driver errors."""
     import oracledb
@@ -129,7 +124,6 @@ async def test_native_stack_wraps_mapped_error() -> None:
     assert isinstance(error.original_error, SQLSpecError)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("continue_on_error", [False, True])
 async def test_stack_maps_native_pipeline_error_records(continue_on_error: bool) -> None:
     import oracledb

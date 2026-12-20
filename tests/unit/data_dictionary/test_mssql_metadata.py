@@ -685,7 +685,6 @@ def _ddl_table_rows() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.anyio
 async def test_mssql_async_data_dictionary_parity() -> None:
     """MssqlAsyncDataDictionary mirrors MssqlSyncDataDictionary and resolves connection schema in get_object_ddl."""
     assert "MssqlAsyncDataDictionary" in mssql_pkg.__all__

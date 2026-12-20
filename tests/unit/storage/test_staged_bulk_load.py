@@ -164,7 +164,6 @@ def test_staged_bulk_load_drops_stage_table_on_merge_failure(tmp_path: Path) -> 
         assert remaining == []
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_and_duckdb_staged_bulk_load_with_type_casts(tmp_path: Path) -> None:
     """Async Aiosqlite and DuckDB staged loads support type_casts and conflict resolution."""
     duck_cfg = DuckDBConfig(connection_config={"database": ":memory:"})
@@ -376,7 +375,6 @@ class _SybaseAsyncStorageDriver(AiosqliteDriver):
     dialect = "sybase"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("from_storage", [False, True], ids=["arrow", "storage"])
 @pytest.mark.parametrize("fail_merge", [False, True], ids=["success", "failure"])
@@ -536,7 +534,6 @@ def test_validate_sql_cast_type_rejects_malformed_or_compound_expressions(invali
         validate_sql_cast_type(invalid_type, dialect="postgres")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_multi_shard_storage_ingest_skips_empty_shards_quotes_delete_and_validates_columns(
     tmp_path: Path, asynchronous: bool
@@ -617,7 +614,6 @@ async def test_multi_shard_storage_ingest_skips_empty_shards_quotes_delete_and_v
             sync_cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_staged_storage_ingest_rejects_columns_absent_from_target_table(
     tmp_path: Path, asynchronous: bool
@@ -668,7 +664,6 @@ def test_build_delete_all_sql_adds_where_only_where_required(dialect: str, expec
     assert build_delete_all_sql(dialect, "t") == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "expected"),
@@ -713,7 +708,6 @@ async def test_staged_overwrite_delete_has_where_clause_on_spanner_and_bigquery(
     assert deletes == [expected]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "expected"),

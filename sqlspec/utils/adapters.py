@@ -1,9 +1,13 @@
 """Adapter name and extension store resolution utilities."""
 
 import importlib
-import threading
 from itertools import islice
 from typing import Any, Final, cast
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("resolve_adapter_name", "resolve_extension_store_class")
 
@@ -12,7 +16,7 @@ _MIN_ADAPTER_MODULE_PARTS: Final[int] = 3
 _ADAPTER_NAME_CACHE_MAX_SIZE: Final[int] = 256
 _CACHE_MISS: Final[object] = object()
 _adapter_name_cache: dict[type[Any], str | None] = {}
-_adapter_name_cache_lock = threading.Lock()
+_adapter_name_cache_lock: Final = _Lock()
 
 
 def resolve_adapter_name(config_or_store: object) -> "str | None":

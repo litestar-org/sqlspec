@@ -171,7 +171,6 @@ def test_cockroach_asyncpg_pool_config_describes_current_asyncpg_pool_keys() -> 
     assert annotations["record_class"] is not None
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_create_pool_forwards_current_asyncpg_config_keys() -> None:
     """Pool creation should pass through current asyncpg connection and pool keywords."""
 
@@ -266,7 +265,6 @@ async def test_cockroach_asyncpg_config_init_connection_skips_json_codecs_when_d
     assert events == ["user"]
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_init_connection_registers_pgvector_when_enabled() -> None:
     config = CockroachAsyncpgConfig(driver_features={"enable_pgvector": True})
     connection = AsyncMock()
@@ -280,7 +278,6 @@ async def test_cockroach_asyncpg_init_connection_registers_pgvector_when_enabled
     register_pgvector.assert_awaited_once_with(connection)
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_init_connection_skips_pgvector_by_default() -> None:
     config = CockroachAsyncpgConfig()
     connection = AsyncMock()
@@ -712,7 +709,6 @@ def test_cockroach_asyncpg_connection_config_forwards_timeouts_to_server_setting
                 build_connection_config({key: invalid})
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_create_pool_does_not_leak_server_setting_timeouts() -> None:
     """Pool creation passes timeout settings inside server_settings rather than top-level asyncpg kwargs."""
     pool = object()
@@ -756,7 +752,6 @@ def test_cockroach_asyncpg_localizes_core_helpers() -> None:
     assert cockroach_driver.driver_profile is not asyncpg_core.driver_profile
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_litestar_store_uses_fetch_without_fetchrow() -> None:
     """CockroachAsyncpgStore queries via _fetch_one / conn.fetch without requiring fetchrow."""
     from datetime import UTC, datetime, timedelta

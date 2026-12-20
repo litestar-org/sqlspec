@@ -10,15 +10,16 @@ from tests.integration.adapters._shared._cases import (
     ADBC_MARK,
     DB2_MARK,
     DB2_XDIST_MARK,
-    DUCKDB_XDIST_MARK,
+    GIZMOSQL_XDIST_MARK,
     MSSQL_MARK,
-    MSSQL_XDIST_MARK,
-    MYSQL_XDIST_MARK,
-    ORACLE_XDIST_MARK,
-    POSTGRES_XDIST_MARK,
+    PYDRDA_MARK,
+    PYDRDA_XDIST_MARK,
     SPANNER_MARK,
     SPANNER_XDIST_MARK,
-    SQLITE_XDIST_MARK,
+    SQLANYWHERE_MARK,
+    SQLANYWHERE_XDIST_MARK,
+    TERADATA_MARK,
+    TERADATA_XDIST_MARK,
 )
 
 MigrationSchemaDialect = Literal["duckdb", "mssql", "postgres"]
@@ -40,6 +41,12 @@ class MigrationCase:
     uses_oracle_ddl: bool = False
     uses_db2_ddl: bool = False
     uses_spanner_ddl: bool = False
+    uses_teradata_ddl: bool = False
+    supports_builtin_extension_reconcile: bool = False
+    reconcile_dropped_index_suffix: str = "update_time"
+    reconcile_drop_table_schema: str | None = None
+    reconcile_assert_empty_ledger: bool = True
+    reconcile_drop_index_uses_if_exists: bool = False
     marks: tuple[Mark | MarkDecorator, ...] = ()
 
 
@@ -52,7 +59,7 @@ class MigrationCaseContext:
 
 
 SYNC_MIGRATION_CASES = (
-    MigrationCase("sqlite-sync", "migration_config_sqlite", "sqlite", "sync", marks=(SQLITE_XDIST_MARK,)),
+    MigrationCase("sqlite-sync", "migration_config_sqlite", "sqlite", "sync"),
     MigrationCase(
         "duckdb-sync",
         "migration_config_duckdb",
@@ -62,9 +69,8 @@ SYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(DUCKDB_XDIST_MARK,),
     ),
-    MigrationCase("pymysql-sync", "migration_config_pymysql", "pymysql", "sync", marks=(MYSQL_XDIST_MARK,)),
+    MigrationCase("pymysql-sync", "migration_config_pymysql", "pymysql", "sync"),
     MigrationCase(
         "psycopg-sync",
         "migration_config_psycopg_sync",
@@ -74,7 +80,6 @@ SYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(POSTGRES_XDIST_MARK,),
     ),
     MigrationCase(
         "adbc-postgres-sync",
@@ -85,19 +90,10 @@ SYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(ADBC_MARK, POSTGRES_XDIST_MARK),
+        marks=(ADBC_MARK,),
     ),
-    MigrationCase(
-        "adbc-sqlite-sync", "migration_config_adbc_sqlite", "adbc", "sync", marks=(ADBC_MARK, SQLITE_XDIST_MARK)
-    ),
-    MigrationCase(
-        "oracledb-sync",
-        "migration_config_oracle_sync",
-        "oracledb",
-        "sync",
-        uses_oracle_ddl=True,
-        marks=(ORACLE_XDIST_MARK,),
-    ),
+    MigrationCase("adbc-sqlite-sync", "migration_config_adbc_sqlite", "adbc", "sync", marks=(ADBC_MARK,)),
+    MigrationCase("oracledb-sync", "migration_config_oracle_sync", "oracledb", "sync", uses_oracle_ddl=True),
     MigrationCase(
         "mssql-python-sync",
         "migration_config_mssql_python",
@@ -107,7 +103,7 @@ SYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
+        marks=(MSSQL_MARK,),
     ),
     MigrationCase(
         "pymssql-sync",
@@ -118,10 +114,52 @@ SYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
+        marks=(MSSQL_MARK,),
     ),
     MigrationCase(
-        "db2-sync", "migration_config_db2_sync", "db2", "sync", uses_db2_ddl=True, marks=(DB2_MARK, DB2_XDIST_MARK)
+        "db2-sync",
+        "migration_config_db2_sync",
+        "db2",
+        "sync",
+        uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
+        marks=(DB2_MARK, DB2_XDIST_MARK),
+    ),
+    MigrationCase(
+        "pydrda-sync",
+        "migration_config_pydrda_sync",
+        "pydrda",
+        "sync",
+        uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK),
+    ),
+    MigrationCase(
+        "adbc-gizmosql-duckdb-sync",
+        "migration_config_adbc_gizmosql_duckdb",
+        "adbc",
+        "sync",
+        marks=(ADBC_MARK, GIZMOSQL_XDIST_MARK),
+    ),
+    MigrationCase(
+        "teradata-sync",
+        "migration_config_teradata",
+        "teradata",
+        "sync",
+        uses_teradata_ddl=True,
+        marks=(TERADATA_MARK, TERADATA_XDIST_MARK),
+    ),
+    MigrationCase(
+        "sqlanywhere-sync",
+        "migration_config_sqlanywhere",
+        "sqlanywhere",
+        "sync",
+        supports_builtin_extension_reconcile=True,
+        reconcile_dropped_index_suffix="app_user",
+        reconcile_drop_table_schema="DBA",
+        reconcile_assert_empty_ledger=False,
+        reconcile_drop_index_uses_if_exists=True,
+        marks=(SQLANYWHERE_MARK, SQLANYWHERE_XDIST_MARK),
     ),
     MigrationCase(
         "spanner-sync",
@@ -134,26 +172,10 @@ SYNC_MIGRATION_CASES = (
 )
 
 ASYNC_MIGRATION_CASES = (
-    MigrationCase(
-        "aiosqlite-async",
-        "migration_config_aiosqlite",
-        "aiosqlite",
-        "async",
-        marks=(SQLITE_XDIST_MARK, pytest.mark.anyio),
-    ),
-    MigrationCase(
-        "asyncmy-async", "migration_config_asyncmy", "asyncmy", "async", marks=(MYSQL_XDIST_MARK, pytest.mark.anyio)
-    ),
-    MigrationCase(
-        "aiomysql-async", "migration_config_aiomysql", "aiomysql", "async", marks=(MYSQL_XDIST_MARK, pytest.mark.anyio)
-    ),
-    MigrationCase(
-        "mysqlconnector-async",
-        "migration_config_mysqlconnector_async",
-        "mysqlconnector",
-        "async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
-    ),
+    MigrationCase("aiosqlite-async", "migration_config_aiosqlite", "aiosqlite", "async", marks=()),
+    MigrationCase("asyncmy-async", "migration_config_asyncmy", "asyncmy", "async", marks=()),
+    MigrationCase("aiomysql-async", "migration_config_aiomysql", "aiomysql", "async", marks=()),
+    MigrationCase("mysqlconnector-async", "migration_config_mysqlconnector_async", "mysqlconnector", "async", marks=()),
     MigrationCase(
         "asyncpg-async",
         "migration_config_asyncpg",
@@ -164,7 +186,7 @@ ASYNC_MIGRATION_CASES = (
         supports_non_transactional_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
     ),
     MigrationCase(
         "psqlpy-async",
@@ -176,7 +198,7 @@ ASYNC_MIGRATION_CASES = (
         supports_non_transactional_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
     ),
     MigrationCase(
         "psycopg-async",
@@ -187,15 +209,10 @@ ASYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(),
     ),
     MigrationCase(
-        "oracledb-async",
-        "migration_config_oracle_async",
-        "oracledb",
-        "async",
-        uses_oracle_ddl=True,
-        marks=(ORACLE_XDIST_MARK, pytest.mark.anyio),
+        "oracledb-async", "migration_config_oracle_async", "oracledb", "async", uses_oracle_ddl=True, marks=()
     ),
     MigrationCase(
         "db2-async",
@@ -203,7 +220,17 @@ ASYNC_MIGRATION_CASES = (
         "db2",
         "async",
         uses_db2_ddl=True,
-        marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio),
+        supports_builtin_extension_reconcile=True,
+        marks=(DB2_MARK, DB2_XDIST_MARK),
+    ),
+    MigrationCase(
+        "pydrda-async",
+        "migration_config_pydrda_async",
+        "pydrda",
+        "async",
+        uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK),
     ),
     MigrationCase(
         "spanner-async",
@@ -211,7 +238,7 @@ ASYNC_MIGRATION_CASES = (
         "spanner",
         "async",
         uses_spanner_ddl=True,
-        marks=(SPANNER_MARK, SPANNER_XDIST_MARK, pytest.mark.anyio),
+        marks=(SPANNER_MARK, SPANNER_XDIST_MARK),
     ),
 )
 

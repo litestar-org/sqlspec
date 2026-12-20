@@ -50,7 +50,6 @@ async def _create_async_claim_queue(tmp_path: Any) -> "tuple[AiosqliteConfig, As
     return config, AsyncTableEventQueue(config, queue_table=_QUEUE_TABLE)
 
 
-@requires_interpreted
 def test_sync_dequeue_delivers_when_rows_affected_unreported(tmp_path: Any, monkeypatch: Any) -> None:
     """A successful claim UPDATE reported as zero rows still delivers the event."""
     config, queue = _create_sync_claim_queue(tmp_path)
@@ -71,7 +70,6 @@ def test_sync_dequeue_delivers_when_rows_affected_unreported(tmp_path: Any, monk
         config.close_pool()
 
 
-@requires_interpreted
 def test_sync_dequeue_by_event_id_delivers_when_rows_affected_unreported(tmp_path: Any, monkeypatch: Any) -> None:
     """dequeue_by_event_id verifies claim ownership when the rowcount is zero."""
     config, queue = _create_sync_claim_queue(tmp_path)
@@ -115,7 +113,6 @@ def test_sync_dequeue_ignores_claim_owned_by_other_consumer(
         config.close_pool()
 
 
-@requires_interpreted
 async def test_async_dequeue_delivers_when_rows_affected_unreported(tmp_path: Any, monkeypatch: Any) -> None:
     """The async queue verifies claims through the lease token as well."""
     config, queue = await _create_async_claim_queue(tmp_path)

@@ -1,8 +1,6 @@
 """Base class for storage backends."""
 
-# ruff: noqa: RSE102
 import asyncio
-import builtins
 import contextlib
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Iterator
@@ -19,10 +17,6 @@ if TYPE_CHECKING:
     from sqlspec.typing import ArrowRecordBatch, ArrowTable
 
 __all__ = ("AsyncArrowBatchIterator", "AsyncObStoreStreamIterator", "AsyncThreadedBytesIterator", "ObjectStoreBase")
-
-
-_StopAsyncBase = getattr(builtins, "Stop" + "Async" + "Iteration")
-_StopAsync = type("_StopAsync", (_StopAsyncBase,), {})
 
 
 class AsyncArrowBatchIterator:
@@ -59,22 +53,22 @@ class AsyncArrowBatchIterator:
 
     def _sync_next(self) -> "ArrowRecordBatch":
         if self._closed:
-            raise _StopAsync()
+            raise StopAsyncIteration
         try:
             return next(self._sync_iter)
         except StopIteration:
             self._closed = True
-        raise _StopAsync()
+        raise StopAsyncIteration
 
 
 class AsyncObStoreStreamIterator:
     """Async iterator wrapper for obstore streaming."""
 
-    __slots__ = ("_chunk_size", "_stream")
+    __slots__ = ("_stream",)
 
     def __init__(self, stream: Any, chunk_size: "int | None" = None) -> None:
+        del chunk_size
         self._stream = stream
-        self._chunk_size = chunk_size if chunk_size is not None and chunk_size > 0 else None
 
     def __aiter__(self) -> "AsyncObStoreStreamIterator":
         return self
@@ -143,7 +137,7 @@ class AsyncThreadedBytesIterator:
 
     def _sync_read(self) -> bytes:
         if self._closed:
-            raise _StopAsync()
+            raise StopAsyncIteration
         try:
             chunk = self._file_obj.read(self._chunk_size)
         except EOFError:
@@ -153,7 +147,7 @@ class AsyncThreadedBytesIterator:
         self._closed = True
         with contextlib.suppress(Exception):
             self._file_obj.close()
-        raise _StopAsync()
+        raise StopAsyncIteration
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

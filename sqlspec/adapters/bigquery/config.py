@@ -372,15 +372,22 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
                 connection = self.connection_type(**config_dict)
 
                 self._qualify_default_dataset(connection)
-
-                if self._user_connection_hook is not None:
-                    self._user_connection_hook(connection)
-
-                self._connection_instance = connection
             except Exception as e:
                 project = self.connection_config.get("project", "Unknown")
                 msg = f"Could not configure BigQuery connection for project '{project}'. Error: {e}"
                 raise ImproperConfigurationError(msg) from e
+
+            if self._user_connection_hook is not None:
+                try:
+                    self._user_connection_hook(connection)
+                except BaseException:
+                    close_fn = getattr(connection, "close", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+                    raise
+
+            self._connection_instance = connection
             return connection
 
     def provide_connection(self, *_args: Any, **_kwargs: Any) -> "BigQueryConnectionContext":

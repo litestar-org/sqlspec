@@ -26,6 +26,8 @@ from sqlspec.adapters.adbc.core import (
     driver_profile,
     enforce_strict_type_coercion,
     execute_cache_hit,
+    execute_many_cache_hit,
+    execute_raw_select_hit,
     get_statement_config,
     handle_postgres_rollback,
     is_postgres_dialect,
@@ -54,11 +56,15 @@ from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import DatabaseConnectionError, DataError, SQLSpecError, TransactionError, with_cause
 from sqlspec.observability._common import resolve_db_system
-from sqlspec.storage._utils import import_pyarrow
-from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close, arrow_table_to_pylist
+from sqlspec.utils.arrow_helpers import (
+    arrow_reader_with_deferred_close,
+    arrow_table_to_pylist,
+    build_record_batch_reader,
+    rename_record_batch_reader_columns,
+)
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.module_loader import ensure_pyarrow, import_optional, import_optional_attr
+from sqlspec.utils.module_loader import ensure_pyarrow, import_optional_attr
 from sqlspec.utils.serializers._json import to_json
 from sqlspec.utils.text import (
     normalize_identifier,
@@ -330,7 +336,14 @@ class AdbcDriver(SyncDriverAdapterBase):
         self._previous_autocommit: bool | None = None
         self._has_streams = False
         self._stream_closers: list[Callable[[], None]] = []
-        self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), AdbcDriver) else None
+        if cache_hit_hooks_unchanged(type(self), AdbcDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = None if self._is_flightsql else execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self._dialect_name, self.driver_features, self._column_name_cache)
 
     @property
@@ -841,18 +854,8 @@ class AdbcDriver(SyncDriverAdapterBase):
                 if bool(self.driver_features.get("enable_lowercase_column_names", False)) and hasattr(reader, "schema"):
                     raw_names = list(reader.schema.names)
                     normalized_names = normalize_column_names(raw_names, self.driver_features)
-                    pa = import_optional("pyarrow")
-                    if normalized_names != raw_names and pa is not None:
-                        new_schema = pa.schema([
-                            field.with_name(name) for field, name in zip(reader.schema, normalized_names, strict=True)
-                        ])
-                        source_reader = reader
-
-                        def _lower_batches() -> Any:
-                            for batch in source_reader:
-                                yield batch.rename_columns(normalized_names)
-
-                        reader = pa.RecordBatchReader.from_batches(new_schema, _lower_batches())
+                    if normalized_names != raw_names:
+                        reader = rename_record_batch_reader_columns(reader, normalized_names)
                 result = build_arrow_result_from_reader(
                     prepared_statement,
                     arrow_reader_with_deferred_close(reader, owner.finish),
@@ -1116,8 +1119,7 @@ class AdbcDriver(SyncDriverAdapterBase):
         if hasattr(source_data, "read_next_batch"):
             ingest_source: Any = source_data
             if self._dialect_name == "duckdb":
-                pa = import_pyarrow()
-                ingest_source = pa.RecordBatchReader.from_batches(
+                ingest_source = build_record_batch_reader(
                     source_data.schema, self._chunk_record_batches(source_data, _DUCKDB_ADBC_INGEST_BATCH_SIZE)
                 )
             row_count = 0
@@ -1183,15 +1185,10 @@ class AdbcDriver(SyncDriverAdapterBase):
         def resolve(name: str) -> str:
             return resolve_catalog_identifier(name, catalog_columns) or name
 
-        pa = import_pyarrow()
-
         source_data: Any = source.get_data() if hasattr(source, "get_data") else source
         if hasattr(source_data, "read_next_batch"):
             names = [resolve(name) for name in source_data.schema.names]
-            schema = pa.schema([field.with_name(name) for field, name in zip(source_data.schema, names, strict=True)])
-            aligned: Any = pa.RecordBatchReader.from_batches(
-                schema, (pa.RecordBatch.from_arrays(batch.columns, schema=schema) for batch in source_data)
-            )
+            aligned: Any = rename_record_batch_reader_columns(source_data, names)
         else:
             arrow_table = self._coerce_arrow_table(source_data)
             aligned = arrow_table.rename_columns([resolve(name) for name in arrow_table.column_names])

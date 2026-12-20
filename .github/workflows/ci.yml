@@ -234,7 +234,7 @@ jobs:
                     ci_required=true
                     run_cloud=true
                     ;;
-                  tests/integration/adapters/sqlite/*|tests/integration/adapters/duckdb/*|tests/integration/cli/*|tests/integration/builder/*|tests/integration/adapters/test_collection_groups.py)
+                  tests/integration/adapters/sqlite/*|tests/integration/adapters/duckdb/*|tests/integration/adapters/adbc/*|tests/integration/cli/*|tests/integration/builder/*|tests/integration/adapters/test_collection_groups.py)
                     ci_required=true
                     ;;
                   tests/integration/migrations/test_lease_lock_backends.py)
@@ -479,12 +479,12 @@ jobs:
 
       - name: Run unit tests
         id: pytest-unit
-        # covdefaults sets fail_under=100 globally; override to 0 here because
-        # Codecov merges the combined unit and integration reports server-side.
+        # Enforce a baseline unit-only floor while deferring the full combined
+        # 85% gate to the appended unit + embedded canary step below.
         run: >-
           uv run pytest tests/unit
           -n auto --dist=loadgroup
-          --cov=sqlspec --cov-report= --cov-fail-under=0
+          --cov=sqlspec --cov-report= --cov-fail-under=75
 
       - name: Run embedded integration tests
         id: pytest-embedded
@@ -492,6 +492,7 @@ jobs:
           uv run pytest
           tests/integration/adapters/sqlite
           tests/integration/adapters/duckdb
+          tests/integration/adapters/adbc
           tests/integration/cli
           tests/integration/builder
           tests/integration/migrations
@@ -501,7 +502,22 @@ jobs:
           --only-backends=sqlite,duckdb
           -n auto --dist=loadgroup
           --cov=sqlspec --cov-append --cov-report=xml:coverage-canary.xml --cov-report=term-missing
-          --cov-fail-under=0
+          --cov-fail-under=85
+
+      - name: Enforce canary line and branch coverage floors
+        if: steps.pytest-embedded.outcome == 'success'
+        run: |
+          uv run python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("coverage-canary.xml").getroot()
+          line_pct = float(root.attrib["line-rate"]) * 100.0
+          branch_pct = float(root.attrib["branch-rate"]) * 100.0
+          print(f"Canary coverage: line={line_pct:.2f}% (floor 85.00%), branch={branch_pct:.2f}% (floor 75.00%)")
+          if line_pct < 85.0 or branch_pct < 75.0:
+              sys.exit(1)
+          PY
 
       - name: Upload coverage to Codecov
         if: always() && steps.pytest-embedded.outcome == 'success'
@@ -515,7 +531,8 @@ jobs:
 
   # Single-pass Linux MyPyC compilation check (no PGO, no LTO) run after quality
   # whenever compiled Python or build-hook files change. Catches compile errors,
-  # ABI mismatches, and pgo_training.py failures before heavy Docker fan-out.
+  # ABI mismatches, pgo_training.py failures, and compiled unit/SQLite/DuckDB/ADBC
+  # regressions before heavy Docker fan-out.
   canary-mypyc:
     name: "canary-mypyc (linux py3.14)"
     needs: [ci-scope, quality]
@@ -565,6 +582,79 @@ jobs:
           CIBW_ENVIRONMENT_LINUX: "HATCH_BUILD_HOOKS_ENABLE=1"
           CIBW_BEFORE_TEST: 'pip install --require-hashes -r "{project}/.build-requirements/runtime.txt" -r "{project}/.build-requirements/runtime-mypyc.txt" -r "{project}/.build-requirements/pgo.txt" -r "{project}/.build-requirements/test.txt"'
           CIBW_TEST_COMMAND: 'python "{project}/tools/scripts/mypyc_smoke.py" --require-compiled && PYTHONSAFEPATH=1 python "{project}/tools/scripts/pgo_training.py" --strict'
+
+      - name: Install compiled wheel and test environment
+        run: |
+          set -euo pipefail
+          uv python install 3.14
+          uv sync --python 3.14 --no-install-project --all-extras --no-default-groups --group test --group extras
+          expected_version="$(grep -m1 '^version = ' pyproject.toml | sed -E 's/version = "(.*)"/\1/')"
+          uv pip install --no-config --python .venv --no-deps --no-index --find-links wheelhouse/ "sqlspec==${expected_version}"
+
+      - name: Run compiled unit and containerless integration suites
+        run: |
+          set -euo pipefail
+          repo_root="$PWD"
+          venv_python="$repo_root/.venv/bin/python"
+          run_dir="$(mktemp -d)"
+          trap 'rm -rf "$run_dir"' EXIT
+          ln -s "$repo_root/pyproject.toml" "$run_dir/pyproject.toml"
+          ln -s "$repo_root/Makefile" "$run_dir/Makefile"
+          ln -s "$repo_root/uv.lock" "$run_dir/uv.lock"
+          ln -s "$repo_root/tests" "$run_dir/tests"
+          ln -s "$repo_root/tools" "$run_dir/tools"
+          ln -s "$repo_root/docs" "$run_dir/docs"
+          cd "$run_dir"
+          PYTHONSAFEPATH=1 "$venv_python" -c "import importlib.machinery; from sqlspec.driver import _sync; f = getattr(_sync, '__file__', '') or ''; assert f.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)), f'Expected compiled driver, got {f}'"
+          PYTHONSAFEPATH=1 "$venv_python" -m pytest \
+            tests/unit/cli \
+            tests/unit/dialects \
+            tests/unit/docs \
+            tests/unit/loader \
+            tests/unit/service \
+            tests/unit/core/test_cache.py \
+            tests/unit/core/test_capabilities.py \
+            tests/unit/core/test_compiler.py \
+            tests/unit/core/test_free_threading.py \
+            tests/unit/core/test_hashing.py \
+            tests/unit/core/test_stack_edge_cases.py \
+            tests/unit/core/test_statement.py \
+            tests/unit/core/test_statement_copy_and_compile.py \
+            tests/unit/core/test_statement_dialects_and_pooling.py \
+            tests/unit/core/test_statement_modifiers.py \
+            tests/unit/builder/test_builder_cache.py \
+            tests/unit/builder/test_ddl_arg_contracts.py \
+            tests/unit/builder/test_ddl_builder.py \
+            tests/unit/builder/test_insert_builder.py \
+            tests/unit/builder/test_merge.py \
+            tests/unit/builder/test_vector_functions.py \
+            tests/unit/driver/test_count_query.py \
+            tests/unit/driver/test_data_dictionary.py \
+            tests/unit/driver/test_stream.py \
+            tests/unit/driver/test_wire.py \
+            tests/unit/storage/test_storage_iterators.py \
+            tests/unit/migrations/test_checksum_canonicalization.py \
+            tests/unit/extensions/test_litestar/test_tenant.py \
+            tests/unit/test_collection_filters.py \
+            tests/unit/test_exceptions.py \
+            tests/unit/test_metadata.py \
+            tests/unit/test_mypyc_sybase_surface.py \
+            tests/unit/test_public_exports.py \
+            tests/unit/test_service.py \
+            tests/unit/test_service_cursor.py \
+            tests/unit/test_shared_harness.py \
+            tests/unit/test_typing_lazy_exports.py \
+            -m "not repo_meta" -n auto --dist=loadgroup
+          PYTHONSAFEPATH=1 "$venv_python" -m pytest \
+            tests/integration/adapters/sqlite \
+            tests/integration/adapters/duckdb \
+            tests/integration/adapters/adbc \
+            tests/integration/cli \
+            tests/integration/builder \
+            tests/integration/migrations \
+            --ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py \
+            --only-backends=sqlite,duckdb \
+            -n auto --dist=loadgroup
 
   test-unit-matrix:
     name: "test-unit (${{ matrix.python-version }})"

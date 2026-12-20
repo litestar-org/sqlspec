@@ -18,6 +18,7 @@ from sqlglot import exp, parse_one
 import sqlspec.core.filters as filters_module
 from sqlspec import sql as sql_builder
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.sqlite import SqliteDriver
 from sqlspec.base import SQLSpec
 from sqlspec.builder import Select
 from sqlspec.core import (
@@ -1302,7 +1303,6 @@ class UserService(SQLSpecAsyncService):
     pass
 
 
-@pytest.mark.anyio
 async def test_service_paginate_works() -> None:
     """Test that the base service paginate helper works correctly."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1349,7 +1349,6 @@ async def test_service_paginate_works() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_paginate_handles_repeated_named_parameters() -> None:
     """Service pagination should execute repeated same-named bind count queries."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1395,7 +1394,6 @@ async def test_service_paginate_handles_repeated_named_parameters() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_paginate_returns_raw_rows_without_schema_type() -> None:
     service = SQLSpecAsyncService(cast(Any, _AsyncRawPaginateSession()))
 
@@ -1418,7 +1416,6 @@ def test_sync_service_paginate_returns_raw_rows_without_schema_type() -> None:
     assert result.total == 1
 
 
-@pytest.mark.anyio
 async def test_service_exists_works() -> None:
     """Test that the base service exists helper works correctly."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1447,7 +1444,6 @@ async def test_service_exists_works() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_get_one_returns_row_or_raises() -> None:
     """get_one returns the row when present and raises NotFoundError otherwise."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1483,7 +1479,6 @@ async def test_service_get_one_returns_row_or_raises() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_begin_transaction_commits_and_rolls_back() -> None:
     """begin_transaction commits on success and rolls back on exception."""
 
@@ -1778,3 +1773,119 @@ def test_filters_allocate_single_sql_copy(filter_obj: StatementFilter) -> None:
         result = filter_obj.append_to_statement(base)
     assert result is not base
     assert copy_spy.call_count == 1
+
+
+def test_filter_conflict_resolution_uses_hex_suffix_and_batched_chain_matches_sequential() -> None:
+    """Conflict suffixes use 8-char hex tokens and batched _apply_filters matches sequential apply_filter."""
+    import re
+
+    base = SQL("SELECT id, name, status, created_at FROM users WHERE name = :name_search", {"name_search": "existing"})
+    filters = [
+        SearchFilter("name", "alice"),
+        InCollectionFilter("status", ["active", "pending"]),
+        BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+        OrderByFilter("created_at", "desc"),
+        LimitOffsetFilter(25, 50),
+    ]
+
+    batched = base._apply_filters(filters)
+    conflict_keys = [key for key in batched.named_parameters if key.startswith("name_search_") and key != "name_search"]
+    assert len(conflict_keys) == 1
+    suffix = conflict_keys[0].removeprefix("name_search_")
+    assert re.fullmatch(r"[0-9a-f]{8}", suffix) is not None
+    assert batched.named_parameters["name_search"] == "existing"
+    assert batched.named_parameters[conflict_keys[0]] == "%alice%"
+
+    plain_base = SQL("SELECT id, name, status, created_at FROM users")
+    sequential = plain_base
+    for filter_obj in filters:
+        sequential = apply_filter(sequential, filter_obj)
+    plain_batched = plain_base._apply_filters(filters)
+    assert plain_batched.compile() == sequential.compile()
+    assert plain_batched.raw_sql == sequential.raw_sql
+    assert plain_batched.named_parameters == sequential.named_parameters
+
+
+def test_public_query_builder_and_sqlite_driver_five_filter_chain_clones_once() -> None:
+    """QueryBuilder.apply_filters and SqliteDriver prepare_statement clone the AST at most once without mutating base state."""
+    from sqlspec.core._pipeline import reset_statement_pipeline_cache
+    from sqlspec.core.cache import clear_all_caches
+
+    clear_all_caches()
+    reset_statement_pipeline_cache()
+
+    filters: list[StatementFilter] = [
+        SearchFilter("name", "alice"),
+        InCollectionFilter("status", ["active", "pending"]),
+        BeforeAfterFilter("created_at", before=datetime(2026, 2, 1), after=datetime(2026, 1, 1)),
+        OrderByFilter("created_at", "desc"),
+        LimitOffsetFilter(25, 0),
+    ]
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        driver = SqliteDriver(connection)
+        driver.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, status TEXT, created_at TEXT)")
+        driver.execute(
+            "INSERT INTO users (id, name, status, created_at) VALUES (?, ?, ?, ?)",
+            (1, "alice smith", "active", "2026-01-15 12:00:00"),
+        )
+        driver.execute(
+            "INSERT INTO users (id, name, status, created_at) VALUES (?, ?, ?, ?)",
+            (2, "bob jones", "active", "2026-01-15 12:00:00"),
+        )
+
+        builder = sql_builder.select("id", "name", "status", "created_at").from_("users")
+        warm_base_stmt = builder.to_statement(driver.statement_config)
+        base_builder_sql = builder.build().sql
+        base_stmt_expr = warm_base_stmt._get_shared_expression()
+        assert base_stmt_expr is not None
+        base_stmt_expr_sql = base_stmt_expr.sql()
+
+        expected_stmt = warm_base_stmt
+        for filter_obj in filters:
+            expected_stmt = apply_filter(expected_stmt, filter_obj)
+        expected_compiled = expected_stmt.compile()
+
+        original_copy = exp.Expression.copy
+        copy_calls = 0
+
+        def counting_copy(self: "exp.Expression") -> "exp.Expression":
+            nonlocal copy_calls
+            copy_calls += 1
+            return original_copy(self)
+
+        with patch.object(exp.Expression, "copy", counting_copy):
+            builder_filtered = builder.apply_filters(*filters, config=driver.statement_config)
+        assert copy_calls <= 1
+        assert builder_filtered.compile() == expected_compiled
+        assert builder.build().sql == base_builder_sql
+        assert base_stmt_expr.sql() == base_stmt_expr_sql
+
+        copy_calls = 0
+        with patch.object(exp.Expression, "copy", counting_copy):
+            driver_builder_filtered = driver.prepare_statement(builder, tuple(filters))
+        assert copy_calls <= 1
+        assert driver_builder_filtered.compile() == expected_compiled
+        assert builder.build().sql == base_builder_sql
+        assert base_stmt_expr.sql() == base_stmt_expr_sql
+
+        base_sql_text = "SELECT id, name, status, created_at FROM users"
+        expected_text_stmt = SQL(base_sql_text, statement_config=driver.statement_config)
+        for filter_obj in filters:
+            expected_text_stmt = apply_filter(expected_text_stmt, filter_obj)
+        expected_text_compiled = expected_text_stmt.compile()
+
+        copy_calls = 0
+        with patch.object(exp.Expression, "copy", counting_copy):
+            driver_sql_filtered = driver.prepare_statement(base_sql_text, tuple(filters))
+        assert copy_calls <= 1
+        assert driver_sql_filtered.compile() == expected_text_compiled
+
+        rows = driver.select(builder, *filters)
+        assert len(rows) == 1
+        assert rows[0]["id"] == 1
+        assert rows[0]["name"] == "alice smith"
+        assert builder.build().sql == base_builder_sql
+    finally:
+        connection.close()

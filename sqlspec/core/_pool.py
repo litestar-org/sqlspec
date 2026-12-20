@@ -1,7 +1,7 @@
 """Thread-local object pool primitives for performance-sensitive hot paths."""
 
 import threading
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar, final
 
 from mypy_extensions import mypyc_attr
 
@@ -19,6 +19,7 @@ T = TypeVar("T")
 _thread_local = threading.local()
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class ObjectPool(Generic[T]):
     """Reusable object pool with reset-instead-of-recreate semantics."""

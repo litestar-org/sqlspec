@@ -53,7 +53,6 @@ def test_sqlite_adk_rejects_qualified_table_names(option: str) -> None:
         store_type(config)
 
 
-@pytest.mark.anyio
 async def test_litestar_migration_resolves_external_spanner_and_subclass_configs() -> None:
     """Litestar session migration resolves external configs via adapter_name, MRO, and litestar_store_class."""
     litestar_migration = importlib.import_module("sqlspec.extensions.litestar.migrations.0001_create_session_table")

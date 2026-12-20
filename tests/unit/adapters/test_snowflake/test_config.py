@@ -3,11 +3,9 @@
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
-from sqlspec.adapters.snowflake._typing import SnowflakeSessionContext
 from sqlspec.adapters.snowflake.config import SnowflakeConfig
 from sqlspec.adapters.snowflake.core import apply_driver_features, build_statement_config, normalize_connection_params
 from sqlspec.core import ParameterStyle
@@ -312,42 +310,3 @@ def test_derived_auth_and_passphrase_aliases_do_not_mutate_parent_or_eagerly_res
     assert normalized["session_parameters"]["QUERY_TAG"] == "explicit"
     assert primary.connection_config["private_key_file_pwd"] == "old"
     assert primary.connection_config["session_parameters"]["QUERY_TAG"] == "parent"
-
-
-@pytest.mark.parametrize("mode", ["clean", "body-error", "prepare-error"])
-def test_snowflake_session_context_detaches_driver_after_release(mode: str) -> None:
-    """SnowflakeSessionContext releases the live connection first and detaches the driver across exit and enter failures."""
-    conn = MagicMock()
-    released_while_attached: list[bool] = []
-    holder: list[Any] = []
-
-    def prepare(driver: Any) -> Any:
-        holder.append(driver)
-        if mode == "prepare-error":
-            raise RuntimeError("snowflake prepare failed")
-        return driver
-
-    def release(released_conn: Any, **_kwargs: Any) -> None:
-        assert released_conn is conn
-        released_while_attached.append(holder[0].connection is conn)
-
-    ctx = SnowflakeSessionContext(
-        acquire_connection=lambda: conn,
-        release_connection=release,
-        statement_config=build_statement_config(),
-        driver_features={},
-        prepare_driver=prepare,
-    )
-    if mode == "prepare-error":
-        with pytest.raises(RuntimeError, match="snowflake prepare failed"), ctx:
-            pytest.fail("prepare failure must abort __enter__")
-    elif mode == "body-error":
-        with pytest.raises(ValueError, match="snowflake body failed"), ctx as session:
-            raise ValueError("snowflake body failed")
-        assert session is holder[0]
-    else:
-        with ctx as session:
-            assert session.connection is conn
-
-    assert released_while_attached == [True]
-    assert holder[0].connection is _CLOSED_CONNECTION

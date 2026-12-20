@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final
 from sqlglot import exp
 from sqlglot.generator import Generator
 
-from sqlspec.builder._generation import invalidate_generator_dispatch
+from sqlspec.builder._generation import GENERATOR_TRANSFORMS_LOCK, invalidate_generator_dispatch
 from sqlspec.builder._parsing_utils import _parse_table_reference
 
 if TYPE_CHECKING:
@@ -84,9 +84,9 @@ _VERSION_GENERATORS_REGISTERED = False
 def register_version_generators() -> None:
     """Register dialect-specific version_sql generators.
 
-    This function is idempotent - calling it multiple times has no effect
-    after the first call. It is called lazily when temporal tables or joins
-    are constructed.
+    This function is idempotent and thread-safe - calling it concurrently or
+    multiple times installs each transform once under the shared generator lock.
+    It is called lazily when temporal tables or joins are constructed.
 
     Registers custom SQL generators for temporal (time-travel) queries:
         - Default (no dialect): AS OF SYSTEM TIME (CockroachDB style)
@@ -106,19 +106,23 @@ def register_version_generators() -> None:
     from sqlglot.dialects.postgres import Postgres
     from sqlglot.dialects.snowflake import Snowflake
 
-    Generator.TRANSFORMS[exp.Version] = _default_version_sql
+    with GENERATOR_TRANSFORMS_LOCK:
+        if _VERSION_GENERATORS_REGISTERED:
+            return
 
-    BigQuery.Generator.TRANSFORMS[exp.Version] = _bigquery_version_sql
-    Oracle.Generator.TRANSFORMS[exp.Version] = _oracle_version_sql
-    Snowflake.Generator.TRANSFORMS[exp.Version] = _snowflake_version_sql
-    DuckDB.Generator.TRANSFORMS[exp.Version] = _duckdb_version_sql
-    Postgres.Generator.TRANSFORMS[exp.Version] = _cockroachdb_version_sql
+        Generator.TRANSFORMS[exp.Version] = _default_version_sql
 
-    invalidate_generator_dispatch(
-        Generator, BigQuery.Generator, Oracle.Generator, Snowflake.Generator, DuckDB.Generator, Postgres.Generator
-    )
+        BigQuery.Generator.TRANSFORMS[exp.Version] = _bigquery_version_sql
+        Oracle.Generator.TRANSFORMS[exp.Version] = _oracle_version_sql
+        Snowflake.Generator.TRANSFORMS[exp.Version] = _snowflake_version_sql
+        DuckDB.Generator.TRANSFORMS[exp.Version] = _duckdb_version_sql
+        Postgres.Generator.TRANSFORMS[exp.Version] = _cockroachdb_version_sql
 
-    _VERSION_GENERATORS_REGISTERED = True
+        invalidate_generator_dispatch(
+            Generator, BigQuery.Generator, Oracle.Generator, Snowflake.Generator, DuckDB.Generator, Postgres.Generator
+        )
+
+        _VERSION_GENERATORS_REGISTERED = True
 
 
 def _oracle_version_sql(self: "OracleGenerator", expression: exp.Version) -> str:

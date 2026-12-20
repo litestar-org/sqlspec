@@ -3,8 +3,6 @@
 
 from unittest.mock import MagicMock
 
-import pytest
-
 from sqlspec.adapters.cockroach_psycopg.adk import (
     CockroachPsycopgAsyncADKMemoryStore,
     CockroachPsycopgAsyncADKStore,
@@ -58,7 +56,6 @@ def _sync_session_ddl(store: object) -> dict[str, str]:
     }
 
 
-@pytest.mark.anyio
 async def test_psycopg_templates_bind_identically_for_sync_and_async_stores() -> None:
     config = _mock_config({
         "session_table": "agent_session",
@@ -87,7 +84,6 @@ async def test_psycopg_templates_bind_identically_for_sync_and_async_stores() ->
     assert "ON agent_event(session_id, timestamp ASC) INCLUDE (invocation_id)" in async_ddl["events"]
 
 
-@pytest.mark.anyio
 async def test_cockroach_templates_bind_identically_for_sync_and_async_stores() -> None:
     config = _mock_config({
         "session_table": "agent_session",
@@ -119,7 +115,6 @@ async def test_cockroach_templates_bind_identically_for_sync_and_async_stores() 
     assert "ON agent_memory USING GIN (content_text gin_trgm_ops)" in async_memory_ddl
 
 
-@pytest.mark.anyio
 async def test_mysqlconnector_templates_bind_identically_for_sync_and_async_stores() -> None:
     config = _mock_config({
         "session_table": "agent_session",
@@ -151,7 +146,6 @@ async def test_mysqlconnector_templates_bind_identically_for_sync_and_async_stor
     assert "COMMENT='agent-memory'" in async_memory_ddl
 
 
-@pytest.mark.anyio
 async def test_oracle_templates_bind_identically_for_every_json_storage_type() -> None:
     config = _mock_config({
         "session_table": "agent_session",

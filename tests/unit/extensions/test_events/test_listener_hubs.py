@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 
 import asyncio
+import queue as stdlib_queue
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
@@ -406,7 +407,6 @@ class _QueueFallback:
             created_at=now,
         )
         self.dequeue_calls: list[tuple[str, float | None]] = []
-        self.reset_calls: list[str] = []
 
     async def dequeue(self, channel: str, poll_interval: float | None = None) -> EventMessage | None:
         self.dequeue_calls.append((channel, poll_interval))
@@ -414,9 +414,6 @@ class _QueueFallback:
 
     async def dequeue_by_event_id(self, _event_id: str, _channel: str) -> None:
         return None
-
-    def _reset_empty_poll_delay(self, channel: str) -> None:
-        self.reset_calls.append(channel)
 
 
 class _EmptyQueueFallback(_QueueFallback):
@@ -449,7 +446,6 @@ class _SyncQueueFallback:
             created_at=now,
         )
         self.dequeue_calls: list[tuple[str, float | None]] = []
-        self.reset_calls: list[str] = []
 
     def dequeue(self, channel: str, poll_interval: float | None = None) -> EventMessage:
         self.dequeue_calls.append((channel, poll_interval))
@@ -457,9 +453,6 @@ class _SyncQueueFallback:
 
     def dequeue_by_event_id(self, _event_id: str, _channel: str) -> None:
         return None
-
-    def _reset_empty_poll_delay(self, channel: str) -> None:
-        self.reset_calls.append(channel)
 
 
 class _Options:
@@ -474,9 +467,13 @@ class _Queue:
         self.deqoptions = _Options()
 
 
-class _Thread:
+class _Thread(threading.Thread):
     def __init__(self) -> None:
+        super().__init__()
         self.join_timeout: float | None = None
+
+    def is_alive(self) -> bool:
+        return True
 
     def join(self, timeout: float | None = None) -> None:
         self.join_timeout = timeout
@@ -819,16 +816,6 @@ async def test_psqlpy_hybrid_dequeue_polls_durable_queue_after_notify_timeout() 
     )
 
 
-async def test_hybrid_native_marker_resets_empty_poll_backoff() -> None:
-    config = _HybridConfig()
-    queue = _QueueFallback()
-    backend = AsyncpgHybridEventsBackend(config, queue)  # type: ignore[arg-type]
-    backend._hub = _MarkerHub()  # type: ignore[assignment]
-
-    assert await backend.dequeue("alerts", 0.01) is queue.event
-    assert queue.reset_calls == ["alerts"]
-
-
 async def test_async_hybrid_batch_marker_drains_all_hinted_rows_without_waiting_again() -> None:
     configs_and_backends = [
         (_HybridConfig(), AsyncpgHybridEventsBackend),
@@ -940,21 +927,27 @@ def test_oracle_aq_options_round_subsecond_wait_up_to_one_second() -> None:
     assert queue.deqoptions.correlation == "alerts"
 
 
-def test_psycopg_sync_shutdown_submits_stop_before_setting_stop_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_psycopg_sync_shutdown_submits_stop_before_setting_stop_flag() -> None:
     hub = PsycopgSyncListenerHub(_PsycopgSyncConfig(_PsycopgSyncConnection()))  # type: ignore[arg-type]
     thread = _Thread()
     stop_states: list[bool] = []
+    submitted_ops: list[str] = []
 
-    def _submit(self: PsycopgSyncListenerHub, op: str, _channel: str, *, timeout: float | None = None) -> None:
-        if op == "stop":
-            stop_states.append(self._stopping.is_set())
+    class _RecordingCommandQueue(stdlib_queue.Queue[Any]):
+        def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+            op, _channel, done, _error_box = item
+            submitted_ops.append(op)
+            if op == "stop":
+                stop_states.append(hub._stopping.is_set())
+            done.set()
 
-    monkeypatch.setattr(PsycopgSyncListenerHub, "_submit", _submit)
-    hub._worker_thread = thread  # type: ignore[assignment]
+    hub._command_queue = _RecordingCommandQueue()
+    hub._worker_thread = thread
     hub._queues["alerts"] = WeakKeyDictionary()
 
     hub.shutdown()
 
+    assert submitted_ops == ["unlisten", "stop"]
     assert stop_states == [False]
     assert thread.join_timeout == 3.0
 

@@ -96,7 +96,6 @@ def test_sync_without_indexes_drops_secondary_indexes_and_restores_on_error(tmp_
         assert "idx_orders_customer" in final_indexes
 
 
-@pytest.mark.anyio
 async def test_async_without_indexes_and_load_from_arrow_drop_indexes(tmp_path: Path) -> None:
     """Async without_indexes and load_from_arrow(drop_indexes=True) drop and recreate secondary indexes."""
     config = AiosqliteConfig(connection_config={"database": str(tmp_path / "indexes_async.db")})
@@ -167,7 +166,6 @@ def test_index_ddl_edge_cases_and_constraint_matching() -> None:
     assert unique_concurrent == 'CREATE UNIQUE INDEX CONCURRENTLY "idx_u" ON "users" ("email", "tenant_id")'
 
 
-@pytest.mark.anyio
 async def test_without_indexes_ddl_override_transaction_and_rebuild_error() -> None:
     """Sync and async contexts honor get_ddl overrides, strip CONCURRENTLY inside transactions, and surface rebuild errors."""
     executed_sync: list[str] = []
@@ -286,7 +284,6 @@ def test_teradata_without_indexes_keeps_primary_index_and_addresses_unnamed_inde
     ]
 
 
-@pytest.mark.anyio
 async def test_without_indexes_restores_dropped_indexes_when_a_later_drop_fails() -> None:
     """A failed drop recreates indexes already dropped by the same context before the error propagates."""
     indexes = ({"index_name": "idx_a", "columns": ["a"]}, {"index_name": "idx_b", "columns": ["b"]})
@@ -487,7 +484,6 @@ def test_sync_without_indexes_preserves_multi_segment_schema_in_ddl(
     assert executed == [expected_drop, expected_create]
 
 
-@pytest.mark.anyio
 async def test_async_without_indexes_uses_transaction_open_and_restores_on_cancellation() -> None:
     """AsyncWithoutIndexesContext checks _connection_in_transaction_async and restores already-dropped indexes on CancelledError."""
     executed: list[str] = []
@@ -528,7 +524,6 @@ async def test_async_without_indexes_uses_transaction_open_and_restores_on_cance
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("table", "meta_schema", "expected_lookup", "expected_drop", "expected_create"),
     [
@@ -627,7 +622,6 @@ def test_index_ddl_quotes_dotted_catalog_schema_name_as_single_identifier(
     assert build_create_index_sql(dialect, meta, "orders") == expected_create
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_without_indexes_preserves_rebuild_diagnostics_when_body_raises(
     is_async: bool, caplog: pytest.LogCaptureFixture

@@ -63,7 +63,6 @@ def test_pydrda_sync_connection_ping(pydrda_session: PydrdaSyncDriver) -> None:
     assert pydrda_session.select_value("SELECT 1 FROM SYSIBM.SYSDUMMY1") == 1
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_connection_ping(pydrda_async_session: PydrdaAsyncDriver) -> None:
     """A native asynchronous pyDRDA session answers a query against ``SYSIBM.SYSDUMMY1``."""
     assert await pydrda_async_session.select_value("SELECT 1 FROM SYSIBM.SYSDUMMY1") == 1
@@ -80,7 +79,6 @@ def test_pydrda_sync_special_registers(
     assert str(row["current_schema"]).strip() == str(pydrda_connection_config["user"]).upper()
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_special_registers(
     pydrda_async_session: PydrdaAsyncDriver, pydrda_connection_config: PydrdaConnectionParams
 ) -> None:
@@ -112,7 +110,6 @@ def test_pydrda_sync_autocommit_and_explicit_rollback(
         assert reader.select_value("SELECT COUNT(*) FROM TEST_PYDRDA_ITEMS WHERE id = ?", (2,)) == 0
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_autocommit_and_explicit_rollback(
     clean_items_table: None, pydrda_async_config: PydrdaAsyncConfig, pydrda_async_session: PydrdaAsyncDriver
 ) -> None:
@@ -156,7 +153,6 @@ def test_pydrda_sync_savepoint_rollback_retains_open_cursor(
     assert pydrda_session.select_value("SELECT COUNT(*) FROM TEST_PYDRDA_ITEMS WHERE id = ?", (32,)) == 0
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_savepoint_rollback_retains_open_cursor(
     clean_items_table: None, pydrda_async_session: PydrdaAsyncDriver
 ) -> None:
@@ -201,7 +197,6 @@ def test_pydrda_sync_large_lob_round_trip(
     assert row["payload_clob"] == clob_payload
 
 
-@pytest.mark.anyio
 @pytest.mark.xfail(reason=_PYDRDA_PARAM_LOB_XFAIL_REASON, strict=False)
 @pytest.mark.parametrize(
     ("row_id", "blob_payload", "clob_payload"),
@@ -235,7 +230,6 @@ def test_pydrda_sync_final_table_insert(pydrda_session: PydrdaSyncDriver, clean_
     assert pydrda_session.select_value("SELECT name FROM TEST_PYDRDA_ITEMS WHERE id = ?", (50,)) == "final_sync"
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_final_table_insert(
     clean_items_table: None, pydrda_async_session: PydrdaAsyncDriver
 ) -> None:
@@ -263,7 +257,6 @@ def test_pydrda_sync_select_to_arrow(pydrda_session: PydrdaSyncDriver, clean_ite
     assert table.to_pydict() == {"id": [60], "name": ["ArrowSync"]}
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_select_to_arrow(clean_items_table: None, pydrda_async_session: PydrdaAsyncDriver) -> None:
     """Native async ``select_to_arrow`` exports Db2 rows into a ``pyarrow.Table`` with lowercase column names."""
     pa = pytest.importorskip("pyarrow")
@@ -316,7 +309,6 @@ def test_pydrda_sync_exception_mapping(
     assert extract_sqlstate(exc_info.value) == expected_sqlstate
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("statement", "parameters", "error_type", "expected_sqlstate"),
     [
@@ -356,7 +348,6 @@ async def test_pydrda_async_exception_mapping(
     assert extract_sqlstate(exc_info.value) == expected_sqlstate
 
 
-@pytest.mark.anyio
 async def test_pydrda_async_pool_bounds_contention_and_recovery(
     pydrda_connection_config: PydrdaConnectionParams,
 ) -> None:

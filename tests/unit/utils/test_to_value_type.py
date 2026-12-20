@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Any, TypedDict
+from typing import Annotated, Any, Generic, TypedDict, TypeVar
 from unittest.mock import patch
 from uuid import UUID
 
@@ -833,23 +833,23 @@ def test_pydantic_defer_build_mock_val_ser_not_cached() -> None:
     assert _DeferredUser.__pydantic_complete__ is False
     assert type(_DeferredUser.__pydantic_validator__).__name__ == "MockValSer"
     assert PYDANTIC_CODEC.get_plan(_DeferredUser) is None
-    assert (_DeferredUser, False) not in PYDANTIC_CODEC._plan_cache
+    assert _DeferredUser not in PYDANTIC_CODEC._plan_cache_standard
 
     single = to_schema({"id": 1, "name": "Alice"}, schema_type=_DeferredUser)
     assert single == _DeferredUser.model_construct(id=1, name="Alice")
-    assert (_DeferredUser, False) not in PYDANTIC_CODEC._plan_cache
+    assert _DeferredUser not in PYDANTIC_CODEC._plan_cache_standard
 
     batch = to_schema([{"id": 2, "name": "Bob"}], schema_type=_DeferredUser)
     assert len(batch) == 1
     assert batch[0].name == "Bob"
-    assert (_DeferredUser, False) not in PYDANTIC_CODEC._plan_cache
+    assert _DeferredUser not in PYDANTIC_CODEC._plan_cache_standard
 
     _DeferredUser.model_rebuild()
     assert _DeferredUser.__pydantic_complete__ is True
     plan = PYDANTIC_CODEC.get_plan(_DeferredUser)
     assert plan is not None
     assert type(plan.validator).__name__ == "SchemaValidator"
-    assert (_DeferredUser, False) in PYDANTIC_CODEC._plan_cache
+    assert _DeferredUser in PYDANTIC_CODEC._plan_cache_standard
 
 
 @pytest.mark.parametrize(
@@ -923,6 +923,172 @@ def test_pydantic_validate_json_falls_back_on_error() -> None:
     """validate_json_value falls back to parsed JSON conversion for JSON array payloads."""
     result = PYDANTIC_CODEC.validate_json_value('[{"name": "Alice", "email": "alice@example.com"}]', UserPydantic)
     assert result == [UserPydantic(name="Alice", email="alice@example.com")]
+
+
+class _CamelMsgspec(msgspec.Struct, rename="camel"):
+    item_name: str
+    item_count: int = 1
+
+
+_BoxT = TypeVar("_BoxT")
+
+
+class _BoxMsgspec(msgspec.Struct, Generic[_BoxT]):
+    value: _BoxT
+
+
+class _TagCreated(msgspec.Struct, tag="created"):
+    id: int
+
+
+class _TagDeleted(msgspec.Struct, tag="deleted"):
+    id: int
+    reason: str
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param('{"name": "Bob", "email": "bob@example.com"}', id="json_str"),
+        pytest.param(b'{"name": "Bob", "email": "bob@example.com"}', id="json_bytes"),
+        pytest.param(bytearray(b'{"name": "Bob", "email": "bob@example.com"}'), id="json_bytearray"),
+        pytest.param(memoryview(b'{"name": "Bob", "email": "bob@example.com"}'), id="json_memoryview"),
+    ],
+)
+def test_msgspec_decode_json_single_pass_direct_path(
+    payload: str | bytes | bytearray | memoryview, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """to_value_type decodes JSON strings and buffers into msgspec.Struct in a single Decoder pass."""
+
+    def fail_ensure_json(_value: Any) -> Any:
+        msg = "_ensure_json_parsed should not run when single-pass msgspec.json.Decoder succeeds"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(schema_hydration, "_ensure_json_parsed", fail_ensure_json)
+    result = to_value_type(payload, UserMsgspec)
+    assert result == UserMsgspec(name="Bob", email="bob@example.com")
+
+
+def test_msgspec_decode_json_rename_camel_single_pass_and_python_alias_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Encoded camelCase and Python snake_case JSON both normalize through msgspec.json.decode and convert."""
+
+    def fail_ensure_json(_value: Any) -> Any:
+        msg = "_ensure_json_parsed should not run when decoding msgspec JSON payloads"
+        raise AssertionError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(schema_hydration, "_ensure_json_parsed", fail_ensure_json)
+        assert to_value_type(b'{"itemName": "Widget", "itemCount": 4}', _CamelMsgspec) == _CamelMsgspec(
+            item_name="Widget", item_count=4
+        )
+        assert to_value_type(memoryview(b'{"itemName": "Bolt"}'), _CamelMsgspec) == _CamelMsgspec(
+            item_name="Bolt", item_count=1
+        )
+
+    assert to_value_type('{"item_name": "Widget", "item_count": 4}', _CamelMsgspec) == _CamelMsgspec(
+        item_name="Widget", item_count=4
+    )
+    assert to_value_type(b'{"item_name": "Widget", "item_count": 4}', _CamelMsgspec) == _CamelMsgspec(
+        item_name="Widget", item_count=4
+    )
+    assert to_value_type(memoryview(b'{"item_name": "Pin"}'), _CamelMsgspec) == _CamelMsgspec(
+        item_name="Pin", item_count=1
+    )
+
+
+def test_msgspec_decode_json_rename_defaulted_mixed_and_nested_fields_no_silent_drop() -> None:
+    """rename='camel' Structs never drop Python-named, mixed, or defaulted nested keys on JSON decode."""
+    import json
+
+    class _DefaultedCamel(msgspec.Struct, rename="camel"):
+        id: int
+        user_name: str = "default"
+
+    class _NestedPrefs(msgspec.Struct, rename="camel"):
+        theme: str = "light"
+        is_admin: bool = False
+
+    class _OuterWithNestedPrefs(msgspec.Struct, rename="camel"):
+        id: int
+        user_prefs: _NestedPrefs | None = None
+
+    class _CamelGenericBox(msgspec.Struct, Generic[_BoxT], rename="camel"):
+        item_value: _BoxT
+        item_label: str = "default"
+
+    for payload in (
+        '{"id": 1, "user_name": "alice"}',
+        b'{"id": 1, "user_name": "alice"}',
+        bytearray(b'{"id": 1, "user_name": "alice"}'),
+        memoryview(b'{"id": 1, "user_name": "alice"}'),
+    ):
+        assert to_value_type(payload, _DefaultedCamel) == _DefaultedCamel(id=1, user_name="alice")
+
+    assert to_value_type('{"itemName": "Widget", "item_count": 4}', _CamelMsgspec) == _CamelMsgspec(
+        item_name="Widget", item_count=4
+    )
+    assert to_value_type(b'{"item_name": "Widget", "itemCount": 4}', _CamelMsgspec) == _CamelMsgspec(
+        item_name="Widget", item_count=4
+    )
+    assert to_value_type(
+        '{"itemName": "Encoded", "item_name": "Python", "item_count": 4}', _CamelMsgspec
+    ) == _CamelMsgspec(item_name="Encoded", item_count=4)
+    annotated_camel: Any = Annotated[_CamelMsgspec, "meta"]
+    assert to_value_type('{"itemName": "Widget", "item_count": 4}', annotated_camel) == _CamelMsgspec(
+        item_name="Widget", item_count=4
+    )
+    assert to_value_type('{"itemValue": 7, "item_label": "custom"}', _CamelGenericBox[int]) == _CamelGenericBox(
+        item_value=7, item_label="custom"
+    )
+
+    nested_encoded_json = '{"id": 1, "user_prefs": {"theme": "dark", "isAdmin": true}}'
+    expected_encoded = _OuterWithNestedPrefs(id=1, user_prefs=_NestedPrefs(theme="dark", is_admin=True))
+    assert to_value_type(nested_encoded_json, _OuterWithNestedPrefs) == expected_encoded
+    assert to_value_type(nested_encoded_json.encode(), _OuterWithNestedPrefs) == expected_encoded
+    assert to_value_type(nested_encoded_json, _OuterWithNestedPrefs) == to_schema(
+        json.loads(nested_encoded_json), schema_type=_OuterWithNestedPrefs
+    )
+
+    nested_python_json = '{"id": 2, "user_prefs": {"theme": "dark", "is_admin": true}}'
+    assert to_value_type(nested_python_json, _OuterWithNestedPrefs) == to_schema(
+        json.loads(nested_python_json), schema_type=_OuterWithNestedPrefs
+    )
+    assert to_value_type(nested_python_json, _OuterWithNestedPrefs) == _OuterWithNestedPrefs(
+        id=2, user_prefs=_NestedPrefs(theme="dark", is_admin=False)
+    )
+
+    with pytest.raises(msgspec.DecodeError):
+        to_value_type("{bad json", _DefaultedCamel)
+    with pytest.raises(msgspec.DecodeError):
+        to_value_type(b"{bad json", _DefaultedCamel)
+
+
+def test_msgspec_decode_json_array_generic_annotated_union_and_invalid_json() -> None:
+    """decode_json_value supports arrays, generics, Annotated, tagged unions, and rejects invalid JSON."""
+    assert MSGSPEC_CODEC.decode_json_value('[{"name": "Alice", "email": "alice@example.com"}]', UserMsgspec) == [
+        UserMsgspec(name="Alice", email="alice@example.com")
+    ]
+    assert to_value_type(b'{"value": 99}', _BoxMsgspec[int]) == _BoxMsgspec(value=99)
+    annotated_user: Any = Annotated[UserMsgspec, "meta"]
+    tag_union: Any = _TagCreated | _TagDeleted
+    assert to_value_type(b'{"name": "Ada", "email": "ada@example.com"}', annotated_user) == UserMsgspec(
+        name="Ada", email="ada@example.com"
+    )
+    assert to_value_type(b'{"type": "created", "id": 1}', tag_union) == _TagCreated(id=1)
+    assert to_value_type(b'{"type": "deleted", "id": 2, "reason": "done"}', tag_union) == _TagDeleted(
+        id=2, reason="done"
+    )
+
+    with pytest.raises(msgspec.DecodeError):
+        to_value_type("not valid json", UserMsgspec)
+    with pytest.raises(msgspec.DecodeError):
+        to_value_type(b"{bad json", UserMsgspec)
+    with pytest.raises(msgspec.DecodeError):
+        to_value_type(memoryview(b"{bad json"), UserMsgspec)
+    with pytest.raises(msgspec.ValidationError):
+        to_value_type('{"name": 123, "email": "a@example.com"}', UserMsgspec)
 
 
 def test_pydantic_tuple_plan_passes_plain_model_and_copies_fields_set() -> None:

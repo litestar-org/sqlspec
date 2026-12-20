@@ -3,13 +3,11 @@
 import datetime as dt
 import os
 import sys
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import fields as dataclasses_fields
 from decimal import Decimal
 from enum import Enum
-from itertools import islice
 from threading import RLock
 from types import GenericAlias, UnionType
 from typing import (
@@ -19,7 +17,6 @@ from typing import (
     ClassVar,
     Final,
     Literal,
-    TypeVar,
     Union,
     cast,
     final,
@@ -31,10 +28,11 @@ from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec._typing import msgspec_asdict
+from sqlspec._typing import msgspec_asdict, msgspec_to_builtins
 from sqlspec.typing import MSGSPEC_INSTALLED, UNSET, ArrowReturnFormat, Empty, UnsetType, msgspec_fields
 from sqlspec.utils import module_loader
 from sqlspec.utils.module_loader import import_optional_attr
+from sqlspec.utils.schema._coercers import partial_evict_dict
 from sqlspec.utils.serializers._json import JSONTypeEncoder
 from sqlspec.utils.type_guards import (
     _reset_msgspec_rename_caches,
@@ -63,9 +61,6 @@ __all__ = (
     "serialize_collection",
 )
 
-_KT = TypeVar("_KT")
-_VT = TypeVar("_VT")
-
 DEBUG_ENV_FLAG: Final[str] = "SQLSPEC_DEBUG_PIPELINE_CACHE"
 _PRIMITIVE_TYPES: Final[tuple[type[Any], ...]] = (str, bytes, int, float, bool)
 _PRIMITIVE_TYPES_SET: Final[frozenset[type[Any]]] = frozenset(_PRIMITIVE_TYPES)
@@ -82,6 +77,16 @@ _SCALAR_PASSTHROUGH_TYPES: Final[frozenset[type[Any]]] = frozenset((
     Decimal,
     UUID,
 ))
+_TO_BUILTINS_PASSTHROUGH_TYPES: Final[tuple[type[Any], ...]] = (
+    bytes,
+    bytearray,
+    dt.datetime,
+    dt.date,
+    dt.time,
+    dt.timedelta,
+    Decimal,
+    UUID,
+)
 _DATACLASS_PASSTHROUGH_TYPES: Final[frozenset[type[Any]]] = _SCALAR_PASSTHROUGH_TYPES | frozenset((
     dict,
     list,
@@ -92,6 +97,37 @@ _DATACLASS_PASSTHROUGH_TYPES: Final[frozenset[type[Any]]] = _SCALAR_PASSTHROUGH_
 _SCHEMA_SERIALIZER_CACHE_MAX_SIZE: Final[int] = 1000
 _DUMPER_CACHE_MAX_SIZE: Final[int] = 1024
 _NONE_TYPE: Final[type[None]] = type(None)
+_TO_BUILTINS_SAFE_SCALARS: Final[frozenset[type[Any]]] = frozenset((
+    int,
+    str,
+    float,
+    bool,
+    _NONE_TYPE,
+    UnsetType,
+    bytes,
+    bytearray,
+    dt.datetime,
+    dt.date,
+    dt.time,
+    dt.timedelta,
+    Decimal,
+    UUID,
+))
+_TO_BUILTINS_SAFE_DICT_KEY_SCALARS: Final[frozenset[type[Any]]] = frozenset((
+    int,
+    str,
+    float,
+    bool,
+    _NONE_TYPE,
+    bytes,
+    dt.datetime,
+    dt.date,
+    dt.time,
+    dt.timedelta,
+    Decimal,
+    UUID,
+))
+_TO_BUILTINS_SAFE_LITERAL_TYPES: Final[frozenset[type[Any]]] = frozenset((int, str, bool, bytes, _NONE_TYPE))
 _CACHE_MISS: Final = object()
 _MAPPING_TYPE_ARGS: Final[int] = 2
 _MAX_FLAT_TYPE_DEPTH: Final[int] = 8
@@ -104,25 +140,68 @@ _FIVE_FIELDS: Final[int] = 5
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class MsgspecDumper:
-    """Compiled ``msgspec.Struct`` dumper with unified field-pair and flatness caching.
+    """Compiled ``msgspec.Struct`` dumper with unified field-pair, flatness, and ``to_builtins`` caching.
 
-    Stores ``(field_pairs, is_flat)`` together in a single copy-on-write cache
-    keyed by ``(schema_type, wire_format)`` with partial half-eviction so
-    flat-struct dispatch to ``msgspec.structs.asdict`` never drifts out of sync.
+    Stores ``(field_pairs, is_flat, supports_to_builtins)`` together in a single
+    copy-on-write cache keyed by ``(schema_type, wire_format)`` with partial
+    half-eviction. Unrolls 1 to 5 flat field dumps directly for both
+    ``exclude_unset=True`` and ``exclude_unset=False`` modes, and delegates
+    wide flat structs, nested pure-scalar structs, and exact homogeneous lists
+    to C-level ``msgspec.to_builtins(..., builtin_types=...)`` only when all
+    semantic safety invariants hold.
     """
 
-    _plan_cache: ClassVar["dict[tuple[type[Any], bool], tuple[tuple[tuple[str, str], ...], bool]]"] = {}
+    _plan_cache: ClassVar["dict[tuple[type[Any], bool], tuple[tuple[tuple[str, str], ...], bool, bool]]"] = {}
     _cache_max_size: ClassVar[int] = _DUMPER_CACHE_MAX_SIZE
 
-    __slots__ = ("_exclude_unset", "_field_pairs", "_is_flat", "_wire_format")
+    __slots__ = (
+        "_arity",
+        "_exclude_unset",
+        "_f0",
+        "_f1",
+        "_f2",
+        "_f3",
+        "_f4",
+        "_field_pairs",
+        "_is_flat",
+        "_k0",
+        "_k1",
+        "_k2",
+        "_k3",
+        "_k4",
+        "_schema_type",
+        "_use_to_builtins",
+        "_wire_format",
+    )
 
     def __init__(
-        self, field_pairs: "tuple[tuple[str, str], ...]", *, exclude_unset: bool, wire_format: bool, is_flat: bool
+        self,
+        field_pairs: "tuple[tuple[str, str], ...]",
+        *,
+        exclude_unset: bool,
+        wire_format: bool,
+        is_flat: bool,
+        schema_type: "type[Any] | None" = None,
+        use_to_builtins: bool = False,
     ) -> None:
         self._field_pairs = field_pairs
         self._exclude_unset = exclude_unset
         self._wire_format = wire_format
         self._is_flat = is_flat
+        self._schema_type = schema_type
+        self._use_to_builtins = use_to_builtins and exclude_unset and msgspec_to_builtins is not None
+        arity = len(field_pairs)
+        self._arity = arity
+        self._k0 = field_pairs[0][0] if arity >= 1 else ""
+        self._f0 = field_pairs[0][1] if arity >= 1 else ""
+        self._k1 = field_pairs[1][0] if arity >= _TWO_FIELDS else ""
+        self._f1 = field_pairs[1][1] if arity >= _TWO_FIELDS else ""
+        self._k2 = field_pairs[2][0] if arity >= _THREE_FIELDS else ""
+        self._f2 = field_pairs[2][1] if arity >= _THREE_FIELDS else ""
+        self._k3 = field_pairs[3][0] if arity >= _FOUR_FIELDS else ""
+        self._f3 = field_pairs[3][1] if arity >= _FOUR_FIELDS else ""
+        self._k4 = field_pairs[4][0] if arity >= _FIVE_FIELDS else ""
+        self._f4 = field_pairs[4][1] if arity >= _FIVE_FIELDS else ""
 
     @classmethod
     def reset_cache(cls) -> None:
@@ -131,8 +210,10 @@ class MsgspecDumper:
             cls._plan_cache = {}
 
     @classmethod
-    def resolve_plan(cls, schema_type: type[Any], *, wire_format: bool) -> "tuple[tuple[tuple[str, str], ...], bool]":
-        """Return or compute ``(field_pairs, is_flat)`` for a msgspec Struct type."""
+    def resolve_plan(
+        cls, schema_type: type[Any], *, wire_format: bool
+    ) -> "tuple[tuple[tuple[str, str], ...], bool, bool]":
+        """Return or compute ``(field_pairs, is_flat, supports_to_builtins)`` for a msgspec Struct type."""
         cache_key = (schema_type, wire_format)
         cached = cls._plan_cache.get(cache_key)
         if cached is not None:
@@ -147,8 +228,15 @@ class MsgspecDumper:
             pairs = tuple((field.encode_name, field.name) for field in raw_fields)
         else:
             pairs = tuple((field.name, field.name) for field in raw_fields)
-        is_flat = not any(_field_type_may_hold_nested_struct(field.type) for field in raw_fields)
-        plan = (pairs, is_flat)
+        is_flat = True
+        for field in raw_fields:
+            if _field_type_has_nested_struct(field.type):
+                is_flat = False
+                break
+        supports_to_builtins = msgspec_to_builtins is not None and _struct_supports_to_builtins(
+            schema_type, wire_format=wire_format, raw_fields=raw_fields
+        )
+        plan = (pairs, is_flat, supports_to_builtins)
 
         with _SERIALIZER_LOCK:
             if generation != _SERIALIZER_RESET_GENERATION:
@@ -157,7 +245,9 @@ class MsgspecDumper:
             existing = current.get(cache_key)
             if existing is not None:
                 return existing
-            new_cache = _partial_evict_dict(current, cls._cache_max_size)
+            new_cache: dict[tuple[type[Any], bool], tuple[tuple[tuple[str, str], ...], bool, bool]] = (
+                partial_evict_dict(current, cls._cache_max_size)
+            )
             new_cache[cache_key] = plan
             cls._plan_cache = new_cache
         return plan
@@ -167,54 +257,358 @@ class MsgspecDumper:
         cls, schema_type: type[Any], *, exclude_unset: bool, wire_format: bool
     ) -> "Callable[[Any], dict[str, Any]]":
         """Build a msgspec dumper or return ``msgspec.structs.asdict`` for flat defaults."""
-        field_pairs, is_flat = cls.resolve_plan(schema_type, wire_format=wire_format)
+        field_pairs, is_flat, supports_to_builtins = cls.resolve_plan(schema_type, wire_format=wire_format)
         if is_flat and not exclude_unset and not wire_format and msgspec_asdict is not None:
             return msgspec_asdict
-        return cls(field_pairs, exclude_unset=exclude_unset, wire_format=wire_format, is_flat=is_flat)
+        return cls(
+            field_pairs,
+            exclude_unset=exclude_unset,
+            wire_format=wire_format,
+            is_flat=is_flat,
+            schema_type=schema_type,
+            use_to_builtins=supports_to_builtins and exclude_unset,
+        )
 
     def __call__(self, value: Any) -> "dict[str, Any]":
         """Dump one msgspec Struct instance into a dictionary."""
         if self._is_flat:
             if not self._exclude_unset:
-                return {output_name: getattr(value, field_name) for output_name, field_name in self._field_pairs}
-            return {
-                output_name: field_value
-                for output_name, field_name in self._field_pairs
-                if (field_value := getattr(value, field_name)) is not UNSET
-            }
+                return self._dump_flat_include_unset_one(value)
+            if self._arity <= _FIVE_FIELDS:
+                return self._dump_flat_exclude_unset_one(value)
+            if self._use_to_builtins and type(value) is self._schema_type and msgspec_to_builtins is not None:
+                try:
+                    return cast(
+                        "dict[str, Any]", msgspec_to_builtins(value, builtin_types=_TO_BUILTINS_PASSTHROUGH_TYPES)
+                    )
+                except TypeError:
+                    pass
+            return self._dump_flat_exclude_unset_one(value)
+        if self._use_to_builtins and type(value) is self._schema_type and msgspec_to_builtins is not None:
+            try:
+                return cast("dict[str, Any]", msgspec_to_builtins(value, builtin_types=_TO_BUILTINS_PASSTHROUGH_TYPES))
+            except TypeError:
+                pass
         return self._dump_struct(value, self._field_pairs, self._exclude_unset, self._wire_format)
 
     def dump_many(self, items: "Iterable[Any]") -> "list[dict[str, Any]]":
         """Dump an iterable of msgspec Struct instances into dictionaries."""
+        if self._is_flat:
+            if not self._exclude_unset:
+                return self._dump_flat_include_unset_many(items)
+            if self._arity <= _FIVE_FIELDS:
+                return self._dump_flat_exclude_unset_many(items)
+        if self._use_to_builtins and msgspec_to_builtins is not None and type(items) is list:
+            if not items:
+                return []
+            schema_type = self._schema_type
+            all_exact = True
+            for item in items:
+                if type(item) is not schema_type:
+                    all_exact = False
+                    break
+            if all_exact:
+                try:
+                    return cast(
+                        "list[dict[str, Any]]", msgspec_to_builtins(items, builtin_types=_TO_BUILTINS_PASSTHROUGH_TYPES)
+                    )
+                except TypeError:
+                    pass
+        if self._is_flat:
+            return self._dump_flat_exclude_unset_many(items)
         field_pairs = self._field_pairs
         exclude_unset = self._exclude_unset
+        wire_format = self._wire_format
+        if self._use_to_builtins and msgspec_to_builtins is not None:
+            schema_type = self._schema_type
+            to_builtins = msgspec_to_builtins
+            results: list[dict[str, Any]] = []
+            append = results.append
+            for item in items:
+                if type(item) is schema_type:
+                    try:
+                        append(cast("dict[str, Any]", to_builtins(item, builtin_types=_TO_BUILTINS_PASSTHROUGH_TYPES)))
+                        continue
+                    except TypeError:
+                        pass
+                append(self._dump_struct(item, field_pairs, exclude_unset, wire_format))
+            return results
+        return [self._dump_struct(item, field_pairs, exclude_unset, wire_format) for item in items]
+
+    def _dump_exact_list(self, items: "list[Any]") -> "list[dict[str, Any]]":
         if self._is_flat:
-            if not exclude_unset:
-                return [
-                    {output_name: getattr(item, field_name) for output_name, field_name in field_pairs}
-                    for item in items
-                ]
-            return [
-                {
-                    output_name: field_value
-                    for output_name, field_name in field_pairs
-                    if (field_value := getattr(item, field_name)) is not UNSET
-                }
-                for item in items
-            ]
+            if not self._exclude_unset:
+                return self._dump_flat_include_unset_many(items)
+            if self._arity <= _FIVE_FIELDS:
+                return self._dump_flat_exclude_unset_many(items)
+        if self._use_to_builtins and msgspec_to_builtins is not None:
+            try:
+                return cast(
+                    "list[dict[str, Any]]", msgspec_to_builtins(items, builtin_types=_TO_BUILTINS_PASSTHROUGH_TYPES)
+                )
+            except TypeError:
+                pass
+        if self._is_flat:
+            return self._dump_flat_exclude_unset_many(items)
+        field_pairs = self._field_pairs
+        exclude_unset = self._exclude_unset
         wire_format = self._wire_format
         return [self._dump_struct(item, field_pairs, exclude_unset, wire_format) for item in items]
 
+    def _dump_flat_include_unset_one(self, value: Any) -> "dict[str, Any]":
+        arity = self._arity
+        if arity == 1:
+            return {self._k0: getattr(value, self._f0)}
+        if arity == _TWO_FIELDS:
+            return {self._k0: getattr(value, self._f0), self._k1: getattr(value, self._f1)}
+        if arity == _THREE_FIELDS:
+            return {
+                self._k0: getattr(value, self._f0),
+                self._k1: getattr(value, self._f1),
+                self._k2: getattr(value, self._f2),
+            }
+        if arity == _FOUR_FIELDS:
+            return {
+                self._k0: getattr(value, self._f0),
+                self._k1: getattr(value, self._f1),
+                self._k2: getattr(value, self._f2),
+                self._k3: getattr(value, self._f3),
+            }
+        if arity == _FIVE_FIELDS:
+            return {
+                self._k0: getattr(value, self._f0),
+                self._k1: getattr(value, self._f1),
+                self._k2: getattr(value, self._f2),
+                self._k3: getattr(value, self._f3),
+                self._k4: getattr(value, self._f4),
+            }
+        if arity == 0:
+            return {}
+        return {output_name: getattr(value, field_name) for output_name, field_name in self._field_pairs}
+
+    def _dump_flat_include_unset_many(self, items: "Iterable[Any]") -> "list[dict[str, Any]]":
+        arity = self._arity
+        if arity == 1:
+            k0, f0 = self._k0, self._f0
+            return [{k0: getattr(item, f0)} for item in items]
+        if arity == _TWO_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            return [{k0: getattr(item, f0), k1: getattr(item, f1)} for item in items]
+        if arity == _THREE_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            k2, f2 = self._k2, self._f2
+            return [{k0: getattr(item, f0), k1: getattr(item, f1), k2: getattr(item, f2)} for item in items]
+        if arity == _FOUR_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            k2, f2 = self._k2, self._f2
+            k3, f3 = self._k3, self._f3
+            return [
+                {k0: getattr(item, f0), k1: getattr(item, f1), k2: getattr(item, f2), k3: getattr(item, f3)}
+                for item in items
+            ]
+        if arity == _FIVE_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            k2, f2 = self._k2, self._f2
+            k3, f3 = self._k3, self._f3
+            k4, f4 = self._k4, self._f4
+            return [
+                {
+                    k0: getattr(item, f0),
+                    k1: getattr(item, f1),
+                    k2: getattr(item, f2),
+                    k3: getattr(item, f3),
+                    k4: getattr(item, f4),
+                }
+                for item in items
+            ]
+        if arity == 0:
+            return [{} for _ in items]
+        field_pairs = self._field_pairs
+        return [{output_name: getattr(item, field_name) for output_name, field_name in field_pairs} for item in items]
+
+    def _dump_flat_exclude_unset_one(self, value: Any) -> "dict[str, Any]":
+        arity = self._arity
+        if arity == 0:
+            return {}
+        if arity == 1:
+            v0 = getattr(value, self._f0)
+            return {} if v0 is UNSET else {self._k0: v0}
+        result: dict[str, Any] = {}
+        if arity == _TWO_FIELDS:
+            v0 = getattr(value, self._f0)
+            if v0 is not UNSET:
+                result[self._k0] = v0
+            v1 = getattr(value, self._f1)
+            if v1 is not UNSET:
+                result[self._k1] = v1
+            return result
+        if arity == _THREE_FIELDS:
+            v0 = getattr(value, self._f0)
+            if v0 is not UNSET:
+                result[self._k0] = v0
+            v1 = getattr(value, self._f1)
+            if v1 is not UNSET:
+                result[self._k1] = v1
+            v2 = getattr(value, self._f2)
+            if v2 is not UNSET:
+                result[self._k2] = v2
+            return result
+        if arity == _FOUR_FIELDS:
+            v0 = getattr(value, self._f0)
+            if v0 is not UNSET:
+                result[self._k0] = v0
+            v1 = getattr(value, self._f1)
+            if v1 is not UNSET:
+                result[self._k1] = v1
+            v2 = getattr(value, self._f2)
+            if v2 is not UNSET:
+                result[self._k2] = v2
+            v3 = getattr(value, self._f3)
+            if v3 is not UNSET:
+                result[self._k3] = v3
+            return result
+        if arity == _FIVE_FIELDS:
+            v0 = getattr(value, self._f0)
+            if v0 is not UNSET:
+                result[self._k0] = v0
+            v1 = getattr(value, self._f1)
+            if v1 is not UNSET:
+                result[self._k1] = v1
+            v2 = getattr(value, self._f2)
+            if v2 is not UNSET:
+                result[self._k2] = v2
+            v3 = getattr(value, self._f3)
+            if v3 is not UNSET:
+                result[self._k3] = v3
+            v4 = getattr(value, self._f4)
+            if v4 is not UNSET:
+                result[self._k4] = v4
+            return result
+        for output_name, field_name in self._field_pairs:
+            field_value = getattr(value, field_name)
+            if field_value is not UNSET:
+                result[output_name] = field_value
+        return result
+
+    def _dump_flat_exclude_unset_many(self, items: "Iterable[Any]") -> "list[dict[str, Any]]":
+        arity = self._arity
+        if arity == 0:
+            return [{} for _ in items]
+        unset = UNSET
+        if arity == 1:
+            k0, f0 = self._k0, self._f0
+            return [{} if (v0 := getattr(item, f0)) is unset else {k0: v0} for item in items]
+        results: list[dict[str, Any]] = []
+        append = results.append
+        if arity == _TWO_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            for item in items:
+                row: dict[str, Any] = {}
+                v0 = getattr(item, f0)
+                if v0 is not unset:
+                    row[k0] = v0
+                v1 = getattr(item, f1)
+                if v1 is not unset:
+                    row[k1] = v1
+                append(row)
+            return results
+        if arity == _THREE_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            k2, f2 = self._k2, self._f2
+            for item in items:
+                row = {}
+                v0 = getattr(item, f0)
+                if v0 is not unset:
+                    row[k0] = v0
+                v1 = getattr(item, f1)
+                if v1 is not unset:
+                    row[k1] = v1
+                v2 = getattr(item, f2)
+                if v2 is not unset:
+                    row[k2] = v2
+                append(row)
+            return results
+        if arity == _FOUR_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            k2, f2 = self._k2, self._f2
+            k3, f3 = self._k3, self._f3
+            for item in items:
+                row = {}
+                v0 = getattr(item, f0)
+                if v0 is not unset:
+                    row[k0] = v0
+                v1 = getattr(item, f1)
+                if v1 is not unset:
+                    row[k1] = v1
+                v2 = getattr(item, f2)
+                if v2 is not unset:
+                    row[k2] = v2
+                v3 = getattr(item, f3)
+                if v3 is not unset:
+                    row[k3] = v3
+                append(row)
+            return results
+        if arity == _FIVE_FIELDS:
+            k0, f0 = self._k0, self._f0
+            k1, f1 = self._k1, self._f1
+            k2, f2 = self._k2, self._f2
+            k3, f3 = self._k3, self._f3
+            k4, f4 = self._k4, self._f4
+            for item in items:
+                row = {}
+                v0 = getattr(item, f0)
+                if v0 is not unset:
+                    row[k0] = v0
+                v1 = getattr(item, f1)
+                if v1 is not unset:
+                    row[k1] = v1
+                v2 = getattr(item, f2)
+                if v2 is not unset:
+                    row[k2] = v2
+                v3 = getattr(item, f3)
+                if v3 is not unset:
+                    row[k3] = v3
+                v4 = getattr(item, f4)
+                if v4 is not unset:
+                    row[k4] = v4
+                append(row)
+            return results
+        field_pairs = self._field_pairs
+        return [
+            {
+                output_name: field_value
+                for output_name, field_name in field_pairs
+                if (field_value := getattr(item, field_name)) is not unset
+            }
+            for item in items
+        ]
+
     @classmethod
     def _dump_nested(cls, value: Any, *, exclude_unset: bool, wire_format: bool) -> Any:
-        if value is None or type(value) in _SCALAR_PASSTHROUGH_TYPES:
+        if value is None or isinstance(value, type):
             return value
-        if is_msgspec_struct(value):
-            field_pairs, is_flat = cls.resolve_plan(type(value), wire_format=wire_format)
+        value_type = type(value)
+        if value_type in _SCALAR_PASSTHROUGH_TYPES:
+            return value
+        if hasattr(value_type, "__struct_fields__") and is_msgspec_struct(value):
+            field_pairs, is_flat, supports_to_builtins = cls.resolve_plan(value_type, wire_format=wire_format)
             if is_flat and not exclude_unset and not wire_format and msgspec_asdict is not None:
                 return msgspec_asdict(value)
+            if exclude_unset and supports_to_builtins and msgspec_to_builtins is not None:
+                try:
+                    return cast(
+                        "dict[str, Any]", msgspec_to_builtins(value, builtin_types=_TO_BUILTINS_PASSTHROUGH_TYPES)
+                    )
+                except TypeError:
+                    pass
             return cls._dump_struct(value, field_pairs, exclude_unset, wire_format)
-        value_type = type(value)
         if value_type is list or isinstance(value, list):
             return [cls._dump_nested(item, exclude_unset=exclude_unset, wire_format=wire_format) for item in value]
         if value_type is tuple or isinstance(value, tuple):
@@ -309,7 +703,7 @@ class PydanticDumper:
             existing = current.get(schema_type, _CACHE_MISS)
             if existing is not _CACHE_MISS:
                 return cast("tuple[Any, Any] | None", existing)
-            new_cache = _partial_evict_dict(current, cls._cache_max_size)
+            new_cache: dict[type[Any], tuple[Any, Any] | None] = partial_evict_dict(current, cls._cache_max_size)
             new_cache[schema_type] = plan
             cls._plan_cache = new_cache
         return plan
@@ -460,7 +854,7 @@ class DataclassDumper:
             existing = current.get(schema_type)
             if existing is not None:
                 return existing
-            new_cache = _partial_evict_dict(current, cls._cache_max_size)
+            new_cache: dict[type[Any], tuple[tuple[str, ...], bool]] = partial_evict_dict(current, cls._cache_max_size)
             new_cache[schema_type] = plan
             cls._plan_cache = new_cache
         return plan
@@ -652,7 +1046,7 @@ class AttrsDumper:
             existing = current.get(schema_type)
             if existing is not None:
                 return existing
-            new_cache = _partial_evict_dict(current, cls._cache_max_size)
+            new_cache: dict[type[Any], tuple[tuple[str, ...], bool]] = partial_evict_dict(current, cls._cache_max_size)
             new_cache[schema_type] = plan
             cls._plan_cache = new_cache
         return plan
@@ -802,7 +1196,7 @@ class SchemaSerializer:
         if is_pydantic_model(sample):
             dumper = PydanticDumper.for_type(type(sample), exclude_unset=exclude_unset)
             return (dumper, dumper.is_cacheable)
-        if is_msgspec_struct(sample):
+        if not isinstance(sample, type) and hasattr(type(sample), "__struct_fields__") and is_msgspec_struct(sample):
             return (MsgspecDumper.for_type(type(sample), exclude_unset=exclude_unset, wire_format=wire_format), True)
         if is_attrs_instance(sample):
             return (AttrsDumper.for_type(type(sample)), True)
@@ -827,6 +1221,8 @@ class SchemaSerializer:
             return dump.dump_many(items)
         if isinstance(dump, MsgspecDumper):
             return dump.dump_many(items)
+        if msgspec_asdict is not None and dump is msgspec_asdict:
+            return list(map(dump, items))
         return [dump(item) for item in items]
 
     def to_arrow(
@@ -853,22 +1249,39 @@ class SchemaSerializer:
 def get_collection_serializer(
     sample: Any, *, exclude_unset: bool = True, wire_format: bool = False
 ) -> "SchemaSerializer":
-    """Return cached serializer pipeline for the provided sample object."""
-    key = _make_serializer_key(sample, exclude_unset, wire_format)
-    with _SERIALIZER_LOCK:
-        pipeline = _SCHEMA_SERIALIZERS.get(key)
-        if pipeline is not None:
-            _SCHEMA_SERIALIZERS.move_to_end(key)
-            _SERIALIZER_METRICS.record_hit(len(_SCHEMA_SERIALIZERS))
-            return pipeline
+    """Return cached serializer pipeline for the provided sample object.
 
-        dump, cacheable = SchemaSerializer.resolve_dumper(sample, exclude_unset, wire_format)
-        pipeline = SchemaSerializer(key, dump)
-        if cacheable:
-            _SCHEMA_SERIALIZERS[key] = pipeline
-            if len(_SCHEMA_SERIALIZERS) > _SCHEMA_SERIALIZER_CACHE_MAX_SIZE:
-                _SCHEMA_SERIALIZERS.popitem(last=False)
-        _SERIALIZER_METRICS.record_miss(len(_SCHEMA_SERIALIZERS))
+    Uses a lock-free copy-on-write snapshot dictionary on cache hits when
+    pipeline metrics are disabled, acquiring ``_SERIALIZER_LOCK`` only on cold
+    misses or when ``SQLSPEC_DEBUG_PIPELINE_CACHE`` metrics recording is active.
+    """
+    global _SCHEMA_SERIALIZERS
+    key = _make_serializer_key(sample, exclude_unset, wire_format)
+    pipeline = _SCHEMA_SERIALIZERS.get(key)
+    if pipeline is not None:
+        if _METRICS_ENABLED:
+            with _SERIALIZER_LOCK:
+                _SERIALIZER_METRICS.record_hit(len(_SCHEMA_SERIALIZERS))
+        return pipeline
+
+    generation = _SERIALIZER_RESET_GENERATION
+    dump, cacheable = SchemaSerializer.resolve_dumper(sample, exclude_unset, wire_format)
+    pipeline = SchemaSerializer(key, dump)
+
+    with _SERIALIZER_LOCK:
+        current = _SCHEMA_SERIALIZERS
+        existing = current.get(key)
+        if existing is not None:
+            _SERIALIZER_METRICS.record_hit(len(current))
+            return existing
+        if cacheable and generation == _SERIALIZER_RESET_GENERATION:
+            new_cache: dict[tuple[type[Any] | None, bool, bool], SchemaSerializer] = partial_evict_dict(
+                current, _SCHEMA_SERIALIZER_CACHE_MAX_SIZE
+            )
+            new_cache[key] = pipeline
+            _SCHEMA_SERIALIZERS = new_cache
+            current = new_cache
+        _SERIALIZER_METRICS.record_miss(len(current))
         return pipeline
 
 
@@ -904,6 +1317,8 @@ def serialize_collection(
             if homogeneous:
                 if isinstance(first_dump, PydanticDumper):
                     return first_dump._dump_exact_list(items)
+                if isinstance(first_dump, MsgspecDumper):
+                    return first_dump._dump_exact_list(items)
                 return pipeline.dump_many(items)
             last_type = first_type
             last_dump = first_dump
@@ -934,10 +1349,10 @@ def serialize_collection(
 
 def reset_serializer_cache() -> None:
     """Clear cached serializer pipelines and dumper metadata caches."""
-    global _SERIALIZER_RESET_GENERATION
+    global _SCHEMA_SERIALIZERS, _SERIALIZER_RESET_GENERATION
     with _SERIALIZER_LOCK:
         _SERIALIZER_RESET_GENERATION += 1
-        _SCHEMA_SERIALIZERS.clear()
+        _SCHEMA_SERIALIZERS = {}
         MsgspecDumper.reset_cache()
         PydanticDumper.reset_cache()
         DataclassDumper.reset_cache()
@@ -1025,7 +1440,7 @@ class _SerializerCacheMetrics:
 
 
 _SERIALIZER_LOCK: RLock = RLock()
-_SCHEMA_SERIALIZERS: "OrderedDict[tuple[type[Any] | None, bool, bool], SchemaSerializer]" = OrderedDict()
+_SCHEMA_SERIALIZERS: "dict[tuple[type[Any] | None, bool, bool], SchemaSerializer]" = {}
 _SERIALIZER_METRICS = _SerializerCacheMetrics()
 _SERIALIZER_RESET_GENERATION: int = 0
 _METRICS_ENABLED: Final[bool] = (os.getenv(DEBUG_ENV_FLAG) or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -1035,15 +1450,6 @@ def _make_serializer_key(sample: Any, exclude_unset: bool, wire_format: bool) ->
     if sample is None or isinstance(sample, dict):
         return (None, exclude_unset, wire_format)
     return (type(sample), exclude_unset, wire_format)
-
-
-def _partial_evict_dict(cache: "dict[_KT, _VT]", max_size: int) -> "dict[_KT, _VT]":
-    if len(cache) < max_size:
-        return dict(cache)
-    keep = max_size // 2
-    if keep <= 0:
-        return {}
-    return dict(islice(cache.items(), len(cache) - keep, None))
 
 
 def _resolve_field_types(schema_type: type[Any], raw_types: "tuple[tuple[str, Any], ...]") -> "tuple[Any, ...] | None":
@@ -1082,7 +1488,7 @@ def _field_type_is_flat_scalar(field_type: Any, *, depth: int = 0) -> bool:
     return False
 
 
-def _field_type_may_hold_nested_struct(field_type: Any, *, depth: int = 0) -> bool:
+def _field_type_has_nested_struct(field_type: Any, *, depth: int = 0) -> bool:
     if depth > _MAX_FLAT_TYPE_DEPTH:
         return True
     while get_origin(field_type) is Annotated:
@@ -1101,17 +1507,151 @@ def _field_type_may_hold_nested_struct(field_type: Any, *, depth: int = 0) -> bo
         return False
     args = get_args(field_type)
     if origin is Union or origin is UnionType:
-        return not args or any(_field_type_may_hold_nested_struct(arg, depth=depth + 1) for arg in args)
+        return not args or any(_field_type_has_nested_struct(arg, depth=depth + 1) for arg in args)
     if origin is not None and isinstance(origin, type) and args:
         if issubclass(origin, Mapping):
             if len(args) < _MAPPING_TYPE_ARGS:
                 return True
-            return _field_type_may_hold_nested_struct(args[0], depth=depth + 1) or _field_type_may_hold_nested_struct(
+            return _field_type_has_nested_struct(args[0], depth=depth + 1) or _field_type_has_nested_struct(
                 args[1], depth=depth + 1
             )
         if issubclass(origin, (Sequence, AbstractSet, tuple)):
-            filtered = tuple(arg for arg in args if arg is not Ellipsis)
-            if not filtered:
-                return True
-            return any(_field_type_may_hold_nested_struct(arg, depth=depth + 1) for arg in filtered)
+            found_non_ellipsis = False
+            for arg in args:
+                if arg is Ellipsis:
+                    continue
+                found_non_ellipsis = True
+                if _field_type_has_nested_struct(arg, depth=depth + 1):
+                    return True
+            return not found_non_ellipsis
     return True
+
+
+def _struct_supports_to_builtins(
+    schema_type: Any,
+    *,
+    wire_format: bool,
+    raw_fields: "Sequence[Any] | None" = None,
+    depth: int = 0,
+    seen: "frozenset[Any]" = frozenset(),
+) -> bool:
+    """Return True when ``msgspec.to_builtins`` is 100% semantically identical to ``MsgspecDumper`` for ``exclude_unset=True``.
+
+    Restricts the fast path to structs where ``omit_defaults`` is False,
+    ``array_like`` is False, ``tag`` and ``tag_field`` are None, field names
+    match ``encode_name`` (or ``wire_format`` is True), nested structs have no
+    polymorphic subclasses, and every field type is strictly within
+    ``_TO_BUILTINS_SAFE_SCALARS``, compliant ``list``/``tuple``/``dict``
+    containers, non-Enum ``Literal`` values, or compliant nested Structs.
+    """
+    if depth > _MAX_FLAT_TYPE_DEPTH:
+        return False
+    if schema_type in seen:
+        return True
+    origin = get_origin(schema_type)
+    struct_cls = origin if isinstance(origin, type) else schema_type
+    if not isinstance(struct_cls, type):
+        return False
+    if depth > 0 and struct_cls.__subclasses__():
+        return False
+    struct_cfg = getattr(struct_cls, "__struct_config__", None)
+    if struct_cfg is None:
+        return False
+    if (
+        getattr(struct_cfg, "omit_defaults", True)
+        or getattr(struct_cfg, "array_like", True)
+        or getattr(struct_cfg, "tag", None) is not None
+        or getattr(struct_cfg, "tag_field", None) is not None
+    ):
+        return False
+    fields_seq = raw_fields
+    if fields_seq is None:
+        try:
+            fields_seq = msgspec_fields(schema_type)
+        except Exception:
+            return False
+    if not wire_format:
+        for field in fields_seq:
+            if field.name != field.encode_name:
+                return False
+    next_seen = seen | {schema_type}
+    for field in fields_seq:
+        if not _field_type_supports_to_builtins(field.type, wire_format=wire_format, depth=depth + 1, seen=next_seen):
+            return False
+    return True
+
+
+def _dict_key_supports_to_builtins(key_type: Any, *, depth: int = 0) -> bool:
+    if depth > _MAX_FLAT_TYPE_DEPTH:
+        return False
+    while get_origin(key_type) is Annotated:
+        args = get_args(key_type)
+        if not args:
+            return False
+        key_type = args[0]
+    if key_type is None or key_type in _TO_BUILTINS_SAFE_DICT_KEY_SCALARS:
+        return True
+    origin = get_origin(key_type)
+    args = get_args(key_type)
+    if origin is Literal:
+        return bool(args) and all(type(arg) in _TO_BUILTINS_SAFE_LITERAL_TYPES for arg in args)
+    if origin is Union or origin is UnionType:
+        return bool(args) and all(_dict_key_supports_to_builtins(arg, depth=depth + 1) for arg in args)
+    return False
+
+
+def _field_type_supports_to_builtins(
+    field_type: Any, *, wire_format: bool, depth: int = 0, seen: "frozenset[Any]" = frozenset()
+) -> bool:
+    if depth > _MAX_FLAT_TYPE_DEPTH:
+        return False
+    while get_origin(field_type) is Annotated:
+        args = get_args(field_type)
+        if not args:
+            return False
+        field_type = args[0]
+    if field_type is Any or field_type is object:
+        return False
+    if field_type is None or field_type in _TO_BUILTINS_SAFE_SCALARS:
+        return True
+    if isinstance(field_type, type):
+        if is_msgspec_struct(field_type):
+            return _struct_supports_to_builtins(field_type, wire_format=wire_format, depth=depth + 1, seen=seen)
+        return False
+    origin = get_origin(field_type)
+    args = get_args(field_type)
+    if origin is Literal:
+        return bool(args) and all(type(arg) in _TO_BUILTINS_SAFE_LITERAL_TYPES for arg in args)
+    if origin is Union or origin is UnionType:
+        if not args:
+            return False
+        for arg in args:
+            if not _field_type_supports_to_builtins(arg, wire_format=wire_format, depth=depth + 1, seen=seen):
+                return False
+        return True
+    if origin is list:
+        return len(args) == 1 and _field_type_supports_to_builtins(
+            args[0], wire_format=wire_format, depth=depth + 1, seen=seen
+        )
+    if origin is tuple:
+        if getattr(field_type, "__args__", None) is None:
+            return False
+        if not args or args == ((),):
+            return True
+        found_non_ellipsis = False
+        for arg in args:
+            if arg is Ellipsis:
+                continue
+            found_non_ellipsis = True
+            if not _field_type_supports_to_builtins(arg, wire_format=wire_format, depth=depth + 1, seen=seen):
+                return False
+        return found_non_ellipsis
+    if origin is dict:
+        return (
+            len(args) == _MAPPING_TYPE_ARGS
+            and _dict_key_supports_to_builtins(args[0], depth=depth + 1)
+            and _field_type_supports_to_builtins(args[1], wire_format=wire_format, depth=depth + 1, seen=seen)
+        )
+    if origin is not None and isinstance(origin, type) and is_msgspec_struct(origin):
+        return _struct_supports_to_builtins(field_type, wire_format=wire_format, depth=depth + 1, seen=seen)
+    return False

@@ -218,3 +218,22 @@ def test_overwrite_failure_keeps_existing_rows(snowflake_connection: Any, thresh
     assert snowflake_connection.committed_rows == [{"id": 0}]
     assert snowflake_connection.rollbacks == 1
     assert not any(call[0].startswith("TRUNCATE") for call in snowflake_connection.calls)
+
+
+def test_select_to_storage_forwards_batch_size_kwarg(tmp_path: Path, snowflake_connection: Any) -> None:
+    """SnowflakeDriver.select_to_storage forwards optional Arrow batch_size kwargs cleanly."""
+    import pyarrow.parquet as pq
+
+    snowflake_connection.default_result = {
+        "description": [("ID", 0, None, None, 18, 0, False), ("NAME", 2, None, None, None, None, True)],
+        "tables": [pa.table({"ID": [1, 2, 3], "NAME": ["one", "two", "three"]})],
+    }
+    driver = SnowflakeDriver(snowflake_connection, driver_features=storage_driver_features())
+    destination = tmp_path / "batched.parquet"
+    job = driver.select_to_storage("SELECT id, name FROM orders", destination, format_hint="parquet", batch_size=2)
+    assert job.telemetry["rows_processed"] == 3
+    assert pq.read_table(destination).to_pylist() == [
+        {"id": 1, "name": "one"},
+        {"id": 2, "name": "two"},
+        {"id": 3, "name": "three"},
+    ]

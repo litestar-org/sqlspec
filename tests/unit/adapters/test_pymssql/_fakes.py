@@ -3,18 +3,6 @@
 from typing import Any
 
 
-class FakePymssqlError(Exception):
-    """Base fake pymssql exception."""
-
-
-class FakePymssqlOperationalError(FakePymssqlError):
-    """Fake operational error."""
-
-
-class FakePymssqlIntegrityError(FakePymssqlError):
-    """Fake integrity error."""
-
-
 class FakeCursor:
     """Minimal DB-API cursor for pymssql unit tests."""
 
@@ -66,12 +54,9 @@ class FakeConnection:
         self.closed = False
         self.commits = 0
         self.rollbacks = 0
-        self.autocommit_values: list[bool] = []
         self.autocommit_state = True
 
-    def cursor(self, *args: Any, **kwargs: Any) -> FakeCursor:
-        self.cursor_args = args
-        self.cursor_kwargs = kwargs
+    def cursor(self, *_args: Any, **_kwargs: Any) -> FakeCursor:
         return self.cursor_obj
 
     def commit(self) -> None:
@@ -86,20 +71,11 @@ class FakeConnection:
         self.closed = True
 
     def autocommit(self, value: bool) -> None:
-        self.autocommit_values.append(value)
         self.autocommit_state = value
 
 
 class FakePymssqlModule:
     """Patch target that behaves like the pymssql module surface used by SQLSpec."""
-
-    Error = FakePymssqlError
-    OperationalError = FakePymssqlOperationalError
-    IntegrityError = FakePymssqlIntegrityError
-    DatabaseError = FakePymssqlError
-    DataError = FakePymssqlError
-    InterfaceError = FakePymssqlError
-    ProgrammingError = FakePymssqlError
 
     def __init__(self, connection: "FakeConnection | None" = None) -> None:
         self.connection = connection or FakeConnection()

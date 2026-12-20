@@ -15,16 +15,21 @@ from sqlspec.exceptions import ImproperConfigurationError, StorageCapabilityErro
 from sqlspec.storage._arrow_payload import (
     StorageFormat,
     decode_arrow_payload,
+    encode_arrow_source_to_bytes,
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
     join_shielded,
 )
 from sqlspec.storage._arrow_stream import iter_streamed_arrow_batches
 from sqlspec.storage._paths import FILE_PROTOCOL, FILE_SCHEME_PREFIX, parse_file_uri_path
-from sqlspec.storage._utils import import_pyarrow
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator
 from sqlspec.storage.errors import raise_storage_error
-from sqlspec.storage.registry import _CLOUD_OBJECT_STORE_SCHEMES, StorageRegistry, storage_registry
+from sqlspec.storage.registry import (
+    _CLOUD_OBJECT_STORE_SCHEMES,
+    StorageRegistry,
+    _is_absolute_local_path,
+    storage_registry,
+)
 from sqlspec.utils.serializers._json import to_json, to_jsonl
 from sqlspec.utils.serializers._schema import get_serializer_metrics, serialize_collection
 from sqlspec.utils.sync_tools import async_, exit_async_context
@@ -34,6 +39,11 @@ from sqlspec.utils.type_guards import (
     supports_direct_stream_write,
 )
 from sqlspec.utils.uuids import uuid4
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -147,27 +157,80 @@ def aggregate_storage_telemetry(telemetries: "Sequence[StorageTelemetry]") -> "S
     """Aggregate a sequence of StorageTelemetry payloads into a unified summary."""
     if not telemetries:
         return {}
+    rows_processed = 0
+    bytes_processed = 0
+    partitions_created = 0
+    shards_processed = 0
+    shards_skipped = 0
+    duration_s = 0.0
+    has_duration = False
+    read_duration_s = 0.0
+    has_read_duration = False
+    encode_duration_s = 0.0
+    has_encode_duration = False
+    write_duration_s = 0.0
+    has_write_duration = False
+    commit_duration_s = 0.0
+    has_commit_duration = False
+    first_dest: str | None = None
+    has_dest = False
+    first_fmt: str | None = None
+    has_fmt = False
+    first_backend: str | None = None
+    has_backend = False
+
+    for entry in telemetries:
+        rows_processed += entry.get("rows_processed", 0)
+        bytes_processed += entry.get("bytes_processed", 0)
+        partitions_created += entry.get("partitions_created", 0)
+        shards_processed += entry.get("shards_processed", 0)
+        shards_skipped += entry.get("shards_skipped", 0)
+        if "duration_s" in entry:
+            duration_s += entry["duration_s"]
+            has_duration = True
+        if "read_duration_s" in entry:
+            read_duration_s += entry["read_duration_s"]
+            has_read_duration = True
+        if "encode_duration_s" in entry:
+            encode_duration_s += entry["encode_duration_s"]
+            has_encode_duration = True
+        if "write_duration_s" in entry:
+            write_duration_s += entry["write_duration_s"]
+            has_write_duration = True
+        if "commit_duration_s" in entry:
+            commit_duration_s += entry["commit_duration_s"]
+            has_commit_duration = True
+        if not has_dest and "destination" in entry:
+            first_dest = entry["destination"]
+            has_dest = True
+        if not has_fmt and "format" in entry:
+            first_fmt = entry["format"]
+            has_fmt = True
+        if not has_backend and "backend" in entry:
+            first_backend = entry["backend"]
+            has_backend = True
+
     summary: StorageTelemetry = {
-        "rows_processed": sum(t.get("rows_processed", 0) for t in telemetries),
-        "bytes_processed": sum(t.get("bytes_processed", 0) for t in telemetries),
-        "partitions_created": sum(t.get("partitions_created", 0) for t in telemetries),
-        "shards_processed": sum(t.get("shards_processed", 0) for t in telemetries),
-        "shards_skipped": sum(t.get("shards_skipped", 0) for t in telemetries),
+        "rows_processed": rows_processed,
+        "bytes_processed": bytes_processed,
+        "partitions_created": partitions_created,
+        "shards_processed": shards_processed,
+        "shards_skipped": shards_skipped,
     }
-    durations = [t["duration_s"] for t in telemetries if "duration_s" in t]
-    if durations:
-        summary["duration_s"] = sum(durations)
-    for dur_key in ("read_duration_s", "encode_duration_s", "write_duration_s", "commit_duration_s"):
-        vals = [t[dur_key] for t in telemetries if dur_key in t]
-        if vals:
-            summary[dur_key] = sum(vals)
-    first_dest = next((t["destination"] for t in telemetries if "destination" in t), None)
+    if has_duration:
+        summary["duration_s"] = duration_s
+    if has_read_duration:
+        summary["read_duration_s"] = read_duration_s
+    if has_encode_duration:
+        summary["encode_duration_s"] = encode_duration_s
+    if has_write_duration:
+        summary["write_duration_s"] = write_duration_s
+    if has_commit_duration:
+        summary["commit_duration_s"] = commit_duration_s
     if first_dest is not None:
         summary["destination"] = first_dest
-    first_fmt = next((t["format"] for t in telemetries if "format" in t), None)
     if first_fmt is not None:
         summary["format"] = first_fmt
-    first_backend = next((t["backend"] for t in telemetries if "backend" in t), None)
     if first_backend is not None:
         summary["backend"] = first_backend
     return summary
@@ -188,6 +251,10 @@ class StorageBridgeJob(NamedTuple):
     telemetry: StorageTelemetry
 
 
+_STORAGE_METRICS_LOCK: Final = _Lock()
+_STORAGE_EVENTS_LOCK: Final = _Lock()
+
+
 @final
 @mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _StorageBridgeMetrics:
@@ -197,13 +264,16 @@ class _StorageBridgeMetrics:
         self.bytes_written = 0
 
     def record_bytes(self, count: int) -> None:
-        self.bytes_written += max(count, 0)
+        with _STORAGE_METRICS_LOCK:
+            self.bytes_written += max(count, 0)
 
     def snapshot(self) -> "dict[str, int]":
-        return {"storage_bridge.bytes_written": self.bytes_written}
+        with _STORAGE_METRICS_LOCK:
+            return {"storage_bridge.bytes_written": self.bytes_written}
 
     def reset(self) -> None:
-        self.bytes_written = 0
+        with _STORAGE_METRICS_LOCK:
+            self.bytes_written = 0
 
 
 _METRICS = _StorageBridgeMetrics()
@@ -228,19 +298,22 @@ def reset_storage_bridge_metrics() -> None:
 def record_storage_diagnostic_event(telemetry: StorageTelemetry) -> None:
     """Record telemetry for inclusion in diagnostics snapshots."""
 
-    _RECENT_STORAGE_EVENTS.appendleft(cast("StorageTelemetry", dict(telemetry)))
+    with _STORAGE_EVENTS_LOCK:
+        _RECENT_STORAGE_EVENTS.appendleft(cast("StorageTelemetry", dict(telemetry)))
 
 
 def get_recent_storage_events() -> "list[StorageTelemetry]":
     """Return recent storage telemetry events (most recent first)."""
 
-    return [cast("StorageTelemetry", dict(entry)) for entry in _RECENT_STORAGE_EVENTS]
+    with _STORAGE_EVENTS_LOCK:
+        return [cast("StorageTelemetry", dict(entry)) for entry in _RECENT_STORAGE_EVENTS]
 
 
 def reset_storage_bridge_events() -> None:
     """Clear recorded storage telemetry events."""
 
-    _RECENT_STORAGE_EVENTS.clear()
+    with _STORAGE_EVENTS_LOCK:
+        _RECENT_STORAGE_EVENTS.clear()
 
 
 def create_storage_bridge_job(status: str, telemetry: StorageTelemetry) -> StorageBridgeJob:
@@ -417,12 +490,13 @@ async def close_async_arrow_result_resources(
 class _StoragePipelineBase:
     """Shared registry and backend-resolution state for storage pipelines."""
 
-    __slots__ = ("_csv_write_options", "_resolved_backend_cache", "_storage_options", "registry")
+    __slots__ = ("_cache_lock", "_csv_write_options", "_resolved_backend_cache", "_storage_options", "registry")
 
     def __init__(
         self, *, registry: StorageRegistry | None = None, storage_options: "dict[str, Any] | None" = None
     ) -> None:
         self.registry = storage_registry if registry is None else registry
+        self._cache_lock: Final = _Lock()
         self._resolved_backend_cache: dict[str, tuple[ObjectStoreProtocol, str, str]] = {}
         raw_options = _EMPTY_STORAGE_OPTIONS if storage_options is None else storage_options
         self._csv_write_options = cast("dict[str, Any] | None", raw_options.get("write_options"))
@@ -430,7 +504,8 @@ class _StoragePipelineBase:
 
     def clear_cache(self) -> None:
         """Clear cached storage backend resolutions for this pipeline instance."""
-        self._resolved_backend_cache.clear()
+        with self._cache_lock:
+            self._resolved_backend_cache.clear()
 
     def resolve_destination(
         self, destination: StorageDestination, storage_options: "dict[str, Any] | None" = None
@@ -459,8 +534,8 @@ class _StoragePipelineBase:
         if destination_str.startswith("alias://"):
             uri = backend.resolve_uri(path)
         elif backend.protocol == FILE_PROTOCOL:
-            if destination_str.startswith(FILE_SCHEME_PREFIX):
-                path = parse_file_uri_path(destination_str)
+            if self._is_file_scheme_uri(destination_str):
+                path = parse_file_uri_path(FILE_SCHEME_PREFIX + destination_str[len(FILE_SCHEME_PREFIX) :])
             uri = backend.resolve_uri(Path(path).expanduser().resolve())
         else:
             uri = destination_str
@@ -473,11 +548,13 @@ class _StoragePipelineBase:
         cache_key = self._backend_cache_key(destination, backend_options)
         if cache_key is None:
             return self._resolve_storage_backend(destination, backend_options)
-        cached = self._resolved_backend_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._resolved_backend_cache.get(cache_key)
         if cached is not None:
             return cached
         resolved = self._resolve_storage_backend(destination, backend_options)
-        self._resolved_backend_cache[cache_key] = resolved
+        with self._cache_lock:
+            self._resolved_backend_cache[cache_key] = resolved
         return resolved
 
     def _resolve_backend_options(self, storage_options: "dict[str, Any] | None") -> "dict[str, Any]":
@@ -615,11 +692,7 @@ class _StoragePipelineBase:
         compression: str | None = None,
         write_options: "dict[str, Any] | None" = None,
     ) -> "tuple[bytes, int]":
-        buffer = import_pyarrow().BufferOutputStream()
-        _bytes_written, rows_written = encode_arrow_to_sink(
-            source, buffer, format_hint=format_choice, compression=compression, write_options=write_options
-        )
-        return buffer.getvalue().to_pybytes(), rows_written
+        return encode_arrow_source_to_bytes(source, format_choice, compression=compression, write_options=write_options)
 
     @staticmethod
     def _write_backend_sync(
@@ -660,9 +733,13 @@ class _StoragePipelineBase:
         return backend, path_segment.lstrip("/"), backend.backend_type
 
     @staticmethod
+    def _is_file_scheme_uri(destination: str) -> bool:
+        return destination[: len(FILE_SCHEME_PREFIX)].lower() == FILE_SCHEME_PREFIX
+
+    @staticmethod
     def _backend_path(destination: str) -> str:
-        if destination.startswith("file://"):
-            return parse_file_uri_path(destination)
+        if _StoragePipelineBase._is_file_scheme_uri(destination):
+            return parse_file_uri_path(FILE_SCHEME_PREFIX + destination[len(FILE_SCHEME_PREFIX) :])
         if "://" in destination:
             scheme, remainder = destination.split("://", 1)
             if scheme.lower() in _CLOUD_OBJECT_STORE_SCHEMES:
@@ -676,7 +753,13 @@ class _StoragePipelineBase:
     def _backend_cache_key(destination: StorageDestination, backend_options: "dict[str, Any] | None") -> "str | None":
         if backend_options:
             return None
-        return destination.as_posix() if isinstance(destination, Path) else str(destination)
+        dest_str = destination.as_posix() if isinstance(destination, Path) else str(destination)
+        if "://" in dest_str:
+            if _StoragePipelineBase._is_file_scheme_uri(dest_str):
+                normalized_uri = FILE_SCHEME_PREFIX + dest_str[len(FILE_SCHEME_PREFIX) :]
+                return dest_str if _is_absolute_local_path(parse_file_uri_path(normalized_uri)) else None
+            return dest_str
+        return dest_str if _is_absolute_local_path(dest_str) else None
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

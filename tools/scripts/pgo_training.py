@@ -27,7 +27,6 @@ _OPTIONAL_SDK_MODULES: frozenset[str] = frozenset({
     "adbc_driver_manager",
     "adbc_driver_sqlite",
     "aiosqlite",
-    "anyio",
     "duckdb",
     "librt",
     "msgspec",
@@ -418,11 +417,12 @@ def _train_parameter_fingerprinting() -> None:
 
 def _train_sqlite_sync() -> None:
     """Exercise sync driver paths via file-backed SQLite."""
-    from sqlspec import SQLSpec, StatementStack
+    from sqlspec import SQLSpec, StatementStack, sql
     from sqlspec.adapters.sqlite.config import SqliteConfig
 
     create_sql = "CREATE TABLE test (id INTEGER PRIMARY KEY, value TEXT);"
     insert_sql = "INSERT INTO test (id, value) VALUES (?, ?);"
+    upsert_many_sql = "INSERT OR REPLACE INTO test (id, value) VALUES (?, ?);"
     select_all = "SELECT id, value FROM test;"
     select_page = "SELECT id, value FROM test ORDER BY id LIMIT 50;"
     select_by = "SELECT id, value FROM test WHERE id = ?;"
@@ -440,6 +440,9 @@ def _train_sqlite_sync() -> None:
 
             data = [(i, f"value_{i}") for i in range(2000)]
             session.execute_many(insert_sql, data)
+            warm_batch = [(i, f"value_{i}") for i in range(50)]
+            for _ in range(100):
+                session.execute_many(upsert_many_sql, warm_batch)
             session.select(select_all)
             session.select(select_page, schema_type=_TrainingRow)
             session.execute_script("CREATE INDEX IF NOT EXISTS idx_test_value ON test (value);")
@@ -449,6 +452,7 @@ def _train_sqlite_sync() -> None:
                 session.select(select_by, i % 100, schema_type=_TrainingRow)
                 session.select_one(select_by, (i % 100,))
                 session.select_one(select_by, (i % 100,), schema_type=_TrainingRow)
+                session.select_one(sql.select("id", "value").from_("test").where_eq("id", i % 100))
                 session.select_value(select_value_sql, (i % 100,))
                 session.select_value_or_none(select_value_sql, (i % 100,))
                 session.select_with_total(select_page)
@@ -476,7 +480,7 @@ def _train_sqlite_sync() -> None:
 
 def _train_duckdb_sync() -> None:
     """Exercise sync driver via in-memory DuckDB."""
-    from sqlspec import SQLSpec
+    from sqlspec import SQLSpec, sql
     from sqlspec.adapters.duckdb.config import DuckDBConfig
 
     create_sql = "CREATE TABLE test (id INTEGER, value TEXT);"
@@ -495,6 +499,7 @@ def _train_duckdb_sync() -> None:
             session.fetch_one_or_none(select_by, (i % 100,))
         for i in range(1000):
             session.select_one(select_by, (i % 100,), schema_type=_TrainingRow)
+            session.select_one(sql.select("id", "value").from_("test").where_eq("id", i % 100))
             session.select_value("SELECT value FROM test WHERE id = ?", i % 100)
     config.close_pool()
 
@@ -503,14 +508,13 @@ def _train_aiosqlite_async() -> None:
     """Exercise async driver paths via file-backed aiosqlite."""
     import asyncio
 
-    import anyio
-
     async def _run() -> None:
-        from sqlspec import SQLSpec, StatementStack
+        from sqlspec import SQLSpec, StatementStack, sql
         from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
 
         create_sql = "CREATE TABLE test (id INTEGER PRIMARY KEY, value TEXT);"
         insert_sql = "INSERT INTO test (id, value) VALUES (?, ?);"
+        upsert_many_sql = "INSERT OR REPLACE INTO test (id, value) VALUES (?, ?);"
         select_all = "SELECT id, value FROM test;"
         select_page = "SELECT id, value FROM test ORDER BY id LIMIT 50;"
         select_by = "SELECT id, value FROM test WHERE id = ?;"
@@ -527,6 +531,9 @@ def _train_aiosqlite_async() -> None:
                 await session.execute(create_sql)
                 data = [(i, f"value_{i}") for i in range(1000)]
                 await session.execute_many(insert_sql, data)
+                warm_batch = [(i, f"value_{i}") for i in range(50)]
+                for _ in range(50):
+                    await session.execute_many(upsert_many_sql, warm_batch)
                 await session.select(select_all)
                 await session.execute_script("CREATE INDEX IF NOT EXISTS idx_async_value ON test (value);")
                 for i in range(1000):
@@ -534,6 +541,7 @@ def _train_aiosqlite_async() -> None:
                     await session.select(select_by, i % 100, schema_type=_TrainingRow)
                     await session.select_one(select_by, (i % 100,))
                     await session.select_one(select_by, (i % 100,), schema_type=_TrainingRow)
+                    await session.select_one(sql.select("id", "value").from_("test").where_eq("id", i % 100))
                     await session.select_value(select_value_sql, (i % 100,))
                     await session.select_value_or_none(select_value_sql, (i % 100,))
                     await session.select_with_total(select_page)
@@ -552,7 +560,7 @@ def _train_aiosqlite_async() -> None:
                     _ = await session.select_value(select_value_sql, i % 100)
             await config.close_pool()
         finally:
-            await anyio.Path(tmp_name).unlink(missing_ok=True)
+            await asyncio.to_thread(Path(tmp_name).unlink, missing_ok=True)
 
     asyncio.run(_run())
 
@@ -700,8 +708,10 @@ def _train_builder_and_where() -> None:
         q = Select("category", "COUNT(*) as cnt").from_("products").group_by("category").having("COUNT(*) > 5")
         q.build()
 
-    for _ in range(1000):
-        Insert().into("users").columns("name", "email", "active").values("Alice", "alice@test.com", True).build()
+    for idx in range(1000):
+        Insert().into("users").columns("name", "email", "active").values(
+            f"user_{idx}", f"u{idx}@test.com", True
+        ).build()
 
     for _ in range(1000):
         Update().table("users").set(name="Bob", active=False).where("id = :id", id=1).build()

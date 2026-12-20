@@ -208,7 +208,6 @@ def test_typing_cursors_oracle_async_cursor_aexit_signature_uses_varargs() -> No
     assert parameters[1].kind is inspect.Parameter.VAR_POSITIONAL
 
 
-@pytest.mark.anyio
 async def test_typing_cursors_oracle_async_cursor_closes_cursor() -> None:
     raw_cursor = FakeAsyncRawCursor()
     cursor = OracleAsyncCursor(cast("OracleAsyncConnection", FakeAsyncConnection(raw_cursor)))
@@ -217,7 +216,6 @@ async def test_typing_cursors_oracle_async_cursor_closes_cursor() -> None:
     assert raw_cursor.closed is True
 
 
-@pytest.mark.anyio
 async def test_typing_cursors_oracle_async_cursor_suppresses_close_errors() -> None:
     raw_cursor = FakeAsyncRawCursor(raise_on_close=True)
     cursor = OracleAsyncCursor(cast("OracleAsyncConnection", FakeAsyncConnection(raw_cursor)))

@@ -175,7 +175,6 @@ def test_unmapped_error_keeps_message() -> None:
     assert "SQL4302N" in str(mapped)
 
 
-@pytest.mark.anyio
 async def test_handler_ignores_non_vendor_exceptions(db2_mode: DriverMode) -> None:
     """Errors that do not come from the Db2 driver pass through untranslated."""
     driver = db2_mode.driver(FakeDb2Connection())

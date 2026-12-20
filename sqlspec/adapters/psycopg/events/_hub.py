@@ -11,24 +11,31 @@ queue (psycopg sync connections are not thread-safe).
 
 import asyncio
 import contextlib
-import logging
 import queue as stdlib_queue
 import threading
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
-from mypy_extensions import mypyc_attr
-
 from sqlspec.adapters.psycopg._typing import PsycopgComposed, PsycopgIdentifier, PsycopgSQL
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.events._buffer import enqueue_with_capacity, resolve_listener_queue_capacity
-from sqlspec.extensions.events._store import normalize_event_channel_name
-from sqlspec.utils.logging import get_logger, log_with_context
+from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
+from sqlspec.extensions.events._store import (
+    dispatch_listener_queues,
+    normalize_event_channel_name,
+    record_listener_queue_depth,
+    record_postgres_listener_lifecycle,
+    resolve_postgres_listener_config,
+)
+from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import has_notifies
 
 if TYPE_CHECKING:
     from sqlspec.adapters.psycopg.config import PsycopgAsyncConfig, PsycopgSyncConfig
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("PsycopgAsyncListenerHub", "PsycopgSyncListenerHub")
 
@@ -178,27 +185,8 @@ class PsycopgAsyncListenerHub:
         return queue
 
     def _resolve_listener_config(self) -> "PsycopgAsyncConfig":
-        if self._listener_config is not None:
-            return self._listener_config
-        raw_features = getattr(self._config, "driver_features", None)
-        driver_features = raw_features if isinstance(raw_features, dict) else {}
-        pooler_mode = str(driver_features.get("pooler_mode") or "session").lower()
-        raw_direct_dsn = driver_features.get("direct_dsn")
-        direct_dsn = raw_direct_dsn if isinstance(raw_direct_dsn, (str, Mapping)) and raw_direct_dsn else None
-        if pooler_mode in {"transaction", "statement"} and not direct_dsn:
-            logger.warning(
-                "PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode=%r without configuring driver_features['direct_dsn']",
-                pooler_mode,
-            )
-            msg = (
-                f"PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode={pooler_mode!r} without "
-                "configuring driver_features['direct_dsn']"
-            )
-            raise ImproperConfigurationError(msg)
-        derive_fn = getattr(self._config, "derive_direct_config", None)
-        self._listener_config = (
-            cast("PsycopgAsyncConfig", derive_fn()) if direct_dsn and callable(derive_fn) else self._config
-        )
+        if self._listener_config is None:
+            self._listener_config = cast("PsycopgAsyncConfig", resolve_postgres_listener_config(self._config, logger))
         return self._listener_config
 
     async def _ensure_connection_locked(self) -> None:
@@ -302,17 +290,19 @@ class PsycopgAsyncListenerHub:
         queues = self._queues.get(channel)
         if queues is None:
             return
-        for queue in list(queues.values()):
-            if enqueue_with_capacity(queue, payload, self._listener_queue_capacity, empty_error=asyncio.QueueEmpty):
-                self._config.get_observability_runtime().increment_metric("events.listener.queue.dropped")
+        dispatch_listener_queues(
+            self._config,
+            list(queues.values()),
+            payload,
+            capacity=self._listener_queue_capacity,
+            empty_error=asyncio.QueueEmpty,
+        )
         self._record_queue_depth()
 
     def _record_queue_depth(self) -> None:
-        depth = sum(queue.qsize() for queues in list(self._queues.values()) for queue in list(queues.values()))
-        self._config.get_observability_runtime().record_metric("events.listener.queue.depth", depth)
+        record_listener_queue_depth(self._config, list(self._queues.values()))
 
 
-@mypyc_attr(native_class=False)
 class PsycopgSyncListenerHub:
     """Sync psycopg persistent listener hub backed by a single worker thread.
 
@@ -342,7 +332,7 @@ class PsycopgSyncListenerHub:
         self._backend_name = backend_name
         self._config = config
         self._listener_config: PsycopgSyncConfig | None = None
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._listener_queue_capacity = resolve_listener_queue_capacity(config)
         self._queues: dict[str, WeakKeyDictionary[threading.Thread, stdlib_queue.Queue[str]]] = {}
         self._connection_cm: Any | None = None
@@ -448,27 +438,8 @@ class PsycopgSyncListenerHub:
             return queue
 
     def _resolve_listener_config(self) -> "PsycopgSyncConfig":
-        if self._listener_config is not None:
-            return self._listener_config
-        raw_features = getattr(self._config, "driver_features", None)
-        driver_features = raw_features if isinstance(raw_features, dict) else {}
-        pooler_mode = str(driver_features.get("pooler_mode") or "session").lower()
-        raw_direct_dsn = driver_features.get("direct_dsn")
-        direct_dsn = raw_direct_dsn if isinstance(raw_direct_dsn, (str, Mapping)) and raw_direct_dsn else None
-        if pooler_mode in {"transaction", "statement"} and not direct_dsn:
-            logger.warning(
-                "PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode=%r without configuring driver_features['direct_dsn']",
-                pooler_mode,
-            )
-            msg = (
-                f"PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode={pooler_mode!r} without "
-                "configuring driver_features['direct_dsn']"
-            )
-            raise ImproperConfigurationError(msg)
-        derive_fn = getattr(self._config, "derive_direct_config", None)
-        self._listener_config = (
-            cast("PsycopgSyncConfig", derive_fn()) if direct_dsn and callable(derive_fn) else self._config
-        )
+        if self._listener_config is None:
+            self._listener_config = cast("PsycopgSyncConfig", resolve_postgres_listener_config(self._config, logger))
         return self._listener_config
 
     def _ensure_connection_locked(self) -> None:
@@ -612,14 +583,13 @@ class PsycopgSyncListenerHub:
             if queues is None:
                 return
             targets = list(queues.values())
-        for queue in targets:
-            if enqueue_with_capacity(queue, payload, self._listener_queue_capacity, empty_error=stdlib_queue.Empty):
-                self._config.get_observability_runtime().increment_metric("events.listener.queue.dropped")
+        dispatch_listener_queues(
+            self._config, targets, payload, capacity=self._listener_queue_capacity, empty_error=stdlib_queue.Empty
+        )
         self._record_queue_depth()
 
     def _record_queue_depth_locked(self) -> None:
-        depth = sum(queue.qsize() for queues in list(self._queues.values()) for queue in list(queues.values()))
-        self._config.get_observability_runtime().record_metric("events.listener.queue.depth", depth)
+        record_listener_queue_depth(self._config, list(self._queues.values()))
 
     def _record_queue_depth(self) -> None:
         with self._lock:
@@ -629,16 +599,13 @@ class PsycopgSyncListenerHub:
 def _record_listener_lifecycle(
     config: "PsycopgAsyncConfig | PsycopgSyncConfig", backend_name: str, status: str, *, is_async: bool
 ) -> None:
-    config.get_observability_runtime().increment_metric(f"events.listener.{status}")
-    log_with_context(
+    record_postgres_listener_lifecycle(
+        config,
         logger,
-        logging.DEBUG,
-        "event.listener.connection",
         adapter_name="psycopg",
         backend_name=backend_name,
-        connection_role="listener",
-        mode="async" if is_async else "sync",
         status=status,
+        mode="async" if is_async else "sync",
     )
 
 

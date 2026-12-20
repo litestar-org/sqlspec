@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any, NoReturn, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import anyio
 import click
 from rich.console import Console
 from rich.table import Table
@@ -1541,7 +1540,7 @@ async def raw_aiosqlite_initialization() -> None:
             await conn.commit()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_aiosqlite_write_heavy() -> None:
@@ -1558,7 +1557,7 @@ async def raw_aiosqlite_write_heavy() -> None:
             await conn.commit()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_aiosqlite_read_heavy() -> None:
@@ -1578,7 +1577,7 @@ async def raw_aiosqlite_read_heavy() -> None:
             assert len(rows) == ROWS_TO_INSERT
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_aiosqlite_iterative_inserts() -> None:
@@ -1595,7 +1594,7 @@ async def raw_aiosqlite_iterative_inserts() -> None:
             await conn.commit()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_aiosqlite_repeated_queries() -> None:
@@ -1615,7 +1614,7 @@ async def raw_aiosqlite_repeated_queries() -> None:
                 await cursor.fetchone()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_initialization() -> None:
@@ -1634,7 +1633,7 @@ async def sqlspec_aiosqlite_initialization() -> None:
         await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_write_heavy() -> None:
@@ -1655,7 +1654,7 @@ async def sqlspec_aiosqlite_write_heavy() -> None:
         await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_read_heavy() -> None:
@@ -1678,7 +1677,7 @@ async def sqlspec_aiosqlite_read_heavy() -> None:
         await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_iterative_inserts() -> None:
@@ -1699,7 +1698,7 @@ async def sqlspec_aiosqlite_iterative_inserts() -> None:
         await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_repeated_queries() -> None:
@@ -1722,7 +1721,7 @@ async def sqlspec_aiosqlite_repeated_queries() -> None:
         await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_aiosqlite_worker_hops() -> None:
@@ -1768,7 +1767,7 @@ async def sqlalchemy_aiosqlite_initialization() -> None:
         await engine.dispose()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlalchemy_aiosqlite_write_heavy() -> None:
@@ -1787,7 +1786,7 @@ async def sqlalchemy_aiosqlite_write_heavy() -> None:
         await engine.dispose()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlalchemy_aiosqlite_read_heavy() -> None:
@@ -1809,7 +1808,7 @@ async def sqlalchemy_aiosqlite_read_heavy() -> None:
         await engine.dispose()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlalchemy_aiosqlite_iterative_inserts() -> None:
@@ -1828,7 +1827,7 @@ async def sqlalchemy_aiosqlite_iterative_inserts() -> None:
         await engine.dispose()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlalchemy_aiosqlite_repeated_queries() -> None:
@@ -1850,7 +1849,7 @@ async def sqlalchemy_aiosqlite_repeated_queries() -> None:
         await engine.dispose()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_asyncpg_initialization() -> None:
@@ -2581,7 +2580,7 @@ async def raw_aiosqlite_session_per_request() -> None:
                 await cursor.fetchone()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_session_per_request() -> None:
@@ -2610,7 +2609,7 @@ async def sqlspec_aiosqlite_session_per_request() -> None:
                 await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def raw_aiosqlite_observability_select() -> None:
@@ -2630,7 +2629,7 @@ async def raw_aiosqlite_observability_select() -> None:
                 await cursor.fetchone()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 async def sqlspec_aiosqlite_observability_select() -> None:
@@ -2660,7 +2659,7 @@ async def sqlspec_aiosqlite_observability_select() -> None:
                 await config.close_pool()
     finally:
         with suppress(OSError):
-            await anyio.Path(tmp_path).unlink()
+            await asyncio.to_thread(Path(tmp_path).unlink)
 
 
 def raw_duckdb_scalar_param_select() -> None:

@@ -7,7 +7,6 @@ import pytest
 from sqlspec import SQLResult, StatementStack, sql
 from sqlspec.adapters.duckdb import DuckDBDriver
 from sqlspec.exceptions import SQLBuilderError
-from tests.conftest import requires_interpreted
 
 __all__ = (
     "duckdb_session",
@@ -198,7 +197,6 @@ def test_duckdb_unsupported_lock_raises(duckdb_session: DuckDBDriver, lock_metho
         duckdb_session.select_one(query)
 
 
-@requires_interpreted
 def test_duckdb_statement_stack_continue_on_error(duckdb_session: DuckDBDriver) -> None:
     """DuckDB sequential stack execution should honor continue-on-error."""
 

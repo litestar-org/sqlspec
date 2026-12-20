@@ -12,7 +12,7 @@ from sqlspec.adapters.psycopg import PsycopgSyncConfig
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 
-pytestmark = [pytest.mark.postgres, pytest.mark.xdist_group("postgres"), pytest.mark.anyio]
+pytestmark = [pytest.mark.postgres, pytest.mark.xdist_group("postgres")]
 
 TEMP_SHADOW_MIGRATION = '''"""Create a temp table that shadows the tracking table."""
 

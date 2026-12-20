@@ -1,7 +1,7 @@
 """Data dictionary metadata types, capabilities, and redaction policies."""
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -1765,6 +1765,7 @@ class ColumnProfileMetadata:
         )
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class DialectConfig:
     """Static configuration for a database dialect."""

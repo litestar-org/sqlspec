@@ -143,6 +143,36 @@ class SmokeImport(NamedTuple):
     optional_dependency: str | None = None
 
 
+_ADAPTER_OPTIONAL_DEPENDENCIES: dict[str, str | None] = {
+    "adbc": "adbc_driver_manager",
+    "aiomysql": "aiomysql",
+    "aiosqlite": "aiosqlite",
+    "arrow_odbc": "arrow_odbc",
+    "asyncmy": "asyncmy",
+    "asyncpg": "asyncpg",
+    "bigquery": "google",
+    "cockroach_asyncpg": "asyncpg",
+    "cockroach_psycopg": "psycopg",
+    "databricks": "databricks.sql",
+    "db2": "ibm_db",
+    "duckdb": "duckdb",
+    "mssql_python": "mssql_python",
+    "mysqlconnector": "mysql.connector",
+    "oracledb": "oracledb",
+    "pg8000": "pg8000",
+    "psqlpy": "psqlpy",
+    "psycopg": "psycopg",
+    "pydrda": "drda",
+    "pymssql": "pymssql",
+    "pymysql": "pymysql",
+    "snowflake": "snowflake.connector",
+    "spanner": "google",
+    "sqlanywhere": "sqlanydb",
+    "sqlite": None,
+    "sybase": "pymssql",
+    "teradata": "teradatasql",
+}
+
 SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("oracle_core", "sqlspec.adapters.oracledb.core", "OracleAcquireOptions", True, "oracledb"),
     SmokeImport("oracle_type_converter", "sqlspec.adapters.oracledb.type_converter", None, True, "oracledb"),
@@ -157,6 +187,11 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("base_sqlspec", "sqlspec.base", "SQLSpec", True),
     SmokeImport("prometheus_observer", "sqlspec.extensions.prometheus._observer", "PrometheusStatementObserver", True),
     SmokeImport("async_bridge", "sqlspec.utils.sync_tools", "async_", True),
+    SmokeImport("portal_shim", "sqlspec.utils.portal", "get_global_portal", True),
+    SmokeImport("concurrency_loops", "sqlspec.utils.concurrency._loops", "create_event_loop", True),
+    SmokeImport("concurrency_portal", "sqlspec.utils.concurrency._portal", "PortalProvider", True),
+    SmokeImport("concurrency_pool", "sqlspec.utils.concurrency._pool", "CapacityLimiter", True),
+    SmokeImport("concurrency_tasks", "sqlspec.utils.concurrency._tasks", "shield_cleanup", True),
     SmokeImport("core_routing", "sqlspec.core.routing", "ReplicaSpec", True),
     SmokeImport("routing_context", "sqlspec.utils.routing", "RoutingContext", True),
     SmokeImport("driver_routing", "sqlspec.driver._routing", "SyncRoutingSession", True),
@@ -273,35 +308,7 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("driver_session", "sqlspec.driver._session", "SyncDriverSessionContext", True),
     *(
         SmokeImport(f"{adapter}_driver", f"sqlspec.adapters.{adapter}.driver", None, True, dependency)
-        for adapter, dependency in (
-            ("adbc", "adbc_driver_manager"),
-            ("aiomysql", "aiomysql"),
-            ("aiosqlite", "aiosqlite"),
-            ("arrow_odbc", "arrow_odbc"),
-            ("asyncmy", "asyncmy"),
-            ("asyncpg", "asyncpg"),
-            ("bigquery", "google"),
-            ("cockroach_asyncpg", "asyncpg"),
-            ("cockroach_psycopg", "psycopg"),
-            ("databricks", "databricks.sql"),
-            ("db2", "ibm_db"),
-            ("duckdb", "duckdb"),
-            ("mssql_python", "mssql_python"),
-            ("mysqlconnector", "mysql.connector"),
-            ("oracledb", "oracledb"),
-            ("pg8000", "pg8000"),
-            ("psqlpy", "psqlpy"),
-            ("psycopg", "psycopg"),
-            ("pydrda", "drda"),
-            ("pymssql", "pymssql"),
-            ("pymysql", "pymysql"),
-            ("snowflake", "snowflake.connector"),
-            ("spanner", "google"),
-            ("sqlanywhere", "sqlanydb"),
-            ("sqlite", None),
-            ("sybase", "pymssql"),
-            ("teradata", "teradatasql"),
-        )
+        for adapter, dependency in _ADAPTER_OPTIONAL_DEPENDENCIES.items()
     ),
     SmokeImport("migration_runner", "sqlspec.migrations.runner", "SyncMigrationRunner", True),
     SmokeImport("sqlite_type_converter", "sqlspec.adapters.sqlite.type_converter", "register_type_handlers", True),
@@ -358,6 +365,16 @@ def run_smoke(
                 else:
                     result["skipped"] = True
                     result["skip_reason"] = f"optional dependency missing: {optional_dependency}"
+            else:
+                result["error"] = f"{type(exc).__name__}: {exc}"
+        except OSError as exc:
+            optional_dependency = entry.optional_dependency
+            if _optional_dependency_failed_native_load(optional_dependency, required):
+                if require_compiled and entry.require_compiled and not _has_compiled_module_file(entry.module):
+                    result["error"] = "compiled extension is missing from the installed package"
+                else:
+                    result["skipped"] = True
+                    result["skip_reason"] = f"optional native library unavailable: {optional_dependency}"
             else:
                 result["error"] = f"{type(exc).__name__}: {exc}"
         except Exception as exc:
@@ -514,6 +531,19 @@ def _is_required_sdk(dependency: str | None, required: Sequence[str]) -> bool:
     if not dependency:
         return False
     return any(sdk == dependency or sdk.startswith(f"{dependency}.") for sdk in required)
+
+
+def _optional_dependency_failed_native_load(dependency: str | None, required: Sequence[str]) -> bool:
+    """Return True when an optional third-party SDK itself fails native shared-library loading."""
+    if not dependency or _is_required_sdk(dependency, required):
+        return False
+    try:
+        importlib.import_module(dependency)
+    except OSError:
+        return True
+    except Exception:
+        return False
+    return False
 
 
 def _is_missing_optional_dependency(missing_name: str, optional_dependency: str | None) -> bool:
@@ -1675,6 +1705,17 @@ def _discover_adapter_config_classes(
                 raise
             skipped.append(f"{module_name}: optional dependency missing: {exc.name}")
             continue
+        except OSError:
+            adapter_name = config_path.parent.name
+            optional_dependency = _ADAPTER_OPTIONAL_DEPENDENCIES.get(adapter_name, adapter_name)
+            if (
+                skipped is None
+                or optional_dependency is None
+                or not _optional_dependency_failed_native_load(optional_dependency, required_sdks)
+            ):
+                raise
+            skipped.append(f"{module_name}: optional native library unavailable: {optional_dependency}")
+            continue
         discovered.extend(
             (f"{module_name}.{candidate.__name__}", candidate)
             for candidate in vars(module).values()
@@ -1782,6 +1823,11 @@ def _check_adapter_driver_construction(
                 ):
                     raise
                 skipped.append(f"{entry.module}: optional dependency missing: {optional_dependency}")
+                continue
+            except OSError:
+                if not _optional_dependency_failed_native_load(entry.optional_dependency, required_sdks):
+                    raise
+                skipped.append(f"{entry.module}: optional native library unavailable: {entry.optional_dependency}")
                 continue
             compiled = compiled and is_compiled_module(module)
             failures.extend(_adapter_driver_construction_failures(module, driver_bases))

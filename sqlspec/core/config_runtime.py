@@ -1,6 +1,5 @@
 """Compiled helpers for shared configuration runtime behavior."""
 
-import asyncio
 import inspect
 import threading
 from typing import TYPE_CHECKING, Any, TypeVar, final
@@ -15,6 +14,7 @@ from sqlspec.utils.routing import RoutingContext, RoutingEntry
 from sqlspec.utils.tenant._context import TenantContext, TenantScope
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Awaitable, Callable, Mapping
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from types import TracebackType
@@ -425,7 +425,7 @@ def close_sync_pool(
 
 async def create_async_pool(
     connection_instance: "PoolT | None",
-    lock: asyncio.Lock,
+    lock: "asyncio.Lock",
     get_connection_instance: "Callable[[], PoolT | None]",
     create_pool: "Callable[[], Awaitable[PoolT]]",
     emit_pool_create_async: "Callable[[PoolT], Awaitable[None] | None]",

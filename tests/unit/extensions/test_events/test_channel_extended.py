@@ -509,7 +509,6 @@ def test_sync_table_listener_preserves_idle_poll_interval(
     assert not listener.thread.is_alive()
 
 
-@pytest.mark.anyio
 async def test_events_migration_resolves_external_config_with_spanner_adapter_name() -> None:
     """Events migration resolves Spanner store for external config setting adapter_name = 'spanner'."""
     events_migration = importlib.import_module("sqlspec.extensions.events.migrations.0001_create_event_queue")
@@ -530,7 +529,6 @@ async def test_events_migration_resolves_external_config_with_spanner_adapter_na
     assert any("DROP TABLE" in stmt and "sqlspec_event_queue" in stmt for stmt in down_sql)
 
 
-@pytest.mark.anyio
 async def test_events_migration_resolves_subclass_via_mro_and_custom_store_classvar() -> None:
     """Events migration resolves built-in subclasses via MRO and honors events_store_class."""
     events_migration = importlib.import_module("sqlspec.extensions.events.migrations.0001_create_event_queue")
@@ -604,7 +602,6 @@ def test_sync_iter_events_drops_and_logs_malformed_payloads(caplog: pytest.LogCa
     assert channel.metrics_snapshot().get("SqliteConfig.events.dequeue.error") == pytest.approx(2.0)
 
 
-@pytest.mark.anyio
 async def test_async_iter_events_drops_and_logs_malformed_payloads(caplog: pytest.LogCaptureFixture, tmp_path) -> None:
     """AsyncEventChannel.iter_events drops malformed notification payloads without stopping iteration."""
     config = AiosqliteConfig(connection_config={"database": str(tmp_path / "async_iter_bad.db")})

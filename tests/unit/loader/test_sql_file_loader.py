@@ -1,4 +1,3 @@
-# pyright: reportPrivateImportUsage = false, reportPrivateUsage = false
 """Unit tests for SQLFileLoader class.
 
 Tests for SQLFileLoader core functionality including:
@@ -6,8 +5,7 @@ Tests for SQLFileLoader core functionality including:
 - Query name normalization and validation
 - Cache integration and file content checksums
 - Error handling and validation
-- Parameter style detection and preservation
-"""
+- Parameter style detection and preservation"""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -20,6 +18,7 @@ from sqlspec.core import SQL
 from sqlspec.exceptions import SQLFileNotFoundError, SQLFileParseError, SQLStatementNotFoundError
 from sqlspec.loader import (
     NamedStatement,
+    SlotDeclaration,
     SQLFile,
     SQLFileCacheEntry,
     SQLFileLoader,
@@ -28,7 +27,8 @@ from sqlspec.loader import (
 )
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.registry import StorageBackendFactory, StorageRegistry
-from tests.conftest import requires_interpreted, requires_patchable_internals
+from sqlspec.utils.correlation import CorrelationContext
+from tests.conftest import requires_patchable_internals
 
 
 def test_named_statement_creation() -> None:
@@ -148,7 +148,6 @@ def test_load_single_file_reads_once_on_stale_cache(monkeypatch, tmp_path: Path)
     assert loader.get_query_text("get_user") == "SELECT id, name FROM users WHERE id = :id;"
 
 
-@requires_interpreted
 def test_named_statement_slots() -> None:
     """Test that NamedStatement uses __slots__."""
     stmt = NamedStatement("test", "SELECT 1")
@@ -204,7 +203,6 @@ def test_cached_sqlfile_creation() -> None:
     assert cached_file.statement_names == ("query1", "query2")
 
 
-@requires_interpreted
 def test_cached_sqlfile_slots() -> None:
     """Test that SQLFileCacheEntry uses __slots__."""
     sql_file = SQLFile("SELECT 1", "test.sql")
@@ -1245,7 +1243,6 @@ def test_canonical_and_normalized_lookup_parity(tmp_path: Path, lookup_name: str
     assert loader.get_fragment_text(frag_lookup) == "active = TRUE"
 
 
-@requires_patchable_internals
 def test_canonical_lookup_skips_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Canonical query and fragment names resolve via direct dict probes without calling _normalize_query_name."""
     sql_file = tmp_path / "queries.sql"
@@ -1306,3 +1303,72 @@ def test_fragment_caches_include_spans_without_rescanning(monkeypatch: pytest.Mo
 
     assert loader.get_sql("get_users").sql == "SELECT * FROM users WHERE id > 0"
     assert scanned_texts == ["/* include: outer_frag */"]
+
+
+def test_named_statement_caches_declared_slots_and_slot_spans() -> None:
+    """NamedStatement caches immutable (declared_slots, slot_spans) while ignoring strings and unrelated comments."""
+    sql = (
+        "SELECT '/* slot: in_str */', \"/* slot: in_ident */\", $$/* slot: in_dollar */$$\n"
+        "-- /* slot: in_line_comment */\n"
+        "/* regular comment */\n"
+        "FROM items WHERE /* slot: pred */ ORDER BY /* slot: order_by */"
+    )
+    stmt = NamedStatement("search", sql, slots=(SlotDeclaration("order_by", "id"),))
+
+    assert isinstance(stmt.declared_slots, tuple)
+    assert isinstance(stmt.slot_spans, tuple)
+    assert stmt.declared_slots == (SlotDeclaration("order_by", "id"), SlotDeclaration("pred", None))
+    assert stmt.declared_slots == stmt.slots
+    assert [name for _, _, name in stmt.slot_spans] == ["pred", "order_by"]
+    for start, end, name in stmt.slot_spans:
+        assert sql[start:end] == f"/* slot: {name} */"
+
+
+def test_add_named_sql_caches_slot_spans_without_get_sql_rescans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """add_named_sql caches slot spans once so get_sql and get_query_slots never rescan comments."""
+    loader = SQLFileLoader()
+    loader.add_named_sql("find_rows", "SELECT '/* slot: fake */' FROM items WHERE /* slot: where_clause */")
+
+    def fail_scan(text: str) -> list[tuple[int, int, bool]]:
+        msg = f"unexpected comment rescan on: {text}"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(loader_module, "_scan_sql_comments", fail_scan)
+
+    assert loader.get_query_slots("find_rows") == (SlotDeclaration("where_clause"),)
+    by_str = loader.get_sql("find_rows", where_clause="active = TRUE")
+    by_sql = loader.get_sql("find_rows", where_clause=SQL("id = :id", id=5))
+    assert "WHERE active = TRUE" in by_str.sql
+    assert "'/* slot: fake */'" in by_str.sql
+    assert "WHERE id = :id" in by_sql.sql
+    assert by_sql.named_parameters == {"id": 5}
+
+
+@pytest.mark.parametrize(
+    "sql_text",
+    [
+        "SELECT 'a''b -- fake /* fake */', \"c\"\"d -- fake /* fake */\" /* real */",
+        "SELECT 'unterminated '' quote -- still string",
+        'SELECT "unterminated "" ident /* still ident',
+    ],
+    ids=["doubled-quotes-with-comments", "unterminated-single-quote", "unterminated-double-quote"],
+)
+def test_scan_sql_comments_native_unboxed_quote_parity(sql_text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native unboxed single/double quote scanner matches regex comment scanner on escaped and unterminated quotes."""
+    native = loader_module._scan_sql_comments_native(sql_text)
+    monkeypatch.setattr(loader_module, "_USE_NATIVE_SCAN", False)
+    regex = loader_module._scan_sql_comments(sql_text)
+    assert native == regex
+
+
+def test_loader_does_not_clear_correlation_context(tmp_path: Path) -> None:
+    path = tmp_path / "queries.sql"
+    path.write_text("-- name: ping\nSELECT 1;\n", encoding="utf-8")
+
+    CorrelationContext.set("outer")
+    try:
+        loader = SQLFileLoader()
+        loader.load_sql(path)
+        assert CorrelationContext.get() == "outer"
+    finally:
+        CorrelationContext.clear()

@@ -84,7 +84,7 @@ clear_all_caches()
 
 ## Pre-Compiled MyPyC Wheels and SQLGlot C Extension
 
-SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dialects`, `migrations`, `data_dictionary`, `storage`, `service`, `observability`, `utils`, `extensions`, and each database adapter) to native C extensions with `mypyc`:
+SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dialects`, `migrations`, `data_dictionary`, `storage`, `service`, `observability`, `utils`, `extensions`, and each database adapter) to native C extensions with `mypyc` (`mypy>=2.5.0`):
 
 - **Precompiled wheels**: Include SQLSpec's native modules and declare `librt>=0.17.0` automatically (pure-Python wheels omit it).
 - **`mypyc` extra**: Installs `sqlglot[c]` and `librt` without compiling SQLSpec itself.
@@ -114,9 +114,22 @@ SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dial
     poetry add "sqlspec[mypyc,performance]"
     ```
 
+### Measured Compiled Overhead
+
+On a compiled wheel, SQLSpec's end-to-end overhead sits within roughly 1–2% of raw `sqlite3` on repeated reads, writes, and declared-parameter queries (`tools/scripts/bench_gate.py --require-compiled`, 10,000 rows), with sub-microsecond compilation and fast warm query execution (`tools/perf_baselines/subsystems.json`):
+
+| Workload | Compiled Measurement | Notes |
+| --- | --- | --- |
+| Warm `SQL.compile()` (`SELECT`) | `0.25 us/op` (`3.95M ops/s`) | Cached AST and placeholder compilation |
+| `QueryBuilder.to_statement()` (same shape) | `1.24 us/op` (`804K ops/s`) | Lazy-shape cache reuse as bind values vary |
+| Warm `SqliteDriver.select_one()` (raw SQL) | `3.07 us/op` (`326K ops/s`) | Direct statement cache fast path |
+| Warm `SqliteDriver.select_one(sql.select())` | `8.12 us/op` (`123K ops/s`) | Builder shape cache + direct execution |
+| `bench_gate` (`repeated_queries` / `declared_parameters`) | `+1.9%` / `+1.2%` vs raw `sqlite3` | `write_heavy` `+0.1%`, `read_heavy` `-7.9%` |
+| Arrow batch to PostgreSQL binary `COPY` (1,000 rows) | `27.9 us/batch` (`35.8M rows/s`) | Native columnar binary wire framing |
+
 ## Fast Typed Hydration with msgspec.Struct
 
-On latency-critical hot paths, `msgspec.Struct(..., frozen=True, gc=False)` delivers the lowest per-row overhead:
+On latency-critical hot paths, `msgspec.Struct(..., frozen=True, gc=False)` delivers the lowest per-row overhead—within ~3% of plain dictionary rows on a 100-row `SqliteDriver.select()` (`44.4 us` vs `43.1 us`) and `1.75x` faster than Pydantic v2 `BaseModel` (`77.6 us`):
 
 - Avoids per-row Pydantic validator overhead and omits CPython's `PyGC_Head` cyclic garbage-collection header.
 - Flat Pydantic v2 `BaseModel`, `dataclass`, and `attrs` schemas also benefit from direct tuple-row hydration.

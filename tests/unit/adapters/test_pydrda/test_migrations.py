@@ -15,8 +15,6 @@ from sqlspec.adapters.pydrda.migrations import (
 )
 from sqlspec.adapters.pydrda.type_converter import to_db_timestamp, utc_now
 
-pytestmark = pytest.mark.anyio
-
 EXPECTED_TRACKING_DDL = """CREATE TABLE ddl_migrations (
   version_num VARCHAR(32) NOT NULL PRIMARY KEY,
   version_type VARCHAR(16),

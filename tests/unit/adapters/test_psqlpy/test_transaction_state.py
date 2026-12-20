@@ -11,8 +11,6 @@ from sqlspec.adapters.psqlpy.core import PsqlpyStreamSource, build_postgres_stor
 from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
 from sqlspec.exceptions import SQLSpecError
 
-pytestmark = pytest.mark.anyio
-
 
 class _FakeConnection:
     def __init__(self) -> None:

@@ -4,7 +4,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-pytest.importorskip("arrow_odbc")
+from sqlspec.utils.module_loader import import_optional
+
+if import_optional("arrow_odbc") is None:
+    pytest.skip("arrow_odbc native library unavailable", allow_module_level=True)
 
 from arrow_odbc import TextEncoding
 

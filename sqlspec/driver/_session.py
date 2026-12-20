@@ -1,7 +1,7 @@
 """Compiled base session context managers coordinating driver lifecycle."""
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from mypy_extensions import mypyc_attr
 
@@ -17,6 +17,8 @@ __all__ = ("AsyncDriverSessionContext", "SyncDriverSessionContext")
 @mypyc_attr(allow_interpreted_subclasses=True)
 class SyncDriverSessionContext:
     """Base sync context manager coordinating connection acquisition, driver creation, and cleanup."""
+
+    _accepts_driver_class: "ClassVar[bool]" = True
 
     __slots__ = (
         "_acquire_connection",
@@ -96,6 +98,8 @@ class SyncDriverSessionContext:
 @mypyc_attr(allow_interpreted_subclasses=True)
 class AsyncDriverSessionContext:
     """Base async context manager coordinating connection acquisition, driver creation, and cleanup."""
+
+    _accepts_driver_class: "ClassVar[bool]" = True
 
     __slots__ = (
         "_acquire_connection",

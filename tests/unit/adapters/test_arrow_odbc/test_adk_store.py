@@ -6,6 +6,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from sqlspec.utils.module_loader import import_optional
+
+if import_optional("arrow_odbc") is None:
+    pytest.skip("arrow_odbc native library unavailable", allow_module_level=True)
+
 from sqlspec.adapters.arrow_odbc import ArrowOdbcConfig
 from sqlspec.adapters.arrow_odbc.adk import ArrowOdbcADKMemoryStore, ArrowOdbcADKStore
 from sqlspec.adapters.arrow_odbc.adk.store import _Db2AdkSql, _TsqlAdkSql

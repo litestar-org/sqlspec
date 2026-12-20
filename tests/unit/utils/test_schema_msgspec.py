@@ -2,7 +2,8 @@
 
 import datetime as dt
 import sys
-from typing import Annotated, Any
+from collections.abc import Iterator, Mapping
+from typing import Annotated, Any, Generic, TypeVar
 from uuid import UUID
 
 import msgspec
@@ -16,11 +17,15 @@ from sqlspec.utils.schema import (
     _DEFAULT_TYPE_DECODERS,
     _TUPLE_HYDRATE_FALLBACK,
     _default_msgspec_deserializer,
+    _reset_schema_caches,
     to_schema,
+    to_value_type,
+    try_hydrate_tuple_row,
     try_hydrate_tuple_row_to_msgspec,
+    try_hydrate_tuple_rows,
     try_hydrate_tuple_rows_to_msgspec,
 )
-from sqlspec.utils.schema._msgspec import MSGSPEC_CODEC, MsgspecCodec
+from sqlspec.utils.schema._msgspec import MSGSPEC_CODEC, MsgspecCodec, _MsgspecPlan
 from sqlspec.utils.schema._numpy import NumpyConverter
 
 
@@ -171,7 +176,13 @@ def test_msgspec_arbitrary_mapping_keys_are_preserved() -> None:
 
 def test_msgspec_unknown_fields_remain_validation_errors() -> None:
     with pytest.raises(msgspec.ValidationError, match="unknown_field"):
-        to_schema({"child": {"item_name": "a", "item_count": 1}, "unknown_field": True}, schema_type=StrictEnvelope)
+        to_schema({"child": {"itemName": "a", "itemCount": 1}, "unknown_field": True}, schema_type=StrictEnvelope)
+    with pytest.raises(msgspec.ValidationError, match="unknown_field"):
+        to_schema(
+            {"child": {"item_name": "a", "item_count": 1}, "unknown_field": True},
+            schema_type=StrictEnvelope,
+            normalize_nested=True,
+        )
 
 
 def test_msgspec_ambiguous_union_is_not_normalized() -> None:
@@ -248,9 +259,9 @@ def test_top_level_python_names_still_normalize() -> None:
         (list[Any], True),
     ],
 )
-def test_field_type_may_need_nested_normalization_tightened(annotation: Any, expected: bool) -> None:
+def test_field_type_needs_nested_normalization_tightened(annotation: Any, expected: bool) -> None:
     """Scalar containers stay on the fast path while nested Struct or Any containers normalize."""
-    assert MSGSPEC_CODEC.field_type_may_need_nested_normalization(annotation) is expected
+    assert MSGSPEC_CODEC._field_type_needs_nested_normalization(annotation) is expected
 
 
 def test_convert_msgspec_skips_numpy_fallback_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,7 +337,7 @@ class _PostInitStruct(msgspec.Struct):
 )
 def test_tuple_hydration_rejects_array_like_tag_and_post_init(schema_type: type[msgspec.Struct]) -> None:
     """Structs with array_like, tag, tag_field, or __post_init__ must opt out of direct tuple hydration."""
-    assert MSGSPEC_CODEC.field_plan(schema_type)[8] is None
+    assert MSGSPEC_CODEC.get_plan(schema_type).tuple_plan is None
     assert try_hydrate_tuple_row_to_msgspec((1, "a"), ["id", "name"], schema_type) is _TUPLE_HYDRATE_FALLBACK
     assert try_hydrate_tuple_rows_to_msgspec([(1, "a")], ["id", "name"], schema_type) is None
 
@@ -372,10 +383,11 @@ def test_msgspec_codec_partial_cache_eviction_and_reset() -> None:
     dynamic_types = [msgspec.defstruct(f"DynStruct{idx}", [("id", int)]) for idx in range(1025)]
 
     for struct_type in dynamic_types[:1024]:
-        codec.field_plan(struct_type)
+        plan = codec.get_plan(struct_type)
+        assert isinstance(plan, _MsgspecPlan)
     assert len(codec._field_cache) == 1024
 
-    codec.field_plan(dynamic_types[1024])
+    codec.get_plan(dynamic_types[1024])
     assert len(codec._field_cache) == 513
     assert dynamic_types[0] not in codec._field_cache
     assert dynamic_types[511] not in codec._field_cache
@@ -385,6 +397,8 @@ def test_msgspec_codec_partial_cache_eviction_and_reset() -> None:
 
     codec.reset_cache()
     assert len(codec._field_cache) == 0
+    assert len(codec._mapped_plan_cache) == 0
+    assert len(codec._decoder_cache) == 0
 
 
 class _Arity1(msgspec.Struct):
@@ -609,11 +623,12 @@ def test_batch_tuple_hydration_returns_none_on_structural_failures(columns: list
 
 def test_msgspec_field_plan_precomputes_only_nested_fields() -> None:
     """Field plan nested_fields contains only fields requiring nested normalization."""
-    fields, nested_fields, _, _, has_renames, has_nested_struct, _, _, _ = MSGSPEC_CODEC.field_plan(PrefsUser)
-    assert len(fields) == 3
-    assert has_renames is True
-    assert has_nested_struct is True
-    assert tuple(field[0] for field in nested_fields) == ("prefs",)
+    plan = MSGSPEC_CODEC.get_plan(PrefsUser)
+    assert isinstance(plan, _MsgspecPlan)
+    assert len(plan.fields) == 3
+    assert plan.has_renames is True
+    assert plan.has_nested_struct is True
+    assert tuple(field[0] for field in plan.nested_fields) == ("prefs",)
 
 
 @pytest.mark.parametrize(
@@ -654,3 +669,328 @@ def test_numpy_converter_does_not_import_numpy_when_unloaded(monkeypatch: pytest
     assert converter.ndarray_type() is None
     assert converter.convert_recursive(payload) is payload
     assert "numpy" not in sys.modules
+
+
+_GenericT = TypeVar("_GenericT")
+
+
+class _GenericBox(msgspec.Struct, Generic[_GenericT]):
+    value: _GenericT
+    label: str = "default"
+
+
+class _CamelGenericBox(msgspec.Struct, Generic[_GenericT], rename="camel"):
+    item_value: _GenericT
+    item_label: str = "default"
+
+
+class _StrictCamelItem(msgspec.Struct, rename="camel", forbid_unknown_fields=True):
+    item_name: str
+    item_count: int = 0
+
+
+class _SwapAliasStruct(msgspec.Struct):
+    a: str = msgspec.field(name="b")
+    b: str = msgspec.field(name="a")
+
+
+class _KwOnlyStruct(msgspec.Struct, kw_only=True):
+    id: int
+    name: str
+    active: bool = True
+    token: str = msgspec.field(default_factory=lambda: "auto")
+
+
+class _StrictKwOnlyCamelStruct(msgspec.Struct, kw_only=True, rename="camel", forbid_unknown_fields=True):
+    user_id: int
+    display_name: str
+    is_active: bool = True
+
+
+class _PositionalBase(msgspec.Struct):
+    id: int
+
+
+class _MixedKwOnlyChild(_PositionalBase, kw_only=True):
+    label: str
+    note: str = "none"
+
+
+class _MetaConstrainedStruct(msgspec.Struct):
+    id: Annotated[int, msgspec.Meta(gt=0)]
+    name: str
+
+
+class _MetaOptionalConstrainedStruct(msgspec.Struct):
+    id: Annotated[int, msgspec.Meta(gt=0)] | None
+    name: str
+
+
+class _MetaKwOnlyStruct(msgspec.Struct, kw_only=True):
+    id: Annotated[int, msgspec.Meta(gt=0)]
+    name: str
+
+
+class _MetaCamelStruct(msgspec.Struct, rename="camel"):
+    item_id: Annotated[int, msgspec.Meta(gt=0)]
+    item_name: str
+
+
+class _ReadOnlyMap(Mapping[str, Any]):
+    __slots__ = ("_data",)
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def test_tuple_hydration_rename_camel_and_explicit_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rename='camel' and explicit msgspec.field(name=...) hydrate directly and keep encode_name precedence."""
+    _reset_schema_caches()
+    plan = MSGSPEC_CODEC.get_plan(CamelChild)
+    assert plan.tuple_plan is not None
+    assert plan.tuple_plan.is_kw_only is False
+
+    def fail_convert(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("direct tuple hydration should not invoke msgspec.convert on exact leaf matches")
+
+    monkeypatch.setattr(schema_msgspec, "convert", fail_convert)
+
+    assert try_hydrate_tuple_row(("pen", 3), ["item_name", "item_count"], CamelChild) == CamelChild("pen", 3)
+    assert try_hydrate_tuple_row(("pen", 3), ["itemName", "itemCount"], CamelChild) == CamelChild("pen", 3)
+    assert try_hydrate_tuple_rows([("pen", 3), ("ink", 5)], ["item_name", "item_count"], CamelChild) == [
+        CamelChild("pen", 3),
+        CamelChild("ink", 5),
+    ]
+    assert try_hydrate_tuple_rows([(3, "pen")], ["item_count", "item_name"], CamelChild) == [CamelChild("pen", 3)]
+    assert (CamelChild, ("item_count", "item_name")) in MSGSPEC_CODEC._mapped_plan_cache
+
+    assert try_hydrate_tuple_row(("python", "encoded", 2), ["item_name", "itemName", "item_count"], CamelChild) == (
+        CamelChild("encoded", 2)
+    )
+    assert try_hydrate_tuple_row(("encoded", "python", 2), ["itemName", "item_name", "item_count"], CamelChild) == (
+        CamelChild("encoded", 2)
+    )
+    assert try_hydrate_tuple_rows(
+        [("python", "encoded", 2)], ["item_name", "itemName", "item_count"], _StrictCamelItem
+    ) == [_StrictCamelItem("encoded", 2)]
+
+    assert try_hydrate_tuple_row(("Ada",), ["display_name"], ExplicitAliasChild) == ExplicitAliasChild("Ada")
+    assert try_hydrate_tuple_row(("Ada",), ["label"], ExplicitAliasChild) == ExplicitAliasChild("Ada")
+    assert try_hydrate_tuple_row(("py", "enc"), ["display_name", "label"], ExplicitAliasChild) == ExplicitAliasChild(
+        "enc"
+    )
+
+    assert try_hydrate_tuple_row(("val_a", "val_b"), ["a", "b"], _SwapAliasStruct) == _SwapAliasStruct(
+        a="val_b", b="val_a"
+    )
+    assert try_hydrate_tuple_rows([("val_a", "val_b")], ["a", "b"], _SwapAliasStruct) == [
+        _SwapAliasStruct(a="val_b", b="val_a")
+    ]
+
+
+def test_tuple_hydration_kw_only_structs_and_default_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """kw_only=True flat Structs hydrate via cached keyword layouts and invoke default_factory on omission."""
+    _reset_schema_caches()
+    plan = MSGSPEC_CODEC.get_plan(_KwOnlyStruct)
+    assert plan.tuple_plan is not None
+    assert plan.tuple_plan.is_kw_only is True
+
+    counter = 0
+
+    def next_token() -> str:
+        nonlocal counter
+        counter += 1
+        return f"tok-{counter}"
+
+    class _KwFactoryStruct(msgspec.Struct, kw_only=True):
+        id: int
+        name: str
+        token: str = msgspec.field(default_factory=next_token)
+
+    def fail_convert(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("kw_only direct tuple hydration should not invoke msgspec.convert on exact leaf matches")
+
+    monkeypatch.setattr(schema_msgspec, "convert", fail_convert)
+
+    single = try_hydrate_tuple_row((1, "Alice"), ["id", "name"], _KwFactoryStruct)
+    assert single == _KwFactoryStruct(id=1, name="Alice", token="tok-1")
+
+    batch = try_hydrate_tuple_rows([("Bob", 2), ("Cara", 3)], ["name", "id"], _KwFactoryStruct)
+    assert batch == [
+        _KwFactoryStruct(id=2, name="Bob", token="tok-2"),
+        _KwFactoryStruct(id=3, name="Cara", token="tok-3"),
+    ]
+    assert (_KwFactoryStruct, ("name", "id")) in MSGSPEC_CODEC._mapped_plan_cache
+
+    assert try_hydrate_tuple_row((7, "Ada", False, "custom"), ["id", "name", "active", "token"], _KwOnlyStruct) == (
+        _KwOnlyStruct(id=7, name="Ada", active=False, token="custom")
+    )
+    assert try_hydrate_tuple_row((1, "Ada"), ["user_id", "display_name"], _StrictKwOnlyCamelStruct) == (
+        _StrictKwOnlyCamelStruct(user_id=1, display_name="Ada", is_active=True)
+    )
+    assert try_hydrate_tuple_row(
+        (1, "py", "enc"), ["user_id", "display_name", "displayName"], _StrictKwOnlyCamelStruct
+    ) == _StrictKwOnlyCamelStruct(user_id=1, display_name="enc", is_active=True)
+    assert try_hydrate_tuple_row((5, "child"), ["id", "label"], _MixedKwOnlyChild) == _MixedKwOnlyChild(
+        id=5, label="child", note="none"
+    )
+    assert try_hydrate_tuple_row((1,), ["id"], _KwOnlyStruct) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows([(1,)], ["id"], _KwOnlyStruct) is None
+
+
+def test_tuple_hydration_kw_only_batch_coerces_single_failing_row() -> None:
+    """kw_only batch hydration coerces only the row failing leaf checks without discarding valid rows."""
+
+    class _KwDated(msgspec.Struct, kw_only=True):
+        id: int
+        day: dt.date
+
+    rows = [(1, dt.date(2026, 5, 1)), (2, "2026-05-02"), (3, dt.date(2026, 5, 3))]
+    hydrated = try_hydrate_tuple_rows(rows, ["id", "day"], _KwDated)
+    assert hydrated == [
+        _KwDated(id=1, day=dt.date(2026, 5, 1)),
+        _KwDated(id=2, day=dt.date(2026, 5, 2)),
+        _KwDated(id=3, day=dt.date(2026, 5, 3)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "columns", "row"),
+    [
+        pytest.param(_StrictCamelItem, ["item_name", "extra"], ("a", 1), id="rename_camel_forbid_unknown"),
+        pytest.param(_StrictKwOnlyCamelStruct, ["user_id", "display_name", "extra"], (1, "a", 2), id="kw_only_forbid"),
+    ],
+)
+def test_tuple_hydration_forbid_unknown_fields_on_rename_and_kw_only(
+    schema_type: type[msgspec.Struct], columns: list[str], row: tuple[Any, ...]
+) -> None:
+    """forbid_unknown_fields=True rejects unknown columns on rename= and kw_only=True Structs."""
+    assert try_hydrate_tuple_row(row, columns, schema_type) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows([row], columns, schema_type) is None
+
+    result = SQLResult(
+        statement=SQL("SELECT * FROM items"), data=[row], rows_affected=1, column_names=columns, row_format="tuple"
+    )
+    with pytest.raises(msgspec.ValidationError, match="extra"):
+        result.all(schema_type=schema_type)
+    with pytest.raises(msgspec.ValidationError, match="extra"):
+        result.one(schema_type=schema_type)
+
+
+@pytest.mark.parametrize(
+    ("schema_type", "columns", "bad_row"),
+    [
+        pytest.param(_MetaConstrainedStruct, ["id", "name"], (0, "bad"), id="meta_gt_zero"),
+        pytest.param(_MetaOptionalConstrainedStruct, ["id", "name"], (-1, "bad"), id="optional_meta_gt_zero"),
+        pytest.param(_MetaKwOnlyStruct, ["id", "name"], (0, "bad"), id="kw_only_meta"),
+        pytest.param(_MetaCamelStruct, ["item_id", "item_name"], (0, "bad"), id="rename_camel_meta"),
+        pytest.param(
+            Annotated[_Arity2, msgspec.Meta(title="annotated_struct")], ["a", "b"], (1, "ok"), id="annotated_target"
+        ),
+        pytest.param(
+            _GenericBox[Annotated[int, msgspec.Meta(gt=0)]], ["value", "label"], (0, "bad"), id="generic_meta_field"
+        ),
+    ],
+)
+def test_tuple_hydration_never_bypasses_annotated_meta_constraints(
+    schema_type: Any, columns: list[str], bad_row: tuple[Any, ...]
+) -> None:
+    """Annotated[..., Meta(...)] targets and fields never bypass msgspec.convert validation."""
+    assert MSGSPEC_CODEC.get_plan(schema_type).tuple_plan is None
+    assert try_hydrate_tuple_row(bad_row, columns, schema_type) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows([bad_row], columns, schema_type) is None
+
+    if schema_type != Annotated[_Arity2, msgspec.Meta(title="annotated_struct")]:
+        result = SQLResult(
+            statement=SQL("SELECT * FROM items"),
+            data=[bad_row],
+            rows_affected=1,
+            column_names=columns,
+            row_format="tuple",
+        )
+        with pytest.raises(msgspec.ValidationError):
+            result.all(schema_type=schema_type)
+
+
+def test_generic_struct_direct_tuple_hydration_and_validation() -> None:
+    """Parameterized generic Structs hydrate directly and still enforce resolved type parameters."""
+    _reset_schema_caches()
+    plan = MSGSPEC_CODEC.get_plan(_GenericBox[int])
+    assert plan.tuple_plan is not None
+    assert MSGSPEC_CODEC.get_plan(_GenericBox).tuple_plan is None
+
+    assert try_hydrate_tuple_row((42, "ok"), ["value", "label"], _GenericBox[int]) == _GenericBox(value=42, label="ok")
+    assert try_hydrate_tuple_rows([(1,), (2,)], ["value"], _GenericBox[int]) == [
+        _GenericBox(value=1, label="default"),
+        _GenericBox(value=2, label="default"),
+    ]
+    assert try_hydrate_tuple_row((9, "x"), ["item_value", "item_label"], _CamelGenericBox[int]) == _CamelGenericBox(
+        item_value=9, item_label="x"
+    )
+    assert try_hydrate_tuple_row(("wrong", "ok"), ["value", "label"], _GenericBox[int]) is _TUPLE_HYDRATE_FALLBACK
+    with pytest.raises(msgspec.ValidationError):
+        try_hydrate_tuple_rows([(1, "ok"), ("wrong", "bad")], ["value", "label"], _GenericBox[int])
+    assert to_schema({"value": 7}, schema_type=_GenericBox[int]) == _GenericBox(value=7, label="default")
+
+
+def test_convert_skips_redundant_validation_retries_for_single_plain_dict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Single plain dict failing validation on primitive Struct runs convert once; non-dict Mapping still succeeds."""
+
+    class _FlatCount(msgspec.Struct):
+        count: int
+
+    original_convert = schema_msgspec.convert
+    calls = 0
+
+    def counting_convert(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original_convert(*args, **kwargs)
+
+    monkeypatch.setattr(schema_msgspec, "convert", counting_convert)
+    with pytest.raises(msgspec.ValidationError):
+        to_schema({"count": "not-an-int"}, schema_type=_FlatCount)
+    assert calls == 1
+
+    assert to_schema(_ReadOnlyMap({"count": 5}), schema_type=_FlatCount) == _FlatCount(count=5)
+    assert to_schema([{"count": 1}, _ReadOnlyMap({"count": 2})], schema_type=_FlatCount) == [
+        _FlatCount(count=1),
+        _FlatCount(count=2),
+    ]
+
+
+def test_uuid_utils_deserialization_and_lazy_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """uuid_utils.UUID fields coerce cleanly when loaded and never import uuid_utils when unloaded."""
+    _reset_schema_caches()
+    saved_mod = sys.modules.get("uuid_utils")
+    monkeypatch.delitem(sys.modules, "uuid_utils", raising=False)
+    monkeypatch.setattr(schema_msgspec, "_UUID_UTILS_TYPE", None)
+    assert schema_msgspec._resolve_uuid_utils_type() is None
+    assert "uuid_utils" not in sys.modules
+    if saved_mod is not None:
+        monkeypatch.setitem(sys.modules, "uuid_utils", saved_mod)
+
+    pytest.importorskip("uuid_utils")
+    import uuid_utils
+
+    class _FastUuidModel(msgspec.Struct):
+        id: uuid_utils.UUID
+
+    uid_str = "550e8400-e29b-41d4-a716-446655440000"
+    std_uid = UUID(uid_str)
+    fast_uid = uuid_utils.UUID(uid_str)
+
+    assert to_schema({"id": uid_str}, schema_type=_FastUuidModel) == _FastUuidModel(id=fast_uid)
+    assert to_schema({"id": std_uid}, schema_type=_FastUuidModel) == _FastUuidModel(id=fast_uid)
+    assert to_schema({"id": std_uid.bytes}, schema_type=_FastUuidModel) == _FastUuidModel(id=fast_uid)
+    assert to_schema({"id": fast_uid}, schema_type=_FastUuidModel) == _FastUuidModel(id=fast_uid)
+    assert to_value_type(f'{{"id": "{uid_str}"}}', _FastUuidModel) == _FastUuidModel(id=fast_uid)

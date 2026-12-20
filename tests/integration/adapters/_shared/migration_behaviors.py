@@ -7,8 +7,9 @@ from uuid import uuid4
 
 import pytest
 
-from sqlspec.exceptions import MigrationError
+from sqlspec.exceptions import MigrationError, UniqueViolationError
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
+from sqlspec.migrations.schema import metadata_has_index
 from sqlspec.utils.text import quote_identifier
 from tests.integration.adapters._shared._migration_cases import MigrationCase
 
@@ -37,6 +38,11 @@ def _table_ddl(case: MigrationCase, table: str) -> "tuple[str, str]":
         return (
             f"CREATE TABLE {table} (id INT64 NOT NULL, name STRING(255) NOT NULL) PRIMARY KEY (id)",
             f"DROP TABLE IF EXISTS {table}",
+        )
+    if case.uses_teradata_ddl:
+        return (
+            f"CREATE MULTISET TABLE {table} (id INTEGER NOT NULL, name VARCHAR(255) NOT NULL) PRIMARY INDEX (id)",
+            f"DROP TABLE {table}",
         )
     create_sql = f"CREATE TABLE {table} (id INTEGER, name VARCHAR(255) NOT NULL)"
     drop_sql = f"DROP TABLE {table}" if case.uses_db2_ddl else f"DROP TABLE IF EXISTS {table}"
@@ -860,4 +866,286 @@ async def assert_async_extension_reconciliation_contract(make_config: Any, case:
             async with config.provide_session() as driver:
                 await driver.execute_script(drop_smoke_sql)
                 await driver.commit()
+        await config.close_pool()
+
+
+def assert_sync_migration_config_helpers_contract(make_config: Any, case: MigrationCase, tmp_path: Path) -> None:
+    """Sync DatabaseConfig migration helper methods cover init, up, down, current, create, stamp, and fix dry-run."""
+    token, script_location, version_table, table = _migration_paths(case, "helpers", tmp_path)
+    config = _build(make_config, script_location, version_table, token)
+    try:
+        config.init_migrations()
+        assert config.get_current_migration() in (None, "base")
+
+        _write_migration(script_location, "0001_create.py", _create_table_migration(case, table))
+        config.migrate_up()
+        assert config.get_current_migration() == "0001"
+        assert _table_exists_sync(config, table)
+
+        config.migrate_down()
+        assert not _table_exists_sync(config, table)
+
+        config.stamp_migration("0001")
+        assert config.get_current_migration() == "0001"
+        assert not _table_exists_sync(config, table)
+
+        config.create_migration("add helper table", file_type="py")
+        generated = [f for f in Path(script_location).glob("*.py") if "add_helper_table" in f.name]
+        assert len(generated) == 1
+
+        timestamp_dir = tmp_path / f"fix_{token}"
+        fix_config = _build(make_config, str(timestamp_dir), f"{version_table}_fix", f"{token}_fix")
+        try:
+            fix_config.init_migrations()
+            ts_file = timestamp_dir / "20251030120000_timestamp_migration.py"
+            ts_file.write_text(_create_table_migration(case, f"{table}_ts"))
+            fix_config.fix_migrations(dry_run=True, yes=True)
+            assert ts_file.exists()
+            assert not (timestamp_dir / "0001_timestamp_migration.py").exists()
+        finally:
+            fix_config.close_pool()
+    finally:
+        config.close_pool()
+
+
+def _find_migration_files(script_location: str, substring: str) -> list[Path]:
+    return [f for f in Path(script_location).glob("*.py") if substring in f.name]
+
+
+def _write_duplicate_pk_migration(script_location: str, schema: str) -> Path:
+    migration_dir = Path(script_location)
+    migration_dir.mkdir(parents=True, exist_ok=True)
+    migration_file = migration_dir / "0001_duplicate.sql"
+    migration_file.write_text(
+        f"-- name: migrate-0001-up\n"
+        f"CREATE TABLE {schema}.dup (id INTEGER PRIMARY KEY);\n"
+        f"INSERT INTO {schema}.dup VALUES (1);\n"
+        f"INSERT INTO {schema}.dup VALUES (1);\n\n"
+        f"-- name: migrate-0001-down\n"
+        f"DROP TABLE {schema}.dup;\n",
+        encoding="utf-8",
+    )
+    return migration_file
+
+
+def _write_timestamp_migration(timestamp_dir: Path, content: str) -> Path:
+    ts_file = timestamp_dir / "20251030120000_timestamp_migration.py"
+    ts_file.write_text(content, encoding="utf-8")
+    return ts_file
+
+
+def _path_exists(path: Path) -> bool:
+    return path.exists()
+
+
+async def assert_async_migration_config_helpers_contract(make_config: Any, case: MigrationCase, tmp_path: Path) -> None:
+    """Async DatabaseConfig migration helper methods cover init, up, down, current, create, stamp, and fix dry-run."""
+    token, script_location, version_table, table = _migration_paths(case, "helpers", tmp_path)
+    config = _build(make_config, script_location, version_table, token)
+    try:
+        await config.init_migrations()
+        assert await config.get_current_migration() in (None, "base")
+
+        _write_migration(script_location, "0001_create.py", _create_table_migration(case, table))
+        await config.migrate_up()
+        assert await config.get_current_migration() == "0001"
+        assert await _table_exists_async(config, table)
+
+        await config.migrate_down()
+        assert not await _table_exists_async(config, table)
+
+        await config.stamp_migration("0001")
+        assert await config.get_current_migration() == "0001"
+        assert not await _table_exists_async(config, table)
+
+        await config.create_migration("add helper table", file_type="py")
+        generated = _find_migration_files(script_location, "add_helper_table")
+        assert len(generated) == 1
+
+        timestamp_dir = tmp_path / f"fix_{token}"
+        fix_config = _build(make_config, str(timestamp_dir), f"{version_table}_fix", f"{token}_fix")
+        try:
+            await fix_config.init_migrations()
+            ts_file = _write_timestamp_migration(timestamp_dir, _create_table_migration(case, f"{table}_ts"))
+            await fix_config.fix_migrations(dry_run=True, yes=True)
+            assert _path_exists(ts_file)
+            assert not _path_exists(timestamp_dir / "0001_timestamp_migration.py")
+        finally:
+            await fix_config.close_pool()
+    finally:
+        await config.close_pool()
+
+
+async def assert_async_migration_failed_constraint_restores_schema_contract(
+    make_config: Any, case: MigrationCase, tmp_path: Path
+) -> None:
+    """A duplicate-key migration surfaces UniqueViolationError, rolls back DDL, and restores search_path."""
+    if not case.supports_default_schema or case.schema_dialect != "postgres":
+        pytest.skip(f"{case.adapter} does not run PostgreSQL search_path rollback contract")
+    token, script_location, version_table, _table = _migration_paths(case, "failschema", tmp_path)
+    schema = _schema_identifier(f"{case.adapter}_fail")
+    migration_file = _write_duplicate_pk_migration(script_location, schema)
+    config = _build_with_schema(make_config, script_location, version_table, token, default_schema=schema)
+    try:
+        async with config.provide_session() as driver:
+            await driver.execute_script(_create_schema_sql(schema))
+            await driver.commit()
+
+        commands = AsyncMigrationCommands(config)
+        migration = await commands.runner.load_migration(migration_file, "0001")
+        async with config.provide_session() as driver:
+            with pytest.raises(UniqueViolationError):
+                await commands.runner.execute_upgrade(driver, migration, use_transaction=True)
+
+        async with config.provide_session() as driver:
+            assert await driver.select_value("SELECT current_setting('search_path')") == '"$user", public'
+            assert not await _table_exists_in_schema_async(driver, schema, "dup")
+    finally:
+        with contextlib.suppress(Exception):
+            async with config.provide_session() as driver:
+                await driver.execute_script(_drop_schema_sql(schema))
+                await driver.commit()
+        await config.close_pool()
+
+
+def _builtin_reconcile_extension_config(
+    prefix: str, index_suffix: str
+) -> "tuple[dict[str, Any], tuple[str, ...], str]":
+    litestar_table = f"{prefix}_ls"
+    events_table = f"{prefix}_ev"
+    adk_session = f"{prefix}_as"
+    adk_event = f"{prefix}_ae"
+    adk_app_state = f"{prefix}_aa"
+    adk_user_state = f"{prefix}_au"
+    adk_meta = f"{prefix}_am"
+    adk_memory = f"{prefix}_amem"
+    ext: dict[str, Any] = {
+        "litestar": {"migration_mode": "reconcile", "session_table": litestar_table},
+        "events": {"migration_mode": "reconcile", "queue_table": events_table},
+        "adk": {
+            "migration_mode": "reconcile",
+            "enable_memory": True,
+            "session_table": adk_session,
+            "events_table": adk_event,
+            "app_state_table": adk_app_state,
+            "user_state_table": adk_user_state,
+            "metadata_table": adk_meta,
+            "memory_table": adk_memory,
+        },
+    }
+    tables = (adk_memory, adk_meta, adk_user_state, adk_app_state, adk_event, adk_session, events_table, litestar_table)
+    dropped_index = f"idx_{adk_session}_{index_suffix}"
+    return ext, tables, dropped_index
+
+
+def assert_sync_builtin_extension_reconcile_contract(make_config: Any, case: MigrationCase, tmp_path: Path) -> None:
+    """Built-in litestar, events, and adk reconcile mode converges tables and repairs dropped companion indexes."""
+    if not case.supports_builtin_extension_reconcile:
+        pytest.skip(f"{case.id} does not opt into built-in extension reconcile contract")
+    prefix = f"{case.adapter[:4]}_rs_{uuid4().hex[:6]}"
+    mig_table = f"{prefix}_mig"
+    script_location = str(tmp_path / f"mig_{prefix}")
+    ext, tables, dropped_index = _builtin_reconcile_extension_config(prefix, case.reconcile_dropped_index_suffix)
+    adk_session = ext["adk"]["session_table"]
+    config = make_config(
+        script_location=script_location, version_table_name=mig_table, suffix=prefix, extension_config=ext
+    )
+    try:
+        config.migrate_up()
+        with config.provide_session() as driver:
+            if case.reconcile_assert_empty_ledger:
+                existing_tables = {row["table_name"].casefold() for row in driver.data_dictionary.get_tables(driver)}
+                assert {name.casefold() for name in tables}.issubset(existing_tables)
+                assert int(driver.select_value(f"SELECT COUNT(*) FROM {mig_table}")) == 0
+            indexes = driver.data_dictionary.get_indexes(driver, table=adk_session)
+            assert metadata_has_index(indexes, adk_session, dropped_index) is True
+            if case.reconcile_drop_index_uses_if_exists:
+                driver.execute_script(f'DROP INDEX IF EXISTS "{dropped_index}"')
+            else:
+                driver.execute(f"DROP INDEX {dropped_index}")
+            driver.commit()
+            after_drop = driver.data_dictionary.get_indexes(driver, table=adk_session)
+            assert metadata_has_index(after_drop, adk_session, dropped_index) is False
+
+        config.migrate_up()
+        config.migrate_up()
+        with config.provide_session() as driver:
+            restored = driver.data_dictionary.get_indexes(driver, table=adk_session)
+            assert metadata_has_index(restored, adk_session, dropped_index) is True
+            if case.reconcile_assert_empty_ledger:
+                assert int(driver.select_value(f"SELECT COUNT(*) FROM {mig_table}")) == 0
+    finally:
+        with contextlib.suppress(Exception), config.provide_session() as cleanup:
+            with contextlib.suppress(Exception):
+                cleanup.rollback()
+            for table in (*tables, mig_table):
+                try:
+                    if case.reconcile_drop_table_schema:
+                        cleanup.execute_script(f'DROP TABLE IF EXISTS "{case.reconcile_drop_table_schema}"."{table}"')
+                    else:
+                        cleanup.execute(f"DROP TABLE {table}")
+                    cleanup.commit()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        cleanup.rollback()
+        config.close_pool()
+
+
+async def assert_async_builtin_extension_reconcile_contract(
+    make_config: Any, case: MigrationCase, tmp_path: Path
+) -> None:
+    """Async built-in litestar, events, and adk reconcile mode converges tables and repairs dropped companion indexes."""
+    if not case.supports_builtin_extension_reconcile:
+        pytest.skip(f"{case.id} does not opt into built-in extension reconcile contract")
+    prefix = f"{case.adapter[:4]}_ra_{uuid4().hex[:6]}"
+    mig_table = f"{prefix}_mig"
+    script_location = str(tmp_path / f"mig_{prefix}")
+    ext, tables, dropped_index = _builtin_reconcile_extension_config(prefix, case.reconcile_dropped_index_suffix)
+    adk_session = ext["adk"]["session_table"]
+    config = make_config(
+        script_location=script_location, version_table_name=mig_table, suffix=prefix, extension_config=ext
+    )
+    try:
+        await config.migrate_up()
+        async with config.provide_session() as driver:
+            if case.reconcile_assert_empty_ledger:
+                existing_tables = {
+                    row["table_name"].casefold() for row in await driver.data_dictionary.get_tables(driver)
+                }
+                assert {name.casefold() for name in tables}.issubset(existing_tables)
+                assert int(await driver.select_value(f"SELECT COUNT(*) FROM {mig_table}")) == 0
+            indexes = await driver.data_dictionary.get_indexes(driver, table=adk_session)
+            assert metadata_has_index(indexes, adk_session, dropped_index) is True
+            if case.reconcile_drop_index_uses_if_exists:
+                await driver.execute_script(f'DROP INDEX IF EXISTS "{dropped_index}"')
+            else:
+                await driver.execute(f"DROP INDEX {dropped_index}")
+            await driver.commit()
+            after_drop = await driver.data_dictionary.get_indexes(driver, table=adk_session)
+            assert metadata_has_index(after_drop, adk_session, dropped_index) is False
+
+        await config.migrate_up()
+        await config.migrate_up()
+        async with config.provide_session() as driver:
+            restored = await driver.data_dictionary.get_indexes(driver, table=adk_session)
+            assert metadata_has_index(restored, adk_session, dropped_index) is True
+            if case.reconcile_assert_empty_ledger:
+                assert int(await driver.select_value(f"SELECT COUNT(*) FROM {mig_table}")) == 0
+    finally:
+        with contextlib.suppress(Exception):
+            async with config.provide_session() as cleanup:
+                with contextlib.suppress(Exception):
+                    await cleanup.rollback()
+                for table in (*tables, mig_table):
+                    try:
+                        if case.reconcile_drop_table_schema:
+                            await cleanup.execute_script(
+                                f'DROP TABLE IF EXISTS "{case.reconcile_drop_table_schema}"."{table}"'
+                            )
+                        else:
+                            await cleanup.execute(f"DROP TABLE {table}")
+                        await cleanup.commit()
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            await cleanup.rollback()
         await config.close_pool()

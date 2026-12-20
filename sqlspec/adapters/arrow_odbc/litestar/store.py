@@ -1,8 +1,7 @@
 """arrow-odbc Litestar Store implementation."""
 
-import base64
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any
 
 from sqlspec.adapters.arrow_odbc.core import (
     DB2_INDEX_EXISTS_SQL,
@@ -13,27 +12,27 @@ from sqlspec.adapters.arrow_odbc.core import (
 from sqlspec.adapters.arrow_odbc.core import atomic_store_write as _atomic_write
 from sqlspec.adapters.arrow_odbc.core import strip_bracket_quotes as _strip_tsql_quotes
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.litestar.store import (
-    MAX_TABLE_NAME_LENGTH,
-    VALID_TABLE_NAME_PATTERN,
-    BaseSQLSpecStore,
-    CompanionIndex,
-)
+from sqlspec.extensions.litestar.store import BaseSQLSpecStore, BaseSyncSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.utils.text import split_qualified_identifier
 
 if TYPE_CHECKING:
     from sqlspec.adapters.arrow_odbc.config import ArrowOdbcConfig
 
+try:
+    from librt.base64 import b64decode as _b64decode
+    from librt.base64 import b64encode as _b64encode
+except ImportError:
+    from base64 import b64decode as _b64decode
+    from base64 import b64encode as _b64encode
+
 __all__ = ("ArrowOdbcStore",)
 
 _MAX_INLINE_DATA_LENGTH = 3500
 _QUALIFIED_PARTS_MIN = 2
-_MAX_QUALIFIED_PARTS: Final = 2
-_MIN_QUOTED_SEGMENT_LEN: Final = 2
 
 
-class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
+class ArrowOdbcStore(BaseSyncSQLSpecStore["ArrowOdbcConfig"]):
     """Session store using arrow-odbc sessions.
 
     SQL Server statements are used by default; a config whose dialect resolves
@@ -58,42 +57,6 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
     def _chunk_table_name(self) -> str:
         return _build_chunk_table_name(self._table_name)
 
-    async def create_table(self) -> None:
-        """Create the session table if it doesn't exist."""
-        if not self.create_schema_enabled:
-            await self.reconcile_schema()
-            return
-        await self._run_sync(self._create_table)
-        await self.reconcile_schema(assume_existing=True)
-
-    async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        """Get a session value by key."""
-        return await self._run_sync(self._get, key, renew_for)
-
-    async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        """Store a session value."""
-        await self._run_sync(self._set, key, value, expires_in)
-
-    async def delete(self, key: str) -> None:
-        """Delete a session by key."""
-        await self._run_sync(self._delete, key)
-
-    async def delete_all(self) -> None:
-        """Delete all sessions from the store."""
-        await self._run_sync(self._delete_all)
-
-    async def exists(self, key: str) -> bool:
-        """Check if a session key exists and is not expired."""
-        return await self._run_sync(self._exists, key)
-
-    async def expires_in(self, key: str) -> "int | None":
-        """Get the time in seconds until the session expires."""
-        return await self._run_sync(self._expires_in, key)
-
-    async def delete_expired(self) -> int:
-        """Delete all expired sessions."""
-        return await self._run_sync(self._delete_expired)
-
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return primary session table and overflow chunk table SchemaTargets in FK order."""
         return self._sql.schema_targets()
@@ -105,7 +68,7 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
         """Validate 1- or 2-part ODBC session table name."""
-        _validate_arrow_odbc_table_name(table_name)
+        BaseSQLSpecStore._validate_tsql_table_name(table_name)
 
     def _create_table(self) -> None:
         with self._config.provide_session() as driver:
@@ -122,7 +85,7 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
             if row is None:
                 return None
 
-            expires_at = _normalize_utc(_row_value(row, "expires_at", 1))
+            expires_at = _normalize_utc(self._row_value(row, "expires_at", 1))
             if expires_at is not None and expires_at <= datetime.now(UTC):
                 driver.execute(f"DELETE FROM {self._table_name} WHERE session_id = ?", (key,))
                 if store_session.owned:
@@ -136,7 +99,7 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
                     if store_session.owned:
                         driver.commit()
 
-            data = _row_value(row, "data", 0)
+            data = self._row_value(row, "data", 0)
             if data is None:
                 data = self._get_chunked_data(driver, key)
             return _decode_bytes(data)
@@ -159,10 +122,7 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
                 if inline_data is None:
                     for index, chunk in enumerate(_chunk_text(data, _MAX_INLINE_DATA_LENGTH)):
                         driver.execute(
-                            f"""
-                            INSERT INTO {self._chunk_table_name} (session_id, chunk_index, data)
-                            VALUES (?, ?, ?)
-                            """,
+                            f"INSERT INTO {self._chunk_table_name} (session_id, chunk_index, data) VALUES (?, ?, ?)",
                             (key, index, chunk),
                         )
 
@@ -183,21 +143,16 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
 
     def _exists(self, key: str) -> bool:
         with self._store_session_sync() as store_session:
-            driver = store_session.session
-            row = driver.select_one_or_none(*self._sql.exists(key))
-            return row is not None
+            return store_session.session.select_one_or_none(*self._sql.exists(key)) is not None
 
     def _expires_in(self, key: str) -> "int | None":
         with self._store_session_sync() as store_session:
-            driver = store_session.session
-            row = driver.select_one_or_none(f"SELECT expires_at FROM {self._table_name} WHERE session_id = ?", (key,))
+            row = store_session.session.select_one_or_none(
+                f"SELECT expires_at FROM {self._table_name} WHERE session_id = ?", (key,)
+            )
             if row is None:
                 return None
-            expires_at = _normalize_utc(_row_value(row, "expires_at", 0))
-            if expires_at is None:
-                return None
-            remaining = expires_at - datetime.now(UTC)
-            return max(0, int(remaining.total_seconds()))
+            return self._seconds_until_expiry(_normalize_utc(self._row_value(row, "expires_at", 0)))
 
     def _delete_expired(self) -> int:
         with self._store_session_sync() as store_session:
@@ -213,22 +168,14 @@ class ArrowOdbcStore(BaseSQLSpecStore["ArrowOdbcConfig"]):
 
     def _get_chunked_data(self, driver: Any, key: str) -> str:
         rows = driver.select(
-            f"""
-            SELECT data
-            FROM {self._chunk_table_name}
-            WHERE session_id = ?
-            ORDER BY chunk_index
-            """,
-            (key,),
+            f"SELECT data FROM {self._chunk_table_name} WHERE session_id = ? ORDER BY chunk_index", (key,)
         )
-        return "".join(str(_row_value(row, "data", 0) or "") for row in rows)
+        return "".join(str(self._row_value(row, "data", 0) or "") for row in rows)
 
     def _table_ddl(self) -> str:
-        """Get the CREATE TABLE DDL for the configured dialect."""
         return self._sql.table_ddl()
 
     def _drop_table_sql(self) -> "list[str]":
-        """Get the DROP TABLE statements for the configured dialect."""
         return self._sql.drop_statements()
 
 
@@ -244,78 +191,48 @@ class _TsqlSessionSql:
         self._bare_chunk_table = f"{self._bare_table}_chunks"
 
     def create_table(self, driver: Any) -> None:
-        """Create the session tables with the guarded T-SQL batch."""
         driver.execute_script(self.table_ddl())
 
     def renew(self, key: str, expires_at: "datetime") -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement extending a session's expiry."""
         return (
-            f"""
-                        UPDATE {self._table_name}
-                        SET expires_at = ?, updated_at = SYSUTCDATETIME()
-                        WHERE session_id = ?
-                        """,
+            f"UPDATE {self._table_name} SET expires_at = ?, updated_at = SYSUTCDATETIME() WHERE session_id = ?",
             (_format_datetime(expires_at), key),
         )
 
     def insert(self, key: str, data: "str | None", expires_at: "datetime | None") -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement inserting a session row."""
         return (
-            f"""
-                    INSERT INTO {self._table_name} (session_id, data, expires_at)
-                    VALUES (?, ?, ?)
-                    """,
+            f"INSERT INTO {self._table_name} (session_id, data, expires_at) VALUES (?, ?, ?)",
             (key, data, _format_datetime(expires_at)),
         )
 
     def update(self, key: str, data: "str | None", expires_at: "datetime | None") -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement replacing a session row's data and expiry."""
         return (
-            f"""
-                    UPDATE {self._table_name}
-                    SET data = ?, expires_at = ?, updated_at = SYSUTCDATETIME()
-                    WHERE session_id = ?
-                    """,
+            f"UPDATE {self._table_name} SET data = ?, expires_at = ?, updated_at = SYSUTCDATETIME() WHERE session_id = ?",
             (data, _format_datetime(expires_at), key),
         )
 
     def exists(self, key: str) -> "tuple[str, tuple[Any, ...]]":
-        """Get the query selecting an unexpired session."""
         return (
-            f"""
-                SELECT 1 AS exists_flag
-                FROM {self._table_name}
-                WHERE session_id = ?
-                  AND (expires_at IS NULL OR expires_at > SYSUTCDATETIME())
-                """,
+            (
+                f"SELECT 1 AS exists_flag FROM {self._table_name} "
+                "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > SYSUTCDATETIME())"
+            ),
             (key,),
         )
 
     def count_expired(self) -> "tuple[str, tuple[Any, ...]]":
-        """Get the query counting expired sessions."""
         return (
-            f"""
-                    SELECT COUNT(*) AS expired_count
-                    FROM {self._table_name}
-                    WHERE expires_at IS NOT NULL
-                      AND expires_at <= SYSUTCDATETIME()
-                    """,
+            (
+                f"SELECT COUNT(*) AS expired_count FROM {self._table_name} "
+                "WHERE expires_at IS NOT NULL AND expires_at <= SYSUTCDATETIME()"
+            ),
             (),
         )
 
     def delete_expired(self) -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement deleting expired sessions."""
-        return (
-            f"""
-                DELETE FROM {self._table_name}
-                WHERE expires_at IS NOT NULL
-                  AND expires_at <= SYSUTCDATETIME()
-                """,
-            (),
-        )
+        return (f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= SYSUTCDATETIME()", ())
 
     def table_ddl(self) -> str:
-        """Get SQL Server CREATE TABLE SQL with idempotent guards."""
         return f"""
         IF NOT EXISTS (
             SELECT 1
@@ -339,14 +256,12 @@ class _TsqlSessionSql:
 {self._chunk_table_ddl()}"""
 
     def schema_targets(self) -> list[SchemaTarget]:
-        """Build ordered SchemaTargets for the primary session and chunk tables."""
         return [
             SchemaTarget.from_ddl(self._bare_table, self._session_table_ddl(), schema=self._schema, dialect="tsql"),
             SchemaTarget.from_ddl(self._bare_chunk_table, self._chunk_table_ddl(), schema=self._schema, dialect="tsql"),
         ]
 
     def companion_indexes(self) -> list[CompanionIndex]:
-        """Build the guarded T-SQL companion expiry index definition."""
         index_name = f"IX_{self._bare_table}_expires_at"
         ddl = f"""
         IF NOT EXISTS (
@@ -364,7 +279,6 @@ class _TsqlSessionSql:
         return [CompanionIndex(name=index_name, table=self._bare_table, schema=self._schema, ddl=ddl)]
 
     def drop_statements(self) -> "list[str]":
-        """Get SQL Server DROP TABLE statements."""
         chunk_target = f"{self._schema}.{self._bare_chunk_table}"
         table_target = f"{self._schema}.{self._bare_table}"
         return [
@@ -373,7 +287,6 @@ class _TsqlSessionSql:
         ]
 
     def _session_table_ddl(self) -> str:
-        """Get table-only SQL Server CREATE TABLE DDL for the primary session table."""
         return f"""
         IF NOT EXISTS (
             SELECT 1
@@ -393,7 +306,6 @@ class _TsqlSessionSql:
         """
 
     def _chunk_table_ddl(self) -> str:
-        """Get SQL Server CREATE TABLE DDL for the overflow chunks table."""
         return f"""
         IF NOT EXISTS (
             SELECT 1
@@ -426,11 +338,9 @@ class _Db2SessionSql:
         _, self._catalog_chunk_table = split_db2_name(self._chunk_table_name)
 
     def table_ddl(self) -> str:
-        """Get the session table, expiry index and chunk table DDL as one script."""
         return f"{self._session_table_ddl()};\n{self._index_ddl()};\n{self._chunk_table_ddl()}"
 
     def schema_targets(self) -> list[SchemaTarget]:
-        """Build ordered Db2 SchemaTargets for the primary session and chunk tables."""
         schema_name = self._schema or None
         return [
             SchemaTarget.from_ddl(self._catalog_table, self._session_table_ddl(), schema=schema_name, dialect="db2"),
@@ -440,7 +350,6 @@ class _Db2SessionSql:
         ]
 
     def companion_indexes(self) -> list[CompanionIndex]:
-        """Build the Db2 companion expiry index definition."""
         return [
             CompanionIndex(
                 name=self._index_name(), table=self._catalog_table, schema=self._schema or None, ddl=self._index_ddl()
@@ -448,11 +357,9 @@ class _Db2SessionSql:
         ]
 
     def drop_statements(self) -> "list[str]":
-        """Get Db2 DROP TABLE statements."""
         return [f"DROP TABLE {self._chunk_table_name}", f"DROP TABLE {self._table_name}"]
 
     def create_table(self, driver: Any) -> None:
-        """Create each session object the Db2 catalog does not list, one statement at a time."""
         probes = (
             (DB2_TABLE_EXISTS_SQL, self._catalog_table, self._session_table_ddl()),
             (DB2_INDEX_EXISTS_SQL, self._index_name(), self._index_ddl()),
@@ -463,14 +370,12 @@ class _Db2SessionSql:
                 driver.execute(ddl)
 
     def renew(self, key: str, expires_at: "datetime") -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement extending a session's expiry."""
         return (
             f"UPDATE {self._table_name} SET expires_at = ?, updated_at = ? WHERE session_id = ?",
             (db2_timestamp_text(expires_at), _db2_now(), key),
         )
 
     def insert(self, key: str, data: "str | None", expires_at: "datetime | None") -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement inserting a session row."""
         now = _db2_now()
         return (
             (
@@ -481,14 +386,12 @@ class _Db2SessionSql:
         )
 
     def update(self, key: str, data: "str | None", expires_at: "datetime | None") -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement replacing a session row's data and expiry."""
         return (
             f"UPDATE {self._table_name} SET data = ?, expires_at = ?, updated_at = ? WHERE session_id = ?",
             (data, db2_timestamp_text(expires_at), _db2_now(), key),
         )
 
     def exists(self, key: str) -> "tuple[str, tuple[Any, ...]]":
-        """Get the query selecting an unexpired session."""
         return (
             (
                 f"SELECT 1 AS exists_flag FROM {self._table_name} "
@@ -498,14 +401,12 @@ class _Db2SessionSql:
         )
 
     def count_expired(self) -> "tuple[str, tuple[Any, ...]]":
-        """Get the query counting expired sessions."""
         return (
             f"SELECT COUNT(*) AS expired_count FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= ?",
             (_db2_now(),),
         )
 
     def delete_expired(self) -> "tuple[str, tuple[Any, ...]]":
-        """Get the statement deleting expired sessions."""
         return (f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= ?", (_db2_now(),))
 
     def _index_name(self) -> str:
@@ -548,51 +449,6 @@ def _build_chunk_table_name(table_name: str) -> str:
     return f"{table_name}_chunks"
 
 
-def _unwrap_odbc_segment(segment: str) -> str | None:
-    if not segment or segment != segment.strip():
-        return None
-    if segment.startswith("["):
-        if len(segment) < _MIN_QUOTED_SEGMENT_LEN or not segment.endswith("]"):
-            return None
-        inner = segment[1:-1]
-        if "[" in inner or "]" in inner.replace("]]", ""):
-            return None
-        return inner.replace("]]", "]")
-    if segment.startswith('"'):
-        if len(segment) < _MIN_QUOTED_SEGMENT_LEN or not segment.endswith('"'):
-            return None
-        inner = segment[1:-1]
-        if '"' in inner.replace('""', ""):
-            return None
-        return inner.replace('""', '"')
-    return segment
-
-
-def _validate_arrow_odbc_table_name(table_name: str) -> None:
-    """Raise ValueError unless table_name is a valid 1- or 2-part ODBC table identifier."""
-    if not table_name or not table_name.strip():
-        msg = "Table name cannot be empty"
-        raise ValueError(msg)
-    if table_name != table_name.strip():
-        msg = f"Invalid table name: {table_name!r}"
-        raise ValueError(msg)
-    raw_segments = table_name.split(".")
-    if len(raw_segments) > _MAX_QUALIFIED_PARTS:
-        msg = f"Invalid table name: {table_name!r}"
-        raise ValueError(msg)
-    unwrapped: list[str] = []
-    for raw_segment in raw_segments:
-        segment = _unwrap_odbc_segment(raw_segment)
-        if segment is None or len(segment) > MAX_TABLE_NAME_LENGTH or not VALID_TABLE_NAME_PATTERN.fullmatch(segment):
-            msg = f"Invalid table name: {table_name!r}"
-            raise ValueError(msg)
-        unwrapped.append(segment)
-    parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=True)
-    if parts != tuple(unwrapped):
-        msg = f"Invalid table name: {table_name!r}"
-        raise ValueError(msg)
-
-
 def _split_tsql_table_name(table_name: str) -> "tuple[str, str]":
     parts = [_strip_tsql_quotes(part) for part in split_qualified_identifier(table_name, quote_chars='"')]
     if len(parts) < _QUALIFIED_PARTS_MIN:
@@ -602,20 +458,6 @@ def _split_tsql_table_name(table_name: str) -> "tuple[str, str]":
 
 def _db2_now() -> "str | None":
     return db2_timestamp_text(datetime.now(UTC))
-
-
-def _row_value(row: object, key: str, index: int) -> Any:
-    """Return a value from dict-like or sequence-like driver rows."""
-    if isinstance(row, dict):
-        if key in row:
-            return row[key]
-        upper_key = key.upper()
-        if upper_key in row:
-            return row[upper_key]
-        return None
-    if isinstance(row, (list, tuple)) and len(row) > index:
-        return row[index]
-    return getattr(row, key, None)
 
 
 def _normalize_utc(value: Any) -> "datetime | None":
@@ -631,9 +473,7 @@ def _normalize_utc(value: Any) -> "datetime | None":
             return None
     if not isinstance(value, datetime):
         return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _format_datetime(value: "datetime | None") -> "str | None":
@@ -646,7 +486,8 @@ def _format_datetime(value: "datetime | None") -> "str | None":
 
 
 def _encode_bytes(value: bytes) -> str:
-    return base64.b64encode(value).decode("ascii")
+    raw = value if type(value) is bytes else bytes(value)
+    return _b64encode(raw).decode("ascii")
 
 
 def _decode_bytes(value: Any) -> bytes:
@@ -658,7 +499,7 @@ def _decode_bytes(value: Any) -> bytes:
         value = bytes(value).decode("ascii")
     if not isinstance(value, str):
         value = str(value)
-    return base64.b64decode(value.encode("ascii"))
+    return _b64decode(value.encode("ascii"))
 
 
 def _chunk_text(value: str, size: int) -> "list[str]":

@@ -248,6 +248,7 @@ assert all(value is getattr(sqlspec, name) for name, value in zip(names, values)
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.repo_meta
 @pytest.mark.parametrize("relative_path", [entry[0] for entry in _NON_ROOT_BARRELS])
 def test_non_root_barrels_have_no_compiled_warmup(relative_path: str) -> None:
     """Non-root package barrels do not import _COMPILED or run eager warmup loops."""

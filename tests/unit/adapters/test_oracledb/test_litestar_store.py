@@ -194,7 +194,6 @@ def test_oracle_store_set_rolls_back_on_execute_failure() -> None:
     connection.rollback.assert_called_once()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_session_renewal_binds_each_sql_placeholder(is_async: bool) -> None:
     config = MagicMock()
@@ -253,7 +252,6 @@ def test_oracle_stores_build_companion_index_for_bare_table() -> None:
         assert "SQLCODE NOT IN (-955, -1408)" in indexes[0].ddl
 
 
-@pytest.mark.anyio
 async def test_oracle_reconcile_creates_missing_companion_index_sync_and_async() -> None:
     sync_cfg = OracleSyncConfig(
         connection_config={"dsn": "localhost/FREEPDB1"},
@@ -392,7 +390,6 @@ def test_oracle_expiry_seconds_converts_to_float_and_immediate_expiry(
         assert result == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("renew_for", "expected_seconds"),
@@ -440,7 +437,6 @@ async def test_oracle_stores_get_renews_only_for_positive_duration(
         connection.commit.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("expires_in", "expected_seconds"),

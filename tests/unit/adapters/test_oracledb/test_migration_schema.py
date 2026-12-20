@@ -114,7 +114,6 @@ def test_oracle_sync_normalizes_lowercase_identifier() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_oracle_async_migration_schema_hooks() -> None:
     cursor = FakeAsyncCursor()
     driver = OracleAsyncDriver(FakeAsyncConnection(cursor))  # type: ignore[arg-type]
@@ -130,7 +129,6 @@ async def test_oracle_async_migration_schema_hooks() -> None:
     assert OracleAsyncConfig.supports_migration_schemas is True
 
 
-@pytest.mark.anyio
 async def test_oracle_async_has_schema_returns_false_for_missing_user() -> None:
     cursor = FakeAsyncCursor(schema_exists=False)
     driver = OracleAsyncDriver(FakeAsyncConnection(cursor))  # type: ignore[arg-type]
@@ -162,7 +160,6 @@ def oracle_mode(request: pytest.FixtureRequest) -> _OracleMode:
     return _OracleMode(bool(request.param))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("current_schema", "quoted_schema"), RESET_CASES)
 async def test_oracle_reset_restores_captured_schema(
     oracle_mode: _OracleMode, current_schema: str, quoted_schema: str
@@ -175,7 +172,6 @@ async def test_oracle_reset_restores_captured_schema(
     assert cursor.executed[-1] == (f"ALTER SESSION SET CURRENT_SCHEMA = {quoted_schema}", None)
 
 
-@pytest.mark.anyio
 async def test_oracle_second_switch_keeps_first_capture(oracle_mode: _OracleMode) -> None:
     driver, cursor = oracle_mode.session()
 
@@ -187,7 +183,6 @@ async def test_oracle_second_switch_keeps_first_capture(oracle_mode: _OracleMode
     assert cursor.executed[-1] == ('ALTER SESSION SET CURRENT_SCHEMA = "APP_USER"', None)
 
 
-@pytest.mark.anyio
 async def test_oracle_reset_without_switch_is_noop(oracle_mode: _OracleMode) -> None:
     driver, cursor = oracle_mode.session()
 
@@ -249,7 +244,6 @@ def test_oracle_sync_tracker_records_replaced_versions_for_squashed_migrations()
     assert driver.commits == 2
 
 
-@pytest.mark.anyio
 async def test_oracle_async_tracker_records_replaced_versions_for_squashed_migrations() -> None:
     """The async Oracle tracker records replaced versions exactly like the sync tracker."""
     tracker = OracleAsyncMigrationTracker()
@@ -304,7 +298,6 @@ class _AsyncScriptRecordingDataDictionary:
         return _ScriptRecordingDataDictionary().get_columns(_driver, _table, schema=schema)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_oracle_ensure_tracking_table_escapes_single_quotes_in_quoted_identifier(is_async: bool) -> None:
     """Quoted Oracle tracker table names containing apostrophes double single quotes inside EXECUTE IMMEDIATE."""
@@ -348,7 +341,6 @@ def test_oracle_ensure_tracking_table_rejects_malformed_mutated_version_table() 
         tracker.ensure_tracking_table(RecordingSyncDriver())  # type: ignore[arg-type]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_oracle_add_missing_replaces_column_quotes_uppercase_identifier(is_async: bool) -> None:
     """Adding missing migration columns quotes uppercase Oracle identifiers so queries match."""

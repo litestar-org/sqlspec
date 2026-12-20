@@ -10,21 +10,19 @@ import math
 from collections.abc import Generator
 
 import pytest
-from pytest_databases.docker.postgres import PostgresService
+from pytest_databases.types import PostgresServiceProtocol
 
 from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver
 from sqlspec.core import SQLResult
 from tests.integration.fixtures.adbc import xfail_if_driver_missing
+from tests.integration.fixtures.postgres import _adbc_postgres_uri
 
 
 @pytest.fixture
-def postgresql_session(postgres_service: "PostgresService") -> Generator[AdbcDriver, None, None]:
+def postgresql_session(postgres_any_service: PostgresServiceProtocol) -> Generator[AdbcDriver, None, None]:
     """PostgreSQL ADBC session fixture."""
     config = AdbcConfig(
-        connection_config={
-            "uri": f"postgres://{postgres_service.user}:{postgres_service.password}@{postgres_service.host}:{postgres_service.port}/{postgres_service.database}",
-            "driver_name": "adbc_driver_postgresql",
-        }
+        connection_config={"uri": _adbc_postgres_uri(postgres_any_service), "driver_name": "adbc_driver_postgresql"}
     )
 
     with config.provide_session() as session:
@@ -59,7 +57,6 @@ def duckdb_session() -> Generator[AdbcDriver, None, None]:
         raise
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
 def test_postgresql_specific_features(postgresql_session: AdbcDriver) -> None:
     """Test PostgreSQL-specific features with ADBC."""
@@ -111,7 +108,6 @@ def test_postgresql_specific_features(postgresql_session: AdbcDriver) -> None:
     postgresql_session.execute_script("DROP TABLE IF EXISTS pg_test_adbc")
 
 
-@pytest.mark.xdist_group("sqlite")
 @pytest.mark.adbc
 def test_sqlite_adbc_specific_features(sqlite_session: AdbcDriver) -> None:
     """Test SQLite-specific features with ADBC."""
@@ -166,7 +162,6 @@ def test_sqlite_adbc_specific_features(sqlite_session: AdbcDriver) -> None:
     assert func_row["version"] is not None
 
 
-@pytest.mark.xdist_group("duckdb")
 @pytest.mark.adbc
 @xfail_if_driver_missing
 def test_duckdb_specific_features(duckdb_session: AdbcDriver) -> None:

@@ -7,6 +7,28 @@ important operational fixes.
 
 ## Recent Updates
 
+### Unreleased
+
+**Added:**
+
+* Consolidated event-loop discovery, thread-pool bridging, portal management, and cancellation-safe cleanup into `sqlspec.utils.concurrency` (`create_event_loop`, `create_runner`, `run_async`, `shield_cleanup`, `checkpoint`, `current_task_id`, `PortalProvider`, `PortalManager`, `CapacityLimiter`, `SyncLoopShardedResource`, `AsyncLoopShardedResource`). Added `SQLSPEC_LOOP` backend selection (`auto`, `asyncio`, `uvloop`, `winloop`, `rloop`, `zuvloop`, or `module:factory`) with automatic GIL quarantine on free-threaded Python.
+* Extracted compiled `sqlspec.driver._pool` shared synchronous connection pool primitives across synchronous adapters.
+* Added permanent two-tier AST architectural import boundary checks (`tests/unit/test_import_boundaries.py`), parameterized adapter unit contract suites (`tests/unit/adapters/_contracts/`), multi-threaded and free-threaded stress tests (`tests/unit/core/test_free_threading.py`), and a non-blocking Python `3.14t` (`PYTHON_GIL=0`, `--only-binary :all:`) job in `.github/workflows/ci-full.yml`.
+
+**Changed:**
+
+* Removed runtime and test `anyio` usage in favor of standard-library `asyncio` and `sqlspec.utils.concurrency`. Test execution now uses scoped `asyncio.Runner(loop_factory=create_event_loop)` instances with `-p no:anyio` and a global Ruff `TID251` ban on `anyio` imports.
+* Optimized core execution, parameter dispatch, serialization, wire framing, and compiled hot paths: eliminated `QueryCache` alternating-query eviction stalls, unified `StatementCacheHolder` with `_execute_many_cache`, added O(1) coercion version dispatch and precomputed parameter slots, adopted native `librt.threading.Lock` and `librt` `time`/`random`/`base64`/`vec` primitives across compiled modules, optimized PostgreSQL binary COPY framing, synchronized global registries, caches, and SQLGlot transforms for free-threading, and deferred eager adapter, storage, and migration import cascades.
+* Consolidated declarative Litestar session and Events store templates, removed dead internal helpers and `*_impl`/`*Impl` identifiers, and adopted `Final`, `@final`, and `acyclic=True` with isolated PyArrow boundaries across compiled modules.
+* Modularized shared integration contracts into `tests/integration/adapters/_shared/behaviors/` and `tests/integration/fixtures/cases/`, onboarded all adapter families onto `test_shared.py` with `CONTRACT_OWNED_REMOVED_TEST_PATHS`, added `SHARD_EMBEDDED` (including ADBC) and `SHARD_LOCAL_ENTERPRISE`, adopted `pytest-databases>=0.22.0` with `--postgres-backend=embedded` and xdist template isolation, retired the default compiled ADBC test skip and legacy `mypy 2.5.0` compiled workarounds (`_StopAsync`, `PsycopgSyncListenerHub` `native_class=False`, and dual-path `StringWriter` migration checksums), expanded `canary-mypyc` to run compiled-compatible unit and containerless `sqlite`/`duckdb`/`adbc`/`cli`/`builder`/`migrations` suites against the compiled wheel, enforced real coverage floors on the unit and embedded canary with `sigterm = true` xdist combining, and re-enabled `mypy` `no-untyped-def`, `return-value`, and `unused-ignore` checks on `tests/unit/adapters/_contracts/` and `tests/integration/adapters/_shared/`.
+
+**Fixed:**
+
+* Fixed compiled-runtime bugs surfaced on `mypy 2.5.0` wheels: `TypeCoercionCapabilities` `Final` + `__setattr__` conflict, `LRUCache.get_raw` unboxed tuple identity comparison, `CacheConfig` `Final` mutability, `OperationProfile`/`CompiledSQL`/`CacheKey`/`ExplainOptions`/`DecodedCursor`/`StackOperation`/`StatementStack`/`BuiltQuery` pickling and deepcopy via `__reduce__`, DDL forbidden-node typing and native validation boundaries (`CreateSequence`, clause identifiers, `sql.round`/`lag`/`lead`, `order_by(nulls=...)`, `rrf_k`, `Portal` timeout, ADK pruning), Litestar `require_tenant` `_UnsetType` sentinel typing, `driver._wire` `bytearray` encoder compatibility, Pydantic `Sequence[str]` column names, CockroachDB rollback exception `__context__` preservation, and `mypyc_smoke.py` optional native library `OSError` guards.
+
+* Fixed `ParameterProcessor` and `ParameterValidator` pickling and deepcopy via `__reduce__`, preserved `SQLCommenter` wire SQL on cache hits, unlocked Oracle raw-select and prevented Oracle double execution, unlocked ADBC and Psqlpy `execute_many` cache-hit executors, rebound `ProcessedState` reset sentinels, and aligned flat batch schema hydration and defaulted renamed JSON fields.
+* Fixed sync pool nested-discard and exception-safety cleanup, `FILE://` storage pipeline cache checks, `asyncpg` metadata copy-on-write mutation, and optional native driver `OSError` guards during test collection.
+
 ### v0.77.0 - ADK deprecation, module relocations, mypy 2.5.0, and CI canary funnel
 
 **Breaking changes:**

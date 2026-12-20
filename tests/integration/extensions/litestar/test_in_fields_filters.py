@@ -207,7 +207,6 @@ def test_litestar_in_fields_single_value() -> None:
             assert data["values"] == ["active"]
 
 
-@pytest.mark.anyio
 async def test_litestar_qualified_column_search_filter() -> None:
     """Verify that filtering on a qualified column name in a JOIN works correctly with SearchFilter."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -251,7 +250,6 @@ async def test_litestar_qualified_column_search_filter() -> None:
             assert data["items"][0]["parent_name"] == "parent1"
 
 
-@pytest.mark.anyio
 async def test_litestar_qualified_column_order_by_filter() -> None:
     """Verify that filtering on a qualified column name in a JOIN works correctly with OrderByFilter."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -296,7 +294,6 @@ async def test_litestar_qualified_column_order_by_filter() -> None:
             assert items[1]["name"] == "a"
 
 
-@pytest.mark.anyio
 async def test_litestar_order_by_accepts_camelized_sort_field_alias() -> None:
     """Camelized orderBy values normalize to SQL-facing fields before filtering."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -331,7 +328,6 @@ async def test_litestar_order_by_accepts_camelized_sort_field_alias() -> None:
             assert [item["id"] for item in items] == [3, 1, 2]
 
 
-@pytest.mark.anyio
 async def test_litestar_order_by_accepts_dotted_camelized_sort_field_alias() -> None:
     """Qualified dotted orderBy fields accept dotted camel aliases."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -369,7 +365,6 @@ async def test_litestar_order_by_accepts_dotted_camelized_sort_field_alias() -> 
             assert [item["id"] for item in snake_response.json()["items"]] == [2, 1, 3]
 
 
-@pytest.mark.anyio
 async def test_litestar_order_by_invalid_alias_error_uses_display_aliases() -> None:
     """Invalid alias errors list wire aliases instead of raw snake_case fields."""
     sql = SQLSpec()

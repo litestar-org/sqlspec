@@ -24,13 +24,18 @@ __all__ = (
     "decode_arrow_payload",
     "decode_shard_in_process_worker",
     "encode_arrow_payload",
+    "encode_arrow_source_to_bytes",
     "encode_arrow_to_async_sink",
     "encode_arrow_to_sink",
     "init_spawn_worker_thread_budget",
     "join_shielded",
+    "make_arrow_buffer_reader",
+    "read_parquet_buffer",
+    "read_parquet_table",
     "read_shard_bytes_and_decode",
     "resolve_parquet_use_dictionary",
     "validate_arrow_write_options",
+    "write_arrow_table_to_parquet",
 )
 
 
@@ -366,6 +371,54 @@ async def encode_arrow_to_async_sink(
         if callable(data_close):
             with contextlib.suppress(Exception):
                 data_close()
+
+
+def encode_arrow_source_to_bytes(
+    source: Any,
+    format_choice: StorageFormat,
+    *,
+    compression: str | None = None,
+    write_options: "dict[str, Any] | None" = None,
+) -> tuple[bytes, int]:
+    """Encode an Arrow table, batch, or batch stream to bytes and return row count."""
+    pa = import_pyarrow()
+    sink = pa.BufferOutputStream()
+    _bytes_written, rows_written = encode_arrow_to_sink(
+        source, sink, format_hint=format_choice, compression=compression, write_options=write_options
+    )
+    buffer = sink.getvalue()
+    result_bytes: bytes = buffer.to_pybytes()
+    return result_bytes, rows_written
+
+
+def write_arrow_table_to_parquet(table: Any, where: Any, *, pq_module: Any = None) -> None:
+    """Write a PyArrow Table to a filesystem path or writable binary buffer as Parquet.
+
+    Args:
+        table: PyArrow Table to write.
+        where: Filesystem path or writable binary buffer.
+        pq_module: Optional ``pyarrow.parquet`` module override.
+    """
+    pq = pq_module if pq_module is not None else import_pyarrow_parquet()
+    pq.write_table(table, where)
+
+
+def read_parquet_table(source: Any, *, pq_module: Any = None, **kwargs: Any) -> "ArrowTable":
+    """Read a Parquet table from a path, file-like stream, or Arrow buffer reader."""
+    pq = pq_module if pq_module is not None else import_pyarrow_parquet()
+    return cast("ArrowTable", pq.read_table(source, **kwargs))
+
+
+def read_parquet_buffer(data: Any, *, pq_module: Any = None, **kwargs: Any) -> "ArrowTable":
+    """Read a Parquet table from an in-memory bytes or buffer object via ``BufferReader``."""
+    pa = import_pyarrow()
+    pq = pq_module if pq_module is not None else import_pyarrow_parquet()
+    return cast("ArrowTable", pq.read_table(pa.BufferReader(data), **kwargs))
+
+
+def make_arrow_buffer_reader(data: Any) -> Any:
+    """Wrap a bytes-like object in a zero-copy ``pyarrow.BufferReader``."""
+    return import_pyarrow().BufferReader(data)
 
 
 def encode_arrow_payload(

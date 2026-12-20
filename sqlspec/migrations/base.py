@@ -73,7 +73,6 @@ _LEASE_LOCK_DIALECTS: Final[frozenset[str]] = frozenset({
 })
 _UNSUPPORTED_LOCK_DIALECTS: Final[frozenset[str]] = frozenset({"bigquery", "databricks", "snowflake"})
 _DEFAULT_LOCK_LEASE_SECONDS: Final[int] = 900
-_LEASE_POLL_INTERVAL_SECONDS: Final[float] = 0.25
 _PG_RELATION_GUARD_SQL: Final[str] = (
     "SELECT "
     "c.relkind::text AS relkind, "

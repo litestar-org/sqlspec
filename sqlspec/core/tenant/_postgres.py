@@ -19,6 +19,7 @@ DEFAULT_TENANT_KEY: Final = "app.current_tenant_id"
 DEFAULT_SEARCH_PATH_RESTORE: Final = '"$user", public'
 _SCHEMA_NAME: Final = re.compile(r"[a-z_][a-z0-9_]*")
 _NUMERIC_PLACEHOLDER: Final = re.compile(r"\$(\d+)")
+_PYFORMAT_PARAM_NAMES: Final[tuple[str, ...]] = tuple(f"p{i}" for i in range(1, 33))
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -62,27 +63,38 @@ class PostgresTenantSettings:
 
     def prepare_checkout(self, payload: TenantContextPayload) -> tuple[str, tuple[str, ...]]:
         """Validate a payload and return the management SQL with bound values."""
-        if payload.variables.keys() - self._variable_keys.keys():
+        variables = payload.variables
+        if not variables:
+            if self._schema_resolver is None:
+                sql = self._default_checkout_sql if not self._variable_keys else _build_setting_query(1)
+                return sql, (self._tenant_key, payload.tenant_id)
+            schema = self._schema_resolver(payload)
+            if not isinstance(schema, str) or _SCHEMA_NAME.fullmatch(schema) is None:
+                msg = "Tenant schema must match [a-z_][a-z0-9_]*"
+                raise TenantContextError(msg)
+            sql = self._default_checkout_sql if not self._variable_keys else _build_setting_query(2)
+            return sql, (self._tenant_key, payload.tenant_id, "search_path", quote_identifier(schema))
+        if variables.keys() - self._variable_keys.keys():
             msg = "Tenant payload contains an unmapped session variable"
             raise TenantContextError(msg)
-        pairs = [(self._tenant_key, payload.tenant_id)]
-        pairs.extend(
-            (self._variable_keys[key], payload.variables[key])
-            for key in self._sorted_variable_keys
-            if key in payload.variables
-        )
+        params: list[str] = [self._tenant_key, payload.tenant_id]
+        for key in self._sorted_variable_keys:
+            if key in variables:
+                params.append(self._variable_keys[key])
+                params.append(variables[key])
         if self._schema_resolver is not None:
             schema = self._schema_resolver(payload)
             if not isinstance(schema, str) or _SCHEMA_NAME.fullmatch(schema) is None:
                 msg = "Tenant schema must match [a-z_][a-z0-9_]*"
                 raise TenantContextError(msg)
-            pairs.append(("search_path", quote_identifier(schema)))
+            params.append("search_path")
+            params.append(quote_identifier(schema))
         sql = (
             self._default_checkout_sql
-            if len(payload.variables) == len(self._variable_keys)
-            else _build_setting_query(len(pairs))
+            if len(variables) == len(self._variable_keys)
+            else _build_setting_query(len(params) // 2)
         )
-        return sql, tuple(part for pair in pairs for part in pair)
+        return sql, tuple(params)
 
     def capture(
         self, payload: TenantContextPayload, params: Sequence[str], row: Sequence[str | None] | None
@@ -125,6 +137,9 @@ def pyformat_query(sql: str) -> bytes:
 
 def pyformat_binds(params: Sequence[str]) -> dict[str, str]:
     """Name positional management values for a pyformat statement."""
+    count = len(params)
+    if count <= len(_PYFORMAT_PARAM_NAMES):
+        return {_PYFORMAT_PARAM_NAMES[i]: params[i] for i in range(count)}
     return {f"p{i}": value for i, value in enumerate(params, 1)}
 
 

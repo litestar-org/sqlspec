@@ -1,8 +1,8 @@
 """SQLite database configuration with thread-local connections."""
 
-import asyncio
 import contextlib
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -20,7 +20,15 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable
+
+try:
+    from librt.threading import Lock as _Lock
+    from librt.time import time as _now
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+    from time import time as _now
 
 __all__ = ("SqliteConnectionPool",)
 
@@ -133,7 +141,7 @@ class SqliteConnectionPool:
         self._checked_out_count = 0
         self._connection_depths: dict[SqliteConnection, int] = {}
         self._generation = 0
-        self._registry_lock = threading.Lock()
+        self._registry_lock = _Lock()
         self._enable_optimizations = enable_optimizations
         self._enable_foreign_keys = enable_foreign_keys
         self._recycle_seconds = recycle_seconds
@@ -576,7 +584,7 @@ class SqliteConnectionPool:
             holder.generation = self._generation
 
         conn = getattr(holder, "connection", None)
-        now = time.time()
+        now = _now()
         if conn is None:
             return self._bind_holder_connection(holder, task, now)
 
@@ -757,8 +765,11 @@ class _ConnectionIdentity:
 
 def _current_async_task() -> "asyncio.Task[Any] | None":
     """Return the active asyncio Task when running inside an event loop, otherwise None."""
-    loop = asyncio._get_running_loop()
-    return asyncio.current_task(loop) if loop is not None else None
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is None:
+        return None
+    loop = asyncio_mod._get_running_loop()
+    return cast("asyncio.Task[Any] | None", asyncio_mod.current_task(loop)) if loop is not None else None
 
 
 def _classify_memory_mode(connection_parameters: "Mapping[str, Any]") -> "tuple[bool, bool]":

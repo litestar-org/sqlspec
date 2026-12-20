@@ -23,7 +23,7 @@ import datetime as dt
 import re
 from abc import abstractmethod
 from collections import abc
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, TypeAlias, cast, final
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -149,15 +149,21 @@ class StatementFilter:
         Returns:
             List of resolved parameter names (same length as proposed_names)
         """
-        parameters = statement.parameters
-        existing_params = (
-            set(parameters.keys()) if isinstance(parameters, dict) else set(statement.named_parameters.keys())
-        )
+        if not statement._positional_parameters and not statement._is_cache_direct:
+            named_params = statement._named_parameters
+            if not named_params and len(proposed_names) <= 1:
+                return list(proposed_names)
+            existing_params = set(named_params)
+        else:
+            parameters = statement.parameters
+            existing_params = (
+                set(parameters.keys()) if isinstance(parameters, dict) else set(statement.named_parameters.keys())
+            )
 
-        resolved_names = []
+        resolved_names: list[str] = []
         for name in proposed_names:
             if name in existing_params:
-                unique_suffix = str(uuid4()).replace("-", "")[:8]
+                unique_suffix = uuid4().hex[:8]
                 resolved_name = f"{name}_{unique_suffix}"
             else:
                 resolved_name = name
@@ -296,6 +302,7 @@ class _DatetimeBoundFilter(StatementFilter):
         return (self._field_name, self._upper_value, self._lower_value)
 
 
+@final
 class BeforeAfterFilter(_DatetimeBoundFilter):
     """Filter for datetime range queries.
 
@@ -327,6 +334,7 @@ class BeforeAfterFilter(_DatetimeBoundFilter):
         return self._lower_value
 
 
+@final
 class OnBeforeAfterFilter(_DatetimeBoundFilter):
     """Filter for inclusive datetime range queries.
 
@@ -448,6 +456,7 @@ class InCollectionFilter(InAnyFilter[T]):
     _parameter_suffix: ClassVar[str] = "in"
 
 
+@final
 class ChoicesFilter(InCollectionFilter[T]):
     """Filter for field matching a defined set of choice values.
 
@@ -459,6 +468,7 @@ class ChoicesFilter(InCollectionFilter[T]):
     _parameter_suffix: ClassVar[str] = "choices"
 
 
+@final
 class NotInCollectionFilter(InAnyFilter[T]):
     """Filter for NOT IN clause queries.
 
@@ -471,6 +481,7 @@ class NotInCollectionFilter(InAnyFilter[T]):
     _parameter_suffix: ClassVar[str] = "notin"
 
 
+@final
 class AnyCollectionFilter(InAnyFilter[T]):
     """Filter for PostgreSQL-style ANY clause queries.
 
@@ -484,6 +495,7 @@ class AnyCollectionFilter(InAnyFilter[T]):
     _parameter_suffix: ClassVar[str] = "any"
 
 
+@final
 class NotAnyCollectionFilter(InAnyFilter[T]):
     """Filter for PostgreSQL-style NOT ANY clause queries.
 
@@ -506,6 +518,7 @@ class PaginationFilter(StatementFilter):
         raise NotImplementedError
 
 
+@final
 class LimitOffsetFilter(PaginationFilter):
     """Filter for LIMIT and OFFSET clauses.
 
@@ -570,6 +583,8 @@ class LimitOffsetFilter(PaginationFilter):
         return (self._limit, self._offset)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class CursorKey:
     """Declare a sort key and its result-column name.
 
@@ -689,6 +704,7 @@ def normalize_cursor_keys(keys: CursorKeys) -> tuple[CursorKey, ...]:
     return tuple(normalized)
 
 
+@final
 class CursorFilter(PaginationFilter):
     """Paginate by ordered keys whose last key uniquely identifies each row.
 
@@ -940,6 +956,7 @@ class CursorFilter(PaginationFilter):
         return self._keys, self._limit, self._cursor, self._secret, self._ttl, self._encrypted
 
 
+@final
 class OrderByFilter(StatementFilter):
     """Filter for ORDER BY clauses.
 
@@ -1172,6 +1189,7 @@ class SearchFilter(_TextSearchFilter):
     _set_param_name: ClassVar[str] = "search_value"
 
 
+@final
 class NotInSearchFilter(SearchFilter):
     """Filter for negated text search queries.
 
@@ -1187,6 +1205,7 @@ class NotInSearchFilter(SearchFilter):
     _set_param_name: ClassVar[str] = "not_search_value"
 
 
+@final
 class NullFilter(StatementFilter):
     """Filter for IS NULL queries.
 
@@ -1216,6 +1235,7 @@ class NullFilter(StatementFilter):
         return (self._field_name,)
 
 
+@final
 class NotNullFilter(StatementFilter):
     """Filter for IS NOT NULL queries.
 
@@ -1246,6 +1266,7 @@ class NotNullFilter(StatementFilter):
         return (self._field_name,)
 
 
+@final
 class BooleanFilter(StatementFilter):
     """Filter for boolean comparison queries.
 

@@ -47,6 +47,82 @@ DIALECT_DB2: Final = "db2"
 DIALECT_MSSQL: Final = "mssql"
 DIALECT_TERADATA: Final = "teradata"
 
+_DIALECT_COLUMN_TYPES: Final[dict[str, tuple[str, str, str]]] = {
+    DIALECT_TERADATA: ("JSON", "JSON", "TIMESTAMP(6) WITH TIME ZONE"),
+    DIALECT_POSTGRESQL: ("JSONB", "JSONB", "TIMESTAMPTZ"),
+    DIALECT_DUCKDB: ("JSON", "JSON", "TIMESTAMP"),
+    DIALECT_BIGQUERY: ("JSON", "JSON", "TIMESTAMP"),
+    DIALECT_SNOWFLAKE: ("VARIANT", "VARIANT", "TIMESTAMP_TZ"),
+    DIALECT_ORACLE: ("CLOB", "CLOB", "TIMESTAMP WITH TIME ZONE"),
+    DIALECT_DB2: ("CLOB(1M)", "CLOB(1M)", "TIMESTAMP"),
+    DIALECT_MSSQL: ("NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIME2"),
+}
+
+_DIALECT_TABLE_DDL: Final[dict[str, str]] = {
+    DIALECT_TERADATA: (
+        "CREATE MULTISET TABLE {table} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, "
+        "channel VARCHAR(128) NOT NULL, payload_json JSON NOT NULL, metadata_json JSON, "
+        "status VARCHAR(32) DEFAULT 'pending' NOT NULL, "
+        "available_at TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
+        "lease_expires_at TIMESTAMP(6) WITH TIME ZONE, attempts INTEGER DEFAULT 0 NOT NULL, "
+        "created_at TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
+        "acknowledged_at TIMESTAMP(6) WITH TIME ZONE)"
+    ),
+    DIALECT_BIGQUERY: (
+        "CREATE TABLE IF NOT EXISTS {table} (event_id STRING NOT NULL, channel STRING NOT NULL, "
+        "payload_json JSON NOT NULL, metadata_json JSON, status STRING NOT NULL DEFAULT 'pending', "
+        "available_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), lease_expires_at TIMESTAMP, "
+        "attempts INT64 NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
+        "acknowledged_at TIMESTAMP) CLUSTER BY channel, status, available_at"
+    ),
+    DIALECT_SNOWFLAKE: (
+        "CREATE TABLE IF NOT EXISTS {table} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, "
+        "channel VARCHAR(128) NOT NULL, payload_json VARIANT NOT NULL, metadata_json VARIANT, "
+        "status VARCHAR(32) NOT NULL DEFAULT 'pending', "
+        "available_at TIMESTAMP_TZ NOT NULL DEFAULT CURRENT_TIMESTAMP(), lease_expires_at TIMESTAMP_TZ, "
+        "attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP_TZ NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
+        "acknowledged_at TIMESTAMP_TZ)"
+    ),
+    DIALECT_DUCKDB: (
+        "CREATE TABLE IF NOT EXISTS {table} (event_id VARCHAR(64) PRIMARY KEY, "
+        "channel VARCHAR(128) NOT NULL, payload_json JSON NOT NULL, metadata_json JSON, "
+        "status VARCHAR(32) NOT NULL DEFAULT 'pending', "
+        "available_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, lease_expires_at TIMESTAMP, "
+        "attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "acknowledged_at TIMESTAMP)"
+    ),
+    DIALECT_POSTGRESQL: (
+        "CREATE TABLE IF NOT EXISTS {table} (event_id VARCHAR(64) PRIMARY KEY, "
+        "channel VARCHAR(128) NOT NULL, payload_json JSONB NOT NULL, metadata_json JSONB, "
+        "status VARCHAR(32) NOT NULL DEFAULT 'pending', "
+        "available_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, lease_expires_at TIMESTAMPTZ, "
+        "attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "acknowledged_at TIMESTAMPTZ)"
+    ),
+    DIALECT_ORACLE: (
+        "CREATE TABLE {table} (event_id VARCHAR2(64) PRIMARY KEY, channel VARCHAR2(128) NOT NULL, "
+        "payload_json CLOB NOT NULL, metadata_json CLOB, status VARCHAR2(32) DEFAULT 'pending' NOT NULL, "
+        "available_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
+        "lease_expires_at TIMESTAMP WITH TIME ZONE, attempts NUMBER(10) DEFAULT 0 NOT NULL, "
+        "created_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, "
+        "acknowledged_at TIMESTAMP WITH TIME ZONE)"
+    ),
+    DIALECT_DB2: (
+        "CREATE TABLE {table} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, channel VARCHAR(128) NOT NULL, "
+        "payload_json CLOB(1M) NOT NULL, metadata_json CLOB(1M), status VARCHAR(32) NOT NULL DEFAULT 'pending', "
+        "available_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP, lease_expires_at TIMESTAMP, "
+        "attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP, "
+        "acknowledged_at TIMESTAMP)"
+    ),
+    DIALECT_MSSQL: (
+        "CREATE TABLE {table} (event_id NVARCHAR(64) NOT NULL PRIMARY KEY, channel NVARCHAR(128) NOT NULL, "
+        "payload_json NVARCHAR(MAX) NOT NULL, metadata_json NVARCHAR(MAX), "
+        "status NVARCHAR(32) NOT NULL DEFAULT 'pending', available_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(), "
+        "lease_expires_at DATETIME2, attempts INT NOT NULL DEFAULT 0, "
+        "created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(), acknowledged_at DATETIME2)"
+    ),
+}
+
 
 class AdbcEventQueueStore(BaseEventQueueStore["AdbcConfig"]):
     """Event queue store for ADBC with multi-dialect support.
@@ -74,6 +150,7 @@ class AdbcEventQueueStore(BaseEventQueueStore["AdbcConfig"]):
     """
 
     __slots__ = ("_dialect",)
+    wrap_drop_if_exists = False
 
     def __init__(self, config: "AdbcConfig") -> None:
         """Initialize ADBC event queue store.
@@ -226,63 +303,13 @@ class AdbcEventQueueStore(BaseEventQueueStore["AdbcConfig"]):
 
     def _column_types(self) -> "tuple[str, str, str]":
         """Return payload, metadata, and timestamp column types for the dialect."""
-        dialect = self.dialect
-
-        if dialect == DIALECT_TERADATA:
-            return "JSON", "JSON", "TIMESTAMP(6) WITH TIME ZONE"
-        if dialect == DIALECT_POSTGRESQL:
-            return "JSONB", "JSONB", "TIMESTAMPTZ"
-        if dialect == DIALECT_DUCKDB:
-            return "JSON", "JSON", "TIMESTAMP"
-        if dialect == DIALECT_BIGQUERY:
-            return "JSON", "JSON", "TIMESTAMP"
-        if dialect == DIALECT_SNOWFLAKE:
-            return "VARIANT", "VARIANT", "TIMESTAMP_TZ"
-        if dialect == DIALECT_ORACLE:
-            return "CLOB", "CLOB", "TIMESTAMP WITH TIME ZONE"
-        if dialect == DIALECT_DB2:
-            return "CLOB(1M)", "CLOB(1M)", "TIMESTAMP"
-        if dialect == DIALECT_MSSQL:
-            return "NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIME2"
-
-        return "TEXT", "TEXT", "TIMESTAMP"
+        return _DIALECT_COLUMN_TYPES.get(self.dialect, ("TEXT", "TEXT", "TIMESTAMP"))
 
     def _table_ddl(self) -> str:
         """Build dialect-specific CREATE TABLE SQL."""
-        dialect = self.dialect
-
-        if dialect == DIALECT_TERADATA:
-            return (
-                f"CREATE MULTISET TABLE {self.table_name} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, "
-                "channel VARCHAR(128) NOT NULL, payload_json JSON NOT NULL, metadata_json JSON, "
-                "status VARCHAR(32) DEFAULT 'pending' NOT NULL, "
-                "available_at TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
-                "lease_expires_at TIMESTAMP(6) WITH TIME ZONE, attempts INTEGER DEFAULT 0 NOT NULL, "
-                "created_at TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP(6) NOT NULL, "
-                "acknowledged_at TIMESTAMP(6) WITH TIME ZONE)"
-            )
-
-        if dialect == DIALECT_BIGQUERY:
-            return f"CREATE TABLE IF NOT EXISTS {self.table_name} (event_id STRING NOT NULL, channel STRING NOT NULL, payload_json JSON NOT NULL, metadata_json JSON, status STRING NOT NULL DEFAULT 'pending', available_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), lease_expires_at TIMESTAMP, attempts INT64 NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), acknowledged_at TIMESTAMP) CLUSTER BY channel, status, available_at"
-
-        if dialect == DIALECT_SNOWFLAKE:
-            return f"CREATE TABLE IF NOT EXISTS {self.table_name} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, channel VARCHAR(128) NOT NULL, payload_json VARIANT NOT NULL, metadata_json VARIANT, status VARCHAR(32) NOT NULL DEFAULT 'pending', available_at TIMESTAMP_TZ NOT NULL DEFAULT CURRENT_TIMESTAMP(), lease_expires_at TIMESTAMP_TZ, attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP_TZ NOT NULL DEFAULT CURRENT_TIMESTAMP(), acknowledged_at TIMESTAMP_TZ)"
-
-        if dialect == DIALECT_DUCKDB:
-            return f"CREATE TABLE IF NOT EXISTS {self.table_name} (event_id VARCHAR(64) PRIMARY KEY, channel VARCHAR(128) NOT NULL, payload_json JSON NOT NULL, metadata_json JSON, status VARCHAR(32) NOT NULL DEFAULT 'pending', available_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, lease_expires_at TIMESTAMP, attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, acknowledged_at TIMESTAMP)"
-
-        if dialect == DIALECT_POSTGRESQL:
-            return f"CREATE TABLE IF NOT EXISTS {self.table_name} (event_id VARCHAR(64) PRIMARY KEY, channel VARCHAR(128) NOT NULL, payload_json JSONB NOT NULL, metadata_json JSONB, status VARCHAR(32) NOT NULL DEFAULT 'pending', available_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, lease_expires_at TIMESTAMPTZ, attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, acknowledged_at TIMESTAMPTZ)"
-
-        if dialect == DIALECT_ORACLE:
-            return f"CREATE TABLE {self.table_name} (event_id VARCHAR2(64) PRIMARY KEY, channel VARCHAR2(128) NOT NULL, payload_json CLOB NOT NULL, metadata_json CLOB, status VARCHAR2(32) DEFAULT 'pending' NOT NULL, available_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, lease_expires_at TIMESTAMP WITH TIME ZONE, attempts NUMBER(10) DEFAULT 0 NOT NULL, created_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL, acknowledged_at TIMESTAMP WITH TIME ZONE)"
-
-        if dialect == DIALECT_DB2:
-            return f"CREATE TABLE {self.table_name} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, channel VARCHAR(128) NOT NULL, payload_json CLOB(1M) NOT NULL, metadata_json CLOB(1M), status VARCHAR(32) NOT NULL DEFAULT 'pending', available_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP, lease_expires_at TIMESTAMP, attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP, acknowledged_at TIMESTAMP)"
-
-        if dialect == DIALECT_MSSQL:
-            return f"CREATE TABLE {self.table_name} (event_id NVARCHAR(64) NOT NULL PRIMARY KEY, channel NVARCHAR(128) NOT NULL, payload_json NVARCHAR(MAX) NOT NULL, metadata_json NVARCHAR(MAX), status NVARCHAR(32) NOT NULL DEFAULT 'pending', available_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(), lease_expires_at DATETIME2, attempts INT NOT NULL DEFAULT 0, created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(), acknowledged_at DATETIME2)"
-
+        template = _DIALECT_TABLE_DDL.get(self.dialect)
+        if template is not None:
+            return template.format(table=self.table_name)
         return super()._table_ddl()
 
     def _index_ddl(self) -> str | None:
@@ -366,7 +393,3 @@ class AdbcEventQueueStore(BaseEventQueueStore["AdbcConfig"]):
         if dot:
             return raw_schema or None, raw_table
         return None, self.table_name
-
-    def _wrap_drop_statement(self, statement: str) -> str:
-        """Return statement unchanged since drop_statements handles dialect guards."""
-        return statement

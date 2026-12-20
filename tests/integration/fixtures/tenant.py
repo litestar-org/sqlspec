@@ -9,32 +9,35 @@ import pytest
 from psycopg.sql import SQL, Identifier, Literal
 
 if TYPE_CHECKING:
-    from pytest_databases.docker.postgres import PostgresService
+    from pytest_databases.types import PostgresServiceProtocol
 
 
 @pytest.fixture
-def tenant_policy_database(postgres_service: "PostgresService") -> Iterator[tuple[dict[str, Any], str]]:
+def tenant_policy_database(postgres_any_service: "PostgresServiceProtocol") -> Iterator[tuple[dict[str, Any], str]]:
     """Provision a unique table protected from the application role by RLS."""
-    credentials = {
-        "host": postgres_service.host,
-        "port": postgres_service.port,
-        "user": postgres_service.user,
-        "password": postgres_service.password,
-        "dbname": postgres_service.database,
+    role_password = postgres_any_service.password or "tenant-test-password"
+    credentials: dict[str, Any] = {
+        "host": postgres_any_service.host,
+        "port": postgres_any_service.port,
+        "user": postgres_any_service.user,
+        "password": role_password,
+        "dbname": postgres_any_service.database,
     }
     suffix = uuid4().hex[:12]
     role, table = "tenant_framework_" + suffix, "tenant_rows_" + suffix
-    with psycopg.connect(
-        host=postgres_service.host,
-        port=postgres_service.port,
-        user=postgres_service.user,
-        password=postgres_service.password,
-        dbname=postgres_service.database,
-        autocommit=True,
-    ) as admin:
+    connect_kwargs: dict[str, Any] = {
+        "host": postgres_any_service.host,
+        "port": postgres_any_service.port,
+        "user": postgres_any_service.user,
+        "dbname": postgres_any_service.database,
+        "autocommit": True,
+    }
+    if postgres_any_service.password:
+        connect_kwargs["password"] = postgres_any_service.password
+    with psycopg.connect(**connect_kwargs) as admin:
         admin.execute(
             SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
-                Identifier(role), Literal(postgres_service.password)
+                Identifier(role), Literal(role_password)
             )
         )
         try:

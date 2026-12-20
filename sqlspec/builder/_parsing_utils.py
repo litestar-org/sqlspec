@@ -21,7 +21,6 @@ from sqlglot.tokens import Tokenizer
 from sqlspec.builder._column import Column, ColumnExpression, FunctionColumn
 from sqlspec.builder._expression_wrappers import ExpressionWrapper
 from sqlspec.core._ordering import (
-    NullsPlacement,
     apply_direction,
     apply_order_modifier,
     default_nulls,
@@ -1072,11 +1071,7 @@ def _parse_single_order_target(item: Any, *, dialect: "DialectType | None" = Non
 
 
 def _parse_order_items(
-    items: "Sequence[Any]",
-    *,
-    dialect: "DialectType | None" = None,
-    desc: bool = False,
-    nulls: "NullsPlacement | None" = None,
+    items: "Sequence[Any]", *, dialect: "DialectType | None" = None, desc: bool = False, nulls: object = None
 ) -> "list[exp.Expr]":
     """Parse a sequence of ORDER BY targets, trailing modifiers, and tuples.
 

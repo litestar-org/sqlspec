@@ -20,8 +20,6 @@ from sqlspec.extensions.sanic._utils import has_context_value
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 
-pytestmark = pytest.mark.anyio
-
 
 async def _touch_connections(plugin: Any, request: Any) -> None:
     """Check out every request connection, as a handler's first database access does."""

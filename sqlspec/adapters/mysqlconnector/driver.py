@@ -36,6 +36,10 @@ from sqlspec.adapters.mysqlconnector.core import (
     encode_records_for_local_infile,
     execute_cache_hit,
     execute_cache_hit_async,
+    execute_many_cache_hit,
+    execute_many_cache_hit_async,
+    execute_raw_select_hit,
+    execute_raw_select_hit_async,
     format_identifier,
     normalize_lastrowid,
     prepare_execute_many_statement,
@@ -127,9 +131,14 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
         )
         cursor_options = cast("dict[str, Any] | None", self.driver_features.get("cursor_options"))
         self._cursor_options: dict[str, Any] | None = dict(cursor_options) if cursor_options else None
-        self._cache_hit_executor = (
-            execute_cache_hit if cache_hit_hooks_unchanged(type(self), MysqlConnectorSyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), MysqlConnectorSyncDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self._json_deserializer, MYSQLCONNECTOR_JSON_TYPE_CODES, self._cursor_options)
 
     @property
@@ -413,9 +422,14 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
         )
         cursor_options = cast("dict[str, Any] | None", self.driver_features.get("cursor_options"))
         self._cursor_options: dict[str, Any] | None = dict(cursor_options) if cursor_options else None
-        self._cache_hit_executor = (
-            execute_cache_hit_async if cache_hit_hooks_unchanged(type(self), MysqlConnectorAsyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), MysqlConnectorAsyncDriver):
+            self._cache_hit_executor = execute_cache_hit_async
+            self._raw_select_executor = execute_raw_select_hit_async
+            self._execute_many_hit_executor = execute_many_cache_hit_async
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
         self._cache_hit_state = (self._json_deserializer, MYSQLCONNECTOR_JSON_TYPE_CODES, self._cursor_options)
 
     @property

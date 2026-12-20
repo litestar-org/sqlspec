@@ -85,7 +85,7 @@ def convert_to_dialect(
     parsed_expression: exp.Expr
 
     if statement is not None and isinstance(statement, SQL):
-        expr = statement.expression
+        expr = statement._get_shared_expression()
         if expr is None:
             raise_statement_parse_error()
         parsed_expression = expr

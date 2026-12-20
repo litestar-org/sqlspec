@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Final, Literal, final, overload
 
 from mypy_extensions import mypyc_attr
 
@@ -23,9 +23,10 @@ from sqlspec.storage._arrow_payload import (
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
     join_shielded,
+    read_parquet_table,
     validate_arrow_write_options,
 )
-from sqlspec.storage._arrow_stream import iter_parquet_row_groups, validate_parquet_stream_options
+from sqlspec.storage._arrow_stream import iter_parquet_row_groups, open_parquet_file, validate_parquet_stream_options
 from sqlspec.storage._paths import (
     FILE_SCHEME_PREFIX,
     check_local_delete_target,
@@ -419,14 +420,11 @@ class LocalStore:
         """Read Arrow table from file synchronously."""
         pq = import_pyarrow_parquet()
         resolved = self._resolve_path(path)
-        return cast(
-            "ArrowTable",
-            execute_sync_storage_operation(
-                partial(pq.read_table, str(resolved), **kwargs),
-                backend=self.backend_type,
-                operation="read_arrow",
-                path=str(resolved),
-            ),
+        return execute_sync_storage_operation(
+            partial(read_parquet_table, str(resolved), pq_module=pq, **kwargs),
+            backend=self.backend_type,
+            operation="read_arrow",
+            path=str(resolved),
         )
 
     def write_arrow_sync(
@@ -473,7 +471,7 @@ class LocalStore:
             resolved = self._resolve_path(file_path)
             resolved_str = str(resolved)
             parquet_file = execute_sync_storage_operation(
-                partial(pq.ParquetFile, resolved_str),
+                partial(open_parquet_file, resolved_str, pq_module=pq),
                 backend=self.backend_type,
                 operation="stream_arrow",
                 path=resolved_str,
@@ -876,6 +874,7 @@ async def _abort_local_stage_async(stage: "Path", file_obj: "BinaryIO") -> None:
         return
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LocalFileSink:
     """Synchronous byte sink backed by a staged local file."""
@@ -910,6 +909,7 @@ class _LocalFileSink:
         self.closed = True
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncLocalFileSink:
     """Asynchronous byte sink backed by a staged local file via ``async_``."""
@@ -945,6 +945,7 @@ class _AsyncLocalFileSink:
         self.closed = True
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LocalWriteStream:
     """Synchronous staged local write stream context manager."""
@@ -999,6 +1000,7 @@ class _LocalWriteStream:
             _abort_local_stage(stage, file_obj)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncLocalWriteStream:
     """Asynchronous staged local write stream context manager with shielded completion."""

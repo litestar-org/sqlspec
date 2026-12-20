@@ -1,6 +1,7 @@
 """Runtime helpers that bundle lifecycle, observer, and span orchestration."""
 
 from collections.abc import Mapping
+from contextvars import ContextVar
 from time import time
 from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import urlsplit, urlunsplit
@@ -24,6 +25,11 @@ if TYPE_CHECKING:
 
     from sqlspec.storage.pipeline import StorageTelemetry
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("ObservabilityRuntime", "compute_sql_hash")
 
 
@@ -32,6 +38,9 @@ logger = get_logger("sqlspec.observability.runtime")
 _MIN_WALL_CLOCK_EPOCH_S = 1_000_000_000.0
 _SPAN_SQL_MAX_CHARS: Final[int] = 4096
 _CORRELATION_UNSET: Final[Any] = object()
+_LAST_QUERY_REDACTION: ContextVar[tuple[str, str, bool, str, str | None] | None] = ContextVar(
+    "sqlspec_last_query_redaction", default=None
+)
 
 
 @final
@@ -43,6 +52,7 @@ class ObservabilityRuntime:
         "_db_system_cache",
         "_has_session_lifecycle_cached",
         "_is_idle_cached",
+        "_lock",
         "_metrics",
         "_native_span_manager",
         "_redaction",
@@ -74,6 +84,7 @@ class ObservabilityRuntime:
             observers.append(create_statement_observer(config.logging, cloud_formatter=config.cloud_formatter))
         self._statement_observers = tuple(observers)
         self._redaction = config.redaction.copy() if config.redaction else None
+        self._lock = _Lock()
         self._metrics: dict[str, float] = {}
         self._db_system_cache: dict[tuple[str, str | None], str] = {}
         self._has_session_lifecycle_cached = False
@@ -84,17 +95,19 @@ class ObservabilityRuntime:
     @property
     def span_manager(self) -> Any:
         """Return the active span manager instance."""
-        return self._native_span_manager if self._custom_span_manager is None else self._custom_span_manager
+        custom = self._custom_span_manager
+        return self._native_span_manager if custom is None else custom
 
     @span_manager.setter
     def span_manager(self, value: Any) -> None:
-        if isinstance(value, SpanManager):
-            self._native_span_manager = value
-            self._custom_span_manager = None
-        else:
-            self._native_span_manager = None
-            self._custom_span_manager = value
-        self.hook_generation += 1
+        with self._lock:
+            if isinstance(value, SpanManager):
+                self._native_span_manager = value
+                self._custom_span_manager = None
+            else:
+                self._custom_span_manager = value
+                self._native_span_manager = None
+            self.hook_generation += 1
 
     @property
     def has_session_lifecycle(self) -> bool:
@@ -143,21 +156,22 @@ class ObservabilityRuntime:
 
     def metrics_snapshot(self) -> dict[str, float]:
         """Return accumulated custom metrics with diagnostics prefix."""
-
-        if not self._metrics:
-            return {}
+        with self._lock:
+            if not self._metrics:
+                return {}
+            items = tuple(self._metrics.items())
         prefix = self.diagnostics_key
-        return {f"{prefix}.{name}": value for name, value in self._metrics.items()}
+        return {f"{prefix}.{name}": value for name, value in items}
 
     def increment_metric(self, name: str, amount: float = 1.0) -> None:
         """Increment a custom metric counter."""
-
-        self._metrics[name] = self._metrics.get(name, 0.0) + amount
+        with self._lock:
+            self._metrics[name] = self._metrics.get(name, 0.0) + amount
 
     def record_metric(self, name: str, value: float) -> None:
         """Set a custom metric to an explicit value."""
-
-        self._metrics[name] = value
+        with self._lock:
+            self._metrics[name] = value
 
     def start_migration_span(
         self, event: str, *, version: "str | None" = None, metadata: "dict[str, Any] | None" = None
@@ -197,7 +211,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_pool_create:
                 self.lifecycle.emit_pool_create_sync(self._build_context(pool=pool))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_pool_create_async(self, pool: Any) -> None:
         span = self._start_lifecycle_span("pool.create", subject=pool)
@@ -205,7 +220,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_pool_create:
                 await self.lifecycle.emit_pool_create_async(self._build_context(pool=pool))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_pool_create(self, pool: Any) -> None:
         self.emit_pool_create_sync(pool)
@@ -217,7 +233,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_pool_destroying:
                 self.lifecycle.emit_pool_destroying_sync(self._build_context(pool=pool))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_pool_destroying_async(self, pool: Any) -> None:
         """Fire pre-destruction lifecycle hooks, awaiting any awaitables."""
@@ -226,7 +243,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_pool_destroying:
                 await self.lifecycle.emit_pool_destroying_async(self._build_context(pool=pool))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_pool_destroying(self, pool: Any) -> None:
         self.emit_pool_destroying_sync(pool)
@@ -237,7 +255,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_pool_destroy:
                 self.lifecycle.emit_pool_destroy_sync(self._build_context(pool=pool))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_pool_destroy_async(self, pool: Any) -> None:
         span = self._start_lifecycle_span("pool.destroy", subject=pool)
@@ -245,7 +264,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_pool_destroy:
                 await self.lifecycle.emit_pool_destroy_async(self._build_context(pool=pool))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_pool_destroy(self, pool: Any) -> None:
         self.emit_pool_destroy_sync(pool)
@@ -267,9 +287,10 @@ class ObservabilityRuntime:
             event: Lifecycle event name.
             callback: Callable receiving the lifecycle context.
         """
-        self.lifecycle.register_hook(event, callback)  # type: ignore[arg-type]
-        self._refresh_cached_flags()
-        self.hook_generation += 1
+        with self._lock:
+            self.lifecycle.register_hook(event, callback)  # type: ignore[arg-type]
+            self._refresh_cached_flags()
+            self.hook_generation += 1
 
     def emit_connection_create_sync(self, connection: Any) -> None:
         span = self._start_lifecycle_span("connection.create", subject=connection)
@@ -277,7 +298,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_connection_create:
                 self.lifecycle.emit_connection_create_sync(self._build_context(connection=connection))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_connection_create_async(self, connection: Any) -> None:
         span = self._start_lifecycle_span("connection.create", subject=connection)
@@ -285,7 +307,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_connection_create:
                 await self.lifecycle.emit_connection_create_async(self._build_context(connection=connection))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_connection_create(self, connection: Any) -> None:
         self.emit_connection_create_sync(connection)
@@ -296,7 +319,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_connection_destroy:
                 self.lifecycle.emit_connection_destroy_sync(self._build_context(connection=connection))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_connection_destroy_async(self, connection: Any) -> None:
         span = self._start_lifecycle_span("connection.destroy", subject=connection)
@@ -304,7 +328,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_connection_destroy:
                 await self.lifecycle.emit_connection_destroy_async(self._build_context(connection=connection))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_connection_destroy(self, connection: Any) -> None:
         self.emit_connection_destroy_sync(connection)
@@ -315,7 +340,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_session_start:
                 self.lifecycle.emit_session_start_sync(self._build_context(session=session))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_session_start_async(self, session: Any) -> None:
         span = self._start_lifecycle_span("session.start", subject=session)
@@ -323,7 +349,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_session_start:
                 await self.lifecycle.emit_session_start_async(self._build_context(session=session))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_session_start(self, session: Any) -> None:
         self.emit_session_start_sync(session)
@@ -334,7 +361,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_session_end:
                 self.lifecycle.emit_session_end_sync(self._build_context(session=session))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     async def emit_session_end_async(self, session: Any) -> None:
         span = self._start_lifecycle_span("session.end", subject=session)
@@ -342,7 +370,8 @@ class ObservabilityRuntime:
             if self.lifecycle.has_session_end:
                 await self.lifecycle.emit_session_end_async(self._build_context(session=session))
         finally:
-            self.span_manager.end_span(span)
+            if span is not None:
+                self.span_manager.end_span(span)
 
     def emit_session_end(self, session: Any) -> None:
         self.emit_session_end_sync(session)
@@ -412,14 +441,31 @@ class ObservabilityRuntime:
         """Create a redacted and enriched StatementEvent instance."""
         resolved_correlation_id = CorrelationContext.get() if correlation_id is _CORRELATION_UNSET else correlation_id
         resolved_db_system = self._resolve_db_system_cached(driver, db_system)
-        sanitized_sql = self._redact_sql(sql, resolved_db_system)
+        mask_literals = bool(self._redaction is not None and self._redaction.mask_literals)
+        cached_redaction = _LAST_QUERY_REDACTION.get()
+        cached_sql_hash: str | None = None
+        if cached_redaction is not None:
+            _LAST_QUERY_REDACTION.set(None)
+            if (
+                cached_redaction[0] == sql
+                and cached_redaction[1] == resolved_db_system
+                and cached_redaction[2] is mask_literals
+            ):
+                sanitized_sql = cached_redaction[3]
+                cached_sql_hash = cached_redaction[4]
+            else:
+                sanitized_sql = redact_sql_literals(sql, dialect=resolved_db_system) if mask_literals else sql
+        else:
+            sanitized_sql = redact_sql_literals(sql, dialect=resolved_db_system) if mask_literals else sql
         sanitized_params = self._redact_parameters(parameters)
         sanitized_profile = self._redact_profile(profile, resolved_db_system)
         logging_config = self.config.logging
         sql_hash = None
         if logging_config and logging_config.include_sql_hash:
-            if precomputed_sql_hash is not None and (self._redaction is None or not self._redaction.mask_literals):
+            if precomputed_sql_hash is not None and not mask_literals:
                 sql_hash = precomputed_sql_hash
+            elif cached_sql_hash is not None:
+                sql_hash = cached_sql_hash
             else:
                 sql_hash = compute_sql_hash(sanitized_sql)
         sql_truncation_length = logging_config.sql_truncation_length if logging_config else 2000
@@ -540,13 +586,14 @@ class ObservabilityRuntime:
             return None
 
         resolved_db_system = self._resolve_db_system_cached(driver, db_system)
-        redacted_sql = (
-            self._redact_sql(sql, resolved_db_system)
-            if (self._redaction is not None and self._redaction.mask_literals)
-            else sql
-        )
-        if sql_hash is None or (self._redaction is not None and self._redaction.mask_literals):
+        mask_literals = bool(self._redaction is not None and self._redaction.mask_literals)
+        redacted_sql = redact_sql_literals(sql, dialect=resolved_db_system) if mask_literals else sql
+        cached_hash: str | None = None
+        if sql_hash is None or mask_literals:
             sql_hash = compute_sql_hash(redacted_sql)
+            cached_hash = sql_hash
+        if self._statement_observers:
+            _LAST_QUERY_REDACTION.set((sql, resolved_db_system, mask_literals, redacted_sql, cached_hash))
         connection_info: dict[str, Any] = {"sqlspec.statement.hash": sql_hash, "sqlspec.statement.length": len(sql)}
         sql_payload = ""
         if self.config.print_sql:
@@ -601,6 +648,8 @@ class ObservabilityRuntime:
     def end_span(self, span: Any, *, error: Exception | None = None) -> None:
         """Finish a custom span."""
 
+        if span is None:
+            return
         self.span_manager.end_span(span, error=error)
 
     def end_storage_span(
@@ -629,11 +678,13 @@ class ObservabilityRuntime:
         return annotated
 
     def _spans_enabled(self) -> bool:
-        if self._native_span_manager is not None:
-            return self._native_span_manager._is_enabled
-        if self._custom_span_manager is None:
+        native = self._native_span_manager
+        if native is not None:
+            return native._is_enabled
+        custom = self._custom_span_manager
+        if custom is None:
             return False
-        return bool(self._custom_span_manager.is_enabled)
+        return bool(custom.is_enabled)
 
     def _refresh_cached_flags(self) -> None:
         """Recompute the cached lifecycle and idle flags from the dispatcher and observers."""
@@ -652,7 +703,13 @@ class ObservabilityRuntime:
         if cached is not None:
             return cached
         resolved = resolve_effective_db_system(self.config_name, driver, db_system)
-        self._db_system_cache[key] = resolved
+        with self._lock:
+            cached = self._db_system_cache.get(key)
+            if cached is not None:
+                return cached
+            updated = dict(self._db_system_cache)
+            updated[key] = resolved
+            self._db_system_cache = updated
         return resolved
 
     def _build_context(self, **extras: Any) -> dict[str, Any]:
@@ -711,8 +768,7 @@ class ObservabilityRuntime:
         config = self._redaction
         if config is None or not config.mask_parameters:
             return parameters
-        allow_list = set(config.parameter_allow_list or ())
-        return self._mask_parameters(parameters, allow_list)
+        return self._mask_parameters(parameters, config.get_parameter_allow_set())
 
     def _redact_profile(self, profile: dict[str, Any] | None, dialect: str | None = None) -> dict[str, Any] | None:
         if profile is None:
@@ -736,7 +792,7 @@ class ObservabilityRuntime:
         return value
 
     @staticmethod
-    def _mask_parameters(value: Any, allow_list: set[str], *, is_allowed: bool = False) -> Any:
+    def _mask_parameters(value: Any, allow_list: frozenset[str] | set[str], *, is_allowed: bool = False) -> Any:
         if isinstance(value, Mapping):
             return {
                 key: ObservabilityRuntime._mask_parameters(

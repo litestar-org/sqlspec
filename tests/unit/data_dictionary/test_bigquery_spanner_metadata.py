@@ -6,6 +6,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlglot import exp
 
 import sqlspec.data_dictionary.dialects.bigquery as bigquery_dialect_pkg
 from sqlspec.adapters.bigquery import data_dictionary as bigquery_data_dictionary
@@ -17,8 +18,10 @@ from sqlspec.data_dictionary import (
     MetadataSupport,
     SystemMetadataRedactionPolicy,
     get_data_dictionary_loader,
+    get_dialect_config,
 )
 from sqlspec.data_dictionary.dialects.bigquery import BigQueryAsyncDataDictionary, BigQuerySyncDataDictionary
+from sqlspec.data_dictionary.dialects.spanner.config import SPANNER_CONFIG, SPANNER_FEATURE_FLAGS
 
 
 class _FakeBigQueryDriver:
@@ -214,7 +217,6 @@ def test_bigquery_tables_and_constraints_avoid_self_fk_recursion_and_cartesian_j
     assert "ccu.column_name = kcu.column_name" in constraints_sql
 
 
-@pytest.mark.anyio
 async def test_bigquery_async_data_dictionary_parity() -> None:
     """BigQueryAsyncDataDictionary mirrors BigQuerySyncDataDictionary against async drivers."""
     assert "BigQueryAsyncDataDictionary" in bigquery_dialect_pkg.__all__
@@ -372,7 +374,6 @@ class _AsyncStaticDdlAdminApi:
 _SINGER_NAMES_VIEW_DDL = "CREATE VIEW SingerNames SQL SECURITY INVOKER AS SELECT s.SingerId FROM Singers s"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dictionary_type", "admin_api_type"),
     [(SpannerSyncDataDictionary, _StaticDdlAdminApi), (SpannerAsyncDataDictionary, _AsyncStaticDdlAdminApi)],
@@ -406,3 +407,20 @@ async def test_spanner_get_ddl_selects_view_statement(
     else:
         assert result.status == MetadataSupport.SUPPORTED
         assert result.fidelity == MetadataFidelity.NATIVE
+
+
+def test_spanner_supports_for_update_feature_flag() -> None:
+    """Verify that Spanner feature flag supports_for_update evaluates to False."""
+    assert SPANNER_FEATURE_FLAGS["supports_for_update"] is False
+    assert SPANNER_CONFIG.get_feature_flag("supports_for_update") is False
+
+    dictionary = SpannerSyncDataDictionary()
+    assert dictionary.get_feature_flag(None, "supports_for_update") is False
+
+
+def test_spanner_type_mappings_include_float32_and_tokenlist() -> None:
+    """Verify that Spanner config includes float32 and tokenlist mappings."""
+    cfg = get_dialect_config("spanner")
+    assert cfg.get_optimal_type("float32") == "FLOAT32"
+    assert cfg.get_optimal_type("tokenlist") == "TOKENLIST"
+    assert isinstance(exp.DataType.build("FLOAT32", dialect="spanner"), exp.DataType)

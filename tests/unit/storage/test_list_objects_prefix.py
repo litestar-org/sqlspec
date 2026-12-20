@@ -64,7 +64,6 @@ def test_prefix_is_segment_aligned(based_root: Path) -> None:
     assert store.list_objects_sync(prefix="dat") == []
 
 
-@pytest.mark.anyio
 async def test_local_store_with_base_path_filters_by_prefix_async(based_root: Path) -> None:
     """The async twin has the same defect and must be fixed with it."""
     from sqlspec.storage.backends.obstore import ObStoreBackend

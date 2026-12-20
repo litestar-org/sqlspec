@@ -8,7 +8,7 @@ import pytest
 from sqlspec import SQLResult
 from sqlspec.adapters.spanner import SpannerAsyncConfig
 
-pytestmark = [pytest.mark.spanner, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner]
 
 
 async def test_async_driver_select_one_and_dml(

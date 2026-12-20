@@ -338,3 +338,46 @@ def test_nested_get_connection_in_other_task_takes_new_lease(monkeypatch: pytest
     assert other is not outer
     assert len(connections) == 2
     pool.close()
+
+
+@pytest.mark.parametrize("via_pool", [True, False], ids=["pool", "create_connection"])
+def test_snowflake_on_connection_create_hook_propagates_and_closes_connection(
+    monkeypatch: pytest.MonkeyPatch, via_pool: bool
+) -> None:
+    """driver_features['on_connection_create'] fires and propagates failures while closing the handle."""
+    _, connections = make_connector(monkeypatch)
+    seen: list[object] = []
+
+    config = SnowflakeConfig(
+        connection_config={"account": "acme", "user": "svc", "warehouse": "wh"},
+        driver_features={"on_connection_create": seen.append},
+    )
+    try:
+        if via_pool:
+            with config.provide_session():
+                pass
+        else:
+            conn = config.create_connection()
+            conn.close()
+        assert len(seen) == 1
+    finally:
+        config.close_pool()
+
+    def failing_hook(connection: object) -> None:
+        msg = "hook boom"
+        raise RuntimeError(msg)
+
+    failing_config = SnowflakeConfig(
+        connection_config={"account": "acme", "user": "svc", "warehouse": "wh"},
+        driver_features={"on_connection_create": failing_hook},
+    )
+    try:
+        with pytest.raises(RuntimeError, match="hook boom"):
+            if via_pool:
+                with failing_config.provide_session():
+                    pass
+            else:
+                failing_config.create_connection()
+        assert connections[-1].close.call_count >= 1
+    finally:
+        failing_config.close_pool()

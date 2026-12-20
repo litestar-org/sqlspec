@@ -24,6 +24,7 @@ from sqlspec.adapters.mysqlconnector.config import (
     MysqlConnectorSyncConnectionParams,
     build_connection_config,
 )
+from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import (
     ConnectionTimeoutError,
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
     from sqlspec.adapters.mysqlconnector.config import MysqlConnectorCursorParams, MysqlConnectorFailoverTarget
 
 
-@pytest.mark.anyio
 async def test_async_create_pool_uses_native_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     native_pool = pytest.importorskip("mysql.connector.aio.pooling").MySQLConnectionPool
     initialize = AsyncMock()
@@ -281,7 +281,6 @@ def test_sync_create_connection_forwards_local_infile_gate(monkeypatch: pytest.M
     assert "local_infile" not in calls[0]
 
 
-@pytest.mark.anyio
 async def test_async_create_connection_forwards_local_infile_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Async connection creation should forward mysql-connector's local infile gate."""
     calls: list[dict[str, Any]] = []
@@ -1080,3 +1079,28 @@ async def test_mysqlconnector_async_rollback_and_close_falls_back_to_get_autocom
     conn.get_autocommit.assert_awaited_once()
     assert conn.rollback.await_count == expected_rollback
     conn.close.assert_awaited_once()
+
+
+def test_mysqlconnector_custom_statement_config_and_driver_feature_serializers() -> None:
+    """MysqlConnector honors custom StatementConfig and custom JSON driver features."""
+
+    def custom_serializer(data: object) -> str:
+        return str(data)
+
+    def custom_deserializer(data: str) -> object:
+        return data
+
+    features: MysqlConnectorDriverFeatures = {
+        "json_serializer": custom_serializer,
+        "json_deserializer": custom_deserializer,
+    }
+    custom_statement_config = StatementConfig(dialect="custom")
+    config = MysqlConnectorSyncConfig(
+        connection_config={"host": "localhost", "port": 3306},
+        statement_config=custom_statement_config,
+        driver_features=features,
+    )
+
+    assert config.statement_config.dialect == "custom"
+    assert config.driver_features["json_serializer"] is custom_serializer
+    assert config.driver_features["json_deserializer"] is custom_deserializer

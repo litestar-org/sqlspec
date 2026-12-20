@@ -9,7 +9,6 @@ caller's poll_interval (capped at the configured aq_wait_seconds ceiling).
 import asyncio
 import contextlib
 import logging
-import threading
 from math import ceil
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +16,11 @@ from sqlspec.adapters.oracledb._typing import DatabaseError as OracleDatabaseErr
 from sqlspec.exceptions import EventChannelError
 from sqlspec.extensions.events._store import normalize_event_channel_name
 from sqlspec.utils.logging import get_logger, log_with_context
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from sqlspec.adapters.oracledb.config import OracleAsyncConfig, OracleSyncConfig
@@ -60,7 +64,7 @@ class OracleSyncAQHub:
         self._default_visibility = default_visibility
         self._wait_ceiling = wait_ceiling
         self._backend_name = backend_name
-        self._lock = threading.Lock()
+        self._lock = _Lock()
         self._queues: dict[str, Any] = {}
         self._session_cm: Any | None = None
         self._session_driver: Any | None = None

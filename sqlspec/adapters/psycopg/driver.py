@@ -37,6 +37,10 @@ from sqlspec.adapters.psycopg.core import (
     escape_literal_percent,
     execute_cache_hit,
     execute_cache_hit_async,
+    execute_many_cache_hit,
+    execute_many_cache_hit_async,
+    execute_raw_select_hit,
+    execute_raw_select_hit_async,
     execute_with_optional_parameters,
     execute_with_optional_parameters_async,
     pipeline_supported,
@@ -223,9 +227,14 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         self._data_dictionary: PsycopgSyncDataDictionary | None = None
         self._restore_autocommit = False
         self._transaction_active = False
-        self._cache_hit_executor = (
-            execute_cache_hit if cache_hit_hooks_unchanged(type(self), PsycopgSyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), PsycopgSyncDriver):
+            self._cache_hit_executor = execute_cache_hit
+            self._raw_select_executor = execute_raw_select_hit
+            self._execute_many_hit_executor = execute_many_cache_hit
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
 
     @property
     def data_dictionary(self) -> "PsycopgSyncDataDictionary":
@@ -399,7 +408,11 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             rows_affected = max(cursor.rowcount, 0)
 
             return SQLResult(
-                data=None, rows_affected=rows_affected, statement=statement, metadata={"copy_operation": "FROM_STDIN"}
+                data=None,
+                rows_affected=rows_affected,
+                statement=statement,
+                metadata={"copy_operation": "FROM_STDIN"},
+                trusted_row_format=True,
             )
 
         if is_copy_to_operation(operation_type):
@@ -417,13 +430,18 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
                 rows_affected=max(cursor.rowcount, 0),
                 statement=statement,
                 metadata={"copy_operation": "TO_STDOUT"},
+                trusted_row_format=True,
             )
 
         cursor.execute(sql)
         rows_affected = max(cursor.rowcount, 0)
 
         return SQLResult(
-            data=None, rows_affected=rows_affected, statement=statement, metadata={"copy_operation": "FILE"}
+            data=None,
+            rows_affected=rows_affected,
+            statement=statement,
+            metadata={"copy_operation": "FILE"},
+            trusted_row_format=True,
         )
 
     def begin(self) -> None:
@@ -694,10 +712,11 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
     def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
         expected_percents = cached.parameter_profile.total_count if params else 0
-        if cached.compiled_sql.count("%") != expected_percents:
-            statement = self._cached_statement(
-                sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
+        if wire_sql.count("%") != expected_percents:
+            statement = self._build_cached_statement(
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )
             return self._execute_cached_statement(statement)
         return super()._execute_cache_hit(sql, params, cached)
@@ -861,9 +880,14 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         self._data_dictionary: PsycopgAsyncDataDictionary | None = None
         self._restore_autocommit = False
         self._transaction_active = False
-        self._cache_hit_executor = (
-            execute_cache_hit_async if cache_hit_hooks_unchanged(type(self), PsycopgAsyncDriver) else None
-        )
+        if cache_hit_hooks_unchanged(type(self), PsycopgAsyncDriver):
+            self._cache_hit_executor = execute_cache_hit_async
+            self._raw_select_executor = execute_raw_select_hit_async
+            self._execute_many_hit_executor = execute_many_cache_hit_async
+        else:
+            self._cache_hit_executor = None
+            self._raw_select_executor = None
+            self._execute_many_hit_executor = None
 
     @property
     def data_dictionary(self) -> "PsycopgAsyncDataDictionary":
@@ -1043,7 +1067,11 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             rows_affected = max(cursor.rowcount, 0)
 
             return SQLResult(
-                data=None, rows_affected=rows_affected, statement=statement, metadata={"copy_operation": "FROM_STDIN"}
+                data=None,
+                rows_affected=rows_affected,
+                statement=statement,
+                metadata={"copy_operation": "FROM_STDIN"},
+                trusted_row_format=True,
             )
 
         if is_copy_to_operation(operation_type):
@@ -1067,13 +1095,18 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
                 rows_affected=rows_affected,
                 statement=statement,
                 metadata={"copy_operation": "TO_STDOUT"},
+                trusted_row_format=True,
             )
 
         await cursor.execute(sql)
         rows_affected = max(cursor.rowcount, 0)
 
         return SQLResult(
-            data=None, rows_affected=rows_affected, statement=statement, metadata={"copy_operation": "FILE"}
+            data=None,
+            rows_affected=rows_affected,
+            statement=statement,
+            metadata={"copy_operation": "FILE"},
+            trusted_row_format=True,
         )
 
     async def begin(self) -> None:
@@ -1362,10 +1395,11 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
     async def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
         expected_percents = cached.parameter_profile.total_count if params else 0
-        if cached.compiled_sql.count("%") != expected_percents:
-            statement = self._cached_statement(
-                sql, params, cached, params, params_are_simple=True, compiled_sql=cached.compiled_sql
+        if wire_sql.count("%") != expected_percents:
+            statement = self._build_cached_statement(
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )
             return await self._execute_cached_statement(statement)
         return await super()._execute_cache_hit(sql, params, cached)

@@ -6357,7 +6357,6 @@ dev = [
     { name = "adbc-driver-sqlite" },
     { name = "adlfs" },
     { name = "aiohttp" },
-    { name = "anyio" },
     { name = "asyncpg-stubs" },
     { name = "bump-my-version" },
     { name = "cibuildwheel" },
@@ -6393,7 +6392,6 @@ dev = [
     { name = "ruff" },
     { name = "sanic-testing" },
     { name = "slotscheck" },
-    { name = "sniffio" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "sqlanydb" },
     { name = "types-cffi" },
@@ -6450,7 +6448,6 @@ lint = [
 ]
 test = [
     { name = "aiohttp" },
-    { name = "anyio" },
     { name = "covdefaults" },
     { name = "coverage" },
     { name = "pytest" },
@@ -6462,7 +6459,6 @@ test = [
     { name = "pytest-xdist" },
     { name = "requests" },
     { name = "sanic-testing" },
-    { name = "sniffio" },
 ]
 
 [package.metadata]
@@ -6564,7 +6560,6 @@ dev = [
     { name = "adbc-driver-sqlite" },
     { name = "adlfs" },
     { name = "aiohttp" },
-    { name = "anyio" },
     { name = "asyncpg-stubs" },
     { name = "bump-my-version" },
     { name = "cibuildwheel" },
@@ -6590,7 +6585,7 @@ dev = [
     { name = "pyright", specifier = ">=1.1.386" },
     { name = "pytest", specifier = ">=8.0.0,<9.2" },
     { name = "pytest-cov", specifier = ">=5.0.0" },
-    { name = "pytest-databases", specifier = ">=0.20.0" },
+    { name = "pytest-databases", specifier = ">=0.22.0" },
     { name = "pytest-mock", specifier = ">=3.14.0" },
     { name = "pytest-sugar", specifier = ">=1.0.0" },
     { name = "pytest-timeout", specifier = ">=2.3.1" },
@@ -6599,7 +6594,6 @@ dev = [
     { name = "ruff", specifier = ">=0.16.0" },
     { name = "sanic-testing" },
     { name = "slotscheck", specifier = ">=0.16.5" },
-    { name = "sniffio" },
     { name = "sqlalchemy", extras = ["asyncio"] },
     { name = "sqlanydb", specifier = ">=1.0.14" },
     { name = "types-cffi" },
@@ -6655,19 +6649,17 @@ lint = [
 ]
 test = [
     { name = "aiohttp" },
-    { name = "anyio" },
     { name = "covdefaults" },
     { name = "coverage", specifier = ">=7.6.1" },
     { name = "pytest", specifier = ">=8.0.0,<9.2" },
     { name = "pytest-cov", specifier = ">=5.0.0" },
-    { name = "pytest-databases", specifier = ">=0.20.0" },
+    { name = "pytest-databases", specifier = ">=0.22.0" },
     { name = "pytest-mock", specifier = ">=3.14.0" },
     { name = "pytest-sugar", specifier = ">=1.0.0" },
     { name = "pytest-timeout", specifier = ">=2.3.1" },
     { name = "pytest-xdist", specifier = ">=3.6.1" },
     { name = "requests" },
     { name = "sanic-testing" },
-    { name = "sniffio" },
 ]
 
 [[package]]
