@@ -540,12 +540,14 @@ def test_cache_statement_isolates_single_and_many_keys_and_skips_duplicate_clone
     single_stmt.compile()
     sqlite_sync_driver._cache_statement(single_stmt)
     assert sqlite_sync_driver._stmt_cache.get(raw_sql) is not None
-    assert sqlite_sync_driver._stmt_cache.get(f"\x00many:{raw_sql}") is None
+    assert sqlite_sync_driver._execute_many_cache is not None
+    assert sqlite_sync_driver._execute_many_cache.get(raw_sql) is None
 
     many_stmt = SQL(raw_sql, [(1, "a"), (2, "b")], is_many=True, statement_config=sqlite_sync_driver.statement_config)
     many_stmt.compile()
     sqlite_sync_driver._cache_statement(many_stmt)
-    assert sqlite_sync_driver._stmt_cache.get(f"\x00many:{raw_sql}") is not None
+    assert sqlite_sync_driver._execute_many_cache.get(raw_sql) is not None
+    assert sqlite_sync_driver._stmt_cache.get(f"\x00many:{raw_sql}") is None
 
     monkeypatch.setattr(
         "sqlspec.driver._common._clone_processed_state",
@@ -571,6 +573,8 @@ def test_cache_statement_skips_is_many_when_preserve_original_params_for_many_en
     many_stmt = SQL(raw_sql, [(1,), (2,)], is_many=True, statement_config=cfg)
     many_stmt.compile()
     driver._cache_statement(many_stmt)
+    assert driver._execute_many_cache is not None
+    assert driver._execute_many_cache.get(raw_sql) is None
     assert driver._stmt_cache.get(f"\x00many:{raw_sql}") is None
 
 

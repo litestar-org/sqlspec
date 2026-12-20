@@ -69,6 +69,13 @@ from sqlspec.core.result._base import RowFormat, SQLResult
 from sqlspec.core.splitter import split_sql_script
 from sqlspec.core.sqlcommenter import format_wire_sqlcomment, strip_sqlcomment
 from sqlspec.core.statement import SQL, ProcessedState, Statement, StatementConfig, _is_uncacheable_callable
+from sqlspec.data_dictionary._capabilities import (
+    DEFAULT_SYSTEM_METADATA_DOMAINS,
+    ensure_system_metadata_request,
+    system_metadata_capabilities_from_domains,
+    system_metadata_gated_result,
+    unsupported_system_metadata_capability,
+)
 from sqlspec.data_dictionary._dependencies import (
     DependencyEdge,
     DependencyEdgeKind,
@@ -85,6 +92,7 @@ from sqlspec.data_dictionary._types import (
     DDLResult,
     ForeignKeyMetadata,
     MetadataCapability,
+    MetadataCapabilityProfile,
     MetadataFidelity,
     MetadataResult,
     MetadataSource,
@@ -137,7 +145,12 @@ if TYPE_CHECKING:
     from sqlspec.core.parameters._types import ConvertedParameters
     from sqlspec.core.result._base import ArrowResult
     from sqlspec.core.stack import StatementStack
-    from sqlspec.data_dictionary._types import DialectConfig
+    from sqlspec.data_dictionary._types import (
+        DialectConfig,
+        SystemMetadataCapability,
+        SystemMetadataRequest,
+        SystemMetadataResult,
+    )
     from sqlspec.storage.pipeline import (
         AsyncStoragePipeline,
         StorageBridgeJob,
@@ -177,6 +190,19 @@ __all__ = (
 
 logger = get_logger("sqlspec.driver")
 
+_DEFAULT_METADATA_DOMAINS: Final[tuple[str, ...]] = (
+    "schemas",
+    "objects",
+    "tables",
+    "columns",
+    "constraints",
+    "indexes",
+    "views",
+    "routines",
+    "privileges",
+    "dependencies",
+    "ddl",
+)
 _SAVEPOINT_NAME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 VERSION_GROUPS_MIN_FOR_MINOR = 1
@@ -1848,6 +1874,162 @@ class DataDictionaryMixin:
             operation=operation,
         )
 
+    def _default_metadata_capabilities(self, domains: "abc.Sequence[str] | None" = None) -> "MetadataCapabilityProfile":
+        """Build the default unsupported metadata capability profile."""
+        requested_domains = _DEFAULT_METADATA_DOMAINS if domains is None else tuple(domains)
+        return MetadataCapabilityProfile.from_domains(self.dialect, type(self).__name__, requested_domains)
+
+    @staticmethod
+    def _default_system_metadata_capabilities(
+        domains: "abc.Sequence[str] | None" = None,
+    ) -> "tuple[SystemMetadataCapability, ...]":
+        """Build default unsupported system metadata capability disclosures."""
+        requested_domains = DEFAULT_SYSTEM_METADATA_DOMAINS if domains is None else tuple(domains)
+        return system_metadata_capabilities_from_domains(requested_domains)
+
+    @staticmethod
+    def _unsupported_system_metadata(
+        request: "SystemMetadataRequest | str | None" = None, **kwargs: Any
+    ) -> "SystemMetadataResult":
+        """Build a gated unsupported system metadata result."""
+        metadata_request = ensure_system_metadata_request(request, **kwargs)
+        capability = unsupported_system_metadata_capability(metadata_request.domain)
+        return system_metadata_gated_result(metadata_request, capability)
+
+    def _unsupported_metadata(self, domain: str) -> "MetadataResult":
+        """Return an unsupported-domain metadata result."""
+        return MetadataResult.unsupported(domain)
+
+    def _unsupported_ddl(
+        self, object_name: str, *, schema: "str | None", object_type: str, warnings: tuple[str, ...] = ()
+    ) -> "DDLResult":
+        """Return an unsupported DDL result carrying the dialect warning."""
+        return DDLResult.unsupported(
+            ObjectIdentity(object_name, object_type, schema=schema, dialect=self.dialect),
+            warnings=(*warnings, f"{self.dialect} DDL extraction is not implemented"),
+        )
+
+    def _unfaithful_native_table_names(self, items: "list[DDLResult]") -> "list[str]":
+        """Return table names whose native DDL results are not supported."""
+        return [
+            item.identity.name
+            for item in items
+            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED
+        ]
+
+    def _apply_synthesized_native_tables(
+        self,
+        schema: "str | None",
+        items: "list[DDLResult]",
+        catalog: "dict[str, dict[str, list[Any]]]",
+        source_dialect: "str | None",
+    ) -> "list[DDLResult]":
+        """Replace unsupported native table items with synthesized DDL from ``catalog``."""
+        resolved: list[DDLResult] = []
+        replaced_tables: set[tuple[str, str]] = set()
+        for item in items:
+            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED:
+                table_schema = (
+                    None
+                    if schema is None
+                    and item.identity.schema is not None
+                    and item.identity.schema.lower() == "main"
+                    and _sqlglot_dialect(source_dialect) in {"sqlite", "duckdb"}
+                    else item.identity.schema
+                )
+                synthesized = self._synthesize_table_from_catalog(
+                    item.identity.name,
+                    table_schema,
+                    catalog,
+                    source_dialect=source_dialect,
+                    target_dialect=None,
+                    warnings=item.warnings,
+                )
+                resolved.append(self._with_dependencies(synthesized, item.dependencies))
+                replaced_tables.add(((item.identity.schema or "").lower(), item.identity.name.lower()))
+                continue
+            resolved.append(item)
+        return self._replace_synthesized_table_dependents(resolved, replaced_tables)
+
+    def _append_type_ddl_rows(
+        self,
+        types: "MetadataResult",
+        *,
+        default_schema: "str | None",
+        source_dialect: "str | None",
+        results: "list[DDLResult]",
+        warnings: "list[str]",
+    ) -> None:
+        """Append synthesized user-defined type DDL results or an uncollected-domain warning."""
+        if types.capability.support == MetadataSupport.SUPPORTED:
+            for row in types.items:
+                type_ddl = self._build_type_ddl_from_row(row, default_schema=default_schema, dialect=source_dialect)
+                if type_ddl is not None:
+                    results.append(type_ddl)
+            return
+        warnings.append(self._uncollected_domain_warning("types", source_dialect))
+
+    def _append_view_ddl_rows(
+        self,
+        views: "MetadataResult",
+        *,
+        default_schema: "str | None",
+        source_dialect: "str | None",
+        results: "list[DDLResult]",
+        warnings: "list[str]",
+    ) -> None:
+        """Append synthesized view DDL results or warnings for unavailable views."""
+        if views.capability.support == MetadataSupport.SUPPORTED:
+            for view_row in views.items:
+                view_ddl = self._build_view_ddl_from_row(
+                    view_row, default_schema=default_schema, dialect=source_dialect
+                )
+                if view_ddl is None:
+                    warnings.append(
+                        f"Omitted a view from schema DDL because its definition is unavailable: {view_row!r}"
+                    )
+                    continue
+                results.append(view_ddl)
+            return
+        warnings.append(self._uncollected_domain_warning("views", source_dialect))
+
+    def _collect_filtered_table_refs(
+        self, tables: "abc.Sequence[Any]", *, default_schema: "str | None", excluded_names: "set[str]"
+    ) -> "list[tuple[str, str | None]]":
+        """Extract non-excluded ``(table_name, table_schema)`` tuples from catalog table rows."""
+        table_refs: list[tuple[str, str | None]] = []
+        for table_item in tables:
+            table_name, table_schema = self._extract_table_name_and_schema(table_item, default_schema=default_schema)
+            if table_name and table_name.lower() not in excluded_names:
+                table_refs.append((table_name, table_schema))
+        return table_refs
+
+    def _assemble_schema_table_ddl_results(
+        self,
+        table_refs: "list[tuple[str, str | None]]",
+        *,
+        native_tables: "dict[str, DDLResult]",
+        native_warnings: "dict[str, tuple[str, ...]]",
+        catalog: "dict[str, dict[str, list[Any]]]",
+        source_dialect: "str | None",
+        target_dialect: "str | None",
+    ) -> "list[DDLResult]":
+        """Merge native and synthesized table DDL results in original table order."""
+        results: list[DDLResult] = []
+        for name, table_schema in table_refs:
+            table_result = native_tables.get(name)
+            if table_result is None:
+                table_result = self._synthesize_table_from_catalog(
+                    name,
+                    table_schema,
+                    catalog,
+                    source_dialect=source_dialect,
+                    target_dialect=target_dialect,
+                    warnings=native_warnings.get(name, ()),
+                )
+            results.append(table_result)
+        return results
+
 
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _ClosedConnection:
@@ -1884,6 +2066,7 @@ class CommonDriverAttributesMixin:
         "_cache_hit_executor",
         "_cache_hit_state",
         "_cache_holder",
+        "_execute_many_cache",
         "_execute_many_hit_executor",
         "_has_active_observability",
         "_observability",
@@ -1943,6 +2126,7 @@ class CommonDriverAttributesMixin:
         else:
             self._cache_holder = StatementCacheHolder(self.statement_config, self._stmt_cache_max_size)
         self._stmt_cache: QueryCache = self._cache_holder.query_cache
+        self._execute_many_cache: QueryCache = self._cache_holder._execute_many_cache
         self._stmt_cache_enabled = False
         self._cache_hit_executor: (
             Callable[[Any, str, Any, CachedQuery, StatementConfig, Any], SQLResult | Awaitable[SQLResult | None] | None]
@@ -2885,8 +3069,9 @@ class CommonDriverAttributesMixin:
             return
         if param_config.ast_transformer is not None:
             return
-        cache_key = f"\x00many:{statement.raw_sql}" if is_many else statement.raw_sql
-        if self._stmt_cache.get(cache_key) is not None:
+        target_cache = self._execute_many_cache if is_many else self._stmt_cache
+        cache_key = statement.raw_sql
+        if target_cache.get(cache_key) is not None:
             return
 
         processed = cast("ProcessedState", statement.get_processed_state())
@@ -2919,7 +3104,7 @@ class CommonDriverAttributesMixin:
             processed_state=cached_state,
             simple_wire_fast_path=not stmt_config._has_output_transformer and not stmt_config.enable_sqlcommenter,
         )
-        self._stmt_cache.set(cache_key, cached)
+        target_cache.set(cache_key, cached)
 
     def _should_force_select(self, statement: "SQL", cursor: object) -> bool:
         """Determine if a statement with unknown type should be treated as SELECT.
@@ -4074,7 +4259,7 @@ def run_cached_execute_many(
         if driver._has_active_observability:
             return None
 
-    cached = driver._stmt_cache.get(f"\x00many:{statement}")
+    cached = driver._execute_many_cache.get(statement)
     if cached is None:
         return None
 

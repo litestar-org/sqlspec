@@ -9,15 +9,20 @@ notifications into one queue per consumer task.
 
 import asyncio
 import contextlib
-import logging
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
-from sqlspec.exceptions import EventChannelError, ImproperConfigurationError
-from sqlspec.extensions.events._buffer import enqueue_with_capacity, resolve_listener_queue_capacity
-from sqlspec.extensions.events._store import normalize_event_channel_name
-from sqlspec.utils.logging import get_logger, log_with_context
+from sqlspec.exceptions import EventChannelError
+from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
+from sqlspec.extensions.events._store import (
+    dispatch_listener_queues,
+    normalize_event_channel_name,
+    quote_postgres_channel_identifier,
+    record_listener_queue_depth,
+    record_postgres_listener_lifecycle,
+    resolve_postgres_listener_config,
+)
+from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import has_add_listener
 
 if TYPE_CHECKING:
@@ -86,7 +91,7 @@ class AsyncpgListenerHub:
             subscribe_error: BaseException | None = None
             try:
                 await connection.add_listener(channel, _callback)
-                await connection.execute(f"LISTEN {_quote_channel_identifier(validated)}")
+                await connection.execute(f"LISTEN {quote_postgres_channel_identifier(validated)}")
             except BaseException as exc:
                 subscribe_error = exc
             if subscribe_error is not None:
@@ -110,7 +115,7 @@ class AsyncpgListenerHub:
                     await connection.remove_listener(channel, callback)
             validated = normalize_event_channel_name(channel)
             with contextlib.suppress(Exception):
-                await connection.execute(f"UNLISTEN {_quote_channel_identifier(validated)}")
+                await connection.execute(f"UNLISTEN {quote_postgres_channel_identifier(validated)}")
 
     async def dequeue(self, channel: str, poll_interval: float) -> "str | None":
         if channel not in self._queues:
@@ -150,7 +155,7 @@ class AsyncpgListenerHub:
                         await connection.remove_listener(channel, callback)
                 validated = normalize_event_channel_name(channel)
                 with contextlib.suppress(Exception):
-                    await connection.execute(f"UNLISTEN {_quote_channel_identifier(validated)}")
+                    await connection.execute(f"UNLISTEN {quote_postgres_channel_identifier(validated)}")
         if connection_cm is not None:
             with contextlib.suppress(Exception):
                 await connection_cm.__aexit__(None, None, None)
@@ -184,27 +189,8 @@ class AsyncpgListenerHub:
         return queue
 
     def _resolve_listener_config(self) -> "AsyncpgConfig":
-        if self._listener_config is not None:
-            return self._listener_config
-        raw_features = getattr(self._config, "driver_features", None)
-        driver_features = raw_features if isinstance(raw_features, dict) else {}
-        pooler_mode = str(driver_features.get("pooler_mode") or "session").lower()
-        raw_direct_dsn = driver_features.get("direct_dsn")
-        direct_dsn = raw_direct_dsn if isinstance(raw_direct_dsn, (str, Mapping)) and raw_direct_dsn else None
-        if pooler_mode in {"transaction", "statement"} and not direct_dsn:
-            logger.warning(
-                "PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode=%r without configuring driver_features['direct_dsn']",
-                pooler_mode,
-            )
-            msg = (
-                f"PostgreSQL LISTEN/NOTIFY cannot run under pooler_mode={pooler_mode!r} without "
-                "configuring driver_features['direct_dsn']"
-            )
-            raise ImproperConfigurationError(msg)
-        derive_fn = getattr(self._config, "derive_direct_config", None)
-        self._listener_config = (
-            cast("AsyncpgConfig", derive_fn()) if direct_dsn and callable(derive_fn) else self._config
-        )
+        if self._listener_config is None:
+            self._listener_config = cast("AsyncpgConfig", resolve_postgres_listener_config(self._config, logger))
         return self._listener_config
 
     async def _ensure_connection_locked(self) -> None:
@@ -233,7 +219,7 @@ class AsyncpgListenerHub:
             for channel, callback in self._callbacks.items():
                 validated = normalize_event_channel_name(channel)
                 await listener_connection.add_listener(channel, callback)
-                await listener_connection.execute(f"LISTEN {_quote_channel_identifier(validated)}")
+                await listener_connection.execute(f"LISTEN {quote_postgres_channel_identifier(validated)}")
         except BaseException as exc:
             listen_error = exc
         if listen_error is not None:
@@ -262,29 +248,18 @@ class AsyncpgListenerHub:
         queues = self._queues.get(channel)
         if queues is None:
             return
-        for queue in list(queues.values()):
-            if enqueue_with_capacity(queue, payload, self._listener_queue_capacity, empty_error=asyncio.QueueEmpty):
-                self._config.get_observability_runtime().increment_metric("events.listener.queue.dropped")
+        dispatch_listener_queues(
+            self._config,
+            list(queues.values()),
+            payload,
+            capacity=self._listener_queue_capacity,
+            empty_error=asyncio.QueueEmpty,
+        )
         self._record_queue_depth()
 
     def _record_queue_depth(self) -> None:
-        depth = sum(queue.qsize() for queues in self._queues.values() for queue in queues.values())
-        self._config.get_observability_runtime().record_metric("events.listener.queue.depth", depth)
-
-
-def _quote_channel_identifier(channel: str) -> str:
-    """Return a double-quoted PostgreSQL identifier for a validated channel name."""
-    return '"' + channel.replace('"', '""') + '"'
+        record_listener_queue_depth(self._config, self._queues.values())
 
 
 def _record_listener_lifecycle(config: "AsyncpgConfig", backend_name: str, status: str) -> None:
-    config.get_observability_runtime().increment_metric(f"events.listener.{status}")
-    log_with_context(
-        logger,
-        logging.DEBUG,
-        "event.listener.connection",
-        adapter_name="asyncpg",
-        backend_name=backend_name,
-        connection_role="listener",
-        status=status,
-    )
+    record_postgres_listener_lifecycle(config, logger, adapter_name="asyncpg", backend_name=backend_name, status=status)

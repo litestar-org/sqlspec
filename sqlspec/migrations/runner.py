@@ -897,6 +897,58 @@ class BaseMigrationRunner:
             self._extension_sql_loaders[extension_name] = loader
         return loader
 
+    def _prepare_migration_load(self, file_path: Path, version: "str | None") -> "tuple[LoadedMigrationMetadata, Any]":
+        """Load base migration metadata, construct and validate the file loader."""
+        metadata = self._load_metadata(file_path, version)
+        context_to_use = self._migration_context(file_path)
+        sql_loader = self._migration_sql_loader(file_path, metadata["version"])
+        loader = get_migration_loader(file_path, self.migrations_path, self.project_root, context_to_use, sql_loader)
+        loader.validate_migration_file(file_path)
+        return (metadata, loader)
+
+    @staticmethod
+    def _record_bulk_migration_queries(
+        all_queries: "dict[str, SQL]", version: str, up_sql: "list[str] | None", down_sql: "list[str] | None"
+    ) -> None:
+        """Store upgrade/downgrade SQL text in ``all_queries`` for bulk loading."""
+        if up_sql:
+            all_queries[f"migrate-{version}-up"] = SQL(";\n".join(up_sql))
+        if down_sql:
+            all_queries[f"migrate-{version}-down"] = SQL(";\n".join(down_sql))
+
+    @staticmethod
+    def _reconcile_step_metadata(
+        descriptor: "ExtensionReconcilerDescriptor", direction: Literal["up", "down"]
+    ) -> "LoadedMigrationMetadata":
+        """Build synthetic migration metadata for an extension reconciler step."""
+        suffix = "reconcile" if direction == "up" else "reconcile_down"
+        return cast("LoadedMigrationMetadata", {"version": f"ext_{descriptor.name}_{suffix}", "transactional": None})
+
+    def _load_reconciler_callable(
+        self, descriptor: "ExtensionReconcilerDescriptor", *, direction: Literal["up", "down"]
+    ) -> "Callable[[Any], Any] | None":
+        """Load the reconcile or downgrade callable for an extension descriptor."""
+        if direction == "down":
+            return load_reconcile_downgrade_callable(
+                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
+            )
+        return load_reconcile_callable(
+            descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
+        )
+
+    def _clear_step_savepoint_state(self, driver: Any) -> None:
+        """Reset per-driver savepoint recovery flags before starting a step savepoint."""
+        driver_id = id(driver)
+        self._savepoint_recovered_drivers.discard(driver_id)
+        self._unrecovered_step_drivers.discard(driver_id)
+
+    def _record_savepoint_recovery_outcome(self, driver: Any, *, rolled_back: bool, released: bool) -> None:
+        """Record whether step-savepoint rollback and release both succeeded."""
+        if rolled_back and released:
+            self._savepoint_recovered_drivers.add(id(driver))
+        else:
+            self._unrecovered_step_drivers.add(id(driver))
+
 
 class SyncMigrationRunner(BaseMigrationRunner):
     """Synchronous migration runner with pure sync methods."""
@@ -919,12 +971,7 @@ class SyncMigrationRunner(BaseMigrationRunner):
         Returns:
             Dictionary containing migration metadata and queries.
         """
-        metadata = self._load_metadata(file_path, version)
-        context_to_use = self._migration_context(file_path)
-
-        sql_loader = self._migration_sql_loader(file_path, metadata["version"])
-        loader = get_migration_loader(file_path, self.migrations_path, self.project_root, context_to_use, sql_loader)
-        loader.validate_migration_file(file_path)
+        metadata, loader = self._prepare_migration_load(file_path, version)
 
         has_upgrade, has_downgrade = True, False
 
@@ -1032,12 +1079,12 @@ class SyncMigrationRunner(BaseMigrationRunner):
             if file_path.suffix == ".sql":
                 if self._migration_sql_loader(file_path, version) is not self.loader:
                     migration = self.load_migration(file_path, version)
-                    up_sql = self._migration_sql(migration, "up")
-                    down_sql = self._migration_sql(migration, "down")
-                    if up_sql:
-                        all_queries[f"migrate-{version}-up"] = SQL(";\n".join(up_sql))
-                    if down_sql:
-                        all_queries[f"migrate-{version}-down"] = SQL(";\n".join(down_sql))
+                    self._record_bulk_migration_queries(
+                        all_queries,
+                        version,
+                        self._migration_sql(migration, "up"),
+                        self._migration_sql(migration, "down"),
+                    )
                     continue
                 if not self.loader.has_query(f"migrate-{version}-up"):
                     self.loader.load_sql(file_path)
@@ -1049,14 +1096,12 @@ class SyncMigrationRunner(BaseMigrationRunner):
                 )
 
                 try:
-                    up_sql = _load_migration_sql(loader, file_path, "up")
-                    down_sql = _load_migration_sql(loader, file_path, "down")
-
-                    if up_sql:
-                        all_queries[f"migrate-{version}-up"] = SQL(";\n".join(up_sql))
-                    if down_sql:
-                        all_queries[f"migrate-{version}-down"] = SQL(";\n".join(down_sql))
-
+                    self._record_bulk_migration_queries(
+                        all_queries,
+                        version,
+                        _load_migration_sql(loader, file_path, "up"),
+                        _load_migration_sql(loader, file_path, "down"),
+                    )
                 except Exception as e:
                     self._log_migration_event(
                         logging.DEBUG, "migration.python.load_failed", file_path=str(file_path), error=str(e)
@@ -1084,16 +1129,9 @@ class SyncMigrationRunner(BaseMigrationRunner):
     ) -> None:
         """Load and execute a synchronous reconcile(context) or downgrade(context) callback."""
         context = self._build_reconciler_context(driver, descriptor)
-        if direction == "down":
-            reconcile_fn = load_reconcile_downgrade_callable(
-                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
-            )
-            if reconcile_fn is None:
-                return
-        else:
-            reconcile_fn = load_reconcile_callable(
-                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
-            )
+        reconcile_fn = self._load_reconciler_callable(descriptor, direction=direction)
+        if reconcile_fn is None:
+            return
         result: Any = reconcile_fn(context)
         if inspect.isawaitable(result):
             if inspect.iscoroutine(result):
@@ -1114,10 +1152,7 @@ class SyncMigrationRunner(BaseMigrationRunner):
     ) -> int:
         """Execute an extension reconcile or downgrade callback synchronously."""
         self.set_driver(driver)
-        suffix = "reconcile" if direction == "up" else "reconcile_down"
-        reconcile_meta = cast(
-            "LoadedMigrationMetadata", {"version": f"ext_{descriptor.name}_{suffix}", "transactional": None}
-        )
+        reconcile_meta = self._reconcile_step_metadata(descriptor, direction)
         default_schema = self._resolve_migration_schema(reconcile_meta)
         use_transaction = self._resolve_use_transaction(reconcile_meta, None)
         span = self._begin_migration_span(driver, reconcile_meta, "reconcile", "migration.reconcile", use_transaction)
@@ -1129,8 +1164,7 @@ class SyncMigrationRunner(BaseMigrationRunner):
             step_savepoint = "sqlspec_reconcile_step"
             try:
                 if uses_step_savepoints:
-                    self._savepoint_recovered_drivers.discard(id(driver))
-                    self._unrecovered_step_drivers.discard(id(driver))
+                    self._clear_step_savepoint_state(driver)
                     driver.create_savepoint(step_savepoint)
                 else:
                     driver.begin()
@@ -1259,8 +1293,7 @@ class SyncMigrationRunner(BaseMigrationRunner):
         if use_transaction or uses_step_savepoints:
             step_savepoint = "sqlspec_migration_step"
             if uses_step_savepoints:
-                self._savepoint_recovered_drivers.discard(id(driver))
-                self._unrecovered_step_drivers.discard(id(driver))
+                self._clear_step_savepoint_state(driver)
                 try:
                     driver.create_savepoint(step_savepoint)
                 except BaseException:
@@ -1336,10 +1369,7 @@ class SyncMigrationRunner(BaseMigrationRunner):
         released = self._attempt_recovery(lambda: driver.release_savepoint(savepoint), "release_savepoint")
         if schema_active:
             self._attempt_recovery(driver.reset_migration_session_schema, "reset_schema")
-        if rolled_back and released:
-            self._savepoint_recovered_drivers.add(id(driver))
-        else:
-            self._unrecovered_step_drivers.add(id(driver))
+        self._record_savepoint_recovery_outcome(driver, rolled_back=rolled_back, released=released)
 
     def _recover_failed_migration(
         self, driver: "SyncDriverAdapterBase", *, in_transaction: bool, schema_active: bool
@@ -1430,12 +1460,7 @@ class AsyncMigrationRunner(BaseMigrationRunner):
         Returns:
             Dictionary containing migration metadata and queries.
         """
-        metadata = self._load_metadata(file_path, version)
-        context_to_use = self._migration_context(file_path)
-
-        sql_loader = self._migration_sql_loader(file_path, metadata["version"])
-        loader = get_migration_loader(file_path, self.migrations_path, self.project_root, context_to_use, sql_loader)
-        loader.validate_migration_file(file_path)
+        metadata, loader = self._prepare_migration_load(file_path, version)
 
         has_upgrade, has_downgrade = True, False
 
@@ -1543,12 +1568,12 @@ class AsyncMigrationRunner(BaseMigrationRunner):
             if file_path.suffix == ".sql":
                 if self._migration_sql_loader(file_path, version) is not self.loader:
                     migration = await self.load_migration(file_path, version)
-                    up_sql = await self._migration_sql(migration, "up")
-                    down_sql = await self._migration_sql(migration, "down")
-                    if up_sql:
-                        all_queries[f"migrate-{version}-up"] = SQL(";\n".join(up_sql))
-                    if down_sql:
-                        all_queries[f"migrate-{version}-down"] = SQL(";\n".join(down_sql))
+                    self._record_bulk_migration_queries(
+                        all_queries,
+                        version,
+                        await self._migration_sql(migration, "up"),
+                        await self._migration_sql(migration, "down"),
+                    )
                     continue
                 if not self.loader.has_query(f"migrate-{version}-up"):
                     await async_(self.loader.load_sql)(file_path)
@@ -1560,14 +1585,9 @@ class AsyncMigrationRunner(BaseMigrationRunner):
                 )
 
                 try:
-                    up_sql = await loader.get_up_sql(file_path)
-                    down_sql = await loader.get_down_sql(file_path)
-
-                    if up_sql:
-                        all_queries[f"migrate-{version}-up"] = SQL(";\n".join(up_sql))
-                    if down_sql:
-                        all_queries[f"migrate-{version}-down"] = SQL(";\n".join(down_sql))
-
+                    self._record_bulk_migration_queries(
+                        all_queries, version, await loader.get_up_sql(file_path), await loader.get_down_sql(file_path)
+                    )
                 except Exception as e:
                     self._log_migration_event(
                         logging.DEBUG, "migration.python.load_failed", file_path=str(file_path), error=str(e)
@@ -1595,16 +1615,9 @@ class AsyncMigrationRunner(BaseMigrationRunner):
     ) -> None:
         """Load and execute a sync or async reconcile(context) or downgrade(context) callback."""
         context = self._build_reconciler_context(driver, descriptor)
-        if direction == "down":
-            reconcile_fn = load_reconcile_downgrade_callable(
-                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
-            )
-            if reconcile_fn is None:
-                return
-        else:
-            reconcile_fn = load_reconcile_callable(
-                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
-            )
+        reconcile_fn = self._load_reconciler_callable(descriptor, direction=direction)
+        if reconcile_fn is None:
+            return
         result: Any = reconcile_fn(context)
         if inspect.isawaitable(result):
             result = await result
@@ -1619,10 +1632,7 @@ class AsyncMigrationRunner(BaseMigrationRunner):
     ) -> int:
         """Execute an extension reconcile or downgrade callback asynchronously."""
         self.set_driver(driver)
-        suffix = "reconcile" if direction == "up" else "reconcile_down"
-        reconcile_meta = cast(
-            "LoadedMigrationMetadata", {"version": f"ext_{descriptor.name}_{suffix}", "transactional": None}
-        )
+        reconcile_meta = self._reconcile_step_metadata(descriptor, direction)
         default_schema = self._resolve_migration_schema(reconcile_meta)
         use_transaction = self._resolve_use_transaction(reconcile_meta, None)
         span = self._begin_migration_span(driver, reconcile_meta, "reconcile", "migration.reconcile", use_transaction)
@@ -1634,8 +1644,7 @@ class AsyncMigrationRunner(BaseMigrationRunner):
             step_savepoint = "sqlspec_reconcile_step"
             try:
                 if uses_step_savepoints:
-                    self._savepoint_recovered_drivers.discard(id(driver))
-                    self._unrecovered_step_drivers.discard(id(driver))
+                    self._clear_step_savepoint_state(driver)
                     await driver.create_savepoint(step_savepoint)
                 else:
                     await driver.begin()
@@ -1769,8 +1778,7 @@ class AsyncMigrationRunner(BaseMigrationRunner):
         if use_transaction or uses_step_savepoints:
             step_savepoint = "sqlspec_migration_step"
             if uses_step_savepoints:
-                self._savepoint_recovered_drivers.discard(id(driver))
-                self._unrecovered_step_drivers.discard(id(driver))
+                self._clear_step_savepoint_state(driver)
                 try:
                     await driver.create_savepoint(step_savepoint)
                 except BaseException:
@@ -1852,10 +1860,7 @@ class AsyncMigrationRunner(BaseMigrationRunner):
         released = await self._attempt_recovery(lambda: driver.release_savepoint(savepoint), "release_savepoint")
         if schema_active:
             await self._attempt_recovery(driver.reset_migration_session_schema, "reset_schema")
-        if rolled_back and released:
-            self._savepoint_recovered_drivers.add(id(driver))
-        else:
-            self._unrecovered_step_drivers.add(id(driver))
+        self._record_savepoint_recovery_outcome(driver, rolled_back=rolled_back, released=released)
 
     async def _recover_failed_migration(
         self, driver: "AsyncDriverAdapterBase", *, in_transaction: bool, schema_active: bool

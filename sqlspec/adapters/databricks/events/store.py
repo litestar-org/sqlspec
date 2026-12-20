@@ -14,24 +14,18 @@ class DatabricksEventQueueStore(BaseEventQueueStore[DatabricksConfig]):
     __slots__ = ()
     adapter_name: ClassVar[str | None] = "databricks"
     dialect: ClassVar[str] = "databricks"
-
-    def _column_types(self) -> tuple[str, str, str]:
-        return "STRING", "STRING", "TIMESTAMP"
-
-    def _table_ddl(self) -> str:
-        return (
-            f"CREATE TABLE {self.table_name} ("
-            "event_id STRING NOT NULL PRIMARY KEY, "
-            "channel STRING NOT NULL, "
-            "payload_json STRING NOT NULL, "
-            "metadata_json STRING, "
-            "status STRING NOT NULL, "
-            "available_at TIMESTAMP NOT NULL, "
-            "lease_expires_at TIMESTAMP, "
-            "attempts INT NOT NULL, "
-            "created_at TIMESTAMP NOT NULL, "
-            "acknowledged_at TIMESTAMP)"
-        )
-
-    def _index_ddl(self) -> None:
-        return None
+    column_types = ("STRING", "STRING", "TIMESTAMP")
+    create_index = False
+    table_ddl_template = (
+        "CREATE TABLE {table} ("
+        "event_id STRING NOT NULL PRIMARY KEY, "
+        "channel STRING NOT NULL, "
+        "payload_json STRING NOT NULL, "
+        "metadata_json STRING, "
+        "status STRING NOT NULL, "
+        "available_at TIMESTAMP NOT NULL, "
+        "lease_expires_at TIMESTAMP, "
+        "attempts INT NOT NULL, "
+        "created_at TIMESTAMP NOT NULL, "
+        "acknowledged_at TIMESTAMP)"
+    )

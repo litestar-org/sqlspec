@@ -5,13 +5,12 @@ from typing import Final
 from sqlspec.adapters.arrow_odbc.config import ArrowOdbcConfig
 from sqlspec.adapters.arrow_odbc.core import quote_bracket_identifier, split_db2_name, strip_bracket_quotes
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.events import BaseEventQueueStore
+from sqlspec.extensions.events._store import TsqlEventQueueStoreBase
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.utils.text import split_qualified_identifier
 
 __all__ = ("ArrowOdbcEventQueueStore",)
 
-_NVARCHAR_MAX_THRESHOLD = 4000
 _QUALIFIED_IDENTIFIER_MIN_PARTS = 2
 _DB2_EVENT_TABLE_DDL: Final[str] = (
     "CREATE TABLE {table} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, channel VARCHAR(128) NOT NULL, "
@@ -22,14 +21,8 @@ _DB2_EVENT_TABLE_DDL: Final[str] = (
 )
 
 
-class ArrowOdbcEventQueueStore(BaseEventQueueStore[ArrowOdbcConfig]):
-    """Event queue DDL for arrow-odbc configs.
-
-    SQL Server DDL with ``OBJECT_ID`` guards is used by default. A config whose
-    dialect resolves to ``db2`` gets plain Db2 ``CREATE TABLE``/``CREATE INDEX``
-    statements; the events migration checks the catalog for the table and the
-    index before running them.
-    """
+class ArrowOdbcEventQueueStore(TsqlEventQueueStoreBase[ArrowOdbcConfig]):
+    """Event queue DDL for arrow-odbc configs supporting SQL Server and Db2."""
 
     __slots__ = ("_db2",)
 
@@ -44,20 +37,6 @@ class ArrowOdbcEventQueueStore(BaseEventQueueStore[ArrowOdbcConfig]):
             msg = f"ArrowOdbcEventQueueStore requires dialect 'mssql' or 'db2' (received {dialect!r})."
             raise ImproperConfigurationError(msg)
 
-    def _column_types(self) -> tuple[str, str, str]:
-        return "NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIME2(6)"
-
-    def _string_type(self, length: int) -> str:
-        if length >= _NVARCHAR_MAX_THRESHOLD:
-            return "NVARCHAR(MAX)"
-        return f"NVARCHAR({length})"
-
-    def _integer_type(self) -> str:
-        return "INT"
-
-    def _timestamp_default(self) -> str:
-        return "SYSUTCDATETIME()"
-
     def _table_ddl(self) -> str:
         if self._db2:
             return _DB2_EVENT_TABLE_DDL.format(table=self.table_name)
@@ -71,10 +50,7 @@ class ArrowOdbcEventQueueStore(BaseEventQueueStore[ArrowOdbcConfig]):
         return f"idx_{flat}_channel_status"
 
     def _index_existence_target(self) -> "tuple[str | None, str] | None":
-        """Return the upper-folded catalog schema and table checked for the Db2 queue index.
-
-        SQL Server guards its index DDL itself, so no external check is needed there.
-        """
+        """Return the upper-folded catalog schema and table checked for the Db2 queue index."""
         if self._db2:
             return split_db2_name(self.table_name)
         return None
@@ -86,19 +62,18 @@ class ArrowOdbcEventQueueStore(BaseEventQueueStore[ArrowOdbcConfig]):
             return SchemaTarget.from_ddl(table, self.create_statements()[0], schema=schema, dialect="db2")
         return super()._schema_target()
 
+    def _format_object_name(self) -> str:
+        return _object_name(self.table_name)
+
     def _wrap_create_statement(self, statement: str, object_type: str) -> str:
         if self._db2:
             return statement
-        if object_type == "table":
-            return f"IF OBJECT_ID(N'{_object_name(self.table_name)}', N'U') IS NULL BEGIN {statement}; END"
-        if object_type == "index":
-            return f"IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'{self._index_name()}' AND object_id = OBJECT_ID(N'{_object_name(self.table_name)}')) BEGIN {statement}; END"
-        return statement
+        return super()._wrap_create_statement(statement, object_type)
 
     def _wrap_drop_statement(self, statement: str) -> str:
         if self._db2:
             return statement
-        return f"IF OBJECT_ID(N'{_object_name(self.table_name)}', N'U') IS NOT NULL {statement};"
+        return super()._wrap_drop_statement(statement)
 
 
 def _split_table_name(table_name: str) -> tuple[str, str]:

@@ -38,6 +38,12 @@ class _SpannerEventStoreMixin:
 
     __slots__ = ()
 
+    column_types: ClassVar[tuple[str, str, str] | None] = ("JSON", "JSON", "TIMESTAMP")
+    string_type_template: ClassVar[str] = "STRING({length})"
+    integer_type: ClassVar[str] = "INT64"
+    primary_key_syntax: ClassVar[str] = " PRIMARY KEY (event_id)"
+    wrap_create_if_not_exists: ClassVar[bool] = False
+    wrap_drop_if_exists: ClassVar[bool] = False
     extension_config_options: ClassVar[frozenset[str]] = BaseEventQueueStore.extension_config_options | frozenset({
         "ddl_timeout",
         "index_options",
@@ -57,25 +63,17 @@ class _SpannerEventStoreMixin:
 
         def create_statements(self) -> "list[str]": ...
 
+        def _column_types(self) -> "tuple[str, str, str]": ...
+
+        def _string_type(self, length: int) -> str: ...
+
+        def _integer_type(self) -> str: ...
+
+        def _primary_key_syntax(self) -> str: ...
+
     def drop_statements(self) -> "list[str]":
         """Return drop statements in reverse dependency order."""
         return [f"DROP INDEX IF EXISTS {self._index_name()}", f"DROP TABLE IF EXISTS {self.table_name}"]
-
-    def _column_types(self) -> "tuple[str, str, str]":
-        """Return Spanner-specific column types."""
-        return "JSON", "JSON", "TIMESTAMP"
-
-    def _string_type(self, length: int) -> str:
-        """Return Spanner STRING(N) type syntax."""
-        return f"STRING({length})"
-
-    def _integer_type(self) -> str:
-        """Return Spanner INT64 type."""
-        return "INT64"
-
-    def _primary_key_syntax(self) -> str:
-        """Return Spanner inline PRIMARY KEY clause."""
-        return " PRIMARY KEY (event_id)"
 
     def _is_spangres(self) -> bool:
         """Return True when the statement dialect is Spangres (PostgreSQL on Spanner)."""
@@ -222,14 +220,6 @@ class _SpannerEventStoreMixin:
             constraint_columns=parsed.constraint_columns,
             unsafe_add_columns=parsed.unsafe_add_columns,
         )
-
-    def _wrap_create_statement(self, statement: str, object_type: str) -> str:
-        """Return statement unchanged because Spanner does not support IF NOT EXISTS."""
-        return statement
-
-    def _wrap_drop_statement(self, statement: str) -> str:
-        """Return statement unchanged because Spanner does not support IF EXISTS."""
-        return statement
 
     def _log_ddl(self, event: str, statement_count: int) -> None:
         log_with_context(

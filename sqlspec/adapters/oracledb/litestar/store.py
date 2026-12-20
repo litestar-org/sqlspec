@@ -2,15 +2,21 @@
 
 import contextlib
 from datetime import UTC, timedelta
-from typing import TYPE_CHECKING, Any, Final, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NotRequired, TypedDict, TypeVar, cast
 
 from sqlspec.adapters.oracledb._storage import oracle_table_feature_report, validate_oracle_identifier
 from sqlspec.adapters.oracledb.core import DB_TYPE_BLOB, read_oracle_lob_async, read_oracle_lob_sync, resolve_rowcount
 from sqlspec.config import LitestarConfig
-from sqlspec.extensions.litestar.store import MAX_TABLE_NAME_LENGTH, BaseSQLSpecStore, CompanionIndex
+from sqlspec.extensions.litestar.store import (
+    MAX_TABLE_NAME_LENGTH,
+    BaseSQLSpecStore,
+    BaseSyncSQLSpecStore,
+    CompanionIndex,
+)
 from sqlspec.migrations.schema import SchemaTarget
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from datetime import datetime
 
     from sqlspec.adapters.oracledb.config import OracleAsyncConfig, OracleSyncConfig
@@ -27,6 +33,7 @@ __all__ = (
 ORACLE_SMALL_BLOB_LIMIT = 32000
 _MAX_ORACLE_TABLE_PARTS: Final = 2
 _ORACLE_LEGACY_IDENTIFIER_MAX_LENGTH: Final = 30
+_T = TypeVar("_T")
 
 
 class OracleLitestarCompressionConfig(TypedDict):
@@ -83,6 +90,16 @@ class OracleLitestarConfig(LitestarConfig):
     """Additional session table DDL options."""
 
 
+_SESSION_SELECT_SQL_TEMPLATE: Final = (
+    "SELECT data, expires_at FROM {table} WHERE session_id = :1 AND (expires_at IS NULL OR expires_at > SYSTIMESTAMP)"
+)
+_SESSION_EXISTS_SQL_TEMPLATE: Final = (
+    "SELECT 1 FROM {table} WHERE session_id = :1 AND (expires_at IS NULL OR expires_at > SYSTIMESTAMP)"
+)
+_SESSION_EXPIRES_IN_SQL_TEMPLATE: Final = "SELECT expires_at, SYSTIMESTAMP FROM {table} WHERE session_id = :1"
+_SESSION_DELETE_SQL_TEMPLATE: Final = "DELETE FROM {table} WHERE session_id = :1"
+_SESSION_DELETE_ALL_SQL_TEMPLATE: Final = "DELETE FROM {table}"
+_SESSION_DELETE_EXPIRED_SQL_TEMPLATE: Final = "DELETE FROM {table} WHERE expires_at <= SYSTIMESTAMP"
 _SESSION_RENEWAL_SQL_TEMPLATE: Final = """
                         UPDATE {table}
                         SET expires_at = CASE
@@ -92,7 +109,6 @@ _SESSION_RENEWAL_SQL_TEMPLATE: Final = """
                             updated_at = SYSTIMESTAMP
                         WHERE session_id = :2
                         """
-
 _SESSION_MERGE_SQL_TEMPLATE: Final = """
         MERGE INTO {table} t
         USING (SELECT :session_id AS session_id FROM DUAL) s
@@ -120,39 +136,54 @@ _SESSION_MERGE_SQL_TEMPLATE: Final = """
         """
 
 
-class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
-    """Oracle session store using async OracleDB driver.
+class _OracleLitestarStoreMixin:
+    """Shared Oracle DDL, validation, companion index, and option helpers."""
 
-    Implements server-side session storage for Litestar using Oracle Database
-    via the async python-oracledb driver. Provides efficient session management with:
-    - Native async Oracle operations
-    - MERGE statement for atomic UPSERT
-    - Automatic expiration handling
-    - Efficient cleanup of expired sessions
-    - Optional In-Memory Column Store support (requires Oracle Database In-Memory license)
+    __slots__ = ()
 
-    Args:
-        config: OracleAsyncConfig with extension_config["litestar"] settings.
-    """
-
-    __slots__ = ("_in_memory",)
-    extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset({
+    extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
         "compression",
         "in_memory",
         "partitioning",
         "table_options",
     })
 
+    if TYPE_CHECKING:
+        _config: Any
+        _in_memory: bool
+        _table_name: str
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the Oracle session expiry companion index definition."""
+        return [_build_session_companion_index(self._table_name)]
+
+    @staticmethod
+    def _ensure_table_name(table_name: str) -> None:
+        """Validate 1- or 2-part Oracle session table name."""
+        _split_and_validate_oracle_table_name(table_name)
+
+    def _table_ddl(self) -> str:
+        """Get Oracle CREATE TABLE SQL with optimized schema."""
+        return _build_session_table_ddl(self._table_name, self._config, self._in_memory)
+
+    def _schema_target(self) -> SchemaTarget:
+        """Build the Oracle session table SchemaTarget."""
+        schema_name, bare_table = _split_and_validate_oracle_table_name(self._table_name)
+        return SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="oracle")
+
+    def _drop_table_sql(self) -> "list[str]":
+        """Get Oracle DROP TABLE SQL with PL/SQL error handling."""
+        return _build_drop_session_table_sql(self._table_name)
+
+
+class OracleAsyncStore(_OracleLitestarStoreMixin, BaseSQLSpecStore["OracleAsyncConfig"]):
+    """Oracle session store using async OracleDB driver."""
+
+    __slots__ = ("_in_memory",)
+
     def __init__(self, config: "OracleAsyncConfig") -> None:
-        """Initialize Oracle session store.
-
-        Args:
-            config: OracleAsyncConfig instance.
-        """
         super().__init__(config)
-
-        litestar_config = config.extension_config.get("litestar", {})
-        self._in_memory = bool(litestar_config.get("in_memory", False))
+        self._in_memory = bool(config.extension_config.get("litestar", {}).get("in_memory", False))
 
     async def create_table(self) -> None:
         """Create the session table if it doesn't exist."""
@@ -160,73 +191,39 @@ class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
             await self.reconcile_schema()
             return
         async with self._config.provide_session() as driver:
-            sql = self._table_ddl()
-            await driver.execute_script(sql)
-
+            await driver.execute_script(self._table_ddl())
         self._log_table_created()
         await self.reconcile_schema(assume_existing=True)
 
     async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        """Get a session value by key.
-
-        Args:
-            key: Session ID to retrieve.
-            renew_for: If given, renew the expiry time for this duration.
-
-        Returns:
-            Session data as bytes if found and not expired, None otherwise.
-        """
-        sql = f"""
-        SELECT data, expires_at FROM {self._table_name}
-        WHERE session_id = :1
-        AND (expires_at IS NULL OR expires_at > SYSTIMESTAMP)
-        """
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        sql = _SESSION_SELECT_SQL_TEMPLATE.format(table=self._table_name)
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
             with conn.cursor() as cursor:
                 await cursor.execute(sql, (key,))
                 row = await cursor.fetchone()
-
                 if row is None:
                     return None
-
                 data_blob, expires_at = row
-
                 if self._is_renewal_requested(renew_for) and expires_at is not None:
                     expires_in_seconds = _oracle_expiry_seconds(renew_for)
                     if expires_in_seconds is not None:
                         update_sql = _SESSION_RENEWAL_SQL_TEMPLATE.format(table=self._table_name)
-                        try:
-                            await cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key))
-                            if store_connection.owned:
-                                await conn.commit()
-                        except BaseException:
-                            with contextlib.suppress(Exception):
-                                if store_connection.owned:
-                                    await conn.rollback()
-                            raise
-
+                        await _run_owned_write_async(
+                            conn,
+                            store_connection.owned,
+                            lambda: cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key)),
+                        )
                 return _coerce_bytes_payload(await read_oracle_lob_async(data_blob))
 
     async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        """Store a session value.
-
-        Args:
-            key: Session ID.
-            value: Session data.
-            expires_in: Time until expiration.
-        """
         data = self._value_to_bytes(value)
         expires_in_seconds = _oracle_expiry_seconds(expires_in)
-
         sql = _SESSION_MERGE_SQL_TEMPLATE.format(table=self._table_name)
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
-            try:
+
+            async def _write() -> None:
                 bind_data: Any = (
                     await conn.createlob(DB_TYPE_BLOB, data) if len(data) > ORACLE_SMALL_BLOB_LIMIT else data
                 )
@@ -234,440 +231,190 @@ class OracleAsyncStore(BaseSQLSpecStore["OracleAsyncConfig"]):
                     await cursor.execute(
                         sql, {"session_id": key, "data": bind_data, "expires_in_seconds": expires_in_seconds}
                     )
-                    if store_connection.owned:
-                        await conn.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        await conn.rollback()
-                raise
+
+            await _run_owned_write_async(conn, store_connection.owned, _write)
 
     async def delete(self, key: str) -> None:
-        """Delete a session by key.
-
-        Args:
-            key: Session ID to delete.
-        """
-        sql = f"DELETE FROM {self._table_name} WHERE session_id = :1"
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        sql = _SESSION_DELETE_SQL_TEMPLATE.format(table=self._table_name)
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
-            try:
+
+            async def _write() -> None:
                 with conn.cursor() as cursor:
                     await cursor.execute(sql, (key,))
-                    if store_connection.owned:
-                        await conn.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        await conn.rollback()
-                raise
+
+            await _run_owned_write_async(conn, store_connection.owned, _write)
 
     async def delete_all(self) -> None:
-        """Delete all sessions from the store."""
-        sql = f"DELETE FROM {self._table_name}"
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        sql = _SESSION_DELETE_ALL_SQL_TEMPLATE.format(table=self._table_name)
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
-            try:
+
+            async def _write() -> None:
                 with conn.cursor() as cursor:
                     await cursor.execute(sql)
-                    if store_connection.owned:
-                        await conn.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        await conn.rollback()
-                raise
+
+            await _run_owned_write_async(conn, store_connection.owned, _write)
         self._log_delete_all()
 
     async def exists(self, key: str) -> bool:
-        """Check if a session key exists and is not expired.
-
-        Args:
-            key: Session ID to check.
-
-        Returns:
-            True if the session exists and is not expired.
-        """
-        sql = f"""
-        SELECT 1 FROM {self._table_name}
-        WHERE session_id = :1
-        AND (expires_at IS NULL OR expires_at > SYSTIMESTAMP)
-        """
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
-            conn = store_connection.connection
-            with conn.cursor() as cursor:
+        sql = _SESSION_EXISTS_SQL_TEMPLATE.format(table=self._table_name)
+        async with self._store_connection() as store_connection:
+            with store_connection.connection.cursor() as cursor:
                 await cursor.execute(sql, (key,))
-                result = await cursor.fetchone()
-                return result is not None
+                return (await cursor.fetchone()) is not None
 
     async def expires_in(self, key: str) -> "int | None":
-        """Get the time in seconds until the session expires.
-
-        Args:
-            key: Session ID to check.
-
-        Returns:
-            Seconds until expiration, or None if no expiry or key doesn't exist.
-        """
-        sql = f"""
-        SELECT expires_at, SYSTIMESTAMP FROM {self._table_name}
-        WHERE session_id = :1
-        """
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
-            conn = store_connection.connection
-            with conn.cursor() as cursor:
+        sql = _SESSION_EXPIRES_IN_SQL_TEMPLATE.format(table=self._table_name)
+        async with self._store_connection() as store_connection:
+            with store_connection.connection.cursor() as cursor:
                 await cursor.execute(sql, (key,))
                 row = await cursor.fetchone()
-
                 if row is None or row[0] is None:
                     return None
-
-                expires_at, db_now = row
-                return _seconds_until(expires_at, db_now)
+                return _seconds_until(row[0], row[1])
 
     async def delete_expired(self) -> int:
-        """Delete all expired sessions.
-
-        Returns:
-            Number of sessions deleted.
-        """
-        sql = f"DELETE FROM {self._table_name} WHERE expires_at <= SYSTIMESTAMP"
-
-        conn_context = self._store_connection()
-        async with conn_context as store_connection:
+        sql = _SESSION_DELETE_EXPIRED_SQL_TEMPLATE.format(table=self._table_name)
+        async with self._store_connection() as store_connection:
             conn = store_connection.connection
-            try:
+
+            async def _write() -> int:
                 with conn.cursor() as cursor:
                     await cursor.execute(sql)
-                    count = resolve_rowcount(cursor)
-                    if store_connection.owned:
-                        await conn.commit()
-                    if count > 0:
-                        self._log_delete_expired(count)
-                    return count
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        await conn.rollback()
-                raise
+                    return resolve_rowcount(cursor)
 
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the Oracle session expiry companion index definition."""
-        return [_build_session_companion_index(self._table_name)]
-
-    @staticmethod
-    def _ensure_table_name(table_name: str) -> None:
-        """Validate 1- or 2-part Oracle session table name."""
-        _split_and_validate_oracle_table_name(table_name)
-
-    def _table_ddl(self) -> str:
-        """Get Oracle CREATE TABLE SQL with optimized schema."""
-        return _build_session_table_ddl(self._table_name, self._config, self._in_memory)
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build the Oracle session table SchemaTarget."""
-        schema_name, bare_table = _split_and_validate_oracle_table_name(self._table_name)
-        return SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="oracle")
-
-    def _drop_table_sql(self) -> "list[str]":
-        """Get Oracle DROP TABLE SQL with PL/SQL error handling."""
-        return _build_drop_session_table_sql(self._table_name)
+            count = await _run_owned_write_async(conn, store_connection.owned, _write)
+            if count > 0:
+                self._log_delete_expired(count)
+            return count
 
 
-class OracleSyncStore(BaseSQLSpecStore["OracleSyncConfig"]):
-    """Oracle session store using sync OracleDB driver.
-
-    Implements server-side session storage for Litestar using Oracle Database
-    via the synchronous python-oracledb driver. Runs operations in worker threads to provide
-    an async interface compatible with the Store protocol.
-
-    Provides efficient session management with:
-        - Sync operations wrapped for async compatibility
-        - MERGE statement for atomic UPSERT
-        - Automatic expiration handling
-        - Efficient cleanup of expired sessions
-        - Optional In-Memory Column Store support (requires Oracle Database In-Memory license)
-
-    Args:
-        config: OracleSyncConfig with extension_config["litestar"] settings.
-    """
+class OracleSyncStore(_OracleLitestarStoreMixin, BaseSyncSQLSpecStore["OracleSyncConfig"]):
+    """Oracle session store using sync OracleDB driver."""
 
     __slots__ = ("_in_memory",)
-    extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset({
-        "compression",
-        "in_memory",
-        "partitioning",
-        "table_options",
-    })
+    _create_table_commits: ClassVar[bool] = False
 
     def __init__(self, config: "OracleSyncConfig") -> None:
-        """Initialize Oracle sync session store.
-
-        Args:
-            config: OracleSyncConfig instance.
-        """
         super().__init__(config)
-
-        litestar_config = config.extension_config.get("litestar", {})
-        self._in_memory = bool(litestar_config.get("in_memory", False))
-
-    async def create_table(self) -> None:
-        """Create the session table if it doesn't exist."""
-        if not self.create_schema_enabled:
-            await self.reconcile_schema()
-            return
-        await self._run_sync(self._create_table)
-        await self.reconcile_schema(assume_existing=True)
-
-    async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        """Get a session value by key.
-
-        Args:
-            key: Session ID to retrieve.
-            renew_for: If given, renew the expiry time for this duration.
-
-        Returns:
-            Session data as bytes if found and not expired, None otherwise.
-        """
-        return await self._run_sync(self._get, key, renew_for)
-
-    async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        """Store a session value.
-
-        Args:
-            key: Session ID.
-            value: Session data.
-            expires_in: Time until expiration.
-        """
-        await self._run_sync(self._set, key, value, expires_in)
-
-    async def delete(self, key: str) -> None:
-        """Delete a session by key.
-
-        Args:
-            key: Session ID to delete.
-        """
-        await self._run_sync(self._delete, key)
-
-    async def delete_all(self) -> None:
-        """Delete all sessions from the store."""
-        await self._run_sync(self._delete_all)
-
-    async def exists(self, key: str) -> bool:
-        """Check if a session key exists and is not expired.
-
-        Args:
-            key: Session ID to check.
-
-        Returns:
-            True if the session exists and is not expired.
-        """
-        return await self._run_sync(self._exists, key)
-
-    async def expires_in(self, key: str) -> "int | None":
-        """Get the time in seconds until the session expires.
-
-        Args:
-            key: Session ID to check.
-
-        Returns:
-            Seconds until expiration, or None if no expiry or key doesn't exist.
-        """
-        return await self._run_sync(self._expires_in, key)
-
-    async def delete_expired(self) -> int:
-        """Delete all expired sessions.
-
-        Returns:
-            Number of sessions deleted.
-        """
-        return await self._run_sync(self._delete_expired)
-
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the Oracle session expiry companion index definition."""
-        return [_build_session_companion_index(self._table_name)]
-
-    @staticmethod
-    def _ensure_table_name(table_name: str) -> None:
-        """Validate 1- or 2-part Oracle session table name."""
-        _split_and_validate_oracle_table_name(table_name)
-
-    def _table_ddl(self) -> str:
-        """Get Oracle CREATE TABLE SQL with optimized schema."""
-        return _build_session_table_ddl(self._table_name, self._config, self._in_memory)
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build the Oracle session table SchemaTarget."""
-        schema_name, bare_table = _split_and_validate_oracle_table_name(self._table_name)
-        return SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="oracle")
-
-    def _drop_table_sql(self) -> "list[str]":
-        """Get Oracle DROP TABLE SQL with PL/SQL error handling."""
-        return _build_drop_session_table_sql(self._table_name)
-
-    def _create_table(self) -> None:
-        """Synchronous implementation of create_table."""
-        with self._config.provide_session() as driver:
-            sql = self._table_ddl()
-            driver.execute_script(sql)
-
-        self._log_table_created()
+        self._in_memory = bool(config.extension_config.get("litestar", {}).get("in_memory", False))
 
     def _get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
-        """Synchronous implementation of get."""
-        sql = f"""
-        SELECT data, expires_at FROM {self._table_name}
-        WHERE session_id = :1
-        AND (expires_at IS NULL OR expires_at > SYSTIMESTAMP)
-        """
-
+        sql = _SESSION_SELECT_SQL_TEMPLATE.format(table=self._table_name)
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection
             with conn.cursor() as cursor:
                 cursor.execute(sql, (key,))
                 row = cursor.fetchone()
-
                 if row is None:
                     return None
-
                 data_blob, expires_at = row
-
                 if self._is_renewal_requested(renew_for) and expires_at is not None:
                     expires_in_seconds = _oracle_expiry_seconds(renew_for)
                     if expires_in_seconds is not None:
                         update_sql = _SESSION_RENEWAL_SQL_TEMPLATE.format(table=self._table_name)
-                        try:
-                            cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key))
-                            if store_connection.owned:
-                                conn.commit()
-                        except BaseException:
-                            with contextlib.suppress(Exception):
-                                if store_connection.owned:
-                                    conn.rollback()
-                            raise
-
+                        _run_owned_write_sync(
+                            conn,
+                            store_connection.owned,
+                            lambda: cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key)),
+                        )
                 return _coerce_bytes_payload(read_oracle_lob_sync(data_blob))
 
     def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
-        """Synchronous implementation of set."""
         data = self._value_to_bytes(value)
         expires_in_seconds = _oracle_expiry_seconds(expires_in)
-
         sql = _SESSION_MERGE_SQL_TEMPLATE.format(table=self._table_name)
-
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection
-            try:
+
+            def _write() -> None:
                 bind_data: Any = conn.createlob(DB_TYPE_BLOB, data) if len(data) > ORACLE_SMALL_BLOB_LIMIT else data
                 with conn.cursor() as cursor:
                     cursor.execute(
                         sql, {"session_id": key, "data": bind_data, "expires_in_seconds": expires_in_seconds}
                     )
-                    if store_connection.owned:
-                        conn.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        conn.rollback()
-                raise
+
+            _run_owned_write_sync(conn, store_connection.owned, _write)
 
     def _delete(self, key: str) -> None:
-        """Synchronous implementation of delete."""
-        sql = f"DELETE FROM {self._table_name} WHERE session_id = :1"
-
+        sql = _SESSION_DELETE_SQL_TEMPLATE.format(table=self._table_name)
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection
-            try:
+
+            def _write() -> None:
                 with conn.cursor() as cursor:
                     cursor.execute(sql, (key,))
-                    if store_connection.owned:
-                        conn.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        conn.rollback()
-                raise
+
+            _run_owned_write_sync(conn, store_connection.owned, _write)
 
     def _delete_all(self) -> None:
-        """Synchronous implementation of delete_all."""
-        sql = f"DELETE FROM {self._table_name}"
-
+        sql = _SESSION_DELETE_ALL_SQL_TEMPLATE.format(table=self._table_name)
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection
-            try:
+
+            def _write() -> None:
                 with conn.cursor() as cursor:
                     cursor.execute(sql)
-                    if store_connection.owned:
-                        conn.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        conn.rollback()
-                raise
+
+            _run_owned_write_sync(conn, store_connection.owned, _write)
         self._log_delete_all()
 
     def _exists(self, key: str) -> bool:
-        """Synchronous implementation of exists."""
-        sql = f"""
-        SELECT 1 FROM {self._table_name}
-        WHERE session_id = :1
-        AND (expires_at IS NULL OR expires_at > SYSTIMESTAMP)
-        """
-
-        with self._store_connection_sync() as store_connection:
-            conn = store_connection.connection
-            with conn.cursor() as cursor:
-                cursor.execute(sql, (key,))
-                result = cursor.fetchone()
-                return result is not None
+        sql = _SESSION_EXISTS_SQL_TEMPLATE.format(table=self._table_name)
+        with self._store_connection_sync() as store_connection, store_connection.connection.cursor() as cursor:
+            cursor.execute(sql, (key,))
+            return cursor.fetchone() is not None
 
     def _expires_in(self, key: str) -> "int | None":
-        """Synchronous implementation of expires_in."""
-        sql = f"""
-        SELECT expires_at, SYSTIMESTAMP FROM {self._table_name}
-        WHERE session_id = :1
-        """
-
-        with self._store_connection_sync() as store_connection:
-            conn = store_connection.connection
-            with conn.cursor() as cursor:
-                cursor.execute(sql, (key,))
-                row = cursor.fetchone()
-
-                if row is None or row[0] is None:
-                    return None
-
-                expires_at, db_now = row
-                return _seconds_until(expires_at, db_now)
+        sql = _SESSION_EXPIRES_IN_SQL_TEMPLATE.format(table=self._table_name)
+        with self._store_connection_sync() as store_connection, store_connection.connection.cursor() as cursor:
+            cursor.execute(sql, (key,))
+            row = cursor.fetchone()
+            if row is None or row[0] is None:
+                return None
+            return _seconds_until(row[0], row[1])
 
     def _delete_expired(self) -> int:
-        """Synchronous implementation of delete_expired."""
-        sql = f"DELETE FROM {self._table_name} WHERE expires_at <= SYSTIMESTAMP"
-
+        sql = _SESSION_DELETE_EXPIRED_SQL_TEMPLATE.format(table=self._table_name)
         with self._store_connection_sync() as store_connection:
             conn = store_connection.connection
-            try:
+
+            def _write() -> int:
                 with conn.cursor() as cursor:
                     cursor.execute(sql)
-                    count = resolve_rowcount(cursor)
-                    if store_connection.owned:
-                        conn.commit()
-                    if count > 0:
-                        self._log_delete_expired(count)
-                    return count
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    if store_connection.owned:
-                        conn.rollback()
-                raise
+                    return resolve_rowcount(cursor)
+
+            count = _run_owned_write_sync(conn, store_connection.owned, _write)
+            if count > 0:
+                self._log_delete_expired(count)
+            return count
+
+
+def _run_owned_write_sync(conn: Any, owned: bool, action: "Callable[[], _T]") -> _T:
+    try:
+        result = action()
+        if owned:
+            conn.commit()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            if owned:
+                conn.rollback()
+        raise
+    return result
+
+
+async def _run_owned_write_async(conn: Any, owned: bool, action: "Callable[[], Awaitable[_T]]") -> _T:
+    try:
+        result = await action()
+        if owned:
+            await conn.commit()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            if owned:
+                await conn.rollback()
+        raise
+    return result
 
 
 def _split_and_validate_oracle_table_name(table_name: str) -> tuple[str | None, str]:
@@ -694,7 +441,6 @@ def _oracle_expiry_seconds(expires_in: "int | timedelta | None") -> "float | Non
     """Convert a session TTL value to seconds for Oracle interval binds."""
     if expires_in is None:
         return None
-
     expires_in_seconds = expires_in.total_seconds() if isinstance(expires_in, timedelta) else float(expires_in)
     if expires_in_seconds <= 0:
         return -0.000001
@@ -707,12 +453,9 @@ def _seconds_until(expires_at: "datetime", db_now: "datetime") -> int:
         expires_at = expires_at.replace(tzinfo=UTC)
     if db_now.tzinfo is None:
         db_now = db_now.replace(tzinfo=UTC)
-
     if expires_at <= db_now:
         return 0
-
-    delta = expires_at - db_now
-    return int(delta.total_seconds())
+    return int((expires_at - db_now).total_seconds())
 
 
 def _coerce_bytes_payload(value: object) -> bytes:

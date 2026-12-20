@@ -19,22 +19,8 @@ from sqlspec.core.cache import CachedQuery
 from sqlspec.core.result._base import DMLResult, RowFormat, SQLResult, StackResult, create_arrow_result
 from sqlspec.core.stack import StackOperation, StatementStack
 from sqlspec.core.statement import SQL
-from sqlspec.data_dictionary._capabilities import (
-    DEFAULT_SYSTEM_METADATA_DOMAINS,
-    ensure_system_metadata_request,
-    system_metadata_capabilities_from_domains,
-    system_metadata_gated_result,
-    unsupported_system_metadata_capability,
-)
 from sqlspec.data_dictionary._index_ddl import AsyncWithoutIndexesContext
-from sqlspec.data_dictionary._types import (
-    ColumnProfileMetadata,
-    DDLResult,
-    MetadataCapabilityProfile,
-    MetadataResult,
-    MetadataSupport,
-    ObjectIdentity,
-)
+from sqlspec.data_dictionary._types import ColumnProfileMetadata, DDLResult, MetadataResult, MetadataSupport
 from sqlspec.driver._common import (
     _CLOSED_CONNECTION,
     AsyncCachedStatementExecutor,
@@ -48,7 +34,6 @@ from sqlspec.driver._common import (
     _has_active_observability,
     _raise_database_exception,
     _resolve_fast_params,
-    _sqlglot_dialect,
     describe_stack_statement,
     handle_single_row_error,
     operation_requires_transaction,
@@ -90,6 +75,7 @@ if TYPE_CHECKING:
         ColumnMetadata,
         ForeignKeyMetadata,
         IndexMetadata,
+        MetadataCapabilityProfile,
         SystemMetadataCapability,
         SystemMetadataRequest,
         SystemMetadataResult,
@@ -2884,22 +2870,7 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         Returns:
             Capability profile. Base implementations report requested domains as unsupported.
         """
-        requested_domains: tuple[str, ...] = (
-            "schemas",
-            "objects",
-            "tables",
-            "columns",
-            "constraints",
-            "indexes",
-            "views",
-            "routines",
-            "privileges",
-            "dependencies",
-            "ddl",
-        )
-        if domains is not None:
-            requested_domains = tuple(domains)
-        return MetadataCapabilityProfile.from_domains(self.dialect, type(self).__name__, requested_domains)
+        return self._default_metadata_capabilities(domains)
 
     async def get_system_metadata_capabilities(
         self, driver: Any, domains: "Sequence[str] | None" = None
@@ -2913,8 +2884,7 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         Returns:
             System metadata capabilities. Base implementations report requested domains as unsupported.
         """
-        requested_domains = DEFAULT_SYSTEM_METADATA_DOMAINS if domains is None else tuple(domains)
-        return system_metadata_capabilities_from_domains(requested_domains)
+        return self._default_system_metadata_capabilities(domains)
 
     async def get_schemas(self, driver: Any) -> "MetadataResult":
         """Get schema metadata or an unsupported-domain result."""
@@ -3185,9 +3155,7 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         self, driver: Any, request: "SystemMetadataRequest | str | None" = None, **kwargs: Any
     ) -> "SystemMetadataResult":
         """Get opt-in system metadata or a gated/unsupported result."""
-        metadata_request = ensure_system_metadata_request(request, **kwargs)
-        capability = unsupported_system_metadata_capability(metadata_request.domain)
-        return system_metadata_gated_result(metadata_request, capability)
+        return self._unsupported_system_metadata(request, **kwargs)
 
     @abstractmethod
     async def get_version(self, driver: Any) -> "VersionInfo | None":
@@ -3354,40 +3322,13 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         self, driver: Any, schema: "str | None", items: "list[DDLResult]", warnings: "list[str]"
     ) -> "list[DDLResult]":
         """Replace unsupported native table items with DDL synthesized from schema-wide catalog queries."""
-        replace_names = [
-            item.identity.name
-            for item in items
-            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED
-        ]
+        replace_names = self._unfaithful_native_table_names(items)
         if not replace_names:
             return items
         catalog = await self._load_table_catalog(driver, schema, replace_names, warnings)
-        source_dialect = type(self).resolve_ddl_dialect(self, driver)
-        resolved: list[DDLResult] = []
-        replaced_tables: set[tuple[str, str]] = set()
-        for item in items:
-            if self._is_table_object_type(item.identity.object_type) and item.status != MetadataSupport.SUPPORTED:
-                table_schema = (
-                    None
-                    if schema is None
-                    and item.identity.schema is not None
-                    and item.identity.schema.lower() == "main"
-                    and _sqlglot_dialect(source_dialect) in {"sqlite", "duckdb"}
-                    else item.identity.schema
-                )
-                synthesized = self._synthesize_table_from_catalog(
-                    item.identity.name,
-                    table_schema,
-                    catalog,
-                    source_dialect=source_dialect,
-                    target_dialect=None,
-                    warnings=item.warnings,
-                )
-                resolved.append(self._with_dependencies(synthesized, item.dependencies))
-                replaced_tables.add(((item.identity.schema or "").lower(), item.identity.name.lower()))
-                continue
-            resolved.append(item)
-        return self._replace_synthesized_table_dependents(resolved, replaced_tables)
+        return self._apply_synthesized_native_tables(
+            schema, items, catalog, type(self).resolve_ddl_dialect(self, driver)
+        )
 
     async def _collect_synthesized_schema_ddl(
         self,
@@ -3417,16 +3358,13 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         loaded_foreign_keys: list[Any] | None = None
         grouped_columns: dict[str, list[Any]] = {}
         if "types" in domains:
-            types = await self.get_types(driver, schema=schema)
-            if types.capability.support == MetadataSupport.SUPPORTED:
-                for row in types.items:
-                    type_ddl = self._build_type_ddl_from_row(
-                        row, default_schema=resolved_default_schema, dialect=source_dialect
-                    )
-                    if type_ddl is not None:
-                        results.append(type_ddl)
-            else:
-                warnings.append(self._uncollected_domain_warning("types", source_dialect))
+            self._append_type_ddl_rows(
+                await self.get_types(driver, schema=schema),
+                default_schema=resolved_default_schema,
+                source_dialect=source_dialect,
+                results=results,
+                warnings=warnings,
+            )
         if "sequences" in domains:
             sequences = await self.get_sequences(driver, schema=schema)
             if sequences.capability.support == MetadataSupport.SUPPORTED:
@@ -3466,20 +3404,13 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
             )
             results.extend(table_results)
         if "views" in domains:
-            views = await self.get_views(driver, schema=schema)
-            if views.capability.support == MetadataSupport.SUPPORTED:
-                for view_row in views.items:
-                    view_ddl = self._build_view_ddl_from_row(
-                        view_row, default_schema=resolved_default_schema, dialect=source_dialect
-                    )
-                    if view_ddl is None:
-                        warnings.append(
-                            f"Omitted a view from schema DDL because its definition is unavailable: {view_row!r}"
-                        )
-                        continue
-                    results.append(view_ddl)
-            else:
-                warnings.append(self._uncollected_domain_warning("views", source_dialect))
+            self._append_view_ddl_rows(
+                await self.get_views(driver, schema=schema),
+                default_schema=resolved_default_schema,
+                source_dialect=source_dialect,
+                results=results,
+                warnings=warnings,
+            )
         return (
             self._link_schema_references(results, self._column_reference_text(grouped_columns)),
             loaded_foreign_keys,
@@ -3509,13 +3440,11 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         results: list[DDLResult] = []
         loaded_foreign_keys: list[Any] | None = None
         grouped_columns: dict[str, list[Any]] = {}
-        table_refs: list[tuple[str, str | None]] = []
-        for table_item in await self.get_tables(driver, schema=schema):
-            table_name, table_schema = self._extract_table_name_and_schema(
-                table_item, default_schema=resolved_default_schema
-            )
-            if table_name and table_name.lower() not in excluded_names:
-                table_refs.append((table_name, table_schema))
+        table_refs = self._collect_filtered_table_refs(
+            await self.get_tables(driver, schema=schema),
+            default_schema=resolved_default_schema,
+            excluded_names=excluded_names,
+        )
         table_names = [name for name, _ in table_refs]
         if direction == "drop":
             columns = await self.get_columns(driver, table=None, schema=schema)
@@ -3548,18 +3477,16 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
                 grouped_columns = catalog["columns"]
                 if len(pending) == len(table_names):
                     loaded_foreign_keys = [fk for rows in catalog["foreign_keys"].values() for fk in rows]
-            for name, table_schema in table_refs:
-                table_result = native_tables.get(name)
-                if table_result is None:
-                    table_result = self._synthesize_table_from_catalog(
-                        name,
-                        table_schema,
-                        catalog,
-                        source_dialect=source_dialect,
-                        target_dialect=target_dialect,
-                        warnings=native_warnings.get(name, ()),
-                    )
-                results.append(table_result)
+            results.extend(
+                self._assemble_schema_table_ddl_results(
+                    table_refs,
+                    native_tables=native_tables,
+                    native_warnings=native_warnings,
+                    catalog=catalog,
+                    source_dialect=source_dialect,
+                    target_dialect=target_dialect,
+                )
+            )
         return (results, grouped_columns, loaded_foreign_keys)
 
     async def _load_table_catalog(
@@ -3639,17 +3566,6 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
             target_dialect=target_dialect,
             source_dialect=type(self).resolve_ddl_dialect(self, driver),
             warnings=warnings,
-        )
-
-    def _unsupported_metadata(self, domain: str) -> "MetadataResult":
-        return MetadataResult.unsupported(domain)
-
-    def _unsupported_ddl(
-        self, object_name: str, *, schema: "str | None", object_type: str, warnings: tuple[str, ...] = ()
-    ) -> "DDLResult":
-        return DDLResult.unsupported(
-            ObjectIdentity(object_name, object_type, schema=schema, dialect=self.dialect),
-            warnings=(*warnings, f"{self.dialect} DDL extraction is not implemented"),
         )
 
 

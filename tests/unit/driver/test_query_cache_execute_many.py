@@ -614,3 +614,21 @@ async def test_async_raw_select_dbapi_fallback_awaits_and_always_exits_context(
             await driver._try_raw_select_hit(sql, ((7,),), None, {})
         assert len(exit_calls) == 1
         assert isinstance(exit_calls[0], RuntimeError)
+
+
+def test_execute_many_uses_isolated_execute_many_cache(sqlite_sync_driver: SqliteDriver) -> None:
+    """execute_many entries live in _execute_many_cache without contending with single-statement query_cache."""
+    sqlite_sync_driver.execute("CREATE TABLE t_many_iso (id INTEGER PRIMARY KEY, name TEXT)")
+    insert_sql = "INSERT INTO t_many_iso (id, name) VALUES (?, ?)"
+
+    sqlite_sync_driver.execute(insert_sql, (1, "one"))
+    sqlite_sync_driver.execute_many(insert_sql, [(2, "two"), (3, "three")])
+
+    assert sqlite_sync_driver._stmt_cache.get(insert_sql) is not None
+    assert sqlite_sync_driver._stmt_cache.get(f"\x00many:{insert_sql}") is None
+    assert sqlite_sync_driver._execute_many_cache.get(insert_sql) is not None
+    assert sqlite_sync_driver._cache_holder.get_execute_many(insert_sql) is not None
+
+    warm_result = sqlite_sync_driver.execute_many(insert_sql, [(4, "four"), (5, "five")])
+    assert warm_result.rows_affected == 2
+    assert sqlite_sync_driver.select_value("SELECT COUNT(*) FROM t_many_iso") == 5

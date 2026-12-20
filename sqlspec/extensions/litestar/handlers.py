@@ -122,6 +122,100 @@ def build_db_session(
     return driver
 
 
+def _derive_deferred_scope_key(session_scope_key: str | None) -> str | None:
+    if session_scope_key is not None and session_scope_key.endswith("_instance"):
+        return f"{session_scope_key.removesuffix('_instance')}_deferred"
+    return None
+
+
+def _resolve_scope_session(scope: "Scope", session_scope_key: str | None, connection_session_key: str) -> Any:
+    session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
+    if session is None:
+        return get_sqlspec_scope_state(scope, connection_session_key)
+    return session
+
+
+def _request_lifecycle_handler_maker(
+    connection_scope_key: str,
+    *,
+    session_scope_key: str | None,
+    commit_mode: "CommitMode | None",
+    extra_commit_statuses: "set[int] | None" = None,
+    extra_rollback_statuses: "set[int] | None" = None,
+) -> "Callable[[Message, Scope], Coroutine[Any, Any, None]]":
+    provider_owned_key = f"{connection_scope_key}_provider_owned"
+    stream_deferred_key = f"{connection_scope_key}_stream_deferred"
+    connection_session_key = f"{connection_scope_key}_session"
+    ctx_scope_key = f"{connection_scope_key}_ctx"
+    deferred_scope_key = _derive_deferred_scope_key(session_scope_key)
+    tenant_key = tenant_payload_key(connection_scope_key)
+
+    async def release(scope: "Scope", connection: Any, exc_override: BaseException | None = None) -> None:
+        await _release_request_connection(
+            scope,
+            connection_scope_key,
+            session_scope_key,
+            connection,
+            exc_override=exc_override,
+            ctx_scope_key=ctx_scope_key,
+            connection_session_key=connection_session_key,
+            deferred_scope_key=deferred_scope_key,
+            provider_owned_key=provider_owned_key,
+            stream_deferred_key=stream_deferred_key,
+            tenant_key=tenant_key,
+        )
+
+    async def handler(message: "Message", scope: "Scope") -> None:
+        connection = get_sqlspec_scope_state(scope, connection_scope_key)
+        if connection is None or get_sqlspec_scope_state(scope, provider_owned_key):
+            return
+        if message["type"] == HTTP_RESPONSE_START:
+            session = _resolve_scope_session(scope, session_scope_key, connection_session_key)
+            transaction_target = session or connection
+            if getattr(transaction_target, "pinned_to_primary", True):
+                if commit_mode is None:
+                    should_commit = False
+                else:
+                    has_exception = get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY) is not None
+                    should_commit = not has_exception and should_commit_status(
+                        message["status"], commit_mode, extra_commit_statuses, extra_rollback_statuses
+                    )
+                finalization_error: BaseException | None = None
+                try:
+                    await _finalize_request_transaction(session, connection, commit=should_commit)
+                except BaseException as exc:
+                    finalization_error = exc
+                    raise
+                finally:
+                    if finalization_error is not None:
+                        await release(scope, connection, exc_override=finalization_error)
+            return
+        if message["type"] == "http.response.body":
+            if get_sqlspec_scope_state(scope, stream_deferred_key):
+                return
+            if message.get("more_body", False):
+                set_sqlspec_scope_state(scope, stream_deferred_key, True)
+                return
+            await release(scope, connection)
+        elif message["type"] in {WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}:
+            if commit_mode is None:
+                session = _resolve_scope_session(scope, session_scope_key, connection_session_key)
+                transaction_target = session or connection
+                finalization_error = None
+                try:
+                    if getattr(transaction_target, "pinned_to_primary", True):
+                        await _finalize_request_transaction(session, connection, commit=False)
+                except BaseException as exc:
+                    finalization_error = exc
+                    raise
+                finally:
+                    await release(scope, connection, exc_override=finalization_error)
+                return
+            await release(scope, connection)
+
+    return handler
+
+
 def manual_handler_maker(
     connection_scope_key: str, *, session_scope_key: str | None = None
 ) -> "Callable[[Message, Scope], Coroutine[Any, Any, None]]":
@@ -134,102 +228,7 @@ def manual_handler_maker(
     Returns:
         The handler callable.
     """
-    provider_owned_key = f"{connection_scope_key}_provider_owned"
-    stream_deferred_key = f"{connection_scope_key}_stream_deferred"
-    connection_session_key = f"{connection_scope_key}_session"
-    ctx_scope_key = f"{connection_scope_key}_ctx"
-    deferred_scope_key = (
-        f"{session_scope_key.removesuffix('_instance')}_deferred"
-        if session_scope_key is not None and session_scope_key.endswith("_instance")
-        else None
-    )
-    tenant_key = tenant_payload_key(connection_scope_key)
-
-    async def handler(message: "Message", scope: "Scope") -> None:
-        """Roll back uncommitted work on response start and clean up on completion.
-
-        Args:
-            message: ASGI Message.
-            scope: ASGI Scope.
-        """
-        connection = get_sqlspec_scope_state(scope, connection_scope_key)
-        if connection is None or get_sqlspec_scope_state(scope, provider_owned_key):
-            return
-        message_type = message["type"]
-        if message_type == HTTP_RESPONSE_START:
-            session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
-            if session is None:
-                session = get_sqlspec_scope_state(scope, connection_session_key)
-            transaction_target = session or connection
-            if getattr(transaction_target, "pinned_to_primary", True):
-                finalization_error: BaseException | None = None
-                try:
-                    await _finalize_request_transaction(session, connection, commit=False)
-                except BaseException as exc:
-                    finalization_error = exc
-                    raise
-                finally:
-                    if finalization_error is not None:
-                        await _release_request_connection(
-                            scope,
-                            connection_scope_key,
-                            session_scope_key,
-                            connection,
-                            exc_override=finalization_error,
-                            ctx_scope_key=ctx_scope_key,
-                            connection_session_key=connection_session_key,
-                            deferred_scope_key=deferred_scope_key,
-                            provider_owned_key=provider_owned_key,
-                            stream_deferred_key=stream_deferred_key,
-                            tenant_key=tenant_key,
-                        )
-            return
-        if message_type == "http.response.body":
-            if get_sqlspec_scope_state(scope, stream_deferred_key):
-                return
-            if message.get("more_body", False):
-                set_sqlspec_scope_state(scope, stream_deferred_key, True)
-                return
-            await _release_request_connection(
-                scope,
-                connection_scope_key,
-                session_scope_key,
-                connection,
-                ctx_scope_key=ctx_scope_key,
-                connection_session_key=connection_session_key,
-                deferred_scope_key=deferred_scope_key,
-                provider_owned_key=provider_owned_key,
-                stream_deferred_key=stream_deferred_key,
-                tenant_key=tenant_key,
-            )
-        elif message_type in {WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}:
-            session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
-            if session is None:
-                session = get_sqlspec_scope_state(scope, connection_session_key)
-            transaction_target = session or connection
-            finalization_error = None
-            try:
-                if getattr(transaction_target, "pinned_to_primary", True):
-                    await _finalize_request_transaction(session, connection, commit=False)
-            except BaseException as exc:
-                finalization_error = exc
-                raise
-            finally:
-                await _release_request_connection(
-                    scope,
-                    connection_scope_key,
-                    session_scope_key,
-                    connection,
-                    exc_override=finalization_error,
-                    ctx_scope_key=ctx_scope_key,
-                    connection_session_key=connection_session_key,
-                    deferred_scope_key=deferred_scope_key,
-                    provider_owned_key=provider_owned_key,
-                    stream_deferred_key=stream_deferred_key,
-                    tenant_key=tenant_key,
-                )
-
-    return handler
+    return _request_lifecycle_handler_maker(connection_scope_key, session_scope_key=session_scope_key, commit_mode=None)
 
 
 def autocommit_handler_maker(
@@ -256,94 +255,14 @@ def autocommit_handler_maker(
         The handler callable.
     """
     validate_commit_rollback_overlap(extra_commit_statuses, extra_rollback_statuses)
-
     commit_mode: CommitMode = "autocommit_include_redirect" if commit_on_redirect else "autocommit"
-    provider_owned_key = f"{connection_scope_key}_provider_owned"
-    stream_deferred_key = f"{connection_scope_key}_stream_deferred"
-    connection_session_key = f"{connection_scope_key}_session"
-    ctx_scope_key = f"{connection_scope_key}_ctx"
-    deferred_scope_key = (
-        f"{session_scope_key.removesuffix('_instance')}_deferred"
-        if session_scope_key is not None and session_scope_key.endswith("_instance")
-        else None
+    return _request_lifecycle_handler_maker(
+        connection_scope_key,
+        session_scope_key=session_scope_key,
+        commit_mode=commit_mode,
+        extra_commit_statuses=extra_commit_statuses,
+        extra_rollback_statuses=extra_rollback_statuses,
     )
-    tenant_key = tenant_payload_key(connection_scope_key)
-
-    async def handler(message: "Message", scope: "Scope") -> None:
-        """Handle commit/rollback on response start and release on body completion.
-
-        Args:
-            message: ASGI Message.
-            scope: ASGI Scope.
-        """
-        connection = get_sqlspec_scope_state(scope, connection_scope_key)
-        if connection is None or get_sqlspec_scope_state(scope, provider_owned_key):
-            return
-        if message["type"] == HTTP_RESPONSE_START:
-            session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
-            if session is None:
-                session = get_sqlspec_scope_state(scope, connection_session_key)
-            transaction_target = session or connection
-            if getattr(transaction_target, "pinned_to_primary", True):
-                has_exception = get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY) is not None
-                should_commit = not has_exception and should_commit_status(
-                    message["status"], commit_mode, extra_commit_statuses, extra_rollback_statuses
-                )
-                finalization_error: BaseException | None = None
-                try:
-                    await _finalize_request_transaction(session, connection, commit=should_commit)
-                except BaseException as exc:
-                    finalization_error = exc
-                    raise
-                finally:
-                    if finalization_error is not None:
-                        await _release_request_connection(
-                            scope,
-                            connection_scope_key,
-                            session_scope_key,
-                            connection,
-                            exc_override=finalization_error,
-                            ctx_scope_key=ctx_scope_key,
-                            connection_session_key=connection_session_key,
-                            deferred_scope_key=deferred_scope_key,
-                            provider_owned_key=provider_owned_key,
-                            stream_deferred_key=stream_deferred_key,
-                            tenant_key=tenant_key,
-                        )
-            return
-        if message["type"] == "http.response.body":
-            if get_sqlspec_scope_state(scope, stream_deferred_key):
-                return
-            if message.get("more_body", False):
-                set_sqlspec_scope_state(scope, stream_deferred_key, True)
-                return
-            await _release_request_connection(
-                scope,
-                connection_scope_key,
-                session_scope_key,
-                connection,
-                ctx_scope_key=ctx_scope_key,
-                connection_session_key=connection_session_key,
-                deferred_scope_key=deferred_scope_key,
-                provider_owned_key=provider_owned_key,
-                stream_deferred_key=stream_deferred_key,
-                tenant_key=tenant_key,
-            )
-        elif message["type"] in {WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}:
-            await _release_request_connection(
-                scope,
-                connection_scope_key,
-                session_scope_key,
-                connection,
-                ctx_scope_key=ctx_scope_key,
-                connection_session_key=connection_session_key,
-                deferred_scope_key=deferred_scope_key,
-                provider_owned_key=provider_owned_key,
-                stream_deferred_key=stream_deferred_key,
-                tenant_key=tenant_key,
-            )
-
-    return handler
 
 
 def lifespan_handler_maker(
@@ -607,76 +526,48 @@ def db_replica_pool_provider_maker(pool_key: str, replica_pool_key: str) -> "Cal
     return provide_replica_pool
 
 
-def db_replica_connection_provider_maker(
-    config: Any, replica_connection_key: str
+def _request_resource_provider_maker(
+    config: Any, resource_key: str, kind: str
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
-    """Build a request-owned replica connection provider with manual finalization."""
-    lock_key = f"{replica_connection_key}_lock"
-    ctx_key = f"{replica_connection_key}_ctx"
-    tenant_key = tenant_payload_key(replica_connection_key)
+    lock_key = f"{resource_key}_lock"
+    ctx_key = f"{resource_key}_ctx"
+    tenant_key = tenant_payload_key(resource_key)
     tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
-    async def provide_replica_connection(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
+    async def provide_resource(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
         yield await _open_request_resource_async(
             config,
             scope,
-            replica_connection_key,
-            "connection",
+            resource_key,
+            kind,
             lock_key=lock_key,
             ctx_key=ctx_key,
             tenant_key=tenant_key,
             tenant_cache_key=tenant_cache_key,
         )
 
-    return provide_replica_connection
+    return provide_resource
+
+
+def db_replica_connection_provider_maker(
+    config: Any, replica_connection_key: str
+) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
+    """Build a request-owned replica connection provider with manual finalization."""
+    return _request_resource_provider_maker(config, replica_connection_key, "connection")
 
 
 def db_replica_session_provider_maker(
     config: Any, replica_session_key: str
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
     """Build a request-owned replica session provider using the adapter's read seam."""
-    lock_key = f"{replica_session_key}_lock"
-    ctx_key = f"{replica_session_key}_ctx"
-    tenant_key = tenant_payload_key(replica_session_key)
-    tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
-
-    async def provide_replica_session(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
-        yield await _open_request_resource_async(
-            config,
-            scope,
-            replica_session_key,
-            "session",
-            lock_key=lock_key,
-            ctx_key=ctx_key,
-            tenant_key=tenant_key,
-            tenant_cache_key=tenant_cache_key,
-        )
-
-    return provide_replica_session
+    return _request_resource_provider_maker(config, replica_session_key, "session")
 
 
 def db_routing_session_provider_maker(
     config: Any, routing_session_key: str
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
     """Build an opt-in lazy routing facade provider with explicit DI parameters."""
-    lock_key = f"{routing_session_key}_lock"
-    ctx_key = f"{routing_session_key}_ctx"
-    tenant_key = tenant_payload_key(routing_session_key)
-    tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
-
-    async def provide_routing_session(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
-        yield await _open_request_resource_async(
-            config,
-            scope,
-            routing_session_key,
-            "routing",
-            lock_key=lock_key,
-            ctx_key=ctx_key,
-            tenant_key=tenant_key,
-            tenant_cache_key=tenant_cache_key,
-        )
-
-    return provide_routing_session
+    return _request_resource_provider_maker(config, routing_session_key, "routing")
 
 
 @deprecated("0.72.0", removal_in="0.74.0", alternative="db_pool_provider_maker")
@@ -775,18 +666,10 @@ async def _release_request_connection(
     resolved_stream_deferred_key = stream_deferred_key or f"{connection_scope_key}_stream_deferred"
     resolved_tenant_key = tenant_key or tenant_payload_key(connection_scope_key)
     resolved_deferred_key = (
-        deferred_scope_key
-        if deferred_scope_key is not None
-        else (
-            f"{session_scope_key.removesuffix('_instance')}_deferred"
-            if session_scope_key is not None and session_scope_key.endswith("_instance")
-            else None
-        )
+        deferred_scope_key if deferred_scope_key is not None else _derive_deferred_scope_key(session_scope_key)
     )
     connection_cm = get_sqlspec_scope_state(scope, resolved_ctx_key, pop=True)
-    session = get_sqlspec_scope_state(scope, session_scope_key) if session_scope_key is not None else None
-    if session is None:
-        session = get_sqlspec_scope_state(scope, resolved_session_key)
+    session = _resolve_scope_session(scope, session_scope_key, resolved_session_key)
     delete_sqlspec_scope_state(scope, resolved_session_key)
     request_exc = exc_override if exc_override is not None else get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY)
     try:
@@ -938,6 +821,14 @@ def _resolve_connection_tenant_sync(
     return payload
 
 
+def _select_request_resource_context(config: Any, kind: str) -> Any:
+    if kind == "routing":
+        return config.provide_routing_session()
+    if kind == "session":
+        return config.provide_replica_session()
+    return config.provide_replica_connection()
+
+
 def _open_request_resource_sync(
     config: Any,
     scope: "Scope",
@@ -955,12 +846,7 @@ def _open_request_resource_sync(
         config, scope, resource_key, cache_key=tenant_cache_key, payload_key=tenant_key
     )
     with TenantContext.bind(payload):
-        if kind == "routing":
-            context = config.provide_routing_session()
-        elif kind == "session":
-            context = config.provide_replica_session()
-        else:
-            context = config.provide_replica_connection()
+        context = _select_request_resource_context(config, kind)
         value = context.__enter__()
     set_sqlspec_scope_state(scope, ctx_key or f"{resource_key}_ctx", context)
     set_sqlspec_scope_state(scope, resource_key, value)
@@ -994,12 +880,7 @@ async def _open_request_resource_async(
             config, scope, resource_key, cache_key=tenant_cache_key, payload_key=tenant_key
         )
         with TenantContext.bind(payload):
-            if kind == "routing":
-                context = config.provide_routing_session()
-            elif kind == "session":
-                context = config.provide_replica_session()
-            else:
-                context = config.provide_replica_connection()
+            context = _select_request_resource_context(config, kind)
             if isinstance(context, AbstractAsyncContextManager):
                 value = await context.__aenter__()
             else:

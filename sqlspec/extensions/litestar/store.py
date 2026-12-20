@@ -1,8 +1,10 @@
 """Base session store classes for Litestar integration."""
 
+import contextlib
 import re
 from abc import abstractmethod
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, NamedTuple, TypeVar, cast
@@ -23,12 +25,30 @@ from sqlspec.observability import resolve_db_system
 from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import async_
+from sqlspec.utils.text import split_qualified_identifier
 from sqlspec.utils.type_guards import has_extension_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
 
-__all__ = ("BaseSQLSpecStore", "CompanionIndex")
+__all__ = (
+    "AsyncCursorSQLSpecStore",
+    "AsyncSessionSQLSpecStore",
+    "BaseSQLSpecStore",
+    "BaseSyncSQLSpecStore",
+    "CockroachAsyncStoreBase",
+    "CockroachSyncStoreBase",
+    "CompanionIndex",
+    "MySQLAsyncStoreBase",
+    "MySQLSyncStoreBase",
+    "PostgresAsyncStoreBase",
+    "PostgresSyncStoreBase",
+    "SqliteAsyncStoreBase",
+    "SqliteSyncStoreBase",
+    "SyncCursorSQLSpecStore",
+    "SyncSessionSQLSpecStore",
+    "TsqlSyncStoreBase",
+)
 
 
 ConfigT = TypeVar("ConfigT")
@@ -534,6 +554,1421 @@ class BaseSQLSpecStore(Store, Generic[ConfigT]):
         if not VALID_TABLE_NAME_PATTERN.fullmatch(table_name):
             msg = f"Invalid table name: {table_name!r}. Must start with letter/underscore and contain only alphanumeric characters and underscores"
             raise ValueError(msg)
+
+    @staticmethod
+    def _row_value(row: object, key: str, index: int) -> Any:
+        """Return a field value from mapping, sequence, or attribute rows."""
+        if isinstance(row, Mapping):
+            if key in row:
+                return row[key]
+            upper_key = key.upper()
+            if upper_key in row:
+                return row[upper_key]
+            return None
+        if isinstance(row, (list, tuple)) and len(row) > index:
+            return row[index]
+        return getattr(row, key, None)
+
+    @staticmethod
+    def _coerce_bytes(value: Any, *, decode_hex_str: bool = False) -> bytes:
+        """Convert driver binary payload values to ``bytes``."""
+        if value is None:
+            return b""
+        if isinstance(value, bytes):
+            return value
+        if isinstance(value, bytearray):
+            return bytes(value)
+        if isinstance(value, memoryview):
+            return value.tobytes()
+        if isinstance(value, str):
+            return bytes.fromhex(value) if decode_hex_str else value.encode("utf-8")
+        return bytes(value)
+
+    @staticmethod
+    def _normalize_utc(value: Any, *, parse_iso: bool = False) -> "datetime | None":
+        """Normalize a datetime (or optional ISO string) to timezone-aware UTC."""
+        if value is None:
+            return None
+        if isinstance(value, str):
+            if not parse_iso:
+                return None
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+    @classmethod
+    def _seconds_until_expiry(cls, expires_at: Any, *, parse_iso: bool = False) -> "int | None":
+        """Return remaining non-negative seconds until ``expires_at``, or None."""
+        normalized = cls._normalize_utc(expires_at, parse_iso=parse_iso)
+        if normalized is None:
+            return None
+        now = datetime.now(UTC)
+        if normalized <= now:
+            return 0
+        return int((normalized - now).total_seconds())
+
+    @staticmethod
+    def _parse_ddl_option(config: Any, key: str) -> str:
+        """Extract and validate an optional string DDL clause from Litestar config."""
+        if not has_extension_config(config):
+            return ""
+        litestar_config = cast("dict[str, dict[str, Any]]", config.extension_config).get("litestar", {})
+        raw_value = litestar_config.get(key)
+        if raw_value is None:
+            return ""
+        if not isinstance(raw_value, str):
+            msg = f"extension_config['litestar']['{key}'] must be a string"
+            raise ImproperConfigurationError(msg)
+        stripped = raw_value.strip()
+        return f" {stripped}" if stripped else ""
+
+    @staticmethod
+    def _is_mysql_table_missing(exc: BaseException) -> bool:
+        """Return True when a MySQL-family driver exception reports errno 1146."""
+        errno = getattr(exc, "errno", None)
+        if errno == _MYSQL_ERRNO_NO_SUCH_TABLE:
+            return True
+        args = getattr(exc, "args", ())
+        if args and args[0] == _MYSQL_ERRNO_NO_SUCH_TABLE:
+            return True
+        return "doesn't exist" in str(exc)
+
+    @staticmethod
+    def _validate_tsql_table_name(table_name: str) -> None:
+        """Validate a 1- or 2-part T-SQL session table name."""
+        if not table_name or not table_name.strip():
+            msg = "Table name must not be empty"
+            raise ValueError(msg)
+        if table_name != table_name.strip():
+            msg = f"Invalid table name: {table_name!r}"
+            raise ValueError(msg)
+        raw_segments = table_name.split(".")
+        if len(raw_segments) > _MAX_TSQL_TABLE_PARTS:
+            msg = f"Invalid table name: {table_name!r}"
+            raise ValueError(msg)
+        unwrapped: list[str] = []
+        for raw_segment in raw_segments:
+            segment = _unwrap_tsql_segment(raw_segment)
+            if (
+                segment is None
+                or len(segment) > MAX_TABLE_NAME_LENGTH
+                or not VALID_TABLE_NAME_PATTERN.fullmatch(segment)
+            ):
+                msg = f"Invalid table name: {table_name!r}"
+                raise ValueError(msg)
+            unwrapped.append(segment)
+        parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=True)
+        if parts != tuple(unwrapped):
+            msg = f"Invalid table name: {table_name!r}"
+            raise ValueError(msg)
+
+
+_MYSQL_ERRNO_NO_SUCH_TABLE: Final = 1146
+_MAX_TSQL_TABLE_PARTS: Final = 2
+_MIN_QUOTED_SEGMENT_LENGTH: Final = 2
+
+
+def _unwrap_tsql_segment(segment: str) -> str | None:
+    if not segment or segment != segment.strip():
+        return None
+    if segment.startswith("["):
+        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
+            return None
+        inner = segment[1:-1]
+        if "[" in inner or "]" in inner.replace("]]", ""):
+            return None
+        return inner.replace("]]", "]")
+    if segment.startswith('"'):
+        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
+            return None
+        inner = segment[1:-1]
+        if '"' in inner.replace('""', ""):
+            return None
+        return inner.replace('""', '"')
+    return segment
+
+
+def _cockroach_storage_clauses(settings: "dict[str, Any]") -> "tuple[str, str]":
+    """Build CockroachDB table TTL and hash-sharded index DDL clauses."""
+    ttl = settings.get("ttl_expiration_expression", False)
+    if ttl not in {False, None, True, "expires_at"}:
+        msg = "extension_config['litestar']['ttl_expiration_expression'] must be true, false, or 'expires_at'"
+        raise ValueError(msg)
+    table_options = " WITH (ttl_expiration_expression = 'expires_at')" if ttl else ""
+    if not settings.get("enable_hash_sharded_indexes", False):
+        return table_options, ""
+    bucket_count = settings.get("hash_shard_bucket_count")
+    if bucket_count is None:
+        return table_options, " USING HASH"
+    if not isinstance(bucket_count, int) or isinstance(bucket_count, bool) or bucket_count <= 0:
+        msg = "extension_config['litestar']['hash_shard_bucket_count'] must be a positive integer"
+        raise ValueError(msg)
+    return table_options, f" USING HASH WITH (bucket_count = {bucket_count})"
+
+
+def _build_postgres_table_ddl(table_name: str, tuning_clause: str) -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            session_id TEXT PRIMARY KEY,
+            data BYTEA NOT NULL,
+            expires_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ){tuning_clause};
+
+        CREATE INDEX IF NOT EXISTS idx_{table_name}_expires_at
+        ON {table_name}(expires_at) WHERE expires_at IS NOT NULL;
+        """
+
+
+def _build_postgres_drop_sql(table_name: str) -> "list[str]":
+    return [f"DROP INDEX IF EXISTS idx_{table_name}_expires_at", f"DROP TABLE IF EXISTS {table_name}"]
+
+
+def _build_cockroach_table_ddl(table_name: str, settings: "dict[str, Any]") -> str:
+    table_options, hash_clause = _cockroach_storage_clauses(settings)
+    idx_table_name = table_name.replace(".", "_")
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            session_id TEXT PRIMARY KEY,
+            data BYTEA NOT NULL,
+            expires_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ){table_options};
+
+        CREATE INDEX IF NOT EXISTS idx_{idx_table_name}_expires_at
+        ON {table_name}(expires_at){hash_clause} WHERE expires_at IS NOT NULL;
+        """
+
+
+def _build_cockroach_drop_sql(table_name: str) -> "list[str]":
+    idx_table_name = table_name.replace(".", "_")
+    return [f"DROP INDEX IF EXISTS idx_{idx_table_name}_expires_at", f"DROP TABLE IF EXISTS {table_name}"]
+
+
+def _build_mysql_table_ddl(table_name: str, *, index_options: str, table_options: str) -> str:
+    safe_index_table = table_name.replace(".", "_")
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            session_id VARCHAR(255) PRIMARY KEY,
+            data LONGBLOB NOT NULL,
+            expires_at DATETIME(6),
+            created_at DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
+            updated_at DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+            INDEX idx_{safe_index_table}_expires_at (expires_at){index_options}
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci{table_options}
+        """
+
+
+def _build_sqlite_table_ddl(table_name: str) -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            session_id TEXT PRIMARY KEY,
+            data BLOB NOT NULL,
+            expires_at REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_{table_name}_expires_at
+        ON {table_name}(expires_at) WHERE expires_at IS NOT NULL;
+        """
+
+
+class BaseSyncSQLSpecStore(BaseSQLSpecStore[ConfigT]):
+    """Base class for synchronous SQLSpec session stores wrapped for Litestar's async Store API."""
+
+    __slots__ = ()
+
+    _use_lease_runner: ClassVar[bool] = True
+    _create_table_commits: ClassVar[bool] = True
+
+    async def _dispatch_sync(self, function: "Callable[..., ReturnT]", /, *args: Any, **kwargs: Any) -> ReturnT:
+        if type(self)._use_lease_runner:
+            return await self._run_sync(function, *args, **kwargs)
+        return await async_(function)(*args, **kwargs)
+
+    async def create_table(self) -> None:
+        """Create the session table if it doesn't exist."""
+        if not self.create_schema_enabled:
+            await self.reconcile_schema()
+            return
+        await self._dispatch_sync(self._create_table)
+        await self.reconcile_schema(assume_existing=True)
+
+    async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
+        """Get a session value by key."""
+        return await self._dispatch_sync(self._get, key, renew_for)
+
+    async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
+        """Store a session value."""
+        await self._dispatch_sync(self._set, key, value, expires_in)
+
+    async def delete(self, key: str) -> None:
+        """Delete a session by key."""
+        await self._dispatch_sync(self._delete, key)
+
+    async def delete_all(self) -> None:
+        """Delete all sessions from the store."""
+        await self._dispatch_sync(self._delete_all)
+
+    async def exists(self, key: str) -> bool:
+        """Check if a session key exists and is not expired."""
+        return await self._dispatch_sync(self._exists, key)
+
+    async def expires_in(self, key: str) -> "int | None":
+        """Get the time in seconds until the session expires."""
+        return await self._dispatch_sync(self._expires_in, key)
+
+    async def delete_expired(self) -> int:
+        """Delete all expired sessions."""
+        return await self._dispatch_sync(self._delete_expired)
+
+    def _create_table(self) -> None:
+        """Create the session table using a synchronous session."""
+        sql = self._table_ddl()
+        with cast("Any", self._config).provide_session() as driver:
+            driver.execute_script(sql)
+            if type(self)._create_table_commits:
+                driver.commit()
+        self._log_table_created()
+
+    @abstractmethod
+    def _get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
+        raise NotImplementedError
+
+    @abstractmethod
+    def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _delete(self, key: str) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _delete_all(self) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _exists(self, key: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _expires_in(self, key: str) -> "int | None":
+        raise NotImplementedError
+
+    @abstractmethod
+    def _delete_expired(self) -> int:
+        raise NotImplementedError
+
+
+class SyncCursorSQLSpecStore(BaseSyncSQLSpecStore[ConfigT]):
+    """Declarative synchronous DB-API cursor session store."""
+
+    __slots__ = ()
+
+    _select_sql_template: ClassVar[str] = ""
+    _renew_sql_template: ClassVar[str] = ""
+    _upsert_sql_template: ClassVar[str] = ""
+    _delete_sql_template: ClassVar[str] = ""
+    _delete_all_sql_template: ClassVar[str] = ""
+    _exists_sql_template: ClassVar[str] = ""
+    _expires_in_sql_template: ClassVar[str] = ""
+    _delete_expired_sql_template: ClassVar[str] = ""
+    _direct_execute_connection: ClassVar[bool] = False
+    _close_direct_cursor: ClassVar[bool] = False
+    _delete_expired_uses_fetchall: ClassVar[bool] = False
+    _parse_iso_expires_at: ClassVar[bool] = False
+
+    def _table_ref(self) -> str:
+        return self._table_name
+
+    def _format_sql(self, template: str) -> Any:
+        return template.format(table=self._table_ref())
+
+    def _encode_expires_at(self, expires_at: "datetime | None") -> Any:
+        return expires_at
+
+    def _decode_expires_at(self, raw: Any) -> "datetime | None":
+        return self._normalize_utc(raw, parse_iso=type(self)._parse_iso_expires_at)
+
+    def _upsert_params(self, key: str, data: bytes, expires_at: Any) -> tuple[Any, ...]:
+        return (key, data, expires_at)
+
+    def _prepare_connection_sync(self, conn: Any) -> None:
+        pass
+
+    def _open_cursor_sync(self, conn: Any, *, dict_cursor: bool = False) -> AbstractContextManager[Any]:
+        _ = dict_cursor
+        return cast("AbstractContextManager[Any]", conn.cursor())
+
+    def _commit_if_owned_sync(self, conn: Any, owned: bool) -> None:
+        if owned:
+            conn.commit()
+
+    def _is_missing_table_error(self, exc: BaseException) -> bool:
+        _ = exc
+        return False
+
+    def _guard_missing_table_sync(self, cursor: Any, conn: Any, *, owned: bool) -> AbstractContextManager[None]:
+        _ = cursor, conn, owned
+        return contextlib.nullcontext()
+
+    def _map_error(self, exc: Exception) -> Exception | None:
+        _ = exc
+        return None
+
+    def _resolve_rowcount(self, cursor: Any) -> int:
+        rowcount = getattr(cursor, "rowcount", 0)
+        return int(rowcount) if rowcount and rowcount > 0 else 0
+
+    def _exec_direct_sync(self, conn: Any, sql: Any, params: tuple[Any, ...] | None = None) -> Any:
+        return conn.execute(sql, params) if params is not None else conn.execute(sql)
+
+    def _close_cursor_if_needed(self, cursor: Any) -> None:
+        if type(self)._close_direct_cursor and cursor is not None:
+            with contextlib.suppress(Exception):
+                cursor.close()
+
+    def _run_guarded_sync(self, fn: "Callable[[], ReturnT]", *, missing_default: ReturnT) -> ReturnT:
+        try:
+            return fn()
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return missing_default
+            mapped = self._map_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    def _get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
+        sql = self._format_sql(type(self)._select_sql_template)
+
+        def _op() -> "bytes | None":
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    cursor = self._exec_direct_sync(conn, sql, (key,))
+                    try:
+                        row = cursor.fetchone()
+                    finally:
+                        self._close_cursor_if_needed(cursor)
+                    if row is None:
+                        return None
+                    raw_data = self._row_value(row, "data", 0)
+                    raw_expires = self._row_value(row, "expires_at", 1)
+                    if self._is_renewal_requested(renew_for) and raw_expires is not None:
+                        new_expires = self._encode_expires_at(self._calculate_expires_at(renew_for))
+                        if new_expires is not None:
+                            update_sql = self._format_sql(type(self)._renew_sql_template)
+                            self._close_cursor_if_needed(self._exec_direct_sync(conn, update_sql, (new_expires, key)))
+                            self._commit_if_owned_sync(conn, store_connection.owned)
+                    return self._coerce_bytes(raw_data)
+
+                with (
+                    self._open_cursor_sync(conn, dict_cursor=True) as cursor,
+                    self._guard_missing_table_sync(cursor, conn, owned=store_connection.owned),
+                ):
+                    cursor.execute(sql, (key,))
+                    row = cursor.fetchone()
+                    if row is None:
+                        return None
+                    raw_data = self._row_value(row, "data", 0)
+                    raw_expires = self._row_value(row, "expires_at", 1)
+                    if self._is_renewal_requested(renew_for) and raw_expires is not None:
+                        new_expires = self._encode_expires_at(self._calculate_expires_at(renew_for))
+                        if new_expires is not None:
+                            update_sql = self._format_sql(type(self)._renew_sql_template)
+                            cursor.execute(update_sql, (new_expires, key))
+                            self._commit_if_owned_sync(conn, store_connection.owned)
+                    return self._coerce_bytes(raw_data)
+
+        return self._run_guarded_sync(_op, missing_default=None)
+
+    def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
+        data = self._value_to_bytes(value)
+        encoded_expires = self._encode_expires_at(self._calculate_expires_at(expires_in))
+        sql = self._format_sql(type(self)._upsert_sql_template)
+        params = self._upsert_params(key, data, encoded_expires)
+
+        def _op() -> None:
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    self._close_cursor_if_needed(self._exec_direct_sync(conn, sql, params))
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+                    return
+                with self._open_cursor_sync(conn) as cursor:
+                    cursor.execute(sql, params)
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+
+        try:
+            _op()
+        except Exception as exc:
+            mapped = self._map_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    def _delete(self, key: str) -> None:
+        sql = self._format_sql(type(self)._delete_sql_template)
+
+        def _op() -> None:
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    self._close_cursor_if_needed(self._exec_direct_sync(conn, sql, (key,)))
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+                    return
+                with (
+                    self._open_cursor_sync(conn) as cursor,
+                    self._guard_missing_table_sync(cursor, conn, owned=store_connection.owned),
+                ):
+                    cursor.execute(sql, (key,))
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+
+        self._run_guarded_sync(_op, missing_default=None)
+
+    def _delete_all(self) -> None:
+        sql = self._format_sql(type(self)._delete_all_sql_template)
+
+        def _op() -> bool:
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    self._close_cursor_if_needed(self._exec_direct_sync(conn, sql))
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+                    return True
+                with (
+                    self._open_cursor_sync(conn) as cursor,
+                    self._guard_missing_table_sync(cursor, conn, owned=store_connection.owned),
+                ):
+                    cursor.execute(sql)
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+                    return True
+
+        if self._run_guarded_sync(_op, missing_default=False):
+            self._log_delete_all()
+
+    def _exists(self, key: str) -> bool:
+        sql = self._format_sql(type(self)._exists_sql_template)
+
+        def _op() -> bool:
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    cursor = self._exec_direct_sync(conn, sql, (key,))
+                    try:
+                        return cursor.fetchone() is not None
+                    finally:
+                        self._close_cursor_if_needed(cursor)
+                with (
+                    self._open_cursor_sync(conn) as cursor,
+                    self._guard_missing_table_sync(cursor, conn, owned=store_connection.owned),
+                ):
+                    cursor.execute(sql, (key,))
+                    return cursor.fetchone() is not None
+
+        return self._run_guarded_sync(_op, missing_default=False)
+
+    def _expires_in(self, key: str) -> "int | None":
+        sql = self._format_sql(type(self)._expires_in_sql_template)
+
+        def _op() -> "int | None":
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    cursor = self._exec_direct_sync(conn, sql, (key,))
+                    try:
+                        row = cursor.fetchone()
+                    finally:
+                        self._close_cursor_if_needed(cursor)
+                else:
+                    with (
+                        self._open_cursor_sync(conn, dict_cursor=True) as cursor,
+                        self._guard_missing_table_sync(cursor, conn, owned=store_connection.owned),
+                    ):
+                        cursor.execute(sql, (key,))
+                        row = cursor.fetchone()
+            if row is None:
+                return None
+            expires_at = self._decode_expires_at(self._row_value(row, "expires_at", 0))
+            return self._seconds_until_expiry(expires_at)
+
+        return self._run_guarded_sync(_op, missing_default=None)
+
+    def _delete_expired(self) -> int:
+        sql = self._format_sql(type(self)._delete_expired_sql_template)
+
+        def _op() -> int:
+            with self._store_connection_sync() as store_connection:
+                conn = store_connection.connection
+                self._prepare_connection_sync(conn)
+                if type(self)._direct_execute_connection:
+                    cursor = self._exec_direct_sync(conn, sql)
+                    try:
+                        if type(self)._delete_expired_uses_fetchall:
+                            count = len(cursor.fetchall())
+                            self._commit_if_owned_sync(conn, store_connection.owned)
+                        else:
+                            self._commit_if_owned_sync(conn, store_connection.owned)
+                            count = self._resolve_rowcount(cursor)
+                    finally:
+                        self._close_cursor_if_needed(cursor)
+                    return count
+                with (
+                    self._open_cursor_sync(conn) as cursor,
+                    self._guard_missing_table_sync(cursor, conn, owned=store_connection.owned),
+                ):
+                    cursor.execute(sql)
+                    count = self._resolve_rowcount(cursor)
+                    self._commit_if_owned_sync(conn, store_connection.owned)
+                    return count
+
+        count = self._run_guarded_sync(_op, missing_default=0)
+        if count > 0:
+            self._log_delete_expired(count)
+        return count
+
+
+class AsyncCursorSQLSpecStore(BaseSQLSpecStore[ConfigT]):
+    """Declarative asynchronous session store supporting cursor and connection drivers."""
+
+    __slots__ = ()
+
+    _create_table_commits: ClassVar[bool] = True
+    _select_sql_template: ClassVar[str] = ""
+    _renew_sql_template: ClassVar[str] = ""
+    _renew_returning_sql_template: ClassVar[str | None] = None
+    _upsert_sql_template: ClassVar[str] = ""
+    _delete_sql_template: ClassVar[str] = ""
+    _delete_all_sql_template: ClassVar[str] = ""
+    _exists_sql_template: ClassVar[str] = ""
+    _expires_in_sql_template: ClassVar[str] = ""
+    _delete_expired_sql_template: ClassVar[str] = ""
+    _parse_iso_expires_at: ClassVar[bool] = False
+
+    def _table_ref(self) -> str:
+        return self._table_name
+
+    def _format_sql(self, template: str) -> Any:
+        return template.format(table=self._table_ref())
+
+    def _encode_expires_at(self, expires_at: "datetime | None") -> Any:
+        return expires_at
+
+    def _decode_expires_at(self, raw: Any) -> "datetime | None":
+        return self._normalize_utc(raw, parse_iso=type(self)._parse_iso_expires_at)
+
+    def _upsert_params(self, key: str, data: bytes, expires_at: Any) -> tuple[Any, ...]:
+        return (key, data, expires_at)
+
+    async def _prepare_connection_async(self, conn: Any) -> None:
+        pass
+
+    def _open_cursor_async(self, conn: Any, *, dict_cursor: bool = False) -> AbstractAsyncContextManager[Any]:
+        _ = dict_cursor
+        return cast("AbstractAsyncContextManager[Any]", conn.cursor())
+
+    async def _commit_if_owned_async(self, conn: Any, owned: bool) -> None:
+        if owned:
+            await conn.commit()
+
+    def _is_missing_table_error(self, exc: BaseException) -> bool:
+        _ = exc
+        return False
+
+    async def _fetch_one_async(
+        self, conn: Any, sql: Any, params: tuple[Any, ...] = (), *, dict_cursor: bool = False
+    ) -> Any:
+        async with self._open_cursor_async(conn, dict_cursor=dict_cursor) as cursor:
+            await cursor.execute(sql, params)
+            return await cursor.fetchone()
+
+    async def _execute_async(self, conn: Any, sql: Any, params: tuple[Any, ...] | None = None, *, owned: bool) -> None:
+        async with self._open_cursor_async(conn) as cursor:
+            if params is None:
+                await cursor.execute(sql)
+            else:
+                await cursor.execute(sql, params)
+            await self._commit_if_owned_async(conn, owned)
+
+    def _resolve_rowcount(self, cursor: Any) -> int:
+        rowcount = getattr(cursor, "rowcount", 0)
+        return int(rowcount) if rowcount and rowcount > 0 else 0
+
+    async def _delete_expired_async(self, conn: Any, sql: Any, *, owned: bool) -> int:
+        async with self._open_cursor_async(conn) as cursor:
+            await cursor.execute(sql)
+            await self._commit_if_owned_async(conn, owned)
+            return self._resolve_rowcount(cursor)
+
+    async def create_table(self) -> None:
+        """Create the session table if it doesn't exist."""
+        if not self.create_schema_enabled:
+            await self.reconcile_schema()
+            return
+        await self._create_table()
+        await self.reconcile_schema(assume_existing=True)
+
+    async def _create_table(self) -> None:
+        sql = self._table_ddl()
+        async with cast("Any", self._config).provide_session() as driver:
+            await self.prepare_schema_async(driver)
+            await driver.execute_script(sql)
+            if type(self)._create_table_commits:
+                await driver.commit()
+        self._log_table_created()
+
+    async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
+        """Get a session value by key."""
+        try:
+            renew_returning = type(self)._renew_returning_sql_template
+            if renew_returning is not None and self._is_renewal_requested(renew_for):
+                new_expires = self._encode_expires_at(self._calculate_expires_at(renew_for))
+                if new_expires is not None:
+                    update_sql = self._format_sql(renew_returning)
+                    async with self._store_connection() as store_connection:
+                        conn = store_connection.connection
+                        await self._prepare_connection_async(conn)
+                        row = await self._fetch_one_async(conn, update_sql, (new_expires, key), dict_cursor=True)
+                        if row is None:
+                            return None
+                        return self._coerce_bytes(self._row_value(row, "data", 0))
+
+            sql = self._format_sql(type(self)._select_sql_template)
+            async with self._store_connection() as store_connection:
+                conn = store_connection.connection
+                await self._prepare_connection_async(conn)
+                row = await self._fetch_one_async(conn, sql, (key,), dict_cursor=True)
+                if row is None:
+                    return None
+                raw_data = self._row_value(row, "data", 0)
+                raw_expires = self._row_value(row, "expires_at", 1)
+                if self._is_renewal_requested(renew_for) and raw_expires is not None:
+                    new_expires = self._encode_expires_at(self._calculate_expires_at(renew_for))
+                    if new_expires is not None:
+                        update_sql = self._format_sql(type(self)._renew_sql_template)
+                        await self._execute_async(conn, update_sql, (new_expires, key), owned=store_connection.owned)
+                return self._coerce_bytes(raw_data)
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return None
+            raise
+
+    async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
+        """Store a session value."""
+        data = self._value_to_bytes(value)
+        encoded_expires = self._encode_expires_at(self._calculate_expires_at(expires_in))
+        sql = self._format_sql(type(self)._upsert_sql_template)
+        params = self._upsert_params(key, data, encoded_expires)
+        async with self._store_connection() as store_connection:
+            conn = store_connection.connection
+            await self._prepare_connection_async(conn)
+            await self._execute_async(conn, sql, params, owned=store_connection.owned)
+
+    async def delete(self, key: str) -> None:
+        """Delete a session by key."""
+        sql = self._format_sql(type(self)._delete_sql_template)
+        try:
+            async with self._store_connection() as store_connection:
+                conn = store_connection.connection
+                await self._prepare_connection_async(conn)
+                await self._execute_async(conn, sql, (key,), owned=store_connection.owned)
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return
+            raise
+
+    async def delete_all(self) -> None:
+        """Delete all sessions from the store."""
+        sql = self._format_sql(type(self)._delete_all_sql_template)
+        try:
+            async with self._store_connection() as store_connection:
+                conn = store_connection.connection
+                await self._prepare_connection_async(conn)
+                await self._execute_async(conn, sql, None, owned=store_connection.owned)
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return
+            raise
+        self._log_delete_all()
+
+    async def exists(self, key: str) -> bool:
+        """Check if a session key exists and is not expired."""
+        sql = self._format_sql(type(self)._exists_sql_template)
+        try:
+            async with self._store_connection() as store_connection:
+                conn = store_connection.connection
+                await self._prepare_connection_async(conn)
+                return (await self._fetch_one_async(conn, sql, (key,))) is not None
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return False
+            raise
+
+    async def expires_in(self, key: str) -> "int | None":
+        """Get the time in seconds until the session expires."""
+        sql = self._format_sql(type(self)._expires_in_sql_template)
+        try:
+            async with self._store_connection() as store_connection:
+                conn = store_connection.connection
+                await self._prepare_connection_async(conn)
+                row = await self._fetch_one_async(conn, sql, (key,), dict_cursor=True)
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return None
+            raise
+        if row is None:
+            return None
+        expires_at = self._decode_expires_at(self._row_value(row, "expires_at", 0))
+        return self._seconds_until_expiry(expires_at)
+
+    async def delete_expired(self) -> int:
+        """Delete all expired sessions."""
+        sql = self._format_sql(type(self)._delete_expired_sql_template)
+        try:
+            async with self._store_connection() as store_connection:
+                conn = store_connection.connection
+                await self._prepare_connection_async(conn)
+                count = await self._delete_expired_async(conn, sql, owned=store_connection.owned)
+        except Exception as exc:
+            if self._is_missing_table_error(exc):
+                return 0
+            raise
+        if count > 0:
+            self._log_delete_expired(count)
+        return count
+
+
+class _SessionStoreTemplateMixin:
+    """Shared SQL and parameter-shaping hooks for session-driver Litestar stores."""
+
+    __slots__ = ()
+
+    _parse_iso_expires_at: ClassVar[bool] = False
+    _decode_hex_str_data: ClassVar[bool] = False
+    _encode_hex_data: ClassVar[bool] = False
+    _commit_on_write: ClassVar[bool] = True
+    _expires_in_uses_select_value: ClassVar[bool] = False
+
+    def _select_sql(self) -> str:
+        raise NotImplementedError
+
+    def _renew_sql(self) -> str:
+        raise NotImplementedError
+
+    def _upsert_sql(self) -> str:
+        raise NotImplementedError
+
+    def _delete_sql(self) -> str:
+        raise NotImplementedError
+
+    def _delete_all_sql(self) -> str:
+        raise NotImplementedError
+
+    def _exists_sql(self) -> str:
+        raise NotImplementedError
+
+    def _expires_in_sql(self) -> str:
+        raise NotImplementedError
+
+    def _delete_expired_sql(self) -> str:
+        raise NotImplementedError
+
+    def _count_expired_sql(self) -> str | None:
+        return None
+
+    def _encode_session_expires_at(self, expires_at: "datetime | None") -> Any:
+        return expires_at
+
+    def _decode_session_data(self, raw: Any) -> "bytes | None":
+        if raw is None:
+            return None
+        return BaseSQLSpecStore._coerce_bytes(raw, decode_hex_str=type(self)._decode_hex_str_data)
+
+    def _select_params(self, key: str) -> Any:
+        return (key,)
+
+    def _renew_params(self, new_expires_at: Any, key: str) -> Any:
+        return (new_expires_at, key)
+
+    def _upsert_params(self, key: str, data: bytes, expires_at: Any) -> Any:
+        encoded_data: Any = data.hex() if type(self)._encode_hex_data else data
+        return (key, encoded_data, expires_at)
+
+    def _delete_params(self, key: str) -> Any:
+        return (key,)
+
+    def _exists_params(self, key: str) -> Any:
+        return (key,)
+
+    def _expires_in_params(self, key: str) -> Any:
+        return (key,)
+
+    def _delete_expired_params(self) -> Any:
+        return None
+
+    def _extract_affected_count(self, result: Any) -> int:
+        return int(max(result.get_affected_count(), 0))
+
+
+class SyncSessionSQLSpecStore(_SessionStoreTemplateMixin, BaseSyncSQLSpecStore[ConfigT]):
+    """Declarative synchronous driver-session Litestar store."""
+
+    __slots__ = ()
+
+    def _get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            row = driver.select_one_or_none(self._select_sql(), self._select_params(key))
+            if row is None:
+                return None
+            expires_at = self._row_value(row, "expires_at", 1)
+            if self._is_renewal_requested(renew_for) and expires_at is not None:
+                renewed = self._encode_session_expires_at(self._calculate_expires_at(renew_for))
+                if renewed is not None:
+                    driver.execute(self._renew_sql(), self._renew_params(renewed, key))
+                    if store_session.owned and type(self)._commit_on_write:
+                        driver.commit()
+            return self._decode_session_data(self._row_value(row, "data", 0))
+
+    def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
+        data = self._value_to_bytes(value)
+        expires_at = self._encode_session_expires_at(self._calculate_expires_at(expires_in))
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            driver.execute(self._upsert_sql(), self._upsert_params(key, data, expires_at))
+            if store_session.owned and type(self)._commit_on_write:
+                driver.commit()
+
+    def _delete(self, key: str) -> None:
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            driver.execute(self._delete_sql(), self._delete_params(key))
+            if store_session.owned and type(self)._commit_on_write:
+                driver.commit()
+
+    def _delete_all(self) -> None:
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            driver.execute(self._delete_all_sql())
+            if store_session.owned and type(self)._commit_on_write:
+                driver.commit()
+        self._log_delete_all()
+
+    def _exists(self, key: str) -> bool:
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            return driver.select_one_or_none(self._exists_sql(), self._exists_params(key)) is not None
+
+    def _expires_in(self, key: str) -> "int | None":
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            if type(self)._expires_in_uses_select_value:
+                raw_expires = driver.select_value_or_none(self._expires_in_sql(), self._expires_in_params(key))
+            else:
+                row = driver.select_one_or_none(self._expires_in_sql(), self._expires_in_params(key))
+                raw_expires = None if row is None else self._row_value(row, "expires_at", 0)
+        if raw_expires is None:
+            return None
+        return self._seconds_until_expiry(raw_expires, parse_iso=type(self)._parse_iso_expires_at)
+
+    def _delete_expired(self) -> int:
+        count_sql = self._count_expired_sql()
+        params = self._delete_expired_params()
+        with self._store_session_sync() as store_session:
+            driver = store_session.session
+            if count_sql is not None:
+                count = int(
+                    (driver.select_value(count_sql, params) if params is not None else driver.select_value(count_sql))
+                    or 0
+                )
+                if count <= 0:
+                    return 0
+                if params is not None:
+                    driver.execute(self._delete_expired_sql(), params)
+                else:
+                    driver.execute(self._delete_expired_sql())
+            else:
+                result = (
+                    driver.execute(self._delete_expired_sql(), params)
+                    if params is not None
+                    else driver.execute(self._delete_expired_sql())
+                )
+                count = self._extract_affected_count(result)
+            if store_session.owned and type(self)._commit_on_write:
+                driver.commit()
+        if count > 0:
+            self._log_delete_expired(count)
+        return count
+
+
+class AsyncSessionSQLSpecStore(_SessionStoreTemplateMixin, BaseSQLSpecStore[ConfigT]):
+    """Declarative asynchronous driver-session Litestar store."""
+
+    __slots__ = ()
+
+    _create_table_commits: ClassVar[bool] = True
+
+    async def create_table(self) -> None:
+        """Create the session table if it doesn't exist."""
+        if not self.create_schema_enabled:
+            await self.reconcile_schema()
+            return
+        await self._create_table()
+        await self.reconcile_schema(assume_existing=True)
+
+    async def _create_table(self) -> None:
+        sql = self._table_ddl()
+        async with cast("Any", self._config).provide_session() as driver:
+            await self.prepare_schema_async(driver)
+            await driver.execute_script(sql)
+            if type(self)._create_table_commits:
+                await driver.commit()
+        self._log_table_created()
+
+    async def get(self, key: str, renew_for: "int | timedelta | None" = None) -> "bytes | None":
+        """Get a session value by key."""
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            row = await driver.select_one_or_none(self._select_sql(), self._select_params(key))
+            if row is None:
+                return None
+            expires_at = self._row_value(row, "expires_at", 1)
+            if self._is_renewal_requested(renew_for) and expires_at is not None:
+                renewed = self._encode_session_expires_at(self._calculate_expires_at(renew_for))
+                if renewed is not None:
+                    await driver.execute(self._renew_sql(), self._renew_params(renewed, key))
+                    if store_session.owned and type(self)._commit_on_write:
+                        await driver.commit()
+            return self._decode_session_data(self._row_value(row, "data", 0))
+
+    async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
+        """Store a session value."""
+        data = self._value_to_bytes(value)
+        expires_at = self._encode_session_expires_at(self._calculate_expires_at(expires_in))
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            await driver.execute(self._upsert_sql(), self._upsert_params(key, data, expires_at))
+            if store_session.owned and type(self)._commit_on_write:
+                await driver.commit()
+
+    async def delete(self, key: str) -> None:
+        """Delete a session by key."""
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            await driver.execute(self._delete_sql(), self._delete_params(key))
+            if store_session.owned and type(self)._commit_on_write:
+                await driver.commit()
+
+    async def delete_all(self) -> None:
+        """Delete all sessions from the store."""
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            await driver.execute(self._delete_all_sql())
+            if store_session.owned and type(self)._commit_on_write:
+                await driver.commit()
+        self._log_delete_all()
+
+    async def exists(self, key: str) -> bool:
+        """Check if a session key exists and is not expired."""
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            return (await driver.select_one_or_none(self._exists_sql(), self._exists_params(key))) is not None
+
+    async def expires_in(self, key: str) -> "int | None":
+        """Get the time in seconds until the session expires."""
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            if type(self)._expires_in_uses_select_value:
+                raw_expires = await driver.select_value_or_none(self._expires_in_sql(), self._expires_in_params(key))
+            else:
+                row = await driver.select_one_or_none(self._expires_in_sql(), self._expires_in_params(key))
+                raw_expires = None if row is None else self._row_value(row, "expires_at", 0)
+        if raw_expires is None:
+            return None
+        return self._seconds_until_expiry(raw_expires, parse_iso=type(self)._parse_iso_expires_at)
+
+    async def delete_expired(self) -> int:
+        """Delete all expired sessions."""
+        count_sql = self._count_expired_sql()
+        params = self._delete_expired_params()
+        async with self._store_session() as store_session:
+            driver = store_session.session
+            if count_sql is not None:
+                count = int(
+                    (
+                        await driver.select_value(count_sql, params)
+                        if params is not None
+                        else await driver.select_value(count_sql)
+                    )
+                    or 0
+                )
+                if count <= 0:
+                    return 0
+                if params is not None:
+                    await driver.execute(self._delete_expired_sql(), params)
+                else:
+                    await driver.execute(self._delete_expired_sql())
+            else:
+                result = (
+                    await driver.execute(self._delete_expired_sql(), params)
+                    if params is not None
+                    else await driver.execute(self._delete_expired_sql())
+                )
+                count = self._extract_affected_count(result)
+            if store_session.owned and type(self)._commit_on_write:
+                await driver.commit()
+        if count > 0:
+            self._log_delete_expired(count)
+        return count
+
+
+class _MySQLStoreTemplateMixin:
+    """Declarative MySQL/MariaDB SQL templates and DDL option parsing."""
+
+    __slots__ = ()
+
+    extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
+        "index_options",
+        "table_options",
+    })
+    _select_sql_template: ClassVar[str] = (
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = %s AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+    )
+    _renew_sql_template: ClassVar[str] = (
+        "UPDATE {table} SET expires_at = %s, updated_at = UTC_TIMESTAMP(6) WHERE session_id = %s"
+    )
+    _upsert_sql_template: ClassVar[str] = (
+        "INSERT INTO {table} (session_id, data, expires_at) VALUES (%s, %s, %s) "
+        "ON DUPLICATE KEY UPDATE data = VALUES(data), expires_at = VALUES(expires_at), updated_at = UTC_TIMESTAMP(6)"
+    )
+    _delete_sql_template: ClassVar[str] = "DELETE FROM {table} WHERE session_id = %s"
+    _delete_all_sql_template: ClassVar[str] = "DELETE FROM {table}"
+    _exists_sql_template: ClassVar[str] = (
+        "SELECT 1 FROM {table} WHERE session_id = %s AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+    )
+    _expires_in_sql_template: ClassVar[str] = "SELECT expires_at FROM {table} WHERE session_id = %s"
+    _delete_expired_sql_template: ClassVar[str] = "DELETE FROM {table} WHERE expires_at <= UTC_TIMESTAMP(6)"
+
+    if TYPE_CHECKING:
+        _config: Any
+        _index_options: str
+        _table_name: str
+        _table_options: str
+
+    def _encode_expires_at(self, expires_at: "datetime | None") -> "datetime | None":
+        return expires_at.replace(tzinfo=None) if expires_at is not None else None
+
+    def _is_missing_table_error(self, exc: BaseException) -> bool:
+        return BaseSQLSpecStore._is_mysql_table_missing(exc)
+
+    def _table_ddl(self) -> str:
+        return _build_mysql_table_ddl(
+            self._table_name, index_options=self._index_options, table_options=self._table_options
+        )
+
+    def _drop_table_sql(self) -> "list[str]":
+        return [f"DROP TABLE IF EXISTS {self._table_name}"]
+
+
+class MySQLSyncStoreBase(_MySQLStoreTemplateMixin, SyncCursorSQLSpecStore[ConfigT]):
+    """Declarative synchronous MySQL/MariaDB Litestar session store."""
+
+    __slots__ = ("_index_options", "_table_options")
+
+    def __init__(self, config: ConfigT) -> None:
+        super().__init__(config)
+        self._table_options = BaseSQLSpecStore._parse_ddl_option(config, "table_options")
+        self._index_options = BaseSQLSpecStore._parse_ddl_option(config, "index_options")
+
+
+class MySQLAsyncStoreBase(_MySQLStoreTemplateMixin, AsyncCursorSQLSpecStore[ConfigT]):
+    """Declarative asynchronous MySQL/MariaDB Litestar session store."""
+
+    __slots__ = ("_index_options", "_table_options")
+
+    _create_table_commits: ClassVar[bool] = False
+
+    def __init__(self, config: ConfigT) -> None:
+        super().__init__(config)
+        self._table_options = BaseSQLSpecStore._parse_ddl_option(config, "table_options")
+        self._index_options = BaseSQLSpecStore._parse_ddl_option(config, "index_options")
+
+
+_POSTGRES_RENEW_RETURNING_SQL_TEMPLATE: Final = (
+    "UPDATE {table} SET expires_at = CASE WHEN expires_at IS NOT NULL THEN {p1} ELSE expires_at END, "
+    "updated_at = CURRENT_TIMESTAMP WHERE session_id = {p2} "
+    "AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) RETURNING data"
+)
+
+
+class _PostgresStoreTemplateMixin:
+    """Declarative PostgreSQL SQL templates and DDL options."""
+
+    __slots__ = ()
+
+    _ATOMIC_RENEW_RETURNING_SQL: ClassVar[str] = _POSTGRES_RENEW_RETURNING_SQL_TEMPLATE
+    extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
+        "autovacuum_analyze_scale_factor",
+        "autovacuum_vacuum_scale_factor",
+        "fillfactor",
+    })
+    _use_dollar_params: ClassVar[bool] = False
+    _select_sql_template: ClassVar[str] = (
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = {p1} AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
+    )
+    _renew_sql_template: ClassVar[str] = (
+        "UPDATE {table} SET expires_at = {p1}, updated_at = CURRENT_TIMESTAMP WHERE session_id = {p2}"
+    )
+    _upsert_sql_template: ClassVar[str] = (
+        "INSERT INTO {table} (session_id, data, expires_at) VALUES ({p1}, {p2}, {p3}) "
+        "ON CONFLICT (session_id) DO UPDATE SET "
+        "data = EXCLUDED.data, expires_at = EXCLUDED.expires_at, updated_at = CURRENT_TIMESTAMP"
+    )
+    _delete_sql_template: ClassVar[str] = "DELETE FROM {table} WHERE session_id = {p1}"
+    _delete_all_sql_template: ClassVar[str] = "DELETE FROM {table}"
+    _exists_sql_template: ClassVar[str] = (
+        "SELECT 1 FROM {table} WHERE session_id = {p1} AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
+    )
+    _expires_in_sql_template: ClassVar[str] = "SELECT expires_at FROM {table} WHERE session_id = {p1}"
+    _delete_expired_sql_template: ClassVar[str] = "DELETE FROM {table} WHERE expires_at <= CURRENT_TIMESTAMP"
+
+    if TYPE_CHECKING:
+        _table_name: str
+
+        def _table_ref(self) -> str: ...
+
+    def _format_sql(self, template: str) -> Any:
+        if type(self)._use_dollar_params:
+            return template.format(table=self._table_ref(), p1="$1", p2="$2", p3="$3")
+        return template.format(table=self._table_ref(), p1="%s", p2="%s", p3="%s")
+
+    def _postgres_tuning_clause(self) -> str:
+        return ""
+
+    def _table_ddl(self) -> str:
+        return _build_postgres_table_ddl(self._table_name, self._postgres_tuning_clause())
+
+    def _drop_table_sql(self) -> "list[str]":
+        return _build_postgres_drop_sql(self._table_name)
+
+
+class PostgresSyncStoreBase(_PostgresStoreTemplateMixin, SyncCursorSQLSpecStore[ConfigT]):
+    """Declarative synchronous PostgreSQL Litestar session store."""
+
+    __slots__ = ()
+
+
+class PostgresAsyncStoreBase(_PostgresStoreTemplateMixin, AsyncCursorSQLSpecStore[ConfigT]):
+    """Declarative asynchronous PostgreSQL Litestar session store."""
+
+    __slots__ = ()
+
+
+class _CockroachStoreTemplateMixin(_PostgresStoreTemplateMixin):
+    """Declarative CockroachDB SQL templates and DDL options."""
+
+    __slots__ = ()
+
+    extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
+        "enable_hash_sharded_indexes",
+        "hash_shard_bucket_count",
+        "ttl_expiration_expression",
+    })
+
+    if TYPE_CHECKING:
+        _config: Any
+
+    def _table_ddl(self) -> str:
+        settings = cast("dict[str, Any]", self._config.extension_config.get("litestar", {}))
+        return _build_cockroach_table_ddl(self._table_name, settings)
+
+    def _drop_table_sql(self) -> "list[str]":
+        return _build_cockroach_drop_sql(self._table_name)
+
+
+class CockroachSyncStoreBase(_CockroachStoreTemplateMixin, SyncCursorSQLSpecStore[ConfigT]):
+    """Declarative synchronous CockroachDB Litestar session store."""
+
+    __slots__ = ()
+
+
+class CockroachAsyncStoreBase(_CockroachStoreTemplateMixin, AsyncCursorSQLSpecStore[ConfigT]):
+    """Declarative asynchronous CockroachDB Litestar session store."""
+
+    __slots__ = ()
+
+
+class _SqliteStoreTemplateMixin:
+    """Declarative SQLite SQL templates, pragma options, and DDL."""
+
+    __slots__ = ()
+
+    extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
+        "pragma_overrides",
+        "pragma_profile",
+    })
+    _select_sql_template: ClassVar[str] = (
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > julianday('now'))"
+    )
+    _renew_sql_template: ClassVar[str] = "UPDATE {table} SET expires_at = ? WHERE session_id = ?"
+    _upsert_sql_template: ClassVar[str] = (
+        "INSERT OR REPLACE INTO {table} (session_id, data, expires_at) VALUES (?, ?, ?)"
+    )
+    _delete_sql_template: ClassVar[str] = "DELETE FROM {table} WHERE session_id = ?"
+    _delete_all_sql_template: ClassVar[str] = "DELETE FROM {table}"
+    _exists_sql_template: ClassVar[str] = (
+        "SELECT 1 FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > julianday('now'))"
+    )
+    _expires_in_sql_template: ClassVar[str] = "SELECT expires_at FROM {table} WHERE session_id = ?"
+    _delete_expired_sql_template: ClassVar[str] = (
+        "DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= julianday('now')"
+    )
+
+    if TYPE_CHECKING:
+        _table_name: str
+
+    def _table_ddl(self) -> str:
+        return _build_sqlite_table_ddl(self._table_name)
+
+    def _drop_table_sql(self) -> "list[str]":
+        return [f"DROP INDEX IF EXISTS idx_{self._table_name}_expires_at", f"DROP TABLE IF EXISTS {self._table_name}"]
+
+
+class SqliteSyncStoreBase(_SqliteStoreTemplateMixin, SyncCursorSQLSpecStore[ConfigT]):
+    """Declarative synchronous SQLite Litestar session store."""
+
+    __slots__ = ()
+
+    _direct_execute_connection: ClassVar[bool] = True
+    _close_direct_cursor: ClassVar[bool] = True
+
+
+class SqliteAsyncStoreBase(_SqliteStoreTemplateMixin, AsyncCursorSQLSpecStore[ConfigT]):
+    """Declarative asynchronous SQLite Litestar session store."""
+
+    __slots__ = ()
+
+
+class TsqlSyncStoreBase(SyncCursorSQLSpecStore[ConfigT]):
+    """Declarative synchronous SQL Server (T-SQL) Litestar session store."""
+
+    __slots__ = ()
+
+    _param_placeholder: ClassVar[str] = "?"
+
+    def _split_schema_and_table(self, table_name: str) -> "tuple[str, str]":
+        raise NotImplementedError
+
+    def _quote_bracket_identifier(self, identifier: str) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _escape_sql_literal(value: str) -> str:
+        return value.replace("'", "''")
+
+    @staticmethod
+    def _ensure_table_name(table_name: str) -> None:
+        BaseSQLSpecStore._validate_tsql_table_name(table_name)
+
+    def _table_ref(self) -> str:
+        schema_name, bare_table = self._split_schema_and_table(self._table_name)
+        return f"{self._quote_bracket_identifier(schema_name)}.{self._quote_bracket_identifier(bare_table)}"
+
+    def _format_sql(self, template: str) -> Any:
+        return template.format(table=self._table_ref(), p=type(self)._param_placeholder)
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the filtered SQL Server session expiry index metadata and guarded DDL."""
+        schema_name, bare_table = self._split_schema_and_table(self._table_name)
+        table_ref = self._table_ref()
+        raw_index_name = f"IX_{bare_table}_expires_at"
+        quoted_index_name = self._quote_bracket_identifier(raw_index_name)
+        ddl = f"""
+        IF NOT EXISTS (
+            SELECT 1
+            FROM sys.indexes
+            WHERE name = N'{self._escape_sql_literal(raw_index_name)}'
+              AND object_id = OBJECT_ID(N'{self._escape_sql_literal(table_ref)}')
+        )
+        BEGIN
+            CREATE INDEX {quoted_index_name}
+                ON {table_ref}(expires_at)
+                WHERE expires_at IS NOT NULL;
+        END;
+        """
+        return [CompanionIndex(name=raw_index_name, table=bare_table, schema=schema_name, ddl=ddl)]
+
+    def _schema_target(self) -> SchemaTarget:
+        schema_name, bare_table = self._split_schema_and_table(self._table_name)
+        return SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="tsql")
+
+    def _table_ddl(self) -> str:
+        schema_name, table_name = self._split_schema_and_table(self._table_name)
+        table_ref = self._table_ref()
+        index_name = self._quote_bracket_identifier(f"IX_{table_name}_expires_at")
+        return f"""
+        IF NOT EXISTS (
+            SELECT 1
+            FROM sys.tables
+            WHERE name = N'{self._escape_sql_literal(table_name)}'
+              AND schema_id = SCHEMA_ID(N'{self._escape_sql_literal(schema_name)}')
+        )
+        BEGIN
+            CREATE TABLE {table_ref} (
+                session_id NVARCHAR(255) PRIMARY KEY,
+                data VARBINARY(MAX) NOT NULL,
+                expires_at DATETIME2(6) NULL,
+                created_at DATETIME2(6) NOT NULL DEFAULT SYSUTCDATETIME(),
+                updated_at DATETIME2(6) NOT NULL DEFAULT SYSUTCDATETIME()
+            );
+
+            CREATE INDEX {index_name}
+                ON {table_ref}(expires_at)
+                WHERE expires_at IS NOT NULL;
+        END;
+        """
+
+    def _drop_table_sql(self) -> "list[str]":
+        table_ref = self._table_ref()
+        return [f"IF OBJECT_ID(N'{self._escape_sql_literal(table_ref)}', N'U') IS NOT NULL DROP TABLE {table_ref};"]
+
+    _select_sql_template: ClassVar[str] = (
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = {p} AND (expires_at IS NULL OR expires_at > SYSUTCDATETIME())"
+    )
+    _renew_sql_template: ClassVar[str] = (
+        "UPDATE {table} SET expires_at = {p}, updated_at = SYSUTCDATETIME() WHERE session_id = {p}"
+    )
+    _upsert_sql_template: ClassVar[str] = (
+        "MERGE INTO {table} WITH (HOLDLOCK) AS target "
+        "USING (SELECT {p} AS session_id, CONVERT(VARBINARY(MAX), {p}) AS data, {p} AS expires_at) AS src "
+        "ON target.session_id = src.session_id "
+        "WHEN MATCHED THEN UPDATE SET data = src.data, expires_at = src.expires_at, updated_at = SYSUTCDATETIME() "
+        "WHEN NOT MATCHED THEN INSERT (session_id, data, expires_at) "
+        "VALUES (src.session_id, src.data, src.expires_at);"
+    )
+    _delete_sql_template: ClassVar[str] = "DELETE FROM {table} WHERE session_id = {p}"
+    _delete_all_sql_template: ClassVar[str] = "TRUNCATE TABLE {table}"
+    _exists_sql_template: ClassVar[str] = (
+        "SELECT 1 FROM {table} WHERE session_id = {p} AND (expires_at IS NULL OR expires_at > SYSUTCDATETIME())"
+    )
+    _expires_in_sql_template: ClassVar[str] = "SELECT expires_at FROM {table} WHERE session_id = {p}"
+    _delete_expired_sql_template: ClassVar[str] = (
+        "DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= SYSUTCDATETIME()"
+    )
 
 
 def _reconcile_schema_sync(store: "BaseSQLSpecStore[Any]", *, create_schema: bool, assume_existing: bool) -> None:

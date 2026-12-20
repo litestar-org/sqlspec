@@ -164,7 +164,8 @@ def test_sqlite_raw_select_and_many_executors_live(
         )
         is None
     )
-    cached_many = sqlite_sync_driver._stmt_cache.get(f"\x00many:{insert_sql}")
+    assert sqlite_sync_driver._execute_many_cache is not None
+    cached_many = sqlite_sync_driver._execute_many_cache.get(insert_sql)
     assert cached_many is not None
     assert (
         sqlite_raw_hit(
@@ -270,7 +271,8 @@ async def test_aiosqlite_raw_select_and_many_executors_live(
         )
         is None
     )
-    cached_many = aiosqlite_async_driver._stmt_cache.get(f"\x00many:{insert_sql}")
+    assert aiosqlite_async_driver._execute_many_cache is not None
+    cached_many = aiosqlite_async_driver._execute_many_cache.get(insert_sql)
     assert cached_many is not None
     assert (
         await aiosqlite_raw_hit(

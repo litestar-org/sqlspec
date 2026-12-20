@@ -20,7 +20,7 @@ Configuration (optional override):
 import contextlib
 import logging
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, cast
 
 from typing_extensions import TypedDict
 
@@ -139,12 +139,13 @@ class _OracleEventQueueStoreMixin:
     __slots__ = ()
 
     if TYPE_CHECKING:
+        _config: Any
+        _extension_settings: dict[str, Any]
+        _in_memory: bool
         _json_storage_override: "JSONStorageType | None"
 
         @property
         def table_name(self) -> str: ...
-
-        def _table_feature_clause(self) -> str: ...
 
     extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
         "aq_channels",
@@ -157,6 +158,11 @@ class _OracleEventQueueStoreMixin:
         "partitioning",
         "table_options",
     })
+    string_type_template = "VARCHAR2({length})"
+
+    def _validate_table_name_parts(self) -> None:
+        for part in self.table_name.split("."):
+            validate_oracle_identifier(part, "table name")
 
     def create_statements(self) -> "list[str]":
         """Return single PL/SQL script for table and index creation.
@@ -171,6 +177,10 @@ class _OracleEventQueueStoreMixin:
         """Return drop statements in reverse dependency order."""
         return _oracle_drop_sql(self.table_name, self._index_name())
 
+    def native_backend_targets(self, backend_name: str) -> tuple[str, ...]:
+        """Return validated Oracle AQ or TxEventQ queue names for reconcile provisioning."""
+        return _oracle_native_backend_targets(self._config, self._extension_settings, backend_name)
+
     def reconcile_native_backend_sync(
         self, driver: Any, backend_name: str, targets: tuple[str, ...], *, create_schema: bool
     ) -> None:
@@ -182,6 +192,44 @@ class _OracleEventQueueStoreMixin:
     ) -> None:
         """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
         await _reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
+
+    def _schema_target(self) -> SchemaTarget:
+        """Build the Oracle queue table SchemaTarget using cached version storage when resolved."""
+        storage_type = _resolve_cached_oracle_json_storage(self._config, self._json_storage_override)
+        return SchemaTarget.from_ddl(
+            self.table_name,
+            _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name()),
+            dialect="oracle",
+        )
+
+    def _table_feature_clause(self) -> str:
+        report = oracle_table_feature_report(
+            self._config,
+            "events",
+            self._extension_settings,
+            "queue",
+            in_memory=self._in_memory,
+            hash_partition_key="event_id",
+            range_partition_key="available_at",
+            table_options_key="table_options",
+        )
+        return report["plsql_clause"]
+
+    def _should_skip_schema_prepare(self) -> bool:
+        return (
+            self._json_storage_override is not None
+            and self._extension_settings.get("backend") not in _ORACLE_NATIVE_BACKENDS
+        )
+
+    @staticmethod
+    def _log_version_fallback() -> None:
+        log_with_context(
+            logger,
+            logging.WARNING,
+            "events.queue.storage.fallback",
+            storage_type=JSONStorageType.BLOB_JSON.value,
+            reason="version_detection_failed",
+        )
 
     def _index_existence_target(self) -> "tuple[str | None, str]":
         """Return optional schema and table name for catalog index lookup."""
@@ -207,10 +255,6 @@ class _OracleEventQueueStoreMixin:
             return "JSON", "JSON", "TIMESTAMP"
         return "BLOB", "BLOB", "TIMESTAMP"
 
-    def _string_type(self, length: int) -> str:
-        """Return Oracle VARCHAR2 type syntax."""
-        return f"VARCHAR2({length})"
-
     def _index_name(self) -> str:
         """Return index name truncated to Oracle's 30-character limit."""
         base_name = f"idx_{self.table_name.replace('.', '_')}_channel_status"
@@ -218,24 +262,14 @@ class _OracleEventQueueStoreMixin:
 
 
 class OracleSyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore["OracleSyncConfig"]):
-    """Oracle sync event queue store with auto-detected JSON storage.
-
-    Automatically detects the Oracle version and uses the optimal JSON storage:
-    - Oracle 21c+: Native JSON type
-    - Oracle 12c-19c: BLOB with IS JSON constraint
-    - Oracle 11g: Plain BLOB
-
-    Args:
-        config: OracleSyncConfig with extension_config["events"] settings.
-    """
+    """Oracle sync event queue store with auto-detected JSON storage."""
 
     __slots__ = ("_in_memory", "_json_storage_override")
 
     def __init__(self, config: "OracleSyncConfig") -> None:
         """Initialize Oracle sync event queue store."""
         super().__init__(config)
-        for part in self.table_name.split("."):
-            validate_oracle_identifier(part, "table name")
+        self._validate_table_name_parts()
         self._in_memory, self._json_storage_override = _init_oracle_settings(self._extension_settings)
 
     def create_table(self) -> None:
@@ -244,7 +278,6 @@ class OracleSyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore
         log_with_context(
             logger, logging.DEBUG, "events.queue.create", storage_type=storage_type.value, table_name=self.table_name
         )
-
         with self._config.provide_session() as driver:
             sql = _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name())
             driver.execute_script(sql)
@@ -257,25 +290,9 @@ class OracleSyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore
 
     def prepare_schema_sync(self, driver: Any) -> None:
         """Populate the pool-scoped Oracle version cache on an active synchronous driver."""
-        if (
-            self._json_storage_override is not None
-            and self._extension_settings.get("backend") not in _ORACLE_NATIVE_BACKENDS
-        ):
+        if self._should_skip_schema_prepare():
             return
         _prepare_oracle_events_schema_sync(self._config, driver)
-
-    def native_backend_targets(self, backend_name: str) -> tuple[str, ...]:
-        """Return validated Oracle AQ or TxEventQ queue names for reconcile provisioning."""
-        return _oracle_native_backend_targets(self._config, self._extension_settings, backend_name)
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build the Oracle queue table SchemaTarget using cached version storage when resolved."""
-        storage_type = _resolve_cached_oracle_json_storage(self._config, self._json_storage_override)
-        return SchemaTarget.from_ddl(
-            self.table_name,
-            _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name()),
-            dialect="oracle",
-        )
 
     def _detect_json_storage_type(self) -> JSONStorageType:
         """Resolve the JSON storage type from the configured override or server version."""
@@ -287,55 +304,23 @@ class OracleSyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore
         """Return the pool-scoped Oracle version through the data dictionary."""
         cache = self._config._oracle_version_cache
         if cache.resolved:
-            return cache.version
-
+            return cast("OracleVersionInfo | None", cache.version)
         with self._config.provide_session() as driver:
-            version_info = driver.data_dictionary.get_version(driver)
-
+            version_info = cast("OracleVersionInfo | None", driver.data_dictionary.get_version(driver))
         if version_info is None:
-            log_with_context(
-                logger,
-                logging.WARNING,
-                "events.queue.storage.fallback",
-                storage_type=JSONStorageType.BLOB_JSON.value,
-                reason="version_detection_failed",
-            )
-
+            self._log_version_fallback()
         return version_info
-
-    def _table_feature_clause(self) -> str:
-        report = oracle_table_feature_report(
-            self._config,
-            "events",
-            self._extension_settings,
-            "queue",
-            in_memory=self._in_memory,
-            hash_partition_key="event_id",
-            range_partition_key="available_at",
-            table_options_key="table_options",
-        )
-        return report["plsql_clause"]
 
 
 class OracleAsyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStore["OracleAsyncConfig"]):
-    """Oracle async event queue store with auto-detected JSON storage.
-
-    Automatically detects the Oracle version and uses the optimal JSON storage:
-    - Oracle 21c+: Native JSON type
-    - Oracle 12c-19c: BLOB with IS JSON constraint
-    - Oracle 11g: Plain BLOB
-
-    Args:
-        config: OracleAsyncConfig with extension_config["events"] settings.
-    """
+    """Oracle async event queue store with auto-detected JSON storage."""
 
     __slots__ = ("_in_memory", "_json_storage_override")
 
     def __init__(self, config: "OracleAsyncConfig") -> None:
         """Initialize Oracle async event queue store."""
         super().__init__(config)
-        for part in self.table_name.split("."):
-            validate_oracle_identifier(part, "table name")
+        self._validate_table_name_parts()
         self._in_memory, self._json_storage_override = _init_oracle_settings(self._extension_settings)
 
     async def create_table(self) -> None:
@@ -344,7 +329,6 @@ class OracleAsyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStor
         log_with_context(
             logger, logging.DEBUG, "events.queue.create", storage_type=storage_type.value, table_name=self.table_name
         )
-
         async with self._config.provide_session() as driver:
             sql = _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name())
             await driver.execute_script(sql)
@@ -357,25 +341,9 @@ class OracleAsyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStor
 
     async def prepare_schema_async(self, driver: Any) -> None:
         """Populate the pool-scoped Oracle version cache on an active asynchronous driver."""
-        if (
-            self._json_storage_override is not None
-            and self._extension_settings.get("backend") not in _ORACLE_NATIVE_BACKENDS
-        ):
+        if self._should_skip_schema_prepare():
             return
         await _prepare_oracle_events_schema_async(self._config, driver)
-
-    def native_backend_targets(self, backend_name: str) -> tuple[str, ...]:
-        """Return validated Oracle AQ or TxEventQ queue names for reconcile provisioning."""
-        return _oracle_native_backend_targets(self._config, self._extension_settings, backend_name)
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build the Oracle queue table SchemaTarget using cached version storage when resolved."""
-        storage_type = _resolve_cached_oracle_json_storage(self._config, self._json_storage_override)
-        return SchemaTarget.from_ddl(
-            self.table_name,
-            _oracle_table_ddl(self.table_name, storage_type, self._table_feature_clause(), self._index_name()),
-            dialect="oracle",
-        )
 
     async def _detect_json_storage_type(self) -> JSONStorageType:
         """Resolve the JSON storage type from the configured override or server version."""
@@ -387,34 +355,12 @@ class OracleAsyncEventQueueStore(_OracleEventQueueStoreMixin, BaseEventQueueStor
         """Return the pool-scoped Oracle version through the data dictionary."""
         cache = self._config._oracle_version_cache
         if cache.resolved:
-            return cache.version
-
+            return cast("OracleVersionInfo | None", cache.version)
         async with self._config.provide_session() as driver:
-            version_info = await driver.data_dictionary.get_version(driver)
-
+            version_info = cast("OracleVersionInfo | None", await driver.data_dictionary.get_version(driver))
         if version_info is None:
-            log_with_context(
-                logger,
-                logging.WARNING,
-                "events.queue.storage.fallback",
-                storage_type=JSONStorageType.BLOB_JSON.value,
-                reason="version_detection_failed",
-            )
-
+            self._log_version_fallback()
         return version_info
-
-    def _table_feature_clause(self) -> str:
-        report = oracle_table_feature_report(
-            self._config,
-            "events",
-            self._extension_settings,
-            "queue",
-            in_memory=self._in_memory,
-            hash_partition_key="event_id",
-            range_partition_key="available_at",
-            table_options_key="table_options",
-        )
-        return report["plsql_clause"]
 
 
 def _prepare_oracle_events_schema_sync(config: "OracleSyncConfig", driver: Any) -> None:
