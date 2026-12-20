@@ -863,6 +863,36 @@ def test_tuple_hydration_kw_only_batch_coerces_single_failing_row() -> None:
     ]
 
 
+@pytest.mark.parametrize("field_count", [0, 1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("row_count", [3, 20], ids=["small", "batch"])
+@pytest.mark.parametrize("reordered", [False, True], ids=["ordered", "reordered"])
+def test_tuple_hydration_kw_only_widths_and_batch_paths(
+    field_count: int, row_count: int, reordered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """kw_only batch hydration matches across field counts 0..6, small/large batches, and native/interpreted modes."""
+    fields: list[Any] = [(f"field_{idx}", int) for idx in range(field_count)]
+    fields.append(("tail", str, "default"))
+    struct_cls = msgspec.defstruct(f"_KwWidth{field_count}", fields, kw_only=True, rename="camel")
+    base_cols = [f"field_{idx}" for idx in range(field_count)]
+    cols = list(reversed(base_cols)) if reordered else list(base_cols)
+    if not cols:
+        cols = ["ignored"]
+        rows: list[Any] = [(r,) for r in range(row_count)]
+    else:
+        rows = [tuple(r * 10 + int(col.split("_")[1]) for col in cols) for r in range(row_count)]
+    expected = [struct_cls(**{f"field_{idx}": r * 10 + idx for idx in range(field_count)}) for r in range(row_count)]
+
+    assert try_hydrate_tuple_rows(rows, cols, struct_cls) == expected
+
+    bad_rows = [*rows[:-1], (*rows[-1], 999)]
+    assert try_hydrate_tuple_rows(bad_rows, cols, struct_cls) is None
+
+    if not (schema_msgspec.__file__ or "").endswith((".so", ".pyd")):
+        monkeypatch.setattr(schema_msgspec, "_USE_NATIVE_HYDRATION", True)
+        assert try_hydrate_tuple_rows(rows, cols, struct_cls) == expected
+        assert try_hydrate_tuple_rows(bad_rows, cols, struct_cls) is None
+
+
 @pytest.mark.parametrize(
     ("schema_type", "columns", "row"),
     [

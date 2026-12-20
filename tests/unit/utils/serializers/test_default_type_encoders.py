@@ -41,6 +41,50 @@ def test_registry_is_public_dict() -> None:
         assert callable(encoder)
 
 
+@pytest.mark.parametrize("operation", ["get", "getitem", "contains", "missing"])
+def test_registry_point_lookups_do_not_import_unloaded_optional_packages(operation: str) -> None:
+    """Point lookups on DEFAULT_TYPE_ENCODERS avoid importing optional packages not in sys.modules."""
+    script = f"""
+import sys
+from pathlib import Path
+from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS
+
+operation = {operation!r}
+if operation == "get":
+    assert DEFAULT_TYPE_ENCODERS.get(Path) is str
+elif operation == "getitem":
+    assert DEFAULT_TYPE_ENCODERS[Path] is str
+elif operation == "contains":
+    assert Path in DEFAULT_TYPE_ENCODERS
+else:
+    assert DEFAULT_TYPE_ENCODERS.get(object) is None
+    assert object not in DEFAULT_TYPE_ENCODERS
+    assert "not-a-type" not in DEFAULT_TYPE_ENCODERS
+
+for pkg in ("asyncpg", "numpy", "pydantic", "uuid_utils"):
+    assert pkg not in sys.modules, f"unexpectedly imported {{pkg}}"
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not PYDANTIC_INSTALLED, reason="Pydantic is required")
+def test_registry_point_lookup_loads_only_requested_optional_package() -> None:
+    """Looking up an imported optional type registers its module without loading unrelated optional packages."""
+    script = """
+import sys
+from pydantic import BaseModel
+from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS
+
+assert BaseModel in DEFAULT_TYPE_ENCODERS
+assert DEFAULT_TYPE_ENCODERS.get(BaseModel) is DEFAULT_TYPE_ENCODERS[BaseModel]
+for pkg in ("asyncpg", "numpy", "uuid_utils"):
+    assert pkg not in sys.modules, f"unexpectedly imported {pkg}"
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.skipif(not (PYDANTIC_INSTALLED and NUMPY_INSTALLED), reason="Pydantic and NumPy are required")
 @pytest.mark.parametrize("operation", ["copy", "unpack", "equality", "repr", "or", "ror"])
 def test_registry_dict_operations_load_optional_encoder_keys(operation: str) -> None:

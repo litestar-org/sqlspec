@@ -11,9 +11,12 @@ Run with::
 import gc
 import importlib
 import importlib.machinery
+import importlib.metadata
 import importlib.util
 import io
 import json
+import os
+import platform
 import shutil
 import sqlite3
 import statistics
@@ -1247,6 +1250,42 @@ def _load_hot_path_profiler() -> type[Any]:
     return HotPathProfiler
 
 
+_ENV_PACKAGES: tuple[str, ...] = (
+    "aiosqlite",
+    "duckdb",
+    "librt",
+    "msgspec",
+    "pyarrow",
+    "pydantic",
+    "sqlglot",
+    "sqlspec",
+)
+_ENV_DRIVER_PACKAGES: tuple[str, ...] = ("aiosqlite", "duckdb")
+
+
+def _collect_environment_metadata() -> dict[str, Any]:
+    """Collect Python, platform, CPU, and key package versions for benchmark reproducibility."""
+    packages: dict[str, str | None] = {}
+    for pkg_name in _ENV_PACKAGES:
+        try:
+            packages[pkg_name] = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            packages[pkg_name] = None
+    driver_versions: dict[str, str | None] = {
+        "sqlite3": sqlite3.sqlite_version,
+        **{pkg_name: packages[pkg_name] for pkg_name in _ENV_DRIVER_PACKAGES},
+    }
+    return {
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "packages": packages,
+        "cpu_count": os.cpu_count(),
+        "sqlglot_version": packages["sqlglot"],
+        "driver_versions": driver_versions,
+        "service_id": os.environ.get("SQLSPEC_BENCH_SERVICE_ID"),
+    }
+
+
 def _write_json_results(
     results: list[dict[str, Any]],
     output_path: str | Path,
@@ -1265,6 +1304,7 @@ def _write_json_results(
             "profile": profile,
             "mypyc_compiled": mypyc_compiled,
             "git_sha": git_sha,
+            "environment": _collect_environment_metadata(),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         },
         "included_cases": [result["name"] for result in results],

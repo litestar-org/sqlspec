@@ -9,7 +9,8 @@ import inspect
 import os
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, cast, final, overload
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary
+from weakref import ref as weakref_ref
 
 from typing_extensions import ParamSpec
 
@@ -56,6 +57,8 @@ DEFAULT_ASYNC_THREAD_LIMIT: Final[int] = 8
 ASYNC_THREAD_LIMIT_ENV: Final[str] = "SQLSPEC_ASYNC_THREAD_LIMIT"
 _ASYNC_THREAD_NAME_PREFIX: Final[str] = "sqlspec-async"
 _MISSING: Final = object()
+_STDLIB_GETPID: Final = os.getpid
+_GET_RUNNING_LOOP: Final = asyncio.get_running_loop
 
 
 class NoValue:
@@ -305,7 +308,7 @@ class AsyncLoopShardedResource(Generic[T]):
 class CapacityLimiter:
     """Limits the number of concurrent operations using per-event-loop semaphores."""
 
-    __slots__ = ("_fallback_pid", "_fallback_semaphore", "_lock", "_pid", "_semaphores", "_total_tokens")
+    __slots__ = ("_fallback_pid", "_fallback_semaphore", "_last", "_lock", "_pid", "_semaphores", "_total_tokens")
 
     def __init__(self, total_tokens: int) -> None:
         """Initialize the capacity limiter.
@@ -322,49 +325,38 @@ class CapacityLimiter:
         self._total_tokens: int = total_tokens
         self._lock: Final = _Lock()
         self._semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
-        self._pid: int | None = os.getpid()
+        self._pid: int | None = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
+        self._last: _LimiterLoopEntry | None = None
         self._fallback_semaphore: asyncio.Semaphore | None = None
         self._fallback_pid: int | None = None
 
     async def __aenter__(self) -> None:
         """Async context manager entry."""
-        await self.acquire()
+        entry = self._last
+        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
+            try:
+                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
+            except RuntimeError:
+                loop = None
+            if loop is not None and entry.loop_ref() is loop:
+                await entry.semaphore.acquire()
+                return
+        await self._semaphore.acquire()
 
     async def __aexit__(
         self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
     ) -> None:
         """Async context manager exit."""
-        self.release()
-
-    @property
-    def _semaphore(self) -> asyncio.Semaphore:
-        """Lazy per-event-loop and per-process ``asyncio.Semaphore`` lookup.
-
-        Shards semaphores by running event loop using a weak-key dictionary so
-        concurrent event loops (including free-threaded worker threads and
-        pytest-xdist workers) never share a semaphore across loops or processes.
-        """
-        current_pid = os.getpid()
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            with self._lock:
-                if self._fallback_semaphore is None or self._fallback_pid != current_pid:
-                    self._fallback_semaphore = asyncio.Semaphore(self._total_tokens)
-                    self._fallback_pid = current_pid
-                return self._fallback_semaphore
-
-        with self._lock:
-            if self._pid != current_pid:
-                self._semaphores.clear()
-                self._fallback_semaphore = None
-                self._fallback_pid = None
-                self._pid = current_pid
-            semaphore = self._semaphores.get(loop)
-            if semaphore is None:
-                semaphore = asyncio.Semaphore(self._total_tokens)
-                self._semaphores[loop] = semaphore
-            return semaphore
+        entry = self._last
+        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
+            try:
+                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
+            except RuntimeError:
+                loop = None
+            if loop is not None and entry.loop_ref() is loop:
+                entry.semaphore.release()
+                return
+        self._semaphore.release()
 
     @property
     def total_tokens(self) -> int:
@@ -379,16 +371,72 @@ class CapacityLimiter:
         with self._lock:
             self._total_tokens = value
             self._semaphores.clear()
+            self._last = None
             self._fallback_semaphore = None
             self._fallback_pid = None
-            self._pid = os.getpid()
+            self._pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
+
+    @property
+    def _semaphore(self) -> asyncio.Semaphore:
+        """Lazy per-event-loop and per-process ``asyncio.Semaphore`` lookup.
+
+        Shards semaphores by running event loop using a weak-key dictionary and
+        caches the most recent ``(pid, weakref(loop), semaphore)`` entry so
+        repeated same-loop calls avoid locking while concurrent event loops
+        never share a semaphore across loops or processes.
+        """
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
+        try:
+            loop = _GET_RUNNING_LOOP()
+        except RuntimeError:
+            with self._lock:
+                if self._fallback_semaphore is None or self._fallback_pid != current_pid:
+                    self._fallback_semaphore = asyncio.Semaphore(self._total_tokens)
+                    self._fallback_pid = current_pid
+                return self._fallback_semaphore
+
+        entry = self._last
+        if entry is not None and entry.pid == current_pid and entry.loop_ref() is loop:
+            return entry.semaphore
+
+        with self._lock:
+            if self._pid != current_pid:
+                self._semaphores.clear()
+                self._last = None
+                self._fallback_semaphore = None
+                self._fallback_pid = None
+                self._pid = current_pid
+            semaphore = self._semaphores.get(loop)
+            if semaphore is None:
+                semaphore = asyncio.Semaphore(self._total_tokens)
+                self._semaphores[loop] = semaphore
+            self._last = _LimiterLoopEntry(current_pid, weakref_ref(loop), semaphore)
+            return semaphore
 
     async def acquire(self) -> None:
         """Acquire a token from the semaphore."""
+        entry = self._last
+        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
+            try:
+                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
+            except RuntimeError:
+                loop = None
+            if loop is not None and entry.loop_ref() is loop:
+                await entry.semaphore.acquire()
+                return
         await self._semaphore.acquire()
 
     def release(self) -> None:
         """Release a token back to the semaphore."""
+        entry = self._last
+        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
+            try:
+                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
+            except RuntimeError:
+                loop = None
+            if loop is not None and entry.loop_ref() is loop:
+                entry.semaphore.release()
+                return
         self._semaphore.release()
 
 
@@ -806,3 +854,38 @@ class _ContextManagerWrapper(Generic[T]):
         self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
     ) -> "bool | None":
         return self._cm.__exit__(exc_type, exc_val, exc_tb)
+
+
+@final
+class _ForkState:
+    """Process-local PID holder refreshed after ``os.fork()`` in child processes."""
+
+    __slots__ = ("pid",)
+
+    def __init__(self) -> None:
+        self.pid: int = _STDLIB_GETPID()
+
+
+@final
+class _LimiterLoopEntry:
+    """Immutable single-slot cache entry for ``CapacityLimiter`` same-loop hits."""
+
+    __slots__ = ("loop_ref", "pid", "semaphore")
+
+    def __init__(
+        self, pid: int, loop_ref: "ReferenceType[asyncio.AbstractEventLoop]", semaphore: asyncio.Semaphore
+    ) -> None:
+        self.pid: Final[int] = pid
+        self.loop_ref: Final[ReferenceType[asyncio.AbstractEventLoop]] = loop_ref
+        self.semaphore: Final[asyncio.Semaphore] = semaphore
+
+
+def _refresh_fork_pid() -> None:
+    """Update the cached PID inside a forked child process."""
+    _fork_state.pid = _STDLIB_GETPID()
+
+
+_fork_state: Final[_ForkState] = _ForkState()
+_register_at_fork = getattr(os, "register_at_fork", None)
+if callable(_register_at_fork):
+    _register_at_fork(after_in_child=_refresh_fork_pid)

@@ -643,12 +643,37 @@ def test_pgcopy_binary_librt_and_bytearray_paths_are_byte_identical(
     assert _decode_pgcopy_rows(librt_bytes) == _decode_pgcopy_rows(bytearray_bytes)
 
     if not is_compiled():
-        monkeypatch.setattr(_wire, "_HAS_LIBRT_STRINGS", False)
-        assert not BinaryRowWriter().uses_librt
-        fallback_when_unavailable = encode_arrow_batch_pg_binary(
-            batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
-        )
-        assert fallback_when_unavailable == expected
+        if _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+            with monkeypatch.context() as mp:
+                mp.setattr(_wire, "_USE_NATIVE_WIRE", True)
+                native_bytes = _encode_pg_binary_fast_path_2(batch, columns, vector_cols, jsonb_cols, _use_librt=True)
+                assert native_bytes == expected
+                librt_calls: list[int] = []
+                real_librt = _wire._write_rows_librt
+
+                def record_librt(writer: Any, num_rows: int, cols: list[Any]) -> None:
+                    librt_calls.append(num_rows)
+                    real_librt(writer, num_rows, cols)
+
+                mp.setattr(_wire, "_write_rows_librt", record_librt)
+                mp.setattr(_wire, "_HAS_LIBRT_STRINGS", False)
+                assert not BinaryRowWriter().uses_librt
+                fallback_when_unavailable = encode_arrow_batch_pg_binary(
+                    batch,
+                    vector_columns=vector_cols,
+                    jsonb_columns=jsonb_cols,
+                    include_header=False,
+                    include_trailer=False,
+                )
+                assert fallback_when_unavailable == expected
+                assert librt_calls == []
+        else:
+            monkeypatch.setattr(_wire, "_HAS_LIBRT_STRINGS", False)
+            assert not BinaryRowWriter().uses_librt
+            fallback_when_unavailable = encode_arrow_batch_pg_binary(
+                batch, vector_columns=vector_cols, jsonb_columns=jsonb_cols, include_header=False, include_trailer=False
+            )
+            assert fallback_when_unavailable == expected
 
 
 @pytest.mark.parametrize("use_librt", [True, False])
@@ -719,7 +744,7 @@ def test_binary_row_writer_write_rows_rejects_out_of_range_column_count(use_libr
     assert writer.getvalue() == b""
 
 
-def test_encode_binary_rows_direct_parity_and_empty_inputs() -> None:
+def test_encode_binary_rows_direct_parity_and_empty_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     """encode_binary_rows handles empty inputs and produces identical output across both backends."""
     fixed_col = FixedWireColumn(data=struct.pack(">iqiq", 8, 11, 8, 22), stride=12, null_mask=b"\x00\x01")
     varlen_col = VarlenWireColumn(
@@ -739,6 +764,10 @@ def test_encode_binary_rows_direct_parity_and_empty_inputs() -> None:
     librt_payload = encode_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=True)
     bytearray_payload = encode_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=False)
     assert librt_payload == bytearray_payload
+
+    if not is_compiled() and _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        assert encode_binary_rows(2, [fixed_col, varlen_col, fallback_col], _use_librt=True) == bytearray_payload
 
     rows = _decode_pgcopy_rows(librt_payload)
     assert rows == [[struct.pack(">q", 11), b"\x01abc", b"mv"], [None, b"\x01", b"ba"]]
@@ -763,14 +792,21 @@ def test_build_pg_column_spec_materializes_width_matched_vecs_and_inline_headers
     assert isinstance(spec, VarlenWireColumn)
     assert spec.headers == b""
     assert spec.header_stride == 0
-    if _wire_arrow._HAS_LIBRT_VECS:
-        expected_type = getattr(_wire_arrow, expected_vec_attr)
-        other_attr = "_VEC_I64" if expected_vec_attr == "_VEC_I32" else "_VEC_I32"
-        other_type = getattr(_wire_arrow, other_attr)
+    expected_type = getattr(_wire_arrow, expected_vec_attr)
+    other_type = getattr(_wire_arrow, "_VEC_I64" if expected_vec_attr == "_VEC_I32" else "_VEC_I32")
+    if _wire_arrow._HAS_LIBRT_VECS and _wire._USE_NATIVE_WIRE:
         assert type(spec.offsets) is expected_type
         assert type(spec.offsets) is not other_type
     else:
         assert type(spec.offsets) is list
+
+    if not is_compiled() and _wire_arrow._HAS_LIBRT_VECS:
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        native_spec, _ = _build_pg_column_spec(arr, "col", len(arr), frozenset(), frozenset(), None)
+        assert isinstance(native_spec, VarlenWireColumn)
+        assert type(native_spec.offsets) is expected_type
+        assert type(native_spec.offsets) is not other_type
+        assert list(native_spec.offsets) == list(spec.offsets)
 
     monkeypatch.setattr(_wire_arrow, "_HAS_LIBRT_VECS", False)
     fallback_spec, _ = _build_pg_column_spec(arr, "col", len(arr), frozenset(), frozenset(), None)
@@ -849,15 +885,38 @@ def test_pgcopy_binary_varlen_widths_slices_empty_and_nulls_byte_identical(
     assert no_vec_bytes == expected
 
     if not is_compiled():
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        if _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+            assert (
+                _encode_pg_binary_fast_path_2(batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=True)
+                == expected
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(_wire_arrow, "_HAS_LIBRT_VECS", True)
+                assert (
+                    _encode_pg_binary_fast_path_2(batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=True)
+                    == expected
+                )
+        librt_calls: list[int] = []
+        real_librt = _wire._write_rows_librt
+
+        def record_librt(writer: Any, num_rows: int, cols: list[Any]) -> None:
+            librt_calls.append(num_rows)
+            real_librt(writer, num_rows, cols)
+
+        monkeypatch.setattr(_wire, "_write_rows_librt", record_librt)
         monkeypatch.setattr(_wire, "_HAS_LIBRT_VECS", False)
         no_wire_vec_bytes = _encode_pg_binary_fast_path_2(
             batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=True
         )
         assert no_wire_vec_bytes == expected
+        assert librt_calls == []
 
 
 @pytest.mark.parametrize("varlen_type", [pa.string(), pa.large_string()], ids=["string_i32", "large_string_i64"])
-def test_pgcopy_binary_fixed_4b_8b_int_timestamp_float_and_null_bitmaps(varlen_type: pa.DataType) -> None:
+def test_pgcopy_binary_fixed_4b_8b_int_timestamp_float_and_null_bitmaps(
+    varlen_type: pa.DataType, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Fixed 4B/8B integer, timestamp, and float columns with NULL bitmaps and slices match byte-for-byte."""
     ts0 = dt.datetime(2000, 1, 1, 0, 0, 0, tzinfo=dt.UTC)
     ts1 = dt.datetime(2000, 1, 1, 0, 0, 5, tzinfo=dt.UTC)
@@ -909,6 +968,9 @@ def test_pgcopy_binary_fixed_4b_8b_int_timestamp_float_and_null_bitmaps(varlen_t
     bytearray_bytes = _encode_pg_binary_fast_path_2(batch, cols, frozenset(), frozenset(), _use_librt=False)
     assert librt_bytes == expected
     assert bytearray_bytes == expected
+    if not is_compiled() and _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        assert _encode_pg_binary_fast_path_2(batch, cols, frozenset(), frozenset(), _use_librt=True) == expected
 
 
 @pytest.mark.parametrize(
@@ -929,7 +991,12 @@ def test_pgcopy_binary_fixed_4b_8b_int_timestamp_float_and_null_bitmaps(varlen_t
 )
 @pytest.mark.parametrize("varlen_type", [pa.string(), pa.large_string()], ids=["vec_i32", "vec_i64"])
 def test_pgcopy_binary_hoisted_two_column_fixed_and_varlen_parity(
-    fixed_type: pa.DataType, fixed_vals: list[Any], fixed_fmt: str, fixed_width: int, varlen_type: pa.DataType
+    fixed_type: pa.DataType,
+    fixed_vals: list[Any],
+    fixed_fmt: str,
+    fixed_width: int,
+    varlen_type: pa.DataType,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two-column hoisted (Fixed 4B/8B + Varlen vec[i32]/vec[i64]) path matches bytearray and exact wire framing."""
     str_vals = ["abcdefgh", "", None]
@@ -964,6 +1031,12 @@ def test_pgcopy_binary_hoisted_two_column_fixed_and_varlen_parity(
         BINARY_NULL_MARKER,
     ])
     assert librt_bytes == expected
+    if not is_compiled() and _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        assert (
+            _encode_pg_binary_fast_path_2(batch, ["fixed", "text"], frozenset(), frozenset(), _use_librt=True)
+            == expected
+        )
 
 
 @pytest.mark.parametrize(
@@ -971,8 +1044,20 @@ def test_pgcopy_binary_hoisted_two_column_fixed_and_varlen_parity(
     [[0, 1, 2, 3, 4, 5, 6, 7, 8], [9, 13, 15, 16, 32, 64, 127, 128, 129, 300]],
     ids=["small_0_to_8", "medium_9_to_300"],
 )
-def test_pgcopy_binary_varlen_le_copy_length_boundaries_and_list_int_compat(payload_lengths: list[int]) -> None:
+@pytest.mark.parametrize("offset_kind", ["list", "vec_i32", "vec_i64"])
+@pytest.mark.parametrize("header_mode", ["inline", "headers_4b"])
+@pytest.mark.parametrize("wire_mode", ["bytearray", "librt", "native_librt"])
+def test_pgcopy_binary_varlen_le_copy_length_boundaries_and_list_int_compat(
+    payload_lengths: list[int], offset_kind: str, header_mode: str, wire_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """LE chunked copy boundaries and pure-Python list[int] VarlenWireColumn inputs emit byte-identical frames."""
+    if offset_kind != "list" and not (
+        _wire_arrow._HAS_LIBRT_VECS and _wire_arrow._VEC_I32 is not None and _wire_arrow._VEC_I64 is not None
+    ):
+        pytest.skip("librt.vecs required")
+    if wire_mode == "native_librt" and (is_compiled() or not (_wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS)):
+        pytest.skip("interpreted mode with librt required")
+
     raw_cells = [bytes((idx + offset) % 256 for offset in range(length)) for idx, length in enumerate(payload_lengths)]
     data_blob = b"".join(raw_cells)
     offsets_list = [0]
@@ -981,33 +1066,33 @@ def test_pgcopy_binary_varlen_le_copy_length_boundaries_and_list_int_compat(payl
     num_rows = len(raw_cells)
     headers_4b = b"".join(struct.pack(">i", len(cell)) for cell in raw_cells)
 
-    col_list_inline = VarlenWireColumn(headers=b"", header_stride=0, offsets=offsets_list, data=data_blob)
-    col_list_headers = VarlenWireColumn(headers=headers_4b, header_stride=4, offsets=offsets_list, data=data_blob)
-    fixed_stride4 = FixedWireColumn(data=b"".join(struct.pack(">i", i) for i in range(num_rows)), stride=4)
+    if offset_kind == "list":
+        offsets: Any = offsets_list
+    elif offset_kind == "vec_i32":
+        offsets = _wire_arrow._VEC_I32(np.array(offsets_list, dtype=np.int32))
+    else:
+        offsets = _wire_arrow._VEC_I64(np.array(offsets_list, dtype=np.int64))
 
+    var_col = (
+        VarlenWireColumn(headers=b"", header_stride=0, offsets=offsets, data=data_blob)
+        if header_mode == "inline"
+        else VarlenWireColumn(headers=headers_4b, header_stride=4, offsets=offsets, data=data_blob)
+    )
+    fixed_stride4 = FixedWireColumn(data=b"".join(struct.pack(">i", i) for i in range(num_rows)), stride=4)
     expected = b"".join(
         struct.pack(">h", 2) + struct.pack(">i", i) + struct.pack(">i", len(cell)) + cell
         for i, cell in enumerate(raw_cells)
     )
 
-    for var_col in (col_list_inline, col_list_headers):
-        for use_librt in (True, False):
-            encoded = encode_binary_rows(num_rows, [fixed_stride4, var_col], _use_librt=use_librt)
-            assert encoded == expected
-
-    if _wire_arrow._HAS_LIBRT_VECS and _wire_arrow._VEC_I32 is not None and _wire_arrow._VEC_I64 is not None:
-        v32 = _wire_arrow._VEC_I32(np.array(offsets_list, dtype=np.int32))
-        v64 = _wire_arrow._VEC_I64(np.array(offsets_list, dtype=np.int64))
-        for vec_offsets in (v32, v64):
-            col_vec_inline = VarlenWireColumn(headers=b"", header_stride=0, offsets=vec_offsets, data=data_blob)
-            col_vec_hdr = VarlenWireColumn(headers=headers_4b, header_stride=4, offsets=vec_offsets, data=data_blob)
-            for var_col in (col_vec_inline, col_vec_hdr):
-                for use_librt in (True, False):
-                    encoded = encode_binary_rows(num_rows, [fixed_stride4, var_col], _use_librt=use_librt)
-                    assert encoded == expected
+    if wire_mode == "native_librt":
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+    use_librt = wire_mode != "bytearray"
+    assert encode_binary_rows(num_rows, [fixed_stride4, var_col], _use_librt=use_librt) == expected
 
 
-def test_varlen_wire_column_pure_python_list_offsets_with_jsonb_nulls_and_8b_headers() -> None:
+def test_varlen_wire_column_pure_python_list_offsets_with_jsonb_nulls_and_8b_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Pure-Python list[int] VarlenWireColumn works with inline headers, pre-packed 8B headers, JSONB prefix, and NULLs."""
     inline_jsonb = VarlenWireColumn(
         headers=b"",
@@ -1044,3 +1129,6 @@ def test_varlen_wire_column_pure_python_list_offsets_with_jsonb_nulls_and_8b_hea
         struct.pack(">iHH1f", 8, 1, 0, 3.5),
     ])
     assert librt_bytes == expected
+    if not is_compiled() and _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        assert encode_binary_rows(3, [inline_jsonb, prepacked_8b], _use_librt=True) == expected

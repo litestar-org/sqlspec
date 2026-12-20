@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from enum import Enum
+from importlib.machinery import EXTENSION_SUFFIXES
+from operator import itemgetter
 from pathlib import Path, PurePath
 from types import GenericAlias, UnionType
 from typing import Annotated, Any, Final, Literal, Union, cast, final, get_args, get_origin
@@ -93,6 +95,8 @@ _NULLABLE_UNION_ARGUMENT_COUNT: Final[int] = 2
 _THREE_FIELDS: Final[int] = 3
 _FOUR_FIELDS: Final[int] = 4
 _FIVE_FIELDS: Final[int] = 5
+_KW_BATCH_CONVERT_THRESHOLD: Final[int] = 16
+_USE_NATIVE_HYDRATION: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
 _CACHE_MISS: Final = object()
 _TUPLE_HYDRATE_FALLBACK: Final = object()
 _UUID_UTILS_TYPE: "type[Any] | None" = None
@@ -140,7 +144,15 @@ class _MsgspecTuplePlan:
 class _MsgspecMappedPlan:
     """Cached column-to-field layout plan for mapped or kw_only msgspec tuple hydration."""
 
-    __slots__ = ("expected_len", "is_kw_only", "kw_mapping", "pos_mapping")
+    __slots__ = (
+        "expected_len",
+        "is_kw_only",
+        "kw_encode_names",
+        "kw_exact_order",
+        "kw_indices",
+        "kw_mapping",
+        "pos_mapping",
+    )
 
     def __init__(
         self,
@@ -148,11 +160,17 @@ class _MsgspecMappedPlan:
         is_kw_only: bool,
         pos_mapping: "tuple[tuple[bool, int, tuple[type[Any], ...], Any], ...]",
         kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+        kw_encode_names: "tuple[str, ...]" = (),
+        kw_indices: "tuple[int, ...]" = (),
+        kw_exact_order: bool = False,
     ) -> None:
         self.expected_len = expected_len
         self.is_kw_only = is_kw_only
         self.pos_mapping = pos_mapping
         self.kw_mapping = kw_mapping
+        self.kw_encode_names = kw_encode_names
+        self.kw_indices = kw_indices
+        self.kw_exact_order = kw_exact_order
 
 
 @final
@@ -320,16 +338,28 @@ def _resolve_msgspec_mapped_plan(
     col_index = {col: idx for idx, col in enumerate(col_tuple)}
     if tuple_plan.is_kw_only:
         kw_mapping: list[tuple[str, int, tuple[type[Any], ...]]] = []
+        kw_encode_names: list[str] = []
+        kw_indices: list[int] = []
         for field_name, encode_name, allowed_types, _has_default, _default_value, required in tuple_plan.field_specs:
             idx = col_index.get(encode_name)
             if idx is None and encode_name != field_name:
                 idx = col_index.get(field_name)
             if idx is not None:
                 kw_mapping.append((field_name, idx, allowed_types))
+                kw_encode_names.append(encode_name)
+                kw_indices.append(idx)
             elif required:
                 return None
+        expected_len = len(col_tuple)
+        indices_tuple = tuple(kw_indices)
         return _MsgspecMappedPlan(
-            expected_len=len(col_tuple), is_kw_only=True, pos_mapping=(), kw_mapping=tuple(kw_mapping)
+            expected_len=expected_len,
+            is_kw_only=True,
+            pos_mapping=(),
+            kw_mapping=tuple(kw_mapping),
+            kw_encode_names=tuple(kw_encode_names),
+            kw_indices=indices_tuple,
+            kw_exact_order=indices_tuple == tuple(range(expected_len)),
         )
     pos_mapping: list[tuple[bool, int, tuple[type[Any], ...], Any]] = []
     for field_name, encode_name, allowed_types, has_default, default_value, _required in tuple_plan.field_specs:
@@ -602,9 +632,12 @@ class MsgspecCodec:
         if mapped_plan is None or len(row) != mapped_plan.expected_len:
             return _TUPLE_HYDRATE_FALLBACK
         if mapped_plan.is_kw_only:
-            kwargs = _build_tuple_kw_values(row, mapped_plan.kw_mapping)
-            if kwargs is None:
-                return _TUPLE_HYDRATE_FALLBACK
+            kwargs: dict[str, Any] = {}
+            for field_name, col_idx, allowed_types in mapped_plan.kw_mapping:
+                val = row[col_idx]
+                if type(val) not in allowed_types:
+                    return _TUPLE_HYDRATE_FALLBACK
+                kwargs[field_name] = val
             return tuple_plan.constructor(**kwargs)
         args = _build_tuple_row_values(row, mapped_plan.pos_mapping)
         if args is None:
@@ -637,19 +670,10 @@ class MsgspecCodec:
             return None
         expected_len = mapped_plan.expected_len
         constructor = tuple_plan.constructor
+        if mapped_plan.is_kw_only:
+            return self._hydrate_kw_rows(rows, column_names, schema_type, plan, constructor, mapped_plan)
         result: list[Any] = []
         append = result.append
-        if mapped_plan.is_kw_only:
-            kw_mapping = mapped_plan.kw_mapping
-            for row in rows:
-                if type(row) is not tuple or len(row) != expected_len:
-                    return None
-                kwargs = _build_tuple_kw_values(row, kw_mapping)
-                if kwargs is None:
-                    append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
-                    continue
-                append(constructor(**kwargs))
-            return result
         pos_mapping = mapped_plan.pos_mapping
         for row in rows:
             if type(row) is not tuple or len(row) != expected_len:
@@ -968,6 +992,270 @@ class MsgspecCodec:
             append(constructor(*row))
         return result
 
+    def _hydrate_kw_rows(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        plan: _MsgspecPlan,
+        constructor: "type[Any]",
+        mapped_plan: _MsgspecMappedPlan,
+    ) -> "list[Any] | None":
+        """Hydrate tuple rows into a ``kw_only`` Struct without per-row helper calls.
+
+        Compiled builds and small batches reuse one local keyword dict across
+        rows with unrolled loops for 1 to 5 mapped fields. Interpreted batches
+        of at least ``_KW_BATCH_CONVERT_THRESHOLD`` rows delegate to a single
+        ``msgspec.convert`` call when no custom ``dec_hook`` is required,
+        falling back to the per-row loop on ``MsgspecValidationError``.
+        """
+        if not _USE_NATIVE_HYDRATION and len(rows) >= _KW_BATCH_CONVERT_THRESHOLD and not plan.needs_dec_hook:
+            dicts = self._build_kw_batch_dicts(rows, mapped_plan)
+            if dicts is None:
+                return None
+            try:
+                return cast("list[Any]", convert(dicts, plan.list_type))
+            except MsgspecValidationError:
+                pass
+        kw_mapping = mapped_plan.kw_mapping
+        expected_len = mapped_plan.expected_len
+        field_count = len(kw_mapping)
+        if field_count == _FIVE_FIELDS:
+            return self._hydrate_kw_rows_5(rows, column_names, schema_type, constructor, expected_len, kw_mapping)
+        if field_count == _FOUR_FIELDS:
+            return self._hydrate_kw_rows_4(rows, column_names, schema_type, constructor, expected_len, kw_mapping)
+        if field_count == _THREE_FIELDS:
+            return self._hydrate_kw_rows_3(rows, column_names, schema_type, constructor, expected_len, kw_mapping)
+        if field_count == _MAPPING_TYPE_ARGUMENT_COUNT:
+            return self._hydrate_kw_rows_2(rows, column_names, schema_type, constructor, expected_len, kw_mapping)
+        if field_count == 1:
+            return self._hydrate_kw_rows_1(rows, column_names, schema_type, constructor, expected_len, kw_mapping[0])
+        return self._hydrate_kw_rows_many(rows, column_names, schema_type, constructor, expected_len, kw_mapping)
+
+    @staticmethod
+    def _build_kw_batch_dicts(rows: "list[Any]", mapped_plan: _MsgspecMappedPlan) -> "list[dict[str, Any]] | None":
+        """Build encoded-key dicts for batch ``msgspec.convert``, returning ``None`` on malformed rows."""
+        expected_len = mapped_plan.expected_len
+        encode_names = mapped_plan.kw_encode_names
+        indices = mapped_plan.kw_indices
+        field_count = len(encode_names)
+        if field_count == _FIVE_FIELDS:
+            k0, k1, k2, k3, k4 = encode_names
+            i0, i1, i2, i3, i4 = indices
+            dicts = [
+                {k0: row[i0], k1: row[i1], k2: row[i2], k3: row[i3], k4: row[i4]}
+                for row in rows
+                if type(row) is tuple and len(row) == expected_len
+            ]
+        elif field_count == _FOUR_FIELDS:
+            k0, k1, k2, k3 = encode_names
+            i0, i1, i2, i3 = indices
+            dicts = [
+                {k0: row[i0], k1: row[i1], k2: row[i2], k3: row[i3]}
+                for row in rows
+                if type(row) is tuple and len(row) == expected_len
+            ]
+        elif field_count == _THREE_FIELDS:
+            k0, k1, k2 = encode_names
+            i0, i1, i2 = indices
+            dicts = [
+                {k0: row[i0], k1: row[i1], k2: row[i2]}
+                for row in rows
+                if type(row) is tuple and len(row) == expected_len
+            ]
+        elif field_count == _MAPPING_TYPE_ARGUMENT_COUNT:
+            k0, k1 = encode_names
+            i0, i1 = indices
+            dicts = [{k0: row[i0], k1: row[i1]} for row in rows if type(row) is tuple and len(row) == expected_len]
+        elif field_count == 1:
+            k0 = encode_names[0]
+            i0 = indices[0]
+            dicts = [{k0: row[i0]} for row in rows if type(row) is tuple and len(row) == expected_len]
+        elif field_count == 0:
+            dicts = [{} for row in rows if type(row) is tuple and len(row) == expected_len]
+        elif mapped_plan.kw_exact_order:
+            dicts = [
+                dict(zip(encode_names, row, strict=False))
+                for row in rows
+                if type(row) is tuple and len(row) == expected_len
+            ]
+        else:
+            getter = itemgetter(*indices)
+            dicts = [
+                dict(zip(encode_names, getter(row), strict=False))
+                for row in rows
+                if type(row) is tuple and len(row) == expected_len
+            ]
+        return dicts if len(dicts) == len(rows) else None
+
+    def _hydrate_kw_rows_1(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        constructor: "type[Any]",
+        expected_len: int,
+        spec0: "tuple[str, int, tuple[type[Any], ...]]",
+    ) -> "list[Any] | None":
+        k0, i0, a0 = spec0
+        kwargs: dict[str, Any] = {k0: None}
+        result: list[Any] = []
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            v0 = row[i0]
+            if type(v0) not in a0:
+                result.append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
+                continue
+            kwargs[k0] = v0
+            result.append(constructor(**kwargs))
+        return result
+
+    def _hydrate_kw_rows_2(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        constructor: "type[Any]",
+        expected_len: int,
+        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+    ) -> "list[Any] | None":
+        (k0, i0, a0), (k1, i1, a1) = kw_mapping
+        kwargs: dict[str, Any] = {k0: None, k1: None}
+        result: list[Any] = []
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            v0 = row[i0]
+            v1 = row[i1]
+            if type(v0) not in a0 or type(v1) not in a1:
+                result.append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
+                continue
+            kwargs[k0] = v0
+            kwargs[k1] = v1
+            result.append(constructor(**kwargs))
+        return result
+
+    def _hydrate_kw_rows_3(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        constructor: "type[Any]",
+        expected_len: int,
+        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+    ) -> "list[Any] | None":
+        (k0, i0, a0), (k1, i1, a1), (k2, i2, a2) = kw_mapping
+        kwargs: dict[str, Any] = {k0: None, k1: None, k2: None}
+        result: list[Any] = []
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            v0 = row[i0]
+            v1 = row[i1]
+            v2 = row[i2]
+            if type(v0) not in a0 or type(v1) not in a1 or type(v2) not in a2:
+                result.append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
+                continue
+            kwargs[k0] = v0
+            kwargs[k1] = v1
+            kwargs[k2] = v2
+            result.append(constructor(**kwargs))
+        return result
+
+    def _hydrate_kw_rows_4(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        constructor: "type[Any]",
+        expected_len: int,
+        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+    ) -> "list[Any] | None":
+        (k0, i0, a0), (k1, i1, a1), (k2, i2, a2), (k3, i3, a3) = kw_mapping
+        kwargs: dict[str, Any] = {k0: None, k1: None, k2: None, k3: None}
+        result: list[Any] = []
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            v0 = row[i0]
+            v1 = row[i1]
+            v2 = row[i2]
+            v3 = row[i3]
+            if type(v0) not in a0 or type(v1) not in a1 or type(v2) not in a2 or type(v3) not in a3:
+                result.append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
+                continue
+            kwargs[k0] = v0
+            kwargs[k1] = v1
+            kwargs[k2] = v2
+            kwargs[k3] = v3
+            result.append(constructor(**kwargs))
+        return result
+
+    def _hydrate_kw_rows_5(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        constructor: "type[Any]",
+        expected_len: int,
+        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+    ) -> "list[Any] | None":
+        (k0, i0, a0), (k1, i1, a1), (k2, i2, a2), (k3, i3, a3), (k4, i4, a4) = kw_mapping
+        kwargs: dict[str, Any] = {k0: None, k1: None, k2: None, k3: None, k4: None}
+        result: list[Any] = []
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            v0 = row[i0]
+            v1 = row[i1]
+            v2 = row[i2]
+            v3 = row[i3]
+            v4 = row[i4]
+            if (
+                type(v0) not in a0
+                or type(v1) not in a1
+                or type(v2) not in a2
+                or type(v3) not in a3
+                or type(v4) not in a4
+            ):
+                result.append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
+                continue
+            kwargs[k0] = v0
+            kwargs[k1] = v1
+            kwargs[k2] = v2
+            kwargs[k3] = v3
+            kwargs[k4] = v4
+            result.append(constructor(**kwargs))
+        return result
+
+    def _hydrate_kw_rows_many(
+        self,
+        rows: "list[Any]",
+        column_names: "list[str]",
+        schema_type: Any,
+        constructor: "type[Any]",
+        expected_len: int,
+        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+    ) -> "list[Any] | None":
+        kwargs: dict[str, Any] = {field_name: None for field_name, _, _ in kw_mapping}
+        result: list[Any] = []
+        for row in rows:
+            if type(row) is not tuple or len(row) != expected_len:
+                return None
+            exact = True
+            for field_name, col_idx, allowed_types in kw_mapping:
+                val = row[col_idx]
+                if type(val) not in allowed_types:
+                    exact = False
+                    break
+                kwargs[field_name] = val
+            if not exact:
+                result.append(self.convert(dict(zip(column_names, row, strict=False)), schema_type))
+                continue
+            result.append(constructor(**kwargs))
+        return result
+
     def _field_type_needs_dec_hook(self, field_type: Any, *, depth: int = 0) -> bool:
         if depth > _MAX_FIELD_TYPE_DEPTH:
             return True
@@ -1219,18 +1507,6 @@ def _build_tuple_row_values(
         else:
             append(default_value)
     return args
-
-
-def _build_tuple_kw_values(
-    row: tuple[Any, ...], kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]"
-) -> "dict[str, Any] | None":
-    kwargs: dict[str, Any] = {}
-    for field_name, col_idx, allowed_types in kw_mapping:
-        val = row[col_idx]
-        if type(val) not in allowed_types:
-            return None
-        kwargs[field_name] = val
-    return kwargs
 
 
 def _hydrate_single_exact_row(

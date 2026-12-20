@@ -353,13 +353,16 @@ def to_value_type(value: Any, value_type: "type[ValueT]") -> "ValueT":
 
     schema_converter = SCHEMA_CONVERTER_REGISTRY.get_converter(value_type)
     if schema_converter is not None:
-        if isinstance(value, (str, bytes, bytearray, memoryview)) and (
-            schema_converter is _MSGSPEC_CONVERT or schema_converter == _MSGSPEC_CONVERT
-        ):
-            return cast("ValueT", MSGSPEC_CODEC.decode_json_value(value, value_type))
-        if isinstance(value, (str, bytes)) and (
-            schema_converter is _PYDANTIC_CONVERT or schema_converter == _PYDANTIC_CONVERT
-        ):
+        if schema_converter is _MSGSPEC_CONVERT:
+            if isinstance(value, (str, bytes, bytearray, memoryview)):
+                return cast("ValueT", MSGSPEC_CODEC.decode_json_value(value, value_type))
+        elif schema_converter is _PYDANTIC_CONVERT:
+            if isinstance(value, (str, bytes)):
+                return cast("ValueT", PYDANTIC_CODEC.validate_json_value(value, value_type))
+        elif schema_converter == _MSGSPEC_CONVERT:
+            if isinstance(value, (str, bytes, bytearray, memoryview)):
+                return cast("ValueT", MSGSPEC_CODEC.decode_json_value(value, value_type))
+        elif schema_converter == _PYDANTIC_CONVERT and isinstance(value, (str, bytes)):
             return cast("ValueT", PYDANTIC_CODEC.validate_json_value(value, value_type))
         parsed = _ensure_json_parsed(value)
         return cast("ValueT", schema_converter(parsed, value_type))

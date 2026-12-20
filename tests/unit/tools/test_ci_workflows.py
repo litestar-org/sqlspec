@@ -14,6 +14,7 @@ __all__ = (
     "test_canary_mypyc_runs_compiled_unit_and_containerless_adbc_suites",
     "test_full_ci_builds_wheels_after_tests_pass",
     "test_full_ci_includes_non_blocking_free_threaded_314t_job",
+    "test_local_wheel_installs_bypass_uv_cache",
     "test_only_backends_values_match_across_ci_and_makefile",
     "test_pyproject_enables_progressive_mypy_and_xdist_coverage_safety",
     "test_shard_targets_match_across_ci_and_makefile",
@@ -22,6 +23,8 @@ __all__ = (
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
+_WORKFLOW_NAMES: tuple[str, ...] = tuple(sorted(path.name for path in _WORKFLOWS_DIR.glob("*.yml")))
+_LOCAL_WHEEL_WORKFLOWS: frozenset[str] = frozenset({"ci.yml", "publish.yml", "test-build.yml"})
 _SHARDS: tuple[str, ...] = ("postgres-cockroach", "mysql-mariadb", "oracle", "mssql-db2", "cloud-adbc-storage")
 _ONLY_BACKENDS_RE = re.compile(r"--only-backends=([a-z0-9,]+)")
 _COV_FAIL_UNDER_RE = re.compile(r"--cov-fail-under=(\d+(?:\.\d+)?)")
@@ -128,6 +131,7 @@ def test_full_ci_includes_non_blocking_free_threaded_314t_job() -> None:
     gil_envs = [step.get("env", {}).get("PYTHON_GIL") for step in steps if isinstance(step.get("env"), dict)]
 
     assert "3.14t" in combined_run
+    assert "editables" in combined_run
     assert "--only-binary :all:" in combined_run
     assert "tests/unit/core/test_free_threading.py" in combined_run
     assert "0" in gil_envs
@@ -155,6 +159,15 @@ def test_pyproject_enables_progressive_mypy_and_xdist_coverage_safety() -> None:
     assert contract_override["warn_unused_ignores"] is True
     enabled_codes = {code.strip() for code in str(contract_override["enable_error_code"]).split(",")}
     assert {"no-untyped-def", "return-value", "unused-ignore"}.issubset(enabled_codes)
+
+
+@pytest.mark.parametrize("workflow_name", _WORKFLOW_NAMES)
+def test_local_wheel_installs_bypass_uv_cache(workflow_name: str) -> None:
+    """Local --find-links wheel installs pass --no-cache so cached wheels at the same version are never reused."""
+    install_lines = _find_links_install_lines(_WORKFLOWS_DIR / workflow_name)
+    if workflow_name in _LOCAL_WHEEL_WORKFLOWS:
+        assert install_lines
+    assert [line for line in install_lines if "--no-cache" not in line.split()] == []
 
 
 def test_workflows_do_not_reference_anyio_plugin() -> None:
@@ -191,3 +204,8 @@ def _makefile_shard_targets() -> dict[str, list[str]]:
 
 def _only_backends_values(path: Path) -> frozenset[str]:
     return frozenset(_ONLY_BACKENDS_RE.findall(path.read_text(encoding="utf-8")))
+
+
+def _find_links_install_lines(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8").replace("\\\n", " ")
+    return [line.strip() for line in text.splitlines() if "uv pip install" in line and "--find-links" in line]

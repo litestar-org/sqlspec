@@ -95,7 +95,7 @@ _DEFAULT_PASSTHROUGH_TYPES: Final[tuple[type, ...]] = (str, int, float, bool, by
 _V = TypeVar("_V")
 
 
-LRU_CACHE_SLOTS: Final = ("_cache", "_lock", "_max_size", "_ttl", "_stats", "_namespace")
+LRU_CACHE_SLOTS: Final = ("_at_capacity", "_cache", "_lock", "_max_size", "_ttl", "_stats", "_namespace")
 CACHE_STATS_SLOTS: Final = ("hits", "misses", "evictions", "total_operations", "memory_usage")
 
 
@@ -237,6 +237,7 @@ class LRUCache:
         self._ttl: Final[int | None] = ttl_seconds
         self._stats: Final[CacheStats] = CacheStats()
         self._namespace: Final[str | None] = namespace
+        self._at_capacity: bool = False
 
     def __len__(self) -> int:
         """Get current cache size."""
@@ -279,19 +280,20 @@ class LRUCache:
         stats = self._stats
         cache = self._cache
         ttl = self._ttl
+        expired_entry: tuple[Any, float] | None = None
 
-        entry = cache.get(key)
-        if entry is None:
-            stats.misses += 1
-            stats.total_operations += 1
-            if logger.isEnabledFor(logging.DEBUG):
-                log_with_context(
-                    logger, logging.DEBUG, "cache.miss", cache_namespace=self._namespace, cache_size=len(cache)
-                )
-            return None
+        if not self._at_capacity:
+            entry = cache.get(key)
+            if entry is None:
+                stats.misses += 1
+                stats.total_operations += 1
+                if logger.isEnabledFor(logging.DEBUG):
+                    log_with_context(
+                        logger, logging.DEBUG, "cache.miss", cache_namespace=self._namespace, cache_size=len(cache)
+                    )
+                return None
 
-        if ttl is None or (_now() - entry[1]) <= ttl:
-            if len(cache) < self._max_size:
+            if ttl is None or (_now() - entry[1]) <= ttl:
                 stats.hits += 1
                 stats.total_operations += 1
                 if logger.isEnabledFor(logging.DEBUG):
@@ -300,24 +302,9 @@ class LRUCache:
                     )
                 return entry[0]
 
-            with self._lock:
-                current_hit = cache.get(key)
-                if (
-                    current_hit is not None
-                    and current_hit[0] is entry[0]
-                    and current_hit[1] == entry[1]
-                    and len(cache) >= self._max_size
-                ):
-                    cache.move_to_end(key)
-                stats.hits += 1
-                stats.total_operations += 1
-            if logger.isEnabledFor(logging.DEBUG):
-                log_with_context(
-                    logger, logging.DEBUG, "cache.hit", cache_namespace=self._namespace, cache_size=len(cache)
-                )
-            return entry[0]
+            expired_entry = entry
 
-        log_event: str | None = None
+        log_event = "cache.hit"
         log_reason: str | None = None
         log_cache_size = 0
         result: Any | None = None
@@ -328,29 +315,30 @@ class LRUCache:
             if current is None:
                 stats.misses += 1
                 stats.total_operations += 1
+                log_event = "cache.miss"
                 if debug_enabled:
-                    log_event = "cache.miss"
                     log_cache_size = len(cache)
-            elif (current[0] is entry[0] and current[1] == entry[1]) or (_now() - current[1]) > ttl:
+            elif (expired_entry is not None and current[0] is expired_entry[0] and current[1] == expired_entry[1]) or (
+                ttl is not None and (_now() - current[1]) > ttl
+            ):
                 del cache[key]
+                log_cache_size = len(cache)
+                self._at_capacity = log_cache_size >= self._max_size
                 stats.misses += 1
                 stats.total_operations += 1
                 stats.evictions += 1
-                if debug_enabled:
-                    log_event = "cache.evict"
-                    log_reason = "expired"
-                    log_cache_size = len(cache)
+                log_event = "cache.evict"
+                log_reason = "expired"
             else:
-                if len(cache) >= self._max_size:
+                if self._at_capacity:
                     cache.move_to_end(key)
                 stats.hits += 1
                 stats.total_operations += 1
                 result = current[0]
                 if debug_enabled:
-                    log_event = "cache.hit"
                     log_cache_size = len(cache)
 
-        if log_event is not None:
+        if debug_enabled:
             if log_reason is not None:
                 log_with_context(
                     logger,
@@ -398,11 +386,14 @@ class LRUCache:
                 return
 
             cache[key] = (value, now)
-            if len(cache) > max_size:
+            cache_len = len(cache)
+            if cache_len > max_size:
                 cache.popitem(last=False)
                 self._stats.record_eviction()
                 evicted = True
-                log_cache_size = len(cache)
+                cache_len = len(cache)
+                log_cache_size = cache_len
+            self._at_capacity = cache_len >= max_size
 
         if evicted and logger.isEnabledFor(logging.DEBUG):
             log_with_context(
@@ -435,12 +426,16 @@ class LRUCache:
             True if key was found and deleted, False otherwise
         """
         with self._lock:
-            return self._cache.pop(key, None) is not None
+            removed = self._cache.pop(key, None) is not None
+            if removed:
+                self._at_capacity = len(self._cache) >= self._max_size
+            return removed
 
     def clear(self) -> None:
         """Clear all cache entries."""
         with self._lock:
             self._cache.clear()
+            self._at_capacity = False
             self._stats.reset()
 
     def is_empty(self) -> bool:
@@ -1298,16 +1293,30 @@ class CachedQuery:
 class QueryCache:
     """LRU cache for compiled query metadata (L1 per-config fast-path cache)."""
 
-    __slots__ = ("_cache", "_evictions", "_hits", "_last_item", "_lock", "_max_size", "_misses")
+    __slots__ = (
+        "_at_capacity",
+        "_cache",
+        "_evictions",
+        "_hits",
+        "_last_item",
+        "_lock",
+        "_max_size",
+        "_misses",
+        "_prev_hit",
+        "_prev_sql",
+    )
 
     def __init__(self, max_size: int = STMT_CACHE_MAX_SIZE) -> None:
         self._cache: OrderedDict[str, CachedQuery] = OrderedDict()
         self._lock: Final = _Lock()
         self._max_size: Final[int] = max_size
+        self._at_capacity: bool = False
         self._hits = 0
         self._misses = 0
         self._evictions = 0
         self._last_item: tuple[str, CachedQuery] | None = None
+        self._prev_sql: str | None = None
+        self._prev_hit: int = -1
 
     def __len__(self) -> int:
         with self._lock:
@@ -1316,10 +1325,13 @@ class QueryCache:
     def get(self, sql: str) -> "CachedQuery | None":
         """Return the cached entry for ``sql`` and mark it most recently used.
 
-        Repeated hits, misses, and below-capacity hits avoid locking, mutating
-        ``_last_item``, and tuple allocation. At capacity, a hit verifies entry
-        identity under the writer lock before promoting in LRU order and
-        updating ``_last_item``.
+        Repeated hits on ``_last_item``, misses, and alternating below-capacity
+        hits avoid locking and tuple allocation. Two consecutive below-capacity
+        hits on the same non-last query promote it into ``_last_item`` under the
+        writer lock after verifying entry identity, keeping the ``_last_item``
+        fast path free of extra writes and safe against concurrent replacement
+        or ``clear()``. At capacity, a hit verifies entry identity under the
+        writer lock before promoting in LRU order and updating ``_last_item``.
         """
         last = self._last_item
         if last is not None and last[0] == sql:
@@ -1330,12 +1342,19 @@ class QueryCache:
         if entry is None:
             self._misses += 1
             return None
-        self._hits += 1
-        if len(cache) < self._max_size:
-            return entry
+        prev_hits = self._hits
+        hits = prev_hits + 1
+        self._hits = hits
+        if not self._at_capacity:
+            if self._prev_sql != sql or self._prev_hit != prev_hits:
+                self._prev_sql = sql
+                self._prev_hit = hits
+                return entry
+            self._prev_sql = None
+            self._prev_hit = -1
         with self._lock:
             if cache.get(sql) is entry:
-                if len(cache) >= self._max_size:
+                if self._at_capacity:
                     cache.move_to_end(sql)
                 self._last_item = (sql, entry)
         return entry
@@ -1344,13 +1363,17 @@ class QueryCache:
         if self._max_size <= 0:
             return
         with self._lock:
-            if sql in self._cache:
-                self._cache.move_to_end(sql)
-            elif len(self._cache) >= self._max_size:
-                self._cache.popitem(last=False)
+            cache = self._cache
+            if sql in cache:
+                cache.move_to_end(sql)
+            elif len(cache) >= self._max_size:
+                cache.popitem(last=False)
                 self._evictions += 1
-            self._cache[sql] = entry
+            cache[sql] = entry
+            self._at_capacity = len(cache) >= self._max_size
             self._last_item = (sql, entry)
+            self._prev_sql = None
+            self._prev_hit = -1
 
     def get_stats(self) -> CacheStats:
         """Return cache hit/miss/eviction statistics for this L1 query cache."""
@@ -1366,11 +1389,14 @@ class QueryCache:
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._prev_sql = None
+        self._prev_hit = -1
 
     def clear(self) -> None:
         """Clear all cached entries and reset statistics."""
         with self._lock:
             self._cache.clear()
+            self._at_capacity = False
             self._last_item = None
             self.reset_stats()
 

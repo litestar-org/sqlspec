@@ -6,10 +6,12 @@ understand type narrowing, replacing defensive hasattr() and duck typing pattern
 
 import inspect
 import sys
+import typing
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
+from types import GenericAlias
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, final, get_origin
 
 from mypy_extensions import mypyc_attr
@@ -194,6 +196,10 @@ __all__ = (
 _CACHE_MISS: Final = object()
 _MSGSPEC_RENAME_CACHE_MAX_SIZE: Final[int] = 1024
 WINDOWS_DRIVE_PATTERN_LENGTH: Final[int] = 3
+_BASE_GENERIC_ALIAS: Final[Any] = getattr(typing, "_BaseGenericAlias", None)
+_GENERIC_ALIAS_TYPES: Final[tuple[type[Any], ...]] = (
+    (GenericAlias, _BASE_GENERIC_ALIAS) if isinstance(_BASE_GENERIC_ALIAS, type) else (GenericAlias,)
+)
 
 _MSGSPEC_STRUCT_CLS: "type[Any] | None" = None
 _MSGSPEC_STRUCT_META: "type[Any] | None" = None
@@ -739,6 +745,9 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[Struct]":
         bool
     """
     global _MSGSPEC_STRUCT_CLS, _MSGSPEC_STRUCT_META
+    obj_type = type(obj)
+    if obj_type is dict or obj_type is list or obj_type is tuple or obj_type is str or obj_type is int:
+        return False
     if not MSGSPEC_INSTALLED:
         return False
     struct_cls = _MSGSPEC_STRUCT_CLS
@@ -751,11 +760,13 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[Struct]":
         struct_meta = type(struct_cls)
         _MSGSPEC_STRUCT_CLS = struct_cls
         _MSGSPEC_STRUCT_META = struct_meta
+    if type(obj_type) is struct_meta or obj_type is struct_meta:
+        return True
     if isinstance(obj, type):
-        return type(obj) is struct_meta or isinstance(obj, struct_meta)
+        return isinstance(obj, struct_meta)
     if isinstance(obj, struct_cls):
         return True
-    if getattr(obj, "__origin__", None) is None:
+    if not isinstance(obj, _GENERIC_ALIAS_TYPES):
         return False
     origin = get_origin(obj)
     return isinstance(origin, type) and (type(origin) is struct_meta or isinstance(origin, struct_meta))

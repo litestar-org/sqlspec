@@ -14,7 +14,7 @@ from typing import Any
 import click
 import pytest
 from click.testing import CliRunner
-from tools.scripts import bench_subsystems
+from tools.scripts import bench_compare, bench_subsystems
 
 __all__ = (
     "test_bench_subsystems_has_no_inline_comments",
@@ -338,6 +338,15 @@ def test_write_json_results_metadata_schema(tmp_path: Path, mypyc_compiled: bool
     assert isinstance(metadata["timestamp"], str)
     assert metadata["mypyc_compiled"] is mypyc_compiled
     assert metadata["git_sha"] == git_sha
+    environment = metadata["environment"]
+    assert isinstance(environment, dict)
+    assert set(bench_compare.STRICT_ENVIRONMENT_KEYS).issubset(environment.keys())
+    assert isinstance(environment["python_version"], str)
+    assert isinstance(environment["platform"], str)
+    assert environment["cpu_count"] is None or isinstance(environment["cpu_count"], int)
+    assert isinstance(environment["packages"], dict)
+    assert environment["sqlglot_version"] == environment["packages"]["sqlglot"]
+    assert isinstance(environment["driver_versions"]["sqlite3"], str)
     assert payload["included_cases"] == ["compile_cached"]
     assert payload["results"] == sample_results
 

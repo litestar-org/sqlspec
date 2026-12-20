@@ -6,6 +6,7 @@ with a byte-identical ``bytearray`` fallback when ``librt`` is unavailable.
 
 import struct
 from collections.abc import Callable, Sequence
+from importlib.machinery import EXTENSION_SUFFIXES
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast, final
 
 from mypy_extensions import i16, i32, i64, mypyc_attr
@@ -82,8 +83,11 @@ _COPY_CHUNK_8: Final[i64] = 8
 _COPY_CHUNK_4: Final[i64] = 4
 _COPY_CHUNK_2: Final[i64] = 2
 _TWO_COLUMNS: Final[int] = 2
+_COLWISE_CHUNK_ROWS: Final[int] = 65_536
 _PACK_I16_BE: Final[Callable[[int], bytes]] = struct.Struct(">h").pack
 _PACK_I32_BE: Final[Callable[[int], bytes]] = struct.Struct(">i").pack
+_PACK_I32_U8_BE: Final[Callable[[int, int], bytes]] = struct.Struct(">iB").pack
+_USE_NATIVE_WIRE: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
 
 _KIND_FIXED_8: Final[i64] = 1
 _KIND_FIXED_8_NULL: Final[i64] = 2
@@ -102,11 +106,6 @@ _KIND_VAR_I32_HDR: Final[i64] = 14
 _KIND_VAR_I64_HDR: Final[i64] = 15
 _KIND_VAR_LIST_HDR: Final[i64] = 16
 _KIND_FALLBACK: Final[i64] = 17
-
-_BA_KIND_FIXED: Final[int] = 1
-_BA_KIND_VAR_INLINE: Final[int] = 2
-_BA_KIND_VAR_HDR: Final[int] = 3
-_BA_KIND_FALLBACK: Final[int] = 4
 
 
 @final
@@ -238,52 +237,6 @@ class _LibrtColPlan:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _BytearrayColPlan:
-    """Hoisted column descriptor for the pure-Python bytearray fallback loop."""
-
-    __slots__ = (
-        "data",
-        "header_stride",
-        "headers",
-        "json_encoder",
-        "kind",
-        "null_mask",
-        "offsets",
-        "prefix_byte",
-        "stride",
-        "values",
-    )
-
-    def __init__(
-        self,
-        kind: int,
-        *,
-        data: bytes = _EMPTY_BYTES,
-        headers: bytes = _EMPTY_BYTES,
-        null_mask: "bytes | None" = None,
-        stride: int = 0,
-        header_stride: int = 0,
-        prefix_byte: int = -1,
-        offsets: "list[int]" = _EMPTY_INT_LIST,
-        values: "list[Any]" = _EMPTY_ANY_LIST,
-        json_encoder: "Callable[[Any], bytes | bytearray | memoryview] | None" = None,
-    ) -> None:
-        self.kind: Final[int] = kind
-        self.data: Final[bytes] = data
-        self.headers: Final[bytes] = headers
-        self.null_mask: Final[bytes | None] = null_mask
-        self.stride: Final[int] = stride
-        self.header_stride: Final[int] = header_stride
-        self.prefix_byte: Final[int] = prefix_byte
-        self.offsets: Final[list[int]] = offsets
-        self.values: Final[list[Any]] = values
-        self.json_encoder: Final[Callable[[Any], bytes | bytearray | memoryview]] = (
-            json_encoder if json_encoder is not None else _default_json_bytes_encoder
-        )
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
 class BinaryRowWriter:
     """Big-endian binary row-frame writer with ``BytesWriter`` and ``bytearray`` backends."""
 
@@ -374,14 +327,12 @@ class BinaryRowWriter:
             raise ValueError(msg)
         writer = self._writer
         if writer is not None:
-            if _HAS_LIBRT_VECS:
+            if _USE_NATIVE_WIRE and _HAS_LIBRT_VECS:
                 _write_rows_librt(writer, num_rows, col_list)
             else:
-                temp_buf = bytearray()
-                _write_rows_bytearray(temp_buf, num_rows, col_list)
-                writer.write(temp_buf)
+                writer.write(_encode_rows_colwise(num_rows, col_list))
         elif self._buffer is not None:
-            _write_rows_bytearray(self._buffer, num_rows, col_list)
+            self._buffer.extend(_encode_rows_colwise(num_rows, col_list))
 
     def getvalue(self) -> bytes:
         """Return the assembled binary wire payload bytes."""
@@ -394,12 +345,24 @@ class BinaryRowWriter:
 
 
 def encode_binary_rows(num_rows: int, columns: "Sequence[WireColumn]", *, _use_librt: bool = True) -> bytes:
-    """Interleave pre-extracted wire column descriptors into row-major big-endian bytes."""
+    """Interleave pre-extracted wire column descriptors into row-major big-endian bytes.
+
+    Uses the unboxed ``librt`` row loop only when this module is compiled and
+    ``librt`` is available. Interpreted builds and ``_use_librt=False`` use
+    column-wise ``bytes`` interleaving to avoid per-cell Python helper calls.
+    """
     if num_rows <= 0 or not columns:
         return b""
-    writer = BinaryRowWriter(_use_librt=_use_librt)
-    writer.write_rows(num_rows, columns)
-    return writer.getvalue()
+    if _use_librt and _USE_NATIVE_WIRE and _HAS_LIBRT_STRINGS and _HAS_LIBRT_VECS:
+        writer = BinaryRowWriter(_use_librt=True)
+        writer.write_rows(num_rows, columns)
+        return writer.getvalue()
+    col_list = columns if isinstance(columns, list) else list(columns)
+    col_count = len(col_list)
+    if not _I16_MIN <= col_count <= _I16_MAX:
+        msg = f"Column count out of range for signed 16-bit header: {col_count}"
+        raise ValueError(msg)
+    return _encode_rows_colwise(num_rows, col_list)
 
 
 def _validate_prefix_byte(prefix_byte: int) -> None:
@@ -884,91 +847,180 @@ def _write_rows_librt(writer: "BytesWriter", num_rows: int, columns: "list[WireC
         row_idx += 1
 
 
-def _build_bytearray_plan(col: WireColumn) -> _BytearrayColPlan:
-    if isinstance(col, FixedWireColumn):
-        return _BytearrayColPlan(_BA_KIND_FIXED, data=col.data, null_mask=col.null_mask, stride=col.stride)
-    if isinstance(col, VarlenWireColumn):
-        offsets = col.offsets
-        offsets_list = offsets if isinstance(offsets, list) else [int(v) for v in offsets]
-        kind = _BA_KIND_VAR_INLINE if len(col.headers) == 0 else _BA_KIND_VAR_HDR
-        return _BytearrayColPlan(
-            kind,
-            data=col.data,
-            headers=col.headers,
-            null_mask=col.null_mask,
-            header_stride=col.header_stride,
-            prefix_byte=col.prefix_byte,
-            offsets=offsets_list,
-        )
-    return _BytearrayColPlan(
-        _BA_KIND_FALLBACK, prefix_byte=col.prefix_byte, values=col.values, json_encoder=col.json_encoder
-    )
+def _append_varlen_inline_lanes(
+    lanes: "list[list[bytes]]",
+    data: bytes,
+    starts: "list[int]",
+    ends: "list[int]",
+    null_mask: "bytes | None",
+    prefix_byte: int,
+    row_start: int,
+    row_end: int,
+    i32_max: int,
+) -> None:
+    """Append length-header and payload lanes for a varlen column with inline headers."""
+    has_prefix = prefix_byte >= 0
+    max_payload = i32_max - 1 if has_prefix else i32_max
+    lengths = [end - start for start, end in zip(starts, ends, strict=False)]
+    if max(lengths) > max_payload:
+        for offset_idx, length in enumerate(lengths):
+            if length > max_payload and (null_mask is None or not null_mask[row_start + offset_idx]):
+                _raise_i32_length_error(length + (1 if has_prefix else 0))
+    pack_i32 = _PACK_I32_BE
+    pack_i32_u8 = _PACK_I32_U8_BE
+    if null_mask is None:
+        if has_prefix:
+            lanes.append([pack_i32_u8(length + 1, prefix_byte) for length in lengths])
+        else:
+            lanes.append([pack_i32(length) for length in lengths])
+        lanes.append([data[start:end] for start, end in zip(starts, ends, strict=False)])
+        return
+    if len(null_mask) < row_end:
+        _ = null_mask[row_end - 1]
+    count = row_end - row_start
+    mask_slice = null_mask if row_start == 0 and len(null_mask) == count else null_mask[row_start:row_end]
+    null_marker = BINARY_NULL_MARKER
+    if has_prefix:
+        lanes.append([
+            null_marker if is_null else pack_i32_u8(length + 1, prefix_byte)
+            for is_null, length in zip(mask_slice, lengths, strict=False)
+        ])
+    else:
+        lanes.append([
+            null_marker if is_null else pack_i32(length) for is_null, length in zip(mask_slice, lengths, strict=False)
+        ])
+    lanes.append([
+        _EMPTY_BYTES if is_null else data[start:end]
+        for is_null, start, end in zip(mask_slice, starts, ends, strict=False)
+    ])
 
 
-def _write_rows_bytearray(buffer: bytearray, num_rows: int, columns: "list[WireColumn]") -> None:
-    plans = [_build_bytearray_plan(col) for col in columns]
-    row_header = _PACK_I16_BE(len(plans))
+def _append_varlen_lanes(
+    lanes: "list[list[bytes]]", col: VarlenWireColumn, row_start: int, row_end: int, i32_max: int
+) -> None:
+    """Append header, optional prefix, and payload lanes for one ``VarlenWireColumn``."""
+    offsets = col.offsets
+    if isinstance(offsets, list):
+        if len(offsets) <= row_end:
+            _ = offsets[row_end]
+        starts = offsets if row_start == 0 and len(offsets) == row_end + 1 else offsets[row_start:row_end]
+        ends = offsets[row_start + 1 : row_end + 1]
+    else:
+        if len(offsets) <= row_end:
+            _ = offsets[row_end]
+        chunk_offsets = [int(offsets[i]) for i in range(row_start, row_end + 1)]
+        starts = chunk_offsets[:-1]
+        ends = chunk_offsets[1:]
+    data = col.data
+    null_mask = col.null_mask
+    prefix_byte = col.prefix_byte
+    headers = col.headers
+    if len(headers) == 0:
+        _append_varlen_inline_lanes(lanes, data, starts, ends, null_mask, prefix_byte, row_start, row_end, i32_max)
+        return
+    header_stride = col.header_stride
+    count = row_end - row_start
+    prefix_bytes = bytes((prefix_byte,)) if prefix_byte >= 0 else _EMPTY_BYTES
+    if null_mask is None:
+        if header_stride > 0:
+            lanes.append([
+                headers[pos : pos + header_stride]
+                for pos in range(row_start * header_stride, row_end * header_stride, header_stride)
+            ])
+        if prefix_byte >= 0:
+            lanes.append([prefix_bytes] * count)
+        lanes.append([data[start:end] for start, end in zip(starts, ends, strict=False)])
+        return
+    if len(null_mask) < row_end:
+        _ = null_mask[row_end - 1]
+    mask_slice = null_mask if row_start == 0 and len(null_mask) == count else null_mask[row_start:row_end]
+    null_marker = BINARY_NULL_MARKER
+    if header_stride > 0:
+        lanes.append([
+            null_marker
+            if null_mask[row_idx]
+            else headers[row_idx * header_stride : row_idx * header_stride + header_stride]
+            for row_idx in range(row_start, row_end)
+        ])
+    else:
+        lanes.append([null_marker if is_null else _EMPTY_BYTES for is_null in mask_slice])
+    if prefix_byte >= 0:
+        lanes.append([_EMPTY_BYTES if is_null else prefix_bytes for is_null in mask_slice])
+    lanes.append([
+        _EMPTY_BYTES if is_null else data[start:end]
+        for is_null, start, end in zip(mask_slice, starts, ends, strict=False)
+    ])
+
+
+def _build_fallback_lane(col: FallbackWireColumn, row_start: int, row_end: int, i32_max: int) -> "list[bytes]":
+    """Encode a row slice of a ``FallbackWireColumn`` into length-prefixed field bytes."""
+    values = col.values
+    json_encoder = col.json_encoder
+    prefix_byte = col.prefix_byte
+    has_prefix = prefix_byte >= 0
+    pack_i32 = _PACK_I32_BE
+    pack_i32_u8 = _PACK_I32_U8_BE
+    null_marker = BINARY_NULL_MARKER
+    lane: list[bytes] = []
+    for row_idx in range(row_start, row_end):
+        val = values[row_idx]
+        if val is None:
+            lane.append(null_marker)
+            continue
+        raw = _encode_fallback_value(val, json_encoder)
+        field_len = len(raw) + (1 if has_prefix else 0)
+        if field_len > i32_max:
+            _raise_i32_length_error(field_len)
+        header = pack_i32_u8(field_len, prefix_byte) if has_prefix else pack_i32(field_len)
+        lane.append(header + raw if raw else header)
+    return lane
+
+
+def _encode_rows_colwise_range(row_start: int, row_end: int, columns: "list[WireColumn]") -> bytes:
+    """Interleave ``[row_start, row_end)`` using column-wise slicing and a single ``bytes.join``."""
+    lanes: list[list[bytes]] = []
+    null_marker = BINARY_NULL_MARKER
     i32_max = _I32_MAX
-    for row_idx in range(num_rows):
-        buffer.extend(row_header)
-        for plan in plans:
-            kind = plan.kind
-            if kind == _BA_KIND_FIXED:
-                null_mask = plan.null_mask
-                if null_mask is not None and null_mask[row_idx]:
-                    buffer.extend(BINARY_NULL_MARKER)
-                else:
-                    stride = plan.stride
-                    if stride > 0:
-                        start = row_idx * stride
-                        buffer.extend(plan.data[start : start + stride])
-            elif kind == _BA_KIND_VAR_INLINE:
-                null_mask = plan.null_mask
-                if null_mask is not None and null_mask[row_idx]:
-                    buffer.extend(BINARY_NULL_MARKER)
-                else:
-                    start = plan.offsets[row_idx]
-                    end = plan.offsets[row_idx + 1]
-                    length = end - start
-                    prefix_byte = plan.prefix_byte
-                    has_prefix = prefix_byte >= 0
-                    field_len = length + (1 if has_prefix else 0)
-                    if field_len > i32_max:
-                        _raise_i32_length_error(field_len)
-                    buffer.extend(_PACK_I32_BE(field_len))
-                    if has_prefix:
-                        buffer.append(prefix_byte)
-                    if end > start:
-                        buffer.extend(plan.data[start:end])
-            elif kind == _BA_KIND_VAR_HDR:
-                null_mask = plan.null_mask
-                if null_mask is not None and null_mask[row_idx]:
-                    buffer.extend(BINARY_NULL_MARKER)
-                else:
-                    header_stride = plan.header_stride
-                    if header_stride > 0:
-                        hdr_start = row_idx * header_stride
-                        buffer.extend(plan.headers[hdr_start : hdr_start + header_stride])
-                    prefix_byte = plan.prefix_byte
-                    if prefix_byte >= 0:
-                        buffer.append(prefix_byte)
-                    start = plan.offsets[row_idx]
-                    end = plan.offsets[row_idx + 1]
-                    if end > start:
-                        buffer.extend(plan.data[start:end])
+    for col in columns:
+        if isinstance(col, FixedWireColumn):
+            data = col.data
+            stride = col.stride
+            null_mask = col.null_mask
+            if null_mask is None:
+                if stride > 0:
+                    lanes.append([
+                        data[pos : pos + stride] for pos in range(row_start * stride, row_end * stride, stride)
+                    ])
+            elif stride > 0:
+                lanes.append([
+                    null_marker if null_mask[row_idx] else data[row_idx * stride : row_idx * stride + stride]
+                    for row_idx in range(row_start, row_end)
+                ])
             else:
-                val = plan.values[row_idx]
-                if val is None:
-                    buffer.extend(BINARY_NULL_MARKER)
-                else:
-                    raw = _encode_fallback_value(val, plan.json_encoder)
-                    prefix_byte = plan.prefix_byte
-                    has_prefix = prefix_byte >= 0
-                    field_len = len(raw) + (1 if has_prefix else 0)
-                    if field_len > i32_max:
-                        _raise_i32_length_error(field_len)
-                    buffer.extend(_PACK_I32_BE(field_len))
-                    if has_prefix:
-                        buffer.append(prefix_byte)
-                    if raw:
-                        buffer.extend(raw)
+                lanes.append([
+                    null_marker if null_mask[row_idx] else _EMPTY_BYTES for row_idx in range(row_start, row_end)
+                ])
+        elif isinstance(col, VarlenWireColumn):
+            _append_varlen_lanes(lanes, col, row_start, row_end, i32_max)
+        else:
+            lanes.append(_build_fallback_lane(col, row_start, row_end, i32_max))
+    count = row_end - row_start
+    row_header = _PACK_I16_BE(len(columns))
+    if not lanes:
+        return row_header * count
+    width = len(lanes) + 1
+    parts = [row_header] * (count * width)
+    for lane_idx, lane in enumerate(lanes, 1):
+        parts[lane_idx::width] = lane
+    return b"".join(parts)
+
+
+def _encode_rows_colwise(num_rows: int, columns: "list[WireColumn]") -> bytes:
+    """Encode ``num_rows`` in bounded chunks using column-wise ``bytes`` interleaving."""
+    if num_rows <= _COLWISE_CHUNK_ROWS:
+        return _encode_rows_colwise_range(0, num_rows, columns)
+    chunks = [
+        _encode_rows_colwise_range(start, min(start + _COLWISE_CHUNK_ROWS, num_rows), columns)
+        for start in range(0, num_rows, _COLWISE_CHUNK_ROWS)
+    ]
+    return b"".join(chunks)
