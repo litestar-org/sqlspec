@@ -112,16 +112,23 @@ def test_adk_events_query_and_state_sql_match(
     db2_sql, db2_params = db2_store._events_query("app", "user-1", "sess-1", after_timestamp, limit)
     pydrda_sql, pydrda_params = pydrda_store._events_query("app", "user-1", "sess-1", after_timestamp, limit)
 
-    assert _normalized(db2_sql) == _normalized(pydrda_sql)
+    assert "CAST(e.event_data AS VARCHAR(32672)) AS event_data" in _normalized(pydrda_sql)
+    assert _normalized(db2_sql) == _without_pydrda_inline_lob_casts(pydrda_sql)
     assert db2_params == pydrda_params
     assert _normalized(db2_store._upsert_app_state_sql()) == _normalized(pydrda_store._upsert_app_state_sql())
     assert _normalized(db2_store._upsert_user_state_sql()) == _normalized(pydrda_store._upsert_user_state_sql())
     assert _normalized(db2_store._upsert_metadata_sql()) == _normalized(pydrda_store._upsert_metadata_sql())
-    assert _normalized(db2_store._select_app_state_for_update_sql()) == _normalized(
-        pydrda_store._select_app_state_for_update_sql()
+    pydrda_app_lock = pydrda_store._select_app_state_for_update_sql()
+    pydrda_user_lock = pydrda_store._select_user_state_for_update_sql()
+    assert "CAST(state AS VARCHAR(32672)) AS state" in _normalized(pydrda_app_lock)
+    assert "WITH RS USE AND KEEP UPDATE LOCKS" in _normalized(pydrda_app_lock)
+    assert _normalized(db2_store._select_app_state_for_update_sql()) == _without_pydrda_inline_lob_casts(
+        pydrda_app_lock
     )
-    assert _normalized(db2_store._select_user_state_for_update_sql()) == _normalized(
-        pydrda_store._select_user_state_for_update_sql()
+    assert "CAST(state AS VARCHAR(32672)) AS state" in _normalized(pydrda_user_lock)
+    assert "WITH RS USE AND KEEP UPDATE LOCKS" in _normalized(pydrda_user_lock)
+    assert _normalized(db2_store._select_user_state_for_update_sql()) == _without_pydrda_inline_lob_casts(
+        pydrda_user_lock
     )
 
 
@@ -321,7 +328,8 @@ def test_adk_sync_memory_search_sql_matches(
 
     assert len(db2_driver.selected) == 1
     assert len(pydrda_driver.selected) == 1
-    assert _normalized(db2_driver.selected[0][0]) == _normalized(pydrda_driver.selected[0][0])
+    assert "CAST(content_json AS VARCHAR(32672)) AS content_json" in _normalized(pydrda_driver.selected[0][0])
+    assert _normalized(db2_driver.selected[0][0]) == _without_pydrda_inline_lob_casts(pydrda_driver.selected[0][0])
     assert db2_driver.selected[0][1] == pydrda_driver.selected[0][1]
     assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in _normalized(
         pydrda_driver.selected[0][0]
@@ -358,7 +366,8 @@ async def test_adk_async_memory_search_sql_matches(
 
     assert len(db2_driver.selected) == 1
     assert len(pydrda_driver.selected) == 1
-    assert _normalized(db2_driver.selected[0][0]) == _normalized(pydrda_driver.selected[0][0])
+    assert "CAST(content_json AS VARCHAR(32672)) AS content_json" in _normalized(pydrda_driver.selected[0][0])
+    assert _normalized(db2_driver.selected[0][0]) == _without_pydrda_inline_lob_casts(pydrda_driver.selected[0][0])
     assert db2_driver.selected[0][1] == pydrda_driver.selected[0][1]
     assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in _normalized(
         pydrda_driver.selected[0][0]
@@ -585,11 +594,15 @@ def test_litestar_store_qualified_table_matches_db2_ddl_and_catalog_metadata(
     ],
 )
 def test_litestar_shared_sql_builders_match(table_name: str, builder_name: str) -> None:
-    """All Litestar session SQL builders emit identical normalized SQL across db2 and pydrda."""
+    """Litestar session SQL builders match across db2 and pydrda, with pydrda casting BLOB reads inline."""
     db2_sql = getattr(db2_litestar_store, builder_name)(table_name)
     pydrda_sql = getattr(pydrda_litestar_store, builder_name)(table_name)
 
-    assert _normalized(db2_sql) == _normalized(pydrda_sql)
+    if builder_name == "select_session_sql":
+        assert "CAST(data AS VARBINARY(32672)) AS data" in _normalized(pydrda_sql)
+        assert _normalized(db2_sql) == _without_pydrda_inline_lob_casts(pydrda_sql)
+    else:
+        assert _normalized(db2_sql) == _normalized(pydrda_sql)
 
 
 @pytest.mark.parametrize(
@@ -661,6 +674,16 @@ def test_create_mapped_exception_parity(error_message: str, expected_name: str) 
 
 def _normalized(sql: str) -> str:
     return " ".join(sql.split())
+
+
+def _without_pydrda_inline_lob_casts(sql: str) -> str:
+    """Unwrap pyDRDA inline LOB casts and lock syntax for structural comparison against ibm_db SQL."""
+    normalized = _normalized(sql)
+    for col in ("e.event_data", "state", "content_json", "content_text", "metadata_json"):
+        alias = col.rsplit(".", 1)[-1]
+        normalized = normalized.replace(f"CAST({col} AS VARCHAR(32672)) AS {alias}", col)
+    normalized = normalized.replace("CAST(data AS VARBINARY(32672)) AS data", "data")
+    return normalized.replace("WITH RS USE AND KEEP UPDATE LOCKS", "FOR UPDATE WITH RS")
 
 
 class _RecordingSyncDataDictionary:
