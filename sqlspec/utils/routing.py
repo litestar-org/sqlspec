@@ -6,7 +6,6 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from contextvars import ContextVar, Token
 from dataclasses import KW_ONLY, dataclass
-from http.cookies import CookieError, SimpleCookie
 from inspect import isawaitable
 from math import isfinite
 from types import MappingProxyType, TracebackType
@@ -48,6 +47,10 @@ _SIGNED_PIN_PART_COUNT: Final[int] = 5
 _MIN_PRINTABLE_ASCII: Final[int] = 32
 _ASCII_DEL: Final[int] = 127
 _COOKIE_HEADER_BYTES: Final[bytes] = b"cookie"
+_COOKIE_HEADER_LEN: Final[int] = len(_COOKIE_HEADER_BYTES)
+_ASGI_SCOPE_TYPES: Final[frozenset[str]] = frozenset({"http", "websocket"})
+_EMPTY_ENTRIES: Final[Mapping[str, "RoutingEntry"]] = MappingProxyType({})
+logger = get_logger("sqlspec.routing")
 _ROUTING_VAR: ContextVar["RoutingContextPayload | None"] = ContextVar("sqlspec_routing_context", default=None)
 _REUSABLE_PRIMARY_SESSION_VAR: ContextVar[tuple[Any, Any] | None] = ContextVar(
     "sqlspec_routing_reusable_primary_session", default=None
@@ -104,7 +107,7 @@ class RoutingContextPayload:
 
     def __init__(self, entries: Mapping[str, RoutingEntry] | None = None) -> None:
         """Copy and freeze the supplied routing directives."""
-        self._entries = MappingProxyType(dict(entries or {}))
+        self._entries = MappingProxyType(dict(entries)) if entries else _EMPTY_ENTRIES
 
     @property
     def entries(self) -> Mapping[str, RoutingEntry]:
@@ -113,7 +116,14 @@ class RoutingContextPayload:
 
     def get(self, bind_key: str | None = None) -> RoutingEntry | None:
         """Resolve a bind directive, falling back to the default directive."""
-        return self._entries.get(_normalize_bind_key(bind_key), self._entries.get(DEFAULT_BIND_KEY))
+        entries = self._entries
+        if not entries:
+            return None
+        key = bind_key or DEFAULT_BIND_KEY
+        entry = entries.get(key)
+        if entry is not None or key == DEFAULT_BIND_KEY:
+            return entry
+        return entries.get(DEFAULT_BIND_KEY)
 
     def with_entry(self, bind_key: str | None, entry: RoutingEntry) -> "RoutingContextPayload":
         """Return a new payload replacing only the selected bind directive."""
@@ -327,7 +337,7 @@ class SQLSpecRoutingMiddleware:
         receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
         send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
     ) -> None:
-        if scope.get("type") not in {"http", "websocket"}:
+        if scope.get("type") not in _ASGI_SCOPE_TYPES:
             await self._app(scope, receive, send)
             return
         payload = RoutingContext.current() or RoutingContextPayload()
@@ -513,13 +523,13 @@ def apply_request_routing_hints(
                 if verified:
                     payload = payload.with_primary_pin(bind_key, causal_token=signed_causal)
                 else:
-                    get_logger("sqlspec.routing").debug("Ignoring unverified primary pin cookie")
+                    logger.debug("Ignoring unverified primary pin cookie")
             elif resolved_cookie in {"1", "true", "True"}:
                 payload = payload.with_primary_pin(bind_key, causal_token=None)
             elif is_valid_routing_token(resolved_cookie):
                 payload = payload.with_primary_pin(bind_key, causal_token=resolved_cookie)
             else:
-                get_logger("sqlspec.routing").debug("Ignoring invalid primary pin cookie %r", resolved_cookie)
+                logger.debug("Ignoring invalid primary pin cookie %r", resolved_cookie)
     cleaned_header = routing_header_value.strip() if routing_header_value is not None else ""
     if cleaned_header:
         if cleaned_header == "primary":
@@ -536,7 +546,7 @@ def apply_request_routing_hints(
             msg = f"Invalid routing header {cleaned_header!r}"
             raise RoutingContextError(msg)
         else:
-            get_logger("sqlspec.routing").debug("Ignoring invalid routing header %r", cleaned_header)
+            logger.debug("Ignoring invalid routing header %r", cleaned_header)
     return payload
 
 
@@ -551,13 +561,16 @@ def extract_asgi_routing_headers(
     """Extract Latin-1 cookie and routing header values from an ASGI scope."""
     if routing_header_bytes is None and not include_cookies:
         return None, ""
+    cookie_len = _COOKIE_HEADER_LEN if include_cookies else -1
+    routing_len = len(routing_header_bytes) if routing_header_bytes is not None else -1
     cookie_parts: list[str] = []
     routing_header_value = ""
     for raw_key, raw_value in scope.get("headers", ()):
-        lower_key = raw_key.lower()
-        if include_cookies and lower_key == _COOKIE_HEADER_BYTES:
+        key_len = len(raw_key)
+        if key_len == cookie_len and (raw_key == _COOKIE_HEADER_BYTES or raw_key.lower() == _COOKIE_HEADER_BYTES):
             cookie_parts.append(raw_value.decode("latin-1"))
-        elif routing_header_bytes is not None and lower_key == routing_header_bytes:
+            continue
+        if key_len == routing_len and (raw_key == routing_header_bytes or raw_key.lower() == routing_header_bytes):
             routing_header_value = raw_value.decode("latin-1").strip()
     cookie_header = "; ".join(cookie_parts) if cookie_parts else None
     return cookie_header, routing_header_value
@@ -637,6 +650,8 @@ def _split_cookie_segments(cookie_header: str) -> list[str]:
 def _extract_cookie_value(cookie_header: str, cookie_name: str) -> str | None:
     if not cookie_name or cookie_name not in cookie_header:
         return None
+    from http.cookies import CookieError, SimpleCookie
+
     cookie = SimpleCookie()
     try:
         cookie.load(cookie_header)

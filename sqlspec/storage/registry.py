@@ -7,6 +7,7 @@ and named aliases for common configurations.
 """
 
 import logging
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -47,6 +48,7 @@ _CLOUD_OBJECT_STORE_SCHEMES: Final[frozenset[str]] = frozenset({
     "abfss",
 })
 _BUILTIN_BACKEND_NAMES: Final[frozenset[str]] = frozenset({"local", "obstore", "fsspec"})
+_MAX_RESOLVED_URI_CACHE: Final[int] = 4096
 _INSTANCE_REQUIRED_CALLABLES: Final[tuple[str, ...]] = (
     "resolve_uri",
     "read_bytes_sync",
@@ -75,6 +77,7 @@ class StorageRegistry:
         "_instances",
         "_lock",
         "_mutation_generation",
+        "_resolved_uri_cache",
     )
 
     def __init__(self) -> None:
@@ -85,6 +88,7 @@ class StorageRegistry:
         self._backends: dict[str, StorageBackendFactory] = {}
         self._fast_alias_cache: dict[str, ObjectStoreProtocol] = {}
         self._instances: dict[str | tuple[str, tuple[tuple[str, Any], ...]], ObjectStoreProtocol] = {}
+        self._resolved_uri_cache: dict[str, str] = {}
 
     def register_backend(
         self, name: str, backend_factory: type[ObjectStoreProtocol] | StorageBackendFactory, *, overwrite: bool = False
@@ -405,17 +409,18 @@ class StorageRegistry:
 
         path_str = uri_or_alias if isinstance(uri_or_alias, str) else str(uri_or_alias)
         scheme = self._scheme(path_str)
-        potential_alias = path_str.split("/", 1)[0]
 
         base_uri = path_str
         is_alias = False
         alias_entry: tuple[StorageBackendFactory, str, dict[str, Any]] | None = None
         resolved_factory: StorageBackendFactory | None = None
         alias_instance: ObjectStoreProtocol | None = None
+        generation = 0
 
-        with self._lock:
-            generation = self._mutation_generation
-            if scheme is None:
+        if scheme is None:
+            potential_alias = path_str.split("/", 1)[0]
+            with self._lock:
+                generation = self._mutation_generation
                 alias_instance = self._alias_instances.get(potential_alias)
                 if alias_instance is None:
                     alias_entry = self._alias_configs.get(potential_alias)
@@ -423,15 +428,15 @@ class StorageRegistry:
                         base_uri = potential_alias
                         is_alias = True
 
-        if alias_instance is not None:
-            if backend is not None or kwargs:
-                msg = (
-                    f"Storage alias {potential_alias!r} is registered as a pre-configured instance "
-                    "and does not accept backend overrides or keyword arguments."
-                )
-                raise ImproperConfigurationError(msg)
-            self._log_storage_resolve(path_str, cached=True)
-            return alias_instance
+            if alias_instance is not None:
+                if backend is not None or kwargs:
+                    msg = (
+                        f"Storage alias {potential_alias!r} is registered as a pre-configured instance "
+                        "and does not accept backend overrides or keyword arguments."
+                    )
+                    raise ImproperConfigurationError(msg)
+                self._log_storage_resolve(path_str, cached=True)
+                return alias_instance
 
         if not is_alias:
             base_uri = self._resolve_non_alias_uri(path_str, scheme)
@@ -479,22 +484,41 @@ class StorageRegistry:
         self._fast_alias_cache = updated_fast
 
     def _resolve_non_alias_uri(self, path_str: str, scheme: str | None) -> str:
+        cached = self._resolved_uri_cache.get(path_str)
+        if cached is not None:
+            return cached
         if scheme:
             if scheme == "file":
                 file_path = parse_file_uri_path(path_str)
                 path_obj = Path(file_path).expanduser().resolve()
-                return _local_backend_uri(path_obj)
+                resolved = _local_backend_uri(path_obj)
+                if _is_absolute_local_path(file_path):
+                    self._store_resolved_uri(path_str, resolved)
+                return resolved
             if scheme in _CLOUD_OBJECT_STORE_SCHEMES:
                 parsed = urlparse(path_str)
-                if parsed.netloc:
-                    return f"{scheme}://{parsed.netloc}"
-            return path_str
+                resolved = f"{scheme}://{parsed.netloc}" if parsed.netloc else path_str
+            else:
+                resolved = path_str
+            self._store_resolved_uri(path_str, resolved)
+            return resolved
         if is_local_path(path_str):
             path_obj = Path(path_str).expanduser().resolve()
-            return _local_backend_uri(path_obj)
+            resolved = _local_backend_uri(path_obj)
+            if _is_absolute_local_path(path_str):
+                self._store_resolved_uri(path_str, resolved)
+            return resolved
         sanitized_input = sanitize_uri_for_log(path_str)
         msg = f"Unknown storage alias or invalid URI: '{sanitized_input}'"
         raise ImproperConfigurationError(msg)
+
+    def _store_resolved_uri(self, raw_uri: str, resolved_uri: str) -> None:
+        with self._lock:
+            if raw_uri in self._resolved_uri_cache or len(self._resolved_uri_cache) >= _MAX_RESOLVED_URI_CACHE:
+                return
+            updated = dict(self._resolved_uri_cache)
+            updated[raw_uri] = resolved_uri
+            self._resolved_uri_cache = updated
 
     def _build_cache_key_info(
         self,
@@ -594,6 +618,7 @@ class StorageRegistry:
             self._backends.clear()
             self._fast_alias_cache = {}
             self._instances.clear()
+            self._resolved_uri_cache = {}
             self._mutation_generation += 1
 
     def clear_instances(self) -> None:
@@ -601,6 +626,7 @@ class StorageRegistry:
         with self._lock:
             self._instances.clear()
             self._fast_alias_cache = dict(self._alias_instances)
+            self._resolved_uri_cache = {}
             self._mutation_generation += 1
 
     def clear_aliases(self) -> None:
@@ -635,9 +661,14 @@ class StorageRegistry:
                 updated_fast = dict(self._fast_alias_cache)
                 updated_fast.pop(uri_or_alias, None)
                 self._fast_alias_cache = updated_fast
+            if uri_or_alias in self._resolved_uri_cache:
+                updated_uris = dict(self._resolved_uri_cache)
+                updated_uris.pop(uri_or_alias, None)
+                self._resolved_uri_cache = updated_uris
             return
         self._instances.clear()
         self._fast_alias_cache = dict(self._alias_instances)
+        self._resolved_uri_cache = {}
 
     def _evict_backend_instances(self, backend_names: set[str] | frozenset[str]) -> None:
         """Evict cached instances constructed with any of the given backend override names."""
@@ -832,7 +863,7 @@ class StorageRegistry:
 
     def _scheme(self, uri: str) -> str | None:
         """Extract the scheme from a URI using regex."""
-        if not uri:
+        if not uri or "://" not in uri:
             return None
         match = SCHEME_REGEX.match(uri)
         return match.group(1).lower() if match else None
@@ -912,6 +943,15 @@ def _load_builtin_backend_class(normalized: str) -> StorageBackendFactory | None
 
         return cast("StorageBackendFactory", FSSpecBackend)
     return None
+
+
+def _is_absolute_local_path(path_str: str) -> bool:
+    """Return True when ``path_str`` is a non-tilde absolute filesystem path."""
+    if not path_str or path_str.startswith("~"):
+        return False
+    if os.sep == "/":
+        return path_str.startswith("/")
+    return Path(path_str).is_absolute()
 
 
 def _local_backend_uri(path: Path) -> str:

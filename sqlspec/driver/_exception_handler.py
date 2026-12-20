@@ -28,7 +28,6 @@ Class hierarchy
  helpers on ``AsyncDriverAdapterBase`` / ``SyncDriverAdapterBase``.
 """
 
-import asyncio
 import sys
 from typing import TYPE_CHECKING, Any, Self, TypeVar
 
@@ -205,6 +204,8 @@ async def _run_with_async_exception_handler(
         if ambient_exception is None:
             result = await operation_awaitable
         else:
+            import asyncio
+
             result = await asyncio.ensure_future(operation_awaitable)
     except BaseException as caught:
         error = caught

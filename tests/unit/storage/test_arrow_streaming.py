@@ -586,3 +586,36 @@ def test_iter_streamed_arrow_batches_ipc_file_and_stream(ipc_kind: str, use_sche
         assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1.0, 2.0, 3.0, 4.0]
     else:
         assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1, 2, 3, 4]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_iter_streamed_arrow_batches_ipc_stream_yields_before_draining_all_chunks() -> None:
+    """Arrow IPC stream format yields initial batches without buffering the entire chunk iterator upfront."""
+    import pyarrow as pa
+
+    schema = pa.schema([("id", pa.int64())])
+    batch_one = pa.record_batch([pa.array([1, 2, 3])], schema=schema)
+    batch_two = pa.record_batch([pa.array([4, 5, 6])], schema=schema)
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        writer.write_batch(batch_one)
+        first_offset = sink.tell()
+        writer.write_batch(batch_two)
+    payload = sink.getvalue().to_pybytes()
+
+    yielded_tail = False
+
+    def _chunks() -> Iterator[bytes]:
+        nonlocal yielded_tail
+        yield payload[:first_offset]
+        yielded_tail = True
+        yield payload[first_offset:]
+
+    batches = iter_streamed_arrow_batches(_chunks(), file_format="arrow-ipc", batch_size=2)
+    first = next(batches)
+    assert first.column(0).to_pylist() == [1, 2]
+    assert yielded_tail is False
+
+    rest = list(batches)
+    assert yielded_tail is True
+    assert [v for b in rest for v in b.column(0).to_pylist()] == [3, 4, 5, 6]

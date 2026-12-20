@@ -4,7 +4,7 @@
 
 import time
 from collections.abc import Callable, Sequence
-from math import isfinite
+from math import isfinite, log
 from typing import Any, Final, Literal, Protocol, TypeAlias, final
 
 from mypy_extensions import mypyc_attr
@@ -36,6 +36,7 @@ SelectionStrategy: TypeAlias = Literal["round_robin", "random"]
 _I64_MIN: Final[int] = -(1 << 63)
 _I64_MAX: Final[int] = (1 << 63) - 1
 _U64_MASK: Final[int] = (1 << 64) - 1
+_PAIR_COUNT: Final[int] = 2
 
 
 @final
@@ -170,7 +171,7 @@ class ReplicaSelector(Protocol):
 class RoundRobinSelector:
     """Smooth weighted round-robin using storage proportional to replica count."""
 
-    __slots__ = ("_current_weights", "_lock", "_specs")
+    __slots__ = ("_current_weights", "_has_bounded_specs", "_lock", "_specs")
 
     def __init__(self, specs: Sequence[ReplicaSpec]) -> None:
         """Configure a nonempty, fixed replica sequence."""
@@ -178,6 +179,7 @@ class RoundRobinSelector:
             msg = "At least one replica is required"
             raise ImproperConfigurationError(msg)
         self._specs = tuple(specs)
+        self._has_bounded_specs = any(spec.max_staleness_seconds is not None for spec in self._specs)
         self._current_weights = [0] * len(specs)
         self._lock = _Lock()
 
@@ -193,9 +195,11 @@ class RoundRobinSelector:
 
         Unbounded replicas remain eligible only when no replica declares a staleness bound.
         """
-        eligible = _eligible(self._specs, breaker, max_staleness_seconds)
+        eligible = _eligible(self._specs, breaker, max_staleness_seconds, self._has_bounded_specs)
         if not eligible:
             return []
+        if len(eligible) == 1:
+            return eligible
         with self._lock:
             winner = eligible[0]
             total = 0
@@ -216,7 +220,7 @@ class RoundRobinSelector:
 class RandomSelector:
     """Weighted random ordering without replacement."""
 
-    __slots__ = ("_lock", "_rng", "_specs", "_weights")
+    __slots__ = ("_has_bounded_specs", "_lock", "_rng", "_specs", "_weights")
 
     def __init__(self, specs: Sequence[ReplicaSpec], *, seed: int | None = None) -> None:
         """Configure replicas and an optional deterministic random seed."""
@@ -224,6 +228,7 @@ class RandomSelector:
             msg = "At least one replica is required"
             raise ImproperConfigurationError(msg)
         self._specs = tuple(specs)
+        self._has_bounded_specs = any(spec.max_staleness_seconds is not None for spec in self._specs)
         self._weights = [spec.weight for spec in specs]
         if seed is None:
             self._rng = _Random()
@@ -241,26 +246,22 @@ class RandomSelector:
         self, breaker: ReplicaHealthBreaker | None = None, max_staleness_seconds: float | None = None
     ) -> list[int]:
         """Order each healthy, staleness-eligible index exactly once."""
-        candidates = _eligible(self._specs, breaker, max_staleness_seconds)
-        if not candidates:
-            return []
-        candidate_weights = [self._weights[index] for index in candidates]
-        total_weight = sum(candidate_weights)
-        result: list[int] = []
+        candidates = _eligible(self._specs, breaker, max_staleness_seconds, self._has_bounded_specs)
+        count = len(candidates)
+        if count <= 1:
+            return candidates
+        weights = self._weights
+        if count == _PAIR_COUNT:
+            first, second = candidates[0], candidates[1]
+            first_weight = weights[first]
+            with self._lock:
+                pick_first = self._rng.random() * (first_weight + weights[second]) < first_weight
+            return [first, second] if pick_first else [second, first]
         with self._lock:
-            while len(candidates) > 1:
-                target = self._rng.random() * total_weight
-                cumulative = 0
-                chosen_pos = len(candidates) - 1
-                for pos, weight in enumerate(candidate_weights):
-                    cumulative += weight
-                    if target < cumulative:
-                        chosen_pos = pos
-                        break
-                result.append(candidates.pop(chosen_pos))
-                total_weight -= candidate_weights.pop(chosen_pos)
-            result.append(candidates[0])
-        return result
+            draws = [self._rng.random() for _ in range(count)]
+        keyed = [(-log(1.0 - draws[pos]) / weights[index], index) for pos, index in enumerate(candidates)]
+        keyed.sort()
+        return [index for _, index in keyed]
 
 
 def build_selector(strategy: SelectionStrategy | ReplicaSelector, specs: Sequence[ReplicaSpec]) -> ReplicaSelector:
@@ -279,14 +280,20 @@ def build_selector(strategy: SelectionStrategy | ReplicaSelector, specs: Sequenc
 
 
 def _eligible(
-    specs: tuple[ReplicaSpec, ...], breaker: ReplicaHealthBreaker | None, max_staleness_seconds: float | None
+    specs: tuple[ReplicaSpec, ...],
+    breaker: ReplicaHealthBreaker | None,
+    max_staleness_seconds: float | None,
+    has_bounded_specs: bool | None = None,
 ) -> list[int]:
     """Return healthy, staleness-eligible replica indices in original order."""
-    if max_staleness_seconds is None:
-        return [index for index in range(len(specs)) if breaker is None or breaker.is_available(index)]
-    has_bounded_specs = any(spec.max_staleness_seconds is not None for spec in specs)
-    if not has_bounded_specs:
-        return [index for index in range(len(specs)) if breaker is None or breaker.is_available(index)]
+    if max_staleness_seconds is None or not (
+        any(spec.max_staleness_seconds is not None for spec in specs)
+        if has_bounded_specs is None
+        else has_bounded_specs
+    ):
+        if breaker is None:
+            return list(range(len(specs)))
+        return [index for index in range(len(specs)) if breaker.is_available(index)]
     return [
         index
         for index, spec in enumerate(specs)

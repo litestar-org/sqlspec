@@ -37,11 +37,15 @@ def test_lease_state_snapshots_baseline_and_captures_payload() -> None:
 
 def test_lease_states_have_independent_defaults_and_assignable_attributes() -> None:
     payload = TenantContextPayload("tenant")
+    other_payload = TenantContextPayload("other")
+    assert payload.variables is other_payload.variables
     first, second = TenantLeaseState(payload), TenantLeaseState(payload)
     assert first is not second
     assert first.baseline == second.baseline == {}
-    assert first.baseline is not second.baseline
-    first.payload = TenantContextPayload("other")
+    assert first.baseline is second.baseline
+    with pytest.raises(TypeError):
+        cast("MutableMapping[str, str | None]", first.baseline)["app.tenant"] = "mutated"
+    first.payload = other_payload
     first.baseline = {"app.tenant": "restored"}
     assert first.payload.tenant_id == "other"
     assert first.baseline == {"app.tenant": "restored"}

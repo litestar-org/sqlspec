@@ -13,7 +13,7 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import has_tenant_strategy
+from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config
 from sqlspec.extensions.sanic._state import CommitMode, SanicConfigState
 from sqlspec.extensions.sanic._utils import (
     get_context_value,
@@ -75,6 +75,7 @@ class SQLSpecPlugin:
     __slots__ = (
         "_config_states",
         "_di_states",
+        "_di_states_reversed",
         "_extractor",
         "_lifecycle_listeners_added",
         "_request_middleware_added",
@@ -117,6 +118,7 @@ class SQLSpecPlugin:
         self._di_states: tuple[SanicConfigState, ...] = tuple(
             state for state in self._config_states if not state.disable_di
         )
+        self._di_states_reversed: tuple[SanicConfigState, ...] = self._di_states[::-1]
         self._tenant_configs: tuple[DatabaseConfigProtocol[Any, Any, Any], ...] = tuple(
             state.config for state in self._config_states if state.has_tenant_strategy
         )
@@ -189,45 +191,7 @@ class SQLSpecPlugin:
         name: "str | type[DatabaseConfigProtocol[Any, Any, Any]] | DatabaseConfigProtocol[Any, Any, Any] | None" = None,
     ) -> "DatabaseConfigProtocol[Any, Any, Any]":
         """Return a registered database configuration by identifier, or the sole configuration when omitted."""
-        if name is None:
-            if len(self._config_states) == 1:
-                return self._config_states[0].config
-            if not self._config_states:
-                msg = "No database configurations are registered on SQLSpecPlugin."
-                raise KeyError(msg)
-            msg = "Multiple database configurations are registered on SQLSpecPlugin; specify a key, type, or instance."
-            raise KeyError(msg)
-        if isinstance(name, str):
-            for state in self._config_states:
-                if getattr(state.config, "bind_key", None) == name:
-                    return state.config
-            for state in self._config_states:
-                if name in {
-                    state.session_key,
-                    state.connection_key,
-                    state.pool_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.routing_session_key,
-                }:
-                    return state.config
-            msg = f"No configuration found for key '{name}'."
-            raise KeyError(msg)
-        if isinstance(name, type):
-            matches = [state.config for state in self._config_states if type(state.config) is name]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                msg = f"Multiple configurations share type '{name.__name__}'; look up by session_key or bind_key."
-                raise KeyError(msg)
-            msg = f"No configuration found for type '{name.__name__}'."
-            raise KeyError(msg)
-        for state in self._config_states:
-            if state.config is name:
-                return state.config
-        msg = f"No configuration found for '{name!r}'."
-        raise KeyError(msg)
+        return cast("DatabaseConfigProtocol[Any, Any, Any]", resolve_plugin_config(self._config_states, name))
 
     @staticmethod
     def set_request_tenant(
@@ -762,17 +726,20 @@ class SQLSpecPlugin:
             return
 
         self._unbind_active_request(target_request)
-        has_residual = any(
-            has_context_value(target_request.ctx, state.connection_key)
-            or has_context_value(target_request.ctx, state.connection_manager_key)
-            for state in self._di_states
-        )
+        target_ctx = target_request.ctx
+        has_residual = False
+        for state in self._di_states:
+            if has_context_value(target_ctx, state.connection_key) or has_context_value(
+                target_ctx, state.connection_manager_key
+            ):
+                has_residual = True
+                break
         primary_exc: BaseException | None = None
         try:
             if has_residual:
-                if get_context_value(target_request.ctx, _REQUEST_EXCEPTION_KEY, None) is None:
-                    set_context_value(target_request.ctx, _REQUEST_EXCEPTION_KEY, asyncio.CancelledError())
-                for config_state in self._di_states[::-1]:
+                if get_context_value(target_ctx, _REQUEST_EXCEPTION_KEY, None) is None:
+                    set_context_value(target_ctx, _REQUEST_EXCEPTION_KEY, asyncio.CancelledError())
+                for config_state in self._di_states_reversed:
                     try:
                         exc_override: BaseException | None = None
                         try:
@@ -878,7 +845,7 @@ class SQLSpecPlugin:
         """Finalize and release all request-scoped database connections."""
         primary_exc: BaseException | None = None
         try:
-            for config_state in self._di_states[::-1]:
+            for config_state in self._di_states_reversed:
                 try:
                     await self._finalize_request_connection(request, response, config_state)
                 except BaseException as exc:
@@ -927,7 +894,7 @@ class SQLSpecPlugin:
         if self._extractor is None:
             return
 
-        correlation_id = self._extractor.extract(lambda header: request.headers.get(header))
+        correlation_id = self._extractor.extract(request.headers.get)
         set_context_value(request.ctx, "_sqlspec_previous_correlation_id", CorrelationContext.get())
         set_context_value(request.ctx, "_sqlspec_correlation_id", correlation_id)
         set_context_value(request.ctx, "correlation_id", correlation_id)

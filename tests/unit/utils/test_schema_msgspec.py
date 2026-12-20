@@ -909,7 +909,7 @@ def test_tuple_hydration_never_bypasses_annotated_meta_constraints(
     assert try_hydrate_tuple_row(bad_row, columns, schema_type) is _TUPLE_HYDRATE_FALLBACK
     assert try_hydrate_tuple_rows([bad_row], columns, schema_type) is None
 
-    if schema_type is not Annotated[_Arity2, msgspec.Meta(title="annotated_struct")]:
+    if schema_type != Annotated[_Arity2, msgspec.Meta(title="annotated_struct")]:
         result = SQLResult(
             statement=SQL("SELECT * FROM items"),
             data=[bad_row],

@@ -1,7 +1,7 @@
 """Configuration objects for the observability suite."""
 
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, Protocol, cast, final
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -23,6 +23,9 @@ __all__ = (
 )
 
 
+_EMPTY_ALLOW_SET: Final[frozenset[str]] = frozenset()
+
+
 class StatementObserver(Protocol):
     """Protocol for callbacks that receive SQL execution events."""
 
@@ -36,7 +39,13 @@ class StatementObserver(Protocol):
 class RedactionConfig:
     """Controls SQL and parameter redaction before observers run."""
 
-    __slots__ = ("mask_literals", "mask_parameters", "parameter_allow_list")
+    __slots__ = (
+        "_parameter_allow_set",
+        "_parameter_allow_set_source",
+        "mask_literals",
+        "mask_parameters",
+        "parameter_allow_list",
+    )
 
     def __init__(
         self,
@@ -47,7 +56,20 @@ class RedactionConfig:
     ) -> None:
         self.mask_parameters = mask_parameters
         self.mask_literals = mask_literals
-        self.parameter_allow_list = tuple(parameter_allow_list) if parameter_allow_list is not None else None
+        resolved_list = tuple(parameter_allow_list) if parameter_allow_list is not None else None
+        self.parameter_allow_list: tuple[str, ...] | None = resolved_list
+        self._parameter_allow_set_source: tuple[str, ...] | None = resolved_list
+        self._parameter_allow_set: frozenset[str] = frozenset(resolved_list) if resolved_list else _EMPTY_ALLOW_SET
+
+    def get_parameter_allow_set(self) -> frozenset[str]:
+        """Return a cached frozenset view of ``parameter_allow_list``."""
+        allow_list = self.parameter_allow_list
+        if allow_list is self._parameter_allow_set_source:
+            return self._parameter_allow_set
+        allow_set = frozenset(allow_list) if allow_list else _EMPTY_ALLOW_SET
+        self._parameter_allow_set_source = allow_list
+        self._parameter_allow_set = allow_set
+        return allow_set
 
     def __hash__(self) -> int:  # pragma: no cover
         msg = "RedactionConfig objects are mutable and unhashable"
@@ -318,7 +340,10 @@ def _merge_redaction(base: "RedactionConfig | None", override: "RedactionConfig 
     if override.mask_literals is not None:
         merged.mask_literals = override.mask_literals
     if override.parameter_allow_list is not None:
-        merged.parameter_allow_list = tuple(override.parameter_allow_list)
+        merged_allow_list = tuple(override.parameter_allow_list)
+        merged.parameter_allow_list = merged_allow_list
+        merged._parameter_allow_set_source = merged_allow_list
+        merged._parameter_allow_set = frozenset(merged_allow_list) if merged_allow_list else _EMPTY_ALLOW_SET
     return merged
 
 

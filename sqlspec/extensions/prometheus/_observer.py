@@ -134,7 +134,6 @@ class PrometheusStatementObserver:
                 db_system = resolve_db_system(event.adapter)
             return (db_system, event.operation or "EXECUTE")
         values: list[str] = []
-        payload: dict[str, Any] | None = None
         for name in label_names:
             match name:
                 case "db_system":
@@ -150,10 +149,22 @@ class PrometheusStatementObserver:
                     values.append(event.adapter)
                 case "bind_key":
                     values.append(event.bind_key or "default")
+                case "execution_mode":
+                    values.append("" if event.execution_mode is None else event.execution_mode)
+                case "is_many":
+                    values.append("True" if event.is_many else "False")
+                case "is_script":
+                    values.append("True" if event.is_script else "False")
+                case "prepared_statement":
+                    values.append(
+                        "" if event.prepared_statement is None else ("True" if event.prepared_statement else "False")
+                    )
+                case "storage_backend":
+                    values.append("" if event.storage_backend is None else event.storage_backend)
+                case "transaction_state":
+                    values.append("" if event.transaction_state is None else event.transaction_state)
                 case _:
-                    if payload is None:
-                        payload = event.as_dict()
-                    value = payload.get(name)
+                    value = getattr(event, name, None)
                     values.append("" if value is None else str(value))
         return tuple(values)
 

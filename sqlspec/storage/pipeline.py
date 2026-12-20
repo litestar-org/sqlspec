@@ -24,7 +24,12 @@ from sqlspec.storage._arrow_stream import iter_streamed_arrow_batches
 from sqlspec.storage._paths import FILE_PROTOCOL, FILE_SCHEME_PREFIX, parse_file_uri_path
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator
 from sqlspec.storage.errors import raise_storage_error
-from sqlspec.storage.registry import _CLOUD_OBJECT_STORE_SCHEMES, StorageRegistry, storage_registry
+from sqlspec.storage.registry import (
+    _CLOUD_OBJECT_STORE_SCHEMES,
+    StorageRegistry,
+    _is_absolute_local_path,
+    storage_registry,
+)
 from sqlspec.utils.serializers._json import to_json, to_jsonl
 from sqlspec.utils.serializers._schema import get_serializer_metrics, serialize_collection
 from sqlspec.utils.sync_tools import async_, exit_async_context
@@ -152,27 +157,80 @@ def aggregate_storage_telemetry(telemetries: "Sequence[StorageTelemetry]") -> "S
     """Aggregate a sequence of StorageTelemetry payloads into a unified summary."""
     if not telemetries:
         return {}
+    rows_processed = 0
+    bytes_processed = 0
+    partitions_created = 0
+    shards_processed = 0
+    shards_skipped = 0
+    duration_s = 0.0
+    has_duration = False
+    read_duration_s = 0.0
+    has_read_duration = False
+    encode_duration_s = 0.0
+    has_encode_duration = False
+    write_duration_s = 0.0
+    has_write_duration = False
+    commit_duration_s = 0.0
+    has_commit_duration = False
+    first_dest: str | None = None
+    has_dest = False
+    first_fmt: str | None = None
+    has_fmt = False
+    first_backend: str | None = None
+    has_backend = False
+
+    for entry in telemetries:
+        rows_processed += entry.get("rows_processed", 0)
+        bytes_processed += entry.get("bytes_processed", 0)
+        partitions_created += entry.get("partitions_created", 0)
+        shards_processed += entry.get("shards_processed", 0)
+        shards_skipped += entry.get("shards_skipped", 0)
+        if "duration_s" in entry:
+            duration_s += entry["duration_s"]
+            has_duration = True
+        if "read_duration_s" in entry:
+            read_duration_s += entry["read_duration_s"]
+            has_read_duration = True
+        if "encode_duration_s" in entry:
+            encode_duration_s += entry["encode_duration_s"]
+            has_encode_duration = True
+        if "write_duration_s" in entry:
+            write_duration_s += entry["write_duration_s"]
+            has_write_duration = True
+        if "commit_duration_s" in entry:
+            commit_duration_s += entry["commit_duration_s"]
+            has_commit_duration = True
+        if not has_dest and "destination" in entry:
+            first_dest = entry["destination"]
+            has_dest = True
+        if not has_fmt and "format" in entry:
+            first_fmt = entry["format"]
+            has_fmt = True
+        if not has_backend and "backend" in entry:
+            first_backend = entry["backend"]
+            has_backend = True
+
     summary: StorageTelemetry = {
-        "rows_processed": sum(t.get("rows_processed", 0) for t in telemetries),
-        "bytes_processed": sum(t.get("bytes_processed", 0) for t in telemetries),
-        "partitions_created": sum(t.get("partitions_created", 0) for t in telemetries),
-        "shards_processed": sum(t.get("shards_processed", 0) for t in telemetries),
-        "shards_skipped": sum(t.get("shards_skipped", 0) for t in telemetries),
+        "rows_processed": rows_processed,
+        "bytes_processed": bytes_processed,
+        "partitions_created": partitions_created,
+        "shards_processed": shards_processed,
+        "shards_skipped": shards_skipped,
     }
-    durations = [t["duration_s"] for t in telemetries if "duration_s" in t]
-    if durations:
-        summary["duration_s"] = sum(durations)
-    for dur_key in ("read_duration_s", "encode_duration_s", "write_duration_s", "commit_duration_s"):
-        vals = [t[dur_key] for t in telemetries if dur_key in t]
-        if vals:
-            summary[dur_key] = sum(vals)
-    first_dest = next((t["destination"] for t in telemetries if "destination" in t), None)
+    if has_duration:
+        summary["duration_s"] = duration_s
+    if has_read_duration:
+        summary["read_duration_s"] = read_duration_s
+    if has_encode_duration:
+        summary["encode_duration_s"] = encode_duration_s
+    if has_write_duration:
+        summary["write_duration_s"] = write_duration_s
+    if has_commit_duration:
+        summary["commit_duration_s"] = commit_duration_s
     if first_dest is not None:
         summary["destination"] = first_dest
-    first_fmt = next((t["format"] for t in telemetries if "format" in t), None)
     if first_fmt is not None:
         summary["format"] = first_fmt
-    first_backend = next((t["backend"] for t in telemetries if "backend" in t), None)
     if first_backend is not None:
         summary["backend"] = first_backend
     return summary
@@ -691,7 +749,12 @@ class _StoragePipelineBase:
     def _backend_cache_key(destination: StorageDestination, backend_options: "dict[str, Any] | None") -> "str | None":
         if backend_options:
             return None
-        return destination.as_posix() if isinstance(destination, Path) else str(destination)
+        dest_str = destination.as_posix() if isinstance(destination, Path) else str(destination)
+        if "://" in dest_str:
+            if dest_str.startswith(FILE_SCHEME_PREFIX):
+                return dest_str if _is_absolute_local_path(parse_file_uri_path(dest_str)) else None
+            return dest_str
+        return dest_str if _is_absolute_local_path(dest_str) else None
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

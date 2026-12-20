@@ -1836,3 +1836,100 @@ def test_statement_event_and_runtime_support_profile_and_script_ordinals(caplog:
     assert getattr(record, "db.statement.profile") == profile_payload
     assert getattr(record, "sqlspec.script.ordinal") == 0
     assert getattr(record, "sqlspec.script.statement_count") == 3
+
+
+def test_runtime_redacts_and_hashes_sql_once_when_spans_and_observers_are_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Query span start and statement event emission share a single literal redaction and SQL hash pass."""
+    from sqlspec.observability import _runtime as runtime_mod
+
+    redact_calls = 0
+    hash_calls = 0
+    real_redact = runtime_mod.redact_sql_literals
+    real_hash = runtime_mod.compute_sql_hash
+
+    def _counting_redact(sql: str, *, dialect: str | None = None) -> str:
+        nonlocal redact_calls
+        redact_calls += 1
+        return real_redact(sql, dialect=dialect)
+
+    def _counting_hash(sql: str) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(sql)
+
+    monkeypatch.setattr(runtime_mod, "redact_sql_literals", _counting_redact)
+    monkeypatch.setattr(runtime_mod, "compute_sql_hash", _counting_hash)
+
+    observed: list[StatementEvent] = []
+    runtime = ObservabilityRuntime(
+        ObservabilityConfig(
+            print_sql=True, redaction=RedactionConfig(mask_literals=True), statement_observers=(observed.append,)
+        ),
+        config_name="SqliteConfig",
+    )
+    fake_span_manager = _FakeSpanManager()
+    runtime.span_manager = fake_span_manager
+
+    raw_sql = "SELECT * FROM users WHERE email = 'alice@example.com' AND age > 42"
+    span = runtime.start_query_span(raw_sql, "SELECT", "SqliteDriver")
+    assert span is not None
+    runtime.emit_statement_event(
+        sql=raw_sql,
+        parameters=(),
+        driver="SqliteDriver",
+        operation="SELECT",
+        execution_mode="sync",
+        is_many=False,
+        is_script=False,
+        rows_affected=1,
+        duration_s=0.01,
+        storage_backend=None,
+    )
+    runtime.end_span(span)
+
+    assert redact_calls == 1
+    assert hash_calls == 1
+    assert len(observed) == 1
+    expected_sql = real_redact(raw_sql, dialect="sqlite")
+    assert observed[0].sql == expected_sql
+    assert observed[0].sql_hash == real_hash(expected_sql)
+
+
+def test_redaction_config_caches_parameter_allow_set_and_refreshes_on_mutation() -> None:
+    """RedactionConfig caches parameter_allow_list as a frozenset and invalidates on attribute replacement."""
+    cfg = RedactionConfig(mask_parameters=True, parameter_allow_list=("tenant_id", "region"))
+    first = cfg.get_parameter_allow_set()
+    second = cfg.get_parameter_allow_set()
+    assert first is second
+    assert first == frozenset({"tenant_id", "region"})
+
+    cfg.parameter_allow_list = ("org_id",)
+    refreshed = cfg.get_parameter_allow_set()
+    assert refreshed is not first
+    assert refreshed == frozenset({"org_id"})
+
+
+def test_runtime_skips_end_span_when_span_is_none() -> None:
+    """Lifecycle helpers and end_span do not invoke span_manager.end_span when span is None."""
+    end_calls = 0
+
+    class _TrackingSpanManager(_FakeSpanManager):
+        def end_span(self, span: _FakeSpan | None, error: Exception | None = None) -> None:
+            nonlocal end_calls
+            end_calls += 1
+            super().end_span(span, error=error)
+
+    runtime = ObservabilityRuntime(ObservabilityConfig())
+    tracking_span_manager = _TrackingSpanManager()
+    tracking_span_manager.is_enabled = False
+    runtime.span_manager = tracking_span_manager
+
+    runtime.emit_pool_create_sync(object())
+    runtime.emit_connection_create_sync(object())
+    runtime.emit_session_start_sync(object())
+    runtime.emit_session_end_sync(object())
+    runtime.end_span(None)
+
+    assert end_calls == 0

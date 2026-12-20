@@ -10,6 +10,7 @@ from starlette.middleware import Middleware
 from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.core._cursor import resolve_plugin_cursor_settings
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions._web_common import resolve_plugin_config
 from sqlspec.extensions.starlette._state import CommitMode, SQLSpecConfigState
 from sqlspec.extensions.starlette._utils import (
     get_or_create_db_session,
@@ -289,45 +290,7 @@ class SQLSpecPlugin:
         Raises:
             KeyError: No matching configuration exists, or ``name`` is ambiguous.
         """
-        if name is None:
-            if len(self._config_states) == 1:
-                return self._config_states[0].config
-            if not self._config_states:
-                msg = "No database configurations are registered on SQLSpecPlugin."
-                raise KeyError(msg)
-            msg = "Multiple database configurations are registered on SQLSpecPlugin; specify a key, type, or instance."
-            raise KeyError(msg)
-        if isinstance(name, str):
-            for state in self._config_states:
-                if getattr(state.config, "bind_key", None) == name:
-                    return state.config
-            for state in self._config_states:
-                if name in {
-                    state.session_key,
-                    state.connection_key,
-                    state.pool_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.routing_session_key,
-                }:
-                    return state.config
-            msg = f"No configuration found for key '{name}'."
-            raise KeyError(msg)
-        if isinstance(name, type):
-            matches = [state.config for state in self._config_states if type(state.config) is name]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                msg = f"Multiple configurations share type '{name.__name__}'; look up by session_key or bind_key."
-                raise KeyError(msg)
-            msg = f"No configuration found for type '{name.__name__}'."
-            raise KeyError(msg)
-        for state in self._config_states:
-            if state.config is name:
-                return state.config
-        msg = f"No configuration found for '{name!r}'."
-        raise KeyError(msg)
+        return cast("DatabaseConfigProtocol[Any, Any, Any]", resolve_plugin_config(self._config_states, name))
 
     def get_session(self, request: "Request", key: Any = None) -> Any:
         """Get or create database session for request.
@@ -462,6 +425,13 @@ class SQLSpecPlugin:
             Dictionary of Starlette-specific settings.
         """
         framework_config = config.extension_config.get("starlette", {})
+        return self._build_extension_settings(config, framework_config, default_sqlcommenter_framework="starlette")
+
+    @staticmethod
+    def _build_extension_settings(
+        config: Any, framework_config: "dict[str, Any]", *, default_sqlcommenter_framework: str
+    ) -> "dict[str, Any]":
+        """Build normalized Starlette/FastAPI settings from a framework config mapping."""
         pool_key = framework_config.get("pool_key", DEFAULT_POOL_KEY)
         if not config.supports_connection_pooling and pool_key == DEFAULT_POOL_KEY:
             pool_key = f"_{DEFAULT_POOL_KEY}_{id(config)}"
@@ -499,7 +469,7 @@ class SQLSpecPlugin:
             "auto_trace_headers": framework_config.get("auto_trace_headers", True),
             "enable_sqlcommenter_middleware": framework_config.get("enable_sqlcommenter_middleware", True),
             "tenant_extractor": framework_config.get("tenant_extractor"),
-            "sqlcommenter_framework": framework_config.get("sqlcommenter_framework", "starlette"),
+            "sqlcommenter_framework": framework_config.get("sqlcommenter_framework", default_sqlcommenter_framework),
             "pagination_cursor_secret": framework_config.get("pagination_cursor_secret"),
             "pagination_cursor_ttl": framework_config.get("pagination_cursor_ttl"),
             "pagination_cursor_encrypted": framework_config.get("pagination_cursor_encrypted"),

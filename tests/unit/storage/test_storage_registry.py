@@ -1411,3 +1411,41 @@ def test_backend_type_is_class_constant(backend_cls: BackendClass, backend_type:
     assert backend_cls.backend_type == backend_type
     assert get_type_hints(backend_cls)["backend_type"] == expected_hint
     assert "backend_type" not in _slot_names(backend_cls)
+
+
+@pytest.mark.parametrize("relative_target", ["./data/file.parquet", "data/file.parquet"])
+def test_relative_path_resolution_updates_across_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_target: str
+) -> None:
+    """Relative local paths must never be cached across os.chdir(), while absolute paths and URIs are cached."""
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    (dir_a / "data").mkdir(parents=True)
+    (dir_b / "data").mkdir(parents=True)
+
+    registry = StorageRegistry()
+    pipeline = SyncStoragePipeline(registry=registry)
+
+    monkeypatch.chdir(dir_a)
+    store_a = registry.get(relative_target)
+    resolved_a = pipeline.resolve_destination(relative_target)
+    assert isinstance(store_a, LocalStore)
+    assert store_a.base_path == (dir_a / "data").resolve()
+    assert resolved_a.uri == str((dir_a / "data" / "file.parquet").resolve())
+    assert relative_target not in registry._resolved_uri_cache
+
+    monkeypatch.chdir(dir_b)
+    store_b = registry.get(relative_target)
+    resolved_b = pipeline.resolve_destination(relative_target)
+    assert isinstance(store_b, LocalStore)
+    assert store_b.base_path == (dir_b / "data").resolve()
+    assert store_b is not store_a
+    assert resolved_b.uri == str((dir_b / "data" / "file.parquet").resolve())
+    assert relative_target not in registry._resolved_uri_cache
+
+    abs_target = str((dir_a / "data" / "file.parquet").resolve())
+    _ = registry.get(abs_target)
+    assert abs_target in registry._resolved_uri_cache
+    file_uri = f"file://{abs_target}"
+    _ = registry.get(file_uri)
+    assert file_uri in registry._resolved_uri_cache

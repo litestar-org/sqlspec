@@ -284,3 +284,18 @@ def test_routing_pure_python_fallback_without_librt() -> None:
         "assert [sel_a.select_order() for _ in range(20)] == [sel_b.select_order() for _ in range(20)]"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_multi_replica_random_selector_weights_and_single_eligible_short_circuit() -> None:
+    """RandomSelector respects weights across 3+ replicas and RoundRobinSelector short-circuits 1 eligible replica."""
+    specs = [ReplicaSpec("a", weight=6), ReplicaSpec("b", weight=3), ReplicaSpec("c", weight=1)]
+    selector = RandomSelector(specs, seed=77)
+    orders = [selector.select_order() for _ in range(1000)]
+    assert all(sorted(order) == [0, 1, 2] for order in orders)
+    first_counts = Counter(order[0] for order in orders)
+    assert first_counts[0] > first_counts[1] > first_counts[2]
+    assert 520 <= first_counts[0] <= 680
+
+    rr = RoundRobinSelector([ReplicaSpec("only", weight=5)])
+    assert rr.select_order() == [0]
+    assert rr._current_weights == [0]  # pyright: ignore[reportPrivateUsage]

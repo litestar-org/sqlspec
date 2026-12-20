@@ -245,3 +245,37 @@ def test_correlation_middleware_equality_repr() -> None:
     middleware = CorrelationMiddleware(mock_app, primary_header="x-test")
     repr_str = repr(middleware)
     assert "CorrelationMiddleware" in repr_str
+
+
+def test_correlation_middleware_replaces_existing_response_header_and_handles_mixed_case_asgi_headers() -> None:
+    """Raw ASGI header handling overwrites duplicate correlation headers and matches mixed-case request headers."""
+    import asyncio
+
+    sent_messages: list[MutableMapping[str, Any]] = []
+
+    async def inner_app(scope: Any, _receive: Any, send: Any) -> None:
+        assert scope["state"]["correlation_id"] == "mixed-case-42"
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"text/plain"),
+                (b"X-Correlation-ID", b"stale-1"),
+                (b"x-correlation-id", b"stale-2"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    middleware = CorrelationMiddleware(inner_app)
+    scope: dict[str, Any] = {"type": "http", "headers": [(b"X-Request-ID", b"mixed-case-42")]}
+
+    async def mock_receive() -> MutableMapping[str, Any]:
+        return {"type": "http.request"}
+
+    async def mock_send(message: MutableMapping[str, Any]) -> None:
+        sent_messages.append(message)
+
+    asyncio.run(middleware(scope, mock_receive, mock_send))
+    assert "correlation_id" not in scope["state"]
+    start_headers = sent_messages[0]["headers"]
+    assert start_headers == [(b"content-type", b"text/plain"), (b"x-correlation-id", b"mixed-case-42")]

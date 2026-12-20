@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, fina
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
+from sqlspec.exceptions import ImproperConfigurationError, with_cause
 
 if TYPE_CHECKING:
     from sqlspec.utils.tenant._context import TenantContextPayload
@@ -25,6 +25,7 @@ __all__ = (
 )
 
 _SESSION_SETTING_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+_EMPTY_BASELINE: Final[Mapping[str, str | None]] = MappingProxyType({})
 
 
 @final
@@ -36,7 +37,7 @@ class TenantLeaseState:
 
     def __init__(self, payload: "TenantContextPayload", baseline: Mapping[str, str | None] | None = None) -> None:
         self.payload: TenantContextPayload = payload
-        self.baseline: Mapping[str, str | None] = MappingProxyType(dict(baseline or {}))
+        self.baseline: Mapping[str, str | None] = MappingProxyType(dict(baseline)) if baseline else _EMPTY_BASELINE
 
 
 class SyncTenantStrategy(Protocol):
@@ -121,17 +122,3 @@ def require_session_pooler(pooler_mode: object, adapter: str) -> str:
         return "session"
     msg = f"{adapter} tenant strategies require pooler_mode='session'"
     raise ImproperConfigurationError(msg)
-
-
-def with_cause(error: SQLSpecError, cause: BaseException) -> SQLSpecError:
-    """Attach an explicit cause that survives compiled raise sites.
-
-    Args:
-        error: The tenant error reported to the caller.
-        cause: The underlying failure.
-
-    Returns:
-        The same error with its cause recorded.
-    """
-    error.__cause__ = cause
-    return error

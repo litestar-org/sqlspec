@@ -45,21 +45,21 @@ class MssqlTenantSettings:
         Raises:
             TenantContextError: The payload carries a variable without a session-key mapping.
         """
-        if payload.variables.keys() - self._variable_keys.keys():
+        variables = payload.variables
+        if not variables:
+            sql, columns = _build_checkout_sql(1, placeholder)
+            return sql, (self._tenant_key, self._tenant_key, payload.tenant_id, self._tenant_key), columns
+        if variables.keys() - self._variable_keys.keys():
             msg = "Tenant variables require an explicit session-key mapping"
             raise TenantContextError(msg)
         pairs = [(self._tenant_key, payload.tenant_id)] + [
-            (self._variable_keys[key], payload.variables[key])
-            for key in self._sorted_variable_keys
-            if key in payload.variables
+            (self._variable_keys[key], variables[key]) for key in self._sorted_variable_keys if key in variables
         ]
         keys = tuple(key for key, _ in pairs)
         count = len(keys)
         params = keys + tuple(value for pair in pairs for value in pair) + keys
-        columns = tuple(f"sqlspec_prior_{i}" for i in range(count)) + tuple(
-            f"sqlspec_current_{i}" for i in range(count)
-        )
-        return _build_checkout_sql(count, placeholder), params, columns
+        sql, columns = _build_checkout_sql(count, placeholder)
+        return sql, params, columns
 
     def capture(
         self, payload: TenantContextPayload, params: tuple[str, ...], row: tuple[str | None, ...]
@@ -83,8 +83,8 @@ class MssqlTenantSettings:
         pairs = tuple(state.baseline.items())
         keys = tuple(key for key, _ in pairs)
         params = tuple(value for pair in pairs for value in pair) + keys
-        columns = tuple(f"sqlspec_current_{i}" for i in range(len(keys)))
-        return _build_checkin_sql(len(keys), placeholder), params, columns
+        sql, columns = _build_checkin_sql(len(keys), placeholder)
+        return sql, params, columns
 
     def verify_checkin(self, state: TenantLeaseState, restored: tuple[str | None, ...]) -> None:
         """Require the server to report every captured value after restoration.
@@ -121,7 +121,7 @@ def read_batch_result(cursor: Any, columns: tuple[str, ...]) -> tuple[str | None
 
 
 @lru_cache(maxsize=64)
-def _build_checkout_sql(count: int, placeholder: str) -> str:
+def _build_checkout_sql(count: int, placeholder: str) -> tuple[str, tuple[str, ...]]:
     prior = [
         f"DECLARE @sqlspec_prior_raw_{i} SQL_VARIANT = SESSION_CONTEXT(CAST({placeholder} AS NVARCHAR(128))); "
         f"DECLARE @sqlspec_prior_{i} NVARCHAR(MAX) = " + _session_text(f"@sqlspec_prior_raw_{i}") + ";"
@@ -130,22 +130,28 @@ def _build_checkout_sql(count: int, placeholder: str) -> str:
     columns = [f"@sqlspec_prior_{i} AS sqlspec_prior_{i}" for i in range(count)] + [
         _session_text(f"@sqlspec_current_raw_{i}") + f" AS sqlspec_current_{i}" for i in range(count)
     ]
-    return "\n".join([
+    sql = "\n".join([
         *prior,
         *_assignments(count, placeholder),
         *_current_values(count, placeholder),
         "SELECT " + ", ".join(columns) + ";",
     ])
+    expected_columns = tuple(f"sqlspec_prior_{i}" for i in range(count)) + tuple(
+        f"sqlspec_current_{i}" for i in range(count)
+    )
+    return sql, expected_columns
 
 
 @lru_cache(maxsize=64)
-def _build_checkin_sql(count: int, placeholder: str) -> str:
+def _build_checkin_sql(count: int, placeholder: str) -> tuple[str, tuple[str, ...]]:
     columns = [_session_text(f"@sqlspec_current_raw_{i}") + f" AS sqlspec_current_{i}" for i in range(count)]
-    return "\n".join([
+    sql = "\n".join([
         *_assignments(count, placeholder),
         *_current_values(count, placeholder),
         "SELECT " + ", ".join(columns) + ";",
     ])
+    expected_columns = tuple(f"sqlspec_current_{i}" for i in range(count))
+    return sql, expected_columns
 
 
 def _validate_session_key(value: object) -> str:

@@ -6,10 +6,12 @@ import inspect
 import logging
 import threading
 from collections.abc import AsyncIterator, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import EventChannelError, ImproperConfigurationError, MissingDependencyError
 from sqlspec.extensions.events._buffer import validate_queue_capacity
@@ -24,8 +26,6 @@ from sqlspec.utils.type_guards import has_span_attribute
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
     from sqlspec.extensions.events._hints import EventRuntimeHints
     from sqlspec.extensions.events._protocols import AsyncEventHandler, SyncEventHandler
@@ -997,7 +997,52 @@ def _end_event_span(
     runtime.end_span(span, error=error)
 
 
-@contextmanager
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _EventSpanScope:
+    """Slotted context manager managing an observability span around one event operation."""
+
+    __slots__ = ("_adapter_name", "_backend_name", "_channel", "_mode", "_operation", "_result", "_runtime", "_span")
+
+    def __init__(
+        self,
+        runtime: "ObservabilityRuntime",
+        operation: str,
+        backend_name: str,
+        adapter_name: "str | None",
+        channel: "str | None" = None,
+        *,
+        mode: str = "sync",
+        result: str,
+    ) -> None:
+        self._runtime = runtime
+        self._operation = operation
+        self._backend_name = backend_name
+        self._adapter_name = adapter_name
+        self._channel = channel
+        self._mode = mode
+        self._result = result
+        self._span: Any = None
+
+    def __enter__(self) -> Any:
+        span = _start_event_span(
+            self._runtime, self._operation, self._backend_name, self._adapter_name, self._channel, mode=self._mode
+        )
+        self._span = span
+        return span
+
+    def __exit__(self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: Any) -> None:
+        span = self._span
+        if span is None:
+            return
+        if isinstance(exc_val, Exception):
+            _end_event_span(self._runtime, span, error=exc_val)
+        elif exc_val is None:
+            _end_event_span(self._runtime, span, result=self._result)
+        else:
+            _end_event_span(self._runtime, span)
+
+
 def _event_span(
     runtime: "ObservabilityRuntime",
     operation: str,
@@ -1007,22 +1052,9 @@ def _event_span(
     *,
     mode: str = "sync",
     result: str,
-) -> "Generator[Any, None, None]":
-    """Manage an observability span around one event operation.
-
-    Starts a span, ends it with ``error`` when the wrapped operation raises,
-    and ends it with ``result`` when the operation completes.
-
-    Yields:
-        The active event span.
-    """
-    span = _start_event_span(runtime, operation, backend_name, adapter_name, channel, mode=mode)
-    try:
-        yield span
-    except Exception as error:
-        _end_event_span(runtime, span, error=error)
-        raise
-    _end_event_span(runtime, span, result=result)
+) -> _EventSpanScope:
+    """Manage an observability span around one event operation."""
+    return _EventSpanScope(runtime, operation, backend_name, adapter_name, channel, mode=mode, result=result)
 
 
 def _record_event_delivery(

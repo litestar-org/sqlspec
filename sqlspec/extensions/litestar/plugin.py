@@ -6,7 +6,7 @@ import logging
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias, cast, overload
 
 from litestar.constants import HTTP_RESPONSE_START
 from litestar.di import Provide
@@ -43,10 +43,13 @@ from sqlspec.extensions._web_common import (
     uses_request_routing,
 )
 from sqlspec.extensions.litestar._utils import (
+    _REQUEST_HOLDER,
+    _SCOPE_NAMESPACE,
+    _current_task,
+    _RequestSessionHolder,
     delete_sqlspec_scope_state,
     get_sqlspec_scope_state,
     publish_request_session,
-    request_session_scope,
     set_sqlspec_scope_state,
 )
 from sqlspec.extensions.litestar.cli import database_group
@@ -163,7 +166,31 @@ TRACE_CONTEXT_FALLBACK_HEADERS: tuple[str, ...] = (
     "x-client-trace-id",
 )
 CORRELATION_STATE_KEY = "sqlspec_correlation_id"
+_ASGI_SCOPE_TYPES: Final[frozenset[Any]] = frozenset({ScopeType.HTTP, ScopeType.WEBSOCKET})
 _LITESTAR_NUMPY_ARRAY_TYPE: type[Any] | None = None
+
+
+class _RequestSessionScope:
+    """Slotted context manager installing a task-owned request session holder."""
+
+    __slots__ = ("_holder", "_token")
+
+    def __init__(self) -> None:
+        self._holder: Any = None
+        self._token: Any = None
+
+    def __enter__(self) -> Any:
+        holder = _RequestSessionHolder(_current_task())
+        self._holder = holder
+        self._token = _REQUEST_HOLDER.set(holder)
+        return holder
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        token = self._token
+        self._token = None
+        self._holder = None
+        if token is not None:
+            _REQUEST_HOLDER.reset(token)
 
 
 def not_found_error_handler(request: "Request[Any, Any, Any]", exc: NotFoundError) -> "Response[Any]":
@@ -215,7 +242,7 @@ class CorrelationMiddleware:
         headers: Request header names to check, in priority order.
     """
 
-    __slots__ = ("_app", "_extractor", "_header_bytes", "_headers")
+    __slots__ = ("_app", "_extractor", "_header_bytes", "_header_lengths", "_headers")
 
     def __init__(self, app: "ASGIApp", *, headers: tuple[str, ...]) -> None:
         self._app = app
@@ -229,25 +256,34 @@ class CorrelationMiddleware:
             if headers
             else None
         )
-        self._header_bytes: frozenset[bytes] = (
-            frozenset(header.lower().encode("latin-1") for header in self._extractor.headers)
+        self._header_bytes: dict[bytes, str] = (
+            {header.lower().encode("latin-1"): header.lower() for header in self._extractor.headers}
             if self._extractor is not None
-            else frozenset()
+            else {}
         )
+        self._header_lengths: frozenset[int] = frozenset(len(raw_header) for raw_header in self._header_bytes)
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        scope_type = scope.get("type")
-        if str(scope_type) != "http" or self._extractor is None:
+        if scope.get("type") != ScopeType.HTTP or self._extractor is None:
             await self._app(scope, receive, send)
             return
 
-        raw_headers = scope.get("headers") or []
+        raw_headers = scope.get("headers")
         matched_headers: dict[str, str] = {}
-        for raw_name, raw_value in raw_headers:
-            lowered = raw_name.lower()
-            if lowered in self._header_bytes:
-                matched_headers.setdefault(lowered.decode("latin-1"), raw_value.decode("latin-1"))
-        header_value = self._extractor.extract(matched_headers.get)
+        if raw_headers:
+            header_bytes = self._header_bytes
+            header_lengths = self._header_lengths
+            for raw_name, raw_value in raw_headers:
+                if len(raw_name) not in header_lengths:
+                    continue
+                header_name = header_bytes.get(raw_name)
+                if header_name is None:
+                    header_name = header_bytes.get(raw_name.lower())
+                if header_name is not None and header_name not in matched_headers:
+                    matched_headers[header_name] = raw_value.decode("latin-1")
+        header_value = (
+            self._extractor.extract(matched_headers.get) if matched_headers else CorrelationContext.generate()
+        )
 
         previous_correlation_id = CorrelationContext.get()
         CorrelationContext.set(header_value)
@@ -278,7 +314,8 @@ class SQLSpecTenantRequestMiddleware:
         self._default = targets[0] if targets else None
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        if scope.get("type") not in {ScopeType.HTTP, ScopeType.WEBSOCKET} or self._default is None:
+        """Bind the lazy resolver for the downstream call and restore the caller afterwards."""
+        if scope.get("type") not in _ASGI_SCOPE_TYPES or self._default is None:
             await self._app(scope, receive, send)
             return
         binding = TenantRequestBinding(
@@ -321,18 +358,27 @@ class ConnectionCleanupMiddleware:
     ``http.response.start`` during streaming responses or ``after_response`` hooks.
     """
 
-    __slots__ = ("_app", "_routing_targets", "_targets")
+    __slots__ = ("_all_target_keys", "_app", "_routing_targets", "_targets")
 
     def __init__(self, app: "ASGIApp", *, targets: "tuple[_ConnectionCleanupTarget, ...]") -> None:
         self._app = app
         self._targets = targets
         self._routing_targets = tuple(target for target in targets if target.enable_routing_middleware)
+        target_keys: set[str] = set()
+        for target in targets:
+            target_keys.add(target.connection_key)
+            target_keys.add(target.ctx_scope_key)
+            target_keys.add(target.session_scope_key)
+            target_keys.add(target.deferred_scope_key)
+            target_keys.add(target.lock_scope_key)
+            target_keys.add(target.stream_deferred_scope_key)
+        self._all_target_keys: frozenset[str] = frozenset(target_keys)
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        if scope.get("type") not in {ScopeType.HTTP, ScopeType.WEBSOCKET} or not self._targets:
+        if scope.get("type") not in _ASGI_SCOPE_TYPES or not self._targets:
             await self._app(scope, receive, send)
             return
-        with request_session_scope():
+        with _RequestSessionScope():
             await self._route_request(scope, receive, send)
 
     async def _route_request(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
@@ -371,9 +417,10 @@ class ConnectionCleanupMiddleware:
             if message["type"] == HTTP_RESPONSE_START:
                 response_started = True
                 response_status = message["status"]
-            elif str(message["type"]) == "http.response.pathsend" or (
-                message["type"] == "http.response.body" and not message.get("more_body", False)
-            ):
+            elif message["type"] == "http.response.body":
+                if not message.get("more_body", False):
+                    response_complete = True
+            elif cast("str", message["type"]) == "http.response.pathsend":
                 response_complete = True
             await send(message)
 
@@ -384,18 +431,20 @@ class ConnectionCleanupMiddleware:
             caught_exc = exc
             raise
         finally:
-            started = response_started or bool(ScopeState.from_scope(scope).response_started)
-            try:
-                await self._cleanup_scope(
-                    scope,
-                    caught_exc=caught_exc,
-                    response_started=started,
-                    response_complete=response_complete,
-                    response_status=response_status,
-                )
-            except Exception:
-                if caught_exc is None or isinstance(caught_exc, Exception):
-                    raise
+            namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+            if namespace and not self._all_target_keys.isdisjoint(namespace):
+                started = response_started or bool(ScopeState.from_scope(scope).response_started)
+                try:
+                    await self._cleanup_scope(
+                        scope,
+                        caught_exc=caught_exc,
+                        response_started=started,
+                        response_complete=response_complete,
+                        response_status=response_status,
+                    )
+                except Exception:
+                    if caught_exc is None or isinstance(caught_exc, Exception):
+                        raise
 
     async def _cleanup_scope(
         self,
@@ -406,7 +455,10 @@ class ConnectionCleanupMiddleware:
         response_complete: bool,
         response_status: int | None,
     ) -> None:
-        recorded_exc = get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY)
+        namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+        if not namespace or self._all_target_keys.isdisjoint(namespace):
+            return
+        recorded_exc = namespace.get(_REQUEST_EXCEPTION_KEY)
         if caught_exc is not None:
             effective_exc: BaseException | None = caught_exc
         elif recorded_exc is not None:
@@ -419,23 +471,23 @@ class ConnectionCleanupMiddleware:
         primary_exc: BaseException | None = None
         for target in self._targets:
             try:
-                connection = get_sqlspec_scope_state(scope, target.connection_key)
-                connection_cm = get_sqlspec_scope_state(scope, target.ctx_scope_key)
+                connection = namespace.get(target.connection_key)
+                connection_cm = namespace.get(target.ctx_scope_key)
 
                 if connection is None and connection_cm is None:
-                    delete_sqlspec_scope_state(scope, target.session_scope_key)
-                    self._pop_and_close_session(scope, target.deferred_scope_key)
-                    delete_sqlspec_scope_state(scope, target.lock_scope_key)
-                    delete_sqlspec_scope_state(scope, target.stream_deferred_scope_key)
+                    namespace.pop(target.session_scope_key, None)
+                    deferred: DeferredAsyncSession | None = namespace.pop(target.deferred_scope_key, None)
+                    if deferred is not None:
+                        deferred._mark_closed()
+                    namespace.pop(target.lock_scope_key, None)
+                    namespace.pop(target.stream_deferred_scope_key, None)
                     continue
 
-                if effective_exc is not None and get_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY) is None:
-                    set_sqlspec_scope_state(scope, _REQUEST_EXCEPTION_KEY, effective_exc)
+                if effective_exc is not None and namespace.get(_REQUEST_EXCEPTION_KEY) is None:
+                    namespace[_REQUEST_EXCEPTION_KEY] = effective_exc
 
-                session = get_sqlspec_scope_state(scope, target.session_scope_key)
-                transaction_target = (
-                    session if session is not None else get_sqlspec_scope_state(scope, target.connection_session_key)
-                )
+                session = namespace.get(target.session_scope_key)
+                transaction_target = session if session is not None else namespace.get(target.connection_session_key)
                 exc_override: BaseException | None = None
                 try:
                     if connection is not None and getattr(transaction_target or connection, "pinned_to_primary", True):
@@ -467,9 +519,11 @@ class ConnectionCleanupMiddleware:
                             tenant_key=target.tenant_payload_key,
                         )
                     finally:
-                        self._pop_and_close_session(scope, target.deferred_scope_key)
-                        delete_sqlspec_scope_state(scope, target.stream_deferred_scope_key)
-                        delete_sqlspec_scope_state(scope, target.lock_scope_key)
+                        deferred = namespace.pop(target.deferred_scope_key, None)
+                        if deferred is not None:
+                            deferred._mark_closed()
+                        namespace.pop(target.stream_deferred_scope_key, None)
+                        namespace.pop(target.lock_scope_key, None)
             except BaseException as exc:
                 primary_exc = self._select_teardown_exception(primary_exc, exc)
 
@@ -2071,7 +2125,7 @@ class SQLCommenterMiddleware:
         self.app = app
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        if str(scope.get("type")) != "http":
+        if scope.get("type") != ScopeType.HTTP:
             await self.app(scope, receive, send)
             return
 

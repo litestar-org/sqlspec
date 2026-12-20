@@ -7,9 +7,7 @@ from fastapi import Request
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.fastapi.providers import DEPENDENCY_DEFAULTS
 from sqlspec.extensions.fastapi.providers import provide_filters as _provide_filters
-from sqlspec.extensions.starlette.extension import DEFAULT_COMMIT_MODE
 from sqlspec.extensions.starlette.extension import SQLSpecPlugin as _StarlettePlugin
-from sqlspec.utils.config_tools import resolve_extension_commit_mode
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -314,47 +312,4 @@ class SQLSpecPlugin(_StarlettePlugin):
             framework_config = config.extension_config["starlette"]
         else:
             framework_config = {}
-        pool_key = framework_config.get("pool_key", "db_pool")
-        if not config.supports_connection_pooling and pool_key == "db_pool":
-            pool_key = f"_db_pool_{id(config)}"
-        correlation_headers = framework_config.get("correlation_headers")
-        return {
-            "connection_key": framework_config.get("connection_key", "db_connection"),
-            "pool_key": pool_key,
-            "session_key": framework_config.get("session_key", "db_session"),
-            "replica_session_key": framework_config.get(
-                "replica_session_key",
-                "db_replica_session"
-                if framework_config.get("session_key", "db_session") == "db_session"
-                else f"{framework_config['session_key']}_replica",
-            ),
-            "replica_connection_key": framework_config.get(
-                "replica_connection_key",
-                "db_replica_connection"
-                if framework_config.get("connection_key", "db_connection") == "db_connection"
-                else f"{framework_config['connection_key']}_replica",
-            ),
-            "replica_pool_key": framework_config.get(
-                "replica_pool_key", "db_replica_pool" if pool_key == "db_pool" else f"{pool_key}_replica"
-            ),
-            "routing_session_key": framework_config.get("routing_session_key"),
-            "default_routing_mode": framework_config.get("default_routing_mode", "auto"),
-            "enable_routing_middleware": framework_config.get("enable_routing_middleware", True),
-            "routing_header": framework_config.get("routing_header"),
-            "primary_pin_cookie": framework_config.get("primary_pin_cookie"),
-            "primary_pin_secret": framework_config.get("primary_pin_secret"),
-            "commit_mode": resolve_extension_commit_mode(config, framework_config, DEFAULT_COMMIT_MODE),
-            "extra_commit_statuses": framework_config.get("extra_commit_statuses"),
-            "extra_rollback_statuses": framework_config.get("extra_rollback_statuses"),
-            "disable_di": framework_config.get("disable_di", False),
-            "enable_correlation_middleware": framework_config.get("enable_correlation_middleware", True),
-            "correlation_header": framework_config.get("correlation_header", "x-request-id"),
-            "correlation_headers": tuple(correlation_headers) if correlation_headers is not None else None,
-            "auto_trace_headers": framework_config.get("auto_trace_headers", True),
-            "enable_sqlcommenter_middleware": framework_config.get("enable_sqlcommenter_middleware", True),
-            "tenant_extractor": framework_config.get("tenant_extractor"),
-            "sqlcommenter_framework": framework_config.get("sqlcommenter_framework", "fastapi"),
-            "pagination_cursor_secret": framework_config.get("pagination_cursor_secret"),
-            "pagination_cursor_ttl": framework_config.get("pagination_cursor_ttl"),
-            "pagination_cursor_encrypted": framework_config.get("pagination_cursor_encrypted"),
-        }
+        return self._build_extension_settings(config, framework_config, default_sqlcommenter_framework="fastapi")

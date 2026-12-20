@@ -530,3 +530,62 @@ def test_enable_metrics_requires_prometheus_client(monkeypatch) -> None:
         prometheus.enable_metrics()
     assert "prometheus-client" in str(exc_info.value)
     assert "sqlspec[prometheus]" in str(exc_info.value)
+
+
+def test_label_values_reads_event_fields_directly_without_as_dict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PrometheusStatementObserver reads all allowed StatementEvent slots directly without calling as_dict()."""
+    _force_dependency(monkeypatch, "prometheus_client")
+
+    from sqlspec.extensions import prometheus
+    from sqlspec.observability._observer import StatementEvent
+
+    def _forbid_as_dict(self: StatementEvent) -> dict[str, object]:
+        msg = "as_dict() should not be called on the Prometheus hot path"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(StatementEvent, "as_dict", _forbid_as_dict)
+    allowed = (
+        "adapter",
+        "bind_key",
+        "db_system",
+        "driver",
+        "execution_mode",
+        "is_many",
+        "is_script",
+        "operation",
+        "prepared_statement",
+        "storage_backend",
+        "transaction_state",
+    )
+    observer = prometheus.PrometheusStatementObserver(label_names=allowed)
+    event = create_event(
+        sql="SELECT 1",
+        parameters=(),
+        driver="SqliteDriver",
+        adapter="SqliteConfig",
+        bind_key=None,
+        operation="SELECT",
+        execution_mode=None,
+        is_many=True,
+        is_script=False,
+        rows_affected=1,
+        duration_s=0.01,
+        correlation_id=None,
+        db_system="sqlite",
+        storage_backend=None,
+        transaction_state="autocommit",
+        prepared_statement=None,
+    )
+    assert observer._label_values(event) == (  # pyright: ignore[reportPrivateUsage]
+        "SqliteConfig",
+        "default",
+        "sqlite",
+        "SqliteDriver",
+        "",
+        "True",
+        "False",
+        "SELECT",
+        "",
+        "",
+        "autocommit",
+    )

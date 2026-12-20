@@ -20,6 +20,7 @@ except ImportError:
 __all__ = ("SamplingConfig",)
 
 _PROCESS_SALT: Final[bytes] = secrets.token_bytes(16)
+_PROCESS_SALT_CRC: Final[int] = zlib.crc32(_PROCESS_SALT)
 
 
 @final
@@ -155,7 +156,7 @@ class SamplingConfig:
             return False
 
         if self.deterministic and correlation_id:
-            hash_value = zlib.crc32(_PROCESS_SALT + correlation_id.encode("utf-8")) % self.HASH_MODULUS
+            hash_value = zlib.crc32(correlation_id.encode("utf-8"), _PROCESS_SALT_CRC) % self.HASH_MODULUS
             threshold = int(self.sample_rate * self.HASH_MODULUS)
             return hash_value < threshold
 
