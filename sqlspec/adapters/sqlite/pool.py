@@ -1,8 +1,8 @@
 """SQLite database configuration with thread-local connections."""
 
-import asyncio
 import contextlib
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -20,6 +20,7 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable
 
 try:
@@ -764,8 +765,11 @@ class _ConnectionIdentity:
 
 def _current_async_task() -> "asyncio.Task[Any] | None":
     """Return the active asyncio Task when running inside an event loop, otherwise None."""
-    loop = asyncio._get_running_loop()
-    return asyncio.current_task(loop) if loop is not None else None
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is None:
+        return None
+    loop = asyncio_mod._get_running_loop()
+    return cast("asyncio.Task[Any] | None", asyncio_mod.current_task(loop)) if loop is not None else None
 
 
 def _classify_memory_mode(connection_parameters: "Mapping[str, Any]") -> "tuple[bool, bool]":
