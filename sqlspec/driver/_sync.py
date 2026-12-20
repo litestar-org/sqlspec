@@ -630,7 +630,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         **kwargs: Any,
     ) -> "list[SchemaT] | list[dict[str, Any]]":
         """Execute a select statement and return all rows."""
-        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+        if (
+            self._stmt_cache_enabled
+            and self._uses_default_execute
+            and type(statement) is str
+            and (
+                self._raw_select_executor is not None
+                or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+            )
+        ):
             raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
             if raw_hit is not None:
                 return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
@@ -675,7 +683,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select(): Primary method with identical behavior
         """
         if getattr(type(self), "select", None) is SyncDriverAdapterBase.select:
-            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            if (
+                self._stmt_cache_enabled
+                and self._uses_default_execute
+                and type(statement) is str
+                and (
+                    self._raw_select_executor is not None
+                    or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+                )
+            ):
                 raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
                 if raw_hit is not None:
                     return self._hydrate_raw_rows(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
@@ -716,7 +732,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         Raises an exception if no rows or more than one row is returned.
         """
-        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+        if (
+            self._stmt_cache_enabled
+            and self._uses_default_execute
+            and type(statement) is str
+            and (
+                self._raw_select_executor is not None
+                or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+            )
+        ):
             raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
             if raw_hit is not None:
                 return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
@@ -766,7 +790,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_one(): Primary method with identical behavior
         """
         if getattr(type(self), "select_one", None) is SyncDriverAdapterBase.select_one:
-            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            if (
+                self._stmt_cache_enabled
+                and self._uses_default_execute
+                and type(statement) is str
+                and (
+                    self._raw_select_executor is not None
+                    or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+                )
+            ):
                 raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
                 if raw_hit is not None:
                     return self._hydrate_raw_one(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
@@ -815,7 +847,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         is returned. Any database or SQL execution errors raised by the driver are
         propagated unchanged.
         """
-        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+        if (
+            self._stmt_cache_enabled
+            and self._uses_default_execute
+            and type(statement) is str
+            and (
+                self._raw_select_executor is not None
+                or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+            )
+        ):
             raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
             if raw_hit is not None:
                 return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
@@ -863,7 +903,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_one_or_none(): Primary method with identical behavior
         """
         if getattr(type(self), "select_one_or_none", None) is SyncDriverAdapterBase.select_one_or_none:
-            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            if (
+                self._stmt_cache_enabled
+                and self._uses_default_execute
+                and type(statement) is str
+                and (
+                    self._raw_select_executor is not None
+                    or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+                )
+            ):
                 raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
                 if raw_hit is not None:
                     return self._hydrate_raw_one_or_none(raw_hit[0], raw_hit[1], raw_hit[2], schema_type)
@@ -920,7 +968,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value, optionally converted to the specified type.
         """
-        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+        if (
+            self._stmt_cache_enabled
+            and self._uses_default_execute
+            and type(statement) is str
+            and (
+                self._raw_select_executor is not None
+                or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+            )
+        ):
             raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
             if raw_hit is not None:
                 return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
@@ -975,7 +1031,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_value(): Primary method with identical behavior
         """
         if getattr(type(self), "select_value", None) is SyncDriverAdapterBase.select_value:
-            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            if (
+                self._stmt_cache_enabled
+                and self._uses_default_execute
+                and type(statement) is str
+                and (
+                    self._raw_select_executor is not None
+                    or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+                )
+            ):
                 raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
                 if raw_hit is not None:
                     return self._extract_raw_scalar(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
@@ -1040,7 +1104,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             The scalar value (optionally converted), or None if no rows found.
         """
-        if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+        if (
+            self._stmt_cache_enabled
+            and self._uses_default_execute
+            and type(statement) is str
+            and (
+                self._raw_select_executor is not None
+                or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+            )
+        ):
             raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
             if raw_hit is not None:
                 return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
@@ -1095,7 +1167,15 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             select_value_or_none(): Primary method with identical behavior
         """
         if getattr(type(self), "select_value_or_none", None) is SyncDriverAdapterBase.select_value_or_none:
-            if self._can_raw_select and self._stmt_cache_enabled and type(statement) is str:
+            if (
+                self._stmt_cache_enabled
+                and self._uses_default_execute
+                and type(statement) is str
+                and (
+                    self._raw_select_executor is not None
+                    or (self._cache_hit_executor is None and self._uses_default_cache_hit)
+                )
+            ):
                 raw_hit = self._try_raw_select_hit(statement, parameters, statement_config, kwargs)
                 if raw_hit is not None:
                     return self._extract_raw_scalar_or_none(raw_hit[0], raw_hit[1], raw_hit[2], value_type)
@@ -2142,11 +2222,14 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
     ) -> "tuple[list[Any], list[str], RowFormat] | None":
         """Execute a warm cached SELECT directly into raw rows without allocating a SQLResult."""
         if (
-            not self._can_raw_select
-            or not self._stmt_cache_enabled
+            not self._stmt_cache_enabled
+            or not self._uses_default_execute
             or (statement_config is not None and statement_config is not self.statement_config)
             or type(statement) is not str
         ):
+            return None
+        raw_executor = self._raw_select_executor
+        if raw_executor is None and (self._cache_hit_executor is not None or not self._uses_default_cache_hit):
             return None
         fast_params = _resolve_fast_params(parameters, kwargs)
         if fast_params is None:
@@ -2170,9 +2253,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 seq_params, self.statement_config.parameter_config.type_coercion_map, passthrough_types=passthrough
             ):
                 return None
-        if _has_active_observability(self):
+        if self._observability is not None and _has_active_observability(self):
             return None
-        raw_executor = self._raw_select_executor
         if self.connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._auto_begin_on_write:

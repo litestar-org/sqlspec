@@ -288,7 +288,7 @@ class BaseJSONSerializer:
 
 @final
 class MsgspecSerializer(BaseJSONSerializer):
-    """Msgspec-based JSON serializer with per-thread encoder caching."""
+    """Msgspec-based JSON serializer with per-thread encoders on free-threaded Python."""
 
     __slots__ = (
         "_creator_encoder",
@@ -301,6 +301,7 @@ class MsgspecSerializer(BaseJSONSerializer):
         "_encoder_cls",
         "_encoder_local",
         "_msgspec_enc_hook",
+        "_per_thread_encoder",
         "_supports_decimal_format",
         "_use_decode_lines",
         "_use_encode_lines",
@@ -325,8 +326,15 @@ class MsgspecSerializer(BaseJSONSerializer):
             self._supports_decimal_format = False
         self._encoder: Any = encoder
         self._creator_encoder: Any = encoder
-        self._encoder_local: threading.local = threading.local()
-        self._encoder_local.encoder = encoder
+        is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+        per_thread = callable(is_gil_enabled) and not bool(is_gil_enabled())
+        self._per_thread_encoder: bool = per_thread
+        if per_thread:
+            encoder_local = threading.local()
+            encoder_local.encoder = encoder
+            self._encoder_local: threading.local | None = encoder_local
+        else:
+            self._encoder_local = None
         decoder = Decoder()
         self._decoder: Final[Decoder] = decoder
         self._decode_error: Final[type[Exception]] = MsgspecDecodeError
@@ -334,42 +342,22 @@ class MsgspecSerializer(BaseJSONSerializer):
         self._use_decode_lines: bool = hasattr(decoder, "decode_lines")
         self._encode_lines_fallback_logged: bool = False
 
-    def _build_encoder(self) -> Any:
-        if self._supports_decimal_format:
-            return self._encoder_cls(enc_hook=self._msgspec_enc_hook, decimal_format=self._decimal_format)
-        return self._encoder_cls(enc_hook=self._msgspec_enc_hook)
-
-    def _get_encoder(self) -> Any:
-        encoder = self._encoder
-        if encoder is not self._creator_encoder:
-            return encoder
-        local = self._encoder_local
-        local_encoder = getattr(local, "encoder", None)
-        if local_encoder is not None:
-            return local_encoder
-        local_encoder = self._build_encoder()
-        local.encoder = local_encoder
-        return local_encoder
-
     def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
-        fallback_exc: Exception | None = None
-        encoder = self._get_encoder()
         try:
-            encoded = cast("bytes", encoder.encode(data))
+            encoded: bytes = (self._get_encoder() if self._per_thread_encoder else self._encoder).encode(data)
         except (TypeError, ValueError) as exc:
             if isinstance(exc, TypeError) and self._is_explicit_unsupported_error(exc):
                 raise
-            fallback_exc = exc
+            fallback_exc: Exception = exc
         else:
             return encoded if as_bytes else encoded.decode("utf-8")
-        if fallback_exc is not None:
-            self._log_encode_fallback(fallback_exc)
+        self._log_encode_fallback(fallback_exc)
         return self._stdlib_fallback().encode(data, as_bytes=as_bytes)
 
     def encode_jsonl(self, rows: "Iterable[Any]") -> bytes:
         """Encode rows into newline-delimited UTF-8 JSON bytes using ``encode_lines`` or ``encode_into``."""
         logged_encode_lines_fallback = False
-        encoder = self._get_encoder()
+        encoder = self._get_encoder() if self._per_thread_encoder else self._encoder
         if self._use_encode_lines and isinstance(rows, Sequence):
             encode_lines_exc: Exception | None = None
             try:
@@ -424,6 +412,25 @@ class MsgspecSerializer(BaseJSONSerializer):
         if self._use_decode_lines:
             return self._decoder.decode_lines(data)
         return super().decode_jsonl(data)
+
+    def _build_encoder(self) -> Any:
+        if self._supports_decimal_format:
+            return self._encoder_cls(enc_hook=self._msgspec_enc_hook, decimal_format=self._decimal_format)
+        return self._encoder_cls(enc_hook=self._msgspec_enc_hook)
+
+    def _get_encoder(self) -> Any:
+        encoder = self._encoder
+        if encoder is not self._creator_encoder:
+            return encoder
+        local = self._encoder_local
+        if local is None:
+            return encoder
+        local_encoder = getattr(local, "encoder", None)
+        if local_encoder is not None:
+            return local_encoder
+        local_encoder = self._build_encoder()
+        local.encoder = local_encoder
+        return local_encoder
 
     @staticmethod
     def _supports_encode_lines(encoder_cls: type[Any]) -> bool:
@@ -600,7 +607,12 @@ def to_json(data: Any, *, as_bytes: Literal[True]) -> bytes: ...
 
 def to_json(data: Any, *, as_bytes: bool = False) -> "str | bytes":
     """Encode Python data into JSON."""
-    return get_default_serializer().encode(data, as_bytes=as_bytes)
+    serializer = _default_serializer
+    if serializer is None:
+        serializer = get_default_serializer()
+    if isinstance(serializer, MsgspecSerializer):
+        return serializer.encode(data, as_bytes=as_bytes)
+    return serializer.encode(data, as_bytes=as_bytes)
 
 
 def to_jsonl(rows: "Iterable[Any]") -> bytes:
@@ -637,9 +649,9 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
 
     Full dictionary protocol operations (``copy``, ``keys``, ``items``, ``values``,
     ``repr``, ``|``, and mutations) eagerly load all installed optional encoders so
-    inspection sees the complete registry. Runtime ``JSONTypeEncoder`` lookups read
-    ``runtime_snapshot()`` and only load an optional encoder module when its root
-    package is already present in ``sys.modules``.
+    inspection sees the complete registry. Point lookups (``in``, ``[]``, and ``get``)
+    and runtime ``JSONTypeEncoder`` lookups read ``runtime_snapshot()`` and only load
+    an optional encoder module when its root package is already present in ``sys.modules``.
     """
 
     __slots__ = ("_load_lock", "_loaded", "_loaded_modules", "_runtime_snapshot", "_snapshot")
@@ -654,7 +666,7 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
         self._runtime_snapshot: dict[type, Callable[[Any], Any]] = dict(encoders)
 
     def __contains__(self, key: object) -> bool:
-        return key in self.snapshot()
+        return key in self._lookup_snapshot(key)
 
     def __delitem__(self, key: type) -> None:
         self._ensure_loaded()
@@ -671,7 +683,7 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
         return snap == other
 
     def __getitem__(self, key: type) -> "Callable[[Any], Any]":
-        return self.snapshot()[key]
+        return self._lookup_snapshot(key)[key]
 
     def __iter__(self) -> "Iterator[type]":
         return iter(self.snapshot())
@@ -723,7 +735,7 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
         return self.snapshot().copy()
 
     def get(self, key: type, default: Any = None) -> Any:
-        return self.snapshot().get(key, default)
+        return self._lookup_snapshot(key).get(key, default)
 
     def items(self) -> "Any":
         return self.snapshot().items()
@@ -790,6 +802,14 @@ class _LazyTypeEncoders(dict[type, Callable[[Any], Any]]):
     def runtime_snapshot(self) -> "dict[type, Callable[[Any], Any]]":
         """Return a plain dict snapshot of currently loaded encoders without eager imports."""
         return self._runtime_snapshot
+
+    def _lookup_snapshot(self, key: object) -> "dict[type, Callable[[Any], Any]]":
+        """Return a snapshot covering ``key`` without importing unloaded optional packages."""
+        snap = self._runtime_snapshot
+        if key in snap or self._loaded or not isinstance(key, type):
+            return snap
+        updated = self._load_type_module(key)
+        return updated if updated is not None else self._runtime_snapshot
 
     def _load_type_module(self, value_type: type[Any]) -> "dict[type, Callable[[Any], Any]] | None":
         """Load optional encoders for ``value_type`` only if its root module is in ``sys.modules``."""

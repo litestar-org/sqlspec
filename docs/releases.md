@@ -51,6 +51,23 @@ When a GitHub Release is published, CI automatically executes:
 3. **Profile-Guided Optimization (PGO) & LTO**: Builds Linux (GCC) and macOS (Apple Clang ThinLTO) wheels using three-stage PGO + LTO over `tools/scripts/pgo_training.py`, and Windows (MSVC) wheels with `/GL` + `/LTCG`.
 4. **Smoke Verification**: Runs `tools/scripts/mypyc_smoke.py` across compiled wheel artifacts before publishing to [PyPI](https://pypi.org/project/sqlspec/).
 
+### Compiled wheel build hook and limitations
+
+SQLSpec keeps the opt-in `tools/hatch_build.py` hook for compiled wheel builds. The hook stays disabled for pure-Python wheels and ships inside the source distribution so compiled builds from source still work.
+
+- **Conditional `librt` dependency**: Mypyc compiles `librt` imports into unconditional C-API capsule lookups at module load, bypassing `try` and `except ImportError` fallbacks. Because `hatch-mypyc` does not add `librt` and no PEP 508 marker separates compiled wheels from pure-Python wheels, the hook appends `librt>=0.17.0` only when the `mypyc` wheel hook runs.
+- **Python 3.12+ async exception patch**: Mypy 2.5.0 still calls the deprecated three-argument generator `throw()` in `misc_ops.c`. The hook rewrites the temporary build copy to call single-argument `throw(value)` on Python 3.12 and newer so strict deprecation warning filters do not mask database errors.
+- **Capsule header include order**: Mypy 2.5.0 includes standard C headers before `Python.h` in `librt_random_api.c`, `librt_random_api.h`, and `librt_threading_api.h` ([python/mypy#21433](https://github.com/python/mypy/issues/21433)). Under `multi_file = true` and GCC `-Werror`, the hook reorders those includes in temporary build copies and sibling headers to prevent `_POSIX_C_SOURCE` redefinition errors.
+
+Because `hatch-mypyc` runs `mypycify` in a child `setup.py build_ext` subprocess with no hook before compilation, `tools/hatch_build.py` installs a temporary `sitecustomize.py` on `PYTHONPATH`. It patches only temporary build copies, leaves `site-packages` untouched, and removes the temporary directory during finalization.
+
+Keep these limitations in mind when maintaining or installing compiled releases:
+
+- **Different wheel metadata**: Compiled wheels declare `Requires-Dist: librt>=0.17.0`, while pure-Python wheels and the source distribution omit it and `pyproject.toml` keeps `dependencies` static. Universal lockfile resolvers that read metadata from the pure-Python wheel or source distribution and install a compiled wheel on another platform can omit `librt`.
+- **Pure-Python `librt` handling**: `sqlspec/driver/_wire.py` and `sqlspec/driver/_wire_arrow.py` guard the unboxed `librt` row-writing path on whether `_wire` is compiled, so pure-Python installs with `librt` present use column-wise `bytes` interleaving instead. SQLSpec still keeps `librt` out of core `dependencies` so pure-Python installs do not pull in an extra C-extension dependency.
+- **Mypy upgrade coupling**: Each runtime patch matches exact text from mypy 2.5.0 and skips silently if upstream text changes. Re-check `tools/hatch_build.py` and run `tests/unit/tools/test_mypyc_config.py` and `tools/scripts/mypyc_smoke.py --require-compiled` on every mypy upgrade.
+- **Removal conditions**: Remove the runtime patches after upstream mypy fixes `misc_ops.c` and [python/mypy#21433](https://github.com/python/mypy/issues/21433). Remove the metadata step only when either declaring `librt` in core dependencies (for example, with `platform_python_implementation != 'PyPy'`) or stopping compiled `librt` imports.
+
 ## See Also
 
 - [Changelog](changelog.md) — Release notes, detailed change lists, and upgrade instructions.

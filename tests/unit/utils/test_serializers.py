@@ -6,6 +6,8 @@ Tests for the canonical JSON serialization surface and contract-level regression
 
 import json
 import math
+import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -15,6 +17,7 @@ import pytest
 
 from sqlspec.core import CursorPagination
 from sqlspec.core.filters import OffsetPagination
+from sqlspec.typing import MSGSPEC_INSTALLED
 from sqlspec.utils.serializers import (
     __all__,
     from_json,
@@ -25,6 +28,7 @@ from sqlspec.utils.serializers import (
     serialize_collection,
     to_json,
 )
+from sqlspec.utils.serializers._json import MsgspecSerializer
 from sqlspec.utils.serializers._numpy import numpy_array_predicate
 from sqlspec.utils.serializers._schema import reset_serializer_cache
 from tests.conftest import requires_patchable_internals
@@ -1267,41 +1271,44 @@ def test_from_json_and_from_jsonl_accept_bytearray_and_memoryview(monkeypatch: p
         assert serializer.decode_jsonl(bytearray(jsonl_bytes)) == [{"a": 1}, {"b": 2}]
 
 
-def test_msgspec_serializer_uses_thread_local_encoders() -> None:
-    """MsgspecSerializer caches one msgspec.json.Encoder per thread for free-threading safety."""
-    import threading
+@pytest.mark.parametrize("gil_enabled", [True, False], ids=["gil_enabled", "free_threaded"])
+def test_msgspec_serializer_uses_thread_local_encoders(monkeypatch: pytest.MonkeyPatch, gil_enabled: bool) -> None:
+    """MsgspecSerializer shares one encoder under the GIL and caches one per thread when free-threaded."""
     from concurrent.futures import ThreadPoolExecutor
-
-    from sqlspec.typing import MSGSPEC_INSTALLED
-    from sqlspec.utils.serializers._json import MsgspecSerializer
 
     if not MSGSPEC_INSTALLED:
         pytest.skip("msgspec not installed")
 
+    monkeypatch.setattr(sys, "_is_gil_enabled", lambda: gil_enabled, raising=False)
     serializer = MsgspecSerializer()
+    assert serializer._per_thread_encoder is (not gil_enabled)
+    assert (serializer._encoder_local is None) is gil_enabled
     creator_encoder = serializer._get_encoder()
     assert serializer._get_encoder() is creator_encoder
 
     barrier = threading.Barrier(4)
 
-    def worker(idx: int) -> tuple[int, int, str]:
+    def worker(idx: int) -> tuple[Any, Any, str]:
         barrier.wait(timeout=5)
         first = serializer._get_encoder()
         second = serializer._get_encoder()
         encoded = serializer.encode({"worker": idx})
         assert isinstance(encoded, str)
-        return (id(first), id(second), encoded)
+        return (first, second, encoded)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(worker, range(4)))
 
     worker_encoder_ids = set()
-    for idx, (first_id, second_id, encoded) in enumerate(results):
-        assert first_id == second_id
-        assert first_id != id(creator_encoder)
+    for idx, (first, second, encoded) in enumerate(results):
+        assert first is second
         assert json.loads(encoded) == {"worker": idx}
-        worker_encoder_ids.add(first_id)
-    assert len(worker_encoder_ids) == 4
+        if gil_enabled:
+            assert first is creator_encoder
+        else:
+            assert first is not creator_encoder
+        worker_encoder_ids.add(id(first))
+    assert len(worker_encoder_ids) == (1 if gil_enabled else 4)
 
 
 def test_numpy_and_attrs_caches_respect_dependency_cache_generation() -> None:
@@ -1542,6 +1549,52 @@ def test_msgspec_serializer_encode_lines_logs_fallback_once_per_instance(caplog:
     ]
     assert len(fallback_records) == 2
     assert all("encode_lines failure" in record.getMessage() for record in fallback_records)
+
+
+def test_msgspec_serializer_shared_encoder_handles_reentrant_and_concurrent_enc_hook() -> None:
+    """Shared MsgspecSerializer encoder remains safe across re-entrant and concurrent enc_hook calls."""
+    if not MSGSPEC_INSTALLED:
+        pytest.skip("msgspec not installed")
+
+    class _NestedBox:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+    class _BarrierBox:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    barrier = threading.Barrier(2)
+    holder: list[MsgspecSerializer] = []
+
+    def encode_nested(box: _NestedBox) -> str:
+        return cast("str", holder[0].encode({"inner": box.value}))
+
+    def encode_barrier(box: _BarrierBox) -> str:
+        barrier.wait(timeout=5.0)
+        return box.value
+
+    serializer = MsgspecSerializer(type_encoders={_NestedBox: encode_nested, _BarrierBox: encode_barrier})
+    holder.append(serializer)
+
+    reentrant = from_json(serializer.encode({"outer": _NestedBox(7)}))
+    assert from_json(reentrant["outer"]) == {"inner": 7}
+
+    results: list[bool] = []
+
+    def worker(idx: int) -> None:
+        token = str(idx) * 2048
+        raw = serializer.encode({"id": idx, "box": _BarrierBox(token)})
+        decoded = from_json(raw)
+        results.append(decoded == {"id": idx, "box": token})
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+
+    assert results == [True, True]
 
 
 def test_json_type_encoder_structural_cache_partial_half_eviction(monkeypatch: pytest.MonkeyPatch) -> None:

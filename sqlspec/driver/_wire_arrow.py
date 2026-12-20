@@ -9,6 +9,7 @@ import importlib
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from sqlspec.driver import _wire
 from sqlspec.driver._wire import FallbackWireColumn, FixedWireColumn, VarlenWireColumn, WireColumn, encode_binary_rows
 from sqlspec.utils.arrow_helpers import coerce_arrow_batches
 from sqlspec.utils.module_loader import ensure_pyarrow
@@ -359,7 +360,7 @@ def _materialize_varlen_offsets(offsets: Any) -> "vec[i32] | vec[i64] | list[int
     """
     import numpy as np
 
-    if _HAS_LIBRT_VECS:
+    if _HAS_LIBRT_VECS and _wire._USE_NATIVE_WIRE:
         if offsets.dtype == np.int32 and _VEC_I32 is not None:
             return cast("vec[i32]", _VEC_I32(offsets))
         if offsets.dtype == np.int64 and _VEC_I64 is not None:

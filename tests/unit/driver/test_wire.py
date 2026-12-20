@@ -167,6 +167,76 @@ def test_encode_binary_rows_empty_and_all_column_descriptors_match_across_backen
     assert rows[2] == [struct.pack(">i", 30), struct.pack(">i", 30), b"abc", b"\x01", b'{"a":1}', b"\x01J:2", b"42"]
 
 
+def test_wire_native_guard_and_colwise_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Interpreted _wire skips _write_rows_librt, chunks large batches, and handles zero-stride and NULL lengths."""
+    assert _wire._USE_NATIVE_WIRE is is_compiled()
+
+    zero_stride = FixedWireColumn(b"", stride=0)
+    assert encode_binary_rows(3, [zero_stride], _use_librt=False) == struct.pack(">h", 1) * 3
+
+    zero_stride_null = FixedWireColumn(b"", stride=0, null_mask=b"\x00\x01\x00")
+    assert encode_binary_rows(3, [zero_stride_null], _use_librt=False) == (
+        struct.pack(">h", 1) + struct.pack(">h", 1) + BINARY_NULL_MARKER + struct.pack(">h", 1)
+    )
+
+    zero_hdr_stride = VarlenWireColumn(
+        headers=b"ignored", header_stride=0, offsets=[0, 2, 4], data=b"abcd", null_mask=b"\x00\x01"
+    )
+    assert encode_binary_rows(2, [zero_hdr_stride], _use_librt=False) == (
+        struct.pack(">h", 1) + b"ab" + struct.pack(">h", 1) + BINARY_NULL_MARKER
+    )
+
+    if is_compiled():
+        return
+
+    calls: list[int] = []
+    real_librt = _wire._write_rows_librt
+
+    def record_librt(writer: Any, num_rows: int, columns: list[Any]) -> None:
+        calls.append(num_rows)
+        real_librt(writer, num_rows, columns)
+
+    monkeypatch.setattr(_wire, "_write_rows_librt", record_librt)
+    fixed = FixedWireColumn(
+        b"".join(struct.pack(">ii", 4, i) for i in range(5)), stride=8, null_mask=b"\x00\x01\x00\x00\x01"
+    )
+    varlen = VarlenWireColumn(
+        headers=b"",
+        header_stride=0,
+        offsets=[0, 1, 3, 6, 6, 8],
+        data=b"abcdefgh",
+        null_mask=b"\x00\x00\x01\x00\x00",
+        prefix_byte=1,
+    )
+    fallback = FallbackWireColumn(["a", None, {"k": 1}, "d", b"e"])
+    cols = (fixed, varlen, fallback)
+
+    default_bytes = encode_binary_rows(5, cols, _use_librt=True)
+    writer = BinaryRowWriter(_use_librt=True)
+    writer.write_rows(5, cols)
+    assert writer.getvalue() == default_bytes
+    assert calls == []
+
+    monkeypatch.setattr(_wire, "_COLWISE_CHUNK_ROWS", 2)
+    assert encode_binary_rows(5, cols, _use_librt=False) == default_bytes
+
+    if _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
+        assert encode_binary_rows(5, cols, _use_librt=True) == default_bytes
+        assert calls == [5]
+        monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", False)
+
+    monkeypatch.setattr(_wire, "_I32_MAX", 4)
+    null_oversized = VarlenWireColumn(
+        headers=b"", header_stride=0, offsets=[0, 6, 8], data=b"123456ok", null_mask=b"\x01\x00"
+    )
+    assert _decode_pgcopy_rows(encode_binary_rows(2, [null_oversized], _use_librt=False)) == [[None], [b"ok"]]
+
+    non_null_oversized = VarlenWireColumn(headers=b"", header_stride=0, offsets=[0, 4], data=b"1234", prefix_byte=1)
+    with pytest.raises(ValueError, match="signed 32-bit header"):
+        encode_binary_rows(1, [non_null_oversized], _use_librt=False)
+
+
 @pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
 def test_encode_arrow_batch_pg_binary_fast_path_1_all_fixed_types_and_slices() -> None:
     """Fast path 1 encodes all fixed-width scalar types, vectors, extension types, and sliced batches."""

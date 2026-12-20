@@ -1532,3 +1532,25 @@ def test_msgspec_union_and_annotated_guard_boundaries_and_schema_conversion() ->
     assert try_hydrate_tuple_rows([("a", 1)], ["type", "x"], union_pipe) is None
     assert try_hydrate_tuple_row(("a", 1), ["type", "x"], annotated_target) is _TUPLE_HYDRATE_FALLBACK
     assert try_hydrate_tuple_rows([("a", 1)], ["type", "x"], annotated_target) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"a": 1}, [1, 2], (1, 2), "text", 42, 3.5, True, b"raw", None, list[int]],
+    ids=["dict", "list", "tuple", "str", "int", "float", "bool", "bytes", "none", "list_alias"],
+)
+def test_is_msgspec_struct_rejects_non_struct_values(value: Any) -> None:
+    """is_msgspec_struct returns False for built-in values and non-struct generic aliases."""
+    assert is_msgspec_struct(value) is False
+
+
+def test_is_msgspec_struct_skips_origin_lookup_on_plain_objects() -> None:
+    """is_msgspec_struct does not probe __origin__ on ordinary non-generic instances."""
+
+    class _NoOriginProbe:
+        def __getattr__(self, name: str) -> Any:
+            if name == "__origin__":
+                pytest.fail("is_msgspec_struct must not probe __origin__ on non-generic objects")
+            raise AttributeError(name)
+
+    assert is_msgspec_struct(_NoOriginProbe()) is False

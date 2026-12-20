@@ -1326,6 +1326,51 @@ def test_lru_cache_get_raw_lock_free_below_capacity_and_gates_debug_logging(
     assert cache.get_raw("k2") == "v2"
     assert log_calls == 1
 
+    assert cache.get_raw("absent") is None
+    assert cache.delete_raw("k3") is True
+    counting_lock.acquires = 0
+    assert cache.get_raw("k1") == "v1"
+    assert counting_lock.acquires == 0
+
+    cache.put_raw("k3", "v3")
+    cache.clear()
+    cache.put_raw("k1", "v1")
+    counting_lock.acquires = 0
+    assert cache.get_raw("k1") == "v1"
+    assert counting_lock.acquires == 0
+
+
+@requires_patchable_internals
+def test_lru_cache_at_capacity_single_lookup_and_ttl_expiry_resets_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LRUCache.get_raw performs one backing lookup at capacity and drops back below capacity on TTL expiry."""
+    now = [100.0]
+    monkeypatch.setattr(cache_module, "_now", lambda: now[0])
+    cache = LRUCache(max_size=2, ttl_seconds=5, namespace="statement")
+
+    class CountingOrderedDict(OrderedDict[Any, tuple[Any, float]]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_calls = 0
+
+        def get(self, key: Any, default: Any = None) -> Any:
+            self.get_calls += 1
+            return super().get(key, default)
+
+    backing = CountingOrderedDict()
+    object.__setattr__(cache, "_cache", backing)
+    cache.put_raw("k1", "v1")
+    cache.put_raw("k2", "v2")
+    assert cache._at_capacity is True
+
+    backing.get_calls = 0
+    assert cache.get_raw("k1") == "v1"
+    assert backing.get_calls == 1
+
+    now[0] = 110.0
+    assert cache.get_raw("k2") is None
+    assert cache._at_capacity is False
+    assert cache.get_stats().evictions == 1
+
 
 @requires_patchable_internals
 def test_lru_cache_ttl_expiry_updates_stats_and_removes_key(
@@ -1885,6 +1930,75 @@ def test_query_cache_below_capacity_clear_or_replace_during_lookup_never_leaves_
     assert qcache._last_item is None
     assert len(qcache) == 0
     assert qcache.get("SELECT 1") is None
+
+
+@requires_patchable_internals
+@pytest.mark.parametrize("interleave_action", ["none", "replace", "clear"])
+def test_query_cache_below_capacity_promotes_on_second_consecutive_hit(interleave_action: str) -> None:
+    """Two consecutive below-capacity hits promote into _last_item under the lock without storing stale entries."""
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self.acquires = 0
+
+        def __enter__(self) -> bool:
+            self.acquires += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, *args: Any) -> None:
+            self._inner.__exit__(*args)
+
+    qcache = cache_module.QueryCache(max_size=8)
+    counting_lock = CountingLock()
+    object.__setattr__(qcache, "_lock", counting_lock)
+
+    original = _make_cached_query("SELECT 1")
+    replacement = _make_cached_query("SELECT 1 /* v2 */")
+    other = _make_cached_query("SELECT 2")
+    lookups = 0
+
+    class SecondHitInterleavingCache(OrderedDict[str, cache_module.CachedQuery]):
+        def get(self, key: str, default: Any = None) -> Any:
+            nonlocal lookups
+            entry = super().get(key, default)
+            if entry is original:
+                lookups += 1
+                if lookups == 2 and interleave_action == "replace":
+                    qcache.set(key, replacement)
+                elif lookups == 2 and interleave_action == "clear":
+                    qcache.clear()
+            return entry
+
+    qcache._cache = SecondHitInterleavingCache()
+    qcache.set("SELECT 1", original)
+    qcache.set("SELECT 2", other)
+    initial_last = qcache._last_item
+    counting_lock.acquires = 0
+
+    assert qcache.get("SELECT 1") is original
+    assert counting_lock.acquires == 0
+    assert qcache._last_item is initial_last
+
+    qcache.get("SELECT 1")
+    if interleave_action == "none":
+        assert counting_lock.acquires == 1
+        assert qcache._last_item == ("SELECT 1", original)
+        counting_lock.acquires = 0
+        assert qcache.get("SELECT 1") is original
+        assert qcache.get("SELECT 1") is original
+        assert counting_lock.acquires == 0
+        qcache.get("SELECT 2")
+        qcache.reset_stats()
+        qcache.get("SELECT 2")
+        assert counting_lock.acquires == 0
+        assert qcache._last_item == ("SELECT 1", original)
+    elif interleave_action == "replace":
+        assert qcache._last_item == ("SELECT 1", replacement)
+        assert qcache.get("SELECT 1") is replacement
+    else:
+        assert qcache._last_item is None
+        assert len(qcache) == 0
 
 
 def test_statement_cache_holder_execute_many_cache_slot_and_lifecycle() -> None:

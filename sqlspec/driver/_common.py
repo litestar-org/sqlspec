@@ -4116,7 +4116,6 @@ def run_cached_execution(
     driver: "CommonDriverAttributesMixin",
     statement: str,
     params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
-    *,
     cached: "CachedQuery | None" = None,
 ) -> "SQLResult | Awaitable[SQLResult | None] | None":
     """Execute a raw SQL string through the driver's compiled-statement cache.

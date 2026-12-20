@@ -9,6 +9,7 @@ import sys
 import sysconfig
 import threading
 import types
+import weakref
 from typing import Any
 
 import pytest
@@ -497,6 +498,81 @@ def test_capacity_limiter_shards_semaphores_per_event_loop_and_validates_tokens(
     assert not errors
     assert len(semaphores) == 2
     assert semaphores[0] is not semaphores[1]
+
+
+async def test_capacity_limiter_cache_invalidation_and_lock_free_fast_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CapacityLimiter reuses its cached same-loop semaphore and invalidates on token and PID changes."""
+    limiter = CapacityLimiter(2)
+    initial = limiter._semaphore
+    assert limiter._semaphore is initial
+
+    if not (pool_mod.__file__ or "").endswith((".so", ".pyd")):
+
+        class CountingLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.acquires = 0
+
+            def __enter__(self) -> bool:
+                self.acquires += 1
+                return self._inner.__enter__()
+
+            def __exit__(self, *args: Any) -> None:
+                self._inner.__exit__(*args)
+
+        counting_lock = CountingLock()
+        object.__setattr__(limiter, "_lock", counting_lock)
+        async with limiter:
+            pass
+        await limiter.acquire()
+        limiter.release()
+        assert counting_lock.acquires == 0
+
+    limiter.total_tokens = 4
+    resized = limiter._semaphore
+    assert resized is not initial
+    assert limiter.total_tokens == 4
+
+    base_pid = os.getpid()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "getpid", lambda: base_pid + 777)
+        after_pid_patch = limiter._semaphore
+        assert after_pid_patch is not resized
+
+    restored = limiter._semaphore
+    assert restored is not after_pid_patch
+
+    pool_mod._fork_state.pid = base_pid + 888
+    try:
+        after_fork_state = limiter._semaphore
+        assert after_fork_state is not restored
+    finally:
+        pool_mod._refresh_fork_pid()
+    assert pool_mod._fork_state.pid == base_pid
+
+
+def test_capacity_limiter_releases_closed_loop_and_supports_no_loop_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CapacityLimiter does not pin closed event loops and isolates its no-loop fallback per PID."""
+    limiter = CapacityLimiter(2)
+    loop = asyncio.new_event_loop()
+    loop_ref = weakref.ref(loop)
+
+    async def touch() -> None:
+        async with limiter:
+            pass
+
+    loop.run_until_complete(touch())
+    loop.close()
+    del loop
+    gc.collect()
+    assert loop_ref() is None
+    assert len(limiter._semaphores) == 0
+
+    fallback = limiter._semaphore
+    assert limiter._semaphore is fallback
+    base_pid = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: base_pid + 321)
+    assert limiter._semaphore is not fallback
 
 
 async def test_async_translates_stop_iteration_in_worker_thread() -> None:

@@ -114,9 +114,16 @@ SQLSpec compiles its hot-path modules (across `core`, `driver`, `builder`, `dial
     poetry add "sqlspec[mypyc,performance]"
     ```
 
+### Packaging and pure-Python limitations
+
+- **Cross-platform lockfiles**: Precompiled wheels declare `librt>=0.17.0`, while pure-Python wheels and the source distribution omit it. If a universal lockfile resolver reads metadata from the pure-Python wheel or source distribution and installs a compiled wheel on another platform, add `librt>=0.17.0` or the `mypyc` or `performance` extra explicitly. See [Releases](../releases.md#compiled-wheel-build-hook-and-limitations) for build-hook details.
+- **Pure-Python wheels with `librt` installed**: Interpreted builds skip the unboxed `librt` row-writing loop during PostgreSQL binary `COPY` framing and use column-wise `bytes` interleaving instead. Installing `librt` alongside a pure-Python wheel does not slow down `COPY` framing, though the native `librt` speedups require a precompiled wheel.
+
 ### Measured Compiled Overhead
 
-On a compiled wheel, SQLSpec's end-to-end overhead sits within roughly 1–2% of raw `sqlite3` on repeated reads, writes, and declared-parameter queries (`tools/scripts/bench_gate.py --require-compiled`, 10,000 rows), with sub-microsecond compilation and fast warm query execution (`tools/perf_baselines/subsystems.json`):
+On a compiled wheel, SQLSpec's end-to-end overhead sits within roughly 1–2% of raw `sqlite3` on repeated reads, writes, and declared-parameter queries (`tools/scripts/bench_gate.py --require-compiled`, 10,000 rows), with sub-microsecond compilation and fast warm query execution (`tools/perf_baselines/subsystems.json`).
+
+The subsystem rows below come from a single-host snapshot (`17ee5bbf`, `2026-12-19T22:47:22-0600`) recorded before `tools/scripts/bench_subsystems.py` saved `metadata.environment`, so its CPU, OS, and Python version are not stored in the file. Absolute timings vary across hardware and filesystems. Run `bench_subsystems.py` on the same host to compare releases.
 
 | Workload | Compiled Measurement | Notes |
 | --- | --- | --- |
