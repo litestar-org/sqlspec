@@ -304,3 +304,31 @@ def test_bigquery_provide_session_detaches_driver_on_exit(body_raises: bool) -> 
             assert session.connection is client
 
     assert session.connection is _CLOSED_CONNECTION
+
+
+def test_bigquery_on_connection_create_error_propagates_directly(monkeypatch: MonkeyPatch) -> None:
+    """User hook exceptions raised by on_connection_create propagate without ImproperConfigurationError wrapping."""
+    closed = False
+
+    class _FakeBigQueryClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.project = "test-project"
+            self.default_query_job_config = None
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    def failing_hook(_connection: object) -> None:
+        msg = "hook boom"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(BigQueryConfig, "connection_type", _FakeBigQueryClient)
+    config = BigQueryConfig(
+        connection_config={"project": "test-project"}, driver_features={"on_connection_create": failing_hook}
+    )
+
+    with pytest.raises(RuntimeError, match="hook boom"):
+        config.create_connection()
+    assert closed is True
+    assert config._connection_instance is None

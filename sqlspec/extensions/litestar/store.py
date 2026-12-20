@@ -557,7 +557,7 @@ class BaseSQLSpecStore(Store, Generic[ConfigT]):
 
     @staticmethod
     def _row_value(row: object, key: str, index: int) -> Any:
-        """Return a field value from mapping, sequence, or attribute rows."""
+        """Return a field value from mapping, sequence, subscriptable record, or attribute rows."""
         if isinstance(row, Mapping):
             if key in row:
                 return row[key]
@@ -565,8 +565,24 @@ class BaseSQLSpecStore(Store, Generic[ConfigT]):
             if upper_key in row:
                 return row[upper_key]
             return None
-        if isinstance(row, (list, tuple)) and len(row) > index:
-            return row[index]
+        if isinstance(row, (list, tuple)):
+            return row[index] if len(row) > index else None
+        if hasattr(row, "__getitem__") and not isinstance(row, (str, bytes, bytearray)):
+            subscriptable = cast("Any", row)
+            try:
+                return subscriptable[key]
+            except (KeyError, TypeError, IndexError):
+                pass
+            upper_key = key.upper()
+            if upper_key != key:
+                try:
+                    return subscriptable[upper_key]
+                except (KeyError, TypeError, IndexError):
+                    pass
+            try:
+                return subscriptable[index]
+            except (KeyError, TypeError, IndexError):
+                pass
         return getattr(row, key, None)
 
     @staticmethod

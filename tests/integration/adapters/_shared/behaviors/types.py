@@ -615,6 +615,8 @@ def _column_case_sql(case: DriverCase, table: str) -> "tuple[str, str]":
             f"CREATE TABLE {table} (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(50))",
             f"INSERT INTO {table} (id, name) VALUES (?, ?)",
         )
+    if case.dialect == "snowflake":
+        return (f"CREATE TABLE {table} (id INTEGER, name VARCHAR(50))", f"INSERT INTO {table} (id, name) VALUES (?, ?)")
     return (
         f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, name VARCHAR2(50))",
         f"INSERT INTO {table} (id, name) VALUES (:1, :2)",

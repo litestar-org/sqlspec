@@ -459,6 +459,7 @@ async def _session_contract_mysqlconnector_async_store(
     pytest.importorskip("litestar")
     connection_config = _mysql_connection_config(mysql_service)
     connection_config["use_pure"] = True
+    connection_config["pool_size"] = 16
     config = MysqlConnectorAsyncConfig(connection_config=connection_config, extension_config=_STORE_EXTENSION_CONFIG)
     store = MysqlConnectorAsyncStore(config)
     await store.create_table()
@@ -491,6 +492,7 @@ async def _session_contract_mysqlconnector_sync_store(
     pytest.importorskip("litestar")
     connection_config = _mysql_connection_config(mysql_service)
     connection_config["use_pure"] = True
+    connection_config["pool_size"] = 16
     config = MysqlConnectorSyncConfig(connection_config=connection_config, extension_config=_STORE_EXTENSION_CONFIG)
     store = MysqlConnectorSyncStore(config)
     await store.create_table()

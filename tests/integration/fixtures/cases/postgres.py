@@ -500,9 +500,12 @@ def lifecycle_config_cockroach_psycopg_sync(
         *,
         pooled: bool = False,
         driver_features: "CockroachPsycopgDriverFeatures | None" = None,
+        connection_overrides: "dict[str, Any] | None" = None,
         connection_instance: object | None = None,
     ) -> "CockroachPsycopgSyncConfig":
         connection_config: dict[str, Any] = {"conninfo": _cockroach_conninfo(cockroachdb_service)}
+        if connection_overrides:
+            connection_config.update(connection_overrides)
         if pooled:
             connection_config.update({"min_size": 2, "max_size": 5})
         extra: dict[str, Any] = {}
@@ -527,9 +530,12 @@ def lifecycle_config_cockroach_psycopg_async(
         *,
         pooled: bool = False,
         driver_features: "CockroachPsycopgDriverFeatures | None" = None,
+        connection_overrides: "dict[str, Any] | None" = None,
         connection_instance: object | None = None,
     ) -> "CockroachPsycopgAsyncConfig":
         connection_config: dict[str, Any] = {"conninfo": _cockroach_conninfo(cockroachdb_service)}
+        if connection_overrides:
+            connection_config.update(connection_overrides)
         if pooled:
             connection_config.update({"min_size": 2, "max_size": 5})
         extra: dict[str, Any] = {}

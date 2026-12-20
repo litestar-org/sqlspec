@@ -302,6 +302,8 @@ async def test_store_renew_for_non_positive_contract(store_case: StoreCaseContex
 
 async def test_store_large_data_contract(store_case: StoreCaseContext) -> None:
     """Stores round-trip payloads larger than 1MB."""
+    if not store_case.case.supports_large_data:
+        pytest.skip(f"{store_case.case.id} does not support >1MB parameterized LOB writes")
     await assert_store_large_data_contract(store_case.store)
 
 

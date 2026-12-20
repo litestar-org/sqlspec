@@ -315,10 +315,10 @@ def migration_config_pydrda_async(pydrda_connection_config: "dict[str, Any]") ->
 
 
 @pytest.fixture
-def contract_snowflake_driver(snowflake_config: "SnowflakeConfig") -> "Generator[SnowflakeDriver, None, None]":
-    """Provide a fresh Snowflake driver with a clean contract_items table."""
+def contract_snowflake_driver(snowflake_live_config: "SnowflakeConfig") -> "Generator[SnowflakeDriver, None, None]":
+    """Provide a fresh live Snowflake driver with a clean contract_items table."""
     pytest.importorskip("snowflake.connector")
-    with snowflake_config.provide_session() as driver:
+    with snowflake_live_config.provide_session() as driver:
         driver.execute_script("DROP TABLE IF EXISTS contract_items")
         driver.execute_script(DUCKDB_CONTRACT_TABLE.create_sql)
         with contextlib.suppress(Exception):

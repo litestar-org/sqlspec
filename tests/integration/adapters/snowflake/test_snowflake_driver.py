@@ -88,6 +88,63 @@ def test_snowflake_catalog_wire_query(snowflake_session: "SnowflakeDriver", snow
     assert tables == [{"table_name": snowflake_items}]
 
 
+def test_snowflake_select_to_storage_with_batch_size(
+    snowflake_session: "SnowflakeDriver", snowflake_items: str, tmp_path: Any
+) -> None:
+    """Export Snowflake rows to local Parquet while forwarding batch_size kwargs."""
+    import pyarrow.parquet as pq
+
+    snowflake_session.execute_many(
+        f"INSERT INTO {snowflake_items} VALUES (?, ?, ?)", [(1, "alpha", 10), (2, "beta", 20), (3, "gamma", 30)]
+    )
+    destination = str(tmp_path / "snowflake_export.parquet")
+    job = snowflake_session.select_to_storage(
+        f"SELECT id, name, amount FROM {snowflake_items} ORDER BY id", destination, format_hint="parquet", batch_size=2
+    )
+    assert job.telemetry["rows_processed"] == 3
+    exported = pq.read_table(destination)
+    assert exported.to_pylist() == [
+        {"id": 1, "name": "alpha", "amount": 10},
+        {"id": 2, "name": "beta", "amount": 20},
+        {"id": 3, "name": "gamma", "amount": 30},
+    ]
+
+
+def test_snowflake_on_connection_create_hook_and_error_propagation(snowflake_connection_config: dict[str, Any]) -> None:
+    """on_connection_create invokes for new physical connections and propagates hook failures."""
+    from sqlspec.adapters.snowflake import SnowflakeConfig
+
+    hook_calls = 0
+
+    def hook(connection: object) -> None:
+        nonlocal hook_calls
+        hook_calls += 1
+
+    config = SnowflakeConfig(
+        connection_config=dict(snowflake_connection_config), driver_features={"on_connection_create": hook}
+    )
+    try:
+        with config.provide_session() as session:
+            assert session.select_value("SELECT 1") == 1
+        assert hook_calls >= 1
+    finally:
+        config.close_pool()
+
+    def failing_hook(connection: object) -> None:
+        msg = "hook boom"
+        raise RuntimeError(msg)
+
+    failing_config = SnowflakeConfig(
+        connection_config=dict(snowflake_connection_config), driver_features={"on_connection_create": failing_hook}
+    )
+    try:
+        with pytest.raises(RuntimeError, match="hook boom"), failing_config.provide_session() as session:
+            session.execute("SELECT 1")
+    finally:
+        with contextlib.suppress(Exception):
+            failing_config.close_pool()
+
+
 async def test_snowflake_live_extension_stores_round_trip(snowflake_live_connection_config: dict[str, Any]) -> None:
     """Litestar and ADK stores persist session payloads through native Snowflake sessions."""
     from sqlspec.adapters.snowflake import SnowflakeConfig

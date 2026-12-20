@@ -227,6 +227,9 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
         processed_statement, features = apply_driver_features(
             statement_config, driver_features, paramstyle=normalized_static["paramstyle"]
         )
+        self._user_connection_hook: Callable[[SnowflakeConnection], None] | None = features.pop(
+            "on_connection_create", None
+        )
         super().__init__(
             connection_config=raw,
             connection_instance=connection_instance,
@@ -254,6 +257,8 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
                 raise create_mapped_exception(exc) from exc
             raise
         try:
+            if self._user_connection_hook is not None:
+                self._user_connection_hook(connection)
             self.get_observability_runtime().emit_connection_create_sync(connection)
         except BaseException:
             connection.close()
@@ -325,6 +330,7 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
             timeout=self.connection_config.get("pool_timeout", 30.0),
             recycle_seconds=self.connection_config.get("pool_recycle_seconds", 3600),
             health_check_interval=self.connection_config.get("health_check_interval", 60.0),
+            on_connection_create=self._user_connection_hook,
             observability_runtime=self.get_observability_runtime(),
         )
 

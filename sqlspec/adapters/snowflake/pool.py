@@ -1,8 +1,9 @@
 """Bounded exclusive Snowflake connection pooling."""
 
+import contextlib
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast, final
 
 from mypy_extensions import mypyc_attr
@@ -24,7 +25,7 @@ __all__ = ("SnowflakeConnectionPool",)
 class SnowflakeConnectionPool(SyncBoundedConnectionPool):
     """Own bounded exclusive sessions and reuse healthy handles between leases."""
 
-    __slots__ = ("_connection_parameters",)
+    __slots__ = ("_connection_parameters", "_on_connection_create")
 
     def __init__(
         self,
@@ -35,10 +36,12 @@ class SnowflakeConnectionPool(SyncBoundedConnectionPool):
         timeout: object = 30.0,
         recycle_seconds: object = 3600,
         health_check_interval: object = 60.0,
+        on_connection_create: "Callable[[SnowflakeConnection], None] | None" = None,
         observability_runtime: "ObservabilityRuntime | None" = None,
     ) -> None:
         """Configure capacity, idle health checks, recycling, and connection observability."""
         self._connection_parameters = dict(connection_parameters)
+        self._on_connection_create = on_connection_create
         super().__init__(
             min_size=min_size,
             max_size=max_size,
@@ -74,13 +77,21 @@ class SnowflakeConnectionPool(SyncBoundedConnectionPool):
         if connector is None:
             raise MissingDependencyError(package="snowflake-connector-python", install_package="snowflake")
         try:
-            return cast(
+            connection = cast(
                 "SnowflakeConnection", connector.connect(**normalize_connection_params(self._connection_parameters))
             )
         except Exception as exc:
             if is_snowflake_error(exc):
                 raise with_cause(create_mapped_exception(exc), exc) from exc
             raise
+        if self._on_connection_create is not None:
+            try:
+                self._on_connection_create(connection)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    connection.close()
+                raise
+        return connection
 
     def _is_connection_alive(self, connection: "SnowflakeConnection") -> bool:
         try:

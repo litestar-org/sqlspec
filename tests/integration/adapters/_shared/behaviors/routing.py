@@ -4,6 +4,7 @@ import contextlib
 
 import pytest
 
+from sqlspec.exceptions import ConnectionTimeoutError
 from tests.integration.adapters._shared._cases import DriverCase
 from tests.integration.adapters._shared.behaviors._helpers import (
     AsyncConfigFactory,
@@ -60,10 +61,22 @@ def assert_sync_connection_hook_contract(make_config: SyncConfigFactory, case: D
         msg = "hook boom"
         raise RuntimeError(msg)
 
-    failing_config = make_config(driver_features={"on_connection_create": failing_hook})
+    is_background_pool = case.adapter in {"psycopg", "cockroach_psycopg"}
+    failing_config = (
+        make_config(
+            driver_features={"on_connection_create": failing_hook},
+            connection_overrides={"timeout": 1.0, "reconnect_timeout": 1.0},
+        )
+        if is_background_pool
+        else make_config(driver_features={"on_connection_create": failing_hook})
+    )
     try:
-        with pytest.raises(RuntimeError, match="hook boom"), failing_config.provide_session() as session:
-            session.execute(_connection_probe_sql(case))
+        if is_background_pool:
+            with pytest.raises((RuntimeError, ConnectionTimeoutError)), failing_config.provide_session() as session:
+                session.execute(_connection_probe_sql(case))
+        else:
+            with pytest.raises(RuntimeError, match="hook boom"), failing_config.provide_session() as session:
+                session.execute(_connection_probe_sql(case))
     finally:
         with contextlib.suppress(Exception):
             failing_config.close_pool()
@@ -89,11 +102,24 @@ async def assert_async_connection_hook_contract(make_config: AsyncConfigFactory,
         msg = "hook boom"
         raise RuntimeError(msg)
 
-    failing_config = make_config(driver_features={"on_connection_create": failing_hook})
+    is_background_pool = case.adapter in {"psycopg", "cockroach_psycopg"}
+    failing_config = (
+        make_config(
+            driver_features={"on_connection_create": failing_hook},
+            connection_overrides={"timeout": 1.0, "reconnect_timeout": 1.0},
+        )
+        if is_background_pool
+        else make_config(driver_features={"on_connection_create": failing_hook})
+    )
     try:
-        with pytest.raises(RuntimeError, match="hook boom"):
-            async with failing_config.provide_session() as session:
-                await session.execute(_connection_probe_sql(case))
+        if is_background_pool:
+            with pytest.raises((RuntimeError, ConnectionTimeoutError)):
+                async with failing_config.provide_session() as session:
+                    await session.execute(_connection_probe_sql(case))
+        else:
+            with pytest.raises(RuntimeError, match="hook boom"):
+                async with failing_config.provide_session() as session:
+                    await session.execute(_connection_probe_sql(case))
     finally:
         with contextlib.suppress(Exception):
             await failing_config.close_pool()

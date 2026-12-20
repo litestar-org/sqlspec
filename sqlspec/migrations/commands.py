@@ -1928,7 +1928,12 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
         if retained:
             return sql.delete().from_(self.tracker.version_table).where_not_in("version_num", sorted(retained))
-        return sql.delete().from_(self.tracker.version_table)
+        delete_query = sql.delete().from_(self.tracker.version_table)
+        statement_config = getattr(self.config, "statement_config", None)
+        dialect = str(getattr(statement_config, "dialect", "") or "").lower()
+        if dialect in {"bigquery", "spanner"}:
+            return delete_query.where("TRUE")
+        return delete_query
 
     @staticmethod
     def _plan_stamp_targets(

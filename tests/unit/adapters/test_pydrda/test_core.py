@@ -539,3 +539,71 @@ class _SyncCloseAsyncCursor:
 
     def close(self) -> None:
         self.closed = True
+
+
+def test_force_close_sync_connection_sets_socket_timeout_and_closes_on_timeout() -> None:
+    """force_close_sync_connection bounds blocking RDBRLLBCK teardown and always closes the raw socket."""
+    from sqlspec.adapters.pydrda.core import force_close_sync_connection
+
+    class _StubSocket:
+        def __init__(self) -> None:
+            self.timeouts: list[float | None] = []
+            self.closed = False
+
+        def settimeout(self, timeout: float | None) -> None:
+            self.timeouts.append(timeout)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _StubConnection:
+        def __init__(self) -> None:
+            self.sock = _StubSocket()
+
+        def close(self) -> None:
+            msg = "timed out waiting for RDBRLLBCK"
+            raise TimeoutError(msg)
+
+    conn = _StubConnection()
+    force_close_sync_connection(conn)
+    assert conn.sock.timeouts == [2.0]
+    assert conn.sock.closed is True
+
+
+async def test_force_close_async_connection_bounds_hanging_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """force_close_async_connection cancels a hung protocol close and still closes socket and writer."""
+    import asyncio
+
+    from sqlspec.adapters.pydrda import core as pydrda_core
+
+    monkeypatch.setattr(pydrda_core, "_FORCE_CLOSE_TIMEOUT_SECONDS", 0.05)
+
+    class _StubWriter:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _StubSock:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _HungAsyncConnection:
+        def __init__(self) -> None:
+            self.sock = _StubSock()
+            self.writer = _StubWriter()
+
+        async def close(self) -> None:
+            await asyncio.sleep(10.0)
+
+    conn = _HungAsyncConnection()
+    await pydrda_core.force_close_async_connection(conn)
+    assert conn.sock.closed is True
+    assert conn.writer.closed is True

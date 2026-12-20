@@ -29,8 +29,6 @@ else:
 __all__ = (
     "MSSQL_MIGRATION_LOGIN",
     "MSSQL_MIGRATION_PASSWORD",
-    "_session_contract_mssql_python_store",
-    "_session_contract_pymssql_store",
     "arrow_odbc_mssql_config",
     "contract_mssql_python_store",
     "contract_pymssql_store",
@@ -142,9 +140,9 @@ def events_config_pymssql(mssql_service: MSSQLService, tmp_path: Path) -> "Calla
     return make
 
 
-@pytest.fixture(scope="session")
-async def _session_contract_mssql_python_store(mssql_service: MSSQLService) -> "AsyncGenerator[MssqlPythonStore, None]":
-    """Provide a session-scoped mssql-python Litestar store with table created once per worker."""
+@pytest.fixture
+async def contract_mssql_python_store(mssql_service: MSSQLService) -> "AsyncGenerator[MssqlPythonStore, None]":
+    """Provide a clean mssql-python Litestar store with an isolated table schema per test."""
     pytest.importorskip("mssql_python")
     pytest.importorskip("litestar")
     config = MssqlPythonConfig(
@@ -154,7 +152,10 @@ async def _session_contract_mssql_python_store(mssql_service: MSSQLService) -> "
     with contextlib.suppress(Exception):
         with config.provide_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
+                cur.execute(
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks; "
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}"
+                )
             conn.commit()
     await store.create_table()
     try:
@@ -171,20 +172,8 @@ async def _session_contract_mssql_python_store(mssql_service: MSSQLService) -> "
 
 
 @pytest.fixture
-async def contract_mssql_python_store(
-    _session_contract_mssql_python_store: "MssqlPythonStore",
-) -> "AsyncGenerator[MssqlPythonStore, None]":
-    """Provide a clean mssql-python Litestar store for each contract test."""
-    try:
-        yield _session_contract_mssql_python_store
-    finally:
-        with contextlib.suppress(Exception):
-            await _session_contract_mssql_python_store.delete_all()
-
-
-@pytest.fixture(scope="session")
-async def _session_contract_pymssql_store(mssql_service: MSSQLService) -> "AsyncGenerator[PymssqlStore, None]":
-    """Provide a session-scoped pymssql Litestar store with table created once per worker."""
+async def contract_pymssql_store(mssql_service: MSSQLService) -> "AsyncGenerator[PymssqlStore, None]":
+    """Provide a clean pymssql Litestar store with an isolated table schema per test."""
     pytest.importorskip("pymssql")
     pytest.importorskip("litestar")
     config = PymssqlConfig(
@@ -194,7 +183,10 @@ async def _session_contract_pymssql_store(mssql_service: MSSQLService) -> "Async
     with contextlib.suppress(Exception):
         with config.provide_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
+                cur.execute(
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks; "
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}"
+                )
             conn.commit()
     await store.create_table()
     try:
@@ -208,18 +200,6 @@ async def _session_contract_pymssql_store(mssql_service: MSSQLService) -> "Async
                     cur.execute(f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}")
                 conn.commit()
         config.close_pool()
-
-
-@pytest.fixture
-async def contract_pymssql_store(
-    _session_contract_pymssql_store: "PymssqlStore",
-) -> "AsyncGenerator[PymssqlStore, None]":
-    """Provide a clean pymssql Litestar store for each contract test."""
-    try:
-        yield _session_contract_pymssql_store
-    finally:
-        with contextlib.suppress(Exception):
-            await _session_contract_pymssql_store.delete_all()
 
 
 @pytest.fixture(scope="session")

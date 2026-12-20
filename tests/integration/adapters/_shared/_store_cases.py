@@ -25,6 +25,7 @@ class StoreCase:
     adapter: str
     marks: tuple[Mark | MarkDecorator, ...] = ()
     supports_concurrent_writes: bool = False
+    supports_large_data: bool = True
 
 
 @dataclass(frozen=True)
@@ -56,8 +57,20 @@ STORE_CASES = (
     StoreCase("oracledb-sync", "contract_oracle_sync_store", "oracledb", marks=()),
     StoreCase("db2-sync", "contract_db2_sync_store", "db2", marks=(DB2_MARK, DB2_XDIST_MARK)),
     StoreCase("db2-async", "contract_db2_async_store", "db2", marks=(DB2_MARK, DB2_XDIST_MARK)),
-    StoreCase("pydrda-sync", "contract_pydrda_sync_store", "pydrda", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK)),
-    StoreCase("pydrda-async", "contract_pydrda_async_store", "pydrda", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK)),
+    StoreCase(
+        "pydrda-sync",
+        "contract_pydrda_sync_store",
+        "pydrda",
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK),
+        supports_large_data=False,
+    ),
+    StoreCase(
+        "pydrda-async",
+        "contract_pydrda_async_store",
+        "pydrda",
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK),
+        supports_large_data=False,
+    ),
 )
 
 STORE_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for case in STORE_CASES)

@@ -626,10 +626,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         partitioner: dict[str, object] | None = None,
         format_hint: "StorageFormat | None" = None,
         telemetry: "StorageTelemetry | None" = None,
+        **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Stream a query to object storage through the Arrow bridge."""
         self._require_capability("arrow_export_enabled")
-        result = self._select_for_storage(statement, *parameters, statement_config=statement_config)
+        result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
         payload = self._write_storage_result(
             result, destination, format_hint=format_hint, pipeline=self._storage_pipeline()
         )

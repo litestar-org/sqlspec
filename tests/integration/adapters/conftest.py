@@ -14,21 +14,17 @@ from tests.integration.adapters._shared import (
 if TYPE_CHECKING:
     from _pytest.nodes import Node
 
-_WORKER_ISOLATED_FAMILIES: frozenset[str] = frozenset({
-    "adbc",
-    "cockroach",
-    "duckdb",
-    "mssql",
-    "mysql",
-    "oracle",
-    "postgres",
-    "sqlite",
-})
+_WORKER_ISOLATED_FAMILIES: frozenset[str] = frozenset({"adbc", "duckdb", "sqlite"})
 _FAMILY_XDIST_GROUPS: dict[str, str] = {
     "bigquery": "bigquery",
+    "cockroach": "cockroach",
     "databricks": "databricks",
     "db2": "db2",
     "gizmosql": "gizmosql",
+    "mssql": "mssql",
+    "mysql": "mysql",
+    "oracle": "oracle",
+    "postgres": "postgres",
     "pydrda": "db2",
     "snowflake": "snowflake",
     "spanner": "spanner",

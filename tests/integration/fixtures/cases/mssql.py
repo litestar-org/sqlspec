@@ -169,9 +169,9 @@ def migration_config_pymssql(mssql_migration_connection_config: dict[str, Any]) 
     return make
 
 
-@pytest.fixture(scope="session")
-async def _session_contract_arrow_odbc_store(mssql_service: MSSQLService) -> "AsyncGenerator[ArrowOdbcStore, None]":
-    """Provide a session-scoped arrow-odbc SQL Server Litestar store with table created once per worker."""
+@pytest.fixture
+async def contract_arrow_odbc_store(mssql_service: MSSQLService) -> "AsyncGenerator[ArrowOdbcStore, None]":
+    """Provide a clean arrow-odbc SQL Server Litestar store with an isolated table schema per test."""
     pytest.importorskip("arrow_odbc")
     pytest.importorskip("pyarrow")
     pytest.importorskip("litestar")
@@ -184,8 +184,8 @@ async def _session_contract_arrow_odbc_store(mssql_service: MSSQLService) -> "As
     with contextlib.suppress(Exception):
         with config.provide_session() as driver:
             driver.execute_script(
-                f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}; "
-                f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks;"
+                f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks; "
+                f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE};"
             )
             driver.commit()
     await store.create_table()
@@ -197,23 +197,11 @@ async def _session_contract_arrow_odbc_store(mssql_service: MSSQLService) -> "As
         with contextlib.suppress(Exception):
             with config.provide_session() as driver:
                 driver.execute_script(
-                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}; "
-                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks;"
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks; "
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE};"
                 )
                 driver.commit()
         config.close_pool()
-
-
-@pytest.fixture
-async def contract_arrow_odbc_store(
-    _session_contract_arrow_odbc_store: "ArrowOdbcStore",
-) -> "AsyncGenerator[ArrowOdbcStore, None]":
-    """Provide a clean arrow-odbc SQL Server Litestar store for each contract test."""
-    try:
-        yield _session_contract_arrow_odbc_store
-    finally:
-        with contextlib.suppress(Exception):
-            await _session_contract_arrow_odbc_store.delete_all()
 
 
 @pytest.fixture
@@ -270,7 +258,6 @@ def adk_store_pymssql(mssql_service: MSSQLService) -> "Callable[..., Any]":
 
 
 __all__ = (
-    "_session_contract_arrow_odbc_store",
     "adk_store_arrow_odbc_mssql",
     "adk_store_mssql_python",
     "adk_store_pymssql",

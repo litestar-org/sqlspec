@@ -234,3 +234,35 @@ def test_invalid_table_name_rejected(table_name: str) -> None:
 @pytest.mark.parametrize("table_name", ["sess", "litestar_session", "_x1"])
 def test_valid_table_name_accepted(table_name: str) -> None:
     BaseSQLSpecStore._ensure_table_name(table_name)
+
+
+def test_row_value_supports_subscriptable_record_rows() -> None:
+    """_row_value extracts values from C-style subscriptable records not inheriting Mapping or tuple."""
+
+    class _RecordLike:
+        def __init__(self, values: dict[str, object]) -> None:
+            self._values = values
+            self._ordered = tuple(values.values())
+
+        def __getitem__(self, key: str | int) -> object:
+            if isinstance(key, int):
+                return self._ordered[key]
+            return self._values[key]
+
+    record = _RecordLike({"data": b"payload", "expires_at": 42})
+    assert BaseSQLSpecStore._row_value(record, "data", 0) == b"payload"
+    assert BaseSQLSpecStore._row_value(record, "expires_at", 1) == 42
+
+    upper_record = _RecordLike({"DATA": b"upper-payload"})
+    assert BaseSQLSpecStore._row_value(upper_record, "data", 0) == b"upper-payload"
+
+    class _IndexOnlyRow:
+        def __init__(self, values: tuple[object, ...]) -> None:
+            self._values = values
+
+        def __getitem__(self, key: int) -> object:
+            return self._values[key]
+
+    index_row = _IndexOnlyRow((b"indexed", 99))
+    assert BaseSQLSpecStore._row_value(index_row, "data", 0) == b"indexed"
+    assert BaseSQLSpecStore._row_value(index_row, "expires_at", 1) == 99

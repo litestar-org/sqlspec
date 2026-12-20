@@ -41,7 +41,7 @@ async def _drop_merge_table_async(driver: AsyncContractDriver, case: DriverCase,
 
 
 def _merge_dialect(case: DriverCase) -> str:
-    return case.dialect if case.dialect in {"db2", "oracle"} else "postgres"
+    return case.dialect if case.dialect in {"db2", "oracle", "snowflake"} else "postgres"
 
 
 def _merge_table_sql(case: DriverCase, table: str) -> str:
@@ -492,6 +492,19 @@ def _table_fixtures_merge_ddl(case: DriverCase, table: str) -> "tuple[str, str, 
         select_sql = f'SELECT "id", "scope_id", "rule_key", "enabled", "created_at" FROM "{table}" ORDER BY "id"'
         drop_sql = f'DROP TABLE "{table}"'
         return create_sql, select_sql, drop_sql, False
+    if case.dialect in {"postgres", "postgresql"}:
+        create_sql = (
+            f'CREATE TABLE "{table}" ('
+            '"id" INTEGER PRIMARY KEY, '
+            '"scope_id" INTEGER NOT NULL, '
+            '"rule_key" VARCHAR(64) NOT NULL, '
+            '"enabled" BOOLEAN NOT NULL, '
+            '"created_at" VARCHAR(32) NOT NULL, '
+            'CONSTRAINT uq_fix_multi_scope_rule UNIQUE ("scope_id", "rule_key"))'
+        )
+        select_sql = f'SELECT "id", "scope_id", "rule_key", "enabled", "created_at" FROM "{table}" ORDER BY "id"'
+        drop_sql = f'DROP TABLE IF EXISTS "{table}"'
+        return create_sql, select_sql, drop_sql, True
     create_sql = (
         f"CREATE TABLE [{table}] ("
         "id INT IDENTITY(1,1) PRIMARY KEY, "

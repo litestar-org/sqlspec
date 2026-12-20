@@ -344,3 +344,20 @@ def test_migrations_and_durable_events_keep_primary_in_replica_scope(tmp_path: P
     with reader.provide_session() as session:
         assert session.select_value("SELECT COUNT(*) FROM sqlite_master WHERE name='sqlspec_event_queue'") == 0
     primary.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("dialect", "expects_where_true"), [("spanner", True), ("bigquery", True), ("sqlite", False), ("postgres", False)]
+)
+def test_build_stamp_clear_sql_adds_where_true_for_dialects_requiring_delete_filter(
+    tmp_path: Path, dialect: str, expects_where_true: bool
+) -> None:
+    """_build_stamp_clear_sql emits WHERE TRUE when stamping Spanner or BigQuery without retained rows."""
+    config = SqliteConfig(
+        connection_config={"database": str(tmp_path / "stamp.db")}, migration_config={"script_location": str(tmp_path)}
+    )
+    config.statement_config = config.statement_config.replace(dialect=dialect)
+    commands = SyncMigrationCommands(config)
+    built_sql = " ".join(commands._build_stamp_clear_sql(set()).build().sql.upper().split())
+    assert ("WHERE TRUE" in built_sql) is expects_where_true
+    config.close_pool()

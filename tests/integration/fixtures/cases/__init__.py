@@ -85,7 +85,6 @@ from tests.integration.fixtures.cases.enterprise import (
     migration_config_teradata,
 )
 from tests.integration.fixtures.cases.mssql import (
-    _session_contract_arrow_odbc_store,
     adk_store_arrow_odbc_mssql,
     adk_store_mssql_python,
     adk_store_pymssql,
@@ -228,7 +227,6 @@ __all__ = (
     "_session_contract_aiomysql_store",
     "_session_contract_aiosqlite_config",
     "_session_contract_aiosqlite_store",
-    "_session_contract_arrow_odbc_store",
     "_session_contract_asyncmy_store",
     "_session_contract_asyncpg_store",
     "_session_contract_db2_async_store",
