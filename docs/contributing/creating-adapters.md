@@ -262,9 +262,10 @@ Below is a minimal synchronous driver skeleton demonstrating the required `SyncD
 
 ## Testing and Quality Gates
 
-1. **Unit Tests (`tests/unit/adapters/test_<adapter>/`)**: Verify configuration normalization, `apply_driver_features`, statement compilation, exception mapping, and type conversion without live database containers.
-2. **Shared Family Contract Tests (`tests/integration/adapters/<family>/test_shared.py`)**: Run multi-driver behavioral contracts across adapters in the same database family.
-3. **Driver Integration Tests (`tests/integration/adapters/<family>/<driver>/`)**: Verify connection pooling, transactions, savepoints, `execute_many`, `select_to_arrow`, and extension stores against `pytest-databases` container fixtures.
+1. **Adapter Unit Contracts (`tests/unit/adapters/_contracts/`)**: Register every new adapter in `ADAPTER_SPECS` inside `tests/unit/adapters/_contracts/_registry.py` using `AdapterSpec` and `AdapterVariantSpec` (with lazy `(ImportError, OSError)`-safe loaders for optional native drivers). The parameterized contract suite verifies config defaults, cache-hit executors, connection pools, tenant wiring, Litestar/Events stores, data dictionaries, migration trackers, session lifecycle, and driver behavior across all built-in adapters; `@pytest.mark.repo_meta` tests enforce 100% registry completeness against `sqlspec/adapters/*`.
+2. **Adapter-Specific Unit Tests (`tests/unit/adapters/test_<adapter>/`)**: Keep adapter-unique tests in the owning `test_<adapter>/` package (never as loose root `tests/unit/adapters/test_*.py` files) to verify adapter-specific dialect quirks, wire framing, and custom type conversion without live database containers.
+3. **Shared Family Contract Tests (`tests/integration/adapters/<family>/test_shared.py`)**: Run multi-driver behavioral contracts across adapters in the same database family.
+4. **Driver Integration Tests (`tests/integration/adapters/<family>/<driver>/`)**: Verify connection pooling, transactions, savepoints, `execute_many`, `select_to_arrow`, and extension stores against `pytest-databases` container fixtures.
 
 Run all repository quality gates before submitting a pull request:
 
