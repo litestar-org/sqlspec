@@ -133,7 +133,7 @@ The option follows declared Struct fields through optional fields, lists, tuples
 and mapping values. Use encoded names inside tagged unions. When the Python and
 encoded names both appear, the encoded name wins.
 
-## Single-Pass JSON Decoding, `rename=`/`kw_only`, Generics, and Tagged Unions
+## Single-Pass JSON Decoding, Rename and Keyword-Only Structs, Generics, and Tagged Unions
 
 When converting JSON columns or wire payloads with `sqlspec.utils.schema.to_value_type()`, `msgspec.Struct` targets decode `str`, `bytes`, `bytearray`, and `memoryview` values in a single C-level `msgspec.json.Decoder.decode()` pass without materializing an intermediate dictionary. When a `rename=` Struct receives Python field names in JSON, `to_value_type()` falls back cleanly to alias normalization.
 

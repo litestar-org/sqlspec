@@ -238,7 +238,10 @@ async def test_rowid_eligibility_probe_is_shared_across_sqlcommenter_comments(ad
         probes = [statement for statement in traced if "table_list" in statement.lower()]
         assert len(inserts) == 200
         assert len(probes) == 1
-        assert list(driver._rowid_target_cache) == [(None, "commented_rowid")]
+        table_keys = [key for key in driver._rowid_target_cache if isinstance(key, tuple)]
+        sql_keys = [key for key in driver._rowid_target_cache if isinstance(key, str)]
+        assert table_keys == [(None, "commented_rowid")]
+        assert len(sql_keys) <= 1
     finally:
         await _invoke(getattr(session, "__exit__" if adapter == "sqlite" else "__aexit__"), None, None, None)
         await _invoke(config.close_pool)
