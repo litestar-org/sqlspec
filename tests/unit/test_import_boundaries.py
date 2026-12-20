@@ -61,7 +61,15 @@ _ALLOWED_CROSS_EXTENSION_RUNTIME_IMPORTS: frozenset[tuple[str, str]] = frozenset
     ("extensions/litestar/channels.py", "sqlspec.extensions.events._buffer"),
 })
 
-_GUARDED_OPTIONAL_RUNTIME_MODULES: frozenset[str] = frozenset({"uuid_utils", "pgvector"})
+_GUARDED_OPTIONAL_RUNTIME_MODULES: frozenset[str] = frozenset({
+    "anyio",
+    "pgvector",
+    "rloop",
+    "uuid_utils",
+    "uvloop",
+    "winloop",
+    "zuvloop",
+})
 
 _ALLOWED_EAGER_UPWARD_LAYER_IMPORTS: frozenset[tuple[str, str]] = frozenset({
     ("base.py", "sqlspec.extensions.events._channel"),

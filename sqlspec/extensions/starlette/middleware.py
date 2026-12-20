@@ -6,7 +6,6 @@ import sys
 from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-from anyio import CancelScope
 from starlette.datastructures import MutableHeaders
 from starlette.requests import HTTPConnection, Request
 
@@ -24,6 +23,7 @@ from sqlspec.extensions.starlette._utils import (
     pop_state_value,
     set_state_value,
 )
+from sqlspec.utils.concurrency import shield_cleanup
 from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.routing import (
     RoutingContext,
@@ -166,8 +166,7 @@ class SQLSpecTransactionMiddleware:
                 for state, _ in self._state_entries:
                     if self._has_active_transaction(request, state):
                         try:
-                            with CancelScope(shield=True):
-                                await self._finalize(request, state, False)
+                            await shield_cleanup(self._finalize(request, state, False))
                         except BaseException as cleanup_error:
                             body_error.add_note(f"Request transaction rollback failed ({type(cleanup_error).__name__})")
                 raise

@@ -698,9 +698,29 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Schema dump and struct-aware conversion are already compiled and actively optimized.",
     },
+    "sqlspec/utils/concurrency/_loops.py": {
+        "classification": "compile_now",
+        "reason": "Universal lazy event loop backend discovery, GIL quarantine, and asyncio.Runner helpers compile without eager third-party loop imports.",
+    },
+    "sqlspec/utils/concurrency/_portal.py": {
+        "classification": "compile_now",
+        "reason": "Thread-safe background event-loop portal provider and singleton manager compile natively.",
+    },
+    "sqlspec/utils/concurrency/_pool.py": {
+        "classification": "compile_now",
+        "reason": "Hot async/sync bridge, managed executor pool, loop-sharded resources, and CapacityLimiter compile natively.",
+    },
+    "sqlspec/utils/concurrency/_tasks.py": {
+        "classification": "compile_now",
+        "reason": "Native asyncio cleanup shielding and cancellation checkpoint helpers compile natively.",
+    },
+    "sqlspec/utils/portal.py": {
+        "classification": "compile_now",
+        "reason": "Compiled compatibility shim re-exporting sqlspec.utils.concurrency._portal.",
+    },
     "sqlspec/utils/sync_tools.py": {
         "classification": "compile_now",
-        "reason": "Hot async bridge helpers are already in the include set.",
+        "reason": "Compiled compatibility shim re-exporting sqlspec.utils.concurrency._pool.",
     },
     "sqlspec/utils/env.py": {
         "classification": "compile_now",

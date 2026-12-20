@@ -4,13 +4,13 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import rich_click as click
 from litestar.cli._utils import LitestarGroup
 
 from sqlspec.cli import add_migration_commands
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
+from sqlspec.utils.concurrency import run_async
 
 if TYPE_CHECKING:
     from litestar import Litestar
@@ -86,7 +86,7 @@ def add_sessions_delete_expired_command() -> None:
         async def _delete_expired() -> int:
             return await store.delete_expired()
 
-        count = anyio.run(_delete_expired)
+        count = run_async(_delete_expired())
 
         if count > 0:
             if verbose:
