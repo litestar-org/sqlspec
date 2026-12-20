@@ -13,7 +13,6 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import _GeneratorContextManager
 
 __all__ = ("SqlanywhereConnectionPool",)
 
@@ -26,14 +25,6 @@ class SqlanywhereConnectionPool(SyncTaskConnectionPool):
     """Thread-local connection manager for SAP SQL Anywhere over sqlanydb."""
 
     __slots__ = ()
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> SqlanywhereConnection: ...
-
-        def new_connection(self) -> SqlanywhereConnection: ...
-
-        def get_connection(self) -> _GeneratorContextManager[SqlanywhereConnection]: ...
 
     def __init__(
         self,

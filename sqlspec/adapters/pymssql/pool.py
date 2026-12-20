@@ -10,7 +10,6 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import _GeneratorContextManager
 
 __all__ = ("PymssqlConnectionPool",)
 
@@ -24,18 +23,6 @@ class PymssqlConnectionPool(SyncTaskConnectionPool):
     """Thread-local and task-scoped connection manager for pymssql."""
 
     __slots__ = ()
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> PymssqlConnection: ...
-
-        def new_connection(self) -> PymssqlConnection: ...
-
-        def get_connection(self) -> _GeneratorContextManager[PymssqlConnection]: ...
-
-        def _get_thread_connection(self) -> PymssqlConnection: ...
-
-        def _create_connection(self) -> PymssqlConnection: ...
 
     def __init__(
         self,
@@ -62,6 +49,10 @@ class PymssqlConnectionPool(SyncTaskConnectionPool):
             close_on_context_error=True,
             zero_disables_health_check=True,
         )
+
+    def new_connection(self) -> PymssqlConnection:
+        """Open a standalone pymssql connection owned by the caller."""
+        return cast("PymssqlConnection", super().new_connection())
 
     def _open_connection(self) -> PymssqlConnection:
         return cast("PymssqlConnection", pymssql.connect(**self._connection_parameters))

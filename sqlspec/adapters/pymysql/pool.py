@@ -10,7 +10,6 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import _GeneratorContextManager
 
 __all__ = ("PyMysqlConnectionPool",)
 
@@ -26,14 +25,6 @@ class PyMysqlConnectionPool(SyncTaskConnectionPool):
     """Thread-local and task-scoped connection manager for PyMySQL."""
 
     __slots__ = ("_connection_factory", "_read_only")
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> PyMysqlConnection: ...
-
-        def new_connection(self) -> PyMysqlConnection: ...
-
-        def get_connection(self) -> _GeneratorContextManager[PyMysqlConnection]: ...
 
     def __init__(
         self,
@@ -68,6 +59,10 @@ class PyMysqlConnectionPool(SyncTaskConnectionPool):
             close_on_context_error=False,
             reset_session_on_release=reset_session_on_release,
         )
+
+    def new_connection(self) -> PyMysqlConnection:
+        """Open a standalone PyMySQL connection owned by the caller."""
+        return cast("PyMysqlConnection", super().new_connection())
 
     def _open_connection(self) -> PyMysqlConnection:
         if self._connection_factory is not None:

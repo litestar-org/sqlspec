@@ -13,7 +13,6 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import _GeneratorContextManager
 
 __all__ = ("Pg8000ConnectionPool",)
 
@@ -41,14 +40,6 @@ class Pg8000ConnectionPool(SyncTaskConnectionPool):
     """
 
     __slots__ = ("_auth_token_provider", "_autocommit", "_connection_factory", "_connection_initializer", "_read_only")
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> Pg8000Connection: ...
-
-        def new_connection(self) -> Pg8000Connection: ...
-
-        def get_connection(self) -> _GeneratorContextManager[Pg8000Connection]: ...
 
     def __init__(
         self,

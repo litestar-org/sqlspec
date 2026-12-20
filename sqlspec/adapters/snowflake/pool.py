@@ -13,8 +13,6 @@ from sqlspec.exceptions import MissingDependencyError, with_cause
 from sqlspec.typing import import_optional
 
 if TYPE_CHECKING:
-    from contextlib import _GeneratorContextManager
-
     from sqlspec.adapters.snowflake._typing import SnowflakeConnection
     from sqlspec.observability._runtime import ObservabilityRuntime
 
@@ -27,12 +25,6 @@ class SnowflakeConnectionPool(SyncBoundedConnectionPool):
     """Own bounded exclusive sessions and reuse healthy handles between leases."""
 
     __slots__ = ("_connection_parameters",)
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> "SnowflakeConnection": ...
-
-        def get_connection(self) -> "_GeneratorContextManager[SnowflakeConnection]": ...
 
     def __init__(
         self,

@@ -13,7 +13,6 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import _GeneratorContextManager
 
 __all__ = ("SybaseConnectionPool",)
 
@@ -26,14 +25,6 @@ class SybaseConnectionPool(SyncTaskConnectionPool):
     """Thread-local connection manager for Sybase ASE over pymssql (FreeTDS TDS 5.0)."""
 
     __slots__ = ("_tds_version",)
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> SybaseConnection: ...
-
-        def new_connection(self) -> SybaseConnection: ...
-
-        def get_connection(self) -> _GeneratorContextManager[SybaseConnection]: ...
 
     def __init__(
         self,
@@ -79,6 +70,10 @@ class SybaseConnectionPool(SyncTaskConnectionPool):
             close_on_context_error=True,
             zero_disables_health_check=True,
         )
+
+    def new_connection(self) -> SybaseConnection:
+        """Open a standalone Sybase ASE connection owned by the caller."""
+        return cast("SybaseConnection", super().new_connection())
 
     def _open_connection(self) -> SybaseConnection:
         return cast("SybaseConnection", PYMSSQL_MODULE.connect(**self._connection_parameters))

@@ -13,8 +13,6 @@ from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyErro
 from sqlspec.typing import import_optional
 
 if TYPE_CHECKING:
-    from contextlib import _GeneratorContextManager
-
     from sqlspec.adapters.databricks._typing import DatabricksConnection
     from sqlspec.observability._runtime import ObservabilityRuntime
 
@@ -27,12 +25,6 @@ class DatabricksConnectionPool(SyncBoundedConnectionPool):
     """Own bounded exclusive sessions and reuse healthy handles between leases."""
 
     __slots__ = ("_connection_parameters", "_ignore_transactions")
-
-    if TYPE_CHECKING:
-
-        def acquire(self) -> "DatabricksConnection": ...
-
-        def get_connection(self) -> "_GeneratorContextManager[DatabricksConnection]": ...
 
     def __init__(
         self,
