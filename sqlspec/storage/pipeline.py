@@ -534,8 +534,8 @@ class _StoragePipelineBase:
         if destination_str.startswith("alias://"):
             uri = backend.resolve_uri(path)
         elif backend.protocol == FILE_PROTOCOL:
-            if destination_str.startswith(FILE_SCHEME_PREFIX):
-                path = parse_file_uri_path(destination_str)
+            if self._is_file_scheme_uri(destination_str):
+                path = parse_file_uri_path(FILE_SCHEME_PREFIX + destination_str[len(FILE_SCHEME_PREFIX) :])
             uri = backend.resolve_uri(Path(path).expanduser().resolve())
         else:
             uri = destination_str
@@ -733,9 +733,13 @@ class _StoragePipelineBase:
         return backend, path_segment.lstrip("/"), backend.backend_type
 
     @staticmethod
+    def _is_file_scheme_uri(destination: str) -> bool:
+        return destination[: len(FILE_SCHEME_PREFIX)].lower() == FILE_SCHEME_PREFIX
+
+    @staticmethod
     def _backend_path(destination: str) -> str:
-        if destination.startswith("file://"):
-            return parse_file_uri_path(destination)
+        if _StoragePipelineBase._is_file_scheme_uri(destination):
+            return parse_file_uri_path(FILE_SCHEME_PREFIX + destination[len(FILE_SCHEME_PREFIX) :])
         if "://" in destination:
             scheme, remainder = destination.split("://", 1)
             if scheme.lower() in _CLOUD_OBJECT_STORE_SCHEMES:
@@ -751,8 +755,9 @@ class _StoragePipelineBase:
             return None
         dest_str = destination.as_posix() if isinstance(destination, Path) else str(destination)
         if "://" in dest_str:
-            if dest_str.startswith(FILE_SCHEME_PREFIX):
-                return dest_str if _is_absolute_local_path(parse_file_uri_path(dest_str)) else None
+            if _StoragePipelineBase._is_file_scheme_uri(dest_str):
+                normalized_uri = FILE_SCHEME_PREFIX + dest_str[len(FILE_SCHEME_PREFIX) :]
+                return dest_str if _is_absolute_local_path(parse_file_uri_path(normalized_uri)) else None
             return dest_str
         return dest_str if _is_absolute_local_path(dest_str) else None
 

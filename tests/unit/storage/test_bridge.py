@@ -215,30 +215,30 @@ def test_sync_pipeline_caches_empty_option_backend_resolution() -> None:
     registry = _CountingStorageRegistry()
     pipeline = SyncStoragePipeline(registry=cast(Any, registry))
 
-    first_backend, first_path, first_backend_name = pipeline._backend("file://tmp/payload.jsonl", None)
-    second_backend, second_path, second_backend_name = pipeline._backend("file://tmp/payload.jsonl", {})
+    first_backend, first_path, first_backend_name = pipeline._backend("file:///tmp/payload.jsonl", None)
+    second_backend, second_path, second_backend_name = pipeline._backend("file:///tmp/payload.jsonl", {})
 
     assert first_backend is second_backend
     assert first_backend is cast("Any", registry.backend)
-    assert first_path == second_path == "tmp/payload.jsonl"
+    assert first_path == second_path == "/tmp/payload.jsonl"
     assert first_backend_name == second_backend_name == "counting"
-    assert registry.calls == [("file://tmp/payload.jsonl", {})]
+    assert registry.calls == [("file:///tmp/payload.jsonl", {})]
 
     pipeline.clear_cache()
-    pipeline._backend("file://tmp/payload.jsonl", None)
-    assert registry.calls == [("file://tmp/payload.jsonl", {}), ("file://tmp/payload.jsonl", {})]
+    pipeline._backend("file:///tmp/payload.jsonl", None)
+    assert registry.calls == [("file:///tmp/payload.jsonl", {}), ("file:///tmp/payload.jsonl", {})]
 
 
 def test_sync_pipeline_bypasses_resolution_cache_for_storage_options() -> None:
     registry = _CountingStorageRegistry()
     pipeline = SyncStoragePipeline(registry=cast(Any, registry))
 
-    pipeline._backend("file://tmp/payload.jsonl", {"backend": "local"})
-    pipeline._backend("file://tmp/payload.jsonl", {"backend": "local"})
+    pipeline._backend("file:///tmp/payload.jsonl", {"backend": "local"})
+    pipeline._backend("file:///tmp/payload.jsonl", {"backend": "local"})
 
     assert registry.calls == [
-        ("file://tmp/payload.jsonl", {"backend": "local"}),
-        ("file://tmp/payload.jsonl", {"backend": "local"}),
+        ("file:///tmp/payload.jsonl", {"backend": "local"}),
+        ("file:///tmp/payload.jsonl", {"backend": "local"}),
     ]
 
 
@@ -247,15 +247,48 @@ async def test_async_pipeline_write_reuses_cached_backend_resolution() -> None:
     pipeline = AsyncStoragePipeline(registry=cast(Any, registry))
     table = pa.table({"id": [1]})
 
-    await pipeline.write_arrow(table, "file://tmp/payload.parquet")
-    await pipeline.write_arrow(table, "file://tmp/payload.parquet")
+    await pipeline.write_arrow(table, "file:///tmp/payload.parquet")
+    await pipeline.write_arrow(table, "file:///tmp/payload.parquet")
 
-    assert registry.calls == [("file://tmp/payload.parquet", {})]
-    assert registry.backend.written_paths == ["tmp/payload.parquet", "tmp/payload.parquet"]
+    assert registry.calls == [("file:///tmp/payload.parquet", {})]
+    assert registry.backend.written_paths == ["/tmp/payload.parquet", "/tmp/payload.parquet"]
 
     pipeline.clear_cache()
-    await pipeline.write_arrow(table, "file://tmp/payload.parquet")
-    assert registry.calls == [("file://tmp/payload.parquet", {}), ("file://tmp/payload.parquet", {})]
+    await pipeline.write_arrow(table, "file:///tmp/payload.parquet")
+    assert registry.calls == [("file:///tmp/payload.parquet", {}), ("file:///tmp/payload.parquet", {})]
+
+
+@pytest.mark.parametrize("pipeline_type", [SyncStoragePipeline, AsyncStoragePipeline])
+@pytest.mark.parametrize("uri", ["file://tmp/payload.jsonl", "FILE://tmp/payload.jsonl"])
+def test_pipeline_does_not_cache_relative_file_uri_across_chdir(
+    pipeline_type: type[SyncStoragePipeline | AsyncStoragePipeline],
+    uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    registry = _ResolutionCountingRegistry()
+    pipeline = pipeline_type(registry=registry)
+
+    monkeypatch.chdir(dir_a)
+    first_backend, first_path, _ = pipeline._backend(uri, None)
+    first_target = pipeline.resolve_destination(uri)
+
+    monkeypatch.chdir(dir_b)
+    second_backend, second_path, _ = pipeline._backend(uri, None)
+    second_target = pipeline.resolve_destination(uri)
+
+    expected_a = (dir_a / "tmp" / "payload.jsonl").resolve()
+    expected_b = (dir_b / "tmp" / "payload.jsonl").resolve()
+    assert first_path == expected_a.as_posix()
+    assert second_path == expected_b.as_posix()
+    assert first_target.uri == str(expected_a)
+    assert second_target.uri == str(expected_b)
+    assert first_backend is not second_backend
+    assert len(registry.calls) == 4
 
 
 async def test_asyncpg_load_from_storage(monkeypatch: pytest.MonkeyPatch) -> None:

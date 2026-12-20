@@ -4,20 +4,24 @@ import ast
 import asyncio
 import importlib
 import os
+import subprocess
+import sys
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from sqlspec.driver._pool import SyncBoundedConnectionPool, SyncTaskConnectionPool
+from sqlspec.driver._pool import SyncBoundedConnectionPool, SyncTaskConnectionPool, _PooledEntry, _TaskConnectionHolder
 from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, ImproperConfigurationError
 
 __all__ = (
     "test_all_twelve_sync_adapter_pools_inherit_base_with_zero_cross_adapter_imports",
+    "test_sync_bounded_pool_acquire_recovers_when_health_check_raises",
     "test_sync_bounded_pool_close_drains_active_and_rejects_new_acquires",
     "test_sync_bounded_pool_concurrent_checkout_and_exhaustion_timeout",
     "test_sync_bounded_pool_dead_connection_replacement_on_health_check",
@@ -25,10 +29,13 @@ __all__ = (
     "test_sync_bounded_pool_fork_guard_rejects_child_pid",
     "test_sync_bounded_pool_idle_connection_recycling",
     "test_sync_bounded_pool_max_overflow_caps_idle_retention",
+    "test_sync_bounded_pool_release_recovers_when_prepare_for_reuse_raises",
     "test_sync_bounded_pool_reset_failure_evicts_and_replaces",
     "test_sync_bounded_pool_supports_weakrefs",
     "test_sync_bounded_pool_validation_rejects_invalid_bounds",
+    "test_sync_pool_import_defers_asyncio",
     "test_sync_task_pool_concurrency_timeout_recycle_drop_and_close",
+    "test_sync_task_pool_nested_discard_releases_depth_and_permit",
 )
 
 _SYNC_ADAPTER_POOLS: tuple[tuple[str, str], ...] = (
@@ -60,6 +67,9 @@ class _DummyConnection:
         self.reset_result = True
         self.reset_error: Exception | None = None
         self.rollback_error: Exception | None = None
+        self.alive_error: BaseException | None = None
+        self.alive_hook: Callable[[], None] | None = None
+        self.prepare_error: BaseException | None = None
 
     def rollback(self) -> None:
         if self.rollback_error is not None:
@@ -88,6 +98,10 @@ class _DirectBoundedPool(SyncBoundedConnectionPool):
         return conn
 
     def _is_connection_alive(self, connection: _DummyConnection) -> bool:
+        if connection.alive_hook is not None:
+            connection.alive_hook()
+        if connection.alive_error is not None:
+            raise connection.alive_error
         return connection.alive and not connection.closed
 
     def _rollback_connection(self, connection: _DummyConnection) -> bool:
@@ -100,15 +114,21 @@ class _DirectBoundedPool(SyncBoundedConnectionPool):
         connection.resets += 1
         return connection.reset_result
 
+    def _prepare_for_reuse(self, entry: _PooledEntry, release_token: Any = None) -> bool:
+        if entry.connection.prepare_error is not None:
+            raise entry.connection.prepare_error
+        return super()._prepare_for_reuse(entry, release_token)
+
 
 class _DirectTaskPool(SyncTaskConnectionPool):
     """Concrete subclass of SyncTaskConnectionPool for direct behavioral testing."""
 
-    __slots__ = ("_counter", "created")
+    __slots__ = ("_counter", "created", "discard_on_release")
 
     def __init__(self, **kwargs: Any) -> None:
         self._counter = 0
         self.created: list[_DummyConnection] = []
+        self.discard_on_release = False
         super().__init__({"database": "unit_db"}, adapter_name="unit_sync", **kwargs)
 
     def _open_connection(self) -> _DummyConnection:
@@ -125,6 +145,9 @@ class _DirectTaskPool(SyncTaskConnectionPool):
             raise connection.reset_error
         connection.resets += 1
         return connection.reset_result
+
+    def _should_discard_on_release(self, connection: _DummyConnection, holder: _TaskConnectionHolder) -> bool:
+        return self.discard_on_release
 
 
 def test_sync_bounded_pool_concurrent_checkout_and_exhaustion_timeout() -> None:
@@ -459,3 +482,223 @@ def test_all_twelve_sync_adapter_pools_inherit_base_with_zero_cross_adapter_impo
                         assert imported_adapter == adapter_name, (
                             f"{pool_path} imports sibling adapter {imported_adapter}: {alias.name}"
                         )
+
+
+def test_sync_bounded_pool_acquire_recovers_when_health_check_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_is_connection_alive exceptions evict broken connections and BaseExceptions free capacity for waiters."""
+    clock = [200.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    pool = _DirectBoundedPool(max_size=1, recycle_seconds=0, health_check_interval=1.0, timeout=1.0)
+    try:
+        first = pool.acquire()
+        pool.release(first)
+        first.alive_error = RuntimeError("probe boom")
+
+        clock[0] = 205.0
+        second = pool.acquire()
+        assert second is not first
+        assert first.closed is True
+        assert (pool.size(), pool.checked_out(), pool.idle()) == (1, 1, 0)
+        pool.release(second)
+
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+
+        def _pause_in_probe() -> None:
+            probe_entered.set()
+            release_probe.wait(timeout=2.0)
+
+        second.alive_hook = _pause_in_probe
+        second.alive_error = KeyboardInterrupt("probe interrupted")
+
+        clock[0] = 210.0
+        prober_errors: list[BaseException] = []
+        waiter_connections: list[_DummyConnection] = []
+        waiter_errors: list[BaseException] = []
+        waiter_started = threading.Event()
+
+        def run_prober() -> None:
+            try:
+                pool.acquire()
+            except BaseException as exc:
+                prober_errors.append(exc)
+
+        def run_waiter() -> None:
+            waiter_started.set()
+            try:
+                waiter_connections.append(pool.acquire())
+            except BaseException as exc:
+                waiter_errors.append(exc)
+
+        prober = threading.Thread(target=run_prober)
+        waiter = threading.Thread(target=run_waiter)
+        prober.start()
+        assert probe_entered.wait(timeout=2.0)
+        waiter.start()
+        assert waiter_started.wait(timeout=2.0)
+        time.sleep(0.02)
+        release_probe.set()
+
+        prober.join(timeout=2.0)
+        waiter.join(timeout=2.0)
+
+        assert len(prober_errors) == 1
+        assert isinstance(prober_errors[0], KeyboardInterrupt)
+        assert second.closed is True
+        assert waiter_errors == []
+        assert len(waiter_connections) == 1
+        third = waiter_connections[0]
+        assert third is not second
+        pool.release(third)
+        assert (pool.size(), pool.checked_out(), pool.idle()) == (1, 0, 1)
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("prepare boom"), KeyboardInterrupt("prepare interrupted")])
+def test_sync_bounded_pool_release_recovers_when_prepare_for_reuse_raises(error: BaseException) -> None:
+    """Exceptions raised from _prepare_for_reuse destroy the connection, free _total_count, and wake waiters."""
+    pool = _DirectBoundedPool(max_size=1, recycle_seconds=0, health_check_interval=60.0, timeout=1.0)
+    try:
+        standalone = pool.acquire()
+        standalone.prepare_error = error
+        with pytest.raises(type(error)):
+            pool.release(standalone)
+        assert standalone.closed is True
+        assert (pool.size(), pool.checked_out(), pool.idle()) == (0, 0, 0)
+
+        held = pool.acquire()
+        held.prepare_error = error
+        waiter_started = threading.Event()
+        waiter_connections: list[_DummyConnection] = []
+        waiter_errors: list[BaseException] = []
+
+        def run_waiter() -> None:
+            waiter_started.set()
+            try:
+                waiter_connections.append(pool.acquire())
+            except BaseException as exc:
+                waiter_errors.append(exc)
+
+        waiter = threading.Thread(target=run_waiter)
+        waiter.start()
+        assert waiter_started.wait(timeout=2.0)
+        time.sleep(0.02)
+
+        with pytest.raises(type(error)):
+            pool.release(held)
+
+        waiter.join(timeout=2.0)
+        assert held.closed is True
+        assert waiter_errors == []
+        assert len(waiter_connections) == 1
+        replacement = waiter_connections[0]
+        assert replacement is not held
+        pool.release(replacement)
+        assert (pool.size(), pool.checked_out(), pool.idle()) == (1, 0, 1)
+    finally:
+        pool.close()
+
+
+def test_sync_task_pool_nested_discard_releases_depth_and_permit() -> None:
+    """Nested discard via release(..., discard=True) or _should_discard_on_release releases depth and permit."""
+    pool = _DirectTaskPool(max_size=1, acquire_timeout=0.05, use_permit_limiter=True, skip_checks_when_nested=True)
+    try:
+        outer = pool.acquire()
+        inner = pool.acquire()
+        assert inner is outer
+        assert pool.checked_out() == 2
+
+        pool.release(inner, discard=True)
+        assert outer.closed is True
+        assert pool.checked_out() == 0
+        assert pool.size() == 0
+
+        pool.release(outer)
+        assert pool.checked_out() == 0
+
+        replacement = pool.acquire()
+        assert replacement is not outer
+        assert pool.checked_out() == 1
+        pool.release(replacement)
+        assert pool.checked_out() == 0
+
+        outer_hook = pool.acquire()
+        inner_hook = pool.acquire()
+        assert inner_hook is outer_hook
+        assert pool.checked_out() == 2
+
+        pool.discard_on_release = True
+        pool.release(inner_hook)
+        pool.discard_on_release = False
+        assert outer_hook.closed is True
+        assert pool.checked_out() == 0
+        assert pool.size() == 0
+
+        pool.release(outer_hook)
+        assert pool.checked_out() == 0
+
+        worker_result: list[_DummyConnection] = []
+        worker_errors: list[BaseException] = []
+
+        def acquire_on_worker() -> None:
+            try:
+                conn = pool.acquire()
+                worker_result.append(conn)
+                pool.release(conn)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        thread = threading.Thread(target=acquire_on_worker)
+        thread.start()
+        thread.join(timeout=2.0)
+        assert worker_errors == []
+        assert len(worker_result) == 1
+        assert worker_result[0] is not outer_hook
+        assert pool.checked_out() == 0
+
+        async def acquire_nested_detached() -> _DummyConnection:
+            async def worker() -> _DummyConnection:
+                c1: _DummyConnection = pool.acquire()
+                c2: _DummyConnection = pool.acquire()
+                assert c2 is c1
+                return c1
+
+            detached_conn = await asyncio.create_task(worker())
+            await asyncio.sleep(0)
+            return detached_conn
+
+        detached = asyncio.run(acquire_nested_detached())
+        assert pool.checked_out() == 2
+        assert detached in pool._detached_holders
+        pool.release(detached, discard=True)
+        assert detached.closed is True
+        assert pool.checked_out() == 0
+        assert pool._detached_holders == {}
+
+        after_detached = pool.acquire()
+        assert after_detached is not detached
+        pool.release(after_detached)
+        assert pool.checked_out() == 0
+    finally:
+        pool.close()
+
+
+def test_sync_pool_import_defers_asyncio() -> None:
+    """Importing and running sqlspec.driver._pool sync paths leaves asyncio unloaded."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, sqlspec.driver._pool as pool_mod; "
+                "assert pool_mod._current_async_task() is None; "
+                'assert "asyncio" not in sys.modules'
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

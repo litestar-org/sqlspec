@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from sqlspec.adapters.mssql_python import MssqlPythonConfig
-from sqlspec.adapters.mssql_python.events.store import MssqlPythonEventQueueStore, _object_name
+from sqlspec.adapters.mssql_python.events.store import MssqlPythonEventQueueStore
 
 
 def test_event_queue_store_uses_tsql_column_types_and_idempotency() -> None:
@@ -31,9 +31,12 @@ def test_event_queue_store_drop_uses_object_id_guard() -> None:
 
 
 def test_object_name_preserves_bracket_quoted_dots() -> None:
-    assert _object_name("sqlspec_event_queue") == "[sqlspec_event_queue]"
-    assert _object_name("[sqlspec.event.queue]") == "[sqlspec.event.queue]"
-    assert _object_name("[dbo.schema].[sqlspec.event.queue]") == "[dbo.schema].[sqlspec.event.queue]"
+    store = MssqlPythonEventQueueStore(cast(MssqlPythonConfig, _config()))
+    assert store._format_object_name() == "[sqlspec_event_queue]"
+    store._table_name = "[sqlspec.event.queue]"
+    assert store._format_object_name() == "[sqlspec.event.queue]"
+    store._table_name = "[dbo.schema].[sqlspec.event.queue]"
+    assert store._format_object_name() == "[dbo.schema].[sqlspec.event.queue]"
 
 
 def test_event_queue_guards_use_configured_schema_and_index() -> None:

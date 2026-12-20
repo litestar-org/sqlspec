@@ -1,10 +1,10 @@
 """Compiled bounded synchronous, task-scoped, and asynchronous connection pool bases."""
 
-import asyncio
 import contextlib
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import weakref
@@ -19,6 +19,7 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
+    import asyncio
     from types import TracebackType
 
     from sqlspec.observability._runtime import ObservabilityRuntime
@@ -57,8 +58,11 @@ def _wall_time() -> float:
 
 def _current_async_task() -> "asyncio.Task[Any] | None":
     """Return the active asyncio Task when running inside an event loop, otherwise None."""
-    loop = asyncio._get_running_loop()
-    return asyncio.current_task(loop) if loop is not None else None
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is None:
+        return None
+    loop = asyncio_mod._get_running_loop()
+    return cast("asyncio.Task[Any] | None", asyncio_mod.current_task(loop)) if loop is not None else None
 
 
 def _is_non_bool_int(value: object) -> bool:
@@ -384,7 +388,18 @@ class SyncBoundedConnectionPool:
                     and (not self._zero_disables_health_check or self._health_check_interval > 0)
                     and now - entry.released_at >= self._health_check_interval
                 ):
-                    healthy = self._is_connection_alive(entry.connection)
+                    try:
+                        healthy = self._is_connection_alive(entry.connection)
+                    except Exception:
+                        healthy = False
+                    except BaseException:
+                        try:
+                            self._destroy_entry(entry)
+                        finally:
+                            with self._condition:
+                                self._total_count -= 1
+                                self._condition.notify_all()
+                        raise
                 if not healthy:
                     self._mark_connection_closed(entry.connection, entry)
                     try:
@@ -417,8 +432,17 @@ class SyncBoundedConnectionPool:
                 return
             del self._checked_out_entries[conn_id]
             release_token = self._on_release_popped(entry)
-        if not discard and (self._is_connection_closed(entry) or not self._prepare_for_reuse(entry, release_token)):
-            discard = True
+        try:
+            if not discard and (self._is_connection_closed(entry) or not self._prepare_for_reuse(entry, release_token)):
+                discard = True
+        except BaseException:
+            try:
+                self._destroy_entry(entry)
+            finally:
+                with self._condition:
+                    self._total_count -= 1
+                    self._condition.notify_all()
+            raise
         now = self._monotonic_time()
         expired = (
             self._expire_on_release and self._recycle_seconds > 0 and now - entry.created_at >= self._recycle_seconds
@@ -885,13 +909,21 @@ class SyncTaskConnectionPool(SyncBoundedConnectionPool):
         holder = self._holder_for_connection(connection)
         if holder is None or holder.depth <= 0:
             return
+        should_discard = discard
+        if not should_discard:
+            try:
+                should_discard = self._should_discard_on_release(connection, holder)
+            except BaseException:
+                self.discard(connection)
+                raise
+        if should_discard:
+            self.discard(connection)
+            return
         remaining = holder.depth - 1
         holder.depth = remaining
         outermost = remaining == 0
         try:
-            if discard or self._should_discard_on_release(connection, holder):
-                self._close_holder_connection(holder)
-            elif outermost:
+            if outermost:
                 if holder.closed or self._is_task_connection_closed(connection):
                     self._close_holder_connection(holder)
                 else:
@@ -918,6 +950,7 @@ class SyncTaskConnectionPool(SyncBoundedConnectionPool):
             try:
                 self._retire_connection(connection, raise_on_close_error=raise_on_close_error)
             finally:
+                self._finish_detached_holder(holder)
                 self._release_permit(holder)
             return
         self._retire_connection(connection, raise_on_close_error=raise_on_close_error)
@@ -1357,8 +1390,10 @@ class AsyncBoundedConnectionPool:
         self._pool_id = str(uuid4())[:8]
 
     @property
-    def _semaphore(self) -> asyncio.Semaphore:
+    def _semaphore(self) -> "asyncio.Semaphore":
         if self._semaphore_instance is None:
+            import asyncio
+
             self._semaphore_instance = asyncio.Semaphore(self._max_size)
         return self._semaphore_instance
 
@@ -1374,6 +1409,8 @@ class AsyncBoundedConnectionPool:
         """Check an exclusive healthy connection out of the pool."""
         if self._closed:
             raise DatabaseConnectionError(self._closed_pool_message())
+        import asyncio
+
         semaphore = self._semaphore
         try:
             await asyncio.wait_for(semaphore.acquire(), self._acquire_timeout)
