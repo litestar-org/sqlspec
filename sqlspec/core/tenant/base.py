@@ -35,8 +35,8 @@ class TenantLeaseState:
     __slots__ = ("baseline", "payload")
 
     def __init__(self, payload: "TenantContextPayload", baseline: Mapping[str, str | None] | None = None) -> None:
-        self.payload: Final[TenantContextPayload] = payload
-        self.baseline: Final[Mapping[str, str | None]] = MappingProxyType(dict(baseline or {}))
+        self.payload: TenantContextPayload = payload
+        self.baseline: Mapping[str, str | None] = MappingProxyType(dict(baseline or {}))
 
 
 class SyncTenantStrategy(Protocol):

@@ -1766,7 +1766,7 @@ class ColumnProfileMetadata:
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DialectConfig:
     """Static configuration for a database dialect."""
 

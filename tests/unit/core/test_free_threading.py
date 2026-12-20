@@ -180,7 +180,7 @@ def test_concurrent_sql_compilation_and_cache_eviction() -> None:
             assert f"tenant = {key_num}" in compiled_sql
             assert params is not None
 
-            state = processor.compile_to_state(raw_sql, {"id": idx}, None)
+            state = processor.compile_to_state(raw_sql, {"id": idx}, False)
             assert f"tenant = {key_num}" in state.compiled_sql
 
             digest = hash_sql_statement(stmt)
@@ -508,8 +508,8 @@ def test_concurrent_sync_event_channel_listeners(tmp_path: Path) -> None:
     channel = SyncEventChannel(config)
     received: list[EventMessage] = []
 
-    def handler(event: EventMessage) -> None:
-        received.append(event)
+    def handler(message: EventMessage) -> None:
+        received.append(message)
 
     def worker(worker_id: int) -> int:
         for step in range(4):

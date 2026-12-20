@@ -1170,7 +1170,7 @@ def test_build_record_batch_reader_wraps_generator_and_handles_empty() -> None:
     """build_record_batch_reader streams batches lazily and defaults None schema to empty."""
     import pyarrow as pa
 
-    schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
+    schema = pa.schema((("id", pa.int64()), ("name", pa.string())))
     batches = [
         pa.RecordBatch.from_pylist([{"id": 1, "name": "a"}], schema=schema),
         pa.RecordBatch.from_pylist([{"id": 2, "name": "b"}], schema=schema),
@@ -1195,7 +1195,7 @@ def test_rename_record_batch_reader_columns_preserves_metadata() -> None:
     import pyarrow as pa
 
     schema = pa.schema(
-        [pa.field("ID", pa.int64(), metadata={b"pk": b"1"}), pa.field("NAME", pa.string())],
+        (pa.field("ID", pa.int64(), metadata={b"pk": b"1"}), pa.field("NAME", pa.string())),
         metadata={b"table": b"users"},
     )
     batch = pa.RecordBatch.from_arrays([pa.array([1, 2]), pa.array(["a", "b"])], schema=schema)

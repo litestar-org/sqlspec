@@ -45,12 +45,14 @@ __all__ = (
     "arrow_table_to_rows",
     "arrow_type_from_token",
     "build_arrow_schema_from_tokens",
+    "build_empty_arrow_table",
     "build_ingest_telemetry",
     "build_record_batch_reader",
     "cast_arrow_table_schema",
     "coerce_arrow_batches",
     "coerce_arrow_reader",
     "coerce_arrow_reader_to_table",
+    "coerce_arrow_stream_or_table",
     "coerce_arrow_table",
     "concat_arrow_tables",
     "convert_dict_to_arrow",
@@ -878,7 +880,9 @@ def build_ingest_telemetry(table: "ArrowTable", *, format_label: str = "arrow") 
     return {"rows_processed": rows, "bytes_processed": bytes_processed, "format": format_label}
 
 
-def build_record_batch_reader(schema: Any, batches: "Iterable[ArrowRecordBatch]") -> "ArrowRecordBatchReader":
+def build_record_batch_reader(
+    schema: Any, batches: "Iterable[ArrowRecordBatch]", *, pa_module: Any = None
+) -> "ArrowRecordBatchReader":
     """Build a PyArrow RecordBatchReader from a schema and batch iterable.
 
     Wraps ``batches`` in a plain Python generator so Arrow consumes batches
@@ -887,12 +891,16 @@ def build_record_batch_reader(schema: Any, batches: "Iterable[ArrowRecordBatch]"
     Args:
         schema: Target PyArrow schema, or ``None`` for an empty schema.
         batches: Iterable yielding ``pyarrow.RecordBatch`` objects.
+        pa_module: Optional PyArrow module override.
 
     Returns:
         A ``pyarrow.RecordBatchReader`` streaming the supplied batches.
     """
-    ensure_pyarrow()
-    import pyarrow as pa
+    if pa_module is None:
+        ensure_pyarrow()
+        import pyarrow as pa
+    else:
+        pa = pa_module
 
     resolved_schema = pa.schema([]) if schema is None else schema
 
@@ -900,6 +908,57 @@ def build_record_batch_reader(schema: Any, batches: "Iterable[ArrowRecordBatch]"
         yield from batches
 
     return pa.RecordBatchReader.from_batches(resolved_schema, _iter_batches())
+
+
+def coerce_arrow_stream_or_table(source: Any, *, arrow_schema: Any = None, pa_module: Any = None) -> "tuple[bool, Any]":
+    """Coerce an Arrow C Stream provider or table-like object into a reader or Table.
+
+    Args:
+        source: Object exposing ``__arrow_c_stream__`` or accepted by ``pyarrow.table``.
+        arrow_schema: Optional target PyArrow schema applied during stream read or table cast.
+        pa_module: Optional PyArrow module override.
+
+    Returns:
+        Tuple ``(is_stream, value)`` where ``value`` is a ``RecordBatchReader`` when
+        ``is_stream`` is ``True`` and a ``Table`` otherwise.
+    """
+    if pa_module is None:
+        ensure_pyarrow()
+        import pyarrow as pa
+    else:
+        pa = pa_module
+
+    if hasattr(source, "__arrow_c_stream__"):
+        reader = (
+            pa.RecordBatchReader.from_stream(source, schema=arrow_schema)
+            if arrow_schema is not None
+            else pa.RecordBatchReader.from_stream(source)
+        )
+        return True, reader
+    table = pa.table(source)
+    if arrow_schema is not None:
+        table = table.cast(arrow_schema)
+    return False, table
+
+
+def build_empty_arrow_table(fields: "Sequence[tuple[str, Any, bool]]", *, pa_module: Any = None) -> "ArrowTable":
+    """Build a zero-row PyArrow Table from ``(name, arrow_type, nullable)`` field specs.
+
+    Args:
+        fields: Sequence of ``(name, data_type, nullable)`` field specifications.
+        pa_module: Optional PyArrow module override.
+
+    Returns:
+        Zero-row ``pyarrow.Table`` with the constructed schema.
+    """
+    if pa_module is None:
+        ensure_pyarrow()
+        import pyarrow as pa
+    else:
+        pa = pa_module
+
+    schema = pa.schema([pa.field(name, arrow_type, nullable=nullable) for name, arrow_type, nullable in fields])
+    return pa.Table.from_batches([], schema=schema)
 
 
 def rename_record_batch_reader_columns(reader: Any, names: "Sequence[str]") -> "ArrowRecordBatchReader":
@@ -1044,10 +1103,21 @@ def arrow_table_nested_column_names(table: "ArrowTable") -> "set[str]":
     return {field.name for field in table.schema if pa.types.is_nested(field.type)}
 
 
-def arrow_table_from_pylist(rows: "Sequence[Mapping[str, Any]]") -> "ArrowTable":
-    """Build a PyArrow Table directly from a sequence of row dictionaries."""
-    ensure_pyarrow()
-    import pyarrow as pa
+def arrow_table_from_pylist(rows: "Sequence[Mapping[str, Any]]", *, pa_module: Any = None) -> "ArrowTable":
+    """Build a PyArrow Table directly from a sequence of row dictionaries.
+
+    Args:
+        rows: Sequence of row mappings.
+        pa_module: Optional PyArrow module override.
+
+    Returns:
+        Constructed ``pyarrow.Table``.
+    """
+    if pa_module is None:
+        ensure_pyarrow()
+        import pyarrow as pa
+    else:
+        pa = pa_module
 
     return pa.Table.from_pylist(list(rows))
 

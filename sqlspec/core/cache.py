@@ -1279,7 +1279,7 @@ class QueryCache:
     __slots__ = ("_cache", "_evictions", "_hits", "_last_item", "_lock", "_max_size", "_misses")
 
     def __init__(self, max_size: int = STMT_CACHE_MAX_SIZE) -> None:
-        self._cache: Final[OrderedDict[str, CachedQuery]] = OrderedDict()
+        self._cache: OrderedDict[str, CachedQuery] = OrderedDict()
         self._lock: Final = _Lock()
         self._max_size: Final[int] = max_size
         self._hits = 0

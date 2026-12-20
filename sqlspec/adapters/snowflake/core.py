@@ -36,6 +36,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 from sqlspec.typing import import_optional
+from sqlspec.utils.arrow_helpers import build_empty_arrow_table
 from sqlspec.utils.serializers._json import from_json, to_json
 
 if TYPE_CHECKING:
@@ -545,21 +546,19 @@ def build_empty_arrow_table_from_description(
         [descriptor_column_name(column) for column in columns],
         enable_lowercase_column_names=bool(driver_features.get("enable_lowercase_column_names", True)),
     )
-    fields = []
+    fields: list[tuple[str, Any, bool]] = []
     for name, column in zip(names, columns, strict=True):
         if hasattr(column, "type_code"):
             type_code, precision, scale = column.type_code, column.precision, column.scale
             nullable = column.is_nullable
         else:
             type_code, precision, scale, nullable = column[1], column[4], column[5], column[6]
-        fields.append(
-            pa.field(
-                name,
-                snowflake_type_code_to_arrow_type(type_code, precision, scale),
-                nullable=bool(nullable) if nullable is not None else True,
-            )
-        )
-    return pa.Table.from_batches([], schema=pa.schema(fields))
+        fields.append((
+            name,
+            snowflake_type_code_to_arrow_type(type_code, precision, scale),
+            bool(nullable) if nullable is not None else True,
+        ))
+    return build_empty_arrow_table(fields, pa_module=pa)
 
 
 def connection_paramstyle(connection: Any) -> str:

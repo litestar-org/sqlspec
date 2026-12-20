@@ -244,7 +244,7 @@ def test_random_selector_deterministic_seed_and_large_seed() -> None:
 
 def test_routing_lock_works_with_threading_condition() -> None:
     """Routing _Lock instances interoperate with threading.Condition wait/notify."""
-    condition = threading.Condition(routing_module._Lock())
+    condition = threading.Condition(cast("Any", routing_module._Lock()))
     ready = False
 
     def notifier() -> None:

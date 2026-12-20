@@ -81,6 +81,7 @@ class PortalProvider:
         "_pid",
         "_ready_event",
         "_start_error",
+        "_start_error_box",
         "_state_lock",
         "_stopping",
         "_task_futures",
@@ -91,10 +92,11 @@ class PortalProvider:
         self._state_lock: Final = _Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
-        self._ready_event: Final[threading.Event] = threading.Event()
+        self._ready_event: threading.Event = threading.Event()
         self._pid: int | None = None
         self._stopping: bool = False
         self._start_error: BaseException | None = None
+        self._start_error_box: list[BaseException] = []
         self._pending_futures: set[concurrent.futures.Future[Any]] = set()
         self._active_tasks: dict[concurrent.futures.Future[Any], asyncio.Task[Any]] = {}
         self._task_futures: dict[asyncio.Task[Any], concurrent.futures.Future[Any]] = {}
@@ -138,7 +140,8 @@ class PortalProvider:
                 return False
             if self._pid is not None and self._pid != os.getpid():
                 return False
-        return self._ready_event.is_set()
+            ready_event = self._ready_event
+        return ready_event.is_set()
 
     @property
     def loop(self) -> "asyncio.AbstractEventLoop":
@@ -180,32 +183,57 @@ class PortalProvider:
                     self._reset_state_locked()
 
             if thread is None:
+                ready_event = threading.Event()
+                error_box: list[BaseException] = []
+                self._loop = None
                 self._stopping = False
                 self._start_error = None
-                self._ready_event.clear()
+                self._ready_event = ready_event
+                self._start_error_box = error_box
                 self._pending_futures.clear()
                 self._active_tasks.clear()
                 self._task_futures.clear()
                 self._on_task_done_cb = self._on_task_done
                 self._pid = current_pid
-                thread = threading.Thread(target=self._run_event_loop, name="sqlspec-portal", daemon=True)
+                thread = threading.Thread(
+                    target=self._run_event_loop, args=(ready_event, error_box), name="sqlspec-portal", daemon=True
+                )
                 self._loop_thread = thread
                 should_spawn = True
+            else:
+                ready_event = self._ready_event
+                error_box = self._start_error_box
 
         if should_spawn:
-            thread.start()
+            try:
+                thread.start()
+            except BaseException as exc:
+                with self._state_lock:
+                    error_box.append(exc)
+                    if self._loop_thread is thread:
+                        self._start_error = exc
+                        self._loop = None
+                        self._loop_thread = None
+                        self._pid = None
+                        self._stopping = True
+                        self._ready_event = threading.Event()
+                        self._start_error_box = []
+                        self._on_task_done_cb = None
+                ready_event.set()
+                raise
         else:
             logger.debug("Portal provider already started")
 
-        self._ready_event.wait()
+        ready_event.wait()
 
         with self._state_lock:
-            start_error = self._start_error
+            start_error = error_box[0] if error_box else (self._start_error if self._loop_thread is thread else None)
             if start_error is not None and self._loop_thread is thread:
                 self._loop = None
                 self._loop_thread = None
                 self._pid = None
-                self._ready_event.clear()
+                self._ready_event = threading.Event()
+                self._start_error_box = []
                 self._on_task_done_cb = None
 
         if start_error is not None:
@@ -249,7 +277,8 @@ class PortalProvider:
             if self._loop_thread is thread:
                 self._loop = None
                 self._loop_thread = None
-                self._ready_event.clear()
+                self._ready_event = threading.Event()
+                self._start_error_box = []
                 self._pid = None
                 self._start_error = None
                 self._on_task_done_cb = None
@@ -337,7 +366,8 @@ class PortalProvider:
         """Reset all portal runtime state while ``_state_lock`` is held."""
         self._loop = None
         self._loop_thread = None
-        self._ready_event.clear()
+        self._ready_event = threading.Event()
+        self._start_error_box = []
         self._pid = None
         self._stopping = False
         self._start_error = None
@@ -346,7 +376,7 @@ class PortalProvider:
         self._active_tasks.clear()
         self._task_futures.clear()
 
-    def _run_event_loop(self) -> None:
+    def _run_event_loop(self, ready_event: threading.Event, error_box: "list[BaseException]") -> None:
         loop: asyncio.AbstractEventLoop | None = None
         try:
             with self._state_lock:
@@ -360,16 +390,18 @@ class PortalProvider:
             asyncio.set_event_loop(loop)
         except BaseException as exc:
             with self._state_lock:
-                self._start_error = exc
-                self._loop = None
-                self._stopping = True
+                error_box.append(exc)
+                if self._ready_event is ready_event:
+                    self._start_error = exc
+                    self._loop = None
+                    self._stopping = True
             if loop is not None and not loop.is_closed():
                 with contextlib.suppress(Exception):
                     loop.close()
-            self._ready_event.set()
+            ready_event.set()
             return
 
-        self._ready_event.set()
+        ready_event.set()
         try:
             loop.run_forever()
         finally:
@@ -559,20 +591,28 @@ class PortalManager:
             Global portal instance.
         """
         current_pid = os.getpid()
-        if self._needs_restart(current_pid):
-            with self._lock:
-                if self._needs_restart(current_pid):
-                    if self._provider is not None:
-                        self._provider.stop()
-                    provider = PortalProvider()
-                    provider.start()
-                    self._provider = provider
-                    self._portal = Portal(provider)
-                    self._pid = current_pid
-                    self._register_atexit()
-                    logger.debug("Global portal provider created and started")
+        portal = self._portal
+        provider = self._provider
+        pid = self._pid
+        if portal is not None and not self._needs_restart(portal, provider, pid, current_pid):
+            return portal
 
-        return cast("Portal", self._portal)
+        with self._lock:
+            portal = self._portal
+            provider = self._provider
+            pid = self._pid
+            if portal is None or self._needs_restart(portal, provider, pid, current_pid):
+                if provider is not None:
+                    provider.stop()
+                provider = PortalProvider()
+                provider.start()
+                portal = Portal(provider)
+                self._pid = current_pid
+                self._provider = provider
+                self._portal = portal
+                self._register_atexit()
+                logger.debug("Global portal provider created and started")
+            return portal
 
     def stop(self) -> None:
         """Stop the global portal provider.
@@ -613,11 +653,17 @@ class PortalManager:
             logger.debug("Portal atexit cleanup: stopping provider")
             self.stop()
 
-    def _needs_restart(self, current_pid: int) -> bool:
-        provider_missing = self._provider is None or not self._provider.is_running
-        portal_missing = self._portal is None
-        pid_changed = self._pid is not None and self._pid != current_pid
-        return portal_missing or provider_missing or pid_changed
+    @staticmethod
+    def _needs_restart(
+        portal: "Portal | None", provider: "PortalProvider | None", pid: "int | None", current_pid: int
+    ) -> bool:
+        return (
+            portal is None
+            or provider is None
+            or portal._provider is not provider
+            or not provider.is_running
+            or (pid is not None and pid != current_pid)
+        )
 
 
 def get_global_portal() -> Portal:

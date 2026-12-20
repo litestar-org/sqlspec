@@ -435,7 +435,7 @@ class ParameterStyleConfig:
         self.default_execution_parameter_style: Final[ParameterStyle] = (
             default_execution_parameter_style or default_parameter_style
         )
-        self.type_coercion_map: Final[dict[type, Callable[[Any], Any]]] = _CoercionMap(type_coercion_map)
+        self.type_coercion_map: dict[type, Callable[[Any], Any]] = _CoercionMap(type_coercion_map)
         self.has_native_list_expansion: Final[bool] = has_native_list_expansion
         self.output_transformer: Final[Callable[[str, Any], tuple[str, Any]] | None] = output_transformer
         self.ast_transformer: Final[Callable[[Any, Any, ParameterProfile, bool], tuple[Any, Any]] | None] = (

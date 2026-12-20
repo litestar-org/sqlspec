@@ -74,7 +74,7 @@ _CURSOR_TAG_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,15}")
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DecodedCursor:
     """Decoded sort keys and traversal direction."""
 

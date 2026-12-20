@@ -183,45 +183,54 @@ class SpanManager:
         with self._lock:
             if not self._enabled or self._tracer is not None:
                 return
-            try:
-                ensure_opentelemetry()
-            except MissingDependencyError:
-                logger.debug("OpenTelemetry dependency missing - disabling spans")
+            provider_factory = self._provider_factory
+
+        try:
+            ensure_opentelemetry()
+        except MissingDependencyError:
+            logger.debug("OpenTelemetry dependency missing - disabling spans")
+            with self._lock:
                 self._enabled = False
                 self._tracer = None
                 self._is_enabled = False
-                return
+            return
 
-            try:
-                trace = import_module("opentelemetry.trace")
-                status_module = import_module("opentelemetry.trace.status")
-            except ImportError:
-                logger.debug("OpenTelemetry import failed - disabling spans")
+        try:
+            trace = import_module("opentelemetry.trace")
+            status_module = import_module("opentelemetry.trace.status")
+        except ImportError:
+            logger.debug("OpenTelemetry import failed - disabling spans")
+            with self._lock:
                 self._enabled = False
                 self._tracer = None
                 self._is_enabled = False
-                return
+            return
 
+        try:
+            context_api: Any | None = import_module("opentelemetry.context")
+        except ImportError:
+            context_api = None
+
+        span_kind_cls = trace.SpanKind
+        status_cls = status_module.Status
+        status_code_cls = status_module.StatusCode
+
+        provider = None
+        if provider_factory is not None:
             try:
-                self._context_api = import_module("opentelemetry.context")
-            except ImportError:
-                self._context_api = None
+                provider = provider_factory()
+            except Exception as exc:  # pragma: no cover
+                logger.debug("Tracer provider factory failed: %s", exc)
+        tracer = (
+            provider.get_tracer("sqlspec.observability")
+            if provider and has_tracer_provider(provider)
+            else trace.get_tracer("sqlspec.observability")
+        )
 
-            span_kind_cls = trace.SpanKind
-            status_cls = status_module.Status
-            status_code_cls = status_module.StatusCode
-
-            provider = None
-            if self._provider_factory is not None:
-                try:
-                    provider = self._provider_factory()
-                except Exception as exc:  # pragma: no cover
-                    logger.debug("Tracer provider factory failed: %s", exc)
-            tracer = (
-                provider.get_tracer("sqlspec.observability")
-                if provider and has_tracer_provider(provider)
-                else trace.get_tracer("sqlspec.observability")
-            )
+        with self._lock:
+            if not self._enabled or self._tracer is not None:
+                return
+            self._context_api = context_api
             self._trace_api = trace
             self._status_cls = status_cls
             self._status_code_cls = status_code_cls

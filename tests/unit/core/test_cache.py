@@ -21,7 +21,7 @@ import logging
 import threading
 import weakref
 from collections import OrderedDict
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -231,7 +231,7 @@ def test_lru_cache_uses_non_reentrant_lock() -> None:
 
 def test_cache_lock_works_with_threading_condition() -> None:
     """_Lock instances interoperate with threading.Condition wait/notify."""
-    condition = threading.Condition(cache_module._Lock())
+    condition = threading.Condition(cast("Any", cache_module._Lock()))
     ready = False
 
     def notifier() -> None:

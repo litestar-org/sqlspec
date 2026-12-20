@@ -62,6 +62,7 @@ from sqlspec.exceptions import (
 from sqlspec.observability._common import get_trace_context, get_w3c_trace_context
 from sqlspec.storage._utils import import_pyarrow
 from sqlspec.typing import NUMPY_INSTALLED
+from sqlspec.utils.arrow_helpers import build_record_batch_reader, coerce_arrow_stream_or_table
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import import_optional
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -1368,9 +1369,8 @@ def oracle_df_batches_to_arrow_reader(
         collected_batches.extend(coerce_oracle_df_to_arrow_batches(df_batch, pa_module=pa, arrow_schema=schema))
     if collected_batches:
         resolved_schema = schema if schema is not None else collected_batches[0].schema
-        return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(resolved_schema, collected_batches))
-    resolved_schema = schema if schema is not None else pa.schema([])
-    return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(resolved_schema, []))
+        return build_record_batch_reader(resolved_schema, collected_batches, pa_module=pa)
+    return build_record_batch_reader(schema, (), pa_module=pa)
 
 
 _FETCH_KWARGS_CACHE: dict[tuple[object, object], dict[str, object]] = {}
@@ -5776,14 +5776,4 @@ def _resolve_transaction_priority_value(value: Any, priority_type: Any) -> Any:
 
 def _coerce_oracle_df(oracle_df: Any, pa_module: Any, arrow_schema: Any) -> "tuple[bool, Any]":
     pa = pa_module if pa_module is not None else import_pyarrow()
-    if hasattr(oracle_df, "__arrow_c_stream__"):
-        reader = (
-            pa.RecordBatchReader.from_stream(oracle_df, schema=arrow_schema)
-            if arrow_schema is not None
-            else pa.RecordBatchReader.from_stream(oracle_df)
-        )
-        return True, reader
-    table = pa.table(oracle_df)
-    if arrow_schema is not None:
-        table = table.cast(arrow_schema)
-    return False, table
+    return coerce_arrow_stream_or_table(oracle_df, arrow_schema=arrow_schema, pa_module=pa)

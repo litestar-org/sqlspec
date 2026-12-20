@@ -391,9 +391,15 @@ def encode_arrow_source_to_bytes(
     return result_bytes, rows_written
 
 
-def write_arrow_table_to_parquet(table: Any, where: Any) -> None:
-    """Write a PyArrow Table to a filesystem path or writable binary buffer as Parquet."""
-    pq = import_pyarrow_parquet()
+def write_arrow_table_to_parquet(table: Any, where: Any, *, pq_module: Any = None) -> None:
+    """Write a PyArrow Table to a filesystem path or writable binary buffer as Parquet.
+
+    Args:
+        table: PyArrow Table to write.
+        where: Filesystem path or writable binary buffer.
+        pq_module: Optional ``pyarrow.parquet`` module override.
+    """
+    pq = pq_module if pq_module is not None else import_pyarrow_parquet()
     pq.write_table(table, where)
 
 

@@ -45,13 +45,26 @@ async def checkpoint() -> None:
 async def shield_cleanup(awaitable: "Awaitable[ReturnT]", *, timeout: "float | None" = None) -> ReturnT:
     """Run ``awaitable`` to completion even when the enclosing task is cancelled.
 
-    Executes ``awaitable`` in a child task bound to a snapshot of the caller's
-    context (via Python 3.11+ ``loop.create_task(..., context=child_ctx)``),
-    propagates ``ContextVar`` updates back to the caller upon completion,
+    Executes ``awaitable`` in a child task bound to a copied snapshot of the
+    caller's context (via Python 3.11+ ``loop.create_task(..., context=child_ctx)``),
     preserves :func:`current_task_id`, honors an optional ``timeout``, and
     re-arms any external cancellation captured while shielded using at most the
     first ``CancelledError`` argument so multi-arg ``CancelledError`` instances
     never raise ``TypeError`` on ``Task.cancel(msg=None)``.
+
+    When external cancellation arrives while shielded, ``shield_cleanup()``
+    returns normally after re-arming pending cancellation on the current task
+    so multi-resource cleanup blocks (such as ``except BaseException:``
+    teardown sequences) complete. Callers invoking ``shield_cleanup()``
+    directly inside ``asyncio.timeout()`` with no trailing ``await`` should
+    either run ``shield_cleanup()`` inside ``try/finally`` or follow it with
+    ``await checkpoint()`` so ``asyncio.Timeout.__aexit__`` observes
+    ``CancelledError`` and translates it to ``TimeoutError``.
+
+    ``ContextVar.set(...)`` mutations performed inside ``shield_cleanup()``
+    propagate back to the caller's context upon completion, whereas
+    cross-context ``ContextVar.reset(caller_token)`` raises ``ValueError``
+    because ``shield_cleanup()`` runs in a copied child context.
 
     Args:
         awaitable: Async cleanup operation to shield from cancellation.

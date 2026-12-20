@@ -202,7 +202,7 @@ CompiledTokenPattern: TypeAlias = Pattern[str] | TokenHandler
 SpecialTerminatorHandler: TypeAlias = Callable[[list[Token], int], bool]
 
 
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DialectConfig:
     """Abstract base class for SQL dialect configurations."""
 
@@ -322,7 +322,7 @@ class DialectConfig:
         return []
 
 
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class _EagerDialectConfig(DialectConfig):
     """Private eager base for built-in dialect configurations."""
 
@@ -387,7 +387,7 @@ class _EagerDialectConfig(DialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class OracleDialectConfig(_EagerDialectConfig):
     """Configuration for Oracle PL/SQL dialect."""
 
@@ -520,7 +520,7 @@ class OracleDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class TSQLDialectConfig(_EagerDialectConfig):
     """Configuration for T-SQL (SQL Server) dialect."""
 
@@ -541,7 +541,7 @@ class TSQLDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class PostgreSQLDialectConfig(_EagerDialectConfig):
     """Configuration for PostgreSQL dialect with dollar-quoted strings."""
 
@@ -565,7 +565,7 @@ class PostgreSQLDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class GenericDialectConfig(_EagerDialectConfig):
     """Generic SQL dialect configuration for standard SQL."""
 
@@ -585,7 +585,7 @@ class GenericDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class MySQLDialectConfig(_EagerDialectConfig):
     """Configuration for MySQL dialect."""
 
@@ -617,7 +617,7 @@ class MySQLDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SQLiteDialectConfig(_EagerDialectConfig):
     """Configuration for SQLite dialect."""
 
@@ -628,7 +628,7 @@ class SQLiteDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DuckDBDialectConfig(_EagerDialectConfig):
     """Configuration for DuckDB dialect."""
 
@@ -650,7 +650,7 @@ class DuckDBDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class BigQueryDialectConfig(_EagerDialectConfig):
     """Configuration for BigQuery dialect."""
 
@@ -661,7 +661,7 @@ class BigQueryDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class DatabricksDialectConfig(_EagerDialectConfig):
     """Configuration for Databricks SQL and SQL Scripting blocks."""
 
@@ -683,7 +683,7 @@ class DatabricksDialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class Db2DialectConfig(_EagerDialectConfig):
     """Configuration for IBM Db2 LUW scripts."""
 
@@ -694,7 +694,7 @@ class Db2DialectConfig(_EagerDialectConfig):
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SnowflakeDialectConfig(_EagerDialectConfig):
     """Configuration for Snowflake SQL and Snowflake Scripting blocks."""
 

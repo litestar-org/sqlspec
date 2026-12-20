@@ -241,14 +241,18 @@ def test_custom_build_hook_installs_and_cleans_up_mypyc_shim(monkeypatch: pytest
 
 
 def test_compiled_drivers_and_storage_avoid_record_batch_reader_from_batches() -> None:
-    """Compiled adapter drivers and storage modules must delegate RecordBatchReader.from_batches to interpreted helpers."""
+    """Compiled adapter drivers, adapter cores, and storage modules must delegate RecordBatchReader.from_batches to interpreted helpers."""
     include_patterns, exclude_patterns = load_mypyc_patterns(_REPO_ROOT)
     violations: list[str] = []
 
     for module_path in list_sqlspec_modules(_REPO_ROOT):
         if classify_module(module_path, include_patterns, exclude_patterns) != "compiled":
             continue
-        if not (module_path.endswith("/driver.py") or module_path.startswith("sqlspec/storage/")):
+        if not (
+            module_path.endswith("/driver.py")
+            or (module_path.startswith("sqlspec/adapters/") and module_path.endswith("/core.py"))
+            or module_path.startswith("sqlspec/storage/")
+        ):
             continue
         tree = ast.parse((_REPO_ROOT / module_path).read_text(encoding="utf-8"))
         violations.extend(

@@ -41,8 +41,10 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     _classify_timeout_or_cancellation,
 )
+from sqlspec.storage._arrow_payload import write_arrow_table_to_parquet
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
 from sqlspec.typing import PYARROW_INSTALLED
+from sqlspec.utils.arrow_helpers import arrow_table_from_pylist
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, normalize_json_builtins, to_json
 from sqlspec.utils.type_guards import has_errors
@@ -183,10 +185,10 @@ def try_bulk_insert(
     try:
         pa = import_pyarrow()
         pq = import_pyarrow_parquet()
-        arrow_table = pa.Table.from_pylist(remapped_parameters)
+        arrow_table = arrow_table_from_pylist(remapped_parameters, pa_module=pa)
 
         buffer = io.BytesIO()
-        pq.write_table(arrow_table, buffer)
+        write_arrow_table_to_parquet(arrow_table, buffer, pq_module=pq)
         buffer.seek(0)
 
         job_config = build_load_job_config("parquet", overwrite=False)

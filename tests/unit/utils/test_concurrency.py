@@ -32,6 +32,7 @@ from sqlspec.utils.concurrency import (
     LoopBackend,
     LoopBackendSpec,
     Portal,
+    PortalManager,
     PortalProvider,
     SyncLoopShardedResource,
     async_,
@@ -632,6 +633,135 @@ def test_portal_provider_concurrent_submissions_and_stop_race() -> None:
 
     assert len(outcomes) == worker_count
     assert all(item.startswith("ok:") or item == "stopped" for item in outcomes)
+
+
+def test_portal_provider_concurrent_start_failure_wakes_all_waiters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent PortalProvider.start() callers all wake and observe startup failures without hanging."""
+    should_fail = True
+    real_create_event_loop = portal_mod.create_event_loop
+    failed_events: list[threading.Event] = []
+    provider = PortalProvider()
+
+    def flaky_create_event_loop() -> asyncio.AbstractEventLoop:
+        if should_fail:
+            failed_events.append(provider._ready_event)
+            threading.Event().wait(0.01)
+            msg = "concurrent portal loop init failure"
+            raise RuntimeError(msg)
+        return real_create_event_loop()
+
+    monkeypatch.setattr(portal_mod, "create_event_loop", flaky_create_event_loop)
+
+    worker_count = 8
+    for _ in range(4):
+        barrier = threading.Barrier(worker_count)
+        errors: list[BaseException] = []
+        errors_lock = threading.Lock()
+
+        def failing_starter(
+            start_barrier: threading.Barrier = barrier,
+            bucket: list[BaseException] = errors,
+            lock: threading.Lock = errors_lock,
+        ) -> None:
+            start_barrier.wait(timeout=5.0)
+            try:
+                provider.start()
+            except BaseException as exc:
+                with lock:
+                    bucket.append(exc)
+
+        threads = [threading.Thread(target=failing_starter) for _ in range(worker_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+
+        assert len(errors) == worker_count
+        assert all(
+            isinstance(exc, RuntimeError) and "concurrent portal loop init failure" in str(exc) for exc in errors
+        )
+        assert not provider.is_running
+        assert not provider.is_ready
+
+    assert failed_events
+    assert all(event.is_set() for event in failed_events)
+    assert all(event is not provider._ready_event for event in failed_events)
+
+    should_fail = False
+    recover_barrier = threading.Barrier(worker_count)
+    recover_errors: list[BaseException] = []
+
+    def recovering_starter() -> None:
+        recover_barrier.wait(timeout=5.0)
+        try:
+            provider.start()
+        except BaseException as exc:
+            recover_errors.append(exc)
+
+    threads = [threading.Thread(target=recovering_starter) for _ in range(worker_count)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+        assert not recover_errors
+        assert provider.is_running
+        assert provider.is_ready
+        assert provider.call(lambda: asyncio.sleep(0, result="recovered")) == "recovered"
+    finally:
+        provider.stop()
+
+
+def test_portal_manager_concurrent_get_or_create_and_stop_never_returns_none() -> None:
+    """Concurrent PortalManager.get_or_create_portal() and stop() never return None."""
+    manager = PortalManager()
+    manager.stop()
+    reader_count = 6
+    stopper_count = 2
+    iterations = 30
+    barrier = threading.Barrier(reader_count + stopper_count)
+    observed: list[Any] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def reader() -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            for _ in range(iterations):
+                portal = manager.get_or_create_portal()
+                with lock:
+                    observed.append(portal)
+        except BaseException as exc:
+            with lock:
+                errors.append(exc)
+
+    def stopper() -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            for _ in range(iterations):
+                manager.stop()
+                threading.Event().wait(0.001)
+        except BaseException as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(reader_count)] + [
+        threading.Thread(target=stopper) for _ in range(stopper_count)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15.0)
+            assert not thread.is_alive()
+    finally:
+        manager.stop()
+
+    assert not errors
+    assert len(observed) == reader_count * iterations
+    assert all(isinstance(portal, Portal) for portal in observed)
 
 
 async def test_shield_cleanup_completes_under_cancellation_and_rearms_checkpoint() -> None:

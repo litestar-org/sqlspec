@@ -637,7 +637,7 @@ class SQLProcessor:
         parameter_config = config.parameter_config
         self._parameter_config: Final = parameter_config
         self._enable_parameter_type_wrapping: Final[bool] = config.enable_parameter_type_wrapping
-        self._cache: Final[OrderedDict[Any, CompiledSQL]] = OrderedDict()
+        self._cache: OrderedDict[Any, CompiledSQL] = OrderedDict()
         self._max_cache_size: Final[int] = max(max_cache_size, 0)
         compiled_cache_active = cache_enabled and config.enable_caching and self._max_cache_size > 0
         self._cache_enabled: Final[bool] = compiled_cache_active
@@ -657,9 +657,7 @@ class SQLProcessor:
         )
         self._cache_hits = 0
         self._cache_misses = 0
-        self._parse_cache: Final[OrderedDict[Any, tuple[exp.Expr | None, OperationType, OperationProfile]]] = (
-            OrderedDict()
-        )
+        self._parse_cache: OrderedDict[Any, tuple[exp.Expr | None, OperationType, OperationProfile]] = OrderedDict()
         self._parse_cache_hits = 0
         self._parse_cache_misses = 0
         self._last_mru: tuple[tuple[Any, ...], CompiledSQL] | None = None
