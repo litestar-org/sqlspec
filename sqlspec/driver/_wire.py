@@ -347,9 +347,9 @@ class BinaryRowWriter:
 def encode_binary_rows(num_rows: int, columns: "Sequence[WireColumn]", *, _use_librt: bool = True) -> bytes:
     """Interleave pre-extracted wire column descriptors into row-major big-endian bytes.
 
-    Uses the unboxed ``librt`` row loop only when this module is compiled with
-    MyPyC and ``librt`` is available. Interpreted builds and ``_use_librt=False``
-    use column-wise ``bytes`` interleaving to avoid per-cell Python helper calls.
+    Uses the unboxed ``librt`` row loop only when this module is compiled and
+    ``librt`` is available. Interpreted builds and ``_use_librt=False`` use
+    column-wise ``bytes`` interleaving to avoid per-cell Python helper calls.
     """
     if num_rows <= 0 or not columns:
         return b""
