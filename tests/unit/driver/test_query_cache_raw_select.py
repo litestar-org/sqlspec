@@ -93,7 +93,6 @@ async def _make_raw_async_driver(base_driver: AiosqliteDriver) -> _BaseAsyncRawS
     return driver
 
 
-@pytest.mark.anyio
 async def test_raw_select_hit_auto_begin_on_write_for_returning_statement(
     sqlite_sync_driver: SqliteDriver, aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -172,7 +171,6 @@ def test_sync_execute_many_auto_begin_and_execute_cached_many_special_data(
         assert result.last_inserted_id == 42
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("has_special_data", [False, True], ids=["dml-result", "special-data-preserved"])
 async def test_async_execute_many_auto_begin_and_execute_cached_many_special_data(
     aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch, has_special_data: bool
@@ -221,7 +219,6 @@ async def test_async_execute_many_auto_begin_and_execute_cached_many_special_dat
         assert result.last_inserted_id == 77
 
 
-@pytest.mark.anyio
 async def test_execute_cached_many_returns_rows_and_closed_connection(
     sqlite_sync_driver: SqliteDriver, aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -358,7 +355,6 @@ def test_sync_raw_select_hit_hydrates_all_schema_libraries_without_sql_result(
         driver.fetch_one_or_none(sql_all, schema_type=schema_type)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("library", ["msgspec", "pydantic", "dataclass", "attrs"])
 async def test_async_raw_select_hit_hydrates_all_schema_libraries_without_sql_result(
     aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch, library: str
@@ -440,7 +436,6 @@ def test_sqlite_select_one_performs_single_query_cache_hit_per_call(sqlite_sync_
     assert fallback_stats.misses == 0
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_select_one_performs_single_query_cache_hit_per_call(
     aiosqlite_async_driver: AiosqliteDriver,
 ) -> None:
@@ -468,7 +463,6 @@ async def test_aiosqlite_select_one_performs_single_query_cache_hit_per_call(
     assert fallback_stats.misses == 0
 
 
-@pytest.mark.anyio
 async def test_driver_precomputed_override_flags_and_executor_toggling(
     sqlite_sync_driver: SqliteDriver, aiosqlite_async_driver: AiosqliteDriver
 ) -> None:
@@ -619,7 +613,6 @@ def test_sqlcommenter_cache_hit_appends_wire_comment_without_cloning_cached_quer
         conn.close()
 
 
-@pytest.mark.anyio
 async def test_auto_begin_on_write_cache_hit_performs_single_query_cache_lookup(
     sqlite_sync_driver: SqliteDriver, aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:

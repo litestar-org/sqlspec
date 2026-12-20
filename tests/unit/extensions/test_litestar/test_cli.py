@@ -1,10 +1,10 @@
 """Unit tests for Litestar CLI integration with SQLSpec."""
 
+import asyncio
 import sys
 from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 import rich_click as click
 from click.testing import CliRunner
@@ -148,7 +148,7 @@ def test_sessions_delete_expired_with_real_sqlite_store(
             await store.set(key, b"expired", expires_in=0)
 
     try:
-        anyio.run(seed_store)
+        asyncio.run(seed_store())
         session_config = ServerSideSessionConfig(store="sessions")
         app = Litestar(route_handlers=[], middleware=[session_config.middleware], stores={"sessions": store})
         env = LitestarEnv(app_path="test:app", app=app, cwd=Path.cwd(), is_app_factory=False)
@@ -157,8 +157,8 @@ def test_sessions_delete_expired_with_real_sqlite_store(
 
         assert result.exit_code == 0, result.output
         assert any(expected_fragment in line for line in printed)
-        assert anyio.run(store.exists, "active") is True
+        assert asyncio.run(store.exists("active")) is True
         for key in expired_keys:
-            assert anyio.run(store.exists, key) is False
+            assert asyncio.run(store.exists(key)) is False
     finally:
         config.close_pool()

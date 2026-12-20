@@ -113,7 +113,6 @@ def test_oracle_explain_plan_custom_xplan_format_and_display_cursor_sync() -> No
     assert "DBMS_XPLAN.DISPLAY_CURSOR(NULL, NULL, 'ALLSTATS LAST +PEEKED_BINDS')" in executed_sqls[1]
 
 
-@pytest.mark.anyio
 async def test_oracle_explain_plan_custom_xplan_format_and_display_cursor_async() -> None:
     driver = OracleAsyncDriver(MagicMock())
     cursor = MagicMock()

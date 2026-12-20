@@ -260,7 +260,6 @@ def test_sync_rollback_restores_changed_autocommit() -> None:
     assert connection.autocommit is True
 
 
-@pytest.mark.anyio
 async def test_async_rollback_restores_changed_autocommit() -> None:
     connection = _AsyncTransactionConnection()
     driver = _async_driver(connection)
@@ -538,7 +537,6 @@ def test_sync_session_exit_rolls_back_uncommitted_implicit_transaction() -> None
     assert connection.rollback_calls == 1
 
 
-@pytest.mark.anyio
 async def test_async_session_exit_rolls_back_uncommitted_implicit_transaction() -> None:
     """Async session exit rolls back uncommitted implicit autocommit=False transactions."""
     connection = _AsyncTransactionConnection(transaction_status=2)
@@ -550,7 +548,6 @@ async def test_async_session_exit_rolls_back_uncommitted_implicit_transaction() 
     assert connection.rollback_calls == 1
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_load_from_arrow_runs_with_exception_handler() -> None:
     """PsycopgAsyncDriver.load_from_arrow routes operations through exception handler inside active except block."""
     import pyarrow as pa
@@ -637,7 +634,6 @@ def test_sync_dispatch_execute_script_emits_statement_observer_events() -> None:
     assert events[1].script_ordinal == 1
 
 
-@pytest.mark.anyio
 async def test_async_dispatch_execute_script_emits_statement_observer_events() -> None:
     """PsycopgAsyncDriver.dispatch_execute_script emits script statement events to observers."""
     from sqlspec.core import SQL

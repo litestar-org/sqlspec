@@ -363,7 +363,6 @@ async def _await_if_needed(result: Any) -> Any:
     return await result if isawaitable(result) else result
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["sqlite", "aiosqlite", "duckdb", "adbc_sqlite"])
 @pytest.mark.parametrize(("query", "expected"), [("100%", ["evt-pct"]), ("a_b", ["evt-us"]), ("!", ["evt-bang"])])
 async def test_adk_memory_search_matches_wildcards_literally(
@@ -431,7 +430,6 @@ def shard_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("adapter_name", "class_name"), _SHARD_DRIVERS, ids=[name for _, name in _SHARD_DRIVERS])
 @pytest.mark.parametrize("shape", ["glob", "list", "directory", "single"])
 async def test_load_from_storage_loads_every_shard(
@@ -477,7 +475,6 @@ def _script_config(kind: str, tmp_path: Path) -> Any:
 
 
 @requires_interpreted
-@pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["sqlite", "aiosqlite", "duckdb", "adbc-sqlite"])
 async def test_script_parameters_bind_per_statement(kind: str, tmp_path: Path) -> None:
     """Embedded adapters bind named script parameters per statement including escaped characters and StrEnum."""

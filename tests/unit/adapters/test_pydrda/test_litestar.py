@@ -29,8 +29,6 @@ from tests.unit.adapters.test_pydrda._fakes import (
 )
 from tests.unit.adapters.test_pydrda.conftest import PydrdaDriverMode
 
-pytestmark = pytest.mark.anyio
-
 
 def _make_store(
     pydrda_mode: PydrdaDriverMode,

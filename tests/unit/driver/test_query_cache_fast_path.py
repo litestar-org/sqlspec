@@ -134,7 +134,6 @@ def cached_async_cursor(
         raw_cursor.close()
 
 
-@pytest.mark.anyio
 async def test_fast_path_with_observability_async(tmp_path: Any, monkeypatch: Any) -> None:
     """Async fast path stays enabled with observability active and emits matching events and error hooks."""
     events: list[StatementEvent] = []
@@ -241,7 +240,6 @@ def test_fast_path_select_lazy_statement_materialization_sync(sqlite_sync_driver
     assert stmt2.parameters == [2]
 
 
-@pytest.mark.anyio
 async def test_fast_path_select_lazy_statement_materialization_async(aiosqlite_async_driver: Any) -> None:
     aiosqlite_async_driver._stmt_cache_enabled = True
     sql = "SELECT ? AS val"
@@ -302,7 +300,6 @@ def test_fast_path_ambient_exception_isolation_sync(cached_sync_cursor: Any, mon
         assert helper_calls == 1
 
 
-@pytest.mark.anyio
 async def test_fast_path_ambient_exception_isolation_async(cached_async_cursor: Any, monkeypatch: Any) -> None:
     driver, _cursor, _statements, _fallback = cached_async_cursor
     sql = "SELECT ? AS value"

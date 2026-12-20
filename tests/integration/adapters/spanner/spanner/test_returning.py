@@ -6,7 +6,7 @@ import pytest
 
 from tests.integration.adapters.spanner.spanner._modes import SpannerModeConfig, invoke, mode_session
 
-pytestmark = [pytest.mark.spanner, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner]
 
 
 async def test_then_return_returns_rows_for_each_dml_kind(

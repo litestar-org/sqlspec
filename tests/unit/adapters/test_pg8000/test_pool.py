@@ -505,7 +505,6 @@ def test_dead_thread_connection_pruned_on_size(monkeypatch: pytest.MonkeyPatch) 
     pool.close()
 
 
-@pytest.mark.anyio
 async def test_asyncio_task_parking_cap_and_in_transaction_retirement() -> None:
     """Finished task connections park up to 8 and reuse; in-transaction handles retire instead of parking."""
     created: list[FakePg8000Connection] = []

@@ -86,7 +86,6 @@ def test_mysql_family_events_index_ddl_avoids_information_schema_strings(
     assert store._index_existence_target() == (None, "sqlspec_event_queue")
 
 
-@pytest.mark.anyio
 async def test_embedded_events_stores_execute_create_and_drop_statements() -> None:
     """SQLite, Aiosqlite, and DuckDB EventQueueStore DDL executes cleanly against real in-memory databases."""
     sqlite_cfg = load_adapter_attr("sqlite", "config", "SqliteConfig")(connection_config={"database": ":memory:"})

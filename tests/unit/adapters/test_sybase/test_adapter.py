@@ -243,7 +243,6 @@ def test_sybase_adk_lifecycle_uses_native_object_id(recording_sybase_config: tup
         )
 
 
-@pytest.mark.anyio
 async def test_sybase_litestar_create_uses_native_object_id(
     recording_sybase_config: tuple[SybaseConfig, FakeCursor],
 ) -> None:
@@ -931,7 +930,6 @@ def test_sybase_migration_tracker_and_extension_stores() -> None:
     assert "GETUTCDATE()" in mem_ddl
 
 
-@pytest.mark.anyio
 async def test_sybase_litestar_store_async_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
     """SybaseStore async methods bridge to sync execution via async_."""
     calls: list[str] = []

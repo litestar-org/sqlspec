@@ -93,7 +93,6 @@ def test_teradata_checkpoint_existing_table_and_permission_error() -> None:
         execute_load_from_storage_sync(driver, "orders", [], file_format="parquet", checkpoint_table="checkpoint")
 
 
-@pytest.mark.anyio
 async def test_teradata_checkpoint_probe_async_skips_ddl_when_existing() -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock

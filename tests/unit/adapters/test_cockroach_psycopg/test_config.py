@@ -416,7 +416,6 @@ async def test_cockroach_psycopg_async_session_context_resolves_callable_stateme
     driver_type.assert_called_once_with(connection=connection, statement_config=statement_config, driver_features={})
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_async_pool_preserves_conninfo_connection_kwargs() -> None:
     """Conninfo should not cause explicit async psycopg connection kwargs to be dropped."""
     config = CockroachPsycopgAsyncConfig(
@@ -445,7 +444,6 @@ async def test_cockroach_psycopg_async_pool_preserves_conninfo_connection_kwargs
     }
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_async_pool_forwards_lifecycle_options() -> None:
     """psycopg-pool async lifecycle options should route to AsyncConnectionPool."""
 

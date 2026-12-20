@@ -343,7 +343,6 @@ def test_cached_execution_named_style_sets_needs_rebind(sqlite_sync_driver: Any,
     assert called is True
 
 
-@pytest.mark.anyio
 @_FAST_PATH_CASES
 async def test_async_execute_uses_fast_path_when_eligible(
     aiosqlite_async_driver: AiosqliteDriver,
@@ -362,7 +361,6 @@ async def test_async_execute_uses_fast_path_when_eligible(
     assert result.get_data() == [{"n": 1}]
 
 
-@pytest.mark.anyio
 async def test_async_execute_populates_fast_path_cache_on_normal_path(aiosqlite_async_driver: Any) -> None:
     aiosqlite_async_driver._stmt_cache_enabled = True
 
@@ -377,7 +375,6 @@ async def test_async_execute_populates_fast_path_cache_on_normal_path(aiosqlite_
     assert result.operation_type == "SELECT"
 
 
-@pytest.mark.anyio
 async def test_async_execute_cache_hit_uses_cursor_fast_path(aiosqlite_async_driver: Any, monkeypatch: Any) -> None:
     """Async direct cache execution should bypass adapter dispatch when cursor.execute is awaitable."""
     await aiosqlite_async_driver.execute("CREATE TABLE t (id INTEGER)")
@@ -572,7 +569,6 @@ def cached_async_cursor(
         raw_cursor.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("returns_rows", [True, False], ids=["select", "insert"])
 @pytest.mark.parametrize("awaitable_result", [False, True], ids=["sync", "awaitable-wrapper"])
 async def test_async_cache_hit_executes_once(
@@ -617,7 +613,6 @@ async def test_async_cache_hit_executes_once(
         assert cursor.fetchall() == [(1,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("error_type", [AttributeError, NotImplementedError])
 @pytest.mark.parametrize("stage", ["execute", "fetchall", "collect_rows", "resolve_rowcount", "build_statement_result"])
 async def test_async_cache_hit_does_not_retry_after_execute(
@@ -657,7 +652,6 @@ async def test_async_cache_hit_does_not_retry_after_execute(
     fallback.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("row_format", ["tuple", "dict", "record"])
 async def test_async_cache_hit_preserves_row_format(cached_async_cursor: Any, row_format: str) -> None:
     driver, cursor, statements, fallback = cached_async_cursor

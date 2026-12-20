@@ -239,7 +239,6 @@ def test_mssql_session_context_unmapped_variable_and_empty_cleanup(adapter_name:
     assert conn.closed == 0
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_rls_strategy_and_validation() -> None:
     """CockroachAsyncpgRLSStrategy enforces idle checkout, verified checkin, and config validation."""
     tenant_mod = load_adapter_module("cockroach_asyncpg", "tenant")
@@ -276,7 +275,6 @@ async def test_cockroach_asyncpg_rls_strategy_and_validation() -> None:
         tenant_mod.validate_cockroach_asyncpg_tenant_config({}, {"init": lambda _c: None})
 
 
-@pytest.mark.anyio
 async def test_cockroach_psycopg_sync_and_async_rls_strategies_and_validation() -> None:
     """CockroachPsycopg sync/async RLS strategies enforce idle checkout, verified restore, and close_returns=False."""
     pq = pytest.importorskip("psycopg.pq")

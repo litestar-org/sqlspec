@@ -519,7 +519,6 @@ def test_mysql_multi_key_empty_update_uses_noop_self_assignment() -> None:
     assert rendered == "INSERT INTO `tags` (`id`, `slug`) VALUES (:id, :slug) ON DUPLICATE KEY UPDATE `id` = `id`"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_cockroachdb_driver_with_postgres_statement_dialect_rejects_multi_key(
     tmp_path: Path, is_async: bool
@@ -605,7 +604,6 @@ def test_cockroach_rejects_multiple_conflict_keys(tmp_path: Path, dialect: str) 
     driver.execute_many.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "too_old", "minimum_ok", "expected_label"),
@@ -730,7 +728,6 @@ def test_multi_key_conflict_keys_live_sync_scenarios(tmp_path: Path, backend: st
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_multi_key_conflict_keys_live_async_aiosqlite(tmp_path: Path) -> None:
     """Async multi-key upserts on aiosqlite handle rename and natural-key matches in one batch."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})

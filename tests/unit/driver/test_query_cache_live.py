@@ -191,7 +191,6 @@ def test_sqlite_raw_select_and_many_executors_live(
     )
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_raw_select_and_many_executors_live(
     aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -287,7 +286,6 @@ async def test_aiosqlite_raw_select_and_many_executors_live(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "driver_cls_name", "raw_fn_name", "many_fn_name", "is_async"),
     [

@@ -214,7 +214,6 @@ def test_litestar_reconcile_refuses_unresolvable_adapter_and_unclassified_flight
     fake_driver.execute_script.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_litestar_reconcile_sync_and_async_creates_and_adds_columns_without_commit(tmp_path: Path) -> None:
     sync_db = tmp_path / "sync_litestar.db"
     sync_cfg = SqliteConfig(
@@ -339,7 +338,6 @@ def test_litestar_reconcile_refuses_nullable_data_column(tmp_path: Path) -> None
         cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_events_reconcile_sync_and_async_end_to_end_partial_table_and_strict_refusal(tmp_path: Path) -> None:
     from sqlspec.extensions.events.migrations.reconcile import reconcile as events_reconcile
     from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
@@ -518,7 +516,6 @@ def test_adk_session_targets_use_supplied_scope(monkeypatch: pytest.MonkeyPatch)
         qualified_config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_adk_session_targets_async_use_supplied_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     config = AiosqliteConfig(
         connection_config={"database": ":memory:"}, extension_config={"adk": {"session_table": "custom_sessions"}}
@@ -540,7 +537,6 @@ async def test_adk_session_targets_async_use_supplied_scope(monkeypatch: pytest.
         await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_adk_memory_targets_follow_enabled_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     disabled_cfg = SqliteConfig(
         connection_config={"database": ":memory:"}, extension_config={"adk": {"enable_memory": False}}
@@ -882,7 +878,6 @@ def test_adk_reconcile_create_schema_false_refuses_missing_table(tmp_path: Path)
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_adk_reconcile_dispatches_on_driver_mode(tmp_path: Path) -> None:
     sync_cfg = SqliteConfig(
         connection_config={"database": str(tmp_path / "adk_dispatch_sync.db")},
@@ -998,7 +993,6 @@ def test_base_litestar_store_extracts_standalone_and_inline_mysql_companion_inde
         cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_litestar_reconcile_restores_dropped_sqlite_expiry_index_sync_and_async(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1083,7 +1077,6 @@ async def test_litestar_reconcile_restores_dropped_sqlite_expiry_index_sync_and_
         await async_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_litestar_companion_indexes_skipped_when_present_case_insensitive_and_schema_scoped() -> None:
     cfg = SqliteConfig(
         connection_config={"database": ":memory:"},
@@ -1160,7 +1153,6 @@ async def test_litestar_companion_indexes_skipped_when_present_case_insensitive_
         cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_builtin_extensions_default_to_reconcile_and_drop_at_base_downgrade(tmp_path: Path) -> None:
     """Built-in extensions (litestar, adk, events) default to reconcile mode and drop tables on base downgrade."""
     from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands

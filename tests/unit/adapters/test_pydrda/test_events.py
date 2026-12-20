@@ -159,7 +159,6 @@ def test_reconcile_companion_objects_sync(rows: list[dict[str, Any]], expected_e
     assert len(driver.executed) == expected_executions
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("rows", "expected_executions"),
     [([], 1), ([{"table_name": "SQLSPEC_EVENT_QUEUE", "index_name": "IDX_SQLSPEC_EVENT_QUEUE_CHANNEL_STATUS"}], 0)],

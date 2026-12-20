@@ -9,8 +9,6 @@ from sqlspec.core import SQLResult
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 
-pytestmark = pytest.mark.anyio
-
 OWNED_ROW = {"relkind": "r", "has_user_triggers": False, "owned_by_current_role": True}
 
 

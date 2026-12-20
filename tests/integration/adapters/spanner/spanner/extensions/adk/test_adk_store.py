@@ -26,7 +26,7 @@ from tests.integration.adapters._shared.adk_behaviors import (
     assert_adk_update_session_state_contract,
 )
 
-pytestmark = [pytest.mark.spanner, pytest.mark.integration, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner, pytest.mark.integration]
 
 T = TypeVar("T")
 

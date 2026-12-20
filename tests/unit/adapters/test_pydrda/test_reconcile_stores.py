@@ -27,8 +27,6 @@ from sqlspec.migrations.utils import UNCONDITIONAL_BUILTIN_RECONCILE_ADAPTERS, v
 from tests.unit.adapters.test_pydrda._fakes import FakePydrdaAsyncConnection, FakePydrdaConnection, db2_description
 from tests.unit.adapters.test_pydrda.conftest import PydrdaDriverMode
 
-pytestmark = pytest.mark.anyio
-
 _TABLE_COLUMNS = ("schema_name", "table_name", "table_type")
 _COLUMN_COLUMNS = (
     "schema_name",

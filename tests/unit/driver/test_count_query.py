@@ -688,7 +688,6 @@ def test_select_with_total_window_count_uses_schema_conversion_for_extra_columns
     assert rows == [Item(id=1, name="a"), Item(id=2, name="b")]
 
 
-@pytest.mark.anyio
 async def test_async_select_with_total_window_count_uses_schema_conversion_for_extra_columns() -> None:
     """Async window-count pagination should map rows through the normal schema converter."""
 

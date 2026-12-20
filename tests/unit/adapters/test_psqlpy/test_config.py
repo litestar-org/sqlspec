@@ -145,7 +145,6 @@ def test_psqlpy_resolve_postgres_extension_state_promotes_paradedb() -> None:
     assert paradedb_available is True
 
 
-@pytest.mark.anyio
 async def test_psqlpy_enable_pgvector_detects_extension_and_promotes_dialect() -> None:
     """Psqlpy pgvector support should mean extension detection and dialect promotion."""
     config = PsqlpyConfig(
@@ -160,7 +159,6 @@ async def test_psqlpy_enable_pgvector_detects_extension_and_promotes_dialect() -
     assert config.statement_config.dialect == "pgvector"
 
 
-@pytest.mark.anyio
 async def test_psqlpy_enable_pg_textsearch_detects_extension_and_promotes_dialect() -> None:
     """Psqlpy pg_textsearch support should mean extension detection and dialect promotion."""
     config = PsqlpyConfig(
@@ -176,7 +174,6 @@ async def test_psqlpy_enable_pg_textsearch_detects_extension_and_promotes_dialec
     assert config.statement_config.dialect == "pg_textsearch"
 
 
-@pytest.mark.anyio
 async def test_psqlpy_ensure_connection_supports_slotted_connections_and_calls_hook_once() -> None:
     """_ensure_connection should track connection IDs without setting attributes on slotted connections."""
     hook_calls: list[object] = []
@@ -200,7 +197,6 @@ async def test_psqlpy_ensure_connection_supports_slotted_connections_and_calls_h
     assert hook_calls == [connection]
 
 
-@pytest.mark.anyio
 async def test_psqlpy_session_context_resolves_callable_statement_config() -> None:
     """Session context should call statement_config when it's a callable."""
     expected_config = StatementConfig(dialect="pgvector")
@@ -216,7 +212,6 @@ async def test_psqlpy_session_context_resolves_callable_statement_config() -> No
         assert driver.statement_config.dialect == "pgvector"
 
 
-@pytest.mark.anyio
 async def test_psqlpy_session_context_preserves_explicit_statement_config() -> None:
     """Explicit StatementConfig should be used directly without calling."""
     explicit_config = StatementConfig(dialect="postgres")
@@ -271,7 +266,6 @@ def test_psqlpy_config_normalizes_aliases() -> None:
     assert "user" not in config.connection_config
 
 
-@pytest.mark.anyio
 async def test_psqlpy_session_context_rolls_back_open_transaction_on_exit() -> None:
     """PsqlpySessionContext.__aexit__ should roll back an active driver transaction before releasing the connection."""
     conn = AsyncMock()
@@ -292,7 +286,6 @@ async def test_psqlpy_session_context_rolls_back_open_transaction_on_exit() -> N
     assert driver._connection_in_transaction() is False  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.anyio
 async def test_psqlpy_pooler_mode_transaction_disables_prepared_statements() -> None:
     """Transaction pooler mode should construct a valid ConnectionPool and pass prepared=False on execution."""
     assert "pgbouncer" not in PsqlpyDriverFeatures.__annotations__
@@ -326,7 +319,6 @@ async def test_psqlpy_pooler_mode_transaction_disables_prepared_statements() -> 
     assert conn.execute_many.await_args.kwargs.get("prepared") is False
 
 
-@pytest.mark.anyio
 async def test_psqlpy_derive_direct_config_and_columnar_engine() -> None:
     """derive_direct_config and enable_alloydb_columnar should configure session and transaction modes."""
     base_config = PsqlpyConfig(connection_config={"dsn": "postgresql://localhost:5432/test"})
@@ -380,7 +372,6 @@ async def test_psqlpy_derive_direct_config_and_columnar_engine() -> None:
     conn.execute.assert_any_await("SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'")
 
 
-@pytest.mark.anyio
 async def test_psqlpy_auth_token_provider_evaluated_on_create_pool_not_init() -> None:
     """Synchronous and async auth_token_provider is evaluated when creating a pool, not during __init__."""
     call_count = 0
@@ -400,7 +391,6 @@ async def test_psqlpy_auth_token_provider_evaluated_on_create_pool_not_init() ->
     pool.close()
 
 
-@pytest.mark.anyio
 async def test_psqlpy_sync_on_connection_create_callback() -> None:
     """Synchronous callback for on_connection_create should execute without awaiting."""
     hook_called = False
@@ -433,7 +423,6 @@ class _RecordingAsyncContext:
         return None
 
 
-@pytest.mark.anyio
 async def test_psqlpy_connection_context_aexit_forwards_none_on_exception() -> None:
     """Forwarded exceptions must pass (None, None, None) to the inner driver context."""
     config = PsqlpyConfig(connection_config={"dsn": "postgresql://localhost:5432/test"})
@@ -449,7 +438,6 @@ async def test_psqlpy_connection_context_aexit_forwards_none_on_exception() -> N
     assert context._ctx is None
 
 
-@pytest.mark.anyio
 async def test_psqlpy_session_factory_release_connection_forwards_none_on_exception() -> None:
     """Factory release must pass (None, None, None) to the inner driver context."""
     config = PsqlpyConfig(connection_config={"dsn": "postgresql://localhost:5432/test"})
@@ -466,7 +454,6 @@ async def test_psqlpy_session_factory_release_connection_forwards_none_on_except
     assert factory._ctx is None
 
 
-@pytest.mark.anyio
 async def test_psqlpy_connection_context_aexit_executes_rollback_on_exception() -> None:
     """PsqlpyConnectionContext.__aexit__ must execute ROLLBACK on exception and suppress rollback errors."""
     config = PsqlpyConfig(connection_config={"dsn": "postgresql://localhost:5432/test"})
@@ -501,7 +488,6 @@ async def test_psqlpy_connection_context_aexit_executes_rollback_on_exception() 
     assert clean_inner_ctx.recorded_exit_args == (None, None, None)
 
 
-@pytest.mark.anyio
 async def test_psqlpy_session_factory_release_connection_skips_rollback_on_clean_exit() -> None:
     """_PsqlpySessionFactory.release_connection skips ROLLBACK on clean idle exit and suppresses body-error rollback failures."""
     config = PsqlpyConfig(connection_config={"dsn": "postgresql://localhost:5432/test"})
@@ -530,7 +516,6 @@ async def test_psqlpy_session_factory_release_connection_skips_rollback_on_clean
     assert factory._ctx is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["context", "factory"])
 @pytest.mark.parametrize("rollback_fails", [False, True], ids=["rollback-ok", "rollback-fails"])
 async def test_psqlpy_clean_exit_with_open_transaction_rolls_back_or_terminates_backend(

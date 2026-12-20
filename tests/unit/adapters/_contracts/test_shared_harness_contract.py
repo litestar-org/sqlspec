@@ -595,7 +595,6 @@ def test_snowflake_capabilities_route_storage_and_savepoint_contracts() -> None:
     assert config.storage_capabilities()["arrow_export_enabled"] is True
 
 
-@pytest.mark.anyio
 async def test_extra_assertions_dispatch_validation_and_duplicate_rejection() -> None:
     """Extra assertion registry dispatches matching scopes, rejects unknown keys, and refuses duplicates."""
     bare = DriverCase(id="x", fixture_name="f", adapter="a", dialect="sqlite", mode="sync")
@@ -762,7 +761,6 @@ def test_sync_session_context_detaches_driver_after_release(
         driver.execute("SELECT 1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("module_name", "context_name"), _ASYNC_DETACH_SESSION_CONTEXTS)
 @pytest.mark.parametrize("body_raises", [False, True], ids=["clean-exit", "body-exception"])
 async def test_async_session_context_detaches_driver_after_release(
@@ -838,7 +836,6 @@ def test_sync_session_context_enter_failure_detaches_driver(module_name: str, co
     assert holder[0].connection is _CLOSED_CONNECTION
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("module_name", "context_name"), _ASYNC_ENTER_FAILURE_CONTEXTS)
 async def test_async_session_context_enter_failure_detaches_driver(module_name: str, context_name: str) -> None:
     """Async session contexts with guarded __aenter__ setup release first and detach constructed drivers on failure."""

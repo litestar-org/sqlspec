@@ -9,7 +9,6 @@ from pathlib import Path
 from threading import Event, Thread, current_thread
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-import anyio
 import pytest
 
 from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool, AiosqlitePoolClosedError, AiosqlitePoolConnection
@@ -147,13 +146,20 @@ async def test_close_joins_worker_of_connection_cancelled_while_opening(
     pool = AiosqliteConnectionPool({"database": str(tmp_path / "pool.db"), "factory": _SlowOpenConnection})
 
     if cancellation == "cancel_scope":
-        async with anyio.create_task_group() as task_group:
-            task_group.start_soon(pool.acquire)
-            await anyio.to_thread.run_sync(opening.wait)
-            task_group.cancel_scope.cancel()
+
+        class _CancelGroupError(Exception):
+            pass
+
+        try:
+            async with asyncio.TaskGroup() as task_group:
+                task_group.create_task(pool.acquire())
+                await asyncio.to_thread(opening.wait)
+                raise _CancelGroupError
+        except* _CancelGroupError:
+            pass
     else:
         acquire = asyncio.ensure_future(pool.acquire())
-        await anyio.to_thread.run_sync(opening.wait)
+        await asyncio.to_thread(opening.wait)
         acquire.cancel()
         await asyncio.wait({acquire}, timeout=5)
         assert acquire.cancelled()
@@ -170,9 +176,15 @@ async def test_close_stops_worker_of_connection_retired_in_cancelled_scope(tmp_p
     pooled = await pool.acquire()
     worker = pooled.connection._thread
 
-    with anyio.CancelScope() as scope:
-        scope.cancel()
+    async def _retire_in_cancelled_task() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
         await pool._retire_connection(pooled)
+
+    task = asyncio.create_task(_retire_in_cancelled_task())
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
     await pool.close()
 
@@ -194,7 +206,7 @@ async def test_connection_created_after_close_is_discarded_and_its_worker_joined
 
     pool = AiosqliteConnectionPool({"database": str(tmp_path / "pool.db"), "factory": _GatedOpenConnection})
     acquire = asyncio.ensure_future(pool.acquire())
-    await anyio.to_thread.run_sync(opening.wait)
+    await asyncio.to_thread(opening.wait)
 
     await pool.close()
     proceed.set()

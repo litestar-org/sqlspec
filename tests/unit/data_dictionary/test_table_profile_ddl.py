@@ -1,7 +1,5 @@
 """Unit tests for data dictionary table column profiling and data-driven DDL inference."""
 
-import pytest
-
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.duckdb import DuckDBConfig
 from sqlspec.adapters.sqlite import SqliteConfig
@@ -164,7 +162,6 @@ def test_duckdb_table_profile_and_infer_ddl_preserves_strong_types() -> None:
         assert "JSON NOT NULL" in ddl_res.ddl
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_async_table_profile_and_infer_ddl() -> None:
     """AiosqliteDataDictionary should profile columns and infer DDL asynchronously."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})

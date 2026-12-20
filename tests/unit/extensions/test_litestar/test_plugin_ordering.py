@@ -268,7 +268,6 @@ def _correlation_skip_levels(caplog: pytest.LogCaptureFixture) -> "list[int]":
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("scenario", "expected_op"),
     [("completed_stream", "commit"), ("raised_exception", "rollback"), ("incomplete_stream", "rollback")],

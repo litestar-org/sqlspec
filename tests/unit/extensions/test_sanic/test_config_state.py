@@ -107,9 +107,6 @@ def test_pool_key_defaults_handle_pooled_and_non_pooled_configs(
     assert settings["pool_key"].startswith(expected_pool_key_prefix)
 
 
-pytestmark = pytest.mark.anyio
-
-
 def _make_config(*, enable_correlation: bool = False) -> MagicMock:
     config = MagicMock()
     config.supports_connection_pooling = True

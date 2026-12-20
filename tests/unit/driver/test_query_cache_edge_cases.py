@@ -40,7 +40,6 @@ def _make_cached(
     )
 
 
-@pytest.mark.anyio
 async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_declines() -> None:
     """Adapter raw-select and execute-many executors pass compiled wire SQL and decline adapter-specific edge cases."""
     from sqlspec.adapters.adbc.core import execute_many_cache_hit as adbc_many
@@ -341,7 +340,6 @@ def test_pymssql_and_sybase_zero_param_sqlcommenter_warm_cache_hit(
     assert "route='%2Fitems'" in executed[0][0]
 
 
-@pytest.mark.anyio
 async def test_pyformat_adapter_cache_hit_literal_percent_preserves_sqlcommenter() -> None:
     """Pyformat adapter _execute_cache_hit fallbacks preserve wire SQLCommenter comments."""
     from types import SimpleNamespace
@@ -452,7 +450,6 @@ async def test_pyformat_adapter_cache_hit_literal_percent_preserves_sqlcommenter
         assert f"db_driver='{tag}'" in seen_sql[0]
 
 
-@pytest.mark.anyio
 async def test_oracle_raw_select_flags_dispatch_suspend_bypass_and_subclass_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -587,7 +584,6 @@ async def test_oracle_raw_select_flags_dispatch_suspend_bypass_and_subclass_over
     assert custom_async._can_raw_select is False
 
 
-@pytest.mark.anyio
 async def test_oracle_raw_select_none_description_executes_once() -> None:
     """Oracle raw-select executors return an empty tuple result when cursor.description is None without re-executing."""
     from sqlspec.adapters.oracledb.driver import OracleAsyncDriver, OracleSyncDriver
@@ -669,7 +665,6 @@ async def test_oracle_raw_select_none_description_executes_once() -> None:
     assert async_cursor_state["executions"] == 1
 
 
-@pytest.mark.anyio
 async def test_adbc_and_psqlpy_warm_execute_many_dispatches_executor_and_respects_subclass_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -39,7 +39,6 @@ def test_litestar_request_provider_aliases_warn_and_delegate(
     assert received == [("db_session", "state", "scope")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("alias", "replacement"),
     [

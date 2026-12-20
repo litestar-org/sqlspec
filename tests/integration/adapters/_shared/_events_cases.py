@@ -71,45 +71,15 @@ SYNC_EVENTS_CASES = (
 )
 
 ASYNC_EVENTS_CASES = (
-    EventsCase("aiosqlite-async", "events_config_aiosqlite", "aiosqlite", "async", marks=(pytest.mark.anyio,)),
-    EventsCase("asyncmy-async", "events_config_asyncmy", "asyncmy", "async", marks=(pytest.mark.anyio,)),
-    EventsCase("aiomysql-async", "events_config_aiomysql", "aiomysql", "async", marks=(pytest.mark.anyio,)),
-    EventsCase(
-        "mysqlconnector-async",
-        "events_config_mysqlconnector_async",
-        "mysqlconnector",
-        "async",
-        marks=(pytest.mark.anyio,),
-    ),
-    EventsCase(
-        "psqlpy-async", "events_config_psqlpy", "psqlpy", "async", marks=(pytest.mark.anyio,), force_poll_queue=True
-    ),
-    EventsCase(
-        "psycopg-async",
-        "events_config_psycopg_async",
-        "psycopg",
-        "async",
-        marks=(pytest.mark.anyio,),
-        force_poll_queue=True,
-    ),
-    EventsCase(
-        "oracledb-async",
-        "events_config_oracle_async",
-        "oracledb",
-        "async",
-        marks=(pytest.mark.anyio,),
-        force_poll_queue=True,
-    ),
-    EventsCase(
-        "db2-async", "events_config_db2_async", "db2", "async", marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)
-    ),
-    EventsCase(
-        "pydrda-async",
-        "events_config_pydrda_async",
-        "pydrda",
-        "async",
-        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio),
-    ),
+    EventsCase("aiosqlite-async", "events_config_aiosqlite", "aiosqlite", "async", marks=()),
+    EventsCase("asyncmy-async", "events_config_asyncmy", "asyncmy", "async", marks=()),
+    EventsCase("aiomysql-async", "events_config_aiomysql", "aiomysql", "async", marks=()),
+    EventsCase("mysqlconnector-async", "events_config_mysqlconnector_async", "mysqlconnector", "async", marks=()),
+    EventsCase("psqlpy-async", "events_config_psqlpy", "psqlpy", "async", marks=(), force_poll_queue=True),
+    EventsCase("psycopg-async", "events_config_psycopg_async", "psycopg", "async", marks=(), force_poll_queue=True),
+    EventsCase("oracledb-async", "events_config_oracle_async", "oracledb", "async", marks=(), force_poll_queue=True),
+    EventsCase("db2-async", "events_config_db2_async", "db2", "async", marks=(DB2_MARK, DB2_XDIST_MARK)),
+    EventsCase("pydrda-async", "events_config_pydrda_async", "pydrda", "async", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK)),
 )
 
 ACTIVE_EVENTS_CASES = SYNC_EVENTS_CASES + ASYNC_EVENTS_CASES
@@ -119,11 +89,9 @@ ASYNC_EVENTS_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for
 SYNC_LISTEN_NOTIFY_CASES = (ListenNotifyCase("psycopg-sync", "listen_notify_config_psycopg_sync", "psycopg", "sync"),)
 
 ASYNC_LISTEN_NOTIFY_CASES = (
-    ListenNotifyCase("asyncpg-async", "listen_notify_config_asyncpg", "asyncpg", "async", marks=(pytest.mark.anyio,)),
-    ListenNotifyCase("psqlpy-async", "listen_notify_config_psqlpy", "psqlpy", "async", marks=(pytest.mark.anyio,)),
-    ListenNotifyCase(
-        "psycopg-async", "listen_notify_config_psycopg_async", "psycopg", "async", marks=(pytest.mark.anyio,)
-    ),
+    ListenNotifyCase("asyncpg-async", "listen_notify_config_asyncpg", "asyncpg", "async", marks=()),
+    ListenNotifyCase("psqlpy-async", "listen_notify_config_psqlpy", "psqlpy", "async", marks=()),
+    ListenNotifyCase("psycopg-async", "listen_notify_config_psycopg_async", "psycopg", "async", marks=()),
 )
 
 SYNC_LISTEN_NOTIFY_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for case in SYNC_LISTEN_NOTIFY_CASES)

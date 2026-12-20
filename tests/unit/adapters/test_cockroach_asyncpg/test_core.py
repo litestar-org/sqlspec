@@ -197,7 +197,6 @@ def test_native_read_only_exception_keeps_cause() -> None:
     assert mapped.__cause__ is native
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scalar", ["123", "null", "true", '{"a":1}', "[1, 2]", ""])
 async def test_cockroach_asyncpg_json_codecs_encode_string_scalars_as_json_strings(scalar: str) -> None:
     """CockroachDB AsyncPG shared JSON codecs encode string scalars via the configured serializer."""
@@ -242,7 +241,6 @@ def test_timeout_and_connection_errors_keep_the_driver_error_as_cause(
     assert mapped.__cause__ is error
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("exc", "expected_cls"),
     [
@@ -261,7 +259,6 @@ async def test_cockroach_exception_handler_maps_transport_and_interface_errors(
     assert isinstance(handler.pending_exception, expected_cls)
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_load_from_storage_rejects_read_only_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """load_from_storage fails closed on read-only sessions even on idle autocommit connections."""
     conn: Any = SimpleNamespace(is_in_transaction=lambda: False)
@@ -285,7 +282,6 @@ async def test_cockroach_asyncpg_load_from_storage_rejects_read_only_session(mon
     execute_native.assert_not_awaited()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "sql", ["WITH d AS (DELETE FROM items RETURNING *) SELECT * FROM d", "SELECT nextval('items_seq')"]
 )
@@ -330,7 +326,6 @@ def test_cockroach_asyncpg_native_export_telemetry_sanitizes_uri_credentials() -
     assert telemetry["destination"] == "s3://bucket-name:9000/exports/prefix"
 
 
-@pytest.mark.anyio
 async def test_cockroach_asyncpg_select_to_storage_sanitizes_telemetry_but_binds_full_uri(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

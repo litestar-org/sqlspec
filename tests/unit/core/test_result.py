@@ -902,7 +902,6 @@ def test_arrow_result_to_polars(arrow_result: ArrowResult) -> None:
     assert df["name"].to_list() == ["Alice", "Bob", "Charlie"]
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
 @pytest.mark.parametrize("is_async", (False, True))
 @pytest.mark.parametrize("values", ([], [1]))
@@ -1182,7 +1181,6 @@ def test_arrow_result_dataframe_exports_work_for_non_table_formats(return_format
     assert pldf["amount"].to_list() == [1.0, 2.0]
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_arrow_result_reader_caches_for_repeated_reads_and_storage_writes(tmp_path: Path, is_async: bool) -> None:
@@ -1286,7 +1284,6 @@ def test_arrow_result_row_helpers_raise_after_single_pass_payload_is_handed_out(
         row_helper(res)
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
 async def test_arrow_result_row_helpers_raise_after_async_storage_write(tmp_path: Path) -> None:
     """An async storage write that streamed a reader payload leaves row helpers raising, not empty."""

@@ -689,7 +689,6 @@ def test_duckdb_open_connection_maps_native_error(
         pool.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_pool_isolates_concurrent_async_tasks(tmp_path: Path) -> None:
     """Concurrent asyncio tasks receive separate DuckDB connections and transaction lifecycles."""
     database = str(tmp_path / "async_isolation.duckdb")

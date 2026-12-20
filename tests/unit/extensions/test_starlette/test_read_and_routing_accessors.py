@@ -256,7 +256,6 @@ def test_starlette_commit_failure_rolls_back_and_finalizes_remaining_configs(
     config_b.close_pool()
 
 
-@pytest.mark.anyio
 async def test_starlette_unawaited_deferred_sessions_are_closed_after_response(tmp_path: Path) -> None:
     """Unawaited DeferredAsyncSession handles in Starlette are closed when the request finishes."""
     primary, replica = seed_routing_databases(tmp_path)

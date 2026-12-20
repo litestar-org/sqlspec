@@ -19,8 +19,6 @@ from sqlspec.exceptions import ImproperConfigurationError, TenantCleanupError, T
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 from tests.unit.adapters.test_db2._fakes import FakeIbmDbDbiModule, FakeIbmDbModule
 
-pytestmark = pytest.mark.anyio
-
 
 @pytest.fixture(autouse=True)
 def _patch_tenant_ibm_db(fake_ibm_db: tuple[FakeIbmDbModule, FakeIbmDbDbiModule]) -> None:

@@ -443,7 +443,6 @@ def test_all_adapters_lazy_begin_arming_across_commit_modes(
         assert flask_session._auto_begin_on_write is expect_lazy_begin
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "cfg_name", "cfg_kwargs", "expect_lazy_begin", "is_client_tx_exception"),
     _ALL_ADAPTER_SPECS,

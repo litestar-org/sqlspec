@@ -85,7 +85,6 @@ def cached_async_cursor(
         raw_cursor.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("returns_rows", [True, False], ids=["select", "insert"])
 async def test_async_cache_hit_missing_cursor_capability_dispatches_once(
     cached_async_cursor: Any, returns_rows: bool
@@ -110,7 +109,6 @@ async def test_async_cache_hit_missing_cursor_capability_dispatches_once(
         assert result.rows_affected == 1
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_cached_dml_does_not_read_proxy_metadata(aiosqlite_async_driver: Any, monkeypatch: Any) -> None:
     await aiosqlite_async_driver.execute("CREATE TABLE worker_metadata (id INTEGER PRIMARY KEY)")
 
@@ -154,7 +152,6 @@ async def test_aiosqlite_cached_dml_does_not_read_proxy_metadata(aiosqlite_async
     assert result.last_inserted_id == 1
 
 
-@pytest.mark.anyio
 async def test_async_execute_cached_statement_re_raises_mapped_exception(
     aiosqlite_async_driver: Any, monkeypatch: Any
 ) -> None:
@@ -172,7 +169,6 @@ async def test_async_execute_cached_statement_re_raises_mapped_exception(
         await aiosqlite_async_driver._execute_cached_statement(statement)
 
 
-@pytest.mark.anyio
 async def test_async_execute_cache_hit_re_raises_mapped_exception(
     aiosqlite_async_driver: Any, monkeypatch: Any
 ) -> None:
@@ -371,7 +367,6 @@ def test_fast_path_shapes_sync(sqlite_sync_driver: Any, monkeypatch: Any) -> Non
     assert raw_hits == []
 
 
-@pytest.mark.anyio
 async def test_fast_path_shapes_async(aiosqlite_async_driver: Any, monkeypatch: Any) -> None:
     """Async parameterless and scalar/varargs positional calls route through the statement cache while StatementFilter bypasses it."""
     aiosqlite_async_driver._stmt_cache_enabled = True

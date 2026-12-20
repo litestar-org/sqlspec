@@ -16,7 +16,6 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import UniqueViolationError
 
 
-@pytest.mark.anyio
 async def test_storage_bridge_writes_client_converted_rows_without_native_export(tmp_path: Path) -> None:
     """Client-side storage export works without claiming native Arrow export."""
     parquet = pytest.importorskip("pyarrow.parquet")
@@ -42,7 +41,6 @@ async def test_storage_bridge_writes_client_converted_rows_without_native_export
     assert parquet.read_table(target).to_pylist() == [{"name": "Ada", "value": 1}]
 
 
-@pytest.mark.anyio
 async def test_psqlpy_dispatch_execute_preserves_dml_count_query_lru_cache_under_sqlcommenter() -> None:
     """Executing the same DML across 5 traceparent contexts causes only 1 _dml_count_query cache miss."""
     psqlpy_core._dml_count_query.cache_clear()
@@ -82,7 +80,6 @@ async def test_psqlpy_dispatch_execute_preserves_dml_count_query_lru_cache_under
     assert "0000000000000005" in fetched_queries[4]
 
 
-@pytest.mark.anyio
 async def test_psqlpy_dispatch_execute_script_pooler_mode_disables_prepared() -> None:
     """dispatch_execute_script in pooler mode passes prepared=False and emits script observer events."""
     from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
@@ -112,7 +109,6 @@ async def test_psqlpy_dispatch_execute_script_pooler_mode_disables_prepared() ->
     assert observed_events[0].script_statement_count == 2
 
 
-@pytest.mark.anyio
 async def test_psqlpy_transaction_methods_raise_mapped_exceptions() -> None:
     """begin, commit, and rollback wrap driver errors in mapped exceptions."""
     from psqlpy.exceptions import OperationalError as PsqlpyOperationalError
@@ -137,7 +133,6 @@ async def test_psqlpy_transaction_methods_raise_mapped_exceptions() -> None:
         await driver.rollback()
 
 
-@pytest.mark.anyio
 async def test_psqlpy_prepare_parameters_with_casts_zero_allocation() -> None:
     """prepare_parameters_with_casts returns original sequence when no coercion or cast is needed."""
     from sqlspec.adapters.psqlpy.core import _EMPTY_PARAMETER_CASTS, prepare_parameters_with_casts
@@ -148,7 +143,6 @@ async def test_psqlpy_prepare_parameters_with_casts_zero_allocation() -> None:
     assert result is params
 
 
-@pytest.mark.anyio
 async def test_psqlpy_execute_cache_hit_direct_fast_path() -> None:
     """_execute_cache_hit executes directly on connection without calling _execute_cached_statement."""
     conn = AsyncMock()
@@ -194,7 +188,6 @@ async def test_psqlpy_cached_query_maps_native_errors() -> None:
     assert error.value.__cause__ is native_error
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("binary_copy", [False, True], ids=["records", "binary"])
 async def test_psqlpy_load_from_arrow_stops_after_first_copy_failure(binary_copy: bool) -> None:
     """A failed COPY stops the batch stream and preserves the first native cause."""
@@ -234,7 +227,6 @@ def test_psqlpy_driver_class_cached_in_resolve() -> None:
     assert cls1 is PsqlpyDriver
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["commit", "rollback"])
 @pytest.mark.parametrize(
     ("tx_active", "conn_in_tx", "expected_calls"),

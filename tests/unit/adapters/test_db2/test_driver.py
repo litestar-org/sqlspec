@@ -32,8 +32,6 @@ from tests.unit.adapters.test_db2._fakes import (
     db2_error,
 )
 
-pytestmark = pytest.mark.anyio
-
 UNSAFE_SAVEPOINT_NAMES = ["1; DROP TABLE users", "sp-1", "sp 1", "", '"sp"']
 DUPLICATE_KEY_TEXT = (
     "One or more values in the INSERT statement, UPDATE statement, or foreign key update caused by a DELETE "

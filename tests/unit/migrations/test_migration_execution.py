@@ -724,7 +724,6 @@ def test_downgrade_to_core_revision_does_not_revert_extension_migrations(tmp_pat
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_python_squash_with_none_downgrade_loads_cleanly(tmp_path: Path) -> None:
     """Verify generate_python_squash with down_sql=[] emits valid Python that PythonFileLoader loads."""
     runner = SyncMigrationRunner(tmp_path)
@@ -773,7 +772,6 @@ def test_is_squash_already_applied_raises_on_partial_overlap() -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_ensure_schema_respects_autocommit() -> None:
     """Verify ensure_schema_sync and ensure_schema_async skip commit when autocommit=True."""
     ddl = CreateTable("test_tbl").column("id", "INTEGER")
@@ -865,7 +863,6 @@ def test_extract_migration_version_zero_pads_extension_versions() -> None:
     assert extract_migration_version("1_init") == "0001"
 
 
-@pytest.mark.anyio
 async def test_python_loader_accepts_context_when_none_and_handles_keyword_only(tmp_path: Path) -> None:
     """Verify PythonFileLoader passes None to required positional context and skips keyword-only defaults."""
     f1 = tmp_path / "0001_ctx.py"

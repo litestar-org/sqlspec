@@ -1,8 +1,6 @@
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any
 
-import pytest
-
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
 from sqlspec.core import StatementConfig
 from sqlspec.core.config_runtime import (
@@ -344,7 +342,6 @@ def test_close_sync_pool_emits_observability_once() -> None:
     assert emitted == [pool]
 
 
-@pytest.mark.anyio
 async def test_create_async_pool_emits_observability_once() -> None:
     emitted: list[object] = []
     created: list[object] = []
@@ -362,7 +359,6 @@ async def test_create_async_pool_emits_observability_once() -> None:
     assert emitted == [pool]
 
 
-@pytest.mark.anyio
 async def test_close_async_pool_emits_observability_once() -> None:
     closed: list[str] = []
     emitted: list[object] = []

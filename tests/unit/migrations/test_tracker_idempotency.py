@@ -193,7 +193,6 @@ def test_sync_tracker_introspects_bare_table_name_with_schema() -> None:
     assert driver.executed == []
 
 
-@pytest.mark.anyio
 async def test_async_tracker_introspects_bare_table_name_with_schema() -> None:
     """Async qualified tracker SQL should keep introspection table/schema separate."""
     tracker = AsyncMigrationTracker(version_table_name="ddl_migrations", version_table_schema="history")
@@ -250,7 +249,6 @@ def test_oracle_sync_tracker_introspects_unmodified_table_name_with_schema() -> 
     assert driver.executed == []
 
 
-@pytest.mark.anyio
 async def test_oracle_async_tracker_introspects_unmodified_table_name_with_schema() -> None:
     """Oracle async data-dictionary calls should preserve mixed-case configured identifiers."""
     tracker = OracleAsyncMigrationTracker(version_table_name="DdlMigrations", version_table_schema="AppOwner")
@@ -274,7 +272,6 @@ def test_sync_driver_migration_schema_hook_logs_noop(caplog: pytest.LogCaptureFi
     assert getattr(records[0], "extra_fields") == {"schema": "app_schema", "driver": "object"}
 
 
-@pytest.mark.anyio
 async def test_async_driver_migration_schema_hook_logs_noop(caplog: pytest.LogCaptureFixture) -> None:
     """Base async drivers should accept migration schema configuration as a no-op hook."""
     caplog.set_level(logging.DEBUG, logger="sqlspec.driver")
@@ -330,7 +327,6 @@ def test_sync_update_version_record_reuses_known_applied_versions() -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_reuses_known_applied_versions() -> None:
     """Async fix batches supplying applied_versions avoid re-querying all applied rows."""
     events: list[StatementEvent] = []
@@ -446,7 +442,6 @@ def test_sync_schema_migration_rolls_back_on_failure(monkeypatch: pytest.MonkeyP
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_success(tmp_path: Path) -> None:
     """Async update_version_record renames an applied timestamp version to sequential and persists it."""
     db_path = tmp_path / "async_update.db"
@@ -465,7 +460,6 @@ async def test_async_update_version_record_success(tmp_path: Path) -> None:
     assert rows == [("0001", "sequential")]
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_idempotent_when_already_updated() -> None:
     """Async update_version_record succeeds idempotently when the new version already exists."""
     events: list[StatementEvent] = []
@@ -489,7 +483,6 @@ async def test_async_update_version_record_idempotent_when_already_updated() -> 
         await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_schema_migration_rolls_back_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Async schema migration rolls back after a failed schema update."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
@@ -512,7 +505,6 @@ async def test_async_schema_migration_rolls_back_on_failure(monkeypatch: pytest.
         await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_raises_when_neither_version_exists() -> None:
     """Async update_version_record raises ValueError when neither old nor new version exists."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
@@ -528,7 +520,6 @@ async def test_async_update_version_record_raises_when_neither_version_exists() 
         await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_empty_database() -> None:
     """Async update_version_record raises ValueError when the tracking table is empty."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
@@ -543,7 +534,6 @@ async def test_async_update_version_record_empty_database() -> None:
         await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_commits_after_success(tmp_path: Path) -> None:
     """Async update_version_record commits immediately so an external connection observes the new version."""
     db_path = tmp_path / "async_commit_check.db"
@@ -562,7 +552,6 @@ async def test_async_update_version_record_commits_after_success(tmp_path: Path)
         await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_update_version_record_no_commit_on_idempotent_path(tmp_path: Path) -> None:
     """Async update_version_record leaves an active caller transaction uncommitted on the idempotent path."""
     db_path = tmp_path / "async_idempotent_no_commit.db"
@@ -617,7 +606,6 @@ def test_sync_update_version_handles_extension_versions() -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_logger", [False, True])
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_tracker_schema_output_initializes_console_on_demand(
@@ -692,7 +680,6 @@ async def test_tracker_schema_output_initializes_console_on_demand(
         assert "adding columns: checksum" in output
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "expects_single_insert"),
@@ -754,7 +741,6 @@ async def test_tracker_sequenced_insert_vs_two_statement_path(
         assert "COALESCE(MAX(" in recorded_sql[3]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_real_sqlite_sequenced_insert_increments_execution_sequence(
     tmp_path: Path, is_async: bool
@@ -789,7 +775,6 @@ async def test_tracker_real_sqlite_sequenced_insert_increments_execution_sequenc
         cfg_sync.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "expected_enter_fragment", "expected_exit_fragment"),
@@ -890,7 +875,6 @@ async def test_tracker_acquire_lock_dialect_statements_and_release_on_error(
         assert lifecycle == ["rollback"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout(is_async: bool) -> None:
     """CockroachDB drivers take a lease, not an advisory lock; MySQL and SQL Server timeouts raise MigrationError."""
@@ -946,7 +930,6 @@ async def test_tracker_acquire_lock_skips_cockroachdb_and_raises_on_lock_timeout
                 pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async", "error_msg", "expected_exc"),
     [
@@ -979,7 +962,6 @@ async def test_mssql_acquire_lock_translates_throw_error_and_reraises_unrelated(
                 pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("is_async", "unlock_raises"), [(False, False), (False, True), (True, False), (True, True)])
 async def test_postgres_acquire_lock_rolls_back_before_unlock_and_preserves_primary_error(
     is_async: bool, unlock_raises: bool
@@ -1035,7 +1017,6 @@ async def test_postgres_acquire_lock_rolls_back_before_unlock_and_preserves_prim
     assert events == ["lock", "rollback", "unlock"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_migration_lock_persists_across_ensure_tracking_table_and_steps(
     tmp_path: Path, is_async: bool
@@ -1154,7 +1135,6 @@ class _SyntheticMssqlLockError(Exception):
         self.number = number
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async", "stmt_config", "map_exception"),
     [
@@ -1209,7 +1189,6 @@ async def test_mssql_acquire_lock_compiles_with_tsql_configs_and_translates_mapp
                 pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async", "simulate_schema_error"),
     [(False, False), (False, True), (True, False), (True, True)],
@@ -1314,7 +1293,6 @@ async def test_sqlite_locked_schema_migration_and_rollback_keep_outer_write_lock
     assert applied == ["0001"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_locked_downgrade_persists_completed_steps_on_partial_failure(
     tmp_path: Path, is_async: bool
@@ -1412,7 +1390,6 @@ def test_tracker_lock_backend_kind_skips_instance_slots_and_preserves_unique_lon
     assert id_a != id_b
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("is_async", "locked"), [(False, True), (False, False), (True, True), (True, False)])
 async def test_tracker_migrate_schema_cleans_up_savepoint_and_tx_on_cancellation(
     is_async: bool, locked: bool, monkeypatch: pytest.MonkeyPatch
@@ -1479,7 +1456,6 @@ async def test_tracker_migrate_schema_cleans_up_savepoint_and_tx_on_cancellation
         assert events == [("rollback", None)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "mssql", "sqlite"])
 async def test_async_acquire_lock_uses_transaction_open_and_unlocks_on_cancellation(dialect: str) -> None:
     """Async lock context manager consults the awaited transaction probe and releases locks on CancelledError."""
@@ -1542,7 +1518,6 @@ async def test_async_acquire_lock_uses_transaction_open_and_unlocks_on_cancellat
         assert "rollback" in events
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_lock_context_chains_commit_error_over_step_error(tmp_path: Path, is_async: bool) -> None:
     """Savepoint recovery commit failures chain the original step error as __cause__."""
@@ -1619,7 +1594,6 @@ async def test_lock_context_chains_commit_error_over_step_error(tmp_path: Path, 
         cfg_sync.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["postgres", "sqlite"])
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_lock_exit_tx_probe_failure_preserves_caller_error_and_unlocks(backend: str, is_async: bool) -> None:
@@ -1694,7 +1668,6 @@ async def test_lock_exit_tx_probe_failure_preserves_caller_error_and_unlocks(bac
         assert not sync_tracker.holds_transaction_scoped_lock(driver_sync)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_preserves_prior_steps(
     tmp_path: Path, is_async: bool
@@ -1751,7 +1724,6 @@ async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_pres
     assert [row["version_num"] for row in applied] == ["0001"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction(
     tmp_path: Path, is_async: bool
@@ -1938,7 +1910,6 @@ def test_tracker_rejects_conflicting_embedded_and_explicit_version_table_schemas
     assert tracker.version_table == expected_table
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("probe_rows", "expected_error_match"),
@@ -2010,7 +1981,6 @@ async def test_postgres_ensure_tracking_table_validates_relation_kind_and_trigge
     tracker_sync.ensure_tracking_table(driver_sync)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_postgres_acquire_lock_retries_until_acquired(is_async: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """PostgreSQL acquire_lock polls pg_try_advisory_lock until lock ownership succeeds."""
@@ -2069,7 +2039,6 @@ async def test_postgres_acquire_lock_retries_until_acquired(is_async: bool, monk
     assert len(sleeps) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("timeout_seconds", [0, 2], ids=["zero-timeout", "positive-timeout"])
 async def test_postgres_acquire_lock_timeout_raises_migration_error(
@@ -2125,7 +2094,6 @@ async def test_postgres_acquire_lock_timeout_raises_migration_error(
     assert not any("pg_advisory_unlock" in sql for sql in executed)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_migrates_missing_down_checksum_column(tmp_path: Path, is_async: bool) -> None:
     """Tracker self-healing adds down_checksum when existing tracking tables predate it."""
@@ -2164,7 +2132,6 @@ async def test_tracker_migrates_missing_down_checksum_column(tmp_path: Path, is_
     assert "down_checksum" in columns
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_update_checksum_updates_down_checksum_and_description(tmp_path: Path, is_async: bool) -> None:
     """update_checksum updates checksum, down_checksum, and optional description."""

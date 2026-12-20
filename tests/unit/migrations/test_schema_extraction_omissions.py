@@ -108,7 +108,6 @@ async def _dump(commands: Any, *, is_async: bool) -> str:
     return cast("str", commands.dump_schema(echo=False))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("dialect", "marker", "rows", "expected"),
@@ -138,7 +137,6 @@ async def test_schema_extraction_refuses_row_security_policies(
         await _dump(commands, is_async=is_async)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_schema_extraction_warns_on_pg_omissions(
     tmp_path: Path, is_async: bool, caplog: pytest.LogCaptureFixture
@@ -162,7 +160,6 @@ async def test_schema_extraction_warns_on_pg_omissions(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_schema_extraction_excludes_tracking_tables(tmp_path: Path, is_async: bool) -> None:
     rows = [

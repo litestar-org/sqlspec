@@ -235,7 +235,6 @@ class _ExternalAsyncDriver(AsyncDriverAdapterBase):
         return False
 
 
-@pytest.mark.anyio
 async def test_set_async_cached_statement_executor() -> None:
     """External async adapters can register single-call executors, handle declines, and route observability."""
     calls: list[tuple[str, Any, Any]] = []

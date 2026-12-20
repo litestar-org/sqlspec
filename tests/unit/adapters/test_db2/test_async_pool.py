@@ -22,8 +22,6 @@ from tests.unit.adapters.test_db2._fakes import (
 
 FakeModules = tuple[FakeIbmDbModule, FakeIbmDbDbiModule]
 
-pytestmark = pytest.mark.anyio
-
 
 class FakeClock:
     """Controllable external monotonic clock."""

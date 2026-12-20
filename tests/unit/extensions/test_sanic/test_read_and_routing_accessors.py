@@ -133,7 +133,6 @@ def test_sanic_safe_routing_defaults_and_deferred_routing_error(tmp_path: Path) 
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("aborted", [False, True], ids=["response", "abort"])
 async def test_sanic_unawaited_deferred_sessions_are_closed(tmp_path: Path, aborted: bool) -> None:
     """Unawaited primary, read, and routing DeferredAsyncSessions in Sanic are closed after completion or abort."""
@@ -168,7 +167,6 @@ async def test_sanic_unawaited_deferred_sessions_are_closed(tmp_path: Path, abor
             await handle.select_value("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_sanic_routing_commit_failure_rolls_back_before_closing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

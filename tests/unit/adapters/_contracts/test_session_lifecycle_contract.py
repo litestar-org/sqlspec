@@ -174,7 +174,6 @@ async def _temp_table_names(kind: str, session: Any) -> list[str]:
     return [row["name"] for row in found]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("kind", _EMBEDDED_RESET_KINDS)
 async def test_embedded_temp_table_dropped_when_reset_enabled_and_kept_when_disabled(kind: str, tmp_path: Path) -> None:
     """Embedded session reset drops temp tables when enabled and preserves them when disabled."""
@@ -200,7 +199,6 @@ async def test_embedded_temp_table_dropped_when_reset_enabled_and_kept_when_disa
         await _resolve(disabled_cfg.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("kind", _SQLITE_RESET_KINDS)
 async def test_embedded_sqlite_pragma_baseline_restored(kind: str, tmp_path: Path) -> None:
     """SQLite and Aiosqlite restore modified PRAGMA settings on release when reset is enabled."""
@@ -224,7 +222,6 @@ async def test_embedded_sqlite_pragma_baseline_restored(kind: str, tmp_path: Pat
         await _resolve(config.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("kind", _EMBEDDED_RESET_KINDS)
 async def test_embedded_attached_database_detached_and_reset_failure_retires(
     kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -330,7 +327,6 @@ class _CapturedPool:
         return None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("config_cls", "module_name", "pool_name", "is_async"), _PSYCOPG_FAMILY)
 async def test_psycopg_family_session_reset_enabled_and_disabled(
     config_cls: Any, module_name: str, pool_name: str, is_async: bool, monkeypatch: pytest.MonkeyPatch
@@ -366,7 +362,6 @@ async def test_psycopg_family_session_reset_enabled_and_disabled(
     assert events == ["user:DISCARD ALL"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("config_cls", "module_name"), _ASYNCPG_FAMILY)
 async def test_asyncpg_family_session_reset_keeps_statement_cache(
     config_cls: Any, module_name: str, monkeypatch: pytest.MonkeyPatch
@@ -512,7 +507,6 @@ def test_pymysql_session_reset_reinit_fallback_and_failure() -> None:
         pool3.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("config_cls", "module_name"),
     [(AiomysqlConfig, "sqlspec.adapters.aiomysql.config"), (AsyncmyConfig, "sqlspec.adapters.asyncmy.config")],
@@ -541,7 +535,6 @@ async def test_async_mysql_session_reset_reinit_and_failure(config_cls: Any, mod
         assert bad_conn.closed
 
 
-@pytest.mark.anyio
 async def test_psqlpy_session_reset_and_backend_termination_on_failure() -> None:
     """Psqlpy resets without DEALLOCATE and terminates backend when reset raises."""
     from sqlspec.adapters.psqlpy.config import _reset_or_terminate
@@ -671,7 +664,6 @@ def embedded_stream_target(request: pytest.FixtureRequest, tmp_path: Path) -> tu
     return name, config_cls(connection_config=connection_config), path
 
 
-@pytest.mark.anyio
 async def test_embedded_stream_teardown_ordering_errors_and_locks(
     embedded_stream_target: tuple[str, Any, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -742,7 +734,6 @@ def _open_transaction_connection(adapter: str, is_async: bool, events: list[str]
     return connection
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "context_name", "config_name", "is_async"),
     _FAKE_SERVER_FAMILIES,
@@ -797,7 +788,6 @@ async def test_server_context_orders_stream_close_rollback_release_close(
         driver.connection.cursor()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("abort", _ABORTS, ids=lambda abort: abort.__name__)
 @pytest.mark.parametrize(
     ("module_name", "context_name", "is_async"),
@@ -1048,7 +1038,6 @@ def _foreign_calls(calls: list[str]) -> list[str]:
     return [call for call in calls if call.startswith("B:")]
 
 
-@pytest.mark.anyio
 async def test_stream_transaction_ownership_across_postgres_and_cockroach() -> None:
     """Stream sources finalize transactions only on the connection that opened them."""
     calls: list[str] = []
@@ -1378,7 +1367,6 @@ async def _cancel_once_started(task: asyncio.Future[Any], body: _ManagedBody) ->
         await task
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("outcome", _OUTCOMES)
 @pytest.mark.parametrize("scenario", _SUSPEND_SCENARIOS, ids=lambda scenario: scenario.__name__.lstrip("_"))
 async def test_suspending_context_exits_once_with_the_block_outcome(
@@ -1404,7 +1392,6 @@ async def test_suspending_context_exits_once_with_the_block_outcome(
     assert context.entered == 1
 
 
-@pytest.mark.anyio
 async def test_mysqlconnector_begin_maps_driver_error_after_closing_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     """MysqlConnectorAsyncDriver.begin maps driver errors only after closing the cursor context."""
     body = _ManagedBody("raises")
@@ -1420,7 +1407,6 @@ async def test_mysqlconnector_begin_maps_driver_error_after_closing_cursor(monke
     assert context.exits == [(type(driver_error), driver_error)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("outcome", _OUTCOMES)
 async def test_asyncpg_stack_transaction_and_savepoint_suspending_exits(outcome: str) -> None:
     """Asyncpg execute_stack exits its transaction or savepoint once with the exact block outcome."""

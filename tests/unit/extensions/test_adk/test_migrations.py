@@ -329,7 +329,6 @@ def test_adk_reconcile_rejects_unsupported_adapter_before_ddl(config_factory: An
     assert driver.mock_calls == []
 
 
-@pytest.mark.anyio
 async def test_adk_reconcile_rejects_store_driver_mismatch() -> None:
     """Mismatched sync/async ADK stores and drivers raise MigrationError naming the store."""
     reconcile_mod = importlib.import_module("sqlspec.extensions.adk.migrations.reconcile")
@@ -360,7 +359,6 @@ async def test_adk_reconcile_rejects_store_driver_mismatch() -> None:
         await async_config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_adk_reconcile_store_resolution_and_disabled_feature_edges(monkeypatch: pytest.MonkeyPatch) -> None:
     """Missing memory store, invalid ADK settings, invalid table names, and disabled features behave deterministically."""
     reconcile_mod = importlib.import_module("sqlspec.extensions.adk.migrations.reconcile")
@@ -436,7 +434,6 @@ def test_adk_reconcile_requires_driver_and_config() -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_adk_reconcile_spanner_artifact_target_parsed() -> None:
     """Spanner artifact stores parse primary key constraint columns while base artifact stores default to empty."""
     from sqlspec.adapters.spanner.adk.artifact_store import SpannerAsyncADKArtifactStore, SpannerSyncADKArtifactStore

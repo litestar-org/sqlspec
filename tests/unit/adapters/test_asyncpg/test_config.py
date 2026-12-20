@@ -244,7 +244,6 @@ async def test_asyncpg_pg_textsearch_available_property() -> None:
     assert config.statement_config.dialect == "pg_textsearch"
 
 
-@pytest.mark.anyio
 async def test_asyncpg_session_context_resolves_callable_statement_config() -> None:
     """Session context should call statement_config when it's a callable."""
     expected_config = StatementConfig(dialect="pgvector")
@@ -260,7 +259,6 @@ async def test_asyncpg_session_context_resolves_callable_statement_config() -> N
         assert driver.statement_config.dialect == "pgvector"
 
 
-@pytest.mark.anyio
 async def test_asyncpg_session_context_preserves_explicit_statement_config() -> None:
     """Explicit StatementConfig should be used directly without calling."""
     explicit_config = StatementConfig(dialect="postgres")

@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from sqlspec.adapters.mysqlconnector.config import MysqlConnectorCursorParams, MysqlConnectorFailoverTarget
 
 
-@pytest.mark.anyio
 async def test_async_create_pool_uses_native_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     native_pool = pytest.importorskip("mysql.connector.aio.pooling").MySQLConnectionPool
     initialize = AsyncMock()
@@ -282,7 +281,6 @@ def test_sync_create_connection_forwards_local_infile_gate(monkeypatch: pytest.M
     assert "local_infile" not in calls[0]
 
 
-@pytest.mark.anyio
 async def test_async_create_connection_forwards_local_infile_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Async connection creation should forward mysql-connector's local infile gate."""
     calls: list[dict[str, Any]] = []

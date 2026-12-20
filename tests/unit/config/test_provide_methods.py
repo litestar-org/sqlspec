@@ -263,7 +263,6 @@ def test_sync_database_config_template_uses_default_statement_config_when_unset(
     assert session_context.statement_config.dialect == "sqlite"
 
 
-@pytest.mark.anyio
 @requires_interpreted
 async def test_async_database_config_template_provides_connection_and_session() -> None:
     config = _AsyncTemplateConfig(
@@ -281,7 +280,6 @@ async def test_async_database_config_template_provides_connection_and_session() 
     assert session_context.prepare_driver.__self__ is config
 
 
-@pytest.mark.anyio
 @requires_interpreted
 async def test_async_database_config_template_uses_explicit_statement_override() -> None:
     config = _AsyncTemplateConfig(statement_config=None)
@@ -304,7 +302,6 @@ def test_sqlite_config_inherited_base_methods_build_expected_contexts() -> None:
     assert session_context._statement_config is config.statement_config  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_config_inherited_base_methods_build_expected_contexts() -> None:
     config = AiosqliteConfig()
     config.statement_config = config.statement_config.replace(dialect="sqlite")
@@ -462,7 +459,6 @@ def test_sqlite_provide_session_passes_driver_class_and_skips_resolve_driver_cla
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_provide_session_passes_driver_class_and_skips_resolve_driver_class(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -537,7 +533,6 @@ def test_driver_session_context_skips_resolver_when_driver_class_passed() -> Non
     assert resolve_calls == 1
 
 
-@pytest.mark.anyio
 async def test_async_driver_session_context_skips_resolver_when_driver_class_passed() -> None:
     """Passing driver_class explicitly bypasses async _resolve_driver_class while omitting it resolves dynamically."""
     resolve_calls = 0
@@ -646,7 +641,6 @@ def test_oracle_sync_provide_session_passes_driver_class_and_skips_import(monkey
     assert import_calls == 1
 
 
-@pytest.mark.anyio
 async def test_oracle_async_provide_session_passes_driver_class_and_skips_import(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -4,7 +4,6 @@
 from pathlib import Path
 from typing import Any
 
-import pytest
 from psycopg.sql import Composable
 
 from sqlspec.adapters.adbc.config import AdbcConfig
@@ -104,7 +103,6 @@ class FakeAdbcConnection:
         return self._cursor
 
 
-@pytest.mark.anyio
 async def test_asyncpg_migration_schema_hooks() -> None:
     connection = FakeAsyncpgConnection()
     driver = AsyncpgDriver(connection)  # type: ignore[arg-type]
@@ -119,7 +117,6 @@ async def test_asyncpg_migration_schema_hooks() -> None:
     assert AsyncpgConfig.supports_migration_schemas is True
 
 
-@pytest.mark.anyio
 async def test_asyncpg_migration_schema_hooks_normalize_unquoted_identifier() -> None:
     connection = FakeAsyncpgConnection()
     driver = AsyncpgDriver(connection)  # type: ignore[arg-type]
@@ -133,7 +130,6 @@ async def test_asyncpg_migration_schema_hooks_normalize_unquoted_identifier() ->
     ]
 
 
-@pytest.mark.anyio
 async def test_asyncpg_migration_schema_hooks_preserve_explicitly_quoted_identifier() -> None:
     connection = FakeAsyncpgConnection()
     driver = AsyncpgDriver(connection)  # type: ignore[arg-type]
@@ -147,7 +143,6 @@ async def test_asyncpg_migration_schema_hooks_preserve_explicitly_quoted_identif
     ]
 
 
-@pytest.mark.anyio
 async def test_asyncpg_non_transactional_migration_schema_hooks() -> None:
     connection = FakeAsyncpgConnection()
     driver = AsyncpgDriver(connection)  # type: ignore[arg-type]
@@ -158,7 +153,6 @@ async def test_asyncpg_non_transactional_migration_schema_hooks() -> None:
     assert connection.executed == [('SET search_path TO "tenant", "$user", public', ()), ("RESET search_path", ())]
 
 
-@pytest.mark.anyio
 async def test_psqlpy_migration_schema_hooks() -> None:
     connection = FakePsqlpyConnection()
     driver = PsqlpyDriver(connection)  # type: ignore[arg-type]
@@ -173,7 +167,6 @@ async def test_psqlpy_migration_schema_hooks() -> None:
     assert PsqlpyConfig.supports_migration_schemas is True
 
 
-@pytest.mark.anyio
 async def test_psqlpy_non_transactional_migration_schema_hooks() -> None:
     connection = FakePsqlpyConnection()
     driver = PsqlpyDriver(connection)  # type: ignore[arg-type]
@@ -184,7 +177,6 @@ async def test_psqlpy_non_transactional_migration_schema_hooks() -> None:
     assert connection.executed == [('SET search_path TO "tenant", "$user", public', None), ("RESET search_path", None)]
 
 
-@pytest.mark.anyio
 async def test_psqlpy_has_schema_returns_false_for_empty_result() -> None:
     connection = FakePsqlpyConnection(schema_exists=False)
     driver = PsqlpyDriver(connection)  # type: ignore[arg-type]
@@ -216,7 +208,6 @@ def test_psycopg_sync_non_transactional_migration_schema_hooks() -> None:
     assert cursor.executed == [('SET search_path TO "tenant", "$user", public', None), ("RESET search_path", None)]
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_migration_schema_hooks() -> None:
     cursor = FakeAsyncCursor()
     driver = PsycopgAsyncDriver(FakePsycopgAsyncConnection(cursor))  # type: ignore[arg-type]
@@ -231,7 +222,6 @@ async def test_psycopg_async_migration_schema_hooks() -> None:
     assert PsycopgAsyncConfig.supports_migration_schemas is True
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_non_transactional_migration_schema_hooks() -> None:
     cursor = FakeAsyncCursor()
     driver = PsycopgAsyncDriver(FakePsycopgAsyncConnection(cursor))  # type: ignore[arg-type]

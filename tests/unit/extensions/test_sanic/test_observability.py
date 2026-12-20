@@ -23,8 +23,6 @@ from sqlspec.utils.correlation import CorrelationContext
 if TYPE_CHECKING:
     from sqlspec.config import LifecycleConfig
 
-pytestmark = pytest.mark.anyio
-
 
 async def test_correlation_context_is_set_and_restored() -> None:
     """Correlation middleware should use request headers and restore prior context."""

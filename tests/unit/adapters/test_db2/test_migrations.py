@@ -17,8 +17,6 @@ from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCom
 from sqlspec.observability import resolve_db_system
 from tests.unit.adapters.test_db2._fakes import DriverMode, FakeDb2Connection, FakeDb2Cursor, db2_error
 
-pytestmark = pytest.mark.anyio
-
 EXPECTED_TRACKING_DDL = """CREATE TABLE ddl_migrations (
   version_num VARCHAR(32) NOT NULL PRIMARY KEY,
   version_type VARCHAR(16),

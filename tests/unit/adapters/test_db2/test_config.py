@@ -146,7 +146,6 @@ def test_password_with_semicolon_is_brace_escaped(fake_ibm_db: FakeModules) -> N
     assert (user, password, host, database) == ("", "", "", "")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("schema", ["APP", "SQLSPEC;SEMICOLON", "Mixed Case"])
 async def test_schema_dsn_roundtrip_is_applied_before_creation_hook(
     db2_mode: DriverMode, fake_ibm_db: FakeModules, schema: str
@@ -188,7 +187,6 @@ async def test_schema_dsn_roundtrip_is_applied_before_creation_hook(
             config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["execute", "close", "setter", "execute-and-close", "cancel-and-close"])
 async def test_schema_initialization_failure_closes_connection_and_preserves_error(
     db2_mode: DriverMode, fake_ibm_db: FakeModules, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -375,7 +373,6 @@ def test_canonical_keys_render_in_order() -> None:
     assert config.connection_config["port"] == 50001
 
 
-@pytest.mark.anyio
 async def test_db2_config_defaults(db2_mode: DriverMode) -> None:
     """Sync and async configs share capabilities and pick the driver and tracker of their mode."""
     config = db2_mode.config(connection_config={"database": "SAMPLE"})
@@ -429,7 +426,6 @@ def test_db2_config_signature_namespace() -> None:
     assert namespace["Db2PoolParams"] is Db2PoolParams
 
 
-@pytest.mark.anyio
 async def test_db2_config_event_runtime_hints(db2_mode: DriverMode) -> None:
     """Sync and async configs report the same event channel runtime hints."""
     hints = db2_mode.config(connection_config={"database": "d"}).get_event_runtime_hints()
@@ -450,7 +446,6 @@ def test_db2_async_config_signature_namespace() -> None:
     assert ExportedDb2AsyncConfig is Db2AsyncConfig
 
 
-@pytest.mark.anyio
 async def test_async_config_pool_params_are_applied(fake_ibm_db: FakeModules) -> None:
     """Pool sizing, timeout, recycle and health-check settings reach the async pool, not the DSN."""
     _, fake_module = fake_ibm_db
@@ -485,7 +480,6 @@ async def test_async_config_pool_params_are_applied(fake_ibm_db: FakeModules) ->
     assert config.connection_instance is None
 
 
-@pytest.mark.anyio
 async def test_async_provide_session_yields_async_driver(fake_ibm_db: FakeModules) -> None:
     """Async sessions hand out an async driver over a pooled connection, return it on exit, and detach the driver."""
     config = Db2AsyncConfig(connection_config={"database": "TESTDB"})
@@ -504,7 +498,6 @@ async def test_async_provide_session_yields_async_driver(fake_ibm_db: FakeModule
         await config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("body_raises", [False, True], ids=["clean-exit", "body-exception"])
 async def test_db2_provide_session_detaches_driver_on_exit(
     db2_mode: DriverMode, fake_ibm_db: FakeModules, body_raises: bool
@@ -536,7 +529,6 @@ async def test_db2_provide_session_detaches_driver_on_exit(
             config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_create_connection_is_standalone(fake_ibm_db: FakeModules) -> None:
     """``create_connection`` opens a caller-owned connection outside the pool's accounting."""
     _, fake_module = fake_ibm_db
@@ -578,7 +570,6 @@ def test_build_connection_config_strips_async_pool_keys() -> None:
     assert normalized == {"database": "SAMPLE"}
 
 
-@pytest.mark.anyio
 async def test_config_driver_features_defaults_and_events_extension(db2_mode: DriverMode) -> None:
     """Driver features default enable_events and events_backend and wire extension_config['events']."""
     default_config = db2_mode.config(connection_config={"database": "SAMPLE"})
@@ -599,7 +590,6 @@ async def test_config_driver_features_defaults_and_events_extension(db2_mode: Dr
     assert "events" not in disabled_events.extension_config
 
 
-@pytest.mark.anyio
 async def test_statement_config_coerces_aware_datetime_to_naive_utc(db2_mode: DriverMode) -> None:
     """The Db2 statement parameter profile coerces timezone-aware datetimes to naive UTC."""
     config = db2_mode.config(connection_config={"database": "SAMPLE"})
@@ -663,7 +653,6 @@ def test_hadr_replica_preserves_explicit_read_only_mode(config_type: Any, replic
 
 
 @pytest.mark.parametrize("config_type", [Db2SyncConfig, Db2AsyncConfig])
-@pytest.mark.anyio
 async def test_hadr_config_passes_independent_native_attributes(config_type: Any, fake_ibm_db: FakeModules) -> None:
     _, module = fake_ibm_db
     options = {999: 42}
@@ -700,7 +689,6 @@ def test_hadr_clone_replacement_dsn_controls_native_mode(config_type: Any) -> No
 
 @pytest.mark.parametrize("config_type", [Db2SyncConfig, Db2AsyncConfig])
 @pytest.mark.parametrize("method", ["provide_connection", "provide_session"])
-@pytest.mark.anyio
 async def test_db2_config_provide_maps_acquire_driver_error(
     config_type: Any, method: str, fake_ibm_db: FakeModules
 ) -> None:
@@ -734,7 +722,6 @@ def test_db2_identifier_patterns_reject_trailing_newline() -> None:
 
 
 @pytest.mark.parametrize("config_type", [Db2SyncConfig, Db2AsyncConfig])
-@pytest.mark.anyio
 async def test_db2_create_connection_maps_native_driver_error(config_type: Any, fake_ibm_db: FakeModules) -> None:
     """Db2 create_connection maps native driver failures directly to DatabaseConnectionError."""
     _, module = fake_ibm_db

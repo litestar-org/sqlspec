@@ -76,7 +76,6 @@ def test_data_dictionary_inheritance_dialect_and_available_features(variant: Ada
     assert all(isinstance(feature, str) and len(feature) > 0 for feature in features)
 
 
-@pytest.mark.anyio
 async def test_embedded_data_dictionaries_real_introspection() -> None:
     """SQLite, Aiosqlite, and DuckDB data dictionaries introspect real in-memory tables and columns."""
     sqlite_cfg = load_adapter_attr("sqlite", "config", "SqliteConfig")(connection_config={"database": ":memory:"})

@@ -75,7 +75,6 @@ def test_apply_oracle_session_trace_attributes_ecid_fallback() -> None:
     assert conn.ecid == "e" * ORACLE_ECID_MAX_BYTES
 
 
-@pytest.mark.anyio
 async def test_oracle_sync_and_async_driver_piggyback_trace_attributes_on_slow_and_fast_paths() -> None:
     """OracleSyncDriver and OracleAsyncDriver piggyback trace attributes on slow and cached fast paths without SQL comments."""
     sync_executed: list[tuple[str, dict[str, str | None]]] = []
@@ -348,7 +347,6 @@ def test_build_dbms_cloud_copy_data_sql_qualified_unqualified_and_format_options
     assert resolve_dbms_cloud_source_uri("s3://bucket/sales.arrow", file_format="arrow-ipc") is None
 
 
-@pytest.mark.anyio
 async def test_oracle_sync_and_async_load_from_storage_uses_dbms_cloud_copy_data() -> None:
     """Sync and async drivers execute DBMS_CLOUD.COPY_DATA for remote object-store URIs with credentials."""
     sync_calls: list[tuple[str, Any]] = []
@@ -451,7 +449,6 @@ async def test_oracle_sync_and_async_load_from_storage_uses_dbms_cloud_copy_data
     assert async_closed >= 1
 
 
-@pytest.mark.anyio
 async def test_oracle_load_from_storage_falls_back_to_arrow_when_local_or_no_credential(tmp_path: Path) -> None:
     """load_from_storage falls back to client-side Arrow ingestion when local, uncredentialed, or Arrow format."""
     local_csv = tmp_path / "sales.csv"
@@ -697,7 +694,6 @@ def test_oracle_thin_trace_context_uses_native_api_without_ecid() -> None:
     assert setter.call_args.args == (None,)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("channel", "expected_condition", "expected_correlation"),
@@ -745,7 +741,6 @@ async def test_oracle_aq_hubs_avoid_wildcard_correlation_for_underscores(
     assert direct_queue.deqoptions.correlation is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_oracle_txeventq_hubs_translate_underscore_correlation(is_async: bool) -> None:
     """TxEventQ publish and dequeue map '_' to '-' in correlation without SQL condition filters."""
@@ -829,7 +824,6 @@ async def test_oracle_txeventq_hubs_translate_underscore_correlation(is_async: b
     assert deqoptions.correlation == "meta-channel"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("pattern", ["raw_underscore", "events%all"], ids=["underscore", "percent"])
 async def test_oracle_txeventq_apply_deq_options_rejects_raw_wildcards(is_async: bool, pattern: str) -> None:

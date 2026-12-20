@@ -407,7 +407,6 @@ def test_pymysql_pool_lifecycle_read_only_health_check_and_reset(monkeypatch: py
     assert pool.checked_out() == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("pool_key", sorted(_TASK_KEYED_POOL_SPECS))
 async def test_task_keyed_sync_pool_concurrent_nested_parking_and_cap(
     pool_key: str, monkeypatch: pytest.MonkeyPatch
@@ -492,7 +491,6 @@ async def test_task_keyed_sync_pool_concurrent_nested_parking_and_cap(
         pool3.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("pool_key", sorted(_TASK_KEYED_POOL_SPECS))
 async def test_task_keyed_sync_pool_cross_task_release_loop_thread_and_sync_threads(
     pool_key: str, monkeypatch: pytest.MonkeyPatch
@@ -595,7 +593,6 @@ async def test_task_keyed_sync_pool_cross_task_release_loop_thread_and_sync_thre
         pool3.close()
 
 
-@pytest.mark.anyio
 async def test_pymysql_handle_left_in_server_transaction_is_retired(monkeypatch: pytest.MonkeyPatch) -> None:
     """PyMySQL retires parked task handles left with SERVER_STATUS_IN_TRANS set."""
     pool_cls = load_adapter_attr("pymysql", "pool", "PyMysqlConnectionPool")

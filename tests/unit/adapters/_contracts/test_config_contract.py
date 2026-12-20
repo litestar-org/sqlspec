@@ -244,7 +244,6 @@ def test_driver_inheritance_and_data_dictionary_wiring(variant: AdapterVariantSp
     assert isinstance(driver.data_dictionary, dd_cls)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("variant", _ALL_VARIANTS, ids=lambda v: v.id)
 async def test_driver_exception_handler_application_error_boundary(variant: AdapterVariantSpec) -> None:
     """Every adapter exception handler follows its declared boundary for non-driver ValueError exceptions."""
@@ -353,7 +352,6 @@ def test_sync_standalone_connection_initialization_failure_closes_connection(
     connection.close.assert_called_once_with()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("adapter", ["asyncpg", "cockroach_asyncpg", "psycopg", "cockroach_psycopg"])
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_async_standalone_connection_initialization_failure_closes_connection(

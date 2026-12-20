@@ -16,7 +16,6 @@ from sqlspec.utils.module_loader import import_optional
 migration = importlib.import_module("sqlspec.extensions.adk.migrations.0002_create_mssql_python_memory")
 
 
-@pytest.mark.anyio
 async def test_existing_mssql_installation_receives_memory_table_and_indexes() -> None:
     config = MssqlPythonConfig(extension_config={"adk": {"memory_table": "custom_memory"}})
     statements = await migration.up(MigrationContext(config=config))
@@ -28,19 +27,16 @@ async def test_existing_mssql_installation_receives_memory_table_and_indexes() -
     assert await migration.down(MigrationContext(config=config)) == []
 
 
-@pytest.mark.anyio
 async def test_disabled_mssql_memory_migration_does_not_create_tables() -> None:
     config = MssqlPythonConfig(extension_config={"adk": {"enable_memory": False}})
     assert await migration.up(MigrationContext(config=config)) == []
 
 
-@pytest.mark.anyio
 async def test_other_adapters_are_unchanged_by_mssql_memory_upgrade() -> None:
     config = SqliteConfig(connection_config={"database": ":memory:"}, extension_config={"adk": {}})
     assert await migration.up(MigrationContext(config=config)) == []
 
 
-@pytest.mark.anyio
 async def test_memory_upgrade_requires_database_config() -> None:
     from sqlspec.exceptions import SQLSpecError
 
@@ -48,7 +44,6 @@ async def test_memory_upgrade_requires_database_config() -> None:
         await migration.up()
 
 
-@pytest.mark.anyio
 async def test_external_config_with_mssql_adapter_name_runs_memory_upgrade() -> None:
     class ExternalMssqlConfig:
         adapter_name = "mssql_python"
@@ -70,7 +65,6 @@ def _extract_index_names(statements: list[str]) -> set[str]:
     return names
 
 
-@pytest.mark.anyio
 async def test_mssql_reconcile_memory_indexes_match_numbered_upgrade() -> None:
     """Native SQL Server and Arrow ODBC memory companion indexes match 0002 numbered upgrade output."""
     mssql_cfg = MssqlPythonConfig(extension_config={"adk": {"memory_table": "custom_memory"}})

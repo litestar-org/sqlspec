@@ -17,8 +17,6 @@ from sqlspec.adapters.pydrda.pool import (
 )
 from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, ImproperConfigurationError, SQLSpecError
 
-pytestmark = pytest.mark.anyio
-
 
 class FakeClock:
     """Controllable monotonic clock for deterministic recycle and ping tests."""

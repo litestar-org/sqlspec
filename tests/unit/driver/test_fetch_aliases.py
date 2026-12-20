@@ -50,7 +50,6 @@ async def arrow_session(request: pytest.FixtureRequest) -> AsyncGenerator[Any, N
             await closed
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
 @pytest.mark.parametrize("method", ("select_to_arrow", "fetch_to_arrow"))
 @pytest.mark.parametrize("return_format", ("table", "batch", "reader"))
@@ -76,7 +75,6 @@ async def test_empty_arrow_query_keeps_projection(
     assert data.num_rows == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow not installed")
 @pytest.mark.parametrize("format_hint", ("parquet", "arrow-ipc", "csv"))
 @pytest.mark.parametrize("return_format", ("table", "batch", "reader"))
@@ -181,7 +179,6 @@ def test_sync_fetch_aliases_match_select_methods_on_sqlite() -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_fetch_aliases_match_select_methods_on_aiosqlite() -> None:
     """All async fetch* aliases return results identical to select* against a real aiosqlite table."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
@@ -252,7 +249,6 @@ def test_sync_fetch_aliases_warm_schema_parity(library: str) -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("library", ["msgspec", "pydantic", "dataclass", "attrs"])
 async def test_async_fetch_aliases_warm_schema_parity(library: str) -> None:
     """Async fetch aliases preserve schema hydration parity across warm cache hits."""

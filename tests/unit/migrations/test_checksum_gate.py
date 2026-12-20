@@ -18,8 +18,6 @@ from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 from sqlspec.migrations.runner import SyncMigrationRunner
 
-pytestmark = pytest.mark.anyio
-
 USERS_PY = '"""Users."""\nimport os\n\ndef up(context=None):\n    return ["CREATE TABLE users(id int)"]\n'
 USERS_PY_TAMPERED = USERS_PY.replace("import os\n\n", 'import os\nversion: str = __import__("os").getcwd()\n\n', 1)
 ORDERS_SQL = "-- name: migrate-0002-up\nCREATE TABLE orders(id int);\n"

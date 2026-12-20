@@ -47,7 +47,6 @@ def test_middleware_validates_extractor() -> None:
         SQLSpecTenantMiddleware(None, extractor=cast("TenantExtractor", None))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scope_type", ["http", "websocket"])
 @pytest.mark.parametrize("value", ["a", TenantContextPayload.bypass(), None])
 async def test_middleware_binds_and_restores(scope_type: str, value: Any) -> None:
@@ -62,7 +61,6 @@ async def test_middleware_binds_and_restores(scope_type: str, value: Any) -> Non
     assert seen == [coerce_tenant_payload(value)]
 
 
-@pytest.mark.anyio
 async def test_async_extractor_and_concurrent_invocations() -> None:
     seen = []
 
@@ -80,7 +78,6 @@ async def test_async_extractor_and_concurrent_invocations() -> None:
     assert TenantContext.get() is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("failure", [ValueError("body"), asyncio.CancelledError()])
 async def test_inner_error_restores_context(failure: BaseException) -> None:
     async def app(scope: Any, receive: Any, send: Any) -> None:
@@ -92,7 +89,6 @@ async def test_inner_error_restores_context(failure: BaseException) -> None:
         assert TenantContext.get_tenant_id() == "outer"
 
 
-@pytest.mark.anyio
 async def test_lifespan_does_not_extract_or_change_context() -> None:
     seen = []
 
@@ -107,7 +103,6 @@ async def test_lifespan_does_not_extract_or_change_context() -> None:
     assert seen == ["outer"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_extractor", [False, True])
 async def test_extractor_failure_prevents_application(async_extractor: bool) -> None:
     called = []

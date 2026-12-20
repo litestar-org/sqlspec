@@ -922,7 +922,6 @@ def test_sync_empty_execute_many_is_noop_zero(sqlite_sync_driver: FixtureSqliteD
     assert remaining[0][0] == 2
 
 
-@pytest.mark.anyio
 async def test_async_empty_execute_many_is_noop_zero(aiosqlite_async_driver: FixtureAiosqliteDriver) -> None:
     """Empty execute_many should be a silent no-op returning rows_affected=0 on async drivers."""
     result = await aiosqlite_async_driver.execute_many("INSERT INTO users (name) VALUES (?)", [])

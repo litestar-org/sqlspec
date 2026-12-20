@@ -183,7 +183,6 @@ def test_aiomysql_connection_kwargs_forwards_supported_current_options() -> None
     assert connect_kwargs["connect_timeout"] == 5.5
 
 
-@pytest.mark.anyio
 async def test_aiomysql_create_pool_forwards_sanitized_pool_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pool creation should receive normalized connection kwargs plus pool-only settings."""
     seen_kwargs: dict[str, object] = {}
@@ -215,7 +214,6 @@ async def test_aiomysql_create_pool_forwards_sanitized_pool_kwargs(monkeypatch: 
     assert "enable_local_infile" not in seen_kwargs
 
 
-@pytest.mark.anyio
 async def test_aiomysql_cursor_omits_class_arg_when_unset() -> None:
     """AiomysqlCursor with cursor_class=None must call conn.cursor() without args.
 
@@ -234,7 +232,6 @@ async def test_aiomysql_cursor_omits_class_arg_when_unset() -> None:
     connection.cursor.assert_awaited_once_with()
 
 
-@pytest.mark.anyio
 async def test_aiomysql_cursor_forwards_class_arg_when_set() -> None:
     """AiomysqlCursor with cursor_class=AiomysqlRawCursor must forward it.
 

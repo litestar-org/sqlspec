@@ -8,8 +8,6 @@ import pytest
 from sqlspec.extensions.litestar.plugin import CORRELATION_STATE_KEY, CorrelationMiddleware, get_sqlspec_scope_state
 from sqlspec.utils.correlation import CorrelationContext
 
-pytestmark = pytest.mark.anyio
-
 
 async def _noop_receive() -> dict[str, str]:
     return {"type": "http.request"}

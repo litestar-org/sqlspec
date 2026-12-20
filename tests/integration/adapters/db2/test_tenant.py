@@ -19,7 +19,7 @@ from sqlspec.core.tenant import TenantLeaseState
 from sqlspec.exceptions import TenantCleanupError
 from sqlspec.utils.tenant import TenantContext
 
-pytestmark = [pytest.mark.xdist_group("db2"), pytest.mark.anyio]
+pytestmark = [pytest.mark.xdist_group("db2")]
 
 
 async def _invoke(function: Any, *args: Any) -> Any:

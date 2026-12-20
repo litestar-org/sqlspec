@@ -1303,7 +1303,6 @@ class UserService(SQLSpecAsyncService):
     pass
 
 
-@pytest.mark.anyio
 async def test_service_paginate_works() -> None:
     """Test that the base service paginate helper works correctly."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1350,7 +1349,6 @@ async def test_service_paginate_works() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_paginate_handles_repeated_named_parameters() -> None:
     """Service pagination should execute repeated same-named bind count queries."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1396,7 +1394,6 @@ async def test_service_paginate_handles_repeated_named_parameters() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_paginate_returns_raw_rows_without_schema_type() -> None:
     service = SQLSpecAsyncService(cast(Any, _AsyncRawPaginateSession()))
 
@@ -1419,7 +1416,6 @@ def test_sync_service_paginate_returns_raw_rows_without_schema_type() -> None:
     assert result.total == 1
 
 
-@pytest.mark.anyio
 async def test_service_exists_works() -> None:
     """Test that the base service exists helper works correctly."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1448,7 +1444,6 @@ async def test_service_exists_works() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_get_one_returns_row_or_raises() -> None:
     """get_one returns the row when present and raises NotFoundError otherwise."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=True) as tmp:
@@ -1484,7 +1479,6 @@ async def test_service_get_one_returns_row_or_raises() -> None:
             await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_service_begin_transaction_commits_and_rolls_back() -> None:
     """begin_transaction commits on success and rolls back on exception."""
 

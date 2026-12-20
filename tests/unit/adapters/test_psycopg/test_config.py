@@ -260,7 +260,6 @@ def test_psycopg_sync_minimal_pool_omits_prepare_threshold(monkeypatch: pytest.M
     assert pool_kwargs["kwargs"] == {}
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_minimal_pool_omits_prepare_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     """Minimal async pool config should not inject prepare_threshold."""
     _CapturedAsyncPool.calls.clear()
@@ -293,7 +292,6 @@ async def test_psycopg_async_pool_always_constructs_closed(
     assert _CapturedAsyncPool.open_calls == (1 if expect_open_call else 0)
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_pool_preserves_conninfo_with_explicit_connection_kwargs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -368,7 +366,6 @@ def test_psycopg_sync_pool_forwards_lifecycle_options(monkeypatch: pytest.Monkey
     assert pool_kwargs["open"] is False
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_pool_forwards_lifecycle_options(monkeypatch: pytest.MonkeyPatch) -> None:
     """Async pool creation should route psycopg-pool lifecycle options to the pool and chain custom configure."""
     seen: list[str] = []
@@ -432,7 +429,6 @@ def test_psycopg_sync_session_context_resolves_callable_statement_config() -> No
         assert driver.statement_config.dialect == "pgvector"
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_session_context_resolves_callable_statement_config() -> None:
     """Async session context should call statement_config when it's a callable."""
     expected_config = StatementConfig(dialect="pgvector")
@@ -659,7 +655,6 @@ def test_psycopg_sync_configure_connection_commits_hook_after_extension_probe() 
     assert events == ["rollback", "hook", "commit"]
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_configure_connection_commits_hook_after_extension_probe() -> None:
     """The probe and SQL hook both leave a non-autocommit connection idle."""
     events: list[str] = []
@@ -792,7 +787,6 @@ def test_psycopg_pooler_mode_transaction_sets_prepare_threshold_none_and_alloydb
     assert conn.prepare_threshold is None
 
 
-@pytest.mark.anyio
 async def test_psycopg_enable_alloydb_columnar_and_derive_direct_config() -> None:
     """enable_alloydb_columnar configures GUC by pooler_mode and derive_direct_config builds a session config."""
     session_sync = PsycopgSyncConfig(

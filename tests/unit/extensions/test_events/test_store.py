@@ -8,7 +8,6 @@ from sqlspec.exceptions import EventChannelError
 from sqlspec.extensions.events import normalize_event_channel_name, normalize_queue_table_name
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlite_event_schema_reconciliation(asynchronous: bool) -> None:
     """First reconciliation creates the queue; subsequent reconciliation is idempotent."""
@@ -171,7 +170,6 @@ def test_event_schema_return_type_reflection(method_name: str) -> None:
     assert get_type_hints(getattr(BaseEventQueueStore, method_name))["return"] is SchemaEnsureResult
 
 
-@pytest.mark.anyio
 async def test_base_event_queue_store_companion_index_reconciliation_sync_and_async() -> None:
     """BaseEventQueueStore companion index hooks honor None DDL, None target, and catalog index checks without commit."""
     from unittest.mock import AsyncMock, MagicMock
@@ -267,7 +265,6 @@ async def test_base_event_queue_store_companion_index_reconciliation_sync_and_as
     async_drv_missing.commit.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_events_reconcile_backend_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     """Events reconcile skips pure notify and reconciles poll_queue, notify_queue, aq, and txeventq with Oracle 23ai cache priming."""
     import inspect

@@ -1811,7 +1811,6 @@ def test_read_data_file_records_rejects_invalid_structures(tmp_path: Path, suffi
         MigrationCommandsCore._read_data_file_records(data_path, suffix)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("failure_kind", ["upgrade_sql", "downgrade_sql", "downgrade_missing_down", "stamp_unknown"])
 async def test_commands_propagate_migration_error_and_increment_span_error_once(
@@ -1966,7 +1965,6 @@ def test_verify_strict_covers_extension_drift_unrecorded_squash_and_legacy_md5(t
         cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_commands_fix_wraps_target_file_collision_value_error_in_migration_error(
     tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch

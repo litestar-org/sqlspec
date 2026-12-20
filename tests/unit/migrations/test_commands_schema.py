@@ -157,7 +157,6 @@ def test_dump_schema_keeps_user_table_named_like_default_tracking_table(tmp_path
     assert tables == ["ddl_migrations"]
 
 
-@pytest.mark.anyio
 async def test_async_dump_schema_uses_configured_schema_dump_path(tmp_path: Path) -> None:
     """Async dump_schema writes to migration_config['schema_dump_path'] when output_path is omitted."""
     db_path = tmp_path / "async_dump.db"
@@ -250,7 +249,6 @@ def test_sync_verify_on_empty_database_creates_nothing(tmp_path: Path) -> None:
     assert before == [] == _sqlite_objects(db_path)
 
 
-@pytest.mark.anyio
 async def test_async_verify_on_empty_database_creates_nothing(tmp_path: Path) -> None:
     """Async verify never creates the tracking table on an empty database."""
     db_path = tmp_path / "empty_async.db"
@@ -267,7 +265,6 @@ async def test_async_verify_on_empty_database_creates_nothing(tmp_path: Path) ->
     assert _sqlite_objects(db_path) == []
 
 
-@pytest.mark.anyio
 async def test_async_verify_handles_squashed_migrations_and_strict_mode(tmp_path: Path) -> None:
     """Async verify passes after squash and reconciliation."""
     db_path = tmp_path / "async_verify.db"
@@ -321,7 +318,6 @@ def test_sync_upgrade_dry_run_on_empty_database_creates_nothing(tmp_path: Path) 
     assert _sqlite_objects(db_path) == []
 
 
-@pytest.mark.anyio
 async def test_async_upgrade_dry_run_does_not_reconcile_squashed_records(tmp_path: Path) -> None:
     """Async dry-run upgrade leaves the pre-squash tracking rows untouched."""
     migrations_dir = tmp_path / "migrations"
@@ -488,7 +484,6 @@ def test_revision_from_data_staging_table(
         assert replay.execute("SELECT count(*) FROM sqlite_master").fetchone() == (0,)
 
 
-@pytest.mark.anyio
 async def test_async_revision_from_data_file_and_staging_table(tmp_path: Path) -> None:
     """Async revision(from_data=...) generates replayable DDL from a JSON file or a staging table."""
     db_path = tmp_path / "from_data.db"
@@ -559,7 +554,6 @@ def test_upgrade_auto_dump_failure_does_not_fail_committed_upgrade(tmp_path: Pat
     assert "automatic schema dump" in warning.call_args.args[0]
 
 
-@pytest.mark.anyio
 async def test_async_upgrade_auto_dump_failure_does_not_fail_committed_upgrade(tmp_path: Path) -> None:
     """Async upgrade keeps applied migrations when the automatic schema dump fails."""
     migrations_dir = tmp_path / "migrations"
@@ -602,7 +596,6 @@ def test_squash_and_fix_use_rich_confirm_ask(tmp_path: Path) -> None:
         assert mig_file.exists()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_postgres_rls_guard_blocks_schema_dump_revision_and_squash(tmp_path: Path, is_async: bool) -> None:
     """PostgreSQL tables with RLS or policies fail closed on dump_schema, from_schema, and strategy='schema'."""

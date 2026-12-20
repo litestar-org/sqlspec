@@ -358,7 +358,6 @@ def test_create_mapped_exception_maps_connection_timeout_and_data_parse_errors()
     assert type(psqlpy_core.create_mapped_exception(data_err)) is DataError
 
 
-@pytest.mark.anyio
 async def test_psqlpy_dispatch_execute_strips_sqlcommenter_before_dml_count_cache_lookup() -> None:
     """PsqlpyDriver.dispatch_execute strips trailing sqlcommenter comments before _dml_count_query cache lookup."""
     psqlpy_core._dml_count_query.cache_clear()

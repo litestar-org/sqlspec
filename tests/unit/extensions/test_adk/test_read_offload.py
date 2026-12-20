@@ -359,7 +359,6 @@ class _AsyncMemoryStore:
         return len(records)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store", [_SyncMemoryStore(), _AsyncMemoryStore()])
 async def test_memory_service_call_store_dispatches_sync_and_async_methods(store: object) -> None:
     service = SQLSpecMemoryService(cast("Any", store))
@@ -379,7 +378,6 @@ class _SyncStorageBackend:
         return path.encode()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", [_AsyncStorageBackend(), _SyncStorageBackend()])
 async def test_artifact_backend_dispatch_uses_available_capability(backend: object) -> None:
     result = await _call_storage_backend(cast("Any", backend), "read_bytes_async", "read_bytes_sync", "payload")

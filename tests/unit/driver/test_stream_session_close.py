@@ -77,7 +77,6 @@ async def open_session(mode: str, database: str) -> "AsyncGenerator[Any, None]":
             await async_config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("lazy", [False, True], ids=["native", "eager_fallback"])
 async def test_closed_driver_stream_raises(
     mode: str, database: str, lazy: bool, monkeypatch: pytest.MonkeyPatch
@@ -92,7 +91,6 @@ async def test_closed_driver_stream_raises(
             await next_row(stream)
 
 
-@pytest.mark.anyio
 async def test_lazy_unstarted_stream_raises_after_close(
     mode: str, database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -104,7 +102,6 @@ async def test_lazy_unstarted_stream_raises_after_close(
             await next_row(stream)
 
 
-@pytest.mark.anyio
 async def test_user_closed_stream_still_stops_cleanly(mode: str, database: str) -> None:
     async with open_session(mode, database) as session:
         stream = session.select_stream(_QUERY, chunk_size=1)
@@ -114,7 +111,6 @@ async def test_user_closed_stream_still_stops_cleanly(mode: str, database: str) 
         assert await drain(stream) == []
 
 
-@pytest.mark.anyio
 async def test_registry_prunes_closed_streams(mode: str, database: str) -> None:
     async with open_session(mode, database) as session:
         for _ in range(5):
@@ -123,7 +119,6 @@ async def test_registry_prunes_closed_streams(mode: str, database: str) -> None:
         assert len(session._open_streams) == 1
 
 
-@pytest.mark.anyio
 async def test_close_open_streams_is_idempotent(mode: str, database: str) -> None:
     async with open_session(mode, database) as session:
         stream = session.select_stream(_QUERY, chunk_size=1)
@@ -136,7 +131,6 @@ async def test_close_open_streams_is_idempotent(mode: str, database: str) -> Non
             await next_row(stream)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("initial_streams", [[], None], ids=["empty", "none"])
 async def test_close_open_streams_noop_when_empty_or_none(
     mode: str, database: str, initial_streams: "list[Any] | None"
@@ -175,7 +169,6 @@ def test_routing_stream_raises_after_inner_close(database: str) -> None:
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_started_stream_raises_after_session_exit(mode: str, database: str) -> None:
     async with open_session(mode, database) as session:
         stream = session.select_stream(_QUERY, chunk_size=1)
@@ -184,7 +177,6 @@ async def test_started_stream_raises_after_session_exit(mode: str, database: str
         await next_row(stream)
 
 
-@pytest.mark.anyio
 async def test_second_session_never_sees_first_stream_rows(mode: str, database: str) -> None:
     seen: list[Any] = []
     async with open_session(mode, database) as first:
@@ -199,7 +191,6 @@ async def test_second_session_never_sees_first_stream_rows(mode: str, database: 
     assert seen == [{"x": "A0"}]
 
 
-@pytest.mark.anyio
 async def test_exited_session_and_its_stream_refuse_work(mode: str, database: str) -> None:
     """After session exit the session and its started stream both raise instead of using the released connection."""
     async with open_session(mode, database) as session:

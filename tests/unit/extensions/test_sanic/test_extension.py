@@ -57,7 +57,6 @@ def test_sanic_plugin_reads_sanic_extension_config() -> None:
     assert plugin._config_states[0].sqlcommenter_framework == "sanic"  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.anyio
 async def test_sanic_non_db_request_allocates_zero_locks_and_db_resources(tmp_path: Path) -> None:
     """Non-DB Sanic requests must allocate zero asyncio.Lock or connection lifecycle objects."""
     database = str(tmp_path / "nodb.db")
@@ -99,7 +98,6 @@ async def test_sanic_non_db_request_allocates_zero_locks_and_db_resources(tmp_pa
     assert vars(request.ctx) == {}
 
 
-@pytest.mark.anyio
 async def test_sanic_concurrent_get_connection_async_shares_lazy_lock(tmp_path: Path) -> None:
     """Concurrent get_connection_async calls lazily create one lock and check out one connection."""
     database = str(tmp_path / "concurrent.db")

@@ -552,7 +552,6 @@ def test_sqlanywhere_migration_tracker_and_extension_stores() -> None:
     assert "UNIQUE (app_name, user_id, event_id)" in memory_ddl
 
 
-@pytest.mark.anyio
 async def test_sqlanywhere_litestar_and_adk_stores_roundtrip_with_mocked_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

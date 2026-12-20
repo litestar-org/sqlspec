@@ -18,8 +18,6 @@ from sqlspec.adapters.db2.litestar import Db2AsyncStore, Db2SyncStore
 from sqlspec.adapters.db2.litestar.store import session_index_ddl
 from tests.unit.adapters.test_db2._fakes import DriverMode, FakeDb2Cursor, db2_description
 
-pytestmark = pytest.mark.anyio
-
 
 def _store(
     db2_mode: DriverMode, *cursors: FakeDb2Cursor, extension_config: "dict[str, Any] | None" = None

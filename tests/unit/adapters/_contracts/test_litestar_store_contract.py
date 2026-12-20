@@ -412,7 +412,6 @@ def test_litestar_store_rejects_trailing_newline_table_names(variant: AdapterVar
         store_cls(config_cls(extension_config={"litestar": {"session_table": "sessions\n"}}))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("variant", _RENEWAL_VARIANTS, ids=lambda v: v.id)
 @pytest.mark.parametrize(
     ("renew_for", "expect_renew"),
@@ -439,7 +438,6 @@ async def test_litestar_stores_renew_only_for_positive_duration(
     assert update_count == (1 if expect_renew else 0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("variant", _RENEWAL_VARIANTS, ids=lambda v: v.id)
 @pytest.mark.parametrize(
     ("expires_in", "expect_none"),
@@ -474,7 +472,6 @@ async def test_litestar_stores_set_non_positive_expires_immediately(
         _assert_bound_expiry_is_past(bound, before, after, variant.litestar_store_class)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter_name", "store_name", "is_async"),
     _MYSQL_STORE_VARIANTS,
@@ -539,7 +536,6 @@ async def test_mysql_family_litestar_store_ddl_options_and_mariadb_upsert(
     assert "AS new" not in sql
 
 
-@pytest.mark.anyio
 async def test_embedded_litestar_stores_real_round_trip() -> None:
     """SQLite, Aiosqlite, and DuckDB Litestar stores pass real end-to-end set/get/renew/delete/delete_expired."""
     sqlite_cfg_cls = load_adapter_attr("sqlite", "config", "SqliteConfig")

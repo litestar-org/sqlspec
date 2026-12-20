@@ -21,8 +21,6 @@ from tests.unit.adapters.test_pydrda._fakes import (
     pydrda_error,
 )
 
-pytestmark = pytest.mark.anyio
-
 UNSAFE_SAVEPOINT_NAMES = ("sp; DROP TABLE t", "", "1invalid", "sp name", "sp-1")
 
 

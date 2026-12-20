@@ -2,8 +2,6 @@
 
 import io
 
-import pytest
-
 from sqlspec.storage.backends.base import AsyncObStoreStreamIterator, AsyncThreadedBytesIterator
 
 
@@ -21,7 +19,6 @@ class FakeAsyncStream:
             raise StopAsyncIteration from exc
 
 
-@pytest.mark.anyio
 async def test_async_threaded_bytes_iterator_closes_file() -> None:
     """Ensure AsyncThreadedBytesIterator closes the wrapped file object via context manager."""
     file_obj = io.BytesIO(b"abcdef")
@@ -39,7 +36,6 @@ async def test_async_threaded_bytes_iterator_closes_file() -> None:
     assert file_obj.closed
 
 
-@pytest.mark.anyio
 async def test_async_threaded_bytes_iterator_early_exit_closes_file() -> None:
     """Ensure AsyncThreadedBytesIterator closes the wrapped file object on early exit."""
     file_obj = io.BytesIO(b"abcdef")
@@ -53,14 +49,12 @@ async def test_async_threaded_bytes_iterator_early_exit_closes_file() -> None:
     assert file_obj.closed
 
 
-@pytest.mark.anyio
 async def test_async_obstore_stream_iterator_delegates_to_stream() -> None:
     iterator = AsyncObStoreStreamIterator(FakeAsyncStream([b"abc"]), chunk_size=2)
 
     assert await iterator.__anext__() == b"abc"
 
 
-@pytest.mark.anyio
 async def test_async_obstore_stream_iterator_converts_buffer_chunks() -> None:
     """Verify AsyncObStoreStreamIterator converts non-bytes buffer chunks into owned bytes."""
     view = memoryview(bytearray(b"xyz"))

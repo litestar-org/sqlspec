@@ -27,7 +27,6 @@ _OPTIONAL_SDK_MODULES: frozenset[str] = frozenset({
     "adbc_driver_manager",
     "adbc_driver_sqlite",
     "aiosqlite",
-    "anyio",
     "duckdb",
     "librt",
     "msgspec",
@@ -509,8 +508,6 @@ def _train_aiosqlite_async() -> None:
     """Exercise async driver paths via file-backed aiosqlite."""
     import asyncio
 
-    import anyio
-
     async def _run() -> None:
         from sqlspec import SQLSpec, StatementStack, sql
         from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
@@ -563,7 +560,7 @@ def _train_aiosqlite_async() -> None:
                     _ = await session.select_value(select_value_sql, i % 100)
             await config.close_pool()
         finally:
-            await anyio.Path(tmp_name).unlink(missing_ok=True)
+            await asyncio.to_thread(Path(tmp_name).unlink, missing_ok=True)
 
     asyncio.run(_run())
 

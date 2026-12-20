@@ -169,7 +169,10 @@ class SQLSpecChannelsBackend(ChannelsBackend):
             state = _ChannelReadyState()
             self._ready_states[channel] = state
             task = asyncio.create_task(self._stream_channel(channel, db_channel, state))
-            self._tasks[channel] = task
+            if not task.done():
+                self._tasks[channel] = task
+            else:
+                self._ready_states.pop(channel, None)
             pending.append(state)
         if pending:
             await asyncio.gather(*(state.ready.wait() for state in pending))

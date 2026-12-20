@@ -14,8 +14,6 @@ from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.utils import validate_builtin_reconcile_adapter
 from tests.unit.adapters.test_db2._fakes import DriverMode, FakeDb2Connection, FakeDb2Cursor, db2_description
 
-pytestmark = pytest.mark.anyio
-
 _TABLE_COLUMNS = ("schema_name", "table_name", "table_type")
 _COLUMN_COLUMNS = (
     "schema_name",

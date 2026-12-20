@@ -907,7 +907,6 @@ def test_memory_detection_parses_uri(database: str, uri: "bool | None", expected
     assert pool_module._classify_memory_mode(params) == expected
 
 
-@pytest.mark.anyio
 async def test_end_transaction_skips_worker_hop_on_clean_idle_commit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clean commit on an idle empty-queue connection avoids dispatching to the worker thread."""
     import sqlspec.adapters.aiosqlite.core as aiosqlite_core

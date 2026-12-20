@@ -56,7 +56,6 @@ def test_adk_sync_session_ddl_specs_and_drops_match(adk_config: dict[str, Any]) 
     assert db2_store.downgrade_drops() == pydrda_store.downgrade_drops()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "adk_config",
     [
@@ -148,7 +147,6 @@ def test_adk_sync_companions_create_only_missing_index_without_commit(
     assert driver.commits == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("store_cls", "config_cls"),
     [
@@ -191,7 +189,6 @@ def test_adk_sync_companions_uppercase_catalog_rows_are_noop(store_cls: type[Any
     assert driver.commits == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("store_cls", "config_cls"),
     [
@@ -236,7 +233,6 @@ def test_adk_sync_companions_distinct_configured_schemas_match() -> None:
     assert pydrda_driver.commits == 0
 
 
-@pytest.mark.anyio
 async def test_adk_async_companions_distinct_configured_schemas_match() -> None:
     """Two-part session and event table names query each distinct schema identically on async stores."""
     adk_cfg = {"session_table": "app.sessions", "events_table": "audit.events"}
@@ -278,7 +274,6 @@ def test_adk_sync_memory_ddl_indexes_and_drops_match(adk_config: dict[str, Any])
     assert db2_memory.downgrade_drops() == pydrda_memory.downgrade_drops()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "adk_config",
     [
@@ -333,7 +328,6 @@ def test_adk_sync_memory_search_sql_matches(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scope_filter", ["all", "user", "app"])
 async def test_adk_async_memory_search_sql_matches(
     monkeypatch: pytest.MonkeyPatch, scope_filter: Literal["all", "user", "app"]
@@ -402,7 +396,6 @@ def test_adk_sync_memory_companions_create_only_missing_and_noop_when_uppercase(
     assert existing_driver.commits == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("store_cls", "config_cls"),
     [
@@ -453,7 +446,6 @@ def test_adk_sync_memory_companions_disabled_short_circuits(store_cls: type[Any]
     assert driver.commits == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("store_cls", "config_cls"),
     [

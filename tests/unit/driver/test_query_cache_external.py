@@ -239,7 +239,6 @@ def test_declined_cache_hit_runs_driver_cache_hit_method(sqlite_sync_driver: Any
     assert declined == ["SELECT ? AS v"]
 
 
-@pytest.mark.anyio
 async def test_declined_async_cache_hit_runs_driver_cache_hit_method(
     aiosqlite_async_driver: Any, monkeypatch: Any
 ) -> None:
@@ -676,7 +675,6 @@ def test_sync_cache_hit_custom_resolve_last_inserted_id_hook() -> None:
     assert result.last_inserted_id == "custom-id"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("operation", "sql", "rowcount", "lastrowid", "expected_last_id"),
     [
@@ -710,7 +708,6 @@ async def test_async_cache_hit_direct_cursor_preserves_last_inserted_id(
     assert result.last_inserted_id == expected_last_id
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("operation", "sql", "rowcount", "last_id", "expected_last_id"),
     [

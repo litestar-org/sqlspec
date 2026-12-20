@@ -470,7 +470,6 @@ def test_runner_clear_caches_and_overlapping_multi_plan_target(tmp_path: Path) -
     assert not f1.exists() and not f3.exists()
 
 
-@pytest.mark.anyio
 async def test_sync_and_async_commands_squash_validation_dry_run_and_prompts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -530,7 +529,6 @@ async def test_sync_and_async_commands_squash_validation_dry_run_and_prompts(
         await async_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_squash_runner_receives_context_and_project_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -644,7 +642,6 @@ def test_sync_default_concat_squash_round_trip(tmp_path: Path) -> None:
             cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_default_concat_squash_round_trip(tmp_path: Path) -> None:
     """Async squash with the default strategy reconciles a fully applied DB and rebuilds a fresh one."""
     migrations_dir = tmp_path / "migrations"
@@ -675,7 +672,6 @@ async def test_async_default_concat_squash_round_trip(tmp_path: Path) -> None:
     assert _schema_and_rows(tmp_path / "fresh.db") == (expected_schema, [("0001", "0001,0002,0003")], expected_users)
 
 
-@pytest.mark.anyio
 async def test_squash_and_fix_restore_backups_on_cancellation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """BaseException interrupts during squash or fix restore backup files instead of leaving partial edits."""
     squash_dir = tmp_path / "squash_migrations"
@@ -737,7 +733,6 @@ def test_tracker_squash_ddl_and_where_in_query() -> None:
     assert "SELECT *" not in query
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tracker_replace_with_squash_and_is_squash_already_applied_on_sqlite(is_async: bool) -> None:
     """Sync and async trackers delete replaced rows, insert squashed record, and detect applied/fresh/partial states."""
@@ -793,7 +788,6 @@ async def test_tracker_replace_with_squash_and_is_squash_already_applied_on_sqli
         cfg_sync.close_pool()
 
 
-@pytest.mark.anyio
 async def test_runner_load_migration_extracts_replaces_from_sql_and_python_files(tmp_path: Path) -> None:
     """Sync and async runners populate replaces metadata from SQL headers, Python docstrings, and __replaces__."""
     sql_file = tmp_path / "0001_initial_schema.sql"
@@ -827,7 +821,6 @@ async def test_runner_load_migration_extracts_replaces_from_sql_and_python_files
     assert (await async_runner.load_migration(sql_file, "0001"))["replaces"] == ["0001", "0002", "0003"]
 
 
-@pytest.mark.anyio
 async def test_upgrade_reconciles_fresh_full_partial_and_body_comment_squashes(tmp_path: Path) -> None:
     """Sync and async upgrades record replaces, reconcile pre-squash DBs, reject partial ones, and ignore body comments."""
     fresh_dir = tmp_path / "fresh_migs"

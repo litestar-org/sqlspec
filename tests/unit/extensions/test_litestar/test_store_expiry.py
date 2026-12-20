@@ -16,7 +16,6 @@ from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.adapters.sqlite.litestar import SqliteStore
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 
-pytestmark = pytest.mark.anyio
 pytest.importorskip("litestar")
 
 

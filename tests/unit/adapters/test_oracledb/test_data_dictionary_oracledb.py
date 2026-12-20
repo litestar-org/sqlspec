@@ -432,7 +432,6 @@ def test_sync_data_dictionary_detects_native_json_type(oracle_sync_driver: "_Fak
     assert data_dictionary.get_optimal_type(sync_driver, "json") == "JSON"
 
 
-@pytest.mark.anyio
 async def test_async_data_dictionary_detects_native_json_type(oracle_async_driver: "_FakeAsyncOracleDriver") -> None:
     """Ensure async data dictionary maps Oracle 23ai to native JSON columns."""
 
@@ -445,7 +444,6 @@ async def test_async_data_dictionary_detects_native_json_type(oracle_async_drive
     assert await data_dictionary.get_optimal_type(async_driver, "json") == "JSON"
 
 
-@pytest.mark.anyio
 async def test_async_oracle_get_ddl_uses_dbms_metadata() -> None:
     """Async Oracle native DDL should mirror the sync DBMS_METADATA path."""
 
@@ -464,7 +462,6 @@ async def test_async_oracle_get_ddl_uses_dbms_metadata() -> None:
     assert kwargs == {"object_type": "TABLE", "object_name": "ORDERS", "owner": "APP"}
 
 
-@pytest.mark.anyio
 async def test_async_oracle_system_metadata_returns_contract_result() -> None:
     """Async Oracle diagnostics should return the typed opt-in envelope."""
 
@@ -481,7 +478,6 @@ async def test_async_oracle_system_metadata_returns_contract_result() -> None:
     assert result.rows == ({"diagnostics_enabled": True, "domain": "awr"},)
 
 
-@pytest.mark.anyio
 async def test_async_oracle_replacement_methods_execute_domain_queries() -> None:
     """Async Oracle replacement methods should execute direct domain query packs."""
 
@@ -516,7 +512,6 @@ def test_oracle_26ai_sync_data_dictionary_introspection_methods() -> None:
     assert isinstance(dviews, list)
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_async_data_dictionary_introspection_methods() -> None:
     data_dictionary = OracledbAsyncDataDictionary()
     async_driver_stub = _RecordingAsyncOracleDriver()
@@ -601,7 +596,6 @@ def test_oracle_sync_get_indexes_merges_expressions() -> None:
     assert indexes[0]["expression"] == "UPPER(EMAIL)"
 
 
-@pytest.mark.anyio
 async def test_oracle_async_get_indexes_merges_expressions() -> None:
     """Async get_indexes must query expressions and merge them into index records."""
     data_dictionary = OracledbAsyncDataDictionary()
@@ -642,7 +636,6 @@ async def test_oracle_async_get_indexes_merges_expressions() -> None:
     assert indexes[0]["expression"] == "UPPER(EMAIL)"
 
 
-@pytest.mark.anyio
 async def test_oracle_async_get_native_object_ddl_awaits_async_lob() -> None:
     """Async _get_native_object_ddl awaits an AsyncLOB read() instead of stringifying the coroutine."""
     data_dictionary = OracledbAsyncDataDictionary()
@@ -775,7 +768,6 @@ class _CatalogConnection:
         return _AsyncCatalogCursor(self) if self.is_async else _CatalogCursor(self)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_default_schema_index_expression_uses_native_catalog_owner(is_async: bool) -> None:
     connection = _CatalogConnection(is_async=is_async)
@@ -794,7 +786,6 @@ async def test_oracle_default_schema_index_expression_uses_native_catalog_owner(
     assert indexes[0]["expression"] == 'UPPER("EMAIL")'
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_oracle_get_indexes_by_schema_binds_table_name_none(is_async: bool) -> None:
     connection = _CatalogConnection(is_async=is_async)
@@ -814,7 +805,6 @@ async def test_oracle_get_indexes_by_schema_binds_table_name_none(is_async: bool
     assert indexes[0]["expression"] == 'UPPER("EMAIL")'
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("major", "sdk_version_present", "lowercase_columns"),
@@ -885,7 +875,6 @@ def test_oracle_sync_capability_profile_adapter_tag(
     assert profile.adapter == expected_adapter
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dictionary_cls", "expected_adapter"),
     [

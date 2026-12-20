@@ -55,12 +55,15 @@ from sqlspec.utils.concurrency import (
 def _reset_loop_registry(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Keep custom loop backends and quarantine state isolated across tests."""
     loops_mod._clear_quarantined_loops()
-    monkeypatch.delenv(LOOP_BACKEND_ENV, raising=False)
-    monkeypatch.delenv(QUARANTINED_LOOPS_ENV, raising=False)
-    monkeypatch.delenv(STRICT_FREE_THREADING_ENV, raising=False)
-    monkeypatch.delenv(EAGER_TASKS_ENV, raising=False)
-    yield
-    loops_mod._clear_quarantined_loops()
+    env_keys = (LOOP_BACKEND_ENV, QUARANTINED_LOOPS_ENV, STRICT_FREE_THREADING_ENV, EAGER_TASKS_ENV)
+    for key in env_keys:
+        monkeypatch.delenv(key, raising=False)
+    try:
+        yield
+    finally:
+        for key in env_keys:
+            os.environ.pop(key, None)
+        loops_mod._clear_quarantined_loops()
 
 
 def test_shim_modules_reexport_concurrency_surface() -> None:

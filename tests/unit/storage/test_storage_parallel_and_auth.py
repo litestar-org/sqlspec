@@ -107,7 +107,6 @@ def test_sync_load_from_storage_multi_uri_checkpoint_and_schema(tmp_path: Path) 
         assert job2.telemetry["shards_skipped"] == 2
 
 
-@pytest.mark.anyio
 async def test_async_load_from_storage_multi_uri_checkpoint_and_schema(tmp_path: Path) -> None:
     """Async load_from_storage ingests multiple URIs with bounded concurrency and checkpointing."""
     schema = pa.schema(cast("Any", [("id", pa.int64()), ("name", pa.string())]))
@@ -176,7 +175,6 @@ def test_psycopg_sync_auth_token_provider_injects_token_and_shortens_lifetime() 
     assert "auth_token_provider" not in captured_pool_kwargs["kwargs"]
 
 
-@pytest.mark.anyio
 async def test_psycopg_async_and_asyncpg_and_psqlpy_auth_token_provider() -> None:
     """Async PostgreSQL configs support sync and async auth_token_provider callables."""
 
@@ -335,7 +333,6 @@ def test_sap_checkpoint_ddl_uses_native_types_and_existence_syntax(dialect: str,
     assert build_checkpoint_table_ddl(dialect, "audit.checkpoints") == expected
 
 
-@pytest.mark.anyio
 async def test_multi_shard_glob_staged_load_from_storage_sync_and_async(tmp_path: Path) -> None:
     """Multi-shard glob load_from_storage exercises process/thread shard decoding, stage merge, and index restore."""
     shard_dir = tmp_path / "shards"

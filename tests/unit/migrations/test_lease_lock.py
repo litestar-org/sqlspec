@@ -348,7 +348,6 @@ async def async_lease_driver(tmp_path: Path) -> "AsyncIterator[_LeaseAiosqliteDr
     await config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_lease_lock_acquires_renews_and_releases(async_lease_driver: _LeaseAiosqliteDriver) -> None:
     tracker = AsyncMigrationTracker()
     driver = async_lease_driver
@@ -395,7 +394,6 @@ async def _held_lease(tmp_path: Path, is_async: bool, error: "BaseException | No
         config.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_release_raises_when_lease_was_taken_over(tmp_path: Path, is_async: bool) -> None:
     with pytest.raises(MigrationError, match="lease expired"):
@@ -403,7 +401,6 @@ async def test_release_raises_when_lease_was_taken_over(tmp_path: Path, is_async
             pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_release_after_takeover_does_not_mask_original_error(tmp_path: Path, is_async: bool) -> None:
     with pytest.raises(ValueError, match="boom"):

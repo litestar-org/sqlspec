@@ -172,7 +172,6 @@ def test_sync_raw_select_hit_select_and_fetch_parity(
     assert result == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method_name", "sql", "params", "call_kwargs", "expected"),
     [
@@ -274,7 +273,6 @@ def test_sync_raw_select_hit_error_parity(
         assert isinstance(exc_info.value.__cause__, cause_type)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method_name", "sql", "params", "expected_error", "cause_type"),
     [
@@ -360,7 +358,6 @@ def test_raw_select_executor_row_formats_and_column_widths(
     assert sqlite_sync_driver.select_value_or_none(sql) == expected_scalar
 
 
-@pytest.mark.anyio
 async def test_async_raw_select_executor_awaits_result_and_falls_back_on_none(
     aiosqlite_async_driver: AiosqliteDriver,
 ) -> None:
@@ -438,7 +435,6 @@ def test_sync_subclass_override_bypasses_raw_select_hit_without_executor(
     assert calls == [override_method]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("override_method", ["execute", "_execute_cache_hit", "_execute_cache_hit_with_cursor"])
 async def test_async_subclass_override_bypasses_raw_select_hit_without_executor(
     aiosqlite_async_driver: AiosqliteDriver, override_method: str
@@ -535,7 +531,6 @@ def test_sync_raw_select_hit_bypasses_mapping_params_schema_type_str_subclass_ob
     assert executor_calls == ["hit_executor"]
 
 
-@pytest.mark.anyio
 async def test_async_raw_select_hit_bypasses_mapping_params_and_custom_cache_executor(
     aiosqlite_async_driver: AiosqliteDriver,
 ) -> None:
@@ -565,7 +560,6 @@ async def test_async_raw_select_hit_bypasses_mapping_params_and_custom_cache_exe
     assert await driver.select_one(pos_sql, (1,)) == {"id": 1, "name": "from-async-executor"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("fail_stage", [None, "execute", "fetchall"])
 async def test_async_raw_select_dbapi_fallback_awaits_and_always_exits_context(
     aiosqlite_async_driver: AiosqliteDriver, monkeypatch: pytest.MonkeyPatch, fail_stage: str | None

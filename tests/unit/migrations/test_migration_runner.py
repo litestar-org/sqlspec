@@ -404,7 +404,6 @@ def test_sync_execute_downgrade_sets_and_resets_non_transactional_schema(tmp_pat
     assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
-@pytest.mark.anyio
 async def test_async_execute_upgrade_sets_migration_schema_after_begin(tmp_path: Path) -> None:
     """Async migrations should await the schema hook inside the transaction."""
     migration_file = tmp_path / "0001_schema.sql"
@@ -424,7 +423,6 @@ async def test_async_execute_upgrade_sets_migration_schema_after_begin(tmp_path:
     ]
 
 
-@pytest.mark.anyio
 async def test_async_execute_upgrade_sets_and_resets_non_transactional_schema(tmp_path: Path) -> None:
     """Async non-transactional migrations need session-level schema setup and cleanup."""
     migration_file = tmp_path / "0001_schema.sql"
@@ -444,7 +442,6 @@ async def test_async_execute_upgrade_sets_and_resets_non_transactional_schema(tm
     assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
-@pytest.mark.anyio
 async def test_async_execute_downgrade_sets_and_resets_non_transactional_schema(tmp_path: Path) -> None:
     """Async non-transactional downgrades should clean up session-level schema state."""
     migration_file = tmp_path / "0001_schema.sql"
@@ -464,7 +461,6 @@ async def test_async_execute_downgrade_sets_and_resets_non_transactional_schema(
     assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
-@pytest.mark.anyio
 async def test_async_execute_upgrade_skips_migration_schema_when_unset(tmp_path: Path) -> None:
     """Async back-compat path should not call the schema hook when default_schema is unset."""
     migration_file = tmp_path / "0001_schema.sql"
@@ -655,7 +651,6 @@ def test_sync_loads_sql_from_registered_extension_directory(tmp_path: Path) -> N
     assert runner._migration_sql(migration, "up") == ["CREATE TABLE widgets (id INTEGER PRIMARY KEY);"]
 
 
-@pytest.mark.anyio
 async def test_async_loads_sql_from_registered_extension_directory(tmp_path: Path) -> None:
     """Async runner loads SQL statements from registered extension directories."""
     migrations_dir = tmp_path / "migrations"
@@ -693,7 +688,6 @@ def test_sync_load_all_migrations_isolates_registered_extension_queries(tmp_path
     assert queries["migrate-ext_beta_0001-up"].raw_sql == "SELECT 'beta';"
 
 
-@pytest.mark.anyio
 async def test_async_load_all_migrations_isolates_registered_extension_queries(tmp_path: Path) -> None:
     """Async load_all_migrations isolates query namespaces across extensions."""
     migrations_dir = tmp_path / "migrations"
@@ -771,7 +765,6 @@ def test_sync_load_all_migrations_only_loads_missing_sql_files(tmp_path: Path, m
     assert load_calls == [second_file]
 
 
-@pytest.mark.anyio
 async def test_async_load_all_migrations_skips_load_sql_when_query_is_loaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -796,7 +789,6 @@ async def test_async_load_all_migrations_skips_load_sql_when_query_is_loaded(
     assert "migrate-0001-up" in queries
 
 
-@pytest.mark.anyio
 async def test_async_load_all_migrations_loads_sql_once_for_new_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -995,7 +987,6 @@ def test_many_migration_files_performance(tmp_path: Path) -> None:
     assert [version for version, _ in files] == [f"{i + 1:04d}" for i in range(100)]
 
 
-@pytest.mark.anyio
 async def test_sql_loader_caches_files(tmp_path: Path) -> None:
     """SQLFileLoader retains cached file entries across validate, get_up_sql, and get_down_sql."""
     migration_file = tmp_path / "0001_test_migration.sql"
@@ -1019,7 +1010,6 @@ async def test_sql_loader_caches_files(tmp_path: Path) -> None:
     assert path_str in sql_loader.sql_loader._files
 
 
-@pytest.mark.anyio
 async def test_no_duplicate_loading_during_migration_execution(tmp_path: Path) -> None:
     """SQL migration files are loaded once during validation and reused for up/down SQL lookup."""
     migration_file = tmp_path / "0001_create_users.sql"
@@ -1077,7 +1067,6 @@ def test_sql_file_loader_counter_accuracy_directory(tmp_path: Path) -> None:
     assert len(loader._queries) == 2
 
 
-@pytest.mark.anyio
 async def test_migration_workflow_single_load_design(tmp_path: Path) -> None:
     """Validate, get_up_sql, and get_down_sql all reuse the same cached file entry."""
     migration_file = tmp_path / "0001_test.sql"
@@ -1102,7 +1091,6 @@ async def test_migration_workflow_single_load_design(tmp_path: Path) -> None:
     assert "DROP TABLE test_table" in down_sql[0]
 
 
-@pytest.mark.anyio
 async def test_migration_loader_does_not_reload_on_get_sql_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1262,7 +1250,6 @@ def test_sync_execute_downgrade_skips_absent_direction(tmp_path: Path) -> None:
     assert recorded == []
 
 
-@pytest.mark.anyio
 async def test_async_execute_upgrade_records_empty_statement_list(tmp_path: Path) -> None:
     """Async upgrades returning no statements still fire on_success on a real aiosqlite driver."""
     migration_file = tmp_path / "0001_noop.sql"
@@ -1287,7 +1274,6 @@ async def test_async_execute_upgrade_records_empty_statement_list(tmp_path: Path
     assert execution_time >= 0
 
 
-@pytest.mark.anyio
 async def test_async_execute_downgrade_records_empty_statement_list(tmp_path: Path) -> None:
     """Async present-but-empty downgrades still fire the tracking callback on a real aiosqlite driver."""
     migration_file = tmp_path / "0001_noop.sql"
@@ -1312,7 +1298,6 @@ async def test_async_execute_downgrade_records_empty_statement_list(tmp_path: Pa
     assert execution_time >= 0
 
 
-@pytest.mark.anyio
 async def test_async_execute_downgrade_skips_absent_direction(tmp_path: Path) -> None:
     """Async downgrades on a flagged-absent direction return the missing sentinel without invoking on_success."""
     migration_file = tmp_path / "0001_noop.sql"
@@ -1372,7 +1357,6 @@ def test_load_migration_flags_missing_sql_downgrade_as_absent(tmp_path: Path) ->
     assert migration["has_downgrade"] is False
 
 
-@pytest.mark.anyio
 async def test_async_load_migration_flags_empty_python_downgrade_as_present(tmp_path: Path) -> None:
     """The async runner agrees that an empty down() is a present direction."""
     migration_file = tmp_path / "0001_empty_down.py"
@@ -1618,7 +1602,6 @@ def runner_mode(request: pytest.FixtureRequest) -> _RunnerMode:
     return _RunnerMode(bool(request.param))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("case", _FAILURE_CASES.values(), ids=_FAILURE_CASES.keys())
 async def test_failure_recovery_order_keeps_original_error(
     tmp_path: Path, runner_mode: _RunnerMode, case: _FailureCase
@@ -1636,7 +1619,6 @@ async def test_failure_recovery_order_keeps_original_error(
     assert driver.calls == case.expected_calls
 
 
-@pytest.mark.anyio
 async def test_missing_directive_schema_skips_begin_and_rollback(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """A missing directive schema raises before a transaction exists, so nothing is rolled back."""
     runner = runner_mode.runner(tmp_path, {})
@@ -1649,7 +1631,6 @@ async def test_missing_directive_schema_skips_begin_and_rollback(tmp_path: Path,
     assert driver.calls == [("has_schema", "missing_schema")]
 
 
-@pytest.mark.anyio
 async def test_begin_failure_runs_no_recovery(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """A failed begin raises unchanged because the runner owns no transaction yet."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
@@ -1662,7 +1643,6 @@ async def test_begin_failure_runs_no_recovery(tmp_path: Path, runner_mode: _Runn
     assert driver.calls == [("begin",)]
 
 
-@pytest.mark.anyio
 async def test_on_success_failure_rolls_back_without_second_reset(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """A failed ledger callback rolls back, and the schema it already reset is not reset again."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
@@ -1678,7 +1658,6 @@ async def test_on_success_failure_rolls_back_without_second_reset(tmp_path: Path
     assert driver.calls[-2:] == [("reset_migration_session_schema",), ("rollback",)]
 
 
-@pytest.mark.anyio
 async def test_reset_failure_before_on_success_retries_after_rollback(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """A reset that fails before the ledger callback is retried after rollback, and its error surfaces."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
@@ -1699,7 +1678,6 @@ async def test_reset_failure_before_on_success_retries_after_rollback(tmp_path: 
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_transaction", [True, False], ids=["transactional", "non_transactional"])
 async def test_post_success_reset_failure_is_raised(
     tmp_path: Path, runner_mode: _RunnerMode, use_transaction: bool
@@ -1717,7 +1695,6 @@ async def test_post_success_reset_failure_is_raised(
     assert ("rollback",) not in driver.calls
 
 
-@pytest.mark.anyio
 async def test_async_cancellation_runs_recovery(tmp_path: Path) -> None:
     """Task cancellation during a migration still rolls back and resets before propagating."""
     runner = _async_runner(tmp_path, {"default_schema": "app_schema"})
@@ -1730,7 +1707,6 @@ async def test_async_cancellation_runs_recovery(tmp_path: Path) -> None:
     assert driver.calls[-2:] == [("rollback",), ("reset_migration_session_schema",)]
 
 
-@pytest.mark.anyio
 async def test_downgrade_failure_rolls_back_before_reset(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """A failed downgrade follows the same recovery order as an upgrade."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
@@ -1762,7 +1738,6 @@ def test_failed_recovery_step_logs_warning(tmp_path: Path, caplog: pytest.LogCap
     assert [record.getMessage() for record in caplog.records] == ["migration.recovery.failed"]
 
 
-@pytest.mark.anyio
 async def test_execute_upgrade_rejects_default_schema_when_adapter_lacks_support(
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
@@ -1778,7 +1753,6 @@ async def test_execute_upgrade_rejects_default_schema_when_adapter_lacks_support
     assert driver.calls == []
 
 
-@pytest.mark.anyio
 async def test_async_execute_downgrade_prefers_migration_schema_directive(tmp_path: Path) -> None:
     """Async downgrade prioritizes migration schema directive over default schema."""
     migration_file = tmp_path / "0001_override.sql"
@@ -1866,7 +1840,6 @@ def reconcile(context):
     ]
 
 
-@pytest.mark.anyio
 async def test_async_execute_reconciliation_supports_async_and_sync_callbacks(tmp_path: Path) -> None:
     """AsyncMigrationRunner supports both async def and plain def reconcile callbacks."""
     async_path = tmp_path / "async_reconcile.py"
@@ -1932,7 +1905,6 @@ def test_sync_execute_reconciliation_rejects_async_callback_without_loop_or_warn
     assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_rejects_non_none_return_without_payload_leak(tmp_path: Path) -> None:
     """Sync and async runners reject non-None return values without interpolating secret payloads."""
     sync_path = tmp_path / "sync_ret.py"
@@ -2031,7 +2003,6 @@ def test_execute_reconciliation_reloads_fresh_source_with_preserved_mtime_and_si
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_resolves_project_root_and_honors_configured_root(tmp_path: Path) -> None:
     """Reconcilers resolve project_root via marker search or migration_config and restore sys.path and sys.modules."""
     auto_root = tmp_path / "auto_project"
@@ -2112,7 +2083,6 @@ def reconcile(context):
         await async_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_exception_wrapping_passthrough_and_cancellation(tmp_path: Path) -> None:
     """Non-MigrationError exceptions sanitize messages and chain __cause__; MigrationError and CancelledError propagate."""
     secret_path = tmp_path / "secret_err.py"
@@ -2164,7 +2134,6 @@ async def test_execute_reconciliation_exception_wrapping_passthrough_and_cancell
     ]
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_transactional_call_order_and_failure_recovery(
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
@@ -2207,7 +2176,6 @@ async def test_execute_reconciliation_transactional_call_order_and_failure_recov
     assert ("commit",) not in driver_fail.calls
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_secondary_recovery_failure_preserves_primary_cause(
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
@@ -2227,7 +2195,6 @@ async def test_execute_reconciliation_secondary_recovery_failure_preserves_prima
     assert isinstance(exc_info.value.__cause__, ValueError)
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_rejects_unsupported_default_schema_before_begin(
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
@@ -2247,7 +2214,6 @@ async def test_execute_reconciliation_rejects_unsupported_default_schema_before_
     assert driver.calls == []
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_nontransactional_and_duckdb(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """Non-transactional mode skips begin/commit/rollback while persisting DDL and DML on DuckDB."""
     nontx_path = tmp_path / "nontx_cb.py"
@@ -2291,7 +2257,6 @@ async def test_execute_reconciliation_nontransactional_and_duckdb(tmp_path: Path
         assert rows == [{"id": 1, "name": "persisted"}]
 
 
-@pytest.mark.anyio
 async def test_execute_reconciliation_nontransactional_implicit_tx_and_psycopg_fallback(
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
@@ -2438,7 +2403,6 @@ def test_execute_reconciliation_records_observability_metrics(tmp_path: Path) ->
     assert "test_cfg.migrations.reconcile.duration_ms" in snapshot
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("default_schema", [None, "tenant_a"], ids=["no-schema", "with-schema"])
 async def test_nontransactional_failure_rolls_back_active_implicit_transaction(
     tmp_path: Path, runner_mode: _RunnerMode, default_schema: str | None
@@ -2494,7 +2458,6 @@ async def test_nontransactional_failure_rolls_back_active_implicit_transaction(
     assert rec_driver.events == expected_events
 
 
-@pytest.mark.anyio
 async def test_step_savepoints_isolate_nontransactional_reconciler_with_savepoint(
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:

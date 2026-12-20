@@ -35,8 +35,6 @@ if TYPE_CHECKING:
 
     from sqlspec.config import DatabaseConfigProtocol, LifecycleConfig
 
-pytestmark = pytest.mark.anyio
-
 
 class _AsyncContextManagerFake:
     """Fake async context manager tracking exit arguments."""

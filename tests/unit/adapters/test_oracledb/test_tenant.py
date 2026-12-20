@@ -788,7 +788,6 @@ async def test_matching_thick_tenant_tag_keeps_dynamic_session_settings(mode: st
     assert all("TIME_ZONE = ''+00:00''" in sql for sql in release_alters)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("override_via_acquire", [True, False], ids=["acquire_option", "mid_lease_mutation"])
 async def test_tenant_lease_restores_none_initial_transaction_priority(mode: str, override_via_acquire: bool) -> None:
@@ -823,7 +822,6 @@ async def test_tenant_lease_restores_none_initial_transaction_priority(mode: str
     pool.drop.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_tenant_lease_invalidates_connection_when_priority_rejected(mode: str) -> None:
     """Tenant lease invalidates and drops a connection when setting transaction_priority fails."""
@@ -939,7 +937,6 @@ async def test_async_tenant_pipeline_captures_and_restores_session_alter_fields(
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050", "DPY-3043"])
 async def test_tenant_lease_checkout_tolerates_unsupported_transaction_priority(mode: str, error_code: str) -> None:

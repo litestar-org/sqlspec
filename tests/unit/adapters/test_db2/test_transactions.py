@@ -67,7 +67,6 @@ def _record_autocommit_calls(monkeypatch: pytest.MonkeyPatch, connection: FakeDb
     return calls
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("autocommit", "expected"), [(None, {102: 1}), (True, {102: 1}), (False, {102: 0})])
 async def test_pool_connects_with_autocommit_on_by_default(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, autocommit: "bool | None", expected: "dict[int, int]"
@@ -83,7 +82,6 @@ async def test_pool_connects_with_autocommit_on_by_default(
     await db2_mode.call(config.close_pool)
 
 
-@pytest.mark.anyio
 async def test_implicit_write_commits_without_begin(fake_ibm_db: FakeModules, db2_mode: DriverMode) -> None:
     """A write outside ``begin()`` is durable immediately on a default connection."""
     config, connection = _config(fake_ibm_db, db2_mode)
@@ -97,7 +95,6 @@ async def test_implicit_write_commits_without_begin(fake_ibm_db: FakeModules, db
     await db2_mode.call(config.close_pool)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("finish", "persisted"), [("commit", True), ("rollback", False)])
 async def test_begin_commit_restores_autocommit(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, finish: str, persisted: bool
@@ -117,7 +114,6 @@ async def test_begin_commit_restores_autocommit(
     assert connection.pending == []
 
 
-@pytest.mark.anyio
 async def test_begin_is_idempotent_while_active(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -134,7 +130,6 @@ async def test_begin_is_idempotent_while_active(
     assert calls == [False, True]
 
 
-@pytest.mark.anyio
 async def test_begin_on_autocommit_off_connection_does_not_toggle(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -152,7 +147,6 @@ async def test_begin_on_autocommit_off_connection_does_not_toggle(
     assert [sql for sql, _ in connection.committed] == [INSERT]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("autocommit", "begin"), [(True, True), (False, False), (False, True)], ids=["transaction", "implicit", "both"]
 )
@@ -176,7 +170,6 @@ async def test_session_context_exit_rolls_back_open_work(
     assert released == [(connection, None)]
 
 
-@pytest.mark.anyio
 async def test_session_context_exit_keeps_committed_autocommit_work(
     fake_ibm_db: FakeModules, db2_mode: DriverMode
 ) -> None:
@@ -193,7 +186,6 @@ async def test_session_context_exit_keeps_committed_autocommit_work(
     assert released == [(connection, None)]
 
 
-@pytest.mark.anyio
 async def test_session_exit_rolls_back_active_transaction(fake_ibm_db: FakeModules, db2_mode: DriverMode) -> None:
     """Leaving a session with an open transaction rolls it back and restores autocommit."""
     config, connection = _config(fake_ibm_db, db2_mode)
@@ -209,7 +201,6 @@ async def test_session_exit_rolls_back_active_transaction(fake_ibm_db: FakeModul
     await db2_mode.call(config.close_pool)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("commit", "persisted"), [(False, False), (True, True)], ids=["uncommitted", "committed"])
 async def test_transaction_session_begins_and_rolls_back_uncommitted_work(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, commit: bool, persisted: bool
@@ -229,7 +220,6 @@ async def test_transaction_session_begins_and_rolls_back_uncommitted_work(
     await db2_mode.call(config.close_pool)
 
 
-@pytest.mark.anyio
 async def test_session_exit_rolls_back_autocommit_off_work(fake_ibm_db: FakeModules, db2_mode: DriverMode) -> None:
     """On an autocommit-off baseline, implicit work left open is rolled back on release."""
     config, connection = _config(fake_ibm_db, db2_mode, autocommit=False)
@@ -243,7 +233,6 @@ async def test_session_exit_rolls_back_autocommit_off_work(fake_ibm_db: FakeModu
     await db2_mode.call(config.close_pool)
 
 
-@pytest.mark.anyio
 async def test_session_exit_releases_connection_when_rollback_fails(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -265,7 +254,6 @@ async def test_session_exit_releases_connection_when_rollback_fails(
     assert released == [(connection, RuntimeError)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["commit", "rollback"])
 async def test_transaction_error_wraps_only_vendor_errors(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch, method: str
@@ -292,7 +280,6 @@ async def test_transaction_error_wraps_only_vendor_errors(
         await db2_mode.call(getattr(driver, method))
 
 
-@pytest.mark.anyio
 async def test_transaction_session_releases_connection_when_begin_fails(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -313,7 +300,6 @@ async def test_transaction_session_releases_connection_when_begin_fails(
     assert released == [(connection, SQLSpecError)]
 
 
-@pytest.mark.anyio
 async def test_restoring_autocommit_wraps_vendor_errors(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -332,7 +318,6 @@ async def test_restoring_autocommit_wraps_vendor_errors(
     assert driver._connection_in_transaction() is False
 
 
-@pytest.mark.anyio
 async def test_begin_requires_ibm_db(db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reading the autocommit mode needs ``ibm_db``; without it ``begin()`` reports the missing extra."""
     monkeypatch.setattr(typing_module, "ibm_db", None)
@@ -342,7 +327,6 @@ async def test_begin_requires_ibm_db(db2_mode: DriverMode, monkeypatch: pytest.M
         await db2_mode.call(driver.begin)
 
 
-@pytest.mark.anyio
 async def test_session_setup_failure_rolls_back_and_releases(fake_ibm_db: FakeModules, db2_mode: DriverMode) -> None:
     connection = _registered_connection(fake_ibm_db)
     released: list[tuple[object, object]] = []
@@ -360,7 +344,6 @@ async def test_session_setup_failure_rolls_back_and_releases(fake_ibm_db: FakeMo
     assert released == [(connection, RuntimeError)]
 
 
-@pytest.mark.anyio
 async def test_rollback_failure_resets_transaction_state_and_restores_autocommit(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -383,7 +366,6 @@ async def test_rollback_failure_resets_transaction_state_and_restores_autocommit
     assert connection.autocommit is True
 
 
-@pytest.mark.anyio
 async def test_release_open_work_closes_handle_on_rollback_failure(
     fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -13,7 +13,7 @@ from sqlspec.adapters.psycopg import PsycopgSyncConfig
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 
-pytestmark = [pytest.mark.postgres, pytest.mark.xdist_group("postgres"), pytest.mark.anyio]
+pytestmark = [pytest.mark.postgres, pytest.mark.xdist_group("postgres")]
 
 
 def _connection_config(service: PostgresService) -> dict[str, Any]:

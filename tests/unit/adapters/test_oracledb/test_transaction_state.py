@@ -46,7 +46,6 @@ def test_oracle_sync_connection_in_transaction_tracks_begin_commit_rollback() ->
     assert driver._connection_in_transaction() is False
 
 
-@pytest.mark.anyio
 async def test_oracle_async_connection_in_transaction_tracks_begin_commit_rollback() -> None:
     """The async transaction predicate should follow the real begin/commit/rollback state."""
     driver = OracleAsyncDriver(cast("Any", _FakeAsyncConnection()))
@@ -72,7 +71,6 @@ def test_oracle_sync_release_savepoint_validates_without_sql() -> None:
         driver.release_savepoint("sp; DROP TABLE users")
 
 
-@pytest.mark.anyio
 async def test_oracle_async_release_savepoint_validates_without_sql() -> None:
     """Oracle has no RELEASE SAVEPOINT statement, so release only validates the name."""
     driver = OracleAsyncDriver(cast("Any", _FakeAsyncConnection()))
@@ -158,7 +156,6 @@ def test_connection_context_rolls_back_on_block_exception() -> None:
     conn.rollback.assert_called_once()
 
 
-@pytest.mark.anyio
 async def test_async_connection_context_rolls_back_on_block_exception() -> None:
     """Async connection context rolls back on unhandled block exceptions."""
     from unittest.mock import AsyncMock, MagicMock

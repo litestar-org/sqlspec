@@ -73,7 +73,6 @@ def test_sync_table_queue_empty_poll_backoff_is_bounded_and_resets(
 
 
 @pytest.mark.skipif(is_compiled(), reason="mypyc direct method calls bypass queue method monkeypatches")
-@pytest.mark.anyio
 async def test_async_table_queue_empty_poll_backoff_is_bounded_and_resets(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
@@ -454,7 +453,6 @@ def test_sync_table_event_queue_supports_sync() -> None:
     assert SyncTableEventQueue.supports_async is False
 
 
-@pytest.mark.anyio
 async def test_sync_and_async_queue_ack_skips_cleanup_when_cleanup_on_ack_false() -> None:
     """ack() skips synchronous _cleanup on both sync and async queues when cleanup_on_ack is False."""
     conn_cfg = {"project": "test-proj", "instance_id": "test-inst", "database_id": "test-db"}
@@ -535,7 +533,6 @@ async def test_sync_and_async_queue_ack_skips_cleanup_when_cleanup_on_ack_false(
     assert "DELETE FROM" not in async_statements[0]
 
 
-@pytest.mark.anyio
 async def test_fetch_candidate_and_fetch_by_event_id_use_read_only_session_when_unlocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -588,7 +585,6 @@ async def test_fetch_candidate_and_fetch_by_event_id_use_read_only_session_when_
     assert async_session_calls == [{}]
 
 
-@pytest.mark.anyio
 async def test_execute_and_publish_many_route_through_driver_run_in_transaction_with_tx_driver(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -676,7 +672,6 @@ def test_table_event_queue_rejects_invalid_retry_settings(
         SyncTableEventQueue(config, max_attempts=max_attempts, retry_backoff_seconds=retry_backoff_seconds)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("claim_channel", "future_offset", "initial_attempts", "expect_claimed", "expected_status", "expected_attempts"),
@@ -757,7 +752,6 @@ async def test_dequeue_by_event_id_enforces_channel_availability_and_attempt_bou
     assert int(stored["attempts"]) == expected_attempts
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("attempts", "expected_status", "expected_backoff"),

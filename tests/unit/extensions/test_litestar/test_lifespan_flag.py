@@ -80,7 +80,6 @@ def test_disable_di_and_manage_lifespan_combinations(
     assert len(app_config.before_send) == int(registers_di)
 
 
-@pytest.mark.anyio
 async def test_manage_lifespan_applies_per_config() -> None:
     app_config = _init_app({"disable_di": True, "manage_lifespan": True}, {"manage_lifespan": False}, {})
     assert await _managed_pool_keys(app_config) == {"db_pool_0", "db_pool_2"}

@@ -156,7 +156,6 @@ def test_mssql_family_tsql_migration_tracker_contract(adapter_name: str, tracker
     assert autocommit_driver.commits == 0
 
 
-@pytest.mark.anyio
 async def test_oracle_sync_and_async_migration_trackers_ddl_quoting_and_queries() -> None:
     """Oracle sync and async trackers normalize uppercase identifiers, emit ORA-00955 PL/SQL, and migrate missing columns."""
     migrations_mod = load_adapter_module("oracledb", "migrations")
@@ -203,7 +202,6 @@ async def test_oracle_sync_and_async_migration_trackers_ddl_quoting_and_queries(
     assert await async_tracker.get_applied_migrations(async_driver) == [{"version_num": "0002", "next_seq": 2}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter_name", "class_name"), _TRACK_RECORD_TRACKERS, ids=[name for _, name in _TRACK_RECORD_TRACKERS]
 )
@@ -222,7 +220,6 @@ async def test_record_migration_emits_track_record(
     assert _track_operations(caplog) == ["record"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("class_name", ["OracleSyncMigrationTracker", "OracleAsyncMigrationTracker"])
 async def test_oracle_remove_and_update_version_emit_track_records(
     class_name: str, caplog: pytest.LogCaptureFixture

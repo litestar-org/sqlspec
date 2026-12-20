@@ -1,9 +1,9 @@
 """Aiomysql load_from_arrow ingest paths (LOAD DATA LOCAL INFILE and executemany)."""
 
+import asyncio
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -31,7 +31,7 @@ class _FakeCursor:
         self.execute_calls.append(sql)
         self.execute_parameters.append(parameters)
         if sql.startswith("LOAD DATA"):
-            self.loaded_payload = await anyio.Path(parameters[0]).read_bytes()
+            self.loaded_payload = await asyncio.to_thread(Path(parameters[0]).read_bytes)
 
     async def executemany(self, sql: str, params: Any) -> None:
         self.executemany_calls.append((sql, [tuple(row) for row in params]))

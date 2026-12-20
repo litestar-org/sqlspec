@@ -377,7 +377,6 @@ def test_install_shared_tests_scopes_family_contracts_and_rejects_duplicates() -
         install_shared_tests(duplicate_ns, "sqlite")
 
 
-@pytest.mark.anyio
 async def test_tenant_context_isolation_helpers_scope_and_restore() -> None:
     """Shared sync and async tenant isolation helpers scope reads and restore ambient tenant state."""
     assert_sync_tenant_context_isolation_contract(lambda: [TenantContext.get_tenant_id()], "tenant-a", "tenant-b")

@@ -204,7 +204,6 @@ def test_sqlite_real_cache_hit_raw_select_and_execute_many(monkeypatch: pytest.M
         config.close_pool()
 
 
-@pytest.mark.anyio
 async def test_aiosqlite_real_cache_hit_raw_select_and_execute_many(monkeypatch: pytest.MonkeyPatch) -> None:
     """Aiosqlite exercises execute_cache_hit, execute_raw_select_hit, and execute_many_cache_hit against real aiosqlite."""
     config_cls = load_adapter_attr("aiosqlite", "config", "AiosqliteConfig")
@@ -332,7 +331,6 @@ def test_pg8000_cache_hit_executor_select_dml_decline_and_error_mapping() -> Non
         )
 
 
-@pytest.mark.anyio
 async def test_pydrda_sync_and_async_cache_hit_executor_contracts() -> None:
     """pyDRDA sync and async cache-hit executors return rows, DML counts, and map errors cleanly."""
     core_module = load_adapter_module("pydrda", "core")
@@ -505,7 +503,6 @@ async def _call_mysql_executor(fn: Callable[..., Any], is_async: bool, *args: An
     return await result if is_async else result
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "is_async", "fn_name"),
     _MYSQL_CACHE_VARIANTS,
@@ -577,7 +574,6 @@ async def test_mysql_family_cache_hit_select_dml_errors_and_cursor_cleanup(
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "is_async", "fn_name"),
     _MYSQL_CACHE_VARIANTS,
@@ -637,7 +633,6 @@ async def test_mysql_family_cache_hit_preserves_insert_last_inserted_id(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "is_async", "fn_name"),
     [
@@ -672,7 +667,6 @@ async def test_mysql_family_cache_hit_declines_literal_percent_with_parameters(
     connection.cursor.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "driver_name", "is_async", "fn_name"),
     [
@@ -739,7 +733,6 @@ async def test_mysql_family_driver_repeated_statement_and_parity(
     assert cursor2.execute.call_args_list[0] == cursor2.execute.call_args_list[1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "state"), [("asyncpg", None), ("cockroach_asyncpg", {})], ids=["asyncpg", "cockroach_asyncpg"]
 )
@@ -836,7 +829,6 @@ async def test_asyncpg_family_cache_hit_select_dml_timeout_and_errors(adapter: s
     assert exc_unmapped.value is app_err
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter", "driver_name", "is_async", "fn_name"),
     [

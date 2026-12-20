@@ -2,14 +2,11 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 
 # ── Starlette SQLCommenterMiddleware ──────────────────────────────────────
 
 
-@pytest.mark.anyio
 async def test_starlette_middleware_sets_context() -> None:
     from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
 
@@ -36,7 +33,6 @@ async def test_starlette_middleware_sets_context() -> None:
     assert captured_attrs["framework"] == "starlette"
 
 
-@pytest.mark.anyio
 async def test_starlette_middleware_cleans_up_context() -> None:
     from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
 
@@ -55,7 +51,6 @@ async def test_starlette_middleware_cleans_up_context() -> None:
     assert SQLCommenterContext.get() is None
 
 
-@pytest.mark.anyio
 async def test_starlette_middleware_restores_previous_context() -> None:
     from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
 
@@ -80,7 +75,6 @@ async def test_starlette_middleware_restores_previous_context() -> None:
         SQLCommenterContext.set(None)
 
 
-@pytest.mark.anyio
 async def test_starlette_middleware_extracts_endpoint() -> None:
     from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
 
@@ -107,7 +101,6 @@ async def test_starlette_middleware_extracts_endpoint() -> None:
 # ── Litestar SQLCommenterMiddleware ───────────────────────────────────────
 
 
-@pytest.mark.anyio
 async def test_litestar_middleware_sets_context() -> None:
     from sqlspec.extensions.litestar.plugin import SQLCommenterMiddleware
 
@@ -134,7 +127,6 @@ async def test_litestar_middleware_sets_context() -> None:
     assert captured_attrs["framework"] == "litestar"
 
 
-@pytest.mark.anyio
 async def test_litestar_middleware_cleans_up_context() -> None:
     from sqlspec.extensions.litestar.plugin import SQLCommenterMiddleware
 
@@ -148,7 +140,6 @@ async def test_litestar_middleware_cleans_up_context() -> None:
     assert SQLCommenterContext.get() is None
 
 
-@pytest.mark.anyio
 async def test_litestar_middleware_passes_non_http() -> None:
     from sqlspec.extensions.litestar.plugin import SQLCommenterMiddleware
 

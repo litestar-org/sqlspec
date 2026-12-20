@@ -14,7 +14,7 @@ from sqlspec import SQLResult
 from sqlspec.adapters.spanner import SpannerSyncConfig, SpannerSyncDriver
 from tests.integration.adapters.spanner.spanner._modes import SpannerModeConfig, invoke, mode_session
 
-pytestmark = [pytest.mark.spanner, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner]
 
 
 async def test_session_management(spanner_mode_config: "SpannerModeConfig") -> None:

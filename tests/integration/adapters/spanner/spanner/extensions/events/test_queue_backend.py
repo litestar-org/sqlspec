@@ -9,7 +9,7 @@ from sqlspec.adapters.spanner import SpannerAsyncConfig, SpannerSyncConfig
 from sqlspec.adapters.spanner.events import SpannerAsyncEventQueueStore, SpannerSyncEventQueueStore
 from tests.integration.adapters.spanner.spanner._modes import invoke, mode_session
 
-pytestmark = [pytest.mark.spanner, pytest.mark.integration, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner, pytest.mark.integration]
 
 
 async def _publish_and_consume(

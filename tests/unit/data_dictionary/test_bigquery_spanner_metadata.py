@@ -217,7 +217,6 @@ def test_bigquery_tables_and_constraints_avoid_self_fk_recursion_and_cartesian_j
     assert "ccu.column_name = kcu.column_name" in constraints_sql
 
 
-@pytest.mark.anyio
 async def test_bigquery_async_data_dictionary_parity() -> None:
     """BigQueryAsyncDataDictionary mirrors BigQuerySyncDataDictionary against async drivers."""
     assert "BigQueryAsyncDataDictionary" in bigquery_dialect_pkg.__all__
@@ -375,7 +374,6 @@ class _AsyncStaticDdlAdminApi:
 _SINGER_NAMES_VIEW_DDL = "CREATE VIEW SingerNames SQL SECURITY INVOKER AS SELECT s.SingerId FROM Singers s"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dictionary_type", "admin_api_type"),
     [(SpannerSyncDataDictionary, _StaticDdlAdminApi), (SpannerAsyncDataDictionary, _AsyncStaticDdlAdminApi)],

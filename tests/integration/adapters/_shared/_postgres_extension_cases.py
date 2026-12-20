@@ -80,7 +80,7 @@ ASYNC_POSTGRES_EXTENSION_CASES = (
         mode="async",
         dialect="pgvector",
         config_fixture_name="pgvector_config_asyncpg",
-        marks=(PGVECTOR_MARK, pytest.mark.anyio),
+        marks=(PGVECTOR_MARK,),
     ),
     PostgresExtensionCase(
         id="psqlpy-pgvector-async",
@@ -89,7 +89,7 @@ ASYNC_POSTGRES_EXTENSION_CASES = (
         dialect="pgvector",
         config_fixture_name="pgvector_config_psqlpy",
         inner_product_strategy="psqlpy_fetch",
-        marks=(PGVECTOR_MARK, pytest.mark.anyio),
+        marks=(PGVECTOR_MARK,),
     ),
     PostgresExtensionCase(
         id="asyncpg-paradedb-async",
@@ -97,7 +97,7 @@ ASYNC_POSTGRES_EXTENSION_CASES = (
         mode="async",
         dialect="paradedb",
         config_fixture_name="paradedb_config_asyncpg",
-        marks=(PARADEDB_MARK, pytest.mark.anyio),
+        marks=(PARADEDB_MARK,),
     ),
     PostgresExtensionCase(
         id="psqlpy-paradedb-async",
@@ -106,7 +106,7 @@ ASYNC_POSTGRES_EXTENSION_CASES = (
         dialect="paradedb",
         config_fixture_name="paradedb_config_psqlpy",
         inner_product_strategy="psqlpy_fetch",
-        marks=(PARADEDB_MARK, pytest.mark.anyio),
+        marks=(PARADEDB_MARK,),
     ),
 )
 

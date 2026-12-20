@@ -49,7 +49,6 @@ def _column_names(config: SpannerSyncConfig, table_name: str) -> set[str]:
     return {str(row["column_name"]) for row in rows}
 
 
-@pytest.mark.anyio
 async def test_spanner_emulator_reconciles_litestar_events_adk_and_artifact_end_to_end(
     spanner_service: "SpannerService", spanner_database: "Database"
 ) -> None:

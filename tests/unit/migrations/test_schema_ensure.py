@@ -128,7 +128,6 @@ def test_run_migrations_flag_invokes_explicit_migration_path() -> None:
     driver.data_dictionary.get_tables.assert_not_called()
 
 
-@pytest.mark.anyio
 async def test_async_ensure_diff_adds_missing_column() -> None:
     target = SchemaTarget("widgets", sql.create_table("widgets").column("id", "INTEGER").column("label", "VARCHAR(50)"))
     driver = MagicMock()
@@ -324,7 +323,6 @@ def test_metadata_has_index_case_insensitive_and_schema_scoped() -> None:
     assert metadata_has_index(attr_rows, "SESSIONS", "IDX_SESSIONS_EXPIRES", schema_name="audit") is False
 
 
-@pytest.mark.anyio
 async def test_ensure_schema_commit_false_suppresses_driver_commit() -> None:
     target = SchemaTarget("widgets", sql.create_table("widgets").column("id", "INTEGER").column("label", "VARCHAR(50)"))
 
@@ -392,7 +390,6 @@ def test_ensure_schema_strict_refuses_missing_table_when_create_schema_false() -
         ensure_schema_sync(driver, [target], manage_schema=True, create_schema=False, strict=True)
 
 
-@pytest.mark.anyio
 async def test_ensure_schema_strict_refuses_not_null_without_default_and_preflights_multi_targets() -> None:
     missing_table_a = SchemaTarget.from_ddl("table_a", "CREATE TABLE table_a (id INT PRIMARY KEY)")
     existing_table_b = SchemaTarget(

@@ -238,7 +238,6 @@ def test_plugin_config_state_precomputes_derived_keys_and_flags(
     assert target.should_commit(None) is False
 
 
-@pytest.mark.anyio
 async def test_cleanup_middleware_non_db_request_leaves_scope_untouched_and_allocates_no_locks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

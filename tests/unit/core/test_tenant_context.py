@@ -256,7 +256,6 @@ def test_thread_propagation_requires_copied_context() -> None:
     assert observed == [None]
 
 
-@pytest.mark.anyio
 async def test_async_nested_scopes_restore_after_return() -> None:
     tenant_id = UUID("fd46b755-cdef-43d8-a0a1-32b97ee847fa")
     async with TenantContext.scope(tenant_id) as outer:
@@ -272,7 +271,6 @@ async def test_async_nested_scopes_restore_after_return() -> None:
     assert TenantContext.get() is None
 
 
-@pytest.mark.anyio
 async def test_async_tasks_are_isolated_and_to_thread_propagates() -> None:
     async def worker(tenant_id: str) -> tuple[str | None, str | None]:
         async with TenantContext.scope(tenant_id):
@@ -287,7 +285,6 @@ async def test_async_tasks_are_isolated_and_to_thread_propagates() -> None:
     assert TenantContext.get() is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bypass", [False, True])
 async def test_async_exception_restores_context(bypass: bool) -> None:
     payload = TenantContextPayload(UUID("fd46b755-cdef-43d8-a0a1-32b97ee847fa"), {"role": "reader"})
@@ -303,7 +300,6 @@ async def test_async_exception_restores_context(bypass: bool) -> None:
     assert TenantContext.get() is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bypass", [False, True])
 async def test_cancellation_restores_context_in_cancelled_task(bypass: bool) -> None:
     ready = asyncio.Event()
@@ -467,7 +463,6 @@ def test_tenant_bypass_marks_route_handlers_and_wrapped_functions() -> None:
     assert not is_tenant_bypass_route(None)
 
 
-@pytest.mark.anyio
 async def test_aget_forwards_key_to_request_binding() -> None:
     from sqlspec.utils.tenant import TenantRequestBinding
 

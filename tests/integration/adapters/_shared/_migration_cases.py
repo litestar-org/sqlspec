@@ -172,16 +172,10 @@ SYNC_MIGRATION_CASES = (
 )
 
 ASYNC_MIGRATION_CASES = (
-    MigrationCase("aiosqlite-async", "migration_config_aiosqlite", "aiosqlite", "async", marks=(pytest.mark.anyio,)),
-    MigrationCase("asyncmy-async", "migration_config_asyncmy", "asyncmy", "async", marks=(pytest.mark.anyio,)),
-    MigrationCase("aiomysql-async", "migration_config_aiomysql", "aiomysql", "async", marks=(pytest.mark.anyio,)),
-    MigrationCase(
-        "mysqlconnector-async",
-        "migration_config_mysqlconnector_async",
-        "mysqlconnector",
-        "async",
-        marks=(pytest.mark.anyio,),
-    ),
+    MigrationCase("aiosqlite-async", "migration_config_aiosqlite", "aiosqlite", "async", marks=()),
+    MigrationCase("asyncmy-async", "migration_config_asyncmy", "asyncmy", "async", marks=()),
+    MigrationCase("aiomysql-async", "migration_config_aiomysql", "aiomysql", "async", marks=()),
+    MigrationCase("mysqlconnector-async", "migration_config_mysqlconnector_async", "mysqlconnector", "async", marks=()),
     MigrationCase(
         "asyncpg-async",
         "migration_config_asyncpg",
@@ -192,7 +186,7 @@ ASYNC_MIGRATION_CASES = (
         supports_non_transactional_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(pytest.mark.anyio,),
+        marks=(),
     ),
     MigrationCase(
         "psqlpy-async",
@@ -204,7 +198,7 @@ ASYNC_MIGRATION_CASES = (
         supports_non_transactional_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(pytest.mark.anyio,),
+        marks=(),
     ),
     MigrationCase(
         "psycopg-async",
@@ -215,15 +209,10 @@ ASYNC_MIGRATION_CASES = (
         supports_default_schema=True,
         supports_multi_schema_migrations=True,
         supports_missing_schema_validation=True,
-        marks=(pytest.mark.anyio,),
+        marks=(),
     ),
     MigrationCase(
-        "oracledb-async",
-        "migration_config_oracle_async",
-        "oracledb",
-        "async",
-        uses_oracle_ddl=True,
-        marks=(pytest.mark.anyio,),
+        "oracledb-async", "migration_config_oracle_async", "oracledb", "async", uses_oracle_ddl=True, marks=()
     ),
     MigrationCase(
         "db2-async",
@@ -232,7 +221,7 @@ ASYNC_MIGRATION_CASES = (
         "async",
         uses_db2_ddl=True,
         supports_builtin_extension_reconcile=True,
-        marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio),
+        marks=(DB2_MARK, DB2_XDIST_MARK),
     ),
     MigrationCase(
         "pydrda-async",
@@ -241,7 +230,7 @@ ASYNC_MIGRATION_CASES = (
         "async",
         uses_db2_ddl=True,
         supports_builtin_extension_reconcile=True,
-        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio),
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK),
     ),
     MigrationCase(
         "spanner-async",
@@ -249,7 +238,7 @@ ASYNC_MIGRATION_CASES = (
         "spanner",
         "async",
         uses_spanner_ddl=True,
-        marks=(SPANNER_MARK, SPANNER_XDIST_MARK, pytest.mark.anyio),
+        marks=(SPANNER_MARK, SPANNER_XDIST_MARK),
     ),
 )
 

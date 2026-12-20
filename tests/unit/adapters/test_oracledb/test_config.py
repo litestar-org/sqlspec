@@ -238,7 +238,6 @@ def test_oracle_sync_connection_config_session_callback_is_preserved(monkeypatch
     assert calls == ["numpy", "json", "uuid", "session_callback", "on_connection_create"]
 
 
-@pytest.mark.anyio
 async def test_oracle_async_connection_config_session_callback_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     """Async native pool ``session_callback`` should be awaited when it returns an awaitable."""
     calls: list[str] = []
@@ -387,7 +386,6 @@ def test_sync_create_connection_unpooled(monkeypatch: pytest.MonkeyPatch) -> Non
     assert config.connection_instance is None
 
 
-@pytest.mark.anyio
 async def test_async_create_connection_unpooled(monkeypatch: pytest.MonkeyPatch) -> None:
     """create_connection creates an unpooled standalone async connection without instantiating a pool."""
     connect_mock = AsyncMock()
@@ -453,7 +451,6 @@ async def test_standalone_connection_setup_failure_closes_owned_connection(
     assert config.connection_instance is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_standalone_connections_filter_pool_options(is_async: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """A pool-configured config can also create a standalone connection."""
@@ -511,7 +508,6 @@ def test_standalone_sync_connection_initializes_thick_mode(
     initialize.assert_called_once_with(**({"lib_dir": options["lib_dir"]} if "lib_dir" in options else {}))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("options", [{"thick_mode": True}, {"lib_dir": "/oracle/lib"}, {"soda_metadata_cache": True}])
 async def test_standalone_async_connection_rejects_thick_mode(
     options: dict[str, Any], monkeypatch: pytest.MonkeyPatch
@@ -570,7 +566,6 @@ def test_oracle_config_wallet_zip_extracted_and_cleaned_up_on_close_pool() -> No
     assert not Path(wallet_dir).exists()
 
 
-@pytest.mark.anyio
 async def test_oracle_config_p12_wallet_tns_alias_and_existing_wallet_dir_preserved(tmp_path: Path) -> None:
     """Sync and async configs should convert ewallet.p12, resolve tns_alias, and preserve user wallet dirs."""
     p12_bytes = _make_p12_wallet_bytes(b"WalletSecret123")
@@ -748,7 +743,6 @@ def test_oracle_session_context_hook_sync_checkout_and_release() -> None:
     assert conn_mock.client_identifier is None
 
 
-@pytest.mark.anyio
 async def test_oracle_session_context_hook_async_checkout_and_release() -> None:
     executed_sql: list[tuple[str, dict[str, Any]]] = []
     cursor_mock = MagicMock()
@@ -822,7 +816,6 @@ def test_build_session_checkout_and_release_plsql() -> None:
     assert release_binds == {"p_clr_ns_0": "APP_CTX"}
 
 
-@pytest.mark.anyio
 async def test_oracle_sync_and_async_provide_connection_and_session_run_checkout_and_release_hooks_on_exception() -> (
     None
 ):
@@ -878,7 +871,6 @@ async def test_oracle_sync_and_async_provide_connection_and_session_run_checkout
     pool_async.release.assert_awaited_once_with(conn_async)
 
 
-@pytest.mark.anyio
 async def test_oracle_shared_wallet_zip_refcounted_across_pools_and_derive_pool() -> None:
     """Shared deterministic wallet extractions survive single-pool teardown until the final owner closes."""
     p12_bytes = _make_p12_wallet_bytes(b"WalletSecret123")
@@ -2253,7 +2245,6 @@ async def test_oracle_release_drops_connection_when_hook_or_rollback_fails(
     assert pool.release.call_count == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_none_initial_transaction_priority_restores_default_and_skips_spurious_rollback(
     async_mode: bool,
@@ -2312,7 +2303,6 @@ async def test_oracle_none_initial_transaction_priority_restores_default_and_ski
     pool_initial.release.assert_called_once_with(conn_initial)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_pool_acquire_maps_interface_error(async_mode: bool) -> None:
     """Pool acquire InterfaceError failures map to DatabaseConnectionError for replica failover."""
@@ -2333,7 +2323,6 @@ async def test_oracle_pool_acquire_maps_interface_error(async_mode: bool) -> Non
     assert exc_info.value.__cause__ is native
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_type", [OracleSyncConfig, OracleAsyncConfig], ids=["sync", "async"])
 async def test_oracle_failed_wallet_zip_init_cleans_up_without_dropping_shared_owner(config_type: Any) -> None:
     """Failed config construction releases its wallet temp dir without evicting an active shared owner."""
@@ -2401,7 +2390,6 @@ async def test_oracle_failed_wallet_zip_init_cleans_up_without_dropping_shared_o
     assert expected_dir.resolve() not in oracle_core_module._WALLET_DIR_REFCOUNTS
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_type", [OracleSyncConfig, OracleAsyncConfig], ids=["sync", "async"])
 async def test_oracle_p12_only_wallet_directory_isolates_temp_dir_and_cleans_on_close(
     tmp_path: Path, config_type: Any
@@ -2453,7 +2441,6 @@ async def test_oracle_p12_only_wallet_directory_isolates_temp_dir_and_cleans_on_
     assert not (src_dir / "ewallet.pem").exists()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_oracle_session_hook_restores_edition_timezone_and_nls_with_cached_initial_settings(
     asynchronous: bool,
@@ -2544,7 +2531,6 @@ async def test_oracle_session_hook_restores_edition_timezone_and_nls_with_cached
     assert id(conn) not in oracle_core_module._ACTIVE_ALTER_FIELDS_BY_CONN_ID
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_oracle_session_hook_skips_initial_settings_probe_when_reset_disabled(asynchronous: bool) -> None:
     """When reset_on_release is False, edition/time_zone/nls checkout skips initial-settings probing and release reset."""
@@ -2595,7 +2581,6 @@ async def test_oracle_session_hook_skips_initial_settings_probe_when_reset_disab
     assert not any("NLS_SESSION_PARAMETERS" in sql for sql in executed_sql)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("error_code", ["DPI-1066", "DPI-1050", "DPY-3043"])
 async def test_oracle_pool_checkout_tolerates_unsupported_transaction_priority(

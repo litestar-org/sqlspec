@@ -241,7 +241,6 @@ def test_litestar_disabled_routing_middleware_and_outer_context_precedence(tmp_p
         assert client.get("/origin").json() == {"origin": "replica"}
 
 
-@pytest.mark.anyio
 async def test_litestar_unawaited_deferred_sessions_are_closed_after_response(tmp_path: Any) -> None:
     """Unawaited DeferredAsyncSession handles from primary, read, and routing accessors cannot run post-request."""
     primary, replica = seed_routing_databases(tmp_path)

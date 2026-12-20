@@ -26,7 +26,7 @@ from tests.integration.adapters._shared.store_behaviors import (
     assert_store_upsert_expiration_change_contract,
 )
 
-pytestmark = [pytest.mark.spanner, pytest.mark.integration, pytest.mark.anyio]
+pytestmark = [pytest.mark.spanner, pytest.mark.integration]
 
 STORE_CONTRACTS = (
     assert_store_set_and_get_contract,
