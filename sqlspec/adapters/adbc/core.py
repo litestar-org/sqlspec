@@ -2038,9 +2038,6 @@ class _RewriteCacheState:
 
 
 _REWRITE_CACHE_STATE: Final[_RewriteCacheState] = _RewriteCacheState(256)
-_REWRITE_UUID_CACHE: Final[
-    dict[tuple[str, tuple[int, ...], tuple[int, ...], str], tuple[str, tuple[int, ...], tuple[int, ...]]]
-] = _REWRITE_CACHE_STATE.cache
 
 
 def _rewrite_postgres_uuid_placeholders(

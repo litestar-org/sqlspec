@@ -22,7 +22,6 @@ from sqlspec.core import (
     replace_null_parameters_with_literals,
     wrap_with_type,
 )
-from sqlspec.core.parameters import _processor as _processor_module
 
 try:
     from sqlspec.adapters.asyncpg.core import driver_profile as asyncpg_driver_profile
@@ -130,30 +129,22 @@ def test_parameter_caching() -> None:
     assert params1 is params2
 
 
-def test_processor_cache_key_uses_shared_tuple_helper() -> None:
-    """ParameterProcessor cache keys should use the shared cache tuple layout."""
+def test_processor_cache_reuses_entry_for_same_shape() -> None:
+    """ParameterProcessor caches execution plans across repeated calls with identical shape."""
     processor = ParameterProcessor()
     config = ParameterStyleConfig(
         default_parameter_style=ParameterStyle.QMARK,
         default_execution_parameter_style=ParameterStyle.POSITIONAL_PYFORMAT,
     )
     sql = "SELECT * FROM users WHERE id = ?"
-    parameters = {"id": 1}
-    fingerprint = _processor_module.structural_fingerprint(parameters, is_many=False)
-    cache_key = processor._make_processor_cache_key(
-        sql, parameters, config, False, None, True, False, param_fingerprint=fingerprint
-    )
-    assert cache_key == _processor_module._make_cache_key_tuple(
-        sql,
-        fingerprint,
-        ParameterStyle.QMARK.value,
-        ParameterStyle.POSITIONAL_PYFORMAT.value,
-        "default",
-        False,
-        True,
-        False,
-        hash(config),
-    )
+    first = processor.process_for_execution(sql, [1], config)
+    second = processor.process_for_execution(sql, [2], config)
+    stats = processor.cache_stats()
+    assert first.sql == second.sql == "SELECT * FROM users WHERE id = %s"
+    assert first.parameters == [1]
+    assert second.parameters == [2]
+    assert stats["misses"] == 1
+    assert stats["hits"] == 1
 
 
 def test_isinstance_type_wrapping() -> None:

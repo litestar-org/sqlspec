@@ -410,10 +410,6 @@ async def test_postgres_hybrid_backends_pass_channel_to_dequeue_by_event_id(back
 
         class _SyncQueue:
             @staticmethod
-            def _reset_empty_poll_delay(_ch: str) -> None:
-                return None
-
-            @staticmethod
             def dequeue_by_event_id(event_id: str, channel: str) -> EventMessage:
                 recorded_calls.append((event_id, channel))
                 return delivered
@@ -441,10 +437,6 @@ async def test_postgres_hybrid_backends_pass_channel_to_dequeue_by_event_id(back
             backend_cls = PsqlpyHybridEventsBackend
 
         class _AsyncQueue:
-            @staticmethod
-            def _reset_empty_poll_delay(_ch: str) -> None:
-                return None
-
             @staticmethod
             async def dequeue_by_event_id(event_id: str, channel: str) -> EventMessage:
                 recorded_calls.append((event_id, channel))

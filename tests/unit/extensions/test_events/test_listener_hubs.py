@@ -406,7 +406,6 @@ class _QueueFallback:
             created_at=now,
         )
         self.dequeue_calls: list[tuple[str, float | None]] = []
-        self.reset_calls: list[str] = []
 
     async def dequeue(self, channel: str, poll_interval: float | None = None) -> EventMessage | None:
         self.dequeue_calls.append((channel, poll_interval))
@@ -414,9 +413,6 @@ class _QueueFallback:
 
     async def dequeue_by_event_id(self, _event_id: str, _channel: str) -> None:
         return None
-
-    def _reset_empty_poll_delay(self, channel: str) -> None:
-        self.reset_calls.append(channel)
 
 
 class _EmptyQueueFallback(_QueueFallback):
@@ -449,7 +445,6 @@ class _SyncQueueFallback:
             created_at=now,
         )
         self.dequeue_calls: list[tuple[str, float | None]] = []
-        self.reset_calls: list[str] = []
 
     def dequeue(self, channel: str, poll_interval: float | None = None) -> EventMessage:
         self.dequeue_calls.append((channel, poll_interval))
@@ -457,9 +452,6 @@ class _SyncQueueFallback:
 
     def dequeue_by_event_id(self, _event_id: str, _channel: str) -> None:
         return None
-
-    def _reset_empty_poll_delay(self, channel: str) -> None:
-        self.reset_calls.append(channel)
 
 
 class _Options:
@@ -817,16 +809,6 @@ async def test_psqlpy_hybrid_dequeue_polls_durable_queue_after_notify_timeout() 
         PsqlpyHybridEventsBackend(config, _RecoveringQueueFallback()),  # type: ignore[arg-type]
         config,
     )
-
-
-async def test_hybrid_native_marker_resets_empty_poll_backoff() -> None:
-    config = _HybridConfig()
-    queue = _QueueFallback()
-    backend = AsyncpgHybridEventsBackend(config, queue)  # type: ignore[arg-type]
-    backend._hub = _MarkerHub()  # type: ignore[assignment]
-
-    assert await backend.dequeue("alerts", 0.01) is queue.event
-    assert queue.reset_calls == ["alerts"]
 
 
 async def test_async_hybrid_batch_marker_drains_all_hinted_rows_without_waiting_again() -> None:

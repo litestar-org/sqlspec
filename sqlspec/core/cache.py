@@ -742,6 +742,9 @@ class CachedStatement:
 def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> str:
     """Create optimized cache key using string concatenation.
 
+    .. deprecated:: 0.77.0
+        Will be removed in SQLSpec 0.78.0.
+
     Args:
         namespace: Cache namespace name.
         key: Base cache key.
@@ -750,6 +753,15 @@ def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> st
     Returns:
         Optimized cache key string.
     """
+    from sqlspec.utils.deprecation import warn_deprecation
+
+    warn_deprecation(
+        version="0.77.0",
+        deprecated_name="create_cache_key",
+        kind="function",
+        removal_in="0.78.0",
+        alternative="NamespacedCache",
+    )
     return f"{namespace}:{dialect or 'default'}:{key}"
 
 

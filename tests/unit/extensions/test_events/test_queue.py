@@ -110,7 +110,7 @@ async def test_async_table_queue_empty_poll_backoff_is_bounded_and_resets(
     ("poll_interval", "expected_delay", "records_metric"),
     [(None, 0.0, False), (0.0, 0.0, False), (-0.5, 0.0, False), (0.25, 0.25, True)],
 )
-def test_table_queue_empty_poll_delay_records_metric_and_reset_is_noop(
+def test_table_queue_empty_poll_delay_records_metric(
     tmp_path: Any, poll_interval: float | None, expected_delay: float, records_metric: bool
 ) -> None:
     config = SqliteConfig(connection_config={"database": str(tmp_path / "bounded-backoff.db")})
@@ -118,6 +118,7 @@ def test_table_queue_empty_poll_delay_records_metric_and_reset_is_noop(
 
     assert not hasattr(queue, "_empty_poll_delays")
     assert not hasattr(queue, "_empty_poll_lock")
+    assert not hasattr(queue, "_reset_empty_poll_delay")
     assert queue._next_empty_poll_delay("alerts", poll_interval) == expected_delay
 
     metric_key = f"{queue._runtime.diagnostics_key}.events.poll.backoff"
@@ -126,8 +127,6 @@ def test_table_queue_empty_poll_delay_records_metric_and_reset_is_noop(
         assert snapshot[metric_key] == expected_delay
     else:
         assert metric_key not in snapshot
-
-    queue._reset_empty_poll_delay("alerts")
 
 
 def test_table_queue_batch_records_have_deterministic_created_order() -> None:

@@ -1292,8 +1292,8 @@ def test_type_guards_defers_sqlglot_import_in_subprocess() -> None:
 
 
 @pytest.mark.skipif(not PYDANTIC_INSTALLED, reason="Pydantic not installed")
-def test_pydantic_field_guards_emit_zero_deprecation_warnings() -> None:
-    """Pydantic v2.11+ instance and class field checks emit zero DeprecationWarnings."""
+def test_pydantic_field_guards_emit_zero_pydantic_deprecation_warnings() -> None:
+    """Pydantic v2.11+ instance and class field checks emit zero Pydantic DeprecationWarnings."""
     import pydantic
 
     class _SamplePydanticModel(pydantic.BaseModel):
@@ -1313,15 +1313,25 @@ def test_pydantic_field_guards_emit_zero_deprecation_warnings() -> None:
         (pydantic.BaseModel, "name", False, True),
     ]
 
-    with warnings.catch_warnings(record=True) as caught:
+    with warnings.catch_warnings(record=True) as model_caught:
+        warnings.simplefilter("always")
+        for target, _, _, _ in cases:
+            assert is_pydantic_model(target) is True
+
+    assert [item for item in model_caught if issubclass(item.category, DeprecationWarning)] == []
+
+    with warnings.catch_warnings(record=True) as field_caught:
         warnings.simplefilter("always")
         for target, field_name, expected_with, expected_without in cases:
-            assert is_pydantic_model(target) is True
             assert is_pydantic_model_with_field(target, field_name) is expected_with
             assert is_pydantic_model_without_field(target, field_name) is expected_without
 
-    deprecations = [item for item in caught if issubclass(item.category, DeprecationWarning)]
-    assert deprecations == []
+    non_sqlspec_deprecations = [
+        item
+        for item in field_caught
+        if issubclass(item.category, DeprecationWarning) and "Deprecated in SQLSpec 0.77.0" not in str(item.message)
+    ]
+    assert non_sqlspec_deprecations == []
 
 
 @pytest.mark.skipif(not ATTRS_INSTALLED, reason="attrs not installed")

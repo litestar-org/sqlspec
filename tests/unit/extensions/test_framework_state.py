@@ -551,17 +551,17 @@ def _build_contract_driver(config: Any, monkeypatch: pytest.MonkeyPatch) -> tupl
     )
     tx_active = False
 
-    def _begin_impl(_self: Any = None) -> None:
+    def _record_begin(_self: Any = None) -> None:
         nonlocal tx_active
         counts["begin"] += 1
         tx_active = True
 
-    def _commit_impl(_self: Any = None) -> None:
+    def _record_commit(_self: Any = None) -> None:
         nonlocal tx_active
         counts["commit"] += 1
         tx_active = False
 
-    def _rollback_impl(_self: Any = None) -> None:
+    def _record_rollback(_self: Any = None) -> None:
         nonlocal tx_active
         counts["rollback"] += 1
         tx_active = False
@@ -570,21 +570,21 @@ def _build_contract_driver(config: Any, monkeypatch: pytest.MonkeyPatch) -> tupl
     if config.is_async:
 
         async def _abegin(_self: Any = None) -> None:
-            _begin_impl()
+            _record_begin()
 
         async def _acommit(_self: Any = None) -> None:
-            _commit_impl()
+            _record_commit()
 
         async def _arollback(_self: Any = None) -> None:
-            _rollback_impl()
+            _record_rollback()
 
         monkeypatch.setattr(driver_cls, "begin", _abegin)
         monkeypatch.setattr(driver_cls, "commit", _acommit)
         monkeypatch.setattr(driver_cls, "rollback", _arollback)
     else:
-        monkeypatch.setattr(driver_cls, "begin", _begin_impl)
-        monkeypatch.setattr(driver_cls, "commit", _commit_impl)
-        monkeypatch.setattr(driver_cls, "rollback", _rollback_impl)
+        monkeypatch.setattr(driver_cls, "begin", _record_begin)
+        monkeypatch.setattr(driver_cls, "commit", _record_commit)
+        monkeypatch.setattr(driver_cls, "rollback", _record_rollback)
     monkeypatch.setattr(driver_cls, "_connection_in_transaction", lambda _self: tx_active)
     return session, counts
 

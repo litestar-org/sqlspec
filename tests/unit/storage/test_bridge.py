@@ -132,7 +132,7 @@ class DummyPsqlpyConnection:
         return SimpleNamespace(result=list)
 
 
-class DummyAsyncmyCursorImpl:
+class DummyAsyncmyCursor:
     def __init__(self, operations: "list[tuple[str, Any, Any | None]]") -> None:
         self.operations = operations
 
@@ -150,16 +150,16 @@ class DummyAsyncmyConnection:
     def __init__(self) -> None:
         self.operations: list[tuple[str, Any, Any | None]] = []
 
-    def cursor(self) -> DummyAsyncmyCursorImpl:
-        return DummyAsyncmyCursorImpl(self.operations)
+    def cursor(self) -> DummyAsyncmyCursor:
+        return DummyAsyncmyCursor(self.operations)
 
 
 class DummyAwaitableCursorConnection(DummyAsyncmyConnection):
-    async def cursor(self, *_args: Any, **_kwargs: Any) -> DummyAsyncmyCursorImpl:  # type: ignore[override]
-        return DummyAsyncmyCursorImpl(self.operations)
+    async def cursor(self, *_args: Any, **_kwargs: Any) -> DummyAsyncmyCursor:  # type: ignore[override]
+        return DummyAsyncmyCursor(self.operations)
 
 
-class DummySyncCursorImpl:
+class DummySyncCursor:
     def __init__(self, operations: "list[tuple[str, Any, Any | None]]") -> None:
         self.operations = operations
 
@@ -177,8 +177,8 @@ class DummySyncConnection:
     def __init__(self) -> None:
         self.operations: list[tuple[str, Any, Any | None]] = []
 
-    def cursor(self) -> DummySyncCursorImpl:
-        return DummySyncCursorImpl(self.operations)
+    def cursor(self) -> DummySyncCursor:
+        return DummySyncCursor(self.operations)
 
 
 class TrackingAsyncmyDriver(AsyncmyDriver):

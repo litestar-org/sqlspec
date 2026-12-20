@@ -70,11 +70,11 @@ class AsyncArrowBatchIterator:
 class AsyncObStoreStreamIterator:
     """Async iterator wrapper for obstore streaming."""
 
-    __slots__ = ("_chunk_size", "_stream")
+    __slots__ = ("_stream",)
 
     def __init__(self, stream: Any, chunk_size: "int | None" = None) -> None:
+        del chunk_size
         self._stream = stream
-        self._chunk_size = chunk_size if chunk_size is not None and chunk_size > 0 else None
 
     def __aiter__(self) -> "AsyncObStoreStreamIterator":
         return self

@@ -142,7 +142,7 @@ class _PydrdaCursorBase:
         self.connection: Any = None
         self._pending_rows: deque[Any] = deque(self.rows)
 
-    def _execute_impl(self, query: str, args: "Sequence[Any] | None" = None) -> None:
+    def _run_execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
         self.query = query
         self.executed.append((query, args))
         is_query = _is_query(query)
@@ -167,20 +167,20 @@ class _PydrdaCursorBase:
             self._pending_rows = deque()
             self.description = None
 
-    def _fetchone_impl(self) -> Any:
+    def _pop_one(self) -> Any:
         return self._pending_rows.popleft() if self._pending_rows else None
 
-    def _fetchmany_impl(self, size: int | None = None) -> list[Any]:
+    def _pop_many(self, size: int | None = None) -> list[Any]:
         limit = 1 if size is None else size
         result: list[Any] = []
         for _ in range(limit):
-            row = self._fetchone_impl()
+            row = self._pop_one()
             if row is None:
                 break
             result.append(row)
         return result
 
-    def _fetchall_impl(self) -> list[Any]:
+    def _pop_all(self) -> list[Any]:
         result = list(self._pending_rows)
         self._pending_rows.clear()
         return result
@@ -190,23 +190,23 @@ class FakePydrdaCursor(_PydrdaCursorBase):
     """Scripted synchronous cursor reproducing pydrda 0.6.4 query routing and rowcount quirks."""
 
     def execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
-        self._execute_impl(query, args)
+        self._run_execute(query, args)
 
     def executemany(self, query: str, seq_of_params: "Sequence[Sequence[Any]]") -> None:
         total = 0
         for params in seq_of_params:
-            self._execute_impl(query, params)
+            self._run_execute(query, params)
             total += self.rowcount
         self.rowcount = total
 
     def fetchone(self) -> Any:
-        return self._fetchone_impl()
+        return self._pop_one()
 
     def fetchmany(self, size: int | None = None) -> list[Any]:
-        return self._fetchmany_impl(size)
+        return self._pop_many(size)
 
     def fetchall(self) -> list[Any]:
-        return self._fetchall_impl()
+        return self._pop_all()
 
     def close(self) -> None:
         self.closed = True
@@ -216,23 +216,23 @@ class FakePydrdaAsyncCursor(_PydrdaCursorBase):
     """Scripted asynchronous cursor reproducing pydrda 0.6.4 ``AsyncCursor`` behavior."""
 
     async def execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
-        self._execute_impl(query, args)
+        self._run_execute(query, args)
 
     async def executemany(self, query: str, seq_of_params: "Sequence[Sequence[Any]]") -> None:
         total = 0
         for params in seq_of_params:
-            self._execute_impl(query, params)
+            self._run_execute(query, params)
             total += self.rowcount
         self.rowcount = total
 
     async def fetchone(self) -> Any:
-        return self._fetchone_impl()
+        return self._pop_one()
 
     async def fetchmany(self, size: int | None = None) -> list[Any]:
-        return self._fetchmany_impl(size)
+        return self._pop_many(size)
 
     async def fetchall(self) -> list[Any]:
-        return self._fetchall_impl()
+        return self._pop_all()
 
     async def close(self) -> None:
         self.closed = True
@@ -281,14 +281,14 @@ class _PydrdaConnectionBase:
     def is_connect(self) -> bool:
         return bool(self.sock)
 
-    def _commit_impl(self) -> None:
+    def _apply_commit(self) -> None:
         if self.commit_error is not None:
             raise self.commit_error
         self.commits += 1
         self.in_transaction = False
         self.uncommitted_writes = 0
 
-    def _rollback_impl(self) -> None:
+    def _apply_rollback(self) -> None:
         if self.rollback_error is not None:
             raise self.rollback_error
         self.rollbacks += 1
@@ -318,10 +318,10 @@ class FakePydrdaConnection(_PydrdaConnectionBase):
         return cursor
 
     def commit(self) -> None:
-        self._commit_impl()
+        self._apply_commit()
 
     def rollback(self) -> None:
-        self._rollback_impl()
+        self._apply_rollback()
 
     def close(self) -> None:
         self.sock.close()
@@ -343,10 +343,10 @@ class FakePydrdaAsyncConnection(_PydrdaConnectionBase):
         return cursor
 
     async def commit(self) -> None:
-        self._commit_impl()
+        self._apply_commit()
 
     async def rollback(self) -> None:
-        self._rollback_impl()
+        self._apply_rollback()
 
     async def close(self) -> None:
         await self.sock.close()

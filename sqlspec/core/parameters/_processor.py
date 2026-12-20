@@ -1193,38 +1193,6 @@ class ParameterProcessor:
         )
         return normalized_sql
 
-    def _make_processor_cache_key(
-        self,
-        sql: str,
-        parameters: "ParameterPayload",
-        config: "ParameterStyleConfig",
-        is_many: bool,
-        dialect: str | None,
-        wrap_types: bool,
-        normalize_for_parsing: bool,
-        *,
-        param_fingerprint: Any | None = None,
-    ) -> tuple[Any, ...]:
-        if param_fingerprint is None:
-            if config.needs_static_script_compilation:
-                param_fingerprint = value_fingerprint(parameters)
-            else:
-                param_fingerprint = structural_fingerprint(parameters, is_many)
-        dialect_marker = dialect or "default"
-        cached_hash = config._hash_cache
-        config_hash = cached_hash if cached_hash is not None else hash(config)
-        return (
-            sql,
-            param_fingerprint,
-            config._default_style_value,
-            config._default_execution_style_value,
-            dialect_marker,
-            is_many,
-            wrap_types,
-            normalize_for_parsing,
-            config_hash,
-        )
-
     def _needs_placeholder_conversion(
         self,
         param_info: "list[ParameterInfo]",
@@ -2348,37 +2316,6 @@ def clear_type_coercion_caches() -> None:
     _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
     _TYPE_COERCION_PASSTHROUGH.clear()
     _TYPE_COERCION_FALLBACKS_CACHE.clear()
-
-
-def _make_cache_key_tuple(
-    sql: str,
-    param_fingerprint: Any,
-    input_style: str,
-    exec_style: str,
-    dialect: str | None,
-    is_many: bool,
-    wrap_types: bool | None = None,
-    normalize_for_parsing: bool | None = None,
-    extra_key: Any = None,
-) -> tuple[Any, ...]:
-    """Build the shared SQL and parameter processor cache key tuple."""
-    if wrap_types is None and normalize_for_parsing is None:
-        if extra_key is None:
-            return (sql, param_fingerprint, input_style, exec_style, dialect, is_many)
-        return (sql, param_fingerprint, input_style, exec_style, dialect, is_many, extra_key)
-    if extra_key is None:
-        return (sql, param_fingerprint, input_style, exec_style, dialect, is_many, wrap_types, normalize_for_parsing)
-    return (
-        sql,
-        param_fingerprint,
-        input_style,
-        exec_style,
-        dialect,
-        is_many,
-        wrap_types,
-        normalize_for_parsing,
-        extra_key,
-    )
 
 
 def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:
