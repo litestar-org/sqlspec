@@ -11,8 +11,7 @@ This module tests the centralized cache configuration management functionality. 
 7. Configuration validation - Invalid configuration handling
 
 The SQLSpec class serves as the centralized manager for all cache configuration
-across the entire SQLSpec system.
-"""
+across the entire SQLSpec system."""
 
 import concurrent.futures
 import subprocess
@@ -739,3 +738,35 @@ def test_deferred_diagnostics_imports_not_loaded_on_module_import(module_name: s
         f"assert {deferred_module!r} not in sys.modules, {deferred_module!r}"
     )
     subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+
+
+def test_duckdb_shutdown_preserves_application_connections() -> None:
+    """An earlier application hook can query DuckDB after SQLSpec drains its own pool."""
+    pytest.importorskip("duckdb")
+    program = """
+import atexit
+import duckdb
+
+application_connection = duckdb.connect()
+
+@atexit.register
+def verify():
+    try:
+        assert pool.size() == 0
+        assert application_connection.sql("SELECT 42").fetchall() == [(42,)]
+        print("application query succeeded")
+    finally:
+        application_connection.close()
+
+from sqlspec import SQLSpec
+from sqlspec.adapters.duckdb import DuckDBConfig
+
+manager = SQLSpec()
+config = manager.add_config(DuckDBConfig())
+pool = config.provide_pool()
+with manager.provide_connection(config) as conn:
+    assert conn.execute("SELECT 1").fetchone() == (1,)
+assert pool.size() == 1
+"""
+    result = subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True, timeout=30)
+    assert "application query succeeded" in result.stdout, result.stderr

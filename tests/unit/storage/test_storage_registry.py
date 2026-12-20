@@ -1,4 +1,3 @@
-# pyright: reportAttributeAccessIssue=false
 """Unit tests for StorageRegistry."""
 
 import inspect
@@ -6,7 +5,7 @@ import logging
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, cast, get_type_hints
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,7 +14,9 @@ import sqlspec.storage as storage_pkg
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage import StorageBackendFactory
+from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.storage.backends.local import LocalStore
+from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.storage.pipeline import SyncStoragePipeline
 from sqlspec.storage.registry import StorageBackendFactory as RegistryStorageBackendFactory
 from sqlspec.storage.registry import StorageRegistry
@@ -1385,3 +1386,28 @@ def test_fast_alias_cache_eviction_on_backend_override_invalidation(tmp_path: Pa
     assert registry.get("cfg") is base_cfg
     assert registry._fast_alias_cache["cfg"] is base_cfg
     assert oci_override is not base_cfg
+
+
+BackendClass = type[LocalStore] | type[FSSpecBackend] | type[ObStoreBackend]
+
+
+def _slot_names(backend_cls: BackendClass) -> tuple[str, ...]:
+    slots = backend_cls.__slots__
+    if isinstance(slots, str):
+        return (slots,)
+    return tuple(slots)
+
+
+@pytest.mark.parametrize(
+    ("backend_cls", "backend_type", "expected_hint"),
+    (
+        (LocalStore, "local", ClassVar[str]),
+        (FSSpecBackend, "fsspec", ClassVar[str]),
+        (ObStoreBackend, "obstore", ClassVar[str]),
+    ),
+)
+def test_backend_type_is_class_constant(backend_cls: BackendClass, backend_type: str, expected_hint: object) -> None:
+    """Backend type is constant class metadata, not per-instance state."""
+    assert backend_cls.backend_type == backend_type
+    assert get_type_hints(backend_cls)["backend_type"] == expected_hint
+    assert "backend_type" not in _slot_names(backend_cls)

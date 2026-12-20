@@ -10,12 +10,15 @@ from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
 from sqlspec.adapters.sqlite.config import SqliteConfig
 from sqlspec.base import SQLSpec
+from sqlspec.config import LitestarConfig
+from sqlspec.extensions.litestar import LitestarConfig as PublicLitestarConfig
 from sqlspec.extensions.litestar._utils import (
     _SCOPE_NAMESPACE,
     delete_sqlspec_scope_state,
     get_sqlspec_scope_state,
     set_sqlspec_scope_state,
 )
+from sqlspec.extensions.litestar.config import LitestarConfig as ExtensionLitestarConfig
 from sqlspec.extensions.litestar.plugin import (
     DEFAULT_CONNECTION_KEY,
     DEFAULT_SESSION_KEY,
@@ -32,6 +35,7 @@ REPLICA_KEYS: "dict[str, Any]" = {
     "pool_key": "replica_pool",
     "session_key": "replica_session",
 }
+
 ALIASED_KEYS: "dict[str, Any]" = {
     "connection_key": "aliased_connection",
     "pool_key": "aliased_pool",
@@ -275,3 +279,8 @@ async def test_cleanup_middleware_non_db_request_leaves_scope_untouched_and_allo
     await middleware(cast("Any", scope), cast("Any", noop_receive), cast("Any", noop_send))
     assert _SCOPE_NAMESPACE not in scope
     assert lock_calls == 0
+
+
+def test_litestar_config_reexports() -> None:
+    assert PublicLitestarConfig is LitestarConfig
+    assert ExtensionLitestarConfig is LitestarConfig

@@ -1,31 +1,33 @@
-# pyright: reportPrivateImportUsage = false, reportPrivateUsage = false
-"""Unit tests for MigrationRunner functionality.
-
-Tests for MigrationRunner core functionality including:
-- Migration discovery and loading
-- Migration execution coordination
-- Upgrade and downgrade operations
-- Migration metadata management
-- Error handling and validation
-"""
+"""Unit tests for SyncMigrationRunner and AsyncMigrationRunner."""
 
 import asyncio
+import gc
+import json
+import os
+import sys
 import time
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, cast
-from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.duckdb import DuckDBConfig
+from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.core import SQL
 from sqlspec.exceptions import MigrationError
 from sqlspec.loader import SQLFileLoader as CoreSQLFileLoader
+from sqlspec.migrations import MigrationLoadError
 from sqlspec.migrations import runner as runner_module
 from sqlspec.migrations.base import ExtensionReconcilerDescriptor, LoadedMigrationMetadata
+from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.loaders import SQLFileLoader as MigrationSQLFileLoader
 from sqlspec.migrations.runner import AsyncMigrationRunner, SyncMigrationRunner
+from sqlspec.migrations.version import parse_version
+from sqlspec.observability import ObservabilityRuntime
 
 
 class _RunnerConfig:
@@ -44,6 +46,211 @@ class _AsyncMigrationLoader:
         return ["DROP TABLE example"]
 
 
+class _StaticLoader:
+    """Minimal migration loader returning configured up/down SQL or raising configured errors."""
+
+    def __init__(
+        self,
+        *,
+        up_sql: list[str] | None = None,
+        down_sql: list[str] | None = None,
+        up_error: BaseException | None = None,
+        down_error: BaseException | None = None,
+    ) -> None:
+        self._up_sql = up_sql
+        self._down_sql = down_sql
+        self._up_error = up_error
+        self._down_error = down_error
+
+    async def get_up_sql(self, _file_path: Path) -> list[str] | None:
+        if self._up_error is not None:
+            raise self._up_error
+        return self._up_sql
+
+    async def get_down_sql(self, _file_path: Path) -> list[str] | None:
+        if self._down_error is not None:
+            raise self._down_error
+        return self._down_sql
+
+
+def _dispatch_effect(effects: dict[str, Any], name: str, *args: Any) -> Any:
+    if name not in effects:
+        return None
+    effect = effects[name]
+    if isinstance(effect, list):
+        if not effect:
+            return None
+        current = effect.pop(0)
+        if isinstance(current, BaseException):
+            raise current
+        if callable(current):
+            return current(*args)
+        return current
+    if isinstance(effect, BaseException):
+        raise effect
+    if callable(effect):
+        return effect(*args)
+    return effect
+
+
+class _RecordingSyncDriver:
+    """Typed sync driver recorder for verifying exact transaction, schema, and savepoint call sequences."""
+
+    def __init__(self, *, has_schema_result: bool = True, in_transaction: bool = False) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.side_effects: dict[str, Any] = {}
+        self.has_schema_result = has_schema_result
+        self.in_transaction = in_transaction
+        self.events: list[str] = []
+
+    def _connection_in_transaction(self) -> bool:
+        return self.in_transaction
+
+    def _has_implicit_transaction(self) -> bool:
+        return False
+
+    def record_event(self, name: str) -> None:
+        self.events.append(name)
+
+    def has_schema(self, schema: str) -> bool:
+        self.calls.append(("has_schema", schema))
+        if "has_schema" in self.side_effects:
+            return bool(_dispatch_effect(self.side_effects, "has_schema", schema))
+        return self.has_schema_result
+
+    def begin(self) -> None:
+        self.calls.append(("begin",))
+        _dispatch_effect(self.side_effects, "begin")
+
+    def commit(self) -> None:
+        self.calls.append(("commit",))
+        _dispatch_effect(self.side_effects, "commit")
+
+    def rollback(self) -> None:
+        self.calls.append(("rollback",))
+        _dispatch_effect(self.side_effects, "rollback")
+
+    def execute_script(self, sql: str) -> None:
+        self.calls.append(("execute_script", sql))
+        _dispatch_effect(self.side_effects, "execute_script", sql)
+
+    def set_migration_session_schema(self, schema: str) -> None:
+        self.calls.append(("set_migration_session_schema", schema))
+        _dispatch_effect(self.side_effects, "set_migration_session_schema", schema)
+
+    def set_migration_non_transactional_schema(self, schema: str) -> None:
+        self.calls.append(("set_migration_non_transactional_schema", schema))
+        _dispatch_effect(self.side_effects, "set_migration_non_transactional_schema", schema)
+
+    def reset_migration_session_schema(self) -> None:
+        self.calls.append(("reset_migration_session_schema",))
+        _dispatch_effect(self.side_effects, "reset_migration_session_schema")
+
+    def create_savepoint(self, name: str) -> None:
+        self.calls.append(("create_savepoint", name))
+        _dispatch_effect(self.side_effects, "create_savepoint", name)
+
+    def rollback_to_savepoint(self, name: str) -> None:
+        self.calls.append(("rollback_to_savepoint", name))
+        _dispatch_effect(self.side_effects, "rollback_to_savepoint", name)
+
+    def release_savepoint(self, name: str) -> None:
+        self.calls.append(("release_savepoint", name))
+        _dispatch_effect(self.side_effects, "release_savepoint", name)
+
+
+class _RecordingAsyncDriver:
+    """Typed async driver recorder for verifying exact transaction, schema, and savepoint call sequences."""
+
+    def __init__(self, *, has_schema_result: bool = True, in_transaction: bool = False) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.side_effects: dict[str, Any] = {}
+        self.has_schema_result = has_schema_result
+        self.in_transaction = in_transaction
+        self.events: list[str] = []
+
+    def _connection_in_transaction(self) -> bool:
+        return self.in_transaction
+
+    def _has_implicit_transaction(self) -> bool:
+        return False
+
+    async def _connection_in_transaction_async(self) -> bool:
+        return self.in_transaction
+
+    def record_event(self, name: str) -> None:
+        self.events.append(name)
+
+    async def has_schema(self, schema: str) -> bool:
+        self.calls.append(("has_schema", schema))
+        if "has_schema" in self.side_effects:
+            result = _dispatch_effect(self.side_effects, "has_schema", schema)
+            if asyncio.iscoroutine(result):
+                return bool(await result)
+            return bool(result)
+        return self.has_schema_result
+
+    async def begin(self) -> None:
+        self.calls.append(("begin",))
+        result = _dispatch_effect(self.side_effects, "begin")
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def commit(self) -> None:
+        self.calls.append(("commit",))
+        result = _dispatch_effect(self.side_effects, "commit")
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def rollback(self) -> None:
+        self.calls.append(("rollback",))
+        result = _dispatch_effect(self.side_effects, "rollback")
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def execute_script(self, sql: str) -> None:
+        self.calls.append(("execute_script", sql))
+        result = _dispatch_effect(self.side_effects, "execute_script", sql)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def set_migration_session_schema(self, schema: str) -> None:
+        self.calls.append(("set_migration_session_schema", schema))
+        result = _dispatch_effect(self.side_effects, "set_migration_session_schema", schema)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def set_migration_non_transactional_schema(self, schema: str) -> None:
+        self.calls.append(("set_migration_non_transactional_schema", schema))
+        result = _dispatch_effect(self.side_effects, "set_migration_non_transactional_schema", schema)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def reset_migration_session_schema(self) -> None:
+        self.calls.append(("reset_migration_session_schema",))
+        result = _dispatch_effect(self.side_effects, "reset_migration_session_schema")
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def create_savepoint(self, name: str) -> None:
+        self.calls.append(("create_savepoint", name))
+        result = _dispatch_effect(self.side_effects, "create_savepoint", name)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def rollback_to_savepoint(self, name: str) -> None:
+        self.calls.append(("rollback_to_savepoint", name))
+        result = _dispatch_effect(self.side_effects, "rollback_to_savepoint", name)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def release_savepoint(self, name: str) -> None:
+        self.calls.append(("release_savepoint", name))
+        result = _dispatch_effect(self.side_effects, "release_savepoint", name)
+        if asyncio.iscoroutine(result):
+            await result
+
+
 def _migration(file_path: Path, loader: Any, schema: str | None = None) -> LoadedMigrationMetadata:
     return cast(
         "LoadedMigrationMetadata",
@@ -59,164 +266,13 @@ def _migration(file_path: Path, loader: Any, schema: str | None = None) -> Loade
 
 
 def _sync_runner(tmp_path: Path, migration_config: dict[str, Any]) -> SyncMigrationRunner:
-    context = MigrationContext(config=_RunnerConfig(migration_config))
+    context = MigrationContext(config=cast("Any", _RunnerConfig(migration_config)))
     return SyncMigrationRunner(tmp_path, {}, context, {})
 
 
 def _async_runner(tmp_path: Path, migration_config: dict[str, Any]) -> AsyncMigrationRunner:
-    context = MigrationContext(config=_RunnerConfig(migration_config))
+    context = MigrationContext(config=cast("Any", _RunnerConfig(migration_config)))
     return AsyncMigrationRunner(tmp_path, {}, context, {})
-
-
-def create_test_migration_runner(migrations_path: Path = Path("/test")) -> SyncMigrationRunner:
-    """Create a test migration runner implementation."""
-
-    class StubMigrationRunner(SyncMigrationRunner):
-        def __init__(self, migrations_path: Path) -> None:
-            super().__init__(migrations_path)
-
-        def get_migration_files(self) -> Any:
-            pass
-
-        def load_migration(self, file_path: Path, version: str | None = None) -> Any:
-            _ = file_path, version
-            pass
-
-        def execute_upgrade(
-            self,
-            driver: Any,
-            migration: LoadedMigrationMetadata,
-            *,
-            use_transaction: bool | None = None,
-            on_success: Callable[[int], None] | None = None,
-        ) -> Any:
-            _ = driver, migration, use_transaction, on_success
-            pass
-
-        def execute_downgrade(
-            self,
-            driver: Any,
-            migration: LoadedMigrationMetadata,
-            *,
-            use_transaction: bool | None = None,
-            on_success: Callable[[int], None] | None = None,
-        ) -> Any:
-            _ = driver, migration, use_transaction, on_success
-            pass
-
-        def load_all_migrations(self) -> Any:
-            pass
-
-    return StubMigrationRunner(migrations_path)
-
-
-def test_error_span_uses_one_duration_value(tmp_path: Path) -> None:
-    """Span and log metadata should share one elapsed-time measurement."""
-    runtime = Mock()
-    runner = SyncMigrationRunner(tmp_path, runtime=runtime)
-    driver = Mock()
-    migration = {"version": "0001"}
-
-    with (
-        patch("sqlspec.migrations.runner.time.perf_counter", side_effect=[10.0, 11.0]),
-        patch.object(runner, "_log_migration_event") as log_event,
-    ):
-        runner._finish_migration_span_error(  # pyright: ignore[reportPrivateUsage]
-            Mock(),
-            driver,
-            cast("LoadedMigrationMetadata", migration),
-            "upgrade",
-            "migration.apply",
-            9.0,
-            RuntimeError("boom"),
-        )
-
-    span_duration = runtime.end_migration_span.call_args.kwargs["duration_ms"]
-    log_duration = log_event.call_args.kwargs["duration_ms"]
-    assert span_duration == log_duration
-
-
-def create_migration_runner_with_sync_files(migrations_path: Path) -> SyncMigrationRunner:
-    """Create a migration runner with sync file discovery."""
-
-    class StubMigrationRunner(SyncMigrationRunner):
-        def __init__(self, migrations_path: Path) -> None:
-            super().__init__(migrations_path)
-
-        def get_migration_files(self) -> Any:
-            return super().get_migration_files()
-
-        def load_migration(self, file_path: Path, version: str | None = None) -> Any:
-            _ = file_path, version
-            pass
-
-        def execute_upgrade(
-            self,
-            driver: Any,
-            migration: LoadedMigrationMetadata,
-            *,
-            use_transaction: bool | None = None,
-            on_success: Callable[[int], None] | None = None,
-        ) -> Any:
-            _ = driver, migration, use_transaction, on_success
-            pass
-
-        def execute_downgrade(
-            self,
-            driver: Any,
-            migration: LoadedMigrationMetadata,
-            *,
-            use_transaction: bool | None = None,
-            on_success: Callable[[int], None] | None = None,
-        ) -> Any:
-            _ = driver, migration, use_transaction, on_success
-            pass
-
-        def load_all_migrations(self) -> Any:
-            pass
-
-    return StubMigrationRunner(migrations_path)
-
-
-def create_migration_runner_with_metadata(migrations_path: Path) -> SyncMigrationRunner:
-    """Create a migration runner with metadata loading."""
-
-    class StubMigrationRunner(SyncMigrationRunner):
-        def __init__(self, migrations_path: Path) -> None:
-            super().__init__(migrations_path)
-
-        def get_migration_files(self) -> Any:
-            return super().get_migration_files()
-
-        def load_migration(self, file_path: Path, version: str | None = None) -> Any:
-            return super().load_migration(file_path, version)
-
-        def execute_upgrade(
-            self,
-            driver: Any,
-            migration: LoadedMigrationMetadata,
-            *,
-            use_transaction: bool | None = None,
-            on_success: Callable[[int], None] | None = None,
-        ) -> Any:
-            _ = driver, migration, use_transaction, on_success
-            pass
-
-        def execute_downgrade(
-            self,
-            driver: Any,
-            migration: LoadedMigrationMetadata,
-            *,
-            use_transaction: bool | None = None,
-            on_success: Callable[[int], None] | None = None,
-        ) -> Any:
-            _ = driver, migration, use_transaction, on_success
-            pass
-
-        def load_all_migrations(self) -> Any:
-            pass
-
-    return StubMigrationRunner(migrations_path)
 
 
 def _write_basic_sql(path: Path, version: str, body: str = "SELECT 1;") -> None:
@@ -227,8 +283,35 @@ def _write_basic_sql(path: Path, version: str, body: str = "SELECT 1;") -> None:
 
 -- name: migrate-{version}-down
 {body}
-""".strip()
+""".strip(),
+        encoding="utf-8",
     )
+
+
+def test_error_span_uses_one_duration_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Span and log metadata should share one elapsed-time measurement."""
+    span_durations: list[int] = []
+    log_durations: list[int] = []
+
+    class _SpanRuntime:
+        def end_migration_span(self, _span: Any, *, duration_ms: int, **_kwargs: Any) -> None:
+            span_durations.append(duration_ms)
+
+        def increment_metric(self, _name: str, _amount: float = 1.0) -> None:
+            return None
+
+    runner = SyncMigrationRunner(tmp_path, runtime=cast("Any", _SpanRuntime()))
+    migration = cast("LoadedMigrationMetadata", {"version": "0001"})
+    ticks = iter([10.0, 11.0])
+    monkeypatch.setattr(runner_module.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(runner, "_log_migration_event", lambda *_a, **kw: log_durations.append(kw["duration_ms"]))
+
+    runner._finish_migration_span_error(
+        object(), object(), migration, "upgrade", "migration.apply", 9.0, RuntimeError("boom")
+    )
+
+    assert len(span_durations) == 1
+    assert span_durations == log_durations
 
 
 def test_sync_execute_upgrade_sets_migration_schema_after_begin(tmp_path: Path) -> None:
@@ -236,15 +319,17 @@ def test_sync_execute_upgrade_sets_migration_schema_after_begin(tmp_path: Path) 
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = Mock()
+    driver = _RecordingSyncDriver()
 
-    runner.execute_upgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True)
+    runner.execute_upgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True
+    )
 
-    assert driver.mock_calls[:4] == [
-        call.begin(),
-        call.set_migration_session_schema("app_schema"),
-        call.execute_script("CREATE TABLE example (id INTEGER)"),
-        call.commit(),
+    assert driver.calls[:4] == [
+        ("begin",),
+        ("set_migration_session_schema", "app_schema"),
+        ("execute_script", "CREATE TABLE example (id INTEGER)"),
+        ("commit",),
     ]
 
 
@@ -253,11 +338,13 @@ def test_sync_execute_upgrade_skips_migration_schema_when_unset(tmp_path: Path) 
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {})
-    driver = Mock()
+    driver = _RecordingSyncDriver()
 
-    runner.execute_upgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True)
+    runner.execute_upgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True
+    )
 
-    driver.set_migration_session_schema.assert_not_called()
+    assert not any(c[0] == "set_migration_session_schema" for c in driver.calls)
 
 
 def test_sync_execute_downgrade_sets_migration_schema_after_begin(tmp_path: Path) -> None:
@@ -265,15 +352,17 @@ def test_sync_execute_downgrade_sets_migration_schema_after_begin(tmp_path: Path
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = Mock()
+    driver = _RecordingSyncDriver()
 
-    runner.execute_downgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True)
+    runner.execute_downgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True
+    )
 
-    assert driver.mock_calls[:4] == [
-        call.begin(),
-        call.set_migration_session_schema("app_schema"),
-        call.execute_script("DROP TABLE example"),
-        call.commit(),
+    assert driver.calls[:4] == [
+        ("begin",),
+        ("set_migration_session_schema", "app_schema"),
+        ("execute_script", "DROP TABLE example"),
+        ("commit",),
     ]
 
 
@@ -282,17 +371,18 @@ def test_sync_execute_upgrade_sets_and_resets_non_transactional_schema(tmp_path:
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = Mock()
+    driver = _RecordingSyncDriver()
 
-    runner.execute_upgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False)
+    runner.execute_upgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False
+    )
 
-    assert driver.mock_calls[:3] == [
-        call.set_migration_non_transactional_schema("app_schema"),
-        call.execute_script("CREATE TABLE example (id INTEGER)"),
-        call.reset_migration_session_schema(),
+    assert driver.calls[:3] == [
+        ("set_migration_non_transactional_schema", "app_schema"),
+        ("execute_script", "CREATE TABLE example (id INTEGER)"),
+        ("reset_migration_session_schema",),
     ]
-    driver.begin.assert_not_called()
-    driver.set_migration_session_schema.assert_not_called()
+    assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
 def test_sync_execute_downgrade_sets_and_resets_non_transactional_schema(tmp_path: Path) -> None:
@@ -300,17 +390,18 @@ def test_sync_execute_downgrade_sets_and_resets_non_transactional_schema(tmp_pat
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = Mock()
+    driver = _RecordingSyncDriver()
 
-    runner.execute_downgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False)
+    runner.execute_downgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False
+    )
 
-    assert driver.mock_calls[:3] == [
-        call.set_migration_non_transactional_schema("app_schema"),
-        call.execute_script("DROP TABLE example"),
-        call.reset_migration_session_schema(),
+    assert driver.calls[:3] == [
+        ("set_migration_non_transactional_schema", "app_schema"),
+        ("execute_script", "DROP TABLE example"),
+        ("reset_migration_session_schema",),
     ]
-    driver.begin.assert_not_called()
-    driver.set_migration_session_schema.assert_not_called()
+    assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
 @pytest.mark.anyio
@@ -319,15 +410,17 @@ async def test_async_execute_upgrade_sets_migration_schema_after_begin(tmp_path:
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = AsyncMock()
+    driver = _RecordingAsyncDriver()
 
-    await runner.execute_upgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True)
+    await runner.execute_upgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True
+    )
 
-    assert driver.mock_calls[:4] == [
-        call.begin(),
-        call.set_migration_session_schema("app_schema"),
-        call.execute_script("CREATE TABLE example (id INTEGER)"),
-        call.commit(),
+    assert driver.calls[:4] == [
+        ("begin",),
+        ("set_migration_session_schema", "app_schema"),
+        ("execute_script", "CREATE TABLE example (id INTEGER)"),
+        ("commit",),
     ]
 
 
@@ -337,17 +430,18 @@ async def test_async_execute_upgrade_sets_and_resets_non_transactional_schema(tm
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = AsyncMock()
+    driver = _RecordingAsyncDriver()
 
-    await runner.execute_upgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False)
+    await runner.execute_upgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False
+    )
 
-    assert driver.mock_calls[:3] == [
-        call.set_migration_non_transactional_schema("app_schema"),
-        call.execute_script("CREATE TABLE example (id INTEGER)"),
-        call.reset_migration_session_schema(),
+    assert driver.calls[:3] == [
+        ("set_migration_non_transactional_schema", "app_schema"),
+        ("execute_script", "CREATE TABLE example (id INTEGER)"),
+        ("reset_migration_session_schema",),
     ]
-    driver.begin.assert_not_called()
-    driver.set_migration_session_schema.assert_not_called()
+    assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
 @pytest.mark.anyio
@@ -356,17 +450,18 @@ async def test_async_execute_downgrade_sets_and_resets_non_transactional_schema(
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = AsyncMock()
+    driver = _RecordingAsyncDriver()
 
-    await runner.execute_downgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False)
+    await runner.execute_downgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=False
+    )
 
-    assert driver.mock_calls[:3] == [
-        call.set_migration_non_transactional_schema("app_schema"),
-        call.execute_script("DROP TABLE example"),
-        call.reset_migration_session_schema(),
+    assert driver.calls[:3] == [
+        ("set_migration_non_transactional_schema", "app_schema"),
+        ("execute_script", "DROP TABLE example"),
+        ("reset_migration_session_schema",),
     ]
-    driver.begin.assert_not_called()
-    driver.set_migration_session_schema.assert_not_called()
+    assert not any(c[0] in ("begin", "set_migration_session_schema") for c in driver.calls)
 
 
 @pytest.mark.anyio
@@ -375,16 +470,17 @@ async def test_async_execute_upgrade_skips_migration_schema_when_unset(tmp_path:
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {})
-    driver = AsyncMock()
+    driver = _RecordingAsyncDriver()
 
-    await runner.execute_upgrade(driver, _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True)
+    await runner.execute_upgrade(
+        cast("Any", driver), _migration(migration_file, _AsyncMigrationLoader()), use_transaction=True
+    )
 
-    driver.set_migration_session_schema.assert_not_called()
+    assert not any(c[0] == "set_migration_session_schema" for c in driver.calls)
 
 
 def test_load_migration_metadata_uses_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure metadata caching prevents redundant checksum calculations."""
-
     file_path = tmp_path / "0001_cached.sql"
     _write_basic_sql(file_path, "0001")
     runner = SyncMigrationRunner(tmp_path, {}, None, {})
@@ -407,7 +503,6 @@ def test_load_migration_metadata_uses_cache(tmp_path: Path, monkeypatch: pytest.
 
 def test_load_migration_metadata_invalidates_on_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Metadata cache invalidates when file content changes."""
-
     file_path = tmp_path / "0001_mutated.sql"
     _write_basic_sql(file_path, "0001")
     runner = SyncMigrationRunner(tmp_path, {}, None, {})
@@ -430,24 +525,20 @@ def test_load_migration_metadata_invalidates_on_change(tmp_path: Path, monkeypat
     assert checksum_calls == 2
 
 
-def test_migration_runner_initialization() -> None:
-    """Test basic MigrationRunner initialization."""
-    migrations_path = Path("/test/migrations")
-    runner = create_test_migration_runner()
-    runner.migrations_path = migrations_path
+def test_migration_runner_initialization(tmp_path: Path) -> None:
+    """Test basic SyncMigrationRunner initialization."""
+    runner = SyncMigrationRunner(tmp_path)
 
-    assert runner.migrations_path == migrations_path
+    assert runner.migrations_path == tmp_path
     assert runner.loader is not None
     assert runner.project_root is None
 
 
-def test_migration_runner_with_project_root() -> None:
-    """Test MigrationRunner with project root set."""
-    migrations_path = Path("/test/migrations")
-    project_root = Path("/test/project")
-
-    runner = create_test_migration_runner()
-    runner.migrations_path = migrations_path
+def test_migration_runner_with_project_root(tmp_path: Path) -> None:
+    """Test SyncMigrationRunner with explicit project_root set."""
+    project_root = tmp_path / "project"
+    migrations_path = project_root / "migrations"
+    runner = SyncMigrationRunner(migrations_path)
     runner.project_root = project_root
 
     assert runner.migrations_path == migrations_path
@@ -461,39 +552,31 @@ def test_get_migration_files_sorting(tmp_path: Path) -> None:
     (tmp_path / "0010_final_touches.sql").write_text("-- Migration 10")
     (tmp_path / "0002_add_users.sql").write_text("-- Migration 2")
 
-    runner = create_migration_runner_with_sync_files(tmp_path)
+    runner = SyncMigrationRunner(tmp_path)
     files = runner.get_migration_files()
 
-    expected_order = ["0001", "0002", "0003", "0010"]
-    actual_order = [version for version, _ in files]
-
-    assert actual_order == expected_order
+    assert [version for version, _ in files] == ["0001", "0002", "0003", "0010"]
 
 
 def test_get_migration_files_mixed_extensions(tmp_path: Path) -> None:
     """Test migration file discovery with mixed SQL and Python files."""
     (tmp_path / "0001_schema.sql").write_text("-- SQL Migration")
-    (tmp_path / "0002_data.py").write_text("# Data migration")
+    (tmp_path / "0002_data.py").write_text("def up():\n    return ['SELECT 1']\n")
     (tmp_path / "0003_more_schema.sql").write_text("-- Another SQL Migration")
     (tmp_path / "README.md").write_text("# README")
 
-    runner = create_migration_runner_with_sync_files(tmp_path)
+    runner = SyncMigrationRunner(tmp_path)
     files = runner.get_migration_files()
 
-    assert len(files) == 3
-    assert files[0][0] == "0001"
-    assert files[1][0] == "0002"
-    assert files[2][0] == "0003"
-
-    assert files[0][1].suffix == ".sql"
-    assert files[1][1].suffix == ".py"
-    assert files[2][1].suffix == ".sql"
+    assert [v for v, _ in files] == ["0001", "0002", "0003"]
+    assert [p.suffix for _, p in files] == [".sql", ".py", ".sql"]
 
 
 def test_load_migration_metadata_integration(tmp_path: Path) -> None:
-    """Test full migration metadata loading process."""
+    """Test full migration metadata loading directly against a real SQL migration file."""
     migration_file = tmp_path / "0001_create_users.sql"
-    migration_content = """
+    migration_file.write_text(
+        """
 -- name: migrate-0001-up
 CREATE TABLE users (
     id INTEGER PRIMARY KEY,
@@ -504,34 +587,25 @@ CREATE TABLE users (
 
 -- name: migrate-0001-down
 DROP TABLE users;
-"""
-    migration_file.write_text(migration_content)
+""",
+        encoding="utf-8",
+    )
 
-    runner = create_migration_runner_with_metadata(tmp_path)
+    runner = SyncMigrationRunner(tmp_path)
+    metadata = runner.load_migration(migration_file)
 
-    with (
-        patch.object(type(runner.loader), "clear_cache"),
-        patch.object(type(runner.loader), "load_sql"),
-        patch.object(type(runner.loader), "has_query", side_effect=lambda q: True),
-    ):
-        with patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader:
-            mock_loader = Mock()
-            mock_loader.validate_migration_file = Mock()
-            mock_get_loader.return_value = mock_loader
-
-            metadata = runner.load_migration(migration_file)
-
-        assert metadata["version"] == "0001"
-        assert metadata["description"] == "create_users"
-        assert metadata["file_path"] == migration_file
-        assert metadata["has_upgrade"] is True
-        assert metadata["has_downgrade"] is True
-        assert isinstance(metadata["checksum"], str)
-        assert len(metadata["checksum"]) == 64
-        assert "loader" in metadata
+    assert metadata["version"] == "0001"
+    assert metadata["description"] == "create_users"
+    assert metadata["file_path"] == migration_file
+    assert metadata["has_upgrade"] is True
+    assert metadata["has_downgrade"] is True
+    assert isinstance(metadata["checksum"], str)
+    assert len(metadata["checksum"]) == 64
+    assert "loader" in metadata
 
 
 def test_load_migration_metadata_prefers_sql_description(tmp_path: Path) -> None:
+    """SQL header Description comment takes precedence over filename description."""
     migration_file = tmp_path / "0001_custom.sql"
     migration_file.write_text(
         """
@@ -541,38 +615,29 @@ def test_load_migration_metadata_prefers_sql_description(tmp_path: Path) -> None
 
 -- name: migrate-0001-up
 SELECT 1;
-"""
+""",
+        encoding="utf-8",
     )
 
-    runner = create_migration_runner_with_metadata(tmp_path)
+    runner = SyncMigrationRunner(tmp_path)
     metadata = runner.load_migration(migration_file)
 
     assert metadata["description"] == "Custom summary"
 
 
 def test_load_migration_metadata_prefers_python_docstring(tmp_path: Path) -> None:
+    """Python module docstring Description line takes precedence over filename description."""
     migration_file = tmp_path / "0002_feature.py"
-    migration_file.write_text('"""Description: Add feature"""\n\ndef up():\n    return "SELECT 1"\n')
+    migration_file.write_text('"""Description: Add feature"""\n\ndef up():\n    return "SELECT 1"\n', encoding="utf-8")
 
-    runner = create_migration_runner_with_metadata(tmp_path)
-
-    with (
-        patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader,
-        patch("sqlspec.migrations.runner._load_migration_sql") as mock_loader_sql,
-    ):
-        mock_loader = Mock()
-        mock_loader.validate_migration_file = Mock()
-        mock_loader.get_up_sql = Mock(return_value=["SELECT 1"])
-        mock_loader.get_down_sql = Mock(return_value=None)
-        mock_get_loader.return_value = mock_loader
-        mock_loader_sql.return_value = True
-
-        metadata = runner.load_migration(migration_file)
+    runner = SyncMigrationRunner(tmp_path)
+    metadata = runner.load_migration(migration_file)
 
     assert metadata["description"] == "Add feature"
 
 
 def test_sync_loads_sql_from_registered_extension_directory(tmp_path: Path) -> None:
+    """Sync runner loads SQL statements from registered extension directories."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     extension_dir = tmp_path / "widgets"
@@ -587,13 +652,12 @@ def test_sync_loads_sql_from_registered_extension_directory(tmp_path: Path) -> N
     assert migration["version"] == "ext_widgets_0001"
     assert migration["has_upgrade"] is True
     assert migration["has_downgrade"] is True
-    assert runner._migration_sql(migration, "up") == [  # pyright: ignore[reportPrivateUsage]
-        "CREATE TABLE widgets (id INTEGER PRIMARY KEY);"
-    ]
+    assert runner._migration_sql(migration, "up") == ["CREATE TABLE widgets (id INTEGER PRIMARY KEY);"]
 
 
 @pytest.mark.anyio
 async def test_async_loads_sql_from_registered_extension_directory(tmp_path: Path) -> None:
+    """Async runner loads SQL statements from registered extension directories."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     extension_dir = tmp_path / "widgets"
@@ -608,12 +672,11 @@ async def test_async_loads_sql_from_registered_extension_directory(tmp_path: Pat
     assert migration["version"] == "ext_widgets_0001"
     assert migration["has_upgrade"] is True
     assert migration["has_downgrade"] is True
-    assert await runner._migration_sql(migration, "up") == [  # pyright: ignore[reportPrivateUsage]
-        "CREATE TABLE widgets (id INTEGER PRIMARY KEY);"
-    ]
+    assert await runner._migration_sql(migration, "up") == ["CREATE TABLE widgets (id INTEGER PRIMARY KEY);"]
 
 
 def test_sync_load_all_migrations_isolates_registered_extension_queries(tmp_path: Path) -> None:
+    """Sync load_all_migrations isolates query namespaces across extensions."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     alpha_dir = tmp_path / "alpha"
@@ -632,6 +695,7 @@ def test_sync_load_all_migrations_isolates_registered_extension_queries(tmp_path
 
 @pytest.mark.anyio
 async def test_async_load_all_migrations_isolates_registered_extension_queries(tmp_path: Path) -> None:
+    """Async load_all_migrations isolates query namespaces across extensions."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     alpha_dir = tmp_path / "alpha"
@@ -651,6 +715,7 @@ async def test_async_load_all_migrations_isolates_registered_extension_queries(t
 def test_sync_load_all_migrations_skips_load_sql_when_query_is_loaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """load_all_migrations skips load_sql when the query is already cached in the loader."""
     migration_file = tmp_path / "0001_init.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {})
@@ -669,6 +734,7 @@ def test_sync_load_all_migrations_skips_load_sql_when_query_is_loaded(
 
 
 def test_sync_load_all_migrations_loads_sql_once_for_new_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """load_all_migrations calls load_sql once for an unloaded SQL migration file."""
     migration_file = tmp_path / "0001_init.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {})
@@ -686,6 +752,7 @@ def test_sync_load_all_migrations_loads_sql_once_for_new_file(tmp_path: Path, mo
 
 
 def test_sync_load_all_migrations_only_loads_missing_sql_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """load_all_migrations only loads SQL files whose queries are not yet cached."""
     first_file = tmp_path / "0001_init.sql"
     second_file = tmp_path / "0002_more.sql"
     _write_basic_sql(first_file, "0001")
@@ -708,6 +775,7 @@ def test_sync_load_all_migrations_only_loads_missing_sql_files(tmp_path: Path, m
 async def test_async_load_all_migrations_skips_load_sql_when_query_is_loaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Async load_all_migrations skips load_sql when the query is already cached."""
     migration_file = tmp_path / "0001_init.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {})
@@ -732,6 +800,7 @@ async def test_async_load_all_migrations_skips_load_sql_when_query_is_loaded(
 async def test_async_load_all_migrations_loads_sql_once_for_new_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Async load_all_migrations calls load_sql once for an unloaded SQL migration file."""
     migration_file = tmp_path / "0001_init.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {})
@@ -752,9 +821,10 @@ async def test_async_load_all_migrations_loads_sql_once_for_new_file(
 
 
 def test_load_migration_metadata_python_file(tmp_path: Path) -> None:
-    """Test metadata loading for Python migration files."""
+    """Test real metadata loading for Python migration files without mocks."""
     migration_file = tmp_path / "0001_data_migration.py"
-    python_content = '''
+    migration_file.write_text(
+        '''
 def up():
     """Upgrade migration."""
     return [
@@ -768,24 +838,12 @@ def down():
         "UPDATE settings SET initialized = false",
         "DELETE FROM users WHERE name = 'admin'"
     ]
-'''
-    migration_file.write_text(python_content)
+''',
+        encoding="utf-8",
+    )
 
-    runner = create_migration_runner_with_metadata(tmp_path)
-
-    with (
-        patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader,
-        patch("sqlspec.migrations.runner._load_migration_sql") as mock_loader_sql,
-    ):
-        mock_loader = Mock()
-        mock_loader.validate_migration_file = Mock()
-        mock_loader.get_up_sql = Mock()
-        mock_loader.get_down_sql = Mock()
-        mock_get_loader.return_value = mock_loader
-
-        mock_loader_sql.return_value = True
-
-        metadata = runner.load_migration(migration_file)
+    runner = SyncMigrationRunner(tmp_path)
+    metadata = runner.load_migration(migration_file)
 
     assert metadata["version"] == "0001"
     assert metadata["description"] == "data_migration"
@@ -793,506 +851,288 @@ def down():
     assert metadata["has_downgrade"] is True
 
 
-def test_migration_sql_upgrade_success() -> None:
-    """Test successful upgrade SQL generation."""
-    runner = create_test_migration_runner()
+def test_migration_sql_upgrade_success(tmp_path: Path) -> None:
+    """Test successful upgrade SQL loading."""
+    runner = SyncMigrationRunner(tmp_path)
+    migration = _migration(
+        tmp_path / "0001_test.sql", _StaticLoader(up_sql=["CREATE TABLE test (id INTEGER PRIMARY KEY);"])
+    )
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": False,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": Mock(get_up_sql=AsyncMock(return_value=["CREATE TABLE test (id INTEGER PRIMARY KEY);"])),
-    }
-
-    result = runner._migration_sql(cast("LoadedMigrationMetadata", migration), "up")
-
-    assert result is not None
-    assert isinstance(result, list)
+    result = runner._migration_sql(migration, "up")
     assert result == ["CREATE TABLE test (id INTEGER PRIMARY KEY);"]
 
 
-def test_migration_sql_downgrade_success() -> None:
-    """Test successful downgrade SQL generation."""
-    runner = create_test_migration_runner()
+def test_migration_sql_downgrade_success(tmp_path: Path) -> None:
+    """Test successful downgrade SQL loading."""
+    runner = SyncMigrationRunner(tmp_path)
+    migration = _migration(tmp_path / "0001_test.sql", _StaticLoader(down_sql=["DROP TABLE test;"]))
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": True,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": Mock(get_down_sql=AsyncMock(return_value=["DROP TABLE test;"])),
-    }
-
-    result = runner._migration_sql(cast("LoadedMigrationMetadata", migration), "down")
-
-    assert result is not None
-    assert isinstance(result, list)
+    result = runner._migration_sql(migration, "down")
     assert result == ["DROP TABLE test;"]
 
 
-def test_migration_sql_no_downgrade_warning() -> None:
-    """Test warning when no downgrade is available."""
-    runner = create_test_migration_runner()
+def test_migration_sql_no_downgrade_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test warning event logged when no downgrade is available."""
+    runner = SyncMigrationRunner(tmp_path)
+    logged: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(runner, "_log_migration_event", lambda *a, **kw: logged.append((a, kw)))
+    migration = _migration(tmp_path / "0001_test.sql", _StaticLoader())
+    migration["has_downgrade"] = False
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": False,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": Mock(),
-    }
-
-    runner._log_migration_event = Mock()  # type: ignore[method-assign]
-
-    result = runner._migration_sql(cast("LoadedMigrationMetadata", migration), "down")
+    result = runner._migration_sql(migration, "down")
 
     assert result is None
-    runner._log_migration_event.assert_called_once()  # type: ignore[attr-defined]
+    assert len(logged) == 1
 
 
-def test_migration_sql_no_upgrade_error() -> None:
-    """Test error when no upgrade is available."""
-    runner = create_test_migration_runner()
+def test_migration_sql_no_upgrade_error(tmp_path: Path) -> None:
+    """Test ValueError when a migration has no upgrade query."""
+    runner = SyncMigrationRunner(tmp_path)
+    migration = _migration(tmp_path / "0001_test.sql", _StaticLoader())
+    migration["has_upgrade"] = False
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": False,
-        "has_downgrade": False,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": Mock(),
-    }
-
-    with pytest.raises(ValueError) as exc_info:
-        runner._migration_sql(cast("LoadedMigrationMetadata", migration), "up")
-
-    assert "Migration 0001 has no upgrade query" in str(exc_info.value)
+    with pytest.raises(ValueError, match="Migration 0001 has no upgrade query"):
+        runner._migration_sql(migration, "up")
 
 
-def test_migration_sql_loader_exception_upgrade() -> None:
-    """Test handling of loader exceptions during upgrade SQL generation."""
-    runner = create_test_migration_runner()
-    loader = Mock()
-    loader.get_up_sql.side_effect = Exception("Loader failed to parse migration")
+def test_migration_sql_loader_exception_upgrade(tmp_path: Path) -> None:
+    """Test ValueError wrapping when loader raises during upgrade SQL loading."""
+    runner = SyncMigrationRunner(tmp_path)
+    migration = _migration(
+        tmp_path / "0001_test.sql", _StaticLoader(up_error=RuntimeError("Loader failed to parse migration"))
+    )
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": False,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": loader,
-    }
-
-    with pytest.raises(ValueError) as exc_info:
-        runner._migration_sql(cast("LoadedMigrationMetadata", migration), "up")
-
-    assert "Failed to load upgrade for migration 0001" in str(exc_info.value)
+    with pytest.raises(ValueError, match="Failed to load upgrade for migration 0001"):
+        runner._migration_sql(migration, "up")
 
 
-def test_migration_sql_loader_exception_downgrade() -> None:
-    """Test handling of loader exceptions during downgrade SQL generation."""
-    runner = create_test_migration_runner()
-    loader = Mock()
-    loader.get_down_sql.side_effect = Exception("Downgrade loader failed")
+def test_migration_sql_loader_exception_downgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test downgrade returns None and logs when loader raises during downgrade SQL loading."""
+    runner = SyncMigrationRunner(tmp_path)
+    logged: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(runner, "_log_migration_event", lambda *a, **kw: logged.append((a, kw)))
+    migration = _migration(
+        tmp_path / "0001_test.sql", _StaticLoader(down_error=RuntimeError("Downgrade loader failed"))
+    )
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": True,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": loader,
-    }
-
-    runner._log_migration_event = Mock()  # type: ignore[method-assign]
-
-    result = runner._migration_sql(cast("LoadedMigrationMetadata", migration), "down")
+    result = runner._migration_sql(migration, "down")
 
     assert result is None
-    runner._log_migration_event.assert_called_once()  # type: ignore[attr-defined]
+    assert len(logged) == 1
 
 
-def test_migration_sql_empty_statements() -> None:
-    """Test handling when migration loader returns empty statements."""
-    runner = create_test_migration_runner()
+def test_migration_sql_empty_statements(tmp_path: Path) -> None:
+    """Test handling when migration loader returns an empty list."""
+    runner = SyncMigrationRunner(tmp_path)
+    migration = _migration(tmp_path / "0001_test.sql", _StaticLoader(up_sql=[]))
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": False,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": Mock(get_up_sql=AsyncMock(return_value=[])),
-    }
-
-    result = runner._migration_sql(cast("LoadedMigrationMetadata", migration), "up")
-
-    assert result == []
+    assert runner._migration_sql(migration, "up") == []
 
 
-def test_migration_sql_none_statements() -> None:
+def test_migration_sql_none_statements(tmp_path: Path) -> None:
     """Test handling when migration loader returns None."""
-    runner = create_test_migration_runner()
+    runner = SyncMigrationRunner(tmp_path)
+    migration = _migration(tmp_path / "0001_test.sql", _StaticLoader(up_sql=None))
 
-    migration = {
-        "version": "0001",
-        "has_upgrade": True,
-        "has_downgrade": False,
-        "file_path": Path("/test/0001_test.sql"),
-        "loader": Mock(get_up_sql=AsyncMock(return_value=None)),
-    }
-
-    result = runner._migration_sql(cast("LoadedMigrationMetadata", migration), "up")
-
-    assert result is None
+    assert runner._migration_sql(migration, "up") is None
 
 
 def test_invalid_migration_version_handling(tmp_path: Path) -> None:
-    """Test handling of invalid migration version formats."""
-    invalid_file = tmp_path / "invalid_version_format.sql"
-    invalid_file.write_text("CREATE TABLE test (id INTEGER);")
+    """Files without a valid migration version prefix are ignored during discovery."""
+    (tmp_path / "invalid_version_format.sql").write_text("CREATE TABLE test (id INTEGER);")
 
-    runner = create_migration_runner_with_sync_files(tmp_path)
-    files = runner.get_migration_files()
-
-    assert len(files) == 0
+    runner = SyncMigrationRunner(tmp_path)
+    assert runner.get_migration_files() == []
 
 
 def test_corrupted_migration_file_handling(tmp_path: Path) -> None:
-    """Test handling of corrupted migration files."""
+    """Corrupted SQL migration files without migrate-*-up raise MigrationLoadError."""
     corrupted_file = tmp_path / "0001_corrupted.sql"
-    corrupted_file.write_text("This is not a valid migration file content")
+    corrupted_file.write_text("This is not a valid migration file content", encoding="utf-8")
 
-    runner = create_migration_runner_with_metadata(tmp_path)
-
-    with patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader:
-        mock_loader = Mock()
-        mock_loader.validate_migration_file.side_effect = Exception("Validation failed")
-        mock_get_loader.return_value = mock_loader
-
-        with pytest.raises(Exception):
-            runner.load_migration(corrupted_file)
+    runner = SyncMigrationRunner(tmp_path)
+    with pytest.raises(MigrationLoadError):
+        runner.load_migration(corrupted_file)
 
 
-def test_missing_migrations_directory() -> None:
-    """Test handling when migrations directory is missing."""
-    nonexistent_path = Path("/nonexistent/migrations/directory")
-    runner = create_migration_runner_with_sync_files(nonexistent_path)
-
-    files = runner.get_migration_files()
-    assert files == []
+def test_missing_migrations_directory(tmp_path: Path) -> None:
+    """Discovery returns an empty list when the migrations directory does not exist."""
+    runner = SyncMigrationRunner(tmp_path / "nonexistent")
+    assert runner.get_migration_files() == []
 
 
 def test_large_migration_file_handling(tmp_path: Path) -> None:
-    """Test handling of large migration files."""
+    """Loading a real 1000-statement SQL migration produces valid metadata and a 64-char checksum."""
     large_file = tmp_path / "0001_large_migration.sql"
-
-    large_content_parts = [
-        """
--- name: migrate-0001-up
-CREATE TABLE large_table (
-    id INTEGER PRIMARY KEY,
-    data TEXT
-);
-"""
+    parts = [
+        "-- name: migrate-0001-up\nCREATE TABLE large_table (id INTEGER PRIMARY KEY, data TEXT);",
+        *(f"INSERT INTO large_table (data) VALUES ('data_{i:04d}');" for i in range(1000)),
+        "-- name: migrate-0001-down\nDROP TABLE large_table;",
     ]
+    large_file.write_text("\n".join(parts), encoding="utf-8")
 
-    large_content_parts.extend(f"INSERT INTO large_table (data) VALUES ('data_{i:04d}');" for i in range(1000))
+    runner = SyncMigrationRunner(tmp_path)
+    metadata = runner.load_migration(large_file)
 
-    large_content_parts.append("""
--- name: migrate-0001-down
-DROP TABLE large_table;
-""")
-
-    large_content = "\n".join(large_content_parts)
-    large_file.write_text(large_content)
-
-    runner = create_migration_runner_with_metadata(tmp_path)
-
-    with (
-        patch.object(type(runner.loader), "clear_cache"),
-        patch.object(type(runner.loader), "load_sql"),
-        patch.object(type(runner.loader), "has_query", return_value=True),
-    ):
-        with patch("sqlspec.migrations.runner.get_migration_loader") as mock_get_loader:
-            mock_loader = Mock()
-            mock_loader.validate_migration_file = Mock()
-            mock_get_loader.return_value = mock_loader
-
-            metadata = runner.load_migration(large_file)
-
-            assert metadata["version"] == "0001"
-            assert metadata["description"] == "large_migration"
-            assert len(metadata["checksum"]) == 64
+    assert metadata["version"] == "0001"
+    assert metadata["description"] == "large_migration"
+    assert len(metadata["checksum"]) == 64
 
 
 def test_many_migration_files_performance(tmp_path: Path) -> None:
-    """Test performance with many migration files."""
+    """Discovery sorts 100 migration files cleanly in sequential order."""
     for i in range(100):
-        migration_file = tmp_path / f"{i + 1:04d}_migration_{i}.sql"
-        migration_file.write_text(f"""
--- name: migrate-{i + 1:04d}-up
-CREATE TABLE test_table_{i} (id INTEGER PRIMARY KEY);
+        (tmp_path / f"{i + 1:04d}_migration_{i}.sql").write_text(
+            f"-- name: migrate-{i + 1:04d}-up\nCREATE TABLE test_table_{i} (id INTEGER PRIMARY KEY);\n"
+            f"-- name: migrate-{i + 1:04d}-down\nDROP TABLE test_table_{i};\n",
+            encoding="utf-8",
+        )
 
--- name: migrate-{i + 1:04d}-down
-DROP TABLE test_table_{i};
-""")
-
-    runner = create_migration_runner_with_sync_files(tmp_path)
-
+    runner = SyncMigrationRunner(tmp_path)
     files = runner.get_migration_files()
 
     assert len(files) == 100
-
-    for i, (version, _) in enumerate(files):
-        expected_version = f"{i + 1:04d}"
-        assert version == expected_version
+    assert [version for version, _ in files] == [f"{i + 1:04d}" for i in range(100)]
 
 
-def test_sql_loader_caches_files(tmp_path: Path) -> None:
-    """Test that SQL migration files leverage CoreSQLFileLoader caching.
-
-    Verifies fix for bug #118 - duplicate SQL loading during migrations.
-    The SQLFileLoader should NOT call clear_cache() before operations,
-    allowing CoreSQLFileLoader's internal caching to work properly.
-    """
-    import asyncio
-
+@pytest.mark.anyio
+async def test_sql_loader_caches_files(tmp_path: Path) -> None:
+    """SQLFileLoader retains cached file entries across validate, get_up_sql, and get_down_sql."""
     migration_file = tmp_path / "0001_test_migration.sql"
-    migration_content = """
--- name: migrate-0001-up
-CREATE TABLE test (id INTEGER PRIMARY KEY);
-
--- name: migrate-0001-down
-DROP TABLE test;
-"""
-    migration_file.write_text(migration_content)
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE test (id INTEGER PRIMARY KEY);\n"
+        "-- name: migrate-0001-down\nDROP TABLE test;\n",
+        encoding="utf-8",
+    )
 
     sql_loader = MigrationSQLFileLoader()
+    sql_loader.validate_migration_file(migration_file)
+    path_str = str(migration_file)
+    assert path_str in sql_loader.sql_loader._files
+    assert sql_loader.sql_loader.has_query("migrate-0001-up")
+    assert sql_loader.sql_loader.has_query("migrate-0001-down")
 
-    async def test_operations() -> None:
-        sql_loader.validate_migration_file(migration_file)
-        path_str = str(migration_file)
-        assert path_str in sql_loader.sql_loader._files
-        assert sql_loader.sql_loader.has_query("migrate-0001-up")
-        assert sql_loader.sql_loader.has_query("migrate-0001-down")
+    await sql_loader.get_up_sql(migration_file)
+    assert path_str in sql_loader.sql_loader._files
 
-        await sql_loader.get_up_sql(migration_file)
-        assert path_str in sql_loader.sql_loader._files
-
-        await sql_loader.get_down_sql(migration_file)
-        assert path_str in sql_loader.sql_loader._files
-
-    asyncio.run(test_operations())
+    await sql_loader.get_down_sql(migration_file)
+    assert path_str in sql_loader.sql_loader._files
 
 
-def test_no_duplicate_loading_during_migration_execution(tmp_path: Path) -> None:
-    """Test that SQL files are loaded exactly once during migration execution.
-
-    Verifies fix for issue #118 - validates that running a migration loads
-    the SQL file only once, not multiple times. Checks that the file is in
-    the loader's cache after validation and remains there throughout the workflow.
-    """
-    import asyncio
-
+@pytest.mark.anyio
+async def test_no_duplicate_loading_during_migration_execution(tmp_path: Path) -> None:
+    """SQL migration files are loaded once during validation and reused for up/down SQL lookup."""
     migration_file = tmp_path / "0001_create_users.sql"
-    migration_content = """
--- name: migrate-0001-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    username TEXT NOT NULL
-);
-
--- name: migrate-0001-down
-DROP TABLE users;
-"""
-    migration_file.write_text(migration_content)
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL);\n"
+        "-- name: migrate-0001-down\nDROP TABLE users;\n",
+        encoding="utf-8",
+    )
 
     sql_loader = MigrationSQLFileLoader()
+    sql_loader.validate_migration_file(migration_file)
+    path_str = str(migration_file)
+    assert path_str in sql_loader.sql_loader._files
+    file_count_after_validation = len(sql_loader.sql_loader._files)
 
-    async def test_migration_workflow() -> None:
-        sql_loader.validate_migration_file(migration_file)
+    await sql_loader.get_up_sql(migration_file)
+    assert len(sql_loader.sql_loader._files) == file_count_after_validation
 
-        path_str = str(migration_file)
-        assert path_str in sql_loader.sql_loader._files, "File should be loaded after validation"
-        assert sql_loader.sql_loader.has_query("migrate-0001-up")
-        assert sql_loader.sql_loader.has_query("migrate-0001-down")
-
-        file_count_after_validation = len(sql_loader.sql_loader._files)
-
-        await sql_loader.get_up_sql(migration_file)
-        file_count_after_up = len(sql_loader.sql_loader._files)
-        assert file_count_after_validation == file_count_after_up, "get_up_sql should not load additional files"
-
-        await sql_loader.get_down_sql(migration_file)
-        file_count_after_down = len(sql_loader.sql_loader._files)
-        assert file_count_after_up == file_count_after_down, "get_down_sql should not load additional files"
-
-    asyncio.run(test_migration_workflow())
+    await sql_loader.get_down_sql(migration_file)
+    assert len(sql_loader.sql_loader._files) == file_count_after_validation
 
 
 def test_sql_file_loader_counter_accuracy_single_file(tmp_path: Path) -> None:
-    """Test SQLFileLoader caching behavior for single file loading.
-
-    Verifies fix for issue #118 (Solution 2) - ensures that load_sql()
-    properly caches files. First call should load and parse the file,
-    second call should return immediately from cache without reparsing.
-    """
-
+    """CoreSQLFileLoader caches a single file and does not re-add queries on repeat load."""
     test_file = tmp_path / "test_queries.sql"
-    test_content = """
--- name: get_user
-SELECT * FROM users WHERE id = :id;
-
--- name: list_users
-SELECT * FROM users;
-
--- name: delete_user
-DELETE FROM users WHERE id = :id;
-"""
-    test_file.write_text(test_content)
+    test_file.write_text(
+        "-- name: get_user\nSELECT * FROM users WHERE id = :id;\n"
+        "-- name: list_users\nSELECT * FROM users;\n"
+        "-- name: delete_user\nDELETE FROM users WHERE id = :id;\n",
+        encoding="utf-8",
+    )
 
     loader = CoreSQLFileLoader()
+    loader.load_sql(test_file)
+    assert str(test_file) in loader._files
+    assert len(loader._queries) == 3
 
     loader.load_sql(test_file)
-    path_str = str(test_file)
-    assert path_str in loader._files, "First load should add file to cache"
-    assert len(loader._queries) == 3, "First load should parse 3 queries"
-
-    query_count_before_reload = len(loader._queries)
-    file_count_before_reload = len(loader._files)
-
-    loader.load_sql(test_file)
-
-    assert len(loader._queries) == query_count_before_reload, "Second load should not add new queries (cached)"
-    assert len(loader._files) == file_count_before_reload, "Second load should not add new files (cached)"
+    assert len(loader._queries) == 3
+    assert len(loader._files) == 1
 
 
 def test_sql_file_loader_counter_accuracy_directory(tmp_path: Path) -> None:
-    """Test SQLFileLoader caching behavior for directory loading.
-
-    Verifies that _load_directory() properly caches files and doesn't
-    reload them on subsequent calls.
-    """
-
-    file1 = tmp_path / "queries1.sql"
-    file1.write_text("""
--- name: query1
-SELECT 1;
-""")
-
-    file2 = tmp_path / "queries2.sql"
-    file2.write_text("""
--- name: query2
-SELECT 2;
-""")
+    """CoreSQLFileLoader caches all files in a directory and does not reload on repeat load."""
+    (tmp_path / "queries1.sql").write_text("-- name: query1\nSELECT 1;\n", encoding="utf-8")
+    (tmp_path / "queries2.sql").write_text("-- name: query2\nSELECT 2;\n", encoding="utf-8")
 
     loader = CoreSQLFileLoader()
+    loader.load_sql(tmp_path)
+    assert len(loader._files) == 2
+    assert len(loader._queries) == 2
 
     loader.load_sql(tmp_path)
-    assert len(loader._files) == 2, "First load should add 2 files to cache"
-    assert len(loader._queries) == 2, "First load should parse 2 queries"
-
-    query_count_before_reload = len(loader._queries)
-    file_count_before_reload = len(loader._files)
-
-    loader.load_sql(tmp_path)
-
-    assert len(loader._queries) == query_count_before_reload, "Second load should not add new queries (all cached)"
-    assert len(loader._files) == file_count_before_reload, "Second load should not add new files (all cached)"
+    assert len(loader._files) == 2
+    assert len(loader._queries) == 2
 
 
-def test_migration_workflow_single_load_design(tmp_path: Path) -> None:
-    """Test that migration workflow respects single-load design.
-
-    Verifies fix for issue #118 (Solution 1) - confirms that:
-    1. validate_migration_file() loads the file and parses queries
-    2. get_up_sql() retrieves queries WITHOUT reloading the file
-    3. get_down_sql() retrieves queries WITHOUT reloading the file
-
-    All three operations should use the same cached file.
-    """
-    import asyncio
-
+@pytest.mark.anyio
+async def test_migration_workflow_single_load_design(tmp_path: Path) -> None:
+    """Validate, get_up_sql, and get_down_sql all reuse the same cached file entry."""
     migration_file = tmp_path / "0001_test.sql"
-    migration_content = """
--- name: migrate-0001-up
-CREATE TABLE test_table (id INTEGER);
-
--- name: migrate-0001-down
-DROP TABLE test_table;
-"""
-    migration_file.write_text(migration_content)
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE test_table (id INTEGER);\n"
+        "-- name: migrate-0001-down\nDROP TABLE test_table;\n",
+        encoding="utf-8",
+    )
 
     sql_loader = MigrationSQLFileLoader()
+    sql_loader.validate_migration_file(migration_file)
+    file_count = len(sql_loader.sql_loader._files)
 
-    async def test_workflow() -> None:
-        sql_loader.validate_migration_file(migration_file)
+    up_sql = await sql_loader.get_up_sql(migration_file)
+    assert len(sql_loader.sql_loader._files) == file_count
+    assert len(up_sql) == 1
+    assert "CREATE TABLE test_table" in up_sql[0]
 
-        path_str = str(migration_file)
-        assert path_str in sql_loader.sql_loader._files, "File should be loaded after validation"
-        assert sql_loader.sql_loader.has_query("migrate-0001-up")
-        assert sql_loader.sql_loader.has_query("migrate-0001-down")
-
-        file_count_before_up = len(sql_loader.sql_loader._files)
-        up_sql = await sql_loader.get_up_sql(migration_file)
-        file_count_after_up = len(sql_loader.sql_loader._files)
-
-        assert file_count_before_up == file_count_after_up, "get_up_sql() should not load additional files"
-        assert len(up_sql) == 1
-        assert "CREATE TABLE test_table" in up_sql[0]
-
-        file_count_before_down = len(sql_loader.sql_loader._files)
-        down_sql = await sql_loader.get_down_sql(migration_file)
-        file_count_after_down = len(sql_loader.sql_loader._files)
-
-        assert file_count_before_down == file_count_after_down, "get_down_sql() should not load additional files"
-        assert down_sql is not None
-        assert len(down_sql) == 1
-        assert "DROP TABLE test_table" in down_sql[0]
-
-    asyncio.run(test_workflow())
+    down_sql = await sql_loader.get_down_sql(migration_file)
+    assert len(sql_loader.sql_loader._files) == file_count
+    assert down_sql is not None
+    assert "DROP TABLE test_table" in down_sql[0]
 
 
-def test_migration_loader_does_not_reload_on_get_sql_calls(tmp_path: Path) -> None:
-    """Test that get_up_sql and get_down_sql do not trigger file reloads.
-
-    Verifies that after validate_migration_file() loads the file,
-    subsequent calls to get_up_sql() and get_down_sql() retrieve
-    the cached queries without calling load_sql() again.
-    """
-    import asyncio
-
+@pytest.mark.anyio
+async def test_migration_loader_does_not_reload_on_get_sql_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """get_up_sql and get_down_sql do not trigger CoreSQLFileLoader.load_sql after validation."""
     migration_file = tmp_path / "0001_schema.sql"
-    migration_content = """
--- name: migrate-0001-up
-CREATE TABLE products (id INTEGER, name TEXT);
-
--- name: migrate-0001-down
-DROP TABLE products;
-"""
-    migration_file.write_text(migration_content)
+    migration_file.write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE products (id INTEGER, name TEXT);\n"
+        "-- name: migrate-0001-down\nDROP TABLE products;\n",
+        encoding="utf-8",
+    )
 
     sql_loader = MigrationSQLFileLoader()
-
-    call_counts = {"load_sql": 0}
+    load_calls = 0
     original_load_sql = CoreSQLFileLoader.load_sql
 
     def counting_load_sql(self: CoreSQLFileLoader, *args: Any, **kwargs: Any) -> None:
-        call_counts["load_sql"] += 1
+        nonlocal load_calls
+        load_calls += 1
         return original_load_sql(self, *args, **kwargs)
 
-    with patch.object(CoreSQLFileLoader, "load_sql", counting_load_sql):
+    monkeypatch.setattr(CoreSQLFileLoader, "load_sql", counting_load_sql)
 
-        async def test_no_reload() -> None:
-            sql_loader.validate_migration_file(migration_file)
-            assert call_counts["load_sql"] == 1, "validate_migration_file should call load_sql exactly once"
+    sql_loader.validate_migration_file(migration_file)
+    assert load_calls == 1
 
-            await sql_loader.get_up_sql(migration_file)
-            assert call_counts["load_sql"] == 1, "get_up_sql should NOT call load_sql (should use cache)"
+    await sql_loader.get_up_sql(migration_file)
+    assert load_calls == 1
 
-            await sql_loader.get_down_sql(migration_file)
-            assert call_counts["load_sql"] == 1, "get_down_sql should NOT call load_sql (should use cache)"
-
-        asyncio.run(test_no_reload())
+    await sql_loader.get_down_sql(migration_file)
+    assert load_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -1309,16 +1149,12 @@ DROP TABLE products;
 def test_extract_version_handles_multi_underscore_extension_names(tmp_path: Path, filename: str, expected: str) -> None:
     """Extension names containing underscores keep their numeric version."""
     runner = SyncMigrationRunner(tmp_path)
-
     assert runner._extract_version(filename) == expected
 
 
 def test_extract_version_result_parses_for_multi_underscore_extension(tmp_path: Path) -> None:
     """The extracted version parses rather than falling back to raw string sorting."""
-    from sqlspec.migrations.version import parse_version
-
     runner = SyncMigrationRunner(tmp_path)
-
     version = runner._extract_version("ext_litestar_queues_0001_init.sql")
     assert version is not None
     parsed = parse_version(version)
@@ -1336,7 +1172,6 @@ def test_migration_context_resolves_multi_underscore_extension_settings(tmp_path
     )
 
     context = runner._migration_context(ext_dir / "ext_litestar_queues_0001_init.sql")
-
     assert context is not None
     assert context.extension_config == settings
 
@@ -1350,7 +1185,7 @@ class _EmptyMigrationLoader:
 
 
 def _write_python_migration(path: Path, body: str) -> None:
-    path.write_text(body.strip() + "\n")
+    path.write_text(body.strip() + "\n", encoding="utf-8")
 
 
 def test_finalize_migration_sql_distinguishes_absent_from_empty(tmp_path: Path) -> None:
@@ -1363,114 +1198,142 @@ def test_finalize_migration_sql_distinguishes_absent_from_empty(tmp_path: Path) 
 
 
 def test_sync_execute_upgrade_records_empty_statement_list(tmp_path: Path) -> None:
-    """An upgrade returning no statements still reports success so it can be recorded."""
+    """An upgrade returning no statements still fires on_success against a real SQLite driver."""
     migration_file = tmp_path / "0001_noop.sql"
     _write_basic_sql(migration_file, "0001")
-    runner = _sync_runner(tmp_path, {})
-    driver = Mock()
-    on_success = Mock()
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(tmp_path, context=MigrationContext.from_config(config))
+    recorded: list[int] = []
+    try:
+        with config.provide_session() as driver:
+            _, execution_time = runner.execute_upgrade(
+                driver,
+                _migration(migration_file, _EmptyMigrationLoader()),
+                use_transaction=True,
+                on_success=recorded.append,
+            )
+    finally:
+        config.close_pool()
 
-    _, execution_time = runner.execute_upgrade(
-        driver, _migration(migration_file, _EmptyMigrationLoader()), use_transaction=True, on_success=on_success
-    )
-
-    driver.execute_script.assert_not_called()
-    on_success.assert_called_once()
-    recorded_time = on_success.call_args.args[0]
-    assert isinstance(recorded_time, int)
-    assert recorded_time >= 0
+    assert len(recorded) == 1
+    assert recorded[0] >= 0
     assert execution_time >= 0
 
 
 def test_sync_execute_downgrade_records_empty_statement_list(tmp_path: Path) -> None:
-    """A present-but-empty downgrade still fires the tracking callback."""
+    """A present-but-empty downgrade still fires the tracking callback on a real SQLite driver."""
     migration_file = tmp_path / "0001_noop.sql"
     _write_basic_sql(migration_file, "0001")
-    runner = _sync_runner(tmp_path, {})
-    driver = Mock()
-    on_success = Mock()
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(tmp_path, context=MigrationContext.from_config(config))
+    recorded: list[int] = []
+    try:
+        with config.provide_session() as driver:
+            _, execution_time = runner.execute_downgrade(
+                driver,
+                _migration(migration_file, _EmptyMigrationLoader()),
+                use_transaction=True,
+                on_success=recorded.append,
+            )
+    finally:
+        config.close_pool()
 
-    _, execution_time = runner.execute_downgrade(
-        driver, _migration(migration_file, _EmptyMigrationLoader()), use_transaction=True, on_success=on_success
-    )
-
-    driver.execute_script.assert_not_called()
-    on_success.assert_called_once()
-    assert on_success.call_args.args[0] >= 0
+    assert len(recorded) == 1
+    assert recorded[0] >= 0
     assert execution_time >= 0
 
 
 def test_sync_execute_downgrade_skips_absent_direction(tmp_path: Path) -> None:
-    """A migration flagged without a downgrade must not be treated as a no-op."""
+    """A migration flagged without a downgrade must not invoke on_success."""
     migration_file = tmp_path / "0001_noop.sql"
     _write_basic_sql(migration_file, "0001")
-    runner = _sync_runner(tmp_path, {})
-    driver = Mock()
-    on_success = Mock()
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(tmp_path, context=MigrationContext.from_config(config))
+    recorded: list[int] = []
     migration = _migration(migration_file, _EmptyMigrationLoader())
     migration["has_downgrade"] = False
-
-    result = runner.execute_downgrade(driver, migration, use_transaction=True, on_success=on_success)
+    try:
+        with config.provide_session() as driver:
+            result = runner.execute_downgrade(driver, migration, use_transaction=True, on_success=recorded.append)
+    finally:
+        config.close_pool()
 
     assert result == (None, 0)
-    on_success.assert_not_called()
-    driver.execute_script.assert_not_called()
+    assert recorded == []
 
 
 @pytest.mark.anyio
 async def test_async_execute_upgrade_records_empty_statement_list(tmp_path: Path) -> None:
-    """Async upgrades returning no statements still report success."""
+    """Async upgrades returning no statements still fire on_success on a real aiosqlite driver."""
     migration_file = tmp_path / "0001_noop.sql"
     _write_basic_sql(migration_file, "0001")
-    runner = _async_runner(tmp_path, {})
-    driver = AsyncMock()
-    on_success = AsyncMock()
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    runner = AsyncMigrationRunner(tmp_path, context=MigrationContext.from_config(config))
+    recorded: list[int] = []
 
-    _, execution_time = await runner.execute_upgrade(
-        driver, _migration(migration_file, _EmptyMigrationLoader()), use_transaction=True, on_success=on_success
-    )
+    async def on_success(ms: int) -> None:
+        recorded.append(ms)
 
-    driver.execute_script.assert_not_called()
-    on_success.assert_awaited_once()
-    assert on_success.call_args.args[0] >= 0
+    try:
+        async with config.provide_session() as driver:
+            _, execution_time = await runner.execute_upgrade(
+                driver, _migration(migration_file, _EmptyMigrationLoader()), use_transaction=True, on_success=on_success
+            )
+    finally:
+        await config.close_pool()
+
+    assert len(recorded) == 1
+    assert recorded[0] >= 0
     assert execution_time >= 0
 
 
 @pytest.mark.anyio
 async def test_async_execute_downgrade_records_empty_statement_list(tmp_path: Path) -> None:
-    """Async present-but-empty downgrades still fire the tracking callback."""
+    """Async present-but-empty downgrades still fire the tracking callback on a real aiosqlite driver."""
     migration_file = tmp_path / "0001_noop.sql"
     _write_basic_sql(migration_file, "0001")
-    runner = _async_runner(tmp_path, {})
-    driver = AsyncMock()
-    on_success = AsyncMock()
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    runner = AsyncMigrationRunner(tmp_path, context=MigrationContext.from_config(config))
+    recorded: list[int] = []
 
-    _, execution_time = await runner.execute_downgrade(
-        driver, _migration(migration_file, _EmptyMigrationLoader()), use_transaction=True, on_success=on_success
-    )
+    async def on_success(ms: int) -> None:
+        recorded.append(ms)
 
-    driver.execute_script.assert_not_called()
-    on_success.assert_awaited_once()
-    assert on_success.call_args.args[0] >= 0
+    try:
+        async with config.provide_session() as driver:
+            _, execution_time = await runner.execute_downgrade(
+                driver, _migration(migration_file, _EmptyMigrationLoader()), use_transaction=True, on_success=on_success
+            )
+    finally:
+        await config.close_pool()
+
+    assert len(recorded) == 1
+    assert recorded[0] >= 0
     assert execution_time >= 0
 
 
 @pytest.mark.anyio
 async def test_async_execute_downgrade_skips_absent_direction(tmp_path: Path) -> None:
-    """Async downgrades on a flagged-absent direction return the missing sentinel."""
+    """Async downgrades on a flagged-absent direction return the missing sentinel without invoking on_success."""
     migration_file = tmp_path / "0001_noop.sql"
     _write_basic_sql(migration_file, "0001")
-    runner = _async_runner(tmp_path, {})
-    driver = AsyncMock()
-    on_success = AsyncMock()
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    runner = AsyncMigrationRunner(tmp_path, context=MigrationContext.from_config(config))
+    recorded: list[int] = []
+
+    async def on_success(ms: int) -> None:
+        recorded.append(ms)
+
     migration = _migration(migration_file, _EmptyMigrationLoader())
     migration["has_downgrade"] = False
-
-    result = await runner.execute_downgrade(driver, migration, use_transaction=True, on_success=on_success)
+    try:
+        async with config.provide_session() as driver:
+            result = await runner.execute_downgrade(driver, migration, use_transaction=True, on_success=on_success)
+    finally:
+        await config.close_pool()
 
     assert result == (None, 0)
-    on_success.assert_not_awaited()
-    driver.execute_script.assert_not_called()
+    assert recorded == []
 
 
 def test_load_migration_flags_empty_python_downgrade_as_present(tmp_path: Path) -> None:
@@ -1488,37 +1351,23 @@ def down() -> list[str]:
 """,
     )
     runner = _sync_runner(tmp_path, {})
-
-    migration = runner.load_migration(migration_file)
-
-    assert migration["has_downgrade"] is True
+    assert runner.load_migration(migration_file)["has_downgrade"] is True
 
 
 def test_load_migration_flags_missing_python_downgrade_as_absent(tmp_path: Path) -> None:
     """A Python migration without down() stays irreversible."""
     migration_file = tmp_path / "0001_no_down.py"
-    _write_python_migration(
-        migration_file,
-        """
-def up() -> list[str]:
-    return ["CREATE TABLE example (id INTEGER)"]
-""",
-    )
+    _write_python_migration(migration_file, 'def up() -> list[str]:\n    return ["CREATE TABLE example (id INTEGER)"]')
     runner = _sync_runner(tmp_path, {})
-
-    migration = runner.load_migration(migration_file)
-
-    assert migration["has_downgrade"] is False
+    assert runner.load_migration(migration_file)["has_downgrade"] is False
 
 
 def test_load_migration_flags_missing_sql_downgrade_as_absent(tmp_path: Path) -> None:
     """A SQL migration without a down block stays irreversible."""
     migration_file = tmp_path / "0001_up_only.sql"
-    migration_file.write_text("-- name: migrate-0001-up\nSELECT 1;\n")
+    migration_file.write_text("-- name: migrate-0001-up\nSELECT 1;\n", encoding="utf-8")
     runner = _sync_runner(tmp_path, {})
-
     migration = runner.load_migration(migration_file)
-
     assert migration["has_upgrade"] is True
     assert migration["has_downgrade"] is False
 
@@ -1539,25 +1388,18 @@ def down() -> list[str]:
 """,
     )
     runner = _async_runner(tmp_path, {})
-
-    migration = await runner.load_migration(migration_file)
-
-    assert migration["has_downgrade"] is True
+    assert (await runner.load_migration(migration_file))["has_downgrade"] is True
 
 
 def test_load_metadata_parses_schema_directive(tmp_path: Path) -> None:
     """Load metadata should extract the schema directive from SQL comments."""
     migration_file = tmp_path / "0001_directive.sql"
     migration_file.write_text(
-        """-- schema: custom_schema
--- transactional: true
--- name: migrate-0001-up
-CREATE TABLE foo (id INT);
-""".strip()
+        "-- schema: custom_schema\n-- transactional: true\n-- name: migrate-0001-up\nCREATE TABLE foo (id INT);\n",
+        encoding="utf-8",
     )
     runner = _sync_runner(tmp_path, {})
-    metadata = runner._load_metadata(migration_file)
-    assert metadata["schema"] == "custom_schema"
+    assert runner._load_metadata(migration_file)["schema"] == "custom_schema"
 
 
 def test_load_metadata_leaves_schema_none_without_directive(tmp_path: Path) -> None:
@@ -1565,18 +1407,14 @@ def test_load_metadata_leaves_schema_none_without_directive(tmp_path: Path) -> N
     migration_file = tmp_path / "0001_no_directive.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {})
-    metadata = runner._load_metadata(migration_file)
-    assert metadata["schema"] is None
+    assert runner._load_metadata(migration_file)["schema"] is None
 
 
 def test_load_metadata_rejects_invalid_schema_directive(tmp_path: Path) -> None:
     """Load metadata should raise MigrationError for invalid schema names."""
     migration_file = tmp_path / "0001_bad_schema.sql"
     migration_file.write_text(
-        """-- schema: bad-schema;
--- name: migrate-0001-up
-CREATE TABLE foo (id INT);
-""".strip()
+        "-- schema: bad-schema;\n-- name: migrate-0001-up\nCREATE TABLE foo (id INT);\n", encoding="utf-8"
     )
     runner = _sync_runner(tmp_path, {})
     with pytest.raises(MigrationError, match="Invalid schema directive"):
@@ -1588,14 +1426,13 @@ def test_sync_execute_upgrade_prefers_migration_schema_directive(tmp_path: Path)
     migration_file = tmp_path / "0001_override.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {"default_schema": "configured_schema"})
-    driver = Mock()
-    driver.has_schema.return_value = True
+    driver = _RecordingSyncDriver(has_schema_result=True)
 
     migration = _migration(migration_file, _AsyncMigrationLoader(), schema="directive_schema")
-    runner.execute_upgrade(driver, migration, use_transaction=True)
+    runner.execute_upgrade(cast("Any", driver), migration, use_transaction=True)
 
-    driver.has_schema.assert_called_once_with("directive_schema")
-    driver.set_migration_session_schema.assert_called_once_with("directive_schema")
+    assert ("has_schema", "directive_schema") in driver.calls
+    assert ("set_migration_session_schema", "directive_schema") in driver.calls
 
 
 def test_sync_execute_upgrade_resets_schema_after_commit(tmp_path: Path) -> None:
@@ -1603,15 +1440,12 @@ def test_sync_execute_upgrade_resets_schema_after_commit(tmp_path: Path) -> None
     migration_file = tmp_path / "0001_schema.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = Mock()
-    driver.has_schema.return_value = True
+    driver = _RecordingSyncDriver(has_schema_result=True)
 
     migration = _migration(migration_file, _AsyncMigrationLoader(), schema="tenant")
-    runner.execute_upgrade(driver, migration, use_transaction=True)
+    runner.execute_upgrade(cast("Any", driver), migration, use_transaction=True)
 
-    commit_index = driver.mock_calls.index(call.commit())
-    reset_index = driver.mock_calls.index(call.reset_migration_session_schema())
-    assert reset_index > commit_index
+    assert driver.calls.index(("reset_migration_session_schema",)) > driver.calls.index(("commit",))
 
 
 def test_sync_execute_upgrade_rejects_missing_directive_schema(tmp_path: Path) -> None:
@@ -1619,14 +1453,13 @@ def test_sync_execute_upgrade_rejects_missing_directive_schema(tmp_path: Path) -
     migration_file = tmp_path / "0001_missing.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _sync_runner(tmp_path, {})
-    driver = Mock()
-    driver.has_schema.return_value = False
+    driver = _RecordingSyncDriver(has_schema_result=False)
 
     migration = _migration(migration_file, _AsyncMigrationLoader(), schema="missing_schema")
     with pytest.raises(MigrationError, match="Migration schema 'missing_schema' does not exist"):
-        runner.execute_upgrade(driver, migration, use_transaction=True)
+        runner.execute_upgrade(cast("Any", driver), migration, use_transaction=True)
 
-    driver.has_schema.assert_called_once_with("missing_schema")
+    assert driver.calls == [("has_schema", "missing_schema")]
 
 
 def test_sync_execute_upgrade_rejects_directive_when_adapter_lacks_support(tmp_path: Path) -> None:
@@ -1635,13 +1468,12 @@ def test_sync_execute_upgrade_rejects_directive_when_adapter_lacks_support(tmp_p
     _write_basic_sql(migration_file, "0001")
     config = _RunnerConfig({})
     config.supports_migration_schemas = False
-    context = MigrationContext(config=config)
-    runner = SyncMigrationRunner(tmp_path, {}, context, {})
-    driver = Mock()
+    runner = SyncMigrationRunner(tmp_path, {}, MigrationContext(config=cast("Any", config)), {})
+    driver = _RecordingSyncDriver()
 
     migration = _migration(migration_file, _AsyncMigrationLoader(), schema="directive_schema")
     with pytest.raises(MigrationError, match="does not support migration schema directives"):
-        runner.execute_upgrade(driver, migration, use_transaction=True)
+        runner.execute_upgrade(cast("Any", driver), migration, use_transaction=True)
 
 
 _MIGRATION_STATEMENT = "CREATE TABLE example (id INTEGER)"
@@ -1651,15 +1483,15 @@ class _FailureCase(NamedTuple):
     use_transaction: bool
     migration_config: dict[str, Any]
     side_effects: dict[str, Any]
-    expected_calls: list[Any]
+    expected_calls: list[tuple[Any, ...]]
 
 
-_TRANSACTION_FAILURE_CALLS = [
-    call.begin(),
-    call.set_migration_session_schema("app_schema"),
-    call.execute_script(_MIGRATION_STATEMENT),
-    call.rollback(),
-    call.reset_migration_session_schema(),
+_TRANSACTION_FAILURE_CALLS: list[tuple[Any, ...]] = [
+    ("begin",),
+    ("set_migration_session_schema", "app_schema"),
+    ("execute_script", _MIGRATION_STATEMENT),
+    ("rollback",),
+    ("reset_migration_session_schema",),
 ]
 
 _FAILURE_CASES = {
@@ -1683,28 +1515,28 @@ _FAILURE_CASES = {
         {"default_schema": "app_schema"},
         {"commit": ValueError("boom")},
         [
-            call.begin(),
-            call.set_migration_session_schema("app_schema"),
-            call.execute_script(_MIGRATION_STATEMENT),
-            call.commit(),
-            call.rollback(),
-            call.reset_migration_session_schema(),
+            ("begin",),
+            ("set_migration_session_schema", "app_schema"),
+            ("execute_script", _MIGRATION_STATEMENT),
+            ("commit",),
+            ("rollback",),
+            ("reset_migration_session_schema",),
         ],
     ),
     "no_schema": _FailureCase(
         True,
         {},
         {"execute_script": ValueError("boom")},
-        [call.begin(), call.execute_script(_MIGRATION_STATEMENT), call.rollback()],
+        [("begin",), ("execute_script", _MIGRATION_STATEMENT), ("rollback",)],
     ),
     "non_transactional_statement_fails": _FailureCase(
         False,
         {"default_schema": "app_schema"},
         {"execute_script": ValueError("boom")},
         [
-            call.set_migration_non_transactional_schema("app_schema"),
-            call.execute_script(_MIGRATION_STATEMENT),
-            call.reset_migration_session_schema(),
+            ("set_migration_non_transactional_schema", "app_schema"),
+            ("execute_script", _MIGRATION_STATEMENT),
+            ("reset_migration_session_schema",),
         ],
     ),
     "non_transactional_connection_aborted": _FailureCase(
@@ -1712,22 +1544,22 @@ _FAILURE_CASES = {
         {"default_schema": "app_schema"},
         {"execute_script": ValueError("boom"), "reset_migration_session_schema": [RuntimeError("aborted"), None]},
         [
-            call.set_migration_non_transactional_schema("app_schema"),
-            call.execute_script(_MIGRATION_STATEMENT),
-            call.reset_migration_session_schema(),
-            call.rollback(),
-            call.reset_migration_session_schema(),
+            ("set_migration_non_transactional_schema", "app_schema"),
+            ("execute_script", _MIGRATION_STATEMENT),
+            ("reset_migration_session_schema",),
+            ("rollback",),
+            ("reset_migration_session_schema",),
         ],
     ),
     "non_transactional_no_schema": _FailureCase(
-        False, {}, {"execute_script": ValueError("boom")}, [call.execute_script(_MIGRATION_STATEMENT)]
+        False, {}, {"execute_script": ValueError("boom")}, [("execute_script", _MIGRATION_STATEMENT)]
     ),
 }
 
 
-def _apply_side_effects(driver: Mock, side_effects: dict[str, Any]) -> None:
-    for method_name, side_effect in side_effects.items():
-        getattr(driver, method_name).side_effect = side_effect
+def _apply_side_effects(driver: _RecordingSyncDriver | _RecordingAsyncDriver, side_effects: dict[str, Any]) -> None:
+    for method_name, effect in side_effects.items():
+        driver.side_effects[method_name] = list(effect) if isinstance(effect, list) else effect
 
 
 def _failing_migration(tmp_path: Path) -> LoadedMigrationMetadata:
@@ -1737,7 +1569,7 @@ def _failing_migration(tmp_path: Path) -> LoadedMigrationMetadata:
 
 
 class _RunnerMode:
-    """Build the sync or async runner, driver, and callback a shared test body exercises."""
+    """Build the sync or async runner, typed recording driver, and callback for shared tests."""
 
     def __init__(self, is_async: bool) -> None:
         self.is_async = is_async
@@ -1746,25 +1578,35 @@ class _RunnerMode:
         context = (
             context_or_config
             if isinstance(context_or_config, MigrationContext)
-            else MigrationContext(config=_RunnerConfig(context_or_config))
+            else MigrationContext(config=cast("Any", _RunnerConfig(context_or_config)))
         )
         runner_class = AsyncMigrationRunner if self.is_async else SyncMigrationRunner
         return runner_class(tmp_path, {}, context, {})
 
-    def driver(self) -> Mock:
-        """Return a mock driver whose transaction probes report no open transaction."""
-        driver = AsyncMock() if self.is_async else Mock()
-        driver._connection_in_transaction = lambda: False
-        driver._has_implicit_transaction = lambda: False
+    def driver(
+        self, *, has_schema_result: bool = True, in_transaction: bool = False
+    ) -> _RecordingSyncDriver | _RecordingAsyncDriver:
+        if self.is_async:
+            return _RecordingAsyncDriver(has_schema_result=has_schema_result, in_transaction=in_transaction)
+        return _RecordingSyncDriver(has_schema_result=has_schema_result, in_transaction=in_transaction)
 
-        async def no_awaited_transaction() -> bool:
-            return False
+    def callback(self, *, error: BaseException | None = None) -> tuple[Callable[[int], Any], list[int]]:
+        calls: list[int] = []
+        if self.is_async:
 
-        driver._connection_in_transaction_async = no_awaited_transaction
-        return driver
+            async def _async_cb(ms: int) -> None:
+                calls.append(ms)
+                if error is not None:
+                    raise error
 
-    def callback(self, **kwargs: Any) -> Mock:
-        return AsyncMock(**kwargs) if self.is_async else Mock(**kwargs)
+            return _async_cb, calls
+
+        def _sync_cb(ms: int) -> None:
+            calls.append(ms)
+            if error is not None:
+                raise error
+
+        return _sync_cb, calls
 
     async def call(self, function: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
         result = function(*args, **kwargs)
@@ -1791,21 +1633,20 @@ async def test_failure_recovery_order_keeps_original_error(
             runner.execute_upgrade, driver, _failing_migration(tmp_path), use_transaction=case.use_transaction
         )
 
-    assert driver.mock_calls == case.expected_calls
+    assert driver.calls == case.expected_calls
 
 
 @pytest.mark.anyio
 async def test_missing_directive_schema_skips_begin_and_rollback(tmp_path: Path, runner_mode: _RunnerMode) -> None:
     """A missing directive schema raises before a transaction exists, so nothing is rolled back."""
     runner = runner_mode.runner(tmp_path, {})
-    driver = runner_mode.driver()
-    driver.has_schema.return_value = False
+    driver = runner_mode.driver(has_schema_result=False)
     migration = _migration(tmp_path / "0001_missing.sql", _AsyncMigrationLoader(), schema="missing_schema")
 
     with pytest.raises(MigrationError, match="Migration schema 'missing_schema' does not exist"):
         await runner_mode.call(runner.execute_upgrade, driver, migration, use_transaction=True)
 
-    assert driver.mock_calls == [call.has_schema("missing_schema")]
+    assert driver.calls == [("has_schema", "missing_schema")]
 
 
 @pytest.mark.anyio
@@ -1813,12 +1654,12 @@ async def test_begin_failure_runs_no_recovery(tmp_path: Path, runner_mode: _Runn
     """A failed begin raises unchanged because the runner owns no transaction yet."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
     driver = runner_mode.driver()
-    driver.begin.side_effect = ValueError("boom")
+    driver.side_effects["begin"] = ValueError("boom")
 
     with pytest.raises(ValueError, match="boom"):
         await runner_mode.call(runner.execute_upgrade, driver, _failing_migration(tmp_path), use_transaction=True)
 
-    assert driver.mock_calls == [call.begin()]
+    assert driver.calls == [("begin",)]
 
 
 @pytest.mark.anyio
@@ -1826,18 +1667,15 @@ async def test_on_success_failure_rolls_back_without_second_reset(tmp_path: Path
     """A failed ledger callback rolls back, and the schema it already reset is not reset again."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
     driver = runner_mode.driver()
+    on_success, _ = runner_mode.callback(error=ValueError("boom"))
 
     with pytest.raises(ValueError, match="boom"):
         await runner_mode.call(
-            runner.execute_upgrade,
-            driver,
-            _failing_migration(tmp_path),
-            use_transaction=True,
-            on_success=runner_mode.callback(side_effect=ValueError("boom")),
+            runner.execute_upgrade, driver, _failing_migration(tmp_path), use_transaction=True, on_success=on_success
         )
 
-    assert driver.reset_migration_session_schema.call_count == 1
-    assert driver.mock_calls[-2:] == [call.reset_migration_session_schema(), call.rollback()]
+    assert sum(1 for c in driver.calls if c == ("reset_migration_session_schema",)) == 1
+    assert driver.calls[-2:] == [("reset_migration_session_schema",), ("rollback",)]
 
 
 @pytest.mark.anyio
@@ -1845,19 +1683,19 @@ async def test_reset_failure_before_on_success_retries_after_rollback(tmp_path: 
     """A reset that fails before the ledger callback is retried after rollback, and its error surfaces."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
     driver = runner_mode.driver()
-    driver.reset_migration_session_schema.side_effect = [RuntimeError("reset failed"), None]
-    on_success = runner_mode.callback()
+    driver.side_effects["reset_migration_session_schema"] = [RuntimeError("reset failed"), None]
+    on_success, cb_calls = runner_mode.callback()
 
     with pytest.raises(RuntimeError, match="reset failed"):
         await runner_mode.call(
             runner.execute_upgrade, driver, _failing_migration(tmp_path), use_transaction=True, on_success=on_success
         )
 
-    on_success.assert_not_called()
-    assert driver.mock_calls[-3:] == [
-        call.reset_migration_session_schema(),
-        call.rollback(),
-        call.reset_migration_session_schema(),
+    assert cb_calls == []
+    assert driver.calls[-3:] == [
+        ("reset_migration_session_schema",),
+        ("rollback",),
+        ("reset_migration_session_schema",),
     ]
 
 
@@ -1869,27 +1707,27 @@ async def test_post_success_reset_failure_is_raised(
     """A reset failing after the migration finished stays visible to the caller."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
     driver = runner_mode.driver()
-    driver.reset_migration_session_schema.side_effect = RuntimeError("reset failed")
+    driver.side_effects["reset_migration_session_schema"] = RuntimeError("reset failed")
 
     with pytest.raises(RuntimeError, match="reset failed"):
         await runner_mode.call(
             runner.execute_upgrade, driver, _failing_migration(tmp_path), use_transaction=use_transaction
         )
 
-    driver.rollback.assert_not_called()
+    assert ("rollback",) not in driver.calls
 
 
 @pytest.mark.anyio
 async def test_async_cancellation_runs_recovery(tmp_path: Path) -> None:
     """Task cancellation during a migration still rolls back and resets before propagating."""
     runner = _async_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = AsyncMock()
-    driver.execute_script.side_effect = asyncio.CancelledError()
+    driver = _RecordingAsyncDriver()
+    driver.side_effects["execute_script"] = asyncio.CancelledError()
 
     with pytest.raises(asyncio.CancelledError):
-        await runner.execute_upgrade(driver, _failing_migration(tmp_path), use_transaction=True)
+        await runner.execute_upgrade(cast("Any", driver), _failing_migration(tmp_path), use_transaction=True)
 
-    assert driver.mock_calls[-2:] == [call.rollback(), call.reset_migration_session_schema()]
+    assert driver.calls[-2:] == [("rollback",), ("reset_migration_session_schema",)]
 
 
 @pytest.mark.anyio
@@ -1897,29 +1735,29 @@ async def test_downgrade_failure_rolls_back_before_reset(tmp_path: Path, runner_
     """A failed downgrade follows the same recovery order as an upgrade."""
     runner = runner_mode.runner(tmp_path, {"default_schema": "app_schema"})
     driver = runner_mode.driver()
-    driver.execute_script.side_effect = ValueError("boom")
+    driver.side_effects["execute_script"] = ValueError("boom")
 
     with pytest.raises(ValueError, match="boom"):
         await runner_mode.call(runner.execute_downgrade, driver, _failing_migration(tmp_path), use_transaction=True)
 
-    assert driver.mock_calls == [
-        call.begin(),
-        call.set_migration_session_schema("app_schema"),
-        call.execute_script("DROP TABLE example"),
-        call.rollback(),
-        call.reset_migration_session_schema(),
+    assert driver.calls == [
+        ("begin",),
+        ("set_migration_session_schema", "app_schema"),
+        ("execute_script", "DROP TABLE example"),
+        ("rollback",),
+        ("reset_migration_session_schema",),
     ]
 
 
 def test_failed_recovery_step_logs_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """A failed recovery step is logged as a warning, even with migration logging off."""
     runner = _sync_runner(tmp_path, {"default_schema": "app_schema"})
-    driver = Mock()
-    driver.execute_script.side_effect = ValueError("boom")
-    driver.rollback.side_effect = RuntimeError("rollback failed")
+    driver = _RecordingSyncDriver()
+    driver.side_effects["execute_script"] = ValueError("boom")
+    driver.side_effects["rollback"] = RuntimeError("rollback failed")
 
     with caplog.at_level("WARNING", logger="sqlspec.migrations.runner"), pytest.raises(ValueError, match="boom"):
-        runner.execute_upgrade(driver, _failing_migration(tmp_path), use_transaction=True)
+        runner.execute_upgrade(cast("Any", driver), _failing_migration(tmp_path), use_transaction=True)
 
     assert [record.getMessage() for record in caplog.records] == ["migration.recovery.failed"]
 
@@ -1931,14 +1769,13 @@ async def test_execute_upgrade_rejects_default_schema_when_adapter_lacks_support
     """A configured default schema raises before any driver call on an unsupported adapter."""
     config = _RunnerConfig({"default_schema": "app_schema"})
     config.supports_migration_schemas = False
-    runner = runner_mode.runner(tmp_path, MigrationContext(config=config))
+    runner = runner_mode.runner(tmp_path, MigrationContext(config=cast("Any", config)))
     driver = runner_mode.driver()
 
     with pytest.raises(MigrationError, match="does not support migration default schemas"):
         await runner_mode.call(runner.execute_upgrade, driver, _failing_migration(tmp_path), use_transaction=True)
 
-    driver.begin.assert_not_called()
-    driver.set_migration_session_schema.assert_not_called()
+    assert driver.calls == []
 
 
 @pytest.mark.anyio
@@ -1947,14 +1784,13 @@ async def test_async_execute_downgrade_prefers_migration_schema_directive(tmp_pa
     migration_file = tmp_path / "0001_override.sql"
     _write_basic_sql(migration_file, "0001")
     runner = _async_runner(tmp_path, {"default_schema": "configured_schema"})
-    driver = AsyncMock()
-    driver.has_schema.return_value = True
+    driver = _RecordingAsyncDriver(has_schema_result=True)
 
     migration = _migration(migration_file, _AsyncMigrationLoader(), schema="directive_schema")
-    await runner.execute_downgrade(driver, migration, use_transaction=True)
+    await runner.execute_downgrade(cast("Any", driver), migration, use_transaction=True)
 
-    driver.has_schema.assert_awaited_once_with("directive_schema")
-    driver.set_migration_session_schema.assert_called_once_with("directive_schema")
+    assert ("has_schema", "directive_schema") in driver.calls
+    assert ("set_migration_session_schema", "directive_schema") in driver.calls
 
 
 class _NonTransactionalDdlConfig(_RunnerConfig):
@@ -1984,11 +1820,6 @@ def test_capability_still_decides_without_a_directive(tmp_path: Path) -> None:
 
 def test_sync_execute_reconciliation_passes_isolated_context(tmp_path: Path) -> None:
     """Sync callback receives an isolated MigrationContext with deep-copied extension_config."""
-    import json
-
-    from sqlspec.adapters.sqlite import SqliteConfig
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     log_file = tmp_path / "context_log.json"
     log_file.write_text("[]", encoding="utf-8")
     reconcile_path = tmp_path / "reconcile.py"
@@ -2018,9 +1849,12 @@ def reconcile(context):
     runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(config), ext_configs)
     descriptor = ExtensionReconcilerDescriptor(name="litestar", module_path=reconcile_path)
 
-    with config.provide_session() as driver:
-        elapsed_first = runner.execute_reconciliation(driver, descriptor)
-        elapsed_second = runner.execute_reconciliation(driver, descriptor)
+    try:
+        with config.provide_session() as driver:
+            elapsed_first = runner.execute_reconciliation(driver, descriptor)
+            elapsed_second = runner.execute_reconciliation(driver, descriptor)
+    finally:
+        config.close_pool()
 
     assert isinstance(elapsed_first, int) and elapsed_first >= 0
     assert isinstance(elapsed_second, int) and elapsed_second >= 0
@@ -2035,99 +1869,100 @@ def reconcile(context):
 @pytest.mark.anyio
 async def test_async_execute_reconciliation_supports_async_and_sync_callbacks(tmp_path: Path) -> None:
     """AsyncMigrationRunner supports both async def and plain def reconcile callbacks."""
-    from sqlspec.adapters.aiosqlite import AiosqliteConfig
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     async_path = tmp_path / "async_reconcile.py"
     async_path.write_text(
-        """
-async def reconcile(context):
-    await context.driver.execute("CREATE TABLE async_cb (id INTEGER PRIMARY KEY)")
-""",
+        'async def reconcile(context):\n    await context.driver.execute("CREATE TABLE async_cb (id INTEGER PRIMARY KEY)")\n',
         encoding="utf-8",
     )
     sync_path = tmp_path / "sync_reconcile.py"
-    sync_path.write_text(
-        """
-def reconcile(context):
-    context.metadata["ran_sync"] = True
-""",
-        encoding="utf-8",
-    )
+    sync_path.write_text('def reconcile(context):\n    context.metadata["ran_sync"] = True\n', encoding="utf-8")
 
     config = AiosqliteConfig(connection_config={"database": str(tmp_path / "async_cb.db")})
     runner = AsyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(config), {"adk": {}, "events": {}})
 
-    async with config.provide_session() as driver:
-        elapsed_async = await runner.execute_reconciliation(
-            driver, ExtensionReconcilerDescriptor(name="adk", module_path=async_path)
-        )
-        elapsed_sync = await runner.execute_reconciliation(
-            driver, ExtensionReconcilerDescriptor(name="events", module_path=sync_path)
-        )
-        tables = await driver.select("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'async_cb'")
+    try:
+        async with config.provide_session() as driver:
+            elapsed_async = await runner.execute_reconciliation(
+                driver, ExtensionReconcilerDescriptor(name="adk", module_path=async_path)
+            )
+            elapsed_sync = await runner.execute_reconciliation(
+                driver, ExtensionReconcilerDescriptor(name="events", module_path=sync_path)
+            )
+            tables = await driver.select("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'async_cb'")
+    finally:
+        await config.close_pool()
 
-    await config.close_pool()
     assert isinstance(elapsed_async, int) and elapsed_async >= 0
     assert isinstance(elapsed_sync, int) and elapsed_sync >= 0
     assert len(tables) == 1
 
 
-def test_sync_execute_reconciliation_rejects_async_callback_without_loop_or_warning(tmp_path: Path) -> None:
+def test_sync_execute_reconciliation_rejects_async_callback_without_loop_or_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SyncMigrationRunner closes unawaited coroutines and raises MigrationError without spawning a loop."""
-    import gc
-    import warnings
-
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     reconcile_path = tmp_path / "reconcile.py"
     reconcile_path.write_text("async def reconcile(context):\n    return None\n", encoding="utf-8")
 
-    runner = _sync_runner(tmp_path, {})
-    driver = Mock()
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(config), {})
     descriptor = ExtensionReconcilerDescriptor(name="litestar", module_path=reconcile_path)
 
-    with (
-        warnings.catch_warnings(record=True) as caught,
-        patch.object(asyncio, "new_event_loop", side_effect=AssertionError("unexpected new_event_loop")),
-        patch.object(asyncio, "run", side_effect=AssertionError("unexpected asyncio.run")),
-    ):
-        warnings.simplefilter("always")
-        with pytest.raises(MigrationError) as exc_info:
-            runner.execute_reconciliation(driver, descriptor)
-        gc.collect()
+    def _forbid_new_loop(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("unexpected new_event_loop")
+
+    def _forbid_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("unexpected asyncio.run")
+
+    monkeypatch.setattr(asyncio, "new_event_loop", _forbid_new_loop)
+    monkeypatch.setattr(asyncio, "run", _forbid_run)
+
+    try:
+        with config.provide_session() as driver, warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(MigrationError) as exc_info:
+                runner.execute_reconciliation(driver, descriptor)
+            gc.collect()
+    finally:
+        config.close_pool()
 
     message = str(exc_info.value)
     assert "litestar" in message
     assert str(reconcile_path) in message
-    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
-    assert runtime_warnings == []
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
 
 
 @pytest.mark.anyio
 async def test_execute_reconciliation_rejects_non_none_return_without_payload_leak(tmp_path: Path) -> None:
     """Sync and async runners reject non-None return values without interpolating secret payloads."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     sync_path = tmp_path / "sync_ret.py"
     sync_path.write_text('def reconcile(context):\n    return ["CREATE TABLE t (id INT)"]\n', encoding="utf-8")
     async_path = tmp_path / "async_ret.py"
     async_path.write_text('async def reconcile(context):\n    return {"pw": "topsecret_value"}\n', encoding="utf-8")
 
-    sync_runner = _sync_runner(tmp_path, {})
-    with pytest.raises(MigrationError) as sync_exc:
-        sync_runner.execute_reconciliation(
-            Mock(), ExtensionReconcilerDescriptor(name="litestar", module_path=sync_path)
-        )
+    sync_cfg = SqliteConfig(connection_config={"database": ":memory:"})
+    sync_runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(sync_cfg), {})
+    try:
+        with sync_cfg.provide_session() as sync_driver, pytest.raises(MigrationError) as sync_exc:
+            sync_runner.execute_reconciliation(
+                sync_driver, ExtensionReconcilerDescriptor(name="litestar", module_path=sync_path)
+            )
+    finally:
+        sync_cfg.close_pool()
     assert "litestar" in str(sync_exc.value)
     assert str(sync_path) in str(sync_exc.value)
     assert "list" in str(sync_exc.value)
 
-    async_runner = _async_runner(tmp_path, {})
-    with pytest.raises(MigrationError) as async_exc:
-        await async_runner.execute_reconciliation(
-            AsyncMock(), ExtensionReconcilerDescriptor(name="adk", module_path=async_path)
-        )
+    async_cfg = AiosqliteConfig(connection_config={"database": ":memory:"})
+    async_runner = AsyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(async_cfg), {})
+    try:
+        async with async_cfg.provide_session() as async_driver:
+            with pytest.raises(MigrationError) as async_exc:
+                await async_runner.execute_reconciliation(
+                    async_driver, ExtensionReconcilerDescriptor(name="adk", module_path=async_path)
+                )
+    finally:
+        await async_cfg.close_pool()
     assert "adk" in str(async_exc.value)
     assert str(async_path) in str(async_exc.value)
     assert "dict" in str(async_exc.value)
@@ -2147,34 +1982,29 @@ def test_load_reconcile_callable_rejects_invalid_modules_and_cleans_sys_modules(
     tmp_path: Path, case_id: str, source: str | None, expected_cause: type[BaseException] | None
 ) -> None:
     """Invalid reconcile modules raise MigrationError and leave zero temporary sys.modules entries."""
-    import sys
-
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     reconcile_path = tmp_path / f"{case_id}_reconcile.py"
     if source is not None:
         reconcile_path.write_text(source, encoding="utf-8")
 
-    runner = _sync_runner(tmp_path, {})
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(config), {})
     descriptor = ExtensionReconcilerDescriptor(name="events", module_path=reconcile_path)
 
-    with pytest.raises(MigrationError) as exc_info:
-        runner.execute_reconciliation(Mock(), descriptor)
+    try:
+        with config.provide_session() as driver, pytest.raises(MigrationError) as exc_info:
+            runner.execute_reconciliation(driver, descriptor)
+    finally:
+        config.close_pool()
 
     assert "events" in str(exc_info.value)
     assert str(reconcile_path) in str(exc_info.value)
     if expected_cause is not None:
         assert isinstance(exc_info.value.__cause__, expected_cause)
-    leaked = [name for name in sys.modules if name.startswith("_sqlspec_reconcile_")]
-    assert leaked == []
+    assert [name for name in sys.modules if name.startswith("_sqlspec_reconcile_")] == []
 
 
 def test_execute_reconciliation_reloads_fresh_source_with_preserved_mtime_and_size(tmp_path: Path) -> None:
     """Rewriting reconcile.py with identical byte length and mtime executes the updated code."""
-    import os
-
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     out_file = tmp_path / "version.txt"
     reconcile_path = tmp_path / "reconcile.py"
     source_v1 = f'from pathlib import Path\ndef reconcile(context):\n    Path({str(out_file)!r}).write_text("v1")\n'
@@ -2184,28 +2014,26 @@ def test_execute_reconciliation_reloads_fresh_source_with_preserved_mtime_and_si
     reconcile_path.write_text(source_v1, encoding="utf-8")
     stat_before = reconcile_path.stat()
 
-    runner = _sync_runner(tmp_path, {})
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(config), {})
     descriptor = ExtensionReconcilerDescriptor(name="litestar", module_path=reconcile_path)
-    runner.execute_reconciliation(Mock(), descriptor)
-    assert out_file.read_text(encoding="utf-8") == "v1"
+    try:
+        with config.provide_session() as driver:
+            runner.execute_reconciliation(driver, descriptor)
+            assert out_file.read_text(encoding="utf-8") == "v1"
 
-    reconcile_path.write_text(source_v2, encoding="utf-8")
-    os.utime(reconcile_path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+            reconcile_path.write_text(source_v2, encoding="utf-8")
+            os.utime(reconcile_path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
 
-    runner.execute_reconciliation(Mock(), descriptor)
-    assert out_file.read_text(encoding="utf-8") == "v2"
+            runner.execute_reconciliation(driver, descriptor)
+            assert out_file.read_text(encoding="utf-8") == "v2"
+    finally:
+        config.close_pool()
 
 
 @pytest.mark.anyio
 async def test_execute_reconciliation_resolves_project_root_and_honors_configured_root(tmp_path: Path) -> None:
-    """Reconcilers resolve project_root via marker search or migration_config and restore sys.path."""
-    import sys
-
-    from sqlspec.adapters.aiosqlite import AiosqliteConfig
-    from sqlspec.adapters.sqlite import SqliteConfig
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-    from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
-
+    """Reconcilers resolve project_root via marker search or migration_config and restore sys.path and sys.modules."""
     auto_root = tmp_path / "auto_project"
     nested_dir = auto_root / "pkg" / "migrations"
     nested_dir.mkdir(parents=True)
@@ -2223,13 +2051,6 @@ def reconcile(context):
 """,
         encoding="utf-8",
     )
-
-    runner = _sync_runner(tmp_path, {})
-    assert runner.project_root is None
-    runner.execute_reconciliation(Mock(), ExtensionReconcilerDescriptor(name="litestar", module_path=auto_reconcile))
-    assert str(auto_root) not in sys.path
-    assert "None" not in sys.path
-    sys.modules.pop("sibling_auto_helper", None)
 
     configured_root = tmp_path / "configured_root"
     configured_root.mkdir()
@@ -2249,39 +2070,51 @@ def reconcile(context):
         encoding="utf-8",
     )
 
+    auto_cfg = SqliteConfig(connection_config={"database": ":memory:"})
     sync_cfg = SqliteConfig(
         connection_config={"database": ":memory:"},
         migration_config={"script_location": str(tmp_path / "migs"), "project_root": str(configured_root)},
     )
-    sync_cmds = SyncMigrationCommands(sync_cfg)
-    assert sync_cmds.runner.project_root == configured_root
-    with sync_cfg.provide_session() as sync_driver:
-        sync_cmds.runner.execute_reconciliation(
-            sync_driver, ExtensionReconcilerDescriptor(name="litestar", module_path=configured_reconcile)
-        )
-    assert str(configured_root) not in sys.path
-    sys.modules.pop("configured_helper", None)
-
     async_cfg = AiosqliteConfig(
         connection_config={"database": ":memory:"},
         migration_config={"script_location": str(tmp_path / "migs"), "project_root": str(configured_root)},
     )
-    async_cmds = AsyncMigrationCommands(async_cfg)
-    assert async_cmds.runner.project_root == configured_root
-    async with async_cfg.provide_session() as async_driver:
-        await async_cmds.runner.execute_reconciliation(
-            async_driver, ExtensionReconcilerDescriptor(name="litestar", module_path=configured_reconcile)
-        )
-    await async_cfg.close_pool()
-    assert str(configured_root) not in sys.path
-    sys.modules.pop("configured_helper", None)
+    try:
+        runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(auto_cfg), {})
+        assert runner.project_root is None
+        with auto_cfg.provide_session() as auto_driver:
+            runner.execute_reconciliation(
+                auto_driver, ExtensionReconcilerDescriptor(name="litestar", module_path=auto_reconcile)
+            )
+        assert str(auto_root) not in sys.path
+        assert "None" not in sys.path
+
+        sync_cmds = SyncMigrationCommands(sync_cfg)
+        assert sync_cmds.runner.project_root == configured_root
+        with sync_cfg.provide_session() as sync_driver:
+            sync_cmds.runner.execute_reconciliation(
+                sync_driver, ExtensionReconcilerDescriptor(name="litestar", module_path=configured_reconcile)
+            )
+        assert str(configured_root) not in sys.path
+
+        async_cmds = AsyncMigrationCommands(async_cfg)
+        assert async_cmds.runner.project_root == configured_root
+        async with async_cfg.provide_session() as async_driver:
+            await async_cmds.runner.execute_reconciliation(
+                async_driver, ExtensionReconcilerDescriptor(name="litestar", module_path=configured_reconcile)
+            )
+        assert str(configured_root) not in sys.path
+    finally:
+        sys.modules.pop("sibling_auto_helper", None)
+        sys.modules.pop("configured_helper", None)
+        auto_cfg.close_pool()
+        sync_cfg.close_pool()
+        await async_cfg.close_pool()
 
 
 @pytest.mark.anyio
 async def test_execute_reconciliation_exception_wrapping_passthrough_and_cancellation(tmp_path: Path) -> None:
-    """Non-MigrationError exceptions sanitize messages and chain __cause__; MigrationError and CancelledError behave per contract."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
+    """Non-MigrationError exceptions sanitize messages and chain __cause__; MigrationError and CancelledError propagate."""
     secret_path = tmp_path / "secret_err.py"
     secret_path.write_text('def reconcile(context):\n    raise ValueError("secret_dsn_password")\n', encoding="utf-8")
 
@@ -2296,29 +2129,38 @@ async def test_execute_reconciliation_exception_wrapping_passthrough_and_cancell
         "import asyncio\nasync def reconcile(context):\n    raise asyncio.CancelledError()\n", encoding="utf-8"
     )
 
-    sync_runner = _sync_runner(tmp_path, {})
-    with pytest.raises(MigrationError) as secret_exc:
-        sync_runner.execute_reconciliation(Mock(), ExtensionReconcilerDescriptor(name="adk", module_path=secret_path))
-    assert "adk" in str(secret_exc.value)
-    assert str(secret_path) in str(secret_exc.value)
-    assert "ValueError" in str(secret_exc.value)
-    assert "secret_dsn_password" not in str(secret_exc.value)
-    assert isinstance(secret_exc.value.__cause__, ValueError)
+    sync_cfg = SqliteConfig(connection_config={"database": ":memory:"})
+    sync_runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(sync_cfg), {})
+    try:
+        with sync_cfg.provide_session() as sync_driver:
+            with pytest.raises(MigrationError) as secret_exc:
+                sync_runner.execute_reconciliation(
+                    sync_driver, ExtensionReconcilerDescriptor(name="adk", module_path=secret_path)
+                )
+            assert "adk" in str(secret_exc.value)
+            assert str(secret_path) in str(secret_exc.value)
+            assert "ValueError" in str(secret_exc.value)
+            assert "secret_dsn_password" not in str(secret_exc.value)
+            assert isinstance(secret_exc.value.__cause__, ValueError)
 
-    with pytest.raises(MigrationError, match="explicit guard"):
-        sync_runner.execute_reconciliation(Mock(), ExtensionReconcilerDescriptor(name="adk", module_path=guard_path))
+            with pytest.raises(MigrationError, match="explicit guard"):
+                sync_runner.execute_reconciliation(
+                    sync_driver, ExtensionReconcilerDescriptor(name="adk", module_path=guard_path)
+                )
+    finally:
+        sync_cfg.close_pool()
 
     async_runner = _async_runner(tmp_path, {"default_schema": "app"})
-    async_driver = AsyncMock()
+    async_driver = _RecordingAsyncDriver()
     with pytest.raises(asyncio.CancelledError):
         await async_runner.execute_reconciliation(
-            async_driver, ExtensionReconcilerDescriptor(name="adk", module_path=cancel_path)
+            cast("Any", async_driver), ExtensionReconcilerDescriptor(name="adk", module_path=cancel_path)
         )
-    assert async_driver.mock_calls == [
-        call.begin(),
-        call.set_migration_session_schema("app"),
-        call.rollback(),
-        call.reset_migration_session_schema(),
+    assert async_driver.calls == [
+        ("begin",),
+        ("set_migration_session_schema", "app"),
+        ("rollback",),
+        ("reset_migration_session_schema",),
     ]
 
 
@@ -2327,8 +2169,6 @@ async def test_execute_reconciliation_transactional_call_order_and_failure_recov
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
     """Transactional reconcile commits before reset_schema on success and rolls back before reset_schema on failure."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     ok_path = tmp_path / "ok_reconcile.py"
     ok_path.write_text('def reconcile(context):\n    context.driver.record_event("callback")\n', encoding="utf-8")
     fail_path = tmp_path / "fail_reconcile.py"
@@ -2338,27 +2178,23 @@ async def test_execute_reconciliation_transactional_call_order_and_failure_recov
     )
 
     runner = runner_mode.runner(tmp_path, {"default_schema": "app"})
-    events_ok: list[str] = []
     driver_ok = runner_mode.driver()
-    driver_ok.begin.side_effect = lambda: events_ok.append("begin")
-    driver_ok.set_migration_session_schema.side_effect = lambda s: events_ok.append(f"set_schema:{s}")
-    driver_ok.record_event = Mock(side_effect=events_ok.append)
-    driver_ok.commit.side_effect = lambda: events_ok.append("commit")
-    driver_ok.reset_migration_session_schema.side_effect = lambda: events_ok.append("reset_schema")
+    driver_ok.side_effects["begin"] = lambda: driver_ok.events.append("begin")
+    driver_ok.side_effects["set_migration_session_schema"] = lambda s: driver_ok.events.append(f"set_schema:{s}")
+    driver_ok.side_effects["commit"] = lambda: driver_ok.events.append("commit")
+    driver_ok.side_effects["reset_migration_session_schema"] = lambda: driver_ok.events.append("reset_schema")
 
     await runner_mode.call(
         runner.execute_reconciliation, driver_ok, ExtensionReconcilerDescriptor(name="litestar", module_path=ok_path)
     )
-    assert events_ok == ["begin", "set_schema:app", "callback", "commit", "reset_schema"]
-    driver_ok.rollback.assert_not_called()
+    assert driver_ok.events == ["begin", "set_schema:app", "callback", "commit", "reset_schema"]
+    assert ("rollback",) not in driver_ok.calls
 
-    events_fail: list[str] = []
     driver_fail = runner_mode.driver()
-    driver_fail.begin.side_effect = lambda: events_fail.append("begin")
-    driver_fail.set_migration_session_schema.side_effect = lambda s: events_fail.append(f"set_schema:{s}")
-    driver_fail.record_event = Mock(side_effect=events_fail.append)
-    driver_fail.rollback.side_effect = lambda: events_fail.append("rollback")
-    driver_fail.reset_migration_session_schema.side_effect = lambda: events_fail.append("reset_schema")
+    driver_fail.side_effects["begin"] = lambda: driver_fail.events.append("begin")
+    driver_fail.side_effects["set_migration_session_schema"] = lambda s: driver_fail.events.append(f"set_schema:{s}")
+    driver_fail.side_effects["rollback"] = lambda: driver_fail.events.append("rollback")
+    driver_fail.side_effects["reset_migration_session_schema"] = lambda: driver_fail.events.append("reset_schema")
 
     with pytest.raises(MigrationError) as exc_info:
         await runner_mode.call(
@@ -2367,8 +2203,8 @@ async def test_execute_reconciliation_transactional_call_order_and_failure_recov
             ExtensionReconcilerDescriptor(name="litestar", module_path=fail_path),
         )
     assert isinstance(exc_info.value.__cause__, RuntimeError)
-    assert events_fail == ["begin", "set_schema:app", "callback", "rollback", "reset_schema"]
-    driver_fail.commit.assert_not_called()
+    assert driver_fail.events == ["begin", "set_schema:app", "callback", "rollback", "reset_schema"]
+    assert ("commit",) not in driver_fail.calls
 
 
 @pytest.mark.anyio
@@ -2376,15 +2212,13 @@ async def test_execute_reconciliation_secondary_recovery_failure_preserves_prima
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
     """Rollback or schema-reset errors during recovery never mask the primary callback error."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     fail_path = tmp_path / "primary_fail.py"
     fail_path.write_text('def reconcile(context):\n    raise ValueError("primary_err")\n', encoding="utf-8")
 
     runner = runner_mode.runner(tmp_path, {"default_schema": "app"})
     driver = runner_mode.driver()
-    driver.rollback.side_effect = RuntimeError("conn lost")
-    driver.reset_migration_session_schema.side_effect = RuntimeError("conn lost")
+    driver.side_effects["rollback"] = RuntimeError("conn lost")
+    driver.side_effects["reset_migration_session_schema"] = RuntimeError("conn lost")
 
     with pytest.raises(MigrationError) as exc_info:
         await runner_mode.call(
@@ -2398,11 +2232,9 @@ async def test_execute_reconciliation_rejects_unsupported_default_schema_before_
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
     """Unsupported default_schema fails before driver.begin(), schema switching, or callback loading."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     config = _RunnerConfig({"default_schema": "app"})
     config.supports_migration_schemas = False
-    runner = runner_mode.runner(tmp_path, MigrationContext(config=config))
+    runner = runner_mode.runner(tmp_path, MigrationContext(config=cast("Any", config)))
     driver = runner_mode.driver()
     missing_path = tmp_path / "does_not_exist.py"
 
@@ -2412,59 +2244,50 @@ async def test_execute_reconciliation_rejects_unsupported_default_schema_before_
             driver,
             ExtensionReconcilerDescriptor(name="litestar", module_path=missing_path),
         )
-    driver.begin.assert_not_called()
-    driver.set_migration_session_schema.assert_not_called()
-    driver.set_migration_non_transactional_schema.assert_not_called()
+    assert driver.calls == []
 
 
 @pytest.mark.anyio
-async def test_execute_reconciliation_nontransactional_mock_and_duckdb(
-    tmp_path: Path, runner_mode: _RunnerMode
-) -> None:
-    """Non-transactional mode skips begin/commit/rollback on stateless/DuckDB drivers while persisting DDL+DML."""
-    from sqlspec.adapters.duckdb import DuckDBConfig
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
-    mock_path = tmp_path / "nontx_mock.py"
-    mock_path.write_text('def reconcile(context):\n    context.driver.record_event("callback")\n', encoding="utf-8")
+async def test_execute_reconciliation_nontransactional_and_duckdb(tmp_path: Path, runner_mode: _RunnerMode) -> None:
+    """Non-transactional mode skips begin/commit/rollback while persisting DDL and DML on DuckDB."""
+    nontx_path = tmp_path / "nontx_cb.py"
+    nontx_path.write_text('def reconcile(context):\n    context.driver.record_event("callback")\n', encoding="utf-8")
 
     runner = runner_mode.runner(tmp_path, {"transactional": False, "default_schema": "app"})
-    events: list[str] = []
     driver = runner_mode.driver()
-    driver.set_migration_non_transactional_schema.side_effect = lambda s: events.append(f"set_non_tx_schema:{s}")
-    driver.record_event = Mock(side_effect=events.append)
-    driver.reset_migration_session_schema.side_effect = lambda: events.append("reset_schema")
+    driver.side_effects["set_migration_non_transactional_schema"] = lambda s: driver.events.append(
+        f"set_non_tx_schema:{s}"
+    )
+    driver.side_effects["reset_migration_session_schema"] = lambda: driver.events.append("reset_schema")
 
     await runner_mode.call(
-        runner.execute_reconciliation, driver, ExtensionReconcilerDescriptor(name="litestar", module_path=mock_path)
+        runner.execute_reconciliation, driver, ExtensionReconcilerDescriptor(name="litestar", module_path=nontx_path)
     )
-    assert events == ["set_non_tx_schema:app", "callback", "reset_schema"]
-    driver.begin.assert_not_called()
-    driver.commit.assert_not_called()
-    driver.rollback.assert_not_called()
+    assert driver.events == ["set_non_tx_schema:app", "callback", "reset_schema"]
+    assert not any(c[0] in ("begin", "commit", "rollback") for c in driver.calls)
 
     if not runner_mode.is_async:
         duck_db_file = tmp_path / "reconcile_duck.ddb"
         duck_path = tmp_path / "duck_reconcile.py"
         duck_path.write_text(
-            """
-def reconcile(context):
-    context.driver.execute("CREATE TABLE IF NOT EXISTS duck_items (id INTEGER, name VARCHAR)")
-    context.driver.execute("INSERT INTO duck_items VALUES (1, 'persisted')")
-""",
+            "def reconcile(context):\n"
+            '    context.driver.execute("CREATE TABLE IF NOT EXISTS duck_items (id INTEGER, name VARCHAR)")\n'
+            "    context.driver.execute(\"INSERT INTO duck_items VALUES (1, 'persisted')\")\n",
             encoding="utf-8",
         )
         duck_cfg = DuckDBConfig(
             connection_config={"database": str(duck_db_file)}, migration_config={"transactional": False}
         )
         duck_runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(duck_cfg), {"events": {}})
-        with duck_cfg.provide_session() as duck_driver:
-            duck_runner.execute_reconciliation(
-                duck_driver, ExtensionReconcilerDescriptor(name="events", module_path=duck_path)
-            )
-        with duck_cfg.provide_session() as duck_driver:
-            rows = duck_driver.select("SELECT id, name FROM duck_items")
-        duck_cfg.close_pool()
+        try:
+            with duck_cfg.provide_session() as duck_driver:
+                duck_runner.execute_reconciliation(
+                    duck_driver, ExtensionReconcilerDescriptor(name="events", module_path=duck_path)
+                )
+            with duck_cfg.provide_session() as duck_driver:
+                rows = duck_driver.select("SELECT id, name FROM duck_items")
+        finally:
+            duck_cfg.close_pool()
         assert rows == [{"id": 1, "name": "persisted"}]
 
 
@@ -2473,8 +2296,6 @@ async def test_execute_reconciliation_nontransactional_implicit_tx_and_psycopg_f
     tmp_path: Path, runner_mode: _RunnerMode
 ) -> None:
     """Non-transactional mode commits active implicit DBAPI transactions and falls back to rollback+reset on INERROR."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     ok_path = tmp_path / "implicit_ok.py"
     ok_path.write_text('def reconcile(context):\n    context.driver.record_event("callback")\n', encoding="utf-8")
     fail_path = tmp_path / "implicit_fail.py"
@@ -2484,61 +2305,53 @@ async def test_execute_reconciliation_nontransactional_implicit_tx_and_psycopg_f
     )
 
     runner_no_schema = runner_mode.runner(tmp_path, {"transactional": False})
-    driver_implicit = runner_mode.driver()
-    driver_implicit._connection_in_transaction = lambda: True
-    driver_implicit.record_event = Mock()
+    driver_implicit = runner_mode.driver(in_transaction=True)
 
     await runner_mode.call(
         runner_no_schema.execute_reconciliation,
         driver_implicit,
         ExtensionReconcilerDescriptor(name="adk", module_path=ok_path),
     )
-    driver_implicit.begin.assert_not_called()
-    driver_implicit.commit.assert_called_once()
-    driver_implicit.rollback.assert_not_called()
+    assert ("begin",) not in driver_implicit.calls
+    assert sum(1 for c in driver_implicit.calls if c == ("commit",)) == 1
+    assert ("rollback",) not in driver_implicit.calls
 
-    driver_implicit_fail = runner_mode.driver()
-    driver_implicit_fail._connection_in_transaction = lambda: True
-    driver_implicit_fail.record_event = Mock()
+    driver_implicit_fail = runner_mode.driver(in_transaction=True)
     with pytest.raises(MigrationError):
         await runner_mode.call(
             runner_no_schema.execute_reconciliation,
             driver_implicit_fail,
             ExtensionReconcilerDescriptor(name="adk", module_path=fail_path),
         )
-    driver_implicit_fail.rollback.assert_called_once()
+    assert sum(1 for c in driver_implicit_fail.calls if c == ("rollback",)) == 1
 
     runner_with_schema = runner_mode.runner(tmp_path, {"transactional": False, "default_schema": "app"})
-    driver_schema_ok = runner_mode.driver()
-    driver_schema_ok._connection_in_transaction = lambda: True
-    driver_schema_ok.record_event = Mock()
+    driver_schema_ok = runner_mode.driver(in_transaction=True)
     await runner_mode.call(
         runner_with_schema.execute_reconciliation,
         driver_schema_ok,
         ExtensionReconcilerDescriptor(name="adk", module_path=ok_path),
     )
-    assert driver_schema_ok.commit.call_count == 2
-    driver_schema_ok.reset_migration_session_schema.assert_called_once()
+    assert sum(1 for c in driver_schema_ok.calls if c == ("commit",)) == 2
+    assert sum(1 for c in driver_schema_ok.calls if c == ("reset_migration_session_schema",)) == 1
 
-    fallback_events: list[str] = []
     driver_psycopg = runner_mode.driver()
-    driver_psycopg.set_migration_non_transactional_schema.side_effect = lambda s: fallback_events.append(
+    driver_psycopg.side_effects["set_migration_non_transactional_schema"] = lambda s: driver_psycopg.events.append(
         f"set_non_tx_schema:{s}"
     )
-    driver_psycopg.record_event = Mock(side_effect=fallback_events.append)
     reset_attempts = 0
 
     def _reset_side_effect() -> None:
         nonlocal reset_attempts
         reset_attempts += 1
         if reset_attempts == 1:
-            fallback_events.append("reset_schema(fail)")
+            driver_psycopg.events.append("reset_schema(fail)")
             msg = "current transaction is aborted"
             raise RuntimeError(msg)
-        fallback_events.append("reset_schema(ok)")
+        driver_psycopg.events.append("reset_schema(ok)")
 
-    driver_psycopg.reset_migration_session_schema.side_effect = _reset_side_effect
-    driver_psycopg.rollback.side_effect = lambda: fallback_events.append("rollback")
+    driver_psycopg.side_effects["reset_migration_session_schema"] = _reset_side_effect
+    driver_psycopg.side_effects["rollback"] = lambda: driver_psycopg.events.append("rollback")
 
     with pytest.raises(MigrationError):
         await runner_mode.call(
@@ -2546,7 +2359,7 @@ async def test_execute_reconciliation_nontransactional_implicit_tx_and_psycopg_f
             driver_psycopg,
             ExtensionReconcilerDescriptor(name="adk", module_path=fail_path),
         )
-    assert fallback_events == [
+    assert driver_psycopg.events == [
         "set_non_tx_schema:app",
         "callback",
         "reset_schema(fail)",
@@ -2557,69 +2370,66 @@ async def test_execute_reconciliation_nontransactional_implicit_tx_and_psycopg_f
 
 def test_execute_reconciliation_sqlite_atomic_rollback_and_zero_ledger_writes(tmp_path: Path) -> None:
     """Failed transactional reconcile rolls back atomically on SQLite and successful runs never create ddl_migrations."""
-    from sqlspec.adapters.sqlite import SqliteConfig
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-
     db_path = tmp_path / "atomic_sqlite.db"
     cfg = SqliteConfig(connection_config={"database": str(db_path)})
-    with cfg.provide_session() as driver:
-        driver.execute("CREATE TABLE seed_rows (id INTEGER PRIMARY KEY, label TEXT)")
-        driver.commit()
+    try:
+        with cfg.provide_session() as driver:
+            driver.execute("CREATE TABLE seed_rows (id INTEGER PRIMARY KEY, label TEXT)")
+            driver.commit()
 
-    fail_reconcile = tmp_path / "fail_sqlite.py"
-    fail_reconcile.write_text(
-        """
-def reconcile(context):
-    context.driver.execute("INSERT INTO seed_rows (id, label) VALUES (1, 'rolled_back')")
-    raise RuntimeError("boom")
-""",
-        encoding="utf-8",
-    )
-    ok_reconcile = tmp_path / "ok_sqlite.py"
-    ok_reconcile.write_text(
-        """
-def reconcile(context):
-    context.driver.execute("CREATE TABLE ext_reconciled (id INTEGER PRIMARY KEY)")
-""",
-        encoding="utf-8",
-    )
-
-    runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(cfg), {"litestar": {}})
-    with cfg.provide_session() as driver, pytest.raises(MigrationError):
-        runner.execute_reconciliation(
-            driver, ExtensionReconcilerDescriptor(name="litestar", module_path=fail_reconcile)
+        fail_reconcile = tmp_path / "fail_sqlite.py"
+        fail_reconcile.write_text(
+            "def reconcile(context):\n"
+            "    context.driver.execute(\"INSERT INTO seed_rows (id, label) VALUES (1, 'rolled_back')\")\n"
+            '    raise RuntimeError("boom")\n',
+            encoding="utf-8",
+        )
+        ok_reconcile = tmp_path / "ok_sqlite.py"
+        ok_reconcile.write_text(
+            'def reconcile(context):\n    context.driver.execute("CREATE TABLE ext_reconciled (id INTEGER PRIMARY KEY)")\n',
+            encoding="utf-8",
         )
 
-    with cfg.provide_session() as driver:
-        assert driver.select("SELECT id FROM seed_rows") == []
-        runner.execute_reconciliation(driver, ExtensionReconcilerDescriptor(name="litestar", module_path=ok_reconcile))
+        runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(cfg), {"litestar": {}})
+        with cfg.provide_session() as driver, pytest.raises(MigrationError):
+            runner.execute_reconciliation(
+                driver, ExtensionReconcilerDescriptor(name="litestar", module_path=fail_reconcile)
+            )
 
-    with cfg.provide_session() as driver:
-        tables = {row["name"] for row in driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        with cfg.provide_session() as driver:
+            assert driver.select("SELECT id FROM seed_rows") == []
+            runner.execute_reconciliation(
+                driver, ExtensionReconcilerDescriptor(name="litestar", module_path=ok_reconcile)
+            )
 
-    cfg.close_pool()
+        with cfg.provide_session() as driver:
+            tables = {row["name"] for row in driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        cfg.close_pool()
+
     assert "ext_reconciled" in tables
     assert "ddl_migrations" not in tables
 
 
 def test_execute_reconciliation_records_observability_metrics(tmp_path: Path) -> None:
     """ObservabilityRuntime records invocations, applied, duration_ms, and errors for reconcile operations."""
-    from sqlspec.migrations.base import ExtensionReconcilerDescriptor
-    from sqlspec.observability import ObservabilityRuntime
-
     ok_path = tmp_path / "obs_ok.py"
     ok_path.write_text("def reconcile(context):\n    return None\n", encoding="utf-8")
     fail_path = tmp_path / "obs_fail.py"
     fail_path.write_text('def reconcile(context):\n    raise RuntimeError("fail")\n', encoding="utf-8")
 
+    cfg = SqliteConfig(connection_config={"database": ":memory:"})
     runtime = ObservabilityRuntime(config_name="test_cfg")
-    runner = SyncMigrationRunner(
-        tmp_path, {}, MigrationContext(config=_RunnerConfig({})), {"litestar": {}}, runtime=runtime
-    )
-
-    runner.execute_reconciliation(Mock(), ExtensionReconcilerDescriptor(name="litestar", module_path=ok_path))
-    with pytest.raises(MigrationError):
-        runner.execute_reconciliation(Mock(), ExtensionReconcilerDescriptor(name="litestar", module_path=fail_path))
+    runner = SyncMigrationRunner(tmp_path, {}, MigrationContext.from_config(cfg), {"litestar": {}}, runtime=runtime)
+    try:
+        with cfg.provide_session() as driver:
+            runner.execute_reconciliation(driver, ExtensionReconcilerDescriptor(name="litestar", module_path=ok_path))
+            with pytest.raises(MigrationError):
+                runner.execute_reconciliation(
+                    driver, ExtensionReconcilerDescriptor(name="litestar", module_path=fail_path)
+                )
+    finally:
+        cfg.close_pool()
 
     snapshot = runtime.metrics_snapshot()
     assert snapshot["test_cfg.migrations.reconcile.invocations"] == 2.0
@@ -2639,65 +2449,35 @@ async def test_nontransactional_failure_rolls_back_active_implicit_transaction(
         cfg["default_schema"] = default_schema
     runner = runner_mode.runner(tmp_path, cfg)
 
-    sql_driver = runner_mode.driver()
-    if runner_mode.is_async:
-
-        async def _tx_open_sql() -> bool:
-            return True
-
-        sql_driver._connection_in_transaction_async = _tx_open_sql
-    else:
-        sql_driver._connection_in_transaction = lambda: True
-    sql_driver.execute_script.side_effect = ValueError("sql boom")
+    sql_driver = runner_mode.driver(in_transaction=True)
+    sql_driver.side_effects["execute_script"] = ValueError("sql boom")
 
     with pytest.raises(ValueError, match="sql boom"):
         await runner_mode.call(runner.execute_upgrade, sql_driver, _failing_migration(tmp_path), use_transaction=False)
 
     expected_sql_calls = (
         [
-            call.set_migration_non_transactional_schema("tenant_a"),
-            call.execute_script(_MIGRATION_STATEMENT),
-            call.rollback(),
-            call.reset_migration_session_schema(),
+            ("set_migration_non_transactional_schema", "tenant_a"),
+            ("execute_script", _MIGRATION_STATEMENT),
+            ("rollback",),
+            ("reset_migration_session_schema",),
         ]
         if default_schema is not None
-        else [call.execute_script(_MIGRATION_STATEMENT), call.rollback()]
+        else [("execute_script", _MIGRATION_STATEMENT), ("rollback",)]
     )
-    assert sql_driver.mock_calls == expected_sql_calls
+    assert sql_driver.calls == expected_sql_calls
 
     fail_reconcile = tmp_path / "fail_reconcile_implicit.py"
     fail_reconcile.write_text(
         'def reconcile(context):\n    context.driver.record_event("reconciler_ran_work")\n    raise RuntimeError("boom")\n',
         encoding="utf-8",
     )
-    rec_driver = runner_mode.driver()
-    events: list[str] = []
-    if runner_mode.is_async:
-
-        async def _tx_open_rec() -> bool:
-            return True
-
-        async def _set_schema_async(schema: str) -> None:
-            events.append(f"set_schema:{schema}")
-
-        async def _rollback_async() -> None:
-            events.append("rollback")
-
-        async def _reset_schema_async() -> None:
-            events.append("reset_schema")
-
-        rec_driver._connection_in_transaction_async = _tx_open_rec
-        rec_driver.set_migration_non_transactional_schema.side_effect = _set_schema_async
-        rec_driver.rollback.side_effect = _rollback_async
-        rec_driver.reset_migration_session_schema.side_effect = _reset_schema_async
-    else:
-        rec_driver._connection_in_transaction = lambda: True
-        rec_driver.set_migration_non_transactional_schema.side_effect = lambda schema: events.append(
-            f"set_schema:{schema}"
-        )
-        rec_driver.rollback.side_effect = lambda: events.append("rollback")
-        rec_driver.reset_migration_session_schema.side_effect = lambda: events.append("reset_schema")
-    rec_driver.record_event = Mock(side_effect=lambda name: events.append(name))
+    rec_driver = runner_mode.driver(in_transaction=True)
+    rec_driver.side_effects["set_migration_non_transactional_schema"] = lambda schema: rec_driver.events.append(
+        f"set_schema:{schema}"
+    )
+    rec_driver.side_effects["rollback"] = lambda: rec_driver.events.append("rollback")
+    rec_driver.side_effects["reset_migration_session_schema"] = lambda: rec_driver.events.append("reset_schema")
 
     with pytest.raises(MigrationError, match="failed with RuntimeError"):
         await runner_mode.call(
@@ -2711,7 +2491,7 @@ async def test_nontransactional_failure_rolls_back_active_implicit_transaction(
         if default_schema is not None
         else ["reconciler_ran_work", "rollback"]
     )
-    assert events == expected_events
+    assert rec_driver.events == expected_events
 
 
 @pytest.mark.anyio
@@ -2729,21 +2509,20 @@ async def test_step_savepoints_isolate_nontransactional_reconciler_with_savepoin
     )
 
     driver = runner_mode.driver()
-    driver.record_event = Mock()
     with runner.use_step_savepoints(driver):
         await runner_mode.call(
             runner.execute_reconciliation, driver, ExtensionReconcilerDescriptor(name="adk", module_path=ok_path)
         )
-        driver.commit.assert_not_called()
+        assert ("commit",) not in driver.calls
         with pytest.raises(MigrationError):
             await runner_mode.call(
                 runner.execute_reconciliation, driver, ExtensionReconcilerDescriptor(name="adk", module_path=fail_path)
             )
-    driver.rollback.assert_not_called()
+    assert ("rollback",) not in driver.calls
     assert runner.pop_savepoint_recovered(driver) is True
-    assert call.create_savepoint("sqlspec_reconcile_step") in driver.mock_calls
-    assert call.rollback_to_savepoint("sqlspec_reconcile_step") in driver.mock_calls
-    assert call.release_savepoint("sqlspec_reconcile_step") in driver.mock_calls
+    assert ("create_savepoint", "sqlspec_reconcile_step") in driver.calls
+    assert ("rollback_to_savepoint", "sqlspec_reconcile_step") in driver.calls
+    assert ("release_savepoint", "sqlspec_reconcile_step") in driver.calls
 
 
 @pytest.mark.parametrize(

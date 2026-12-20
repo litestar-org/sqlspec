@@ -2,11 +2,14 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
-from sqlspec.adapters.sqlite.config import SqliteConfig
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.adapters.duckdb import DuckDBConfig
+from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec.core import StatementConfig
 from sqlspec.core.tenant import TenantLeaseState
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.utils.tenant import TenantContextPayload
@@ -157,3 +160,42 @@ def test_tenant_strategy_without_lease_implementation_refuses_connections(monkey
         config.provide_connection()
     with pytest.raises(ImproperConfigurationError, match="no tenant lease implementation"), config.provide_session():
         pytest.fail("Session opened without a tenant lease")
+
+
+def test_base_default_is_false() -> None:
+    from sqlspec.config import DatabaseConfigProtocol
+
+    assert DatabaseConfigProtocol.supports_arrow_streaming is False
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name"),
+    [
+        ("sqlspec.adapters.adbc.config", "AdbcConfig"),
+        ("sqlspec.adapters.duckdb.config", "DuckDBConfig"),
+        ("sqlspec.adapters.bigquery.config", "BigQueryConfig"),
+        ("sqlspec.adapters.oracledb.config", "OracleSyncConfig"),
+        ("sqlspec.adapters.oracledb.config", "OracleAsyncConfig"),
+        ("sqlspec.adapters.mssql_python.config", "MssqlPythonConfig"),
+        ("sqlspec.adapters.arrow_odbc.config", "ArrowOdbcConfig"),
+    ],
+)
+def test_streaming_adapters_opt_in(module_path: str, class_name: str) -> None:
+    module = pytest.importorskip(module_path)
+    assert getattr(module, class_name).supports_arrow_streaming is True
+
+
+@pytest.mark.parametrize("config_type", [SqliteConfig, AiosqliteConfig, DuckDBConfig])
+def test_derive_pool_clones_without_sharing_runtime_state(config_type: Any) -> None:
+    primary = config_type(connection_config={"database": ":memory:"}, bind_key="app")
+    replica = primary.derive_pool(statement_config=StatementConfig(dialect="sqlite"))
+    assert type(replica) is type(primary)
+    assert replica.connection_instance is None
+    assert replica._tenant_key is primary
+    assert replica.driver_features["_statement_cache_holder"] is not primary.driver_features["_statement_cache_holder"]
+    replica.connection_config["timeout"] = 12
+    assert primary.connection_config.get("timeout") != 12
+    chained = replica.derive_pool()
+    assert chained._tenant_key is primary
+    independent = primary.derive_pool(bind_key="analytics")
+    assert independent._tenant_key is independent

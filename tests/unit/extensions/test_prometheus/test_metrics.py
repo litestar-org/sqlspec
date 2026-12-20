@@ -482,3 +482,51 @@ def test_allows_all_bounded_low_cardinality_labels(monkeypatch) -> None:
         "SqliteConfig",
         "analytics",
     )
+
+
+def test_enable_metrics_registers_observer(monkeypatch) -> None:
+    """enable_metrics registers a Prometheus observer that accepts StatementEvent payloads."""
+    from sqlspec import create_event
+    from sqlspec.extensions import prometheus
+
+    _force_dependency(monkeypatch, "prometheus_client")
+
+    config = prometheus.enable_metrics()
+    assert config.statement_observers is not None
+    observer = config.statement_observers[-1]
+
+    event = create_event(
+        sql="SELECT 1",
+        parameters=(),
+        driver="TestDriver",
+        adapter="test",
+        bind_key=None,
+        operation="SELECT",
+        execution_mode="sync",
+        is_many=False,
+        is_script=False,
+        rows_affected=1,
+        duration_s=0.05,
+        correlation_id=None,
+    )
+
+    observer(event)
+
+
+def test_enable_metrics_requires_prometheus_client(monkeypatch) -> None:
+    """enable_metrics raises MissingDependencyError when prometheus_client is unavailable."""
+    from sqlspec.exceptions import MissingDependencyError
+    from sqlspec.extensions import prometheus
+    from sqlspec.utils import module_loader
+
+    original = module_loader.module_available
+
+    def _missing(name: str) -> bool:
+        return False if name == "prometheus_client" else original(name)
+
+    monkeypatch.setattr(module_loader, "module_available", _missing)
+
+    with pytest.raises(MissingDependencyError) as exc_info:
+        prometheus.enable_metrics()
+    assert "prometheus-client" in str(exc_info.value)
+    assert "sqlspec[prometheus]" in str(exc_info.value)

@@ -1,4 +1,3 @@
-# pyright: reportPrivateImportUsage = false, reportPrivateUsage = false
 """Unit tests for SQLFileLoader class.
 
 Tests for SQLFileLoader core functionality including:
@@ -6,8 +5,7 @@ Tests for SQLFileLoader core functionality including:
 - Query name normalization and validation
 - Cache integration and file content checksums
 - Error handling and validation
-- Parameter style detection and preservation
-"""
+- Parameter style detection and preservation"""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -29,6 +27,7 @@ from sqlspec.loader import (
 )
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.registry import StorageBackendFactory, StorageRegistry
+from sqlspec.utils.correlation import CorrelationContext
 from tests.conftest import requires_interpreted, requires_patchable_internals
 
 
@@ -1364,3 +1363,16 @@ def test_scan_sql_comments_native_unboxed_quote_parity(sql_text: str, monkeypatc
     monkeypatch.setattr(loader_module, "_USE_NATIVE_SCAN", False)
     regex = loader_module._scan_sql_comments(sql_text)
     assert native == regex
+
+
+def test_loader_does_not_clear_correlation_context(tmp_path: Path) -> None:
+    path = tmp_path / "queries.sql"
+    path.write_text("-- name: ping\nSELECT 1;\n", encoding="utf-8")
+
+    CorrelationContext.set("outer")
+    try:
+        loader = SQLFileLoader()
+        loader.load_sql(path)
+        assert CorrelationContext.get() == "outer"
+    finally:
+        CorrelationContext.clear()
