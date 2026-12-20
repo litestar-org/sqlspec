@@ -7,7 +7,9 @@ import pytest
 from tests.integration.adapters._shared._cases import (
     DriverCaseContext,
     async_driver_params_with,
+    async_driver_params_with_extra_scope,
     sync_driver_params_with,
+    sync_driver_params_with_extra_scope,
 )
 from tests.integration.adapters._shared._inputs import (
     EXPLAIN_PARAMS,
@@ -67,14 +69,20 @@ async def test_async_parameter_contract(
     await assert_async_parameter_contract(async_driver_case.driver, async_driver_case.case, parameter_case)
 
 
-def test_sync_param_codecs_contract(sync_driver_case: DriverCaseContext) -> None:
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with_extra_scope("param_codecs"), indirect=True
+)
+def test_sync_param_codecs_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync drivers run folded driver-specific parameter-codec proofs (arrays/JSON/type fidelity)."""
-    assert_sync_param_codecs_contract(sync_driver_case.driver, sync_driver_case.case)
+    assert_sync_param_codecs_contract(sync_capability_driver_case.driver, sync_capability_driver_case.case)
 
 
-async def test_async_param_codecs_contract(async_driver_case: DriverCaseContext) -> None:
+@pytest.mark.parametrize(
+    "async_capability_driver_case", async_driver_params_with_extra_scope("param_codecs"), indirect=True
+)
+async def test_async_param_codecs_contract(async_capability_driver_case: DriverCaseContext) -> None:
     """Async drivers run folded driver-specific parameter-codec proofs (arrays/JSON/type fidelity)."""
-    await assert_async_param_codecs_contract(async_driver_case.driver, async_driver_case.case)
+    await assert_async_param_codecs_contract(async_capability_driver_case.driver, async_capability_driver_case.case)
 
 
 @pytest.mark.parametrize("parameter_style_case", PARAMETER_STYLE_EXECUTE_PARAMS)
@@ -189,13 +197,17 @@ async def test_async_explain_contract(
     )
 
 
-@pytest.mark.parametrize("sync_capability_driver_case", sync_driver_params_with("supports_explain"), indirect=True)
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with_extra_scope("explain_modifiers"), indirect=True
+)
 def test_sync_explain_modifiers_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync drivers run their folded dialect-specific EXPLAIN modifier proofs (analyze/format/verbose)."""
     assert_sync_explain_modifiers_contract(sync_capability_driver_case.driver, sync_capability_driver_case.case)
 
 
-@pytest.mark.parametrize("async_capability_driver_case", async_driver_params_with("supports_explain"), indirect=True)
+@pytest.mark.parametrize(
+    "async_capability_driver_case", async_driver_params_with_extra_scope("explain_modifiers"), indirect=True
+)
 async def test_async_explain_modifiers_contract(async_capability_driver_case: DriverCaseContext) -> None:
     """Async drivers run their folded dialect-specific EXPLAIN modifier proofs (analyze/format/verbose)."""
     await assert_async_explain_modifiers_contract(

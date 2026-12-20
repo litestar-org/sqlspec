@@ -10,15 +10,9 @@ from tests.integration.adapters._shared._cases import (
     ARROW_ODBC_MARK,
     DB2_MARK,
     DB2_XDIST_MARK,
-    DUCKDB_XDIST_MARK,
     MSSQL_MARK,
-    MSSQL_XDIST_MARK,
-    MYSQL_XDIST_MARK,
-    ORACLE_XDIST_MARK,
-    POSTGRES_XDIST_MARK,
     PYDRDA_MARK,
     PYDRDA_XDIST_MARK,
-    SQLITE_XDIST_MARK,
 )
 
 
@@ -62,71 +56,40 @@ class ListenNotifyCaseContext:
 
 
 SYNC_EVENTS_CASES = (
-    EventsCase("sqlite-sync", "events_config_sqlite", "sqlite", "sync", marks=(SQLITE_XDIST_MARK,)),
-    EventsCase("duckdb-sync", "events_config_duckdb", "duckdb", "sync", marks=(DUCKDB_XDIST_MARK,)),
+    EventsCase("sqlite-sync", "events_config_sqlite", "sqlite", "sync"),
+    EventsCase("duckdb-sync", "events_config_duckdb", "duckdb", "sync"),
     EventsCase(
-        "arrow-odbc-sync",
-        "events_config_arrow_odbc_mssql",
-        "arrow_odbc",
-        "sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK, ARROW_ODBC_MARK),
+        "arrow-odbc-sync", "events_config_arrow_odbc_mssql", "arrow_odbc", "sync", marks=(MSSQL_MARK, ARROW_ODBC_MARK)
     ),
-    EventsCase(
-        "mssql-python-sync", "events_config_mssql_python", "mssql_python", "sync", marks=(MSSQL_MARK, MSSQL_XDIST_MARK)
-    ),
-    EventsCase("pymssql-sync", "events_config_pymssql", "pymssql", "sync", marks=(MSSQL_MARK, MSSQL_XDIST_MARK)),
-    EventsCase("pymysql-sync", "events_config_pymysql", "pymysql", "sync", marks=(MYSQL_XDIST_MARK,)),
-    EventsCase(
-        "psycopg-sync",
-        "events_config_psycopg_sync",
-        "psycopg",
-        "sync",
-        marks=(POSTGRES_XDIST_MARK,),
-        force_poll_queue=True,
-    ),
-    EventsCase(
-        "oracledb-sync",
-        "events_config_oracle_sync",
-        "oracledb",
-        "sync",
-        marks=(ORACLE_XDIST_MARK,),
-        force_poll_queue=True,
-    ),
+    EventsCase("mssql-python-sync", "events_config_mssql_python", "mssql_python", "sync", marks=(MSSQL_MARK,)),
+    EventsCase("pymssql-sync", "events_config_pymssql", "pymssql", "sync", marks=(MSSQL_MARK,)),
+    EventsCase("pymysql-sync", "events_config_pymysql", "pymysql", "sync"),
+    EventsCase("psycopg-sync", "events_config_psycopg_sync", "psycopg", "sync", force_poll_queue=True),
+    EventsCase("oracledb-sync", "events_config_oracle_sync", "oracledb", "sync", force_poll_queue=True),
     EventsCase("db2-sync", "events_config_db2_sync", "db2", "sync", marks=(DB2_MARK, DB2_XDIST_MARK)),
     EventsCase("pydrda-sync", "events_config_pydrda_sync", "pydrda", "sync", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK)),
 )
 
 ASYNC_EVENTS_CASES = (
-    EventsCase(
-        "aiosqlite-async", "events_config_aiosqlite", "aiosqlite", "async", marks=(SQLITE_XDIST_MARK, pytest.mark.anyio)
-    ),
-    EventsCase(
-        "asyncmy-async", "events_config_asyncmy", "asyncmy", "async", marks=(MYSQL_XDIST_MARK, pytest.mark.anyio)
-    ),
-    EventsCase(
-        "aiomysql-async", "events_config_aiomysql", "aiomysql", "async", marks=(MYSQL_XDIST_MARK, pytest.mark.anyio)
-    ),
+    EventsCase("aiosqlite-async", "events_config_aiosqlite", "aiosqlite", "async", marks=(pytest.mark.anyio,)),
+    EventsCase("asyncmy-async", "events_config_asyncmy", "asyncmy", "async", marks=(pytest.mark.anyio,)),
+    EventsCase("aiomysql-async", "events_config_aiomysql", "aiomysql", "async", marks=(pytest.mark.anyio,)),
     EventsCase(
         "mysqlconnector-async",
         "events_config_mysqlconnector_async",
         "mysqlconnector",
         "async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
     ),
     EventsCase(
-        "psqlpy-async",
-        "events_config_psqlpy",
-        "psqlpy",
-        "async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
-        force_poll_queue=True,
+        "psqlpy-async", "events_config_psqlpy", "psqlpy", "async", marks=(pytest.mark.anyio,), force_poll_queue=True
     ),
     EventsCase(
         "psycopg-async",
         "events_config_psycopg_async",
         "psycopg",
         "async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         force_poll_queue=True,
     ),
     EventsCase(
@@ -134,7 +97,7 @@ ASYNC_EVENTS_CASES = (
         "events_config_oracle_async",
         "oracledb",
         "async",
-        marks=(ORACLE_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         force_poll_queue=True,
     ),
     EventsCase(
@@ -153,29 +116,13 @@ ACTIVE_EVENTS_CASES = SYNC_EVENTS_CASES + ASYNC_EVENTS_CASES
 SYNC_EVENTS_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for case in SYNC_EVENTS_CASES)
 ASYNC_EVENTS_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for case in ASYNC_EVENTS_CASES)
 
-SYNC_LISTEN_NOTIFY_CASES = (
-    ListenNotifyCase(
-        "psycopg-sync", "listen_notify_config_psycopg_sync", "psycopg", "sync", marks=(POSTGRES_XDIST_MARK,)
-    ),
-)
+SYNC_LISTEN_NOTIFY_CASES = (ListenNotifyCase("psycopg-sync", "listen_notify_config_psycopg_sync", "psycopg", "sync"),)
 
 ASYNC_LISTEN_NOTIFY_CASES = (
+    ListenNotifyCase("asyncpg-async", "listen_notify_config_asyncpg", "asyncpg", "async", marks=(pytest.mark.anyio,)),
+    ListenNotifyCase("psqlpy-async", "listen_notify_config_psqlpy", "psqlpy", "async", marks=(pytest.mark.anyio,)),
     ListenNotifyCase(
-        "asyncpg-async",
-        "listen_notify_config_asyncpg",
-        "asyncpg",
-        "async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
-    ),
-    ListenNotifyCase(
-        "psqlpy-async", "listen_notify_config_psqlpy", "psqlpy", "async", marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio)
-    ),
-    ListenNotifyCase(
-        "psycopg-async",
-        "listen_notify_config_psycopg_async",
-        "psycopg",
-        "async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        "psycopg-async", "listen_notify_config_psycopg_async", "psycopg", "async", marks=(pytest.mark.anyio,)
     ),
 )
 

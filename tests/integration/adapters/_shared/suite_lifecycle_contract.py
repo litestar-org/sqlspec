@@ -12,8 +12,10 @@ from tests.integration.adapters._shared._cases import (
     DriverCase,
     DriverCaseContext,
     async_driver_params_with,
+    async_driver_params_with_extra_scope,
     get_driver_case,
     sync_driver_params_with,
+    sync_driver_params_with_extra_scope,
 )
 from tests.integration.adapters._shared._driver_type_system import (
     DRIVER_FEATURE_CONTRACT_GROUPS,
@@ -68,20 +70,11 @@ def _async_factory(context: DriverCaseContext) -> AsyncConfigFactory:
 
 def _disabled_first_params(group_name: str, cases: Sequence[DriverCase]) -> tuple[ParameterSet, ...]:
     group = DRIVER_FEATURE_CONTRACT_GROUPS[group_name]
-    params: list[ParameterSet] = []
-    for case in cases:
-        marks = list(case.marks)
-        if not group.enabled or case.adapter not in group.enabled_adapters:
-            marks.append(
-                pytest.mark.skip(
-                    reason=(
-                        f"{group_name} scaffold is disabled until the adapter type-system registry is populated "
-                        f"for {case.adapter}"
-                    )
-                )
-            )
-        params.append(pytest.param(case, id=case.id, marks=tuple(marks)))
-    return tuple(params)
+    if not group.enabled:
+        return ()
+    return tuple(
+        pytest.param(case, id=case.id, marks=case.marks) for case in cases if case.adapter in group.enabled_adapters
+    )
 
 
 def _assert_driver_feature_honesty(adapter: str) -> None:
@@ -332,14 +325,20 @@ async def test_async_driver_feature_row_format_contract(async_driver_case: Drive
     await assert_async_driver_feature_row_format_contract(make_config, async_driver_case.case)
 
 
-def test_sync_driver_features_contract(sync_driver_case: DriverCaseContext) -> None:
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with_extra_scope("driver_features"), indirect=True
+)
+def test_sync_driver_features_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync drivers run folded driver-feature proofs opted in via extra_assertions."""
-    assert_sync_driver_features_contract(sync_driver_case.driver, sync_driver_case.case)
+    assert_sync_driver_features_contract(sync_capability_driver_case.driver, sync_capability_driver_case.case)
 
 
-async def test_async_driver_features_contract(async_driver_case: DriverCaseContext) -> None:
+@pytest.mark.parametrize(
+    "async_capability_driver_case", async_driver_params_with_extra_scope("driver_features"), indirect=True
+)
+async def test_async_driver_features_contract(async_capability_driver_case: DriverCaseContext) -> None:
     """Async drivers run folded driver-feature proofs opted in via extra_assertions."""
-    await assert_async_driver_features_contract(async_driver_case.driver, async_driver_case.case)
+    await assert_async_driver_features_contract(async_capability_driver_case.driver, async_capability_driver_case.case)
 
 
 def test_bigquery_contract_declares_job_control_assertion() -> None:

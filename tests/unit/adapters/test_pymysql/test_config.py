@@ -11,9 +11,16 @@ import pytest
 
 import sqlspec.adapters.pymysql.pool as _pymysql_pool
 from sqlspec.adapters.pymysql._typing import PyMysqlMySQLError
-from sqlspec.adapters.pymysql.config import PyMysqlConfig, PyMysqlConnectionParams, build_connection_config
+from sqlspec.adapters.pymysql.config import (
+    PyMysqlConfig,
+    PyMysqlConnectionParams,
+    PyMysqlDriverFeatures,
+    PyMysqlPoolParams,
+    build_connection_config,
+)
 from sqlspec.adapters.pymysql.core import create_mapped_exception
 from sqlspec.adapters.pymysql.pool import PyMysqlConnectionPool
+from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
 
@@ -535,3 +542,22 @@ def test_pymysql_on_connection_create_runtime_error_not_swallowed(monkeypatch: p
         hook_conn.close.assert_called_once()
     finally:
         config.close_pool()
+
+
+def test_pymysql_pool_params_custom_statement_config_and_driver_features() -> None:
+    """PyMySQL PoolParams, custom StatementConfig, and DriverFeatures initialize cleanly."""
+    pool_parameters: PyMysqlPoolParams = {"host": "localhost", "port": 3306, "pool_recycle_seconds": 60}
+    features: PyMysqlDriverFeatures = {
+        "json_serializer": lambda value: str(value),
+        "json_deserializer": lambda raw: raw,
+    }
+    custom_statement_config = StatementConfig(dialect="custom")
+
+    config = PyMysqlConfig(
+        connection_config=pool_parameters, statement_config=custom_statement_config, driver_features=features
+    )
+
+    assert config.connection_config["pool_recycle_seconds"] == 60
+    assert config.statement_config.dialect == "custom"
+    assert config.driver_features["json_serializer"] is features["json_serializer"]
+    assert config.driver_features["json_deserializer"] is features["json_deserializer"]

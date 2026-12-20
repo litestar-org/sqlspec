@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from pytest_databases.docker.cockroachdb import CockroachDBService
-from pytest_databases.docker.postgres import PostgresService
+from pytest_databases.types import PostgresServiceProtocol
 
 from sqlspec.utils.module_loader import import_optional_attr
 from tests.integration.adapters._shared._postgres_extension_cases import (
@@ -19,6 +19,8 @@ from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
     _ensure_adbc_store_driver_available,
+    _ensure_contract_table_async,
+    _ensure_contract_table_sync,
     _events_migration_config,
     _provide_adbc_contract_driver,
 )
@@ -134,130 +136,130 @@ def contract_adbc_postgres_driver(adbc_postgres_config: "AdbcConfig") -> "Genera
 def contract_psycopg_sync_driver(
     psycopg_sync_config: "PsycopgSyncConfig",
 ) -> "Generator[PsycopgSyncDriver, None, None]":
-    """Provide a fresh psycopg sync driver for contract tests."""
+    """Provide a clean psycopg sync driver backed by the worker's contract table."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
     with psycopg_sync_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.commit()
+        _ensure_contract_table_sync(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
 def contract_cockroach_psycopg_sync_driver(
     cockroach_psycopg_sync_config: "CockroachPsycopgSyncConfig",
 ) -> "Generator[CockroachPsycopgSyncDriver, None, None]":
-    """Provide a fresh CockroachDB psycopg sync driver for contract tests."""
+    """Provide a clean CockroachDB psycopg sync driver backed by the worker's contract table."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
     with cockroach_psycopg_sync_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.commit()
+        _ensure_contract_table_sync(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_asyncpg_driver(asyncpg_config: "AsyncpgConfig") -> "AsyncGenerator[AsyncpgDriver, None]":
-    """Provide a fresh asyncpg driver for contract tests."""
+    """Provide a clean asyncpg driver backed by the worker's contract table."""
     pytest.importorskip("asyncpg")
     async with asyncpg_config.provide_session() as driver:
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_psqlpy_driver(psqlpy_config: "PsqlpyConfig") -> "AsyncGenerator[PsqlpyDriver, None]":
-    """Provide a fresh psqlpy driver for contract tests."""
+    """Provide a clean psqlpy driver backed by the worker's contract table."""
     pytest.importorskip("psqlpy")
     async with psqlpy_config.provide_session() as driver:
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_psycopg_async_driver(
     psycopg_async_config: "PsycopgAsyncConfig",
 ) -> "AsyncGenerator[PsycopgAsyncDriver, None]":
-    """Provide a fresh psycopg async driver for contract tests."""
+    """Provide a clean psycopg async driver backed by the worker's contract table."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
     async with psycopg_async_config.provide_session() as driver:
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_cockroach_asyncpg_driver(
     cockroach_asyncpg_config: "CockroachAsyncpgConfig",
 ) -> "AsyncGenerator[CockroachAsyncpgDriver, None]":
-    """Provide a fresh CockroachDB asyncpg driver for contract tests."""
+    """Provide a clean CockroachDB asyncpg driver backed by the worker's contract table."""
     pytest.importorskip("asyncpg")
     async with cockroach_asyncpg_config.provide_session() as driver:
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_cockroach_psycopg_async_driver(
     cockroach_psycopg_async_config: "CockroachPsycopgAsyncConfig",
 ) -> "AsyncGenerator[CockroachPsycopgAsyncDriver, None]":
-    """Provide a fresh CockroachDB psycopg async driver for contract tests."""
+    """Provide a clean CockroachDB psycopg async driver backed by the worker's contract table."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
     async with cockroach_psycopg_async_config.provide_session() as driver:
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(POSTGRES_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, POSTGRES_CONTRACT_TABLE)
 
 
 @pytest.fixture
-def events_config_psycopg_sync(postgres_service: PostgresService, tmp_path: Path) -> "Callable[..., Any]":
+def events_config_psycopg_sync(postgres_any_service: PostgresServiceProtocol, tmp_path: Path) -> "Callable[..., Any]":
     """Build psycopg sync event-channel configs for contract tests."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
 
     def make(*, extension_config: dict[str, Any], suffix: str) -> "PsycopgSyncConfig":
         return PsycopgSyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service)},
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service)},
             migration_config=_events_migration_config(tmp_path, suffix),
             extension_config=extension_config,
         )
@@ -266,14 +268,14 @@ def events_config_psycopg_sync(postgres_service: PostgresService, tmp_path: Path
 
 
 @pytest.fixture
-def events_config_psycopg_async(postgres_service: PostgresService, tmp_path: Path) -> "Callable[..., Any]":
+def events_config_psycopg_async(postgres_any_service: PostgresServiceProtocol, tmp_path: Path) -> "Callable[..., Any]":
     """Build psycopg async event-channel configs for contract tests."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
 
     def make(*, extension_config: dict[str, Any], suffix: str) -> "PsycopgAsyncConfig":
         return PsycopgAsyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service)},
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service)},
             migration_config=_events_migration_config(tmp_path, suffix),
             extension_config=extension_config,
         )
@@ -282,13 +284,13 @@ def events_config_psycopg_async(postgres_service: PostgresService, tmp_path: Pat
 
 
 @pytest.fixture
-def events_config_psqlpy(postgres_service: PostgresService, tmp_path: Path) -> "Callable[..., Any]":
+def events_config_psqlpy(postgres_any_service: PostgresServiceProtocol, tmp_path: Path) -> "Callable[..., Any]":
     """Build psqlpy event-channel configs for contract tests."""
     pytest.importorskip("psqlpy")
 
     def make(*, extension_config: dict[str, Any], suffix: str) -> "PsqlpyConfig":
         return PsqlpyConfig(
-            connection_config={"dsn": _psqlpy_dsn(postgres_service)},
+            connection_config={"dsn": _psqlpy_dsn(postgres_any_service)},
             migration_config=_events_migration_config(tmp_path, suffix),
             extension_config=extension_config,
         )
@@ -297,13 +299,13 @@ def events_config_psqlpy(postgres_service: PostgresService, tmp_path: Path) -> "
 
 
 @pytest.fixture
-def listen_notify_config_asyncpg(postgres_service: PostgresService) -> "Callable[..., Any]":
+def listen_notify_config_asyncpg(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build asyncpg native LISTEN/NOTIFY configs for contract tests."""
     pytest.importorskip("asyncpg")
 
     def make(*, suffix: str) -> "AsyncpgConfig":
         return AsyncpgConfig(
-            connection_config={"dsn": _postgres_conninfo(postgres_service)},
+            connection_config={"dsn": _postgres_conninfo(postgres_any_service)},
             extension_config={"events": {"backend": "notify"}},
         )
 
@@ -311,13 +313,13 @@ def listen_notify_config_asyncpg(postgres_service: PostgresService) -> "Callable
 
 
 @pytest.fixture
-def listen_notify_config_psqlpy(postgres_service: PostgresService) -> "Callable[..., Any]":
+def listen_notify_config_psqlpy(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build psqlpy native LISTEN/NOTIFY configs for contract tests."""
     pytest.importorskip("psqlpy")
 
     def make(*, suffix: str) -> "PsqlpyConfig":
         return PsqlpyConfig(
-            connection_config=PsqlpyPoolParams(dsn=_psqlpy_dsn(postgres_service)),
+            connection_config=PsqlpyPoolParams(dsn=_psqlpy_dsn(postgres_any_service)),
             extension_config={"events": {"backend": "notify"}},
         )
 
@@ -325,14 +327,14 @@ def listen_notify_config_psqlpy(postgres_service: PostgresService) -> "Callable[
 
 
 @pytest.fixture
-def listen_notify_config_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., Any]":
+def listen_notify_config_psycopg_sync(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build psycopg sync native LISTEN/NOTIFY configs for contract tests."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
 
     def make(*, suffix: str) -> "PsycopgSyncConfig":
         return PsycopgSyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service)},
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service)},
             extension_config={"events": {"backend": "notify"}},
         )
 
@@ -340,14 +342,14 @@ def listen_notify_config_psycopg_sync(postgres_service: PostgresService) -> "Cal
 
 
 @pytest.fixture
-def listen_notify_config_psycopg_async(postgres_service: PostgresService) -> "Callable[..., Any]":
+def listen_notify_config_psycopg_async(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build psycopg async native LISTEN/NOTIFY configs for contract tests."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
 
     def make(*, suffix: str) -> "PsycopgAsyncConfig":
         return PsycopgAsyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service)},
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service)},
             extension_config={"events": {"backend": "notify"}},
         )
 
@@ -355,7 +357,7 @@ def listen_notify_config_psycopg_async(postgres_service: PostgresService) -> "Ca
 
 
 @pytest.fixture
-def lifecycle_config_asyncpg(postgres_service: PostgresService) -> "Callable[..., AsyncpgConfig]":
+def lifecycle_config_asyncpg(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., AsyncpgConfig]":
     """Build fresh asyncpg configs for the pooling/connection-hook lifecycle contracts."""
     pytest.importorskip("asyncpg")
 
@@ -365,7 +367,7 @@ def lifecycle_config_asyncpg(postgres_service: PostgresService) -> "Callable[...
         driver_features: "AsyncpgDriverFeatures | None" = None,
         connection_instance: object | None = None,
     ) -> "AsyncpgConfig":
-        connection_config: dict[str, Any] = _postgres_connection_config(postgres_service)
+        connection_config: dict[str, Any] = _postgres_connection_config(postgres_any_service)
         if pooled:
             connection_config.update({"min_size": 2, "max_size": 5})
         extra: dict[str, Any] = {}
@@ -379,7 +381,7 @@ def lifecycle_config_asyncpg(postgres_service: PostgresService) -> "Callable[...
 
 
 @pytest.fixture
-def lifecycle_config_psqlpy(postgres_service: PostgresService) -> "Callable[..., PsqlpyConfig]":
+def lifecycle_config_psqlpy(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., PsqlpyConfig]":
     """Build fresh psqlpy configs for the pooling/connection-hook lifecycle contracts."""
     pytest.importorskip("psqlpy")
 
@@ -389,7 +391,7 @@ def lifecycle_config_psqlpy(postgres_service: PostgresService) -> "Callable[...,
         driver_features: "PsqlpyDriverFeatures | None" = None,
         connection_instance: object | None = None,
     ) -> "PsqlpyConfig":
-        connection_config: dict[str, Any] = {"dsn": _psqlpy_dsn(postgres_service)}
+        connection_config: dict[str, Any] = {"dsn": _psqlpy_dsn(postgres_any_service)}
         if pooled:
             connection_config["max_db_pool_size"] = 5
         extra: dict[str, Any] = {}
@@ -403,7 +405,7 @@ def lifecycle_config_psqlpy(postgres_service: PostgresService) -> "Callable[...,
 
 
 @pytest.fixture
-def lifecycle_config_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., PsycopgSyncConfig]":
+def lifecycle_config_psycopg_sync(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., PsycopgSyncConfig]":
     """Build fresh psycopg sync configs for the pooling/connection-hook lifecycle contracts."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
@@ -415,7 +417,7 @@ def lifecycle_config_psycopg_sync(postgres_service: PostgresService) -> "Callabl
         connection_overrides: "dict[str, Any] | None" = None,
         connection_instance: object | None = None,
     ) -> "PsycopgSyncConfig":
-        connection_config: dict[str, Any] = {"conninfo": _postgres_conninfo(postgres_service), "autocommit": True}
+        connection_config: dict[str, Any] = {"conninfo": _postgres_conninfo(postgres_any_service), "autocommit": True}
         if connection_overrides:
             connection_config.update(connection_overrides)
         if pooled:
@@ -431,7 +433,9 @@ def lifecycle_config_psycopg_sync(postgres_service: PostgresService) -> "Callabl
 
 
 @pytest.fixture
-def lifecycle_config_psycopg_async(postgres_service: PostgresService) -> "Callable[..., PsycopgAsyncConfig]":
+def lifecycle_config_psycopg_async(
+    postgres_any_service: PostgresServiceProtocol,
+) -> "Callable[..., PsycopgAsyncConfig]":
     """Build fresh psycopg async configs for the pooling/connection-hook lifecycle contracts."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
@@ -443,7 +447,7 @@ def lifecycle_config_psycopg_async(postgres_service: PostgresService) -> "Callab
         connection_overrides: "dict[str, Any] | None" = None,
         connection_instance: object | None = None,
     ) -> "PsycopgAsyncConfig":
-        connection_config: dict[str, Any] = {"conninfo": _postgres_conninfo(postgres_service), "autocommit": True}
+        connection_config: dict[str, Any] = {"conninfo": _postgres_conninfo(postgres_any_service), "autocommit": True}
         if connection_overrides:
             connection_config.update(connection_overrides)
         if pooled:
@@ -539,7 +543,7 @@ def lifecycle_config_cockroach_psycopg_async(
 
 
 @pytest.fixture
-def migration_config_asyncpg(postgres_service: PostgresService) -> "Callable[..., Any]":
+def migration_config_asyncpg(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build asyncpg configs for migration contract tests."""
     pytest.importorskip("asyncpg")
 
@@ -560,14 +564,14 @@ def migration_config_asyncpg(postgres_service: PostgresService) -> "Callable[...
         if version_table_schema is not None:
             migration_config["version_table_schema"] = version_table_schema
         return AsyncpgConfig(
-            connection_config=_postgres_connection_config(postgres_service), migration_config=migration_config
+            connection_config=_postgres_connection_config(postgres_any_service), migration_config=migration_config
         )
 
     return make
 
 
 @pytest.fixture
-def migration_config_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., Any]":
+def migration_config_psycopg_sync(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build psycopg sync configs for migration contract tests."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
@@ -589,14 +593,14 @@ def migration_config_psycopg_sync(postgres_service: PostgresService) -> "Callabl
         if version_table_schema is not None:
             migration_config["version_table_schema"] = version_table_schema
         return PsycopgSyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service)}, migration_config=migration_config
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service)}, migration_config=migration_config
         )
 
     return make
 
 
 @pytest.fixture
-def migration_config_psycopg_async(postgres_service: PostgresService) -> "Callable[..., Any]":
+def migration_config_psycopg_async(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build psycopg async configs for migration contract tests."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
@@ -618,14 +622,14 @@ def migration_config_psycopg_async(postgres_service: PostgresService) -> "Callab
         if version_table_schema is not None:
             migration_config["version_table_schema"] = version_table_schema
         return PsycopgAsyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service)}, migration_config=migration_config
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service)}, migration_config=migration_config
         )
 
     return make
 
 
 @pytest.fixture
-def migration_config_psqlpy(postgres_service: PostgresService) -> "Callable[..., Any]":
+def migration_config_psqlpy(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build psqlpy configs for migration contract tests."""
     pytest.importorskip("psqlpy")
 
@@ -645,13 +649,15 @@ def migration_config_psqlpy(postgres_service: PostgresService) -> "Callable[...,
             migration_config["default_schema"] = default_schema
         if version_table_schema is not None:
             migration_config["version_table_schema"] = version_table_schema
-        return PsqlpyConfig(connection_config={"dsn": _psqlpy_dsn(postgres_service)}, migration_config=migration_config)
+        return PsqlpyConfig(
+            connection_config={"dsn": _psqlpy_dsn(postgres_any_service)}, migration_config=migration_config
+        )
 
     return make
 
 
 @pytest.fixture
-def migration_config_adbc_postgres(postgres_service: PostgresService) -> "Callable[..., Any]":
+def migration_config_adbc_postgres(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build ADBC PostgreSQL configs for migration contract tests."""
     pytest.importorskip("adbc_driver_manager")
     pytest.importorskip("pyarrow")
@@ -673,99 +679,180 @@ def migration_config_adbc_postgres(postgres_service: PostgresService) -> "Callab
         if version_table_schema is not None:
             migration_config["version_table_schema"] = version_table_schema
         return AdbcConfig(
-            connection_config={"uri": _postgres_conninfo(postgres_service), "driver_name": "adbc_driver_postgresql"},
+            connection_config={
+                "uri": _postgres_conninfo(postgres_any_service),
+                "driver_name": "adbc_driver_postgresql",
+            },
             migration_config=migration_config,
         )
 
     return make
 
 
-@pytest.fixture
-async def contract_asyncpg_store(postgres_service: PostgresService) -> "AsyncGenerator[AsyncpgStore, None]":
-    """Provide a ready asyncpg Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_asyncpg_store(
+    postgres_any_service: PostgresServiceProtocol,
+) -> "AsyncGenerator[AsyncpgStore, None]":
+    """Provide a session-scoped asyncpg Litestar store with table created once per worker."""
     pytest.importorskip("asyncpg")
     pytest.importorskip("litestar")
     config = AsyncpgConfig(
-        connection_config=_postgres_connection_config(postgres_service), extension_config=_STORE_EXTENSION_CONFIG
+        connection_config=_postgres_connection_config(postgres_any_service), extension_config=_STORE_EXTENSION_CONFIG
     )
     store = AsyncpgStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
 
 
 @pytest.fixture
-async def contract_psqlpy_store(postgres_service: PostgresService) -> "AsyncGenerator[PsqlpyStore, None]":
-    """Provide a ready psqlpy Litestar store for contract tests."""
+async def contract_asyncpg_store(
+    _session_contract_asyncpg_store: "AsyncpgStore",
+) -> "AsyncGenerator[AsyncpgStore, None]":
+    """Provide a clean asyncpg Litestar store for each contract test."""
+    try:
+        yield _session_contract_asyncpg_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_asyncpg_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_psqlpy_store(
+    postgres_any_service: PostgresServiceProtocol,
+) -> "AsyncGenerator[PsqlpyStore, None]":
+    """Provide a session-scoped psqlpy Litestar store with table created once per worker."""
     pytest.importorskip("psqlpy")
     pytest.importorskip("litestar")
     config = PsqlpyConfig(
-        connection_config={"dsn": _psqlpy_dsn(postgres_service)}, extension_config=_STORE_EXTENSION_CONFIG
+        connection_config={"dsn": _psqlpy_dsn(postgres_any_service)}, extension_config=_STORE_EXTENSION_CONFIG
     )
     store = PsqlpyStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
 
 
 @pytest.fixture
-async def contract_psycopg_async_store(postgres_service: PostgresService) -> "AsyncGenerator[PsycopgAsyncStore, None]":
-    """Provide a ready psycopg async Litestar store for contract tests."""
+async def contract_psqlpy_store(_session_contract_psqlpy_store: "PsqlpyStore") -> "AsyncGenerator[PsqlpyStore, None]":
+    """Provide a clean psqlpy Litestar store for each contract test."""
+    try:
+        yield _session_contract_psqlpy_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_psqlpy_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_psycopg_async_store(
+    postgres_any_service: PostgresServiceProtocol,
+) -> "AsyncGenerator[PsycopgAsyncStore, None]":
+    """Provide a session-scoped psycopg async Litestar store with table created once per worker."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
     pytest.importorskip("litestar")
     config = PsycopgAsyncConfig(
-        connection_config={"conninfo": _postgres_conninfo(postgres_service)}, extension_config=_STORE_EXTENSION_CONFIG
+        connection_config={"conninfo": _postgres_conninfo(postgres_any_service)},
+        extension_config=_STORE_EXTENSION_CONFIG,
     )
     store = PsycopgAsyncStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
 
 
 @pytest.fixture
-async def contract_psycopg_sync_store(postgres_service: PostgresService) -> "AsyncGenerator[PsycopgSyncStore, None]":
-    """Provide a ready psycopg sync Litestar store for contract tests."""
+async def contract_psycopg_async_store(
+    _session_contract_psycopg_async_store: "PsycopgAsyncStore",
+) -> "AsyncGenerator[PsycopgAsyncStore, None]":
+    """Provide a clean psycopg async Litestar store for each contract test."""
+    try:
+        yield _session_contract_psycopg_async_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_psycopg_async_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_psycopg_sync_store(
+    postgres_any_service: PostgresServiceProtocol,
+) -> "AsyncGenerator[PsycopgSyncStore, None]":
+    """Provide a session-scoped psycopg sync Litestar store with table created once per worker."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
     pytest.importorskip("litestar")
     config = PsycopgSyncConfig(
-        connection_config={"conninfo": _postgres_conninfo(postgres_service)}, extension_config=_STORE_EXTENSION_CONFIG
+        connection_config={"conninfo": _postgres_conninfo(postgres_any_service)},
+        extension_config=_STORE_EXTENSION_CONFIG,
     )
     store = PsycopgSyncStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        config.close_pool()
 
 
 @pytest.fixture
-async def contract_adbc_store(postgres_service: PostgresService) -> "AsyncGenerator[AdbcStore, None]":
-    """Provide a ready PostgreSQL-backed ADBC Litestar store for contract tests."""
+async def contract_psycopg_sync_store(
+    _session_contract_psycopg_sync_store: "PsycopgSyncStore",
+) -> "AsyncGenerator[PsycopgSyncStore, None]":
+    """Provide a clean psycopg sync Litestar store for each contract test."""
+    try:
+        yield _session_contract_psycopg_sync_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_psycopg_sync_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_adbc_store(
+    postgres_any_service: PostgresServiceProtocol,
+) -> "AsyncGenerator[AdbcStore, None]":
+    """Provide a session-scoped PostgreSQL-backed ADBC Litestar store with table created once per worker."""
     pytest.importorskip("adbc_driver_manager")
     pytest.importorskip("pyarrow")
     pytest.importorskip("litestar")
     config = AdbcConfig(
-        connection_config={"uri": _adbc_postgres_uri(postgres_service), "driver_name": "adbc_driver_postgresql"},
+        connection_config={"uri": _adbc_postgres_uri(postgres_any_service), "driver_name": "adbc_driver_postgresql"},
         extension_config=_STORE_EXTENSION_CONFIG,
     )
     store = AdbcStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        config.close_pool()
 
 
 @pytest.fixture
-def adk_store_asyncpg(postgres_service: PostgresService) -> "Callable[..., Any]":
+async def contract_adbc_store(_session_contract_adbc_store: "AdbcStore") -> "AsyncGenerator[AdbcStore, None]":
+    """Provide a clean PostgreSQL-backed ADBC Litestar store for each contract test."""
+    try:
+        yield _session_contract_adbc_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_adbc_store.delete_all()
+
+
+@pytest.fixture
+def adk_store_asyncpg(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build a fresh asyncpg ADK store with isolated tables per call."""
     pytest.importorskip("asyncpg")
     pytest.importorskip("google.adk")
@@ -773,7 +860,7 @@ def adk_store_asyncpg(postgres_service: PostgresService) -> "Callable[..., Any]"
     def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AsyncpgConfig(
-            connection_config=_postgres_connection_config(postgres_service),
+            connection_config=_postgres_connection_config(postgres_any_service),
             extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, AsyncpgADKStore(config)
@@ -782,7 +869,7 @@ def adk_store_asyncpg(postgres_service: PostgresService) -> "Callable[..., Any]"
 
 
 @pytest.fixture
-def adk_store_psqlpy(postgres_service: PostgresService) -> "Callable[..., Any]":
+def adk_store_psqlpy(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build a fresh psqlpy ADK store with isolated tables per call."""
     pytest.importorskip("psqlpy")
     pytest.importorskip("google.adk")
@@ -790,7 +877,7 @@ def adk_store_psqlpy(postgres_service: PostgresService) -> "Callable[..., Any]":
     def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PsqlpyConfig(
-            connection_config={"dsn": _psqlpy_dsn(postgres_service)},
+            connection_config={"dsn": _psqlpy_dsn(postgres_any_service)},
             extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PsqlpyADKStore(config)
@@ -799,7 +886,7 @@ def adk_store_psqlpy(postgres_service: PostgresService) -> "Callable[..., Any]":
 
 
 @pytest.fixture
-def adk_store_psycopg_async(postgres_service: PostgresService) -> "Callable[..., Any]":
+def adk_store_psycopg_async(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build a fresh psycopg async ADK store with isolated tables per call."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
@@ -808,7 +895,7 @@ def adk_store_psycopg_async(postgres_service: PostgresService) -> "Callable[...,
     def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PsycopgAsyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service), "autocommit": True},
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service), "autocommit": True},
             extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PsycopgAsyncADKStore(config)
@@ -817,7 +904,7 @@ def adk_store_psycopg_async(postgres_service: PostgresService) -> "Callable[...,
 
 
 @pytest.fixture
-def adk_store_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., Any]":
+def adk_store_psycopg_sync(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build a fresh psycopg sync ADK store with isolated tables per call."""
     pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
@@ -826,7 +913,7 @@ def adk_store_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., 
     def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PsycopgSyncConfig(
-            connection_config={"conninfo": _postgres_conninfo(postgres_service), "autocommit": True},
+            connection_config={"conninfo": _postgres_conninfo(postgres_any_service), "autocommit": True},
             extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PsycopgSyncADKStore(config)
@@ -890,7 +977,7 @@ def adk_store_cockroach_psycopg_sync(cockroachdb_service: CockroachDBService) ->
 
 
 @pytest.fixture
-def adk_store_adbc_postgres(postgres_service: PostgresService) -> "Callable[..., Any]":
+def adk_store_adbc_postgres(postgres_any_service: PostgresServiceProtocol) -> "Callable[..., Any]":
     """Build a fresh ADBC PostgreSQL ADK store with isolated tables per call."""
     pytest.importorskip("adbc_driver_manager")
     pytest.importorskip("pyarrow")
@@ -899,7 +986,7 @@ def adk_store_adbc_postgres(postgres_service: PostgresService) -> "Callable[...,
     def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AdbcConfig(
-            connection_config={"driver_name": "postgresql", "uri": _adbc_postgres_uri(postgres_service)},
+            connection_config={"driver_name": "postgresql", "uri": _adbc_postgres_uri(postgres_any_service)},
             extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         _ensure_adbc_store_driver_available(config)
@@ -937,6 +1024,11 @@ async def async_postgres_extension_case(
 
 
 __all__ = (
+    "_session_contract_adbc_store",
+    "_session_contract_asyncpg_store",
+    "_session_contract_psqlpy_store",
+    "_session_contract_psycopg_async_store",
+    "_session_contract_psycopg_sync_store",
     "adk_store_adbc_postgres",
     "adk_store_asyncpg",
     "adk_store_cockroach_asyncpg",

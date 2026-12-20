@@ -13,6 +13,8 @@ from tests.integration.adapters._shared._schema import ORACLE_CONTRACT_TABLE
 from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
+    _ensure_contract_table_async,
+    _ensure_contract_table_sync,
     _events_migration_config,
 )
 from tests.integration.fixtures.oracle import _oracle_pool_params
@@ -43,34 +45,34 @@ else:
 
 @pytest.fixture
 def contract_oracle_sync_driver(oracle_sync_config: "OracleSyncConfig") -> "Generator[OracleSyncDriver, None, None]":
-    """Provide a fresh Oracle sync driver for contract tests."""
+    """Provide a clean Oracle sync driver backed by the worker's contract table."""
     pytest.importorskip("oracledb")
     with oracle_sync_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(ORACLE_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.commit()
+        _ensure_contract_table_sync(driver, ORACLE_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, ORACLE_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_oracle_async_driver(
     oracle_async_config: "OracleAsyncConfig",
 ) -> "AsyncGenerator[OracleAsyncDriver, None]":
-    """Provide a fresh Oracle async driver for contract tests."""
+    """Provide a clean Oracle async driver backed by the worker's contract table."""
     pytest.importorskip("oracledb")
     async with oracle_async_config.provide_session() as driver:
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(ORACLE_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, ORACLE_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, ORACLE_CONTRACT_TABLE)
 
 
 @pytest.fixture
@@ -175,9 +177,11 @@ def migration_config_oracle_async(oracle_26ai_service: OracleService) -> "Callab
     return make
 
 
-@pytest.fixture
-async def contract_oracle_async_store(oracle_26ai_service: OracleService) -> "AsyncGenerator[OracleAsyncStore, None]":
-    """Provide a ready Oracle async Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_oracle_async_store(
+    oracle_26ai_service: OracleService,
+) -> "AsyncGenerator[OracleAsyncStore, None]":
+    """Provide a session-scoped Oracle async Litestar store with table created once per worker."""
     pytest.importorskip("oracledb")
     pytest.importorskip("litestar")
     config = OracleAsyncConfig(
@@ -185,16 +189,32 @@ async def contract_oracle_async_store(oracle_26ai_service: OracleService) -> "As
     )
     store = OracleAsyncStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    if config.connection_instance:
-        await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        if config.connection_instance:
+            await config.close_pool()
 
 
 @pytest.fixture
-async def contract_oracle_sync_store(oracle_26ai_service: OracleService) -> "AsyncGenerator[OracleSyncStore, None]":
-    """Provide a ready Oracle sync Litestar store for contract tests."""
+async def contract_oracle_async_store(
+    _session_contract_oracle_async_store: "OracleAsyncStore",
+) -> "AsyncGenerator[OracleAsyncStore, None]":
+    """Provide a clean Oracle async Litestar store for each contract test."""
+    try:
+        yield _session_contract_oracle_async_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_oracle_async_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_oracle_sync_store(
+    oracle_26ai_service: OracleService,
+) -> "AsyncGenerator[OracleSyncStore, None]":
+    """Provide a session-scoped Oracle sync Litestar store with table created once per worker."""
     pytest.importorskip("oracledb")
     pytest.importorskip("litestar")
     config = OracleSyncConfig(
@@ -202,11 +222,25 @@ async def contract_oracle_sync_store(oracle_26ai_service: OracleService) -> "Asy
     )
     store = OracleSyncStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    if config.connection_instance:
-        config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        if config.connection_instance:
+            config.close_pool()
+
+
+@pytest.fixture
+async def contract_oracle_sync_store(
+    _session_contract_oracle_sync_store: "OracleSyncStore",
+) -> "AsyncGenerator[OracleSyncStore, None]":
+    """Provide a clean Oracle sync Litestar store for each contract test."""
+    try:
+        yield _session_contract_oracle_sync_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_oracle_sync_store.delete_all()
 
 
 @pytest.fixture
@@ -244,6 +278,8 @@ def adk_store_oracle_sync(oracle_26ai_service: OracleService) -> "Callable[..., 
 
 
 __all__ = (
+    "_session_contract_oracle_async_store",
+    "_session_contract_oracle_sync_store",
     "adk_store_oracle_async",
     "adk_store_oracle_sync",
     "contract_oracle_async_driver",

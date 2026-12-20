@@ -14,7 +14,6 @@ from sqlspec.exceptions import SQLBuilderError
 from tests.conftest import requires_interpreted
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
 @requires_interpreted
 def test_adbc_postgresql_statement_stack_continue_on_error(adbc_postgresql_session: AdbcDriver) -> None:
@@ -37,7 +36,6 @@ def test_adbc_postgresql_statement_stack_continue_on_error(adbc_postgresql_sessi
     assert verify.get_data()[0]["total"] == 2
 
 
-@pytest.mark.xdist_group("sqlite")
 @pytest.mark.adbc
 @pytest.mark.parametrize("lock_method", ["for_update", "for_share", "for_update_skip_locked"])
 def test_adbc_unsupported_lock_raises(adbc_sqlite_session: AdbcDriver, lock_method: str) -> None:

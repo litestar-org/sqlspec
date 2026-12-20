@@ -18,7 +18,7 @@ from sqlspec.service import SQLSpecAsyncService
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.text import quote_identifier
 
-pytestmark = pytest.mark.xdist_group("postgres")
+pytestmark = pytest.mark.postgres
 
 
 def _reader(base: Any, adapter: str, name: str) -> Any:
@@ -178,8 +178,9 @@ async def test_derived_host_retains_dsn_connection_identity(adapter: str, postgr
 
     config_type = {"asyncpg": AsyncpgConfig, "psycopg": PsycopgAsyncConfig, "psqlpy": PsqlpyConfig}[adapter]
     service = postgres_service
+    userinfo = f"{service.user}:{service.password}" if service.password else service.user
     dsn = (
-        f"postgresql://{service.user}:{service.password}@writer.invalid:{service.port}/{service.database}"
+        f"postgresql://{userinfo}@writer.invalid:{service.port}/{service.database}"
         "?sslmode=disable&application_name=derived_dsn_identity"
     )
     primary = config_type(connection_config={"dsn": dsn})

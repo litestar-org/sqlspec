@@ -8,32 +8,17 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from sqlspec.utils.module_loader import import_optional_attr
-from tests.integration.adapters._shared._adk_cases import ADK_STORE_PARAMS, AdkStoreCase, AdkStoreCaseContext
-from tests.integration.adapters._shared._cases import (
-    ASYNC_DRIVER_PARAMS,
-    DRIVER_PARAMS,
-    SYNC_DRIVER_PARAMS,
-    DriverCase,
-    DriverCaseContext,
-)
+from tests.integration.adapters._shared._adk_cases import AdkStoreCase, AdkStoreCaseContext
+from tests.integration.adapters._shared._cases import DriverCase, DriverCaseContext
 from tests.integration.adapters._shared._events_cases import (
-    ASYNC_EVENTS_PARAMS,
-    ASYNC_LISTEN_NOTIFY_PARAMS,
-    SYNC_EVENTS_PARAMS,
-    SYNC_LISTEN_NOTIFY_PARAMS,
     EventsCase,
     EventsCaseContext,
     ListenNotifyCase,
     ListenNotifyCaseContext,
 )
-from tests.integration.adapters._shared._migration_cases import (
-    ASYNC_MIGRATION_PARAMS,
-    SYNC_MIGRATION_PARAMS,
-    MigrationCase,
-    MigrationCaseContext,
-)
+from tests.integration.adapters._shared._migration_cases import MigrationCase, MigrationCaseContext
 from tests.integration.adapters._shared._schema import ContractTable
-from tests.integration.adapters._shared._store_cases import STORE_PARAMS, StoreCase, StoreCaseContext
+from tests.integration.adapters._shared._store_cases import StoreCase, StoreCaseContext
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -52,16 +37,44 @@ _ADBC_DRIVER_MISSING_MARKERS = (
 )
 
 
+def _ensure_contract_table_sync(driver: Any, table: ContractTable) -> None:
+    """Ensure ``contract_items`` exists and is empty without running DDL on every test."""
+    try:
+        driver.execute(table.delete_sql)
+        driver.commit()
+    except Exception:
+        with contextlib.suppress(Exception):
+            driver.rollback()
+        driver.execute_script(table.create_sql)
+        driver.commit()
+
+
+async def _ensure_contract_table_async(driver: Any, table: ContractTable) -> None:
+    """Ensure ``contract_items`` exists and is empty without running DDL on every test."""
+    try:
+        await driver.execute(table.delete_sql)
+        await driver.commit()
+    except Exception:
+        with contextlib.suppress(Exception):
+            await driver.rollback()
+        await driver.execute_script(table.create_sql)
+        await driver.commit()
+
+
 @contextlib.contextmanager
 def _provide_adbc_contract_driver(config: "AdbcConfig", table: ContractTable) -> "Generator[AdbcDriver, None, None]":
     pytest.importorskip("adbc_driver_manager")
     pytest.importorskip("pyarrow")
     try:
         with config.provide_session() as driver:
-            driver.execute_script("DROP TABLE IF EXISTS contract_items")
-            driver.execute_script(table.create_sql)
-            driver.commit()
-            yield driver
+            _ensure_contract_table_sync(driver, table)
+            try:
+                yield driver
+            finally:
+                with contextlib.suppress(Exception):
+                    driver.rollback()
+                with contextlib.suppress(Exception):
+                    _ensure_contract_table_sync(driver, table)
     except Exception as exc:
         if any(marker in str(exc) for marker in _ADBC_DRIVER_MISSING_MARKERS):
             pytest.skip(f"ADBC driver not available: {exc}")
@@ -86,25 +99,25 @@ def _resolve_listen_notify_case(request: pytest.FixtureRequest, case: ListenNoti
     return ListenNotifyCaseContext(case=case, make_config=request.getfixturevalue(case.factory_fixture))
 
 
-@pytest.fixture(params=SYNC_EVENTS_PARAMS)
+@pytest.fixture
 def sync_events_case(request: pytest.FixtureRequest) -> EventsCaseContext:
     """Resolve a sync event-channel contract case by factory fixture name."""
     return _resolve_events_case(request, request.param)
 
 
-@pytest.fixture(params=ASYNC_EVENTS_PARAMS)
+@pytest.fixture
 def async_events_case(request: pytest.FixtureRequest) -> EventsCaseContext:
     """Resolve an async event-channel contract case by factory fixture name."""
     return _resolve_events_case(request, request.param)
 
 
-@pytest.fixture(params=SYNC_LISTEN_NOTIFY_PARAMS)
+@pytest.fixture
 def sync_listen_notify_case(request: pytest.FixtureRequest) -> ListenNotifyCaseContext:
     """Resolve a sync native LISTEN/NOTIFY contract case by factory fixture name."""
     return _resolve_listen_notify_case(request, request.param)
 
 
-@pytest.fixture(params=ASYNC_LISTEN_NOTIFY_PARAMS)
+@pytest.fixture
 def async_listen_notify_case(request: pytest.FixtureRequest) -> ListenNotifyCaseContext:
     """Resolve an async native LISTEN/NOTIFY contract case by factory fixture name."""
     return _resolve_listen_notify_case(request, request.param)
@@ -126,13 +139,13 @@ def _resolve_migration_case(request: pytest.FixtureRequest, case: MigrationCase)
     return MigrationCaseContext(case=case, make_config=request.getfixturevalue(case.factory_fixture))
 
 
-@pytest.fixture(params=SYNC_MIGRATION_PARAMS)
+@pytest.fixture
 def sync_migration_case(request: pytest.FixtureRequest) -> MigrationCaseContext:
     """Resolve a sync migration contract case by factory fixture name."""
     return _resolve_migration_case(request, request.param)
 
 
-@pytest.fixture(params=ASYNC_MIGRATION_PARAMS)
+@pytest.fixture
 def async_migration_case(request: pytest.FixtureRequest) -> MigrationCaseContext:
     """Resolve an async migration contract case by factory fixture name."""
     return _resolve_migration_case(request, request.param)
@@ -171,7 +184,7 @@ def _resolve_adk_store_case(request: pytest.FixtureRequest, case: AdkStoreCase) 
     return AdkStoreCaseContext(case=case, make_store=request.getfixturevalue(case.factory_fixture))
 
 
-@pytest.fixture(params=ADK_STORE_PARAMS)
+@pytest.fixture
 def adk_store_case(request: pytest.FixtureRequest) -> AdkStoreCaseContext:
     """Resolve an ADK store contract case by factory fixture name."""
     pytest.importorskip("google.adk")
@@ -188,7 +201,7 @@ def _resolve_store_case(request: pytest.FixtureRequest, case: StoreCase) -> Stor
     return StoreCaseContext(case=case, store=request.getfixturevalue(case.fixture_name))
 
 
-@pytest.fixture(params=STORE_PARAMS)
+@pytest.fixture
 def store_case(request: pytest.FixtureRequest) -> StoreCaseContext:
     """Resolve a Litestar store contract case by fixture name."""
     return _resolve_store_case(request, request.param)
@@ -202,14 +215,14 @@ def _resolve_driver_case(request: pytest.FixtureRequest, case: DriverCase) -> Dr
     return DriverCaseContext(case=case, driver=driver, make_config=make_config)
 
 
-@pytest.fixture(params=SYNC_DRIVER_PARAMS)
+@pytest.fixture
 def sync_driver_case(request: pytest.FixtureRequest) -> DriverCaseContext:
     """Resolve a sync driver contract case by fixture name."""
     case = request.param
     return _resolve_driver_case(request, case)
 
 
-@pytest.fixture(params=ASYNC_DRIVER_PARAMS)
+@pytest.fixture
 def async_driver_case(request: pytest.FixtureRequest) -> DriverCaseContext:
     """Resolve an async driver contract case by fixture name."""
     case = request.param
@@ -244,7 +257,7 @@ def async_lifecycle_driver_case(request: pytest.FixtureRequest) -> DriverCaseCon
     return _resolve_driver_case(request, case)
 
 
-@pytest.fixture(params=DRIVER_PARAMS)
+@pytest.fixture
 def driver_case(request: pytest.FixtureRequest) -> DriverCaseContext:
     """Resolve any driver contract case by fixture name for metadata-only contracts."""
     case = request.param
@@ -257,6 +270,8 @@ __all__ = (
     "_STORE_TABLE",
     "_adk_extension_config",
     "_ensure_adbc_store_driver_available",
+    "_ensure_contract_table_async",
+    "_ensure_contract_table_sync",
     "_events_migration_config",
     "_lifecycle_connection_config",
     "_provide_adbc_contract_driver",

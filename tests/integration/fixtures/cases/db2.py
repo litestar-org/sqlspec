@@ -1,5 +1,6 @@
 """IBM Db2 fixtures for shared adapter contract tests."""
 
+import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -11,6 +12,8 @@ from tests.integration.adapters._shared._schema import DB2_CONTRACT_TABLE
 from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
+    _ensure_contract_table_async,
+    _ensure_contract_table_sync,
     _events_migration_config,
 )
 
@@ -32,47 +35,34 @@ else:
     Db2SyncStore = import_optional_attr("sqlspec.adapters.db2.litestar", "Db2SyncStore")
 
 
-_DB2_CONTRACT_TABLE_EXISTS_SQL = (
-    "SELECT COUNT(*) FROM SYSCAT.TABLES WHERE TABSCHEMA = CURRENT SCHEMA AND TABNAME = 'CONTRACT_ITEMS'"
-)
-
-
-def _drop_db2_contract_table(driver: "Db2SyncDriver") -> None:
-    if driver.select_value(_DB2_CONTRACT_TABLE_EXISTS_SQL):
-        driver.execute_script("DROP TABLE contract_items")
-    driver.commit()
-
-
-async def _drop_db2_contract_table_async(driver: "Db2AsyncDriver") -> None:
-    if await driver.select_value(_DB2_CONTRACT_TABLE_EXISTS_SQL):
-        await driver.execute_script("DROP TABLE contract_items")
-    await driver.commit()
-
-
 @pytest.fixture
 def contract_db2_sync_driver(db2_sync_config: "Db2SyncConfig") -> "Generator[Db2SyncDriver, None, None]":
-    """Provide a fresh Db2 sync driver for contract tests."""
+    """Provide a clean Db2 sync driver backed by the session's contract table."""
     pytest.importorskip("ibm_db")
     with db2_sync_config.provide_session() as driver:
-        _drop_db2_contract_table(driver)
-        driver.execute_script(DB2_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        driver.rollback()
-        _drop_db2_contract_table(driver)
+        _ensure_contract_table_sync(driver, DB2_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, DB2_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_db2_async_driver(db2_async_config: "Db2AsyncConfig") -> "AsyncGenerator[Db2AsyncDriver, None]":
-    """Provide a fresh Db2 async driver for contract tests."""
+    """Provide a clean Db2 async driver backed by the session's contract table."""
     pytest.importorskip("ibm_db")
     async with db2_async_config.provide_session() as driver:
-        await _drop_db2_contract_table_async(driver)
-        await driver.execute_script(DB2_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        await driver.rollback()
-        await _drop_db2_contract_table_async(driver)
+        await _ensure_contract_table_async(driver, DB2_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, DB2_CONTRACT_TABLE)
 
 
 def _db2_config_options(
@@ -122,9 +112,11 @@ def lifecycle_config_db2_async(db2_connection_config: "dict[str, Any]") -> "Call
     return make
 
 
-@pytest.fixture
-async def contract_db2_sync_store(db2_connection_config: "dict[str, Any]") -> "AsyncGenerator[Db2SyncStore, None]":
-    """Provide a ready Db2 sync Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_db2_sync_store(
+    db2_connection_config: "dict[str, Any]",
+) -> "AsyncGenerator[Db2SyncStore, None]":
+    """Provide a session-scoped Db2 sync Litestar store with table created once per worker."""
     pytest.importorskip("ibm_db")
     pytest.importorskip("litestar")
     config = Db2SyncConfig(connection_config=dict(db2_connection_config), extension_config=_STORE_EXTENSION_CONFIG)
@@ -132,14 +124,29 @@ async def contract_db2_sync_store(db2_connection_config: "dict[str, Any]") -> "A
     await store.create_table()
     try:
         yield store
-        await store.delete_all()
     finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
         config.close_pool()
 
 
 @pytest.fixture
-async def contract_db2_async_store(db2_connection_config: "dict[str, Any]") -> "AsyncGenerator[Db2AsyncStore, None]":
-    """Provide a ready Db2 async Litestar store for contract tests."""
+async def contract_db2_sync_store(
+    _session_contract_db2_sync_store: "Db2SyncStore",
+) -> "AsyncGenerator[Db2SyncStore, None]":
+    """Provide a clean Db2 sync Litestar store for each contract test."""
+    try:
+        yield _session_contract_db2_sync_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_db2_sync_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_db2_async_store(
+    db2_connection_config: "dict[str, Any]",
+) -> "AsyncGenerator[Db2AsyncStore, None]":
+    """Provide a session-scoped Db2 async Litestar store with table created once per worker."""
     pytest.importorskip("ibm_db")
     pytest.importorskip("litestar")
     config = Db2AsyncConfig(connection_config=dict(db2_connection_config), extension_config=_STORE_EXTENSION_CONFIG)
@@ -147,9 +154,22 @@ async def contract_db2_async_store(db2_connection_config: "dict[str, Any]") -> "
     await store.create_table()
     try:
         yield store
-        await store.delete_all()
     finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
         await config.close_pool()
+
+
+@pytest.fixture
+async def contract_db2_async_store(
+    _session_contract_db2_async_store: "Db2AsyncStore",
+) -> "AsyncGenerator[Db2AsyncStore, None]":
+    """Provide a clean Db2 async Litestar store for each contract test."""
+    try:
+        yield _session_contract_db2_async_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_db2_async_store.delete_all()
 
 
 @pytest.fixture
@@ -255,6 +275,8 @@ def migration_config_db2_async(db2_connection_config: "dict[str, Any]") -> "Call
 
 
 __all__ = (
+    "_session_contract_db2_async_store",
+    "_session_contract_db2_sync_store",
     "adk_store_db2_async",
     "adk_store_db2_sync",
     "contract_db2_async_driver",

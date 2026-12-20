@@ -77,14 +77,20 @@ async def test_async_for_update_contract(async_capability_driver_case: DriverCas
     await assert_async_for_update_contract(async_capability_driver_case.driver, async_capability_driver_case.case)
 
 
-def test_sync_nested_transaction_contract(sync_driver_case: DriverCaseContext) -> None:
+@pytest.mark.parametrize("sync_capability_driver_case", sync_driver_params_with("supports_transactions"), indirect=True)
+def test_sync_nested_transaction_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync services and drivers nest transaction blocks through savepoints or refuse clearly."""
-    assert_sync_nested_transaction_contract(sync_driver_case.driver, sync_driver_case.case)
+    assert_sync_nested_transaction_contract(sync_capability_driver_case.driver, sync_capability_driver_case.case)
 
 
-async def test_async_nested_transaction_contract(async_driver_case: DriverCaseContext) -> None:
+@pytest.mark.parametrize(
+    "async_capability_driver_case", async_driver_params_with("supports_transactions"), indirect=True
+)
+async def test_async_nested_transaction_contract(async_capability_driver_case: DriverCaseContext) -> None:
     """Async services and drivers nest transaction blocks through savepoints or refuse clearly."""
-    await assert_async_nested_transaction_contract(async_driver_case.driver, async_driver_case.case)
+    await assert_async_nested_transaction_contract(
+        async_capability_driver_case.driver, async_capability_driver_case.case
+    )
 
 
 __all__ = (

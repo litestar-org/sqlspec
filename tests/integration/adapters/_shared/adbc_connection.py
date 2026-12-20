@@ -12,22 +12,18 @@ import pytest
 from sqlspec.adapters.adbc import AdbcConfig
 from sqlspec.exceptions import SQLSpecError
 from tests.integration.fixtures.adbc import xfail_if_driver_missing
+from tests.integration.fixtures.postgres import _adbc_postgres_uri
 
 if TYPE_CHECKING:
     from pytest_databases.docker.bigquery import BigQueryService
-    from pytest_databases.docker.postgres import PostgresService
+    from pytest_databases.types import PostgresServiceProtocol
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
 @xfail_if_driver_missing
-def test_connection(postgres_service: "PostgresService") -> None:
+def test_connection(postgres_any_service: "PostgresServiceProtocol") -> None:
     """Test raw ADBC connection creation to PostgreSQL."""
-    config = AdbcConfig(
-        connection_config={
-            "uri": f"postgresql://{postgres_service.user}:{postgres_service.password}@{postgres_service.host}:{postgres_service.port}/{postgres_service.database}"
-        }
-    )
+    config = AdbcConfig(connection_config={"uri": _adbc_postgres_uri(postgres_any_service)})
 
     with config.create_connection() as conn:
         assert conn is not None
@@ -36,7 +32,6 @@ def test_connection(postgres_service: "PostgresService") -> None:
             assert cur.fetchone() == (1,)
 
 
-@pytest.mark.xdist_group("duckdb")
 @pytest.mark.adbc
 @xfail_if_driver_missing
 def test_duckdb_connection() -> None:
@@ -50,7 +45,6 @@ def test_duckdb_connection() -> None:
             assert cur.fetchone() == (1,)
 
 
-@pytest.mark.xdist_group("sqlite")
 @pytest.mark.adbc
 @xfail_if_driver_missing
 def test_sqlite_connection() -> None:
@@ -87,15 +81,10 @@ def test_bigquery_connection(bigquery_service: "BigQueryService") -> None:
         pass
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
-def test_connection_info_retrieval(postgres_service: "PostgresService") -> None:
+def test_connection_info_retrieval(postgres_any_service: "PostgresServiceProtocol") -> None:
     """Test ADBC connection info retrieval used by dialect detection."""
-    config = AdbcConfig(
-        connection_config={
-            "uri": f"postgresql://{postgres_service.user}:{postgres_service.password}@{postgres_service.host}:{postgres_service.port}/{postgres_service.database}"
-        }
-    )
+    config = AdbcConfig(connection_config={"uri": _adbc_postgres_uri(postgres_any_service)})
 
     with config.create_connection() as conn:
         assert conn is not None
@@ -107,15 +96,10 @@ def test_connection_info_retrieval(postgres_service: "PostgresService") -> None:
             pass
 
 
-@pytest.mark.xdist_group("postgres")
 @pytest.mark.adbc
-def test_connection_transaction_handling(postgres_service: "PostgresService") -> None:
+def test_connection_transaction_handling(postgres_any_service: "PostgresServiceProtocol") -> None:
     """Test ADBC PostgreSQL explicit transaction plumbing."""
-    config = AdbcConfig(
-        connection_config={
-            "uri": f"postgresql://{postgres_service.user}:{postgres_service.password}@{postgres_service.host}:{postgres_service.port}/{postgres_service.database}"
-        }
-    )
+    config = AdbcConfig(connection_config={"uri": _adbc_postgres_uri(postgres_any_service)})
 
     with config.provide_session() as session:
         session.execute_script("""

@@ -14,6 +14,7 @@ from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _STORE_TABLE,
     _adk_extension_config,
+    _ensure_contract_table_sync,
     _events_migration_config,
 )
 from tests.integration.fixtures.mssql import (
@@ -49,50 +50,50 @@ else:
 def contract_arrow_odbc_mssql_driver(
     arrow_odbc_mssql_config: "ArrowOdbcConfig",
 ) -> "Generator[ArrowOdbcDriver, None, None]":
-    """Provide a fresh arrow-odbc driver backed by SQL Server."""
+    """Provide a clean arrow-odbc driver backed by the worker's contract table."""
     pytest.importorskip("arrow_odbc")
     pytest.importorskip("pyarrow")
     with arrow_odbc_mssql_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(MSSQL_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.commit()
+        _ensure_contract_table_sync(driver, MSSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, MSSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
 def contract_mssql_python_driver(
     mssql_python_config: "MssqlPythonConfig",
 ) -> "Generator[MssqlPythonDriver, None, None]":
-    """Provide a fresh mssql-python driver backed by SQL Server."""
+    """Provide a clean mssql-python driver backed by the worker's contract table."""
     pytest.importorskip("mssql_python")
     with mssql_python_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(MSSQL_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.commit()
+        _ensure_contract_table_sync(driver, MSSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, MSSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
 def contract_pymssql_driver(pymssql_config: "PymssqlConfig") -> "Generator[PymssqlDriver, None, None]":
-    """Provide a fresh pymssql driver backed by SQL Server."""
+    """Provide a clean pymssql driver backed by the worker's contract table."""
     pytest.importorskip("pymssql")
     with pymssql_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(MSSQL_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.commit()
+        _ensure_contract_table_sync(driver, MSSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, MSSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
@@ -168,9 +169,9 @@ def migration_config_pymssql(mssql_migration_connection_config: dict[str, Any]) 
     return make
 
 
-@pytest.fixture
-async def contract_arrow_odbc_store(mssql_service: MSSQLService) -> "AsyncGenerator[ArrowOdbcStore, None]":
-    """Provide a ready arrow-odbc SQL Server Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_arrow_odbc_store(mssql_service: MSSQLService) -> "AsyncGenerator[ArrowOdbcStore, None]":
+    """Provide a session-scoped arrow-odbc SQL Server Litestar store with table created once per worker."""
     pytest.importorskip("arrow_odbc")
     pytest.importorskip("pyarrow")
     pytest.importorskip("litestar")
@@ -188,17 +189,31 @@ async def contract_arrow_odbc_store(mssql_service: MSSQLService) -> "AsyncGenera
             )
             driver.commit()
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    with contextlib.suppress(Exception):
-        with config.provide_session() as driver:
-            driver.execute_script(
-                f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}; "
-                f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks;"
-            )
-            driver.commit()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        with contextlib.suppress(Exception):
+            with config.provide_session() as driver:
+                driver.execute_script(
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}; "
+                    f"IF OBJECT_ID(N'dbo.{_STORE_TABLE}_chunks', N'U') IS NOT NULL DROP TABLE dbo.{_STORE_TABLE}_chunks;"
+                )
+                driver.commit()
+        config.close_pool()
+
+
+@pytest.fixture
+async def contract_arrow_odbc_store(
+    _session_contract_arrow_odbc_store: "ArrowOdbcStore",
+) -> "AsyncGenerator[ArrowOdbcStore, None]":
+    """Provide a clean arrow-odbc SQL Server Litestar store for each contract test."""
+    try:
+        yield _session_contract_arrow_odbc_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_arrow_odbc_store.delete_all()
 
 
 @pytest.fixture
@@ -255,6 +270,7 @@ def adk_store_pymssql(mssql_service: MSSQLService) -> "Callable[..., Any]":
 
 
 __all__ = (
+    "_session_contract_arrow_odbc_store",
     "adk_store_arrow_odbc_mssql",
     "adk_store_mssql_python",
     "adk_store_pymssql",

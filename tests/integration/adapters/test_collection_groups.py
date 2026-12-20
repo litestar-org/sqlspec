@@ -6,7 +6,9 @@ import msgspec
 import pytest
 
 from tests.integration.adapters.conftest import (
+    _FAMILY_XDIST_GROUPS,
     _PRESERVED_CONTAINER_XDIST_GROUPS,
+    _WORKER_ISOLATED_FAMILIES,
     _case_family,
     pytest_collection_modifyitems,
 )
@@ -113,6 +115,12 @@ def test_collection_preserves_container_distinct_xdist_groups(
     ungrouped_snowflake = _StubAdapterItem.from_parent(
         request.session, name="test_ungrouped_snowflake", path=adapters_root / "snowflake" / "test_adbc.py"
     )
+    ungrouped_db2 = _StubAdapterItem.from_parent(
+        request.session, name="test_ungrouped_db2", path=adapters_root / "db2" / "test_driver.py"
+    )
+    ungrouped_pydrda = _StubAdapterItem.from_parent(
+        request.session, name="test_ungrouped_pydrda", path=adapters_root / "pydrda" / "test_driver.py"
+    )
     items.extend((
         default_oracle_item,
         oracle_18c_item,
@@ -122,20 +130,25 @@ def test_collection_preserves_container_distinct_xdist_groups(
         overridden_postgres,
         ungrouped_cockroach,
         ungrouped_snowflake,
+        ungrouped_db2,
+        ungrouped_pydrda,
     ))
 
     pytest_collection_modifyitems(pytestconfig, items)
 
     for item, expected_group in preserved_expectations:
         assert _xdist_groups(item) == [expected_group]
-    assert _xdist_groups(default_oracle_item) == ["oracle"]
+    assert _xdist_groups(default_oracle_item) == []
     assert _xdist_groups(oracle_18c_item) == ["oracle_18c"]
     assert _xdist_groups(oracle_adb_class_item) == ["oracle_adb"]
-    assert _xdist_groups(cloud_postgres_item) == ["postgres"]
-    assert _xdist_groups(ungrouped_postgres) == ["postgres"]
-    assert _xdist_groups(overridden_postgres) == ["postgres"]
-    assert _xdist_groups(ungrouped_cockroach) == ["cockroachdb"]
+    assert _xdist_groups(cloud_postgres_item) == []
+    assert _xdist_groups(ungrouped_postgres) == []
+    assert _xdist_groups(overridden_postgres) == []
+    assert _xdist_groups(ungrouped_cockroach) == []
     assert _xdist_groups(ungrouped_snowflake) == ["snowflake"]
+    assert _xdist_groups(ungrouped_db2) == ["db2"]
+    assert _xdist_groups(ungrouped_pydrda) == ["db2"]
+    assert _WORKER_ISOLATED_FAMILIES.isdisjoint(_FAMILY_XDIST_GROUPS)
 
 
 class _StubCaseId(msgspec.Struct, frozen=True, gc=False):

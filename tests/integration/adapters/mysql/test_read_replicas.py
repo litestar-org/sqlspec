@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from pytest_databases.docker.mysql import provide_mysql_service
+from pytest_databases.helpers import is_fixture_registered
 
 from sqlspec.adapters.aiomysql import AiomysqlConfig
 from sqlspec.adapters.asyncmy import AsyncmyConfig
@@ -20,24 +21,32 @@ if TYPE_CHECKING:
     from pytest_databases.docker.mysql import MySQLService
     from pytest_databases.types import XdistIsolationLevel
 
-pytestmark = [pytest.mark.integration, pytest.mark.mysql, pytest.mark.xdist_group("mysql")]
+pytestmark = [pytest.mark.integration, pytest.mark.mysql]
 
 
 @pytest.fixture(scope="session")
-def mysql_service(
-    docker_service: "DockerService",
-    mysql_user: str,
-    mysql_password: str,
-    mysql_root_password: str,
-    mysql_database: str,
-    xdist_mysql_isolation_level: "XdistIsolationLevel",
-) -> Generator["MySQLService", None, None]:
-    """Enable real GTID execution tracking for the causal-wait acceptance tests."""
+def mysql_read_replica_endpoints(request: pytest.FixtureRequest) -> Generator[tuple["MySQLService", "MySQLService"]]:
+    """Provide primary and replica MySQL endpoints with GTID replication enabled.
+
+    Uses pytest-databases' built-in ``mysql_replication_service`` when available (>=0.22.0) and
+    falls back to a GTID-enabled single container only on older pytest-databases installations.
+    """
+    if is_fixture_registered(request, "mysql_replication_service"):
+        replication = request.getfixturevalue("mysql_replication_service")
+        yield (replication.primary, replication.replica)
+        return
+
+    docker_service: DockerService = request.getfixturevalue("docker_service")
+    mysql_user: str = request.getfixturevalue("mysql_user")
+    mysql_password: str = request.getfixturevalue("mysql_password")
+    mysql_root_password: str = request.getfixturevalue("mysql_root_password")
+    mysql_database: str = request.getfixturevalue("mysql_database")
+    isolation_level: XdistIsolationLevel = request.getfixturevalue("xdist_mysql_isolation_level")
     with provide_mysql_service(
         docker_service,
         image="mysql:8.4",
         name="mysql-routing-gtid",
-        isolation_level=xdist_mysql_isolation_level,
+        isolation_level=isolation_level,
         platform=None,
         user=mysql_user,
         password=mysql_password,
@@ -45,7 +54,7 @@ def mysql_service(
         database=mysql_database,
         command=["--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--server-id=1"],
     ) as service:
-        yield service
+        yield (service, service)
 
 
 async def _resolve(value: Any) -> Any:
@@ -74,27 +83,37 @@ async def _session(config: Any, *, read_only: bool = False) -> AsyncGenerator[An
     ],
 )
 async def test_mysql_reader_checkout_persists_readonly_and_gtid_wait(
-    mysql_service: "MySQLService", config_type: type[Any], package: str
+    mysql_read_replica_endpoints: tuple["MySQLService", "MySQLService"], config_type: type[Any], package: str
 ) -> None:
     pytest.importorskip(package)
+    primary, replica = mysql_read_replica_endpoints
     options = {
-        "host": mysql_service.host,
-        "port": mysql_service.port,
-        "user": mysql_service.user,
-        "password": mysql_service.password,
-        "database": mysql_service.db,
+        "host": primary.host,
+        "port": primary.port,
+        "user": primary.user,
+        "password": primary.password,
+        "database": primary.db,
         "autocommit": True,
     }
     if config_type is MysqlConnectorSyncConfig:
         options.update(pool_size=1, pool_name="routing_" + uuid4().hex[:12], use_pure=True)
-    config = config_type(connection_config=options, replicas=[{"host": mysql_service.host}])
+    replica_spec: dict[str, Any] = {
+        "host": replica.host,
+        "port": replica.port,
+        "user": replica.user,
+        "password": replica.password,
+        "database": replica.db,
+    }
+    config = config_type(connection_config=options, replicas=[replica_spec])
     table = "reader_" + uuid4().hex[:12]
     try:
         async with _session(config) as writer:
             await _resolve(writer.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
             await _resolve(writer.execute(f"INSERT INTO {table} VALUES (%s)", (1,)))
+            applied = await _resolve(writer.select_value("SELECT @@GLOBAL.gtid_executed"))
         for _ in range(2):
             async with _session(config, read_only=True) as reader:
+                assert await _resolve(reader.wait_for_gtid_set(str(applied), timeout=5.0)) is True
                 assert await _resolve(reader.select_value(f"SELECT COUNT(*) FROM {table}")) == 1
                 with pytest.raises(ReadOnlyTransactionError):
                     await _resolve(reader.execute(f"INSERT INTO {table} VALUES (%s)", (2,)))
@@ -102,8 +121,6 @@ async def test_mysql_reader_checkout_persists_readonly_and_gtid_wait(
                     await _resolve(reader.wait_for_gtid_set("11111111-1111-1111-1111-111111111111:1", timeout=0.1))
                     is False
                 )
-                applied = await _resolve(reader.select_value("SELECT @@GLOBAL.gtid_executed"))
-                assert await _resolve(reader.wait_for_gtid_set(str(applied), timeout=0.1)) is True
                 with pytest.raises(ValueError, match="GTID"):
                     await _resolve(reader.wait_for_gtid_set("", timeout=0))
         async with _session(config) as writer:

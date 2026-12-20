@@ -3,6 +3,7 @@
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -10,7 +11,12 @@ from _pytest.mark.structures import ParameterSet
 
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.utils.tenant import TenantContext
-from tests.integration.adapters._shared import CONTRACT_OWNED_REMOVED_TEST_PATHS, behaviors, install_shared_tests
+from tests.integration.adapters._shared import (
+    CONTRACT_OWNED_REMOVED_TEST_PATHS,
+    _case_matches_family,
+    behaviors,
+    install_shared_tests,
+)
 from tests.integration.adapters._shared._adk_cases import AdkStoreCase, adk_store_params_with
 from tests.integration.adapters._shared._cases import (
     ACTIVE_DRIVER_CASES,
@@ -437,6 +443,99 @@ def test_contract_owned_removed_test_paths_do_not_exist() -> None:
     assert tuple(sorted(set(CONTRACT_OWNED_REMOVED_TEST_PATHS))) == CONTRACT_OWNED_REMOVED_TEST_PATHS
     resurrected = [rel for rel in CONTRACT_OWNED_REMOVED_TEST_PATHS if (repo_root / rel).exists()]
     assert resurrected == [], f"Retired duplicate test paths still exist on disk: {resurrected}"
+
+
+def test_install_shared_tests_filters_cases_before_parametrization() -> None:
+    """Shared test templates pre-filter case parameters to their owning family and omit empty suites."""
+    sqlite_ns: dict[str, Any] = {}
+    install_shared_tests(sqlite_ns, "sqlite")
+    duckdb_ns: dict[str, Any] = {}
+    install_shared_tests(duckdb_ns, "duckdb")
+
+    assert "test_async_driver_basics_contract" not in duckdb_ns
+    assert "test_async_driver_feature_parity_contract" not in sqlite_ns
+    assert "test_sync_driver_feature_row_format_contract" not in duckdb_ns
+    assert "test_async_native_metadata_contract" not in sqlite_ns
+
+    basics_marks = getattr(sqlite_ns["test_sync_driver_basics_contract"], "pytestmark", ())
+    parametrize_marks = [mark for mark in basics_marks if mark.name == "parametrize"]
+    assert len(parametrize_marks) == 1
+    assert parametrize_marks[0].args[0] == "sync_driver_case"
+    params = parametrize_marks[0].args[1]
+    assert params
+    assert all(_case_matches_family(param, "sqlite") for param in params)
+
+
+def test_integration_plugin_resolver_handles_embedded_postgres_and_containerless_runs() -> None:
+    """Embedded PostgreSQL runs avoid Docker plugins and sqlite/duckdb/adbc stay containerless."""
+    from tests.integration.conftest import _EMBEDDED_POSTGRES_PLUGIN, _resolve_integration_plugins
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    def _fake_config(args: list[str], *, only_backends: str = "", postgres_backend: str = "docker") -> Any:
+        options = {"--only-backends": only_backends, "postgres_backend": postgres_backend}
+        return SimpleNamespace(
+            args=args,
+            rootpath=repo_root,
+            getoption=lambda name, default=None: options.get(name, default),
+            getini=lambda _name: "",
+        )
+
+    embedded_plugins, embedded_modules = _resolve_integration_plugins(
+        _fake_config(
+            ["tests/integration/adapters/postgres/test_shared.py"],
+            only_backends="postgres",
+            postgres_backend="embedded",
+        )
+    )
+    assert embedded_plugins == (_EMBEDDED_POSTGRES_PLUGIN,)
+    assert embedded_modules is not None
+    assert "postgres" in embedded_modules
+    assert "adapter_cases" in embedded_modules
+
+    docker_plugins, _ = _resolve_integration_plugins(
+        _fake_config(
+            ["tests/integration/adapters/postgres/test_shared.py"], only_backends="postgres", postgres_backend="docker"
+        )
+    )
+    assert docker_plugins == ("pytest_databases.docker.postgres", "pytest_databases.docker.rustfs")
+
+    for target, backends in (
+        ("tests/integration/adapters/sqlite/test_shared.py", "sqlite"),
+        ("tests/integration/adapters/duckdb/test_shared.py", "duckdb"),
+        ("tests/integration/adapters/adbc/test_shared.py", ""),
+    ):
+        containerless_plugins, _ = _resolve_integration_plugins(_fake_config([target], only_backends=backends))
+        assert containerless_plugins == ()
+
+
+def test_postgres_fixture_helpers_support_embedded_trust_auth_and_template_setup() -> None:
+    """PostgreSQL fixture helpers format trust-auth URIs, GUCs, and template cloning cleanly."""
+    from tests.integration.fixtures import postgres as pg_fixtures
+
+    trust_service = cast(
+        "Any", SimpleNamespace(host="127.0.0.1", port=5432, user="postgres", password="", database="postgres")
+    )
+    auth_service = cast(
+        "Any", SimpleNamespace(host="127.0.0.1", port=5432, user="postgres", password="secret", database="postgres")
+    )
+
+    assert pg_fixtures._postgres_conninfo(trust_service) == "postgresql://postgres@127.0.0.1:5432/postgres"
+    assert pg_fixtures._psqlpy_dsn(trust_service) == "postgres://postgres@127.0.0.1:5432/postgres"
+    assert "password" not in pg_fixtures._postgres_connection_config(trust_service)
+    assert pg_fixtures._postgres_conninfo(auth_service) == "postgresql://postgres:secret@127.0.0.1:5432/postgres"
+    assert pg_fixtures._postgres_connection_config(auth_service)["password"] == "secret"
+
+    gucs = cast("Any", pg_fixtures.postgres_gucs).__wrapped__()
+    assert gucs == {"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}
+    assert cast("Any", pg_fixtures.embedded_postgres_conf).__wrapped__(gucs) == gucs
+    assert cast("Any", pg_fixtures.xdist_postgres_isolation_level).__wrapped__() == "template"
+    assert cast("Any", pg_fixtures.xdist_embedded_postgres_isolation_level).__wrapped__() == "template"
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in cast("Any", pg_fixtures.postgres_template_setup).__wrapped__()
+    assert (
+        "CREATE EXTENSION IF NOT EXISTS vector"
+        in cast("Any", pg_fixtures.embedded_postgres_template_setup).__wrapped__()
+    )
 
 
 __all__ = ()

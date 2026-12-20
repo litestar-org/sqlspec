@@ -10,12 +10,15 @@ import sqlspec.adapters.asyncmy.config as asyncmy_config_module
 from sqlspec.adapters.asyncmy._typing import AsyncmyDictCursor
 from sqlspec.adapters.asyncmy.config import (
     AsyncmyConfig,
+    AsyncmyDriverFeatures,
+    AsyncmyPoolParams,
     AsyncmySessionContext,
     _pool_config,
     _split_pool_config,
     build_connection_config,
 )
 from sqlspec.adapters.asyncmy.core import build_statement_config, default_statement_config
+from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
 
@@ -648,3 +651,23 @@ async def test_asyncmy_preserves_explicit_multi_statements_client_flag() -> None
 
     await config._ensure_connection(conn)
     conn._execute_command.assert_not_awaited()
+
+
+def test_asyncmy_pool_params_custom_statement_config_and_driver_features() -> None:
+    """Asyncmy PoolParams, custom StatementConfig, and default/partial driver features initialize cleanly."""
+    pool_parameters: AsyncmyPoolParams = {"host": "localhost", "port": 3306, "minsize": 5, "maxsize": 20, "echo": True}
+    features: AsyncmyDriverFeatures = {"json_serializer": lambda value: str(value)}
+
+    custom_statement_config = StatementConfig(dialect="custom")
+    config = AsyncmyConfig(
+        connection_config={"host": "localhost", "port": 3306, "database": "test_db", "custom": "value"},
+        statement_config=custom_statement_config,
+        driver_features={},
+    )
+    partial_config = AsyncmyConfig(connection_config=pool_parameters, driver_features=features)
+
+    assert config.connection_config["custom"] == "value"
+    assert config.statement_config.dialect == "custom"
+    assert callable(config.driver_features["json_serializer"])
+    assert callable(config.driver_features["json_deserializer"])
+    assert partial_config.driver_features["json_serializer"] is features["json_serializer"]

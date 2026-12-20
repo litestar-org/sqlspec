@@ -124,16 +124,9 @@ class DriverCaseContext:
     make_config: "Callable[..., DatabaseConfigProtocol[Any, Any, Any]] | None" = None
 
 
-SQLITE_XDIST_MARK = pytest.mark.xdist_group("sqlite")
-DUCKDB_XDIST_MARK = pytest.mark.xdist_group("duckdb")
-MYSQL_XDIST_MARK = pytest.mark.xdist_group("mysql")
-MSSQL_XDIST_MARK = pytest.mark.xdist_group("mssql")
-POSTGRES_XDIST_MARK = pytest.mark.xdist_group("postgres")
-COCKROACH_XDIST_MARK = pytest.mark.xdist_group("cockroachdb")
 ADBC_MARK = pytest.mark.adbc
 ARROW_ODBC_MARK = pytest.mark.arrow_odbc
 MSSQL_MARK = pytest.mark.mssql
-ORACLE_XDIST_MARK = pytest.mark.xdist_group("oracle")
 BIGQUERY_MARK = pytest.mark.bigquery
 BIGQUERY_XDIST_MARK = pytest.mark.xdist_group("bigquery")
 DB2_MARK = pytest.mark.db2
@@ -217,7 +210,6 @@ SYNC_DRIVER_CASES = (
         adapter="sqlite",
         dialect="sqlite",
         mode="sync",
-        marks=(SQLITE_XDIST_MARK,),
         supports_arrow=True,
         supports_native_row_streaming=True,
         supports_explain=True,
@@ -247,7 +239,6 @@ SYNC_DRIVER_CASES = (
         adapter="duckdb",
         dialect="duckdb",
         mode="sync",
-        marks=(DUCKDB_XDIST_MARK,),
         table=DUCKDB_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -278,7 +269,6 @@ SYNC_DRIVER_CASES = (
         adapter="mysqlconnector",
         dialect="mysql",
         mode="sync",
-        marks=(MYSQL_XDIST_MARK,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -313,7 +303,6 @@ SYNC_DRIVER_CASES = (
         adapter="pymysql",
         dialect="mysql",
         mode="sync",
-        marks=(MYSQL_XDIST_MARK,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -343,7 +332,6 @@ SYNC_DRIVER_CASES = (
         adapter="psycopg",
         dialect="postgres",
         mode="sync",
-        marks=(POSTGRES_XDIST_MARK,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -389,7 +377,6 @@ SYNC_DRIVER_CASES = (
         adapter="cockroach_psycopg",
         dialect="postgres",
         mode="sync",
-        marks=(COCKROACH_XDIST_MARK,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_savepoints=True,
@@ -466,7 +453,7 @@ SYNC_DRIVER_CASES = (
         adapter="adbc",
         dialect="postgres",
         mode="sync",
-        marks=(ADBC_MARK, POSTGRES_XDIST_MARK),
+        marks=(ADBC_MARK,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_savepoints=True,
@@ -492,7 +479,6 @@ SYNC_DRIVER_CASES = (
         adapter="oracledb",
         dialect="oracle",
         mode="sync",
-        marks=(ORACLE_XDIST_MARK,),
         table=ORACLE_CONTRACT_TABLE,
         supports_arrow=True,
         supports_execute_many=True,
@@ -535,7 +521,7 @@ SYNC_DRIVER_CASES = (
         adapter="arrow_odbc",
         dialect="mssql",
         mode="sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK, ARROW_ODBC_MARK),
+        marks=(MSSQL_MARK, ARROW_ODBC_MARK),
         table=MSSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_arrow_streaming=True,
@@ -555,7 +541,7 @@ SYNC_DRIVER_CASES = (
         adapter="mssql_python",
         dialect="tsql",
         mode="sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
+        marks=(MSSQL_MARK,),
         table=MSSQL_CONTRACT_TABLE,
         supports_savepoints=True,
         supports_table_fixtures_merge=True,
@@ -579,7 +565,7 @@ SYNC_DRIVER_CASES = (
         adapter="pymssql",
         dialect="tsql",
         mode="sync",
-        marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
+        marks=(MSSQL_MARK,),
         table=MSSQL_CONTRACT_TABLE,
         supports_execute_many=True,
         supports_savepoints=True,
@@ -809,7 +795,7 @@ ASYNC_DRIVER_CASES = (
         adapter="aiosqlite",
         dialect="sqlite",
         mode="async",
-        marks=(SQLITE_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         supports_arrow=True,
         supports_native_row_streaming=True,
         supports_explain=True,
@@ -839,7 +825,7 @@ ASYNC_DRIVER_CASES = (
         adapter="aiomysql",
         dialect="mysql",
         mode="async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -877,7 +863,7 @@ ASYNC_DRIVER_CASES = (
         adapter="asyncmy",
         dialect="mysql",
         mode="async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -915,7 +901,7 @@ ASYNC_DRIVER_CASES = (
         adapter="mysqlconnector",
         dialect="mysql",
         mode="async",
-        marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=MYSQL_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -948,7 +934,7 @@ ASYNC_DRIVER_CASES = (
         adapter="asyncpg",
         dialect="postgres",
         mode="async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_native_row_streaming=True,
@@ -991,7 +977,7 @@ ASYNC_DRIVER_CASES = (
         adapter="psqlpy",
         dialect="postgres",
         mode="async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -1030,7 +1016,7 @@ ASYNC_DRIVER_CASES = (
         adapter="psycopg",
         dialect="postgres",
         mode="async",
-        marks=(POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -1075,7 +1061,7 @@ ASYNC_DRIVER_CASES = (
         adapter="cockroach_asyncpg",
         dialect="postgres",
         mode="async",
-        marks=(COCKROACH_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_native_row_streaming=True,
@@ -1101,7 +1087,7 @@ ASYNC_DRIVER_CASES = (
         adapter="cockroach_psycopg",
         dialect="postgres",
         mode="async",
-        marks=(COCKROACH_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=POSTGRES_CONTRACT_TABLE,
         supports_arrow=True,
         supports_explain=True,
@@ -1132,7 +1118,7 @@ ASYNC_DRIVER_CASES = (
         adapter="oracledb",
         dialect="oracle",
         mode="async",
-        marks=(ORACLE_XDIST_MARK, pytest.mark.anyio),
+        marks=(pytest.mark.anyio,),
         table=ORACLE_CONTRACT_TABLE,
         supports_arrow=True,
         supports_execute_many=True,
@@ -1236,6 +1222,21 @@ def sync_driver_params_without(*capability_names: str) -> "tuple[ParameterSet, .
 def async_driver_params_without(*capability_names: str) -> "tuple[ParameterSet, ...]":
     """Return async driver params that opt out of all named capabilities."""
     return _driver_params_without(ASYNC_DRIVER_CASES, *capability_names)
+
+
+def _driver_params_with_extra_scope(cases: tuple[DriverCase, ...], scope: str) -> "tuple[ParameterSet, ...]":
+    prefix = f"{scope}:"
+    return _driver_params(tuple(case for case in cases if any(key.startswith(prefix) for key in case.extra_assertions)))
+
+
+def sync_driver_params_with_extra_scope(scope: str) -> "tuple[ParameterSet, ...]":
+    """Return sync driver params declaring at least one extra assertion under ``scope``."""
+    return _driver_params_with_extra_scope(SYNC_DRIVER_CASES, scope)
+
+
+def async_driver_params_with_extra_scope(scope: str) -> "tuple[ParameterSet, ...]":
+    """Return async driver params declaring at least one extra assertion under ``scope``."""
+    return _driver_params_with_extra_scope(ASYNC_DRIVER_CASES, scope)
 
 
 SYNC_DRIVER_PARAMS = _driver_params(SYNC_DRIVER_CASES)

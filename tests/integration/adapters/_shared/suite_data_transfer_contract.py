@@ -9,8 +9,10 @@ from sqlspec.typing import FSSPEC_INSTALLED, PYARROW_INSTALLED
 from tests.integration.adapters._shared._cases import (
     DriverCaseContext,
     async_driver_params_with,
+    async_driver_params_with_extra_scope,
     async_driver_params_without,
     sync_driver_params_with,
+    sync_driver_params_with_extra_scope,
     sync_driver_params_without,
 )
 from tests.integration.adapters._shared.behaviors.arrow import (
@@ -82,13 +84,17 @@ async def test_async_arrow_polars_contract(async_capability_driver_case: DriverC
     await assert_async_arrow_polars_contract(async_capability_driver_case.driver, async_capability_driver_case.case)
 
 
-@pytest.mark.parametrize("sync_capability_driver_case", sync_driver_params_with("supports_arrow"), indirect=True)
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with_extra_scope("arrow_specifics"), indirect=True
+)
 def test_sync_arrow_specifics_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync drivers run folded driver-specific Arrow proofs (type preservation, codecs, load)."""
     assert_sync_arrow_specifics_contract(sync_capability_driver_case.driver, sync_capability_driver_case.case)
 
 
-@pytest.mark.parametrize("async_capability_driver_case", async_driver_params_with("supports_arrow"), indirect=True)
+@pytest.mark.parametrize(
+    "async_capability_driver_case", async_driver_params_with_extra_scope("arrow_specifics"), indirect=True
+)
 async def test_async_arrow_specifics_contract(async_capability_driver_case: DriverCaseContext) -> None:
     """Async drivers run folded driver-specific Arrow proofs (type preservation, codecs, load)."""
     await assert_async_arrow_specifics_contract(async_capability_driver_case.driver, async_capability_driver_case.case)
@@ -164,14 +170,26 @@ async def test_async_load_from_records_contract(async_capability_driver_case: Dr
     )
 
 
-def test_sync_select_to_storage_local_contract(sync_driver_case: DriverCaseContext, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with("supports_arrow", "supports_storage_bridge"), indirect=True
+)
+def test_sync_select_to_storage_local_contract(sync_capability_driver_case: DriverCaseContext, tmp_path: Path) -> None:
     """Sync drivers stream multi-chunk and empty parameterized queries to local Parquet."""
-    assert_sync_select_to_storage_local_contract(sync_driver_case.driver, sync_driver_case.case, tmp_path)
+    assert_sync_select_to_storage_local_contract(
+        sync_capability_driver_case.driver, sync_capability_driver_case.case, tmp_path
+    )
 
 
-async def test_async_select_to_storage_local_contract(async_driver_case: DriverCaseContext, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "async_capability_driver_case", async_driver_params_with("supports_arrow", "supports_storage_bridge"), indirect=True
+)
+async def test_async_select_to_storage_local_contract(
+    async_capability_driver_case: DriverCaseContext, tmp_path: Path
+) -> None:
     """Async drivers stream multi-chunk and empty parameterized queries to local Parquet."""
-    await assert_async_select_to_storage_local_contract(async_driver_case.driver, async_driver_case.case, tmp_path)
+    await assert_async_select_to_storage_local_contract(
+        async_capability_driver_case.driver, async_capability_driver_case.case, tmp_path
+    )
 
 
 @pytest.mark.parametrize(

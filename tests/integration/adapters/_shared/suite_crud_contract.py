@@ -9,7 +9,9 @@ from tests.integration.adapters._shared._cases import (
     DriverCase,
     DriverCaseContext,
     async_driver_params_with,
+    async_driver_params_with_extra_scope,
     sync_driver_params_with,
+    sync_driver_params_with_extra_scope,
 )
 from tests.integration.adapters._shared._inputs import (
     EXCEPTION_VIOLATION_PARAMS,
@@ -196,14 +198,16 @@ async def test_async_execute_many_input_contract(async_capability_driver_case: D
     )
 
 
-@pytest.mark.parametrize("sync_capability_driver_case", sync_driver_params_with("supports_execute_many"), indirect=True)
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with_extra_scope("execute_many_specifics"), indirect=True
+)
 def test_sync_execute_many_specifics_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync drivers run folded driver-specific execute_many proofs (arrays/JSON/edge cases)."""
     assert_sync_execute_many_specifics_contract(sync_capability_driver_case.driver, sync_capability_driver_case.case)
 
 
 @pytest.mark.parametrize(
-    "async_capability_driver_case", async_driver_params_with("supports_execute_many"), indirect=True
+    "async_capability_driver_case", async_driver_params_with_extra_scope("execute_many_specifics"), indirect=True
 )
 async def test_async_execute_many_specifics_contract(async_capability_driver_case: DriverCaseContext) -> None:
     """Async drivers run folded driver-specific execute_many proofs (arrays/JSON/edge cases)."""

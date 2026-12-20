@@ -19,6 +19,8 @@ from tests.integration.adapters._shared._schema import (
 from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
+    _ensure_contract_table_async,
+    _ensure_contract_table_sync,
     _events_migration_config,
     _provide_adbc_contract_driver,
 )
@@ -69,23 +71,6 @@ else:
     TeradataDriverFeatures = import_optional_attr("sqlspec.adapters.teradata", "TeradataDriverFeatures")
 
 
-_PYDRDA_CONTRACT_TABLE_EXISTS_SQL = (
-    "SELECT COUNT(*) FROM SYSCAT.TABLES WHERE TABSCHEMA = CURRENT SCHEMA AND TABNAME = 'CONTRACT_ITEMS'"
-)
-
-
-def _drop_pydrda_contract_table(driver: "PydrdaSyncDriver") -> None:
-    if driver.select_value(_PYDRDA_CONTRACT_TABLE_EXISTS_SQL):
-        driver.execute_script("DROP TABLE contract_items")
-    driver.commit()
-
-
-async def _drop_pydrda_contract_table_async(driver: "PydrdaAsyncDriver") -> None:
-    if await driver.select_value(_PYDRDA_CONTRACT_TABLE_EXISTS_SQL):
-        await driver.execute_script("DROP TABLE contract_items")
-    await driver.commit()
-
-
 def _config_options(driver_features: object | None, connection_instance: object | None) -> "dict[str, Any]":
     options: dict[str, Any] = {}
     if driver_features is not None:
@@ -97,32 +82,34 @@ def _config_options(driver_features: object | None, connection_instance: object 
 
 @pytest.fixture
 def contract_pydrda_sync_driver(pydrda_sync_config: "PydrdaSyncConfig") -> "Generator[PydrdaSyncDriver, None, None]":
-    """Provide a fresh pyDRDA sync driver for contract tests."""
+    """Provide a clean pyDRDA sync driver backed by the session's contract table."""
     pytest.importorskip("drda")
     with pydrda_sync_config.provide_session() as driver:
-        _drop_pydrda_contract_table(driver)
-        driver.execute_script(DB2_CONTRACT_TABLE.create_sql)
-        driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            driver.rollback()
-        _drop_pydrda_contract_table(driver)
+        _ensure_contract_table_sync(driver, DB2_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, DB2_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_pydrda_async_driver(
     pydrda_async_config: "PydrdaAsyncConfig",
 ) -> "AsyncGenerator[PydrdaAsyncDriver, None]":
-    """Provide a fresh pyDRDA async driver for contract tests."""
+    """Provide a clean pyDRDA async driver backed by the session's contract table."""
     pytest.importorskip("drda")
     async with pydrda_async_config.provide_session() as driver:
-        await _drop_pydrda_contract_table_async(driver)
-        await driver.execute_script(DB2_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
-        with contextlib.suppress(Exception):
-            await driver.rollback()
-        await _drop_pydrda_contract_table_async(driver)
+        await _ensure_contract_table_async(driver, DB2_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, DB2_CONTRACT_TABLE)
 
 
 @pytest.fixture
@@ -161,11 +148,11 @@ def lifecycle_config_pydrda_async(pydrda_connection_config: "dict[str, Any]") ->
     return make
 
 
-@pytest.fixture
-async def contract_pydrda_sync_store(
+@pytest.fixture(scope="session")
+async def _session_contract_pydrda_sync_store(
     pydrda_connection_config: "dict[str, Any]",
 ) -> "AsyncGenerator[PydrdaSyncStore, None]":
-    """Provide a ready pyDRDA sync Litestar store for contract tests."""
+    """Provide a session-scoped pyDRDA sync Litestar store with table created once per worker."""
     pytest.importorskip("drda")
     pytest.importorskip("litestar")
     config = PydrdaSyncConfig(
@@ -175,17 +162,29 @@ async def contract_pydrda_sync_store(
     await store.create_table()
     try:
         yield store
+    finally:
         with contextlib.suppress(Exception):
             await store.delete_all()
-    finally:
         config.close_pool()
 
 
 @pytest.fixture
-async def contract_pydrda_async_store(
+async def contract_pydrda_sync_store(
+    _session_contract_pydrda_sync_store: "PydrdaSyncStore",
+) -> "AsyncGenerator[PydrdaSyncStore, None]":
+    """Provide a clean pyDRDA sync Litestar store for each contract test."""
+    try:
+        yield _session_contract_pydrda_sync_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_pydrda_sync_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_pydrda_async_store(
     pydrda_connection_config: "dict[str, Any]",
 ) -> "AsyncGenerator[PydrdaAsyncStore, None]":
-    """Provide a ready pyDRDA async Litestar store for contract tests."""
+    """Provide a session-scoped pyDRDA async Litestar store with table created once per worker."""
     pytest.importorskip("drda")
     pytest.importorskip("litestar")
     config = PydrdaAsyncConfig(
@@ -195,10 +194,22 @@ async def contract_pydrda_async_store(
     await store.create_table()
     try:
         yield store
+    finally:
         with contextlib.suppress(Exception):
             await store.delete_all()
-    finally:
         await config.close_pool()
+
+
+@pytest.fixture
+async def contract_pydrda_async_store(
+    _session_contract_pydrda_async_store: "PydrdaAsyncStore",
+) -> "AsyncGenerator[PydrdaAsyncStore, None]":
+    """Provide a clean pyDRDA async Litestar store for each contract test."""
+    try:
+        yield _session_contract_pydrda_async_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_pydrda_async_store.delete_all()
 
 
 @pytest.fixture
@@ -514,6 +525,8 @@ def lifecycle_config_sybase(sybase_connection_config: "dict[str, Any]") -> "Call
 
 
 __all__ = (
+    "_session_contract_pydrda_async_store",
+    "_session_contract_pydrda_sync_store",
     "adk_store_pydrda_async",
     "adk_store_pydrda_sync",
     "contract_adbc_gizmosql_duckdb_driver",

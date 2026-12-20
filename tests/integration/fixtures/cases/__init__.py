@@ -27,6 +27,8 @@ from tests.integration.fixtures.cases.cloud import (
     migration_config_spanner_sync,
 )
 from tests.integration.fixtures.cases.db2 import (
+    _session_contract_db2_async_store,
+    _session_contract_db2_sync_store,
     adk_store_db2_async,
     adk_store_db2_sync,
     contract_db2_async_driver,
@@ -41,6 +43,9 @@ from tests.integration.fixtures.cases.db2 import (
     migration_config_db2_sync,
 )
 from tests.integration.fixtures.cases.duckdb import (
+    _session_contract_adbc_duckdb_config,
+    _session_contract_duckdb_config,
+    _session_contract_duckdb_store,
     adk_store_adbc_duckdb,
     adk_store_duckdb,
     contract_adbc_duckdb_driver,
@@ -51,6 +56,8 @@ from tests.integration.fixtures.cases.duckdb import (
     migration_config_duckdb,
 )
 from tests.integration.fixtures.cases.enterprise import (
+    _session_contract_pydrda_async_store,
+    _session_contract_pydrda_sync_store,
     adk_store_pydrda_async,
     adk_store_pydrda_sync,
     contract_adbc_gizmosql_duckdb_driver,
@@ -78,6 +85,7 @@ from tests.integration.fixtures.cases.enterprise import (
     migration_config_teradata,
 )
 from tests.integration.fixtures.cases.mssql import (
+    _session_contract_arrow_odbc_store,
     adk_store_arrow_odbc_mssql,
     adk_store_mssql_python,
     adk_store_pymssql,
@@ -90,6 +98,11 @@ from tests.integration.fixtures.cases.mssql import (
     migration_config_pymssql,
 )
 from tests.integration.fixtures.cases.mysql import (
+    _session_contract_aiomysql_store,
+    _session_contract_asyncmy_store,
+    _session_contract_mysqlconnector_async_store,
+    _session_contract_mysqlconnector_sync_store,
+    _session_contract_pymysql_store,
     adk_store_aiomysql,
     adk_store_asyncmy,
     adk_store_mysqlconnector_async,
@@ -120,6 +133,8 @@ from tests.integration.fixtures.cases.mysql import (
     migration_config_pymysql,
 )
 from tests.integration.fixtures.cases.oracle import (
+    _session_contract_oracle_async_store,
+    _session_contract_oracle_sync_store,
     adk_store_oracle_async,
     adk_store_oracle_sync,
     contract_oracle_async_driver,
@@ -134,6 +149,11 @@ from tests.integration.fixtures.cases.oracle import (
     migration_config_oracle_sync,
 )
 from tests.integration.fixtures.cases.postgres import (
+    _session_contract_adbc_store,
+    _session_contract_asyncpg_store,
+    _session_contract_psqlpy_store,
+    _session_contract_psycopg_async_store,
+    _session_contract_psycopg_sync_store,
     adk_store_adbc_postgres,
     adk_store_asyncpg,
     adk_store_cockroach_asyncpg,
@@ -178,6 +198,11 @@ from tests.integration.fixtures.cases.postgres import (
     sync_postgres_extension_case,
 )
 from tests.integration.fixtures.cases.sqlite import (
+    _session_contract_adbc_sqlite_config,
+    _session_contract_aiosqlite_config,
+    _session_contract_aiosqlite_store,
+    _session_contract_sqlite_config,
+    _session_contract_sqlite_store,
     adk_store_adbc_sqlite,
     adk_store_aiosqlite,
     adk_store_sqlite,
@@ -197,6 +222,31 @@ from tests.integration.fixtures.cases.sqlite import (
 
 __all__ = (
     "_bigquery_contract_session",
+    "_session_contract_adbc_duckdb_config",
+    "_session_contract_adbc_sqlite_config",
+    "_session_contract_adbc_store",
+    "_session_contract_aiomysql_store",
+    "_session_contract_aiosqlite_config",
+    "_session_contract_aiosqlite_store",
+    "_session_contract_arrow_odbc_store",
+    "_session_contract_asyncmy_store",
+    "_session_contract_asyncpg_store",
+    "_session_contract_db2_async_store",
+    "_session_contract_db2_sync_store",
+    "_session_contract_duckdb_config",
+    "_session_contract_duckdb_store",
+    "_session_contract_mysqlconnector_async_store",
+    "_session_contract_mysqlconnector_sync_store",
+    "_session_contract_oracle_async_store",
+    "_session_contract_oracle_sync_store",
+    "_session_contract_psqlpy_store",
+    "_session_contract_psycopg_async_store",
+    "_session_contract_psycopg_sync_store",
+    "_session_contract_pydrda_async_store",
+    "_session_contract_pydrda_sync_store",
+    "_session_contract_pymysql_store",
+    "_session_contract_sqlite_config",
+    "_session_contract_sqlite_store",
     "adk_capability_store_case",
     "adk_store_adbc_duckdb",
     "adk_store_adbc_postgres",

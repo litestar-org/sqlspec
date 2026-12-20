@@ -13,6 +13,8 @@ from tests.integration.adapters._shared._schema import MYSQL_CONTRACT_TABLE
 from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
+    _ensure_contract_table_async,
+    _ensure_contract_table_sync,
     _events_migration_config,
 )
 
@@ -80,89 +82,79 @@ else:
 def contract_mysqlconnector_sync_driver(
     mysqlconnector_sync_config: "MysqlConnectorSyncConfig",
 ) -> "Generator[MysqlConnectorSyncDriver, None, None]":
-    """Provide a fresh mysql-connector sync driver for contract tests."""
+    """Provide a clean mysql-connector sync driver backed by the worker's contract table."""
     pytest.importorskip("mysql.connector")
     with mysqlconnector_sync_config.provide_session() as driver:
-        driver.execute("SET sql_notes = 0")
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(MYSQL_CONTRACT_TABLE.create_sql)
-        driver.execute("SET sql_notes = 1")
-        driver.commit()
-        yield driver
-        driver.execute("SET sql_notes = 0")
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute("SET sql_notes = 1")
-        driver.commit()
+        _ensure_contract_table_sync(driver, MYSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, MYSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
 def contract_pymysql_driver(pymysql_config: "PyMysqlConfig") -> "Generator[PyMysqlDriver, None, None]":
-    """Provide a fresh PyMySQL driver for contract tests."""
+    """Provide a clean PyMySQL driver backed by the worker's contract table."""
     pytest.importorskip("pymysql")
     with pymysql_config.provide_session() as driver:
-        driver.execute("SET sql_notes = 0")
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute_script(MYSQL_CONTRACT_TABLE.create_sql)
-        driver.execute("SET sql_notes = 1")
-        driver.commit()
-        yield driver
-        driver.execute("SET sql_notes = 0")
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        driver.execute("SET sql_notes = 1")
-        driver.commit()
+        _ensure_contract_table_sync(driver, MYSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, MYSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_aiomysql_driver(aiomysql_config: "AiomysqlConfig") -> "AsyncGenerator[AiomysqlDriver, None]":
-    """Provide a fresh aiomysql driver for contract tests."""
+    """Provide a clean aiomysql driver backed by the worker's contract table."""
     pytest.importorskip("aiomysql")
     async with aiomysql_config.provide_session() as driver:
-        await driver.execute("SET sql_notes = 0")
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(MYSQL_CONTRACT_TABLE.create_sql)
-        await driver.execute("SET sql_notes = 1")
-        await driver.commit()
-        yield driver
-        await driver.execute("SET sql_notes = 0")
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute("SET sql_notes = 1")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, MYSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, MYSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_asyncmy_driver(asyncmy_config: "AsyncmyConfig") -> "AsyncGenerator[AsyncmyDriver, None]":
-    """Provide a fresh AsyncMy driver for contract tests."""
+    """Provide a clean AsyncMy driver backed by the worker's contract table."""
     pytest.importorskip("asyncmy")
     async with asyncmy_config.provide_session() as driver:
-        await driver.execute("SET sql_notes = 0")
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(MYSQL_CONTRACT_TABLE.create_sql)
-        await driver.execute("SET sql_notes = 1")
-        await driver.commit()
-        yield driver
-        await driver.execute("SET sql_notes = 0")
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute("SET sql_notes = 1")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, MYSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, MYSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
 async def contract_mysqlconnector_async_driver(
     mysqlconnector_async_config: "MysqlConnectorAsyncConfig",
 ) -> "AsyncGenerator[MysqlConnectorAsyncDriver, None]":
-    """Provide a fresh mysql-connector async driver for contract tests."""
+    """Provide a clean mysql-connector async driver backed by the worker's contract table."""
     pytest.importorskip("mysql.connector")
     async with mysqlconnector_async_config.provide_session() as driver:
-        await driver.execute("SET sql_notes = 0")
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute_script(MYSQL_CONTRACT_TABLE.create_sql)
-        await driver.execute("SET sql_notes = 1")
-        await driver.commit()
-        yield driver
-        await driver.execute("SET sql_notes = 0")
-        await driver.execute_script("DROP TABLE IF EXISTS contract_items")
-        await driver.execute("SET sql_notes = 1")
-        await driver.commit()
+        await _ensure_contract_table_async(driver, MYSQL_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, MYSQL_CONTRACT_TABLE)
 
 
 @pytest.fixture
@@ -397,9 +389,9 @@ def migration_config_mysqlconnector_async(mysql_service: MySQLService) -> "Calla
     return make
 
 
-@pytest.fixture
-async def contract_aiomysql_store(mysql_service: MySQLService) -> "AsyncGenerator[AiomysqlStore, None]":
-    """Provide a ready aiomysql Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_aiomysql_store(mysql_service: MySQLService) -> "AsyncGenerator[AiomysqlStore, None]":
+    """Provide a session-scoped aiomysql Litestar store with table created once per worker."""
     pytest.importorskip("aiomysql")
     pytest.importorskip("litestar")
     config = AiomysqlConfig(
@@ -408,15 +400,29 @@ async def contract_aiomysql_store(mysql_service: MySQLService) -> "AsyncGenerato
     )
     store = AiomysqlStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
 
 
 @pytest.fixture
-async def contract_asyncmy_store(mysql_service: MySQLService) -> "AsyncGenerator[AsyncmyStore, None]":
-    """Provide a ready asyncmy Litestar store for contract tests."""
+async def contract_aiomysql_store(
+    _session_contract_aiomysql_store: "AiomysqlStore",
+) -> "AsyncGenerator[AiomysqlStore, None]":
+    """Provide a clean aiomysql Litestar store for each contract test."""
+    try:
+        yield _session_contract_aiomysql_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_aiomysql_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_asyncmy_store(mysql_service: MySQLService) -> "AsyncGenerator[AsyncmyStore, None]":
+    """Provide a session-scoped asyncmy Litestar store with table created once per worker."""
     pytest.importorskip("asyncmy")
     pytest.importorskip("litestar")
     config = AsyncmyConfig(
@@ -424,17 +430,31 @@ async def contract_asyncmy_store(mysql_service: MySQLService) -> "AsyncGenerator
     )
     store = AsyncmyStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
 
 
 @pytest.fixture
-async def contract_mysqlconnector_async_store(
+async def contract_asyncmy_store(
+    _session_contract_asyncmy_store: "AsyncmyStore",
+) -> "AsyncGenerator[AsyncmyStore, None]":
+    """Provide a clean asyncmy Litestar store for each contract test."""
+    try:
+        yield _session_contract_asyncmy_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_asyncmy_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_mysqlconnector_async_store(
     mysql_service: MySQLService,
 ) -> "AsyncGenerator[MysqlConnectorAsyncStore, None]":
-    """Provide a ready mysql-connector async Litestar store for contract tests."""
+    """Provide a session-scoped mysql-connector async Litestar store with table created once per worker."""
     pytest.importorskip("mysql.connector")
     pytest.importorskip("litestar")
     connection_config = _mysql_connection_config(mysql_service)
@@ -442,17 +462,31 @@ async def contract_mysqlconnector_async_store(
     config = MysqlConnectorAsyncConfig(connection_config=connection_config, extension_config=_STORE_EXTENSION_CONFIG)
     store = MysqlConnectorAsyncStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
 
 
 @pytest.fixture
-async def contract_mysqlconnector_sync_store(
+async def contract_mysqlconnector_async_store(
+    _session_contract_mysqlconnector_async_store: "MysqlConnectorAsyncStore",
+) -> "AsyncGenerator[MysqlConnectorAsyncStore, None]":
+    """Provide a clean mysql-connector async Litestar store for each contract test."""
+    try:
+        yield _session_contract_mysqlconnector_async_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_mysqlconnector_async_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_mysqlconnector_sync_store(
     mysql_service: MySQLService,
 ) -> "AsyncGenerator[MysqlConnectorSyncStore, None]":
-    """Provide a ready mysql-connector sync Litestar store for contract tests."""
+    """Provide a session-scoped mysql-connector sync Litestar store with table created once per worker."""
     pytest.importorskip("mysql.connector")
     pytest.importorskip("litestar")
     connection_config = _mysql_connection_config(mysql_service)
@@ -460,15 +494,29 @@ async def contract_mysqlconnector_sync_store(
     config = MysqlConnectorSyncConfig(connection_config=connection_config, extension_config=_STORE_EXTENSION_CONFIG)
     store = MysqlConnectorSyncStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        config.close_pool()
 
 
 @pytest.fixture
-async def contract_pymysql_store(mysql_service: MySQLService) -> "AsyncGenerator[PyMysqlStore, None]":
-    """Provide a ready PyMySQL Litestar store for contract tests."""
+async def contract_mysqlconnector_sync_store(
+    _session_contract_mysqlconnector_sync_store: "MysqlConnectorSyncStore",
+) -> "AsyncGenerator[MysqlConnectorSyncStore, None]":
+    """Provide a clean mysql-connector sync Litestar store for each contract test."""
+    try:
+        yield _session_contract_mysqlconnector_sync_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_mysqlconnector_sync_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_pymysql_store(mysql_service: MySQLService) -> "AsyncGenerator[PyMysqlStore, None]":
+    """Provide a session-scoped PyMySQL Litestar store with table created once per worker."""
     pytest.importorskip("pymysql")
     pytest.importorskip("litestar")
     config = PyMysqlConfig(
@@ -476,10 +524,24 @@ async def contract_pymysql_store(mysql_service: MySQLService) -> "AsyncGenerator
     )
     store = PyMysqlStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        config.close_pool()
+
+
+@pytest.fixture
+async def contract_pymysql_store(
+    _session_contract_pymysql_store: "PyMysqlStore",
+) -> "AsyncGenerator[PyMysqlStore, None]":
+    """Provide a clean PyMySQL Litestar store for each contract test."""
+    try:
+        yield _session_contract_pymysql_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_pymysql_store.delete_all()
 
 
 @pytest.fixture
@@ -574,6 +636,11 @@ def adk_store_pymysql(mysql_service: MySQLService) -> "Callable[..., Any]":
 
 
 __all__ = (
+    "_session_contract_aiomysql_store",
+    "_session_contract_asyncmy_store",
+    "_session_contract_mysqlconnector_async_store",
+    "_session_contract_mysqlconnector_sync_store",
+    "_session_contract_pymysql_store",
     "adk_store_aiomysql",
     "adk_store_asyncmy",
     "adk_store_mysqlconnector_async",

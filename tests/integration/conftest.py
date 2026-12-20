@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from pytest_databases import register_plugins
+from pytest_databases import register_plugins, resolve_postgres_backend
 
 import tests.integration.fixtures as fixtures_pkg
 from sqlspec.utils.module_loader import import_optional
@@ -13,6 +13,23 @@ from tests.fixtures.modules import module_is_available
 
 if TYPE_CHECKING:
     from pytest_databases.docker.rustfs import RustfsService
+    from pytest_databases.types import PostgresServiceProtocol
+
+_EMBEDDED_POSTGRES_PLUGIN = "pytest_databases.embedded.postgres"
+_DOCKER_POSTGRES_PLUGIN = "pytest_databases.docker.postgres"
+_EMBEDDED_POSTGRES_ALIAS_PLUGIN_NAME = "sqlspec_embedded_postgres_alias"
+
+
+class _EmbeddedPostgresServiceAliasPlugin:
+    """Expose ``postgres_service`` backed by ``postgres_any_service`` for embedded PostgreSQL runs."""
+
+    __slots__ = ()
+
+    @pytest.fixture(scope="session")
+    def postgres_service(self, postgres_any_service: "PostgresServiceProtocol") -> "PostgresServiceProtocol":
+        """Alias ``postgres_service`` to the active embedded PostgreSQL service."""
+        return postgres_any_service
+
 
 _DATABASE_PLUGINS: tuple[str, ...] = (
     "pytest_databases.docker.azure_blob",
@@ -134,6 +151,7 @@ _TENANT_COMMIT_BACKENDS: frozenset[str] = frozenset({
 })
 
 _DOCKER_FIXTURE_PLUGIN_MAP: dict[str, str] = {
+    "alloydb_omni_service": "pytest_databases.docker.postgres",
     "azure_blob_service": "pytest_databases.docker.azure_blob",
     "bigquery_service": "pytest_databases.docker.bigquery",
     "cockroachdb_service": "pytest_databases.docker.cockroachdb",
@@ -143,11 +161,20 @@ _DOCKER_FIXTURE_PLUGIN_MAP: dict[str, str] = {
     "gizmosql_service": "pytest_databases.docker.gizmosql",
     "mariadb_service": "pytest_databases.docker.mariadb",
     "mssql_service": "pytest_databases.docker.mssql",
+    "mysql_replication_service": "pytest_databases.docker.mysql",
     "mysql_service": "pytest_databases.docker.mysql",
     "oracle_18c_service": "pytest_databases.docker.oracle",
     "oracle_23ai_service": "pytest_databases.docker.oracle",
     "oracle_26ai_service": "pytest_databases.docker.oracle",
     "oracle_service": "pytest_databases.docker.oracle",
+    "paradedb_service": "pytest_databases.docker.postgres",
+    "pgbouncer_service": "pytest_databases.docker.postgres",
+    "pgbouncer_statement_service": "pytest_databases.docker.postgres",
+    "pgbouncer_transaction_service": "pytest_databases.docker.postgres",
+    "pgvector_service": "pytest_databases.docker.postgres",
+    "postgres_any_service": "pytest_databases.docker.postgres",
+    "postgres_logical_service": "pytest_databases.docker.postgres",
+    "postgres_replication_service": "pytest_databases.docker.postgres",
     "postgres_service": "pytest_databases.docker.postgres",
     "rustfs_bucket_name": "pytest_databases.docker.rustfs",
     "rustfs_default_bucket_name": "pytest_databases.docker.rustfs",
@@ -190,10 +217,14 @@ _ADAPTER_OPTIONAL_DRIVER_MODULES: dict[str, str] = {
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Import integration Docker and fixture plugins scoped to the requested backends and paths."""
-    selected_docker_plugins, selected_fixture_modules = _resolve_integration_plugins(config)
-    if selected_docker_plugins:
-        register_plugins(config, *selected_docker_plugins)
+    """Import integration Docker, embedded, and fixture plugins scoped to the requested backends and paths."""
+    selected_service_plugins, selected_fixture_modules = _resolve_integration_plugins(config)
+    if selected_service_plugins:
+        register_plugins(config, *selected_service_plugins)
+    if _EMBEDDED_POSTGRES_PLUGIN in selected_service_plugins and not config.pluginmanager.has_plugin(
+        _EMBEDDED_POSTGRES_ALIAS_PLUGIN_NAME
+    ):
+        config.pluginmanager.register(_EmbeddedPostgresServiceAliasPlugin(), name=_EMBEDDED_POSTGRES_ALIAS_PLUGIN_NAME)
 
     ordered_modules = sorted(
         pkgutil.iter_modules(fixtures_pkg.__path__), key=lambda item: (item.name == "adapter_cases", item.name)
@@ -213,11 +244,16 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Skip integration tests whose Docker service plugin was omitted for a containerless or scoped run."""
+    has_embedded_postgres = config.pluginmanager.has_plugin(_EMBEDDED_POSTGRES_PLUGIN)
     for item in items:
         fixturenames: tuple[str, ...] = getattr(item, "fixturenames", ())
         for fixture_name in fixturenames:
             required_plugin = _DOCKER_FIXTURE_PLUGIN_MAP.get(fixture_name)
-            if required_plugin is not None and not config.pluginmanager.has_plugin(required_plugin):
+            if required_plugin is None:
+                continue
+            if fixture_name in {"postgres_service", "postgres_any_service"} and has_embedded_postgres:
+                continue
+            if not config.pluginmanager.has_plugin(required_plugin):
                 item.add_marker(
                     pytest.mark.skip(
                         reason=f"Requires {required_plugin} fixture '{fixture_name}' (not loaded for scoped run)"
@@ -275,21 +311,31 @@ def _parse_only_backends(config: pytest.Config) -> set[str]:
     return {name.strip().lower() for name in raw_backends.split(",") if name.strip()}
 
 
-def _resolve_integration_plugins(config: pytest.Config) -> tuple[tuple[str, ...], set[str] | None]:
-    """Determine which Docker plugins and fixture modules are required for the current pytest invocation.
+def _all_database_plugins(postgres_backend: str) -> tuple[str, ...]:
+    """Return the full database plugin set with PostgreSQL routed to the selected backend."""
+    if postgres_backend != "embedded":
+        return _DATABASE_PLUGINS
+    return tuple(
+        _EMBEDDED_POSTGRES_PLUGIN if plugin == _DOCKER_POSTGRES_PLUGIN else plugin for plugin in _DATABASE_PLUGINS
+    )
 
-    Scopes plugin registration from ``--only-backends`` and positional test paths in
-    ``config.args`` so containerless runs (e.g. ``sqlite``/``duckdb``) load neither
-    Docker plugins nor unrelated backend fixture modules. Broad unscoped invocations
-    retain full plugin registration for backward compatibility.
+
+def _resolve_integration_plugins(config: pytest.Config) -> tuple[tuple[str, ...], set[str] | None]:
+    """Determine which service plugins and fixture modules are required for the current pytest invocation.
+
+    Scopes plugin registration from ``--only-backends``, ``--postgres-backend``, and positional
+    test paths in ``config.args`` so containerless runs (e.g. ``sqlite``/``duckdb`` or
+    ``--postgres-backend=embedded``) avoid loading unnecessary Docker plugins or unrelated
+    backend fixture modules. Broad unscoped invocations retain full plugin registration.
 
     Args:
         config: Active pytest configuration.
 
     Returns:
-        Tuple of ``(docker_plugins, allowed_fixture_modules)`` where
+        Tuple of ``(service_plugins, allowed_fixture_modules)`` where
         ``allowed_fixture_modules`` is ``None`` when all fixture modules remain eligible.
     """
+    postgres_backend = resolve_postgres_backend(config)
     explicit_backends = _parse_only_backends(config)
     normalized_targets = [_normalize_target_arg(arg, config.rootpath) for arg in config.args]
     integration_targets = [
@@ -305,7 +351,7 @@ def _resolve_integration_plugins(config: pytest.Config) -> tuple[tuple[str, ...]
             for target in integration_targets
         )
     ):
-        return _DATABASE_PLUGINS, None
+        return _all_database_plugins(postgres_backend), None
 
     active_backends: set[str] = set(explicit_backends)
     extra_docker_plugins: set[str] = set()
@@ -400,16 +446,20 @@ def _resolve_integration_plugins(config: pytest.Config) -> tuple[tuple[str, ...]
                 continue
 
         if not explicit_backends:
-            return _DATABASE_PLUGINS, None
+            return _all_database_plugins(postgres_backend), None
 
-    docker_plugins: set[str] = set(extra_docker_plugins)
+    service_plugins: set[str] = set(extra_docker_plugins)
     fixture_modules: set[str] = set(extra_fixture_modules)
     for backend in active_backends:
-        docker_plugins.update(_BACKEND_DOCKER_PLUGINS.get(backend, ()))
+        if backend == "postgres" and postgres_backend == "embedded":
+            service_plugins.add(_EMBEDDED_POSTGRES_PLUGIN)
+        else:
+            service_plugins.update(_BACKEND_DOCKER_PLUGINS.get(backend, ()))
         fixture_modules.update(_BACKEND_FIXTURE_MODULES.get(backend, ()))
 
     if needs_adapter_cases:
         fixture_modules.add("adapter_cases")
 
-    ordered_docker = tuple(plugin for plugin in _DATABASE_PLUGINS if plugin in docker_plugins)
-    return ordered_docker, fixture_modules
+    ordered_catalog = _all_database_plugins(postgres_backend)
+    ordered_plugins = tuple(plugin for plugin in ordered_catalog if plugin in service_plugins)
+    return ordered_plugins, fixture_modules

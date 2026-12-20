@@ -14,6 +14,8 @@ from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
     _ensure_adbc_store_driver_available,
+    _ensure_contract_table_async,
+    _ensure_contract_table_sync,
     _events_migration_config,
     _lifecycle_connection_config,
     _provide_adbc_contract_driver,
@@ -42,36 +44,101 @@ else:
     SqliteStore = import_optional_attr("sqlspec.adapters.sqlite.litestar", "SqliteStore")
 
 
-@pytest.fixture
-def contract_sqlite_driver(sqlite_config_regular_memory: SqliteConfig) -> "Generator[SqliteDriver, None, None]":
-    """Provide a fresh SQLite driver for contract tests."""
-    with sqlite_config_regular_memory.provide_session() as driver:
+@pytest.fixture(scope="session")
+def _session_contract_sqlite_config() -> "Generator[SqliteConfig, None, None]":
+    """Provide a session-scoped SQLite contract database with ``contract_items`` initialized once."""
+    config = SqliteConfig(
+        connection_config={
+            "database": f"file:contract_sqlite_{uuid4().hex}?mode=memory&cache=shared",
+            "uri": True,
+            "pool_min_size": 1,
+            "pool_max_size": 5,
+        }
+    )
+    with config.provide_session() as driver:
         driver.execute("PRAGMA foreign_keys = ON")
         driver.execute_script(DEFAULT_CONTRACT_TABLE.create_sql)
         driver.commit()
-        yield driver
+    try:
+        yield config
+    finally:
+        config.close_pool()
 
 
 @pytest.fixture
-def contract_adbc_sqlite_driver(adbc_sqlite_config: "AdbcConfig") -> "Generator[AdbcDriver, None, None]":
-    """Provide a fresh ADBC SQLite driver for contract tests."""
+def contract_sqlite_driver(_session_contract_sqlite_config: SqliteConfig) -> "Generator[SqliteDriver, None, None]":
+    """Provide a clean SQLite driver backed by the session-scoped contract table."""
+    with _session_contract_sqlite_config.provide_session() as driver:
+        driver.execute("PRAGMA foreign_keys = ON")
+        _ensure_contract_table_sync(driver, DEFAULT_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, DEFAULT_CONTRACT_TABLE)
+
+
+@pytest.fixture(scope="session")
+def _session_contract_adbc_sqlite_config(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> "Generator[AdbcConfig, None, None]":
+    """Provide a session-scoped ADBC SQLite config with ``contract_items`` initialized once."""
     pytest.importorskip("adbc_driver_manager")
     pytest.importorskip("pyarrow")
-    with _provide_adbc_contract_driver(adbc_sqlite_config, DEFAULT_CONTRACT_TABLE) as driver:
+    db_path = tmp_path_factory.mktemp("contract_adbc_sqlite") / "contract.db"
+    config = AdbcConfig(connection_config={"uri": f"file:{db_path}", "driver_name": "adbc_driver_sqlite"})
+    try:
+        yield config
+    finally:
+        config.close_pool()
+
+
+@pytest.fixture
+def contract_adbc_sqlite_driver(
+    _session_contract_adbc_sqlite_config: "AdbcConfig",
+) -> "Generator[AdbcDriver, None, None]":
+    """Provide a clean ADBC SQLite driver backed by the session-scoped contract table."""
+    pytest.importorskip("adbc_driver_manager")
+    pytest.importorskip("pyarrow")
+    with _provide_adbc_contract_driver(_session_contract_adbc_sqlite_config, DEFAULT_CONTRACT_TABLE) as driver:
         yield driver
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_aiosqlite_config() -> "AsyncGenerator[AiosqliteConfig, None]":
+    """Provide a session-scoped aiosqlite contract database with ``contract_items`` initialized once."""
+    pytest.importorskip("aiosqlite")
+    config = AiosqliteConfig()
+    async with config.provide_session() as driver:
+        await driver.execute("PRAGMA foreign_keys = ON")
+        await driver.execute_script(DEFAULT_CONTRACT_TABLE.create_sql)
+        await driver.commit()
+    try:
+        yield config
+    finally:
+        if config.connection_instance:
+            await config.close_pool()
+        config.connection_instance = None
 
 
 @pytest.fixture
 async def contract_aiosqlite_driver(
-    aiosqlite_session_config: "AiosqliteConfig",
+    _session_contract_aiosqlite_config: "AiosqliteConfig",
 ) -> "AsyncGenerator[AiosqliteDriver, None]":
-    """Provide a fresh aiosqlite driver for contract tests."""
+    """Provide a clean aiosqlite driver backed by the session-scoped contract table."""
     pytest.importorskip("aiosqlite")
-    async with aiosqlite_session_config.provide_session() as driver:
+    async with _session_contract_aiosqlite_config.provide_session() as driver:
         await driver.execute("PRAGMA foreign_keys = ON")
-        await driver.execute_script(DEFAULT_CONTRACT_TABLE.create_sql)
-        await driver.commit()
-        yield driver
+        await _ensure_contract_table_async(driver, DEFAULT_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                await driver.rollback()
+            with contextlib.suppress(Exception):
+                await _ensure_contract_table_async(driver, DEFAULT_CONTRACT_TABLE)
 
 
 @pytest.fixture
@@ -198,34 +265,63 @@ def migration_config_adbc_sqlite(tmp_path: Path) -> "Callable[..., Any]":
     return make
 
 
-@pytest.fixture
-async def contract_sqlite_store() -> "AsyncGenerator[SqliteStore, None]":
-    """Provide a ready SQLite Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_sqlite_store() -> "AsyncGenerator[SqliteStore, None]":
+    """Provide a session-scoped SQLite Litestar store with table created once per worker."""
     pytest.importorskip("litestar")
     config = SqliteConfig(
-        connection_config={"database": "file:contract_store_sqlite?mode=memory&cache=shared", "uri": True},
+        connection_config={
+            "database": f"file:contract_store_sqlite_{uuid4().hex}?mode=memory&cache=shared",
+            "uri": True,
+        },
         extension_config=_STORE_EXTENSION_CONFIG,
     )
     store = SqliteStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        config.close_pool()
 
 
 @pytest.fixture
-async def contract_aiosqlite_store() -> "AsyncGenerator[AiosqliteStore, None]":
-    """Provide a ready aiosqlite Litestar store for contract tests."""
+async def contract_sqlite_store(_session_contract_sqlite_store: "SqliteStore") -> "AsyncGenerator[SqliteStore, None]":
+    """Provide a clean SQLite Litestar store for each contract test."""
+    try:
+        yield _session_contract_sqlite_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_sqlite_store.delete_all()
+
+
+@pytest.fixture(scope="session")
+async def _session_contract_aiosqlite_store() -> "AsyncGenerator[AiosqliteStore, None]":
+    """Provide a session-scoped aiosqlite Litestar store with table created once per worker."""
     pytest.importorskip("aiosqlite")
     pytest.importorskip("litestar")
     config = AiosqliteConfig(connection_config={"database": ":memory:"}, extension_config=_STORE_EXTENSION_CONFIG)
     store = AiosqliteStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    await config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        await config.close_pool()
+
+
+@pytest.fixture
+async def contract_aiosqlite_store(
+    _session_contract_aiosqlite_store: "AiosqliteStore",
+) -> "AsyncGenerator[AiosqliteStore, None]":
+    """Provide a clean aiosqlite Litestar store for each contract test."""
+    try:
+        yield _session_contract_aiosqlite_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_aiosqlite_store.delete_all()
 
 
 @pytest.fixture
@@ -281,6 +377,11 @@ def adk_store_adbc_sqlite(tmp_path: Path) -> "Callable[..., Any]":
 
 
 __all__ = (
+    "_session_contract_adbc_sqlite_config",
+    "_session_contract_aiosqlite_config",
+    "_session_contract_aiosqlite_store",
+    "_session_contract_sqlite_config",
+    "_session_contract_sqlite_store",
     "adk_store_adbc_sqlite",
     "adk_store_aiosqlite",
     "adk_store_sqlite",

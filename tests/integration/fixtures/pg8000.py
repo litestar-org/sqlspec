@@ -9,7 +9,7 @@ from sqlspec.adapters.pg8000 import Pg8000Config, Pg8000ConnectionParams
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from pytest_databases.docker.postgres import PostgresService
+    from pytest_databases.types import PostgresServiceProtocol
 
     from sqlspec.adapters.pg8000 import Pg8000Driver
 
@@ -18,11 +18,11 @@ __all__ = ("pg8000_config", "pg8000_connection_config", "pg8000_session")
 
 @pytest.fixture(scope="session")
 def pg8000_connection_config(request: pytest.FixtureRequest) -> Pg8000ConnectionParams:
-    """Build pg8000 connection parameters from the shared PostgreSQL container service."""
+    """Build pg8000 connection parameters from the active PostgreSQL service."""
     try:
-        postgres_service = cast("PostgresService", request.getfixturevalue("postgres_service"))
+        postgres_service = cast("PostgresServiceProtocol", request.getfixturevalue("postgres_any_service"))
     except Exception as exc:
-        pytest.skip(f"PostgreSQL Docker service unavailable for pg8000 integration tests: {exc}")
+        pytest.skip(f"PostgreSQL service unavailable for pg8000 integration tests: {exc}")
     return {
         "host": postgres_service.host,
         "port": postgres_service.port,

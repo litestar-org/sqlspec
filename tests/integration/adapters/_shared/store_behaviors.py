@@ -1,8 +1,43 @@
 """Behavior helpers for shared Litestar session-store contract tests."""
 
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+
+async def _expire_store_keys(store: Any, *keys: str) -> None:
+    """Backdate ``expires_at`` for the given keys so database expiry queries observe expiration immediately."""
+    past = datetime.now(UTC) - timedelta(seconds=60)
+    config = store.config
+    dialect = getattr(store, "_dialect", None)
+    if dialect is not None and callable(getattr(dialect, "update_expires_at", None)):
+        if config.is_async:
+            async with config.provide_session() as driver:
+                for key in keys:
+                    sql, params = dialect.update_expires_at(key, past)
+                    await driver.execute(sql, params)
+                await driver.commit()
+        else:
+            with config.provide_session() as driver:
+                for key in keys:
+                    sql, params = dialect.update_expires_at(key, past)
+                    driver.execute(sql, params)
+                driver.commit()
+        return
+
+    encoder = getattr(store, "_encode_expires_at", None) or getattr(store, "_encode_session_expires_at", None)
+    encoded_past = encoder(past) if callable(encoder) else past
+    update_sql = f"UPDATE {store.table_name} SET expires_at = :expires_at WHERE session_id = :session_id"
+    if config.is_async:
+        async with config.provide_session() as driver:
+            for key in keys:
+                await driver.execute(update_sql, {"expires_at": encoded_past, "session_id": key})
+            await driver.commit()
+    else:
+        with config.provide_session() as driver:
+            for key in keys:
+                driver.execute(update_sql, {"expires_at": encoded_past, "session_id": key})
+            driver.commit()
 
 
 async def assert_store_create_table_contract(store: Any) -> None:
@@ -47,7 +82,10 @@ async def assert_store_expiration_int_contract(store: Any) -> None:
     await store.set("expiring_session", b"data", expires_in=60)
     assert await store.exists("expiring_session")
     await store.set("expiring_session", b"data", expires_in=1)
-    await asyncio.sleep(1.1)
+    remaining = await store.expires_in("expiring_session")
+    assert remaining is not None
+    assert remaining <= 1
+    await _expire_store_keys(store, "expiring_session")
     assert await store.get("expiring_session") is None
     assert not await store.exists("expiring_session")
 
@@ -57,7 +95,10 @@ async def assert_store_expiration_timedelta_contract(store: Any) -> None:
     await store.set("expiring_session", b"data", expires_in=timedelta(seconds=60))
     assert await store.exists("expiring_session")
     await store.set("expiring_session", b"data", expires_in=timedelta(seconds=1))
-    await asyncio.sleep(1.1)
+    remaining = await store.expires_in("expiring_session")
+    assert remaining is not None
+    assert remaining <= 1
+    await _expire_store_keys(store, "expiring_session")
     assert await store.get("expiring_session") is None
 
 
@@ -106,18 +147,18 @@ async def assert_store_expires_in_contract(store: Any) -> None:
 
 async def assert_store_expires_in_expired_contract(store: Any) -> None:
     """expires_in reports zero for an expired entry."""
-    await store.set("expired_session", b"data", expires_in=1)
-    await asyncio.sleep(1.1)
+    await store.set("expired_session", b"data", expires_in=60)
+    await _expire_store_keys(store, "expired_session")
     assert await store.expires_in("expired_session") == 0
 
 
 async def assert_store_cleanup_contract(store: Any) -> None:
     """delete_expired removes only expired entries."""
     await store.set("active_session", b"data", expires_in=60)
-    await store.set("expired_session_1", b"data", expires_in=1)
-    await store.set("expired_session_2", b"data", expires_in=1)
+    await store.set("expired_session_1", b"data", expires_in=60)
+    await store.set("expired_session_2", b"data", expires_in=60)
     await store.set("permanent_session", b"data")
-    await asyncio.sleep(1.1)
+    await _expire_store_keys(store, "expired_session_1", "expired_session_2")
     assert await store.delete_expired() == 2
     assert await store.exists("active_session")
     assert await store.exists("permanent_session")

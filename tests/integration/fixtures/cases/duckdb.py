@@ -13,6 +13,7 @@ from tests.integration.fixtures.cases._common import (
     _STORE_EXTENSION_CONFIG,
     _adk_extension_config,
     _ensure_adbc_store_driver_available,
+    _ensure_contract_table_sync,
     _events_migration_config,
     _lifecycle_connection_config,
     _provide_adbc_contract_driver,
@@ -37,23 +38,58 @@ else:
     DuckDBStore = import_optional_attr("sqlspec.adapters.duckdb.litestar", "DuckDBStore")
 
 
-@pytest.fixture
-def contract_duckdb_driver(duckdb_basic_config: "DuckDBConfig") -> "Generator[DuckDBDriver, None, None]":
-    """Provide a fresh DuckDB driver for contract tests."""
+@pytest.fixture(scope="session")
+def _session_contract_duckdb_config() -> "Generator[DuckDBConfig, None, None]":
+    """Provide a session-scoped DuckDB contract database with ``contract_items`` initialized once."""
     pytest.importorskip("duckdb")
-    with duckdb_basic_config.provide_session() as driver:
-        driver.execute_script("DROP TABLE IF EXISTS contract_items")
+    config = DuckDBConfig(connection_config={"database": ":memory:"})
+    with config.provide_session() as driver:
         driver.execute_script(DUCKDB_CONTRACT_TABLE.create_sql)
         driver.commit()
-        yield driver
+    try:
+        yield config
+    finally:
+        config.close_pool()
 
 
 @pytest.fixture
-def contract_adbc_duckdb_driver(adbc_duckdb_config: "AdbcConfig") -> "Generator[AdbcDriver, None, None]":
-    """Provide a fresh ADBC DuckDB driver for contract tests."""
+def contract_duckdb_driver(_session_contract_duckdb_config: "DuckDBConfig") -> "Generator[DuckDBDriver, None, None]":
+    """Provide a clean DuckDB driver backed by the session-scoped contract table."""
+    pytest.importorskip("duckdb")
+    with _session_contract_duckdb_config.provide_session() as driver:
+        _ensure_contract_table_sync(driver, DUCKDB_CONTRACT_TABLE)
+        try:
+            yield driver
+        finally:
+            with contextlib.suppress(Exception):
+                driver.rollback()
+            with contextlib.suppress(Exception):
+                _ensure_contract_table_sync(driver, DUCKDB_CONTRACT_TABLE)
+
+
+@pytest.fixture(scope="session")
+def _session_contract_adbc_duckdb_config(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> "Generator[AdbcConfig, None, None]":
+    """Provide a session-scoped ADBC DuckDB config isolated per worker."""
     pytest.importorskip("adbc_driver_manager")
     pytest.importorskip("pyarrow")
-    with _provide_adbc_contract_driver(adbc_duckdb_config, DUCKDB_CONTRACT_TABLE) as driver:
+    db_path = tmp_path_factory.mktemp("contract_adbc_duckdb") / "contract.duckdb"
+    config = AdbcConfig(connection_config={"driver_name": "adbc_driver_duckdb.dbapi.connect", "path": str(db_path)})
+    try:
+        yield config
+    finally:
+        config.close_pool()
+
+
+@pytest.fixture
+def contract_adbc_duckdb_driver(
+    _session_contract_adbc_duckdb_config: "AdbcConfig",
+) -> "Generator[AdbcDriver, None, None]":
+    """Provide a clean ADBC DuckDB driver backed by the session-scoped contract table."""
+    pytest.importorskip("adbc_driver_manager")
+    pytest.importorskip("pyarrow")
+    with _provide_adbc_contract_driver(_session_contract_adbc_duckdb_config, DUCKDB_CONTRACT_TABLE) as driver:
         yield driver
 
 
@@ -122,21 +158,33 @@ def migration_config_duckdb(tmp_path: Path) -> "Callable[..., Any]":
     return make
 
 
-@pytest.fixture
-async def contract_duckdb_store(tmp_path: Path) -> "AsyncGenerator[DuckDBStore, None]":
-    """Provide a ready DuckDB Litestar store for contract tests."""
+@pytest.fixture(scope="session")
+async def _session_contract_duckdb_store(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> "AsyncGenerator[DuckDBStore, None]":
+    """Provide a session-scoped DuckDB Litestar store with table created once per worker."""
     pytest.importorskip("duckdb")
     pytest.importorskip("litestar")
-    config = DuckDBConfig(
-        connection_config={"database": str(tmp_path / f"store_{uuid4().hex}.duckdb")},
-        extension_config=_STORE_EXTENSION_CONFIG,
-    )
+    db_path = tmp_path_factory.mktemp("contract_duckdb_store") / "store.duckdb"
+    config = DuckDBConfig(connection_config={"database": str(db_path)}, extension_config=_STORE_EXTENSION_CONFIG)
     store = DuckDBStore(config)
     await store.create_table()
-    yield store
-    with contextlib.suppress(Exception):
-        await store.delete_all()
-    config.close_pool()
+    try:
+        yield store
+    finally:
+        with contextlib.suppress(Exception):
+            await store.delete_all()
+        config.close_pool()
+
+
+@pytest.fixture
+async def contract_duckdb_store(_session_contract_duckdb_store: "DuckDBStore") -> "AsyncGenerator[DuckDBStore, None]":
+    """Provide a clean DuckDB Litestar store for each contract test."""
+    try:
+        yield _session_contract_duckdb_store
+    finally:
+        with contextlib.suppress(Exception):
+            await _session_contract_duckdb_store.delete_all()
 
 
 @pytest.fixture
@@ -176,6 +224,9 @@ def adk_store_adbc_duckdb(tmp_path: Path) -> "Callable[..., Any]":
 
 
 __all__ = (
+    "_session_contract_adbc_duckdb_config",
+    "_session_contract_duckdb_config",
+    "_session_contract_duckdb_store",
     "adk_store_adbc_duckdb",
     "adk_store_duckdb",
     "contract_adbc_duckdb_driver",
