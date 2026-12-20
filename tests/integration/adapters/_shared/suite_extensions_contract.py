@@ -26,6 +26,7 @@ from tests.integration.adapters._shared.adk_behaviors import (
     assert_adk_list_sessions_option_validation_contract,
     assert_adk_list_sessions_ordering_contract,
     assert_adk_list_sessions_paging_contract,
+    assert_adk_owner_id_column_contract,
     assert_adk_reads_empty_when_tables_missing_contract,
     assert_adk_session_round_trip_contract,
     assert_adk_update_session_state_contract,
@@ -60,6 +61,7 @@ from tests.integration.adapters._shared.postgres_extension_behaviors import (
 )
 from tests.integration.adapters._shared.store_behaviors import (
     assert_store_cleanup_contract,
+    assert_store_concurrent_access_contract,
     assert_store_context_manager_contract,
     assert_store_create_table_contract,
     assert_store_delete_all_contract,
@@ -73,6 +75,7 @@ from tests.integration.adapters._shared.store_behaviors import (
     assert_store_expires_in_expired_contract,
     assert_store_get_nonexistent_contract,
     assert_store_large_data_contract,
+    assert_store_litestar_registry_contract,
     assert_store_no_expiration_contract,
     assert_store_renew_for_contract,
     assert_store_renew_for_non_positive_contract,
@@ -82,7 +85,7 @@ from tests.integration.adapters._shared.store_behaviors import (
     assert_store_upsert_expiration_change_contract,
 )
 
-_EVENTS_QUEUE_FAMILIES = frozenset({"db2", "duckdb", "mssql", "mysql", "oracle", "postgres", "sqlite"})
+_EVENTS_QUEUE_FAMILIES = frozenset({"db2", "duckdb", "mssql", "mysql", "oracle", "postgres", "pydrda", "sqlite"})
 _POSTGRES_ONLY_FAMILIES = frozenset({"postgres"})
 
 TEST_FAMILIES: dict[str, frozenset[str]] = {
@@ -203,6 +206,11 @@ async def test_adk_reads_empty_when_tables_missing_contract(adk_store_case: AdkS
     await assert_adk_reads_empty_when_tables_missing_contract(adk_store_case.make_store)
 
 
+async def test_adk_owner_id_column_contract(adk_store_case: AdkStoreCaseContext) -> None:
+    """ADK stores parse, create, and persist configured owner_id_column values."""
+    await assert_adk_owner_id_column_contract(adk_store_case.make_store)
+
+
 async def test_store_create_table_contract(store_case: StoreCaseContext) -> None:
     """Stores expose the configured session table name."""
     await assert_store_create_table_contract(store_case.store)
@@ -310,6 +318,18 @@ async def test_store_exists_contract(store_case: StoreCaseContext) -> None:
 async def test_store_context_manager_contract(store_case: StoreCaseContext) -> None:
     """Stores support async context-manager usage."""
     await assert_store_context_manager_contract(store_case.store)
+
+
+async def test_store_litestar_registry_contract(store_case: StoreCaseContext) -> None:
+    """Stores satisfy Litestar's Store protocol and StoreRegistry registration."""
+    await assert_store_litestar_registry_contract(store_case.store)
+
+
+async def test_store_concurrent_access_contract(store_case: StoreCaseContext) -> None:
+    """Stores serve concurrent reads and, when supported, concurrent writes cleanly."""
+    await assert_store_concurrent_access_contract(
+        store_case.store, concurrent_writes=store_case.case.supports_concurrent_writes
+    )
 
 
 def test_sync_events_queue_lifecycle_contract(sync_events_case: EventsCaseContext) -> None:
@@ -491,6 +511,7 @@ __all__ = (
     "test_adk_list_sessions_option_validation_contract",
     "test_adk_list_sessions_ordering_contract",
     "test_adk_list_sessions_paging_contract",
+    "test_adk_owner_id_column_contract",
     "test_adk_reads_empty_when_tables_missing_contract",
     "test_adk_session_round_trip_contract",
     "test_adk_update_session_state_contract",
@@ -508,6 +529,7 @@ __all__ = (
     "test_async_pgvector_contract",
     "test_async_pgvector_detection_contract",
     "test_store_cleanup_contract",
+    "test_store_concurrent_access_contract",
     "test_store_context_manager_contract",
     "test_store_create_table_contract",
     "test_store_delete_all_contract",
@@ -521,6 +543,7 @@ __all__ = (
     "test_store_expires_in_expired_contract",
     "test_store_get_nonexistent_contract",
     "test_store_large_data_contract",
+    "test_store_litestar_registry_contract",
     "test_store_no_expiration_contract",
     "test_store_renew_for_contract",
     "test_store_renew_for_non_positive_contract",

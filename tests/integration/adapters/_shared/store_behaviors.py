@@ -46,7 +46,6 @@ async def assert_store_expiration_int_contract(store: Any) -> None:
     """Stores expire entries after an integer-second TTL."""
     await store.set("expiring_session", b"data", expires_in=60)
     assert await store.exists("expiring_session")
-    # The short TTL may elapse during a slow write; only require the expired state afterwards.
     await store.set("expiring_session", b"data", expires_in=1)
     await asyncio.sleep(1.1)
     assert await store.get("expiring_session") is None
@@ -192,3 +191,30 @@ async def assert_store_context_manager_contract(store: Any) -> None:
     async with store:
         await store.set("ctx_session", b"data")
     assert await store.get("ctx_session") == b"data"
+
+
+async def assert_store_litestar_registry_contract(store: Any) -> None:
+    """Stores satisfy Litestar's nominal Store interface and StoreRegistry registration."""
+    from litestar.stores.base import Store
+    from litestar.stores.registry import StoreRegistry
+
+    registry = StoreRegistry()
+    assert isinstance(store, Store)
+    registry.register("sessions", store)
+    assert registry.get("sessions") is store
+
+    async with store as value:
+        assert value is None
+
+
+async def assert_store_concurrent_access_contract(store: Any, *, concurrent_writes: bool = False) -> None:
+    """Stores serve concurrent reads and, when supported, concurrent writes cleanly."""
+    if concurrent_writes:
+        await asyncio.gather(*(store.set(f"conc_session_{idx}", f"data_{idx}".encode()) for idx in range(10)))
+    else:
+        for idx in range(10):
+            await store.set(f"conc_session_{idx}", f"data_{idx}".encode())
+
+    results = await asyncio.gather(*(store.get(f"conc_session_{idx}") for idx in range(10)))
+    for idx, result in enumerate(results):
+        assert result == f"data_{idx}".encode()

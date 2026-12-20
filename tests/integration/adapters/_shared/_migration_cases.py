@@ -11,14 +11,21 @@ from tests.integration.adapters._shared._cases import (
     DB2_MARK,
     DB2_XDIST_MARK,
     DUCKDB_XDIST_MARK,
+    GIZMOSQL_XDIST_MARK,
     MSSQL_MARK,
     MSSQL_XDIST_MARK,
     MYSQL_XDIST_MARK,
     ORACLE_XDIST_MARK,
     POSTGRES_XDIST_MARK,
+    PYDRDA_MARK,
+    PYDRDA_XDIST_MARK,
     SPANNER_MARK,
     SPANNER_XDIST_MARK,
+    SQLANYWHERE_MARK,
+    SQLANYWHERE_XDIST_MARK,
     SQLITE_XDIST_MARK,
+    TERADATA_MARK,
+    TERADATA_XDIST_MARK,
 )
 
 MigrationSchemaDialect = Literal["duckdb", "mssql", "postgres"]
@@ -40,6 +47,12 @@ class MigrationCase:
     uses_oracle_ddl: bool = False
     uses_db2_ddl: bool = False
     uses_spanner_ddl: bool = False
+    uses_teradata_ddl: bool = False
+    supports_builtin_extension_reconcile: bool = False
+    reconcile_dropped_index_suffix: str = "update_time"
+    reconcile_drop_table_schema: str | None = None
+    reconcile_assert_empty_ledger: bool = True
+    reconcile_drop_index_uses_if_exists: bool = False
     marks: tuple[Mark | MarkDecorator, ...] = ()
 
 
@@ -121,7 +134,49 @@ SYNC_MIGRATION_CASES = (
         marks=(MSSQL_MARK, MSSQL_XDIST_MARK),
     ),
     MigrationCase(
-        "db2-sync", "migration_config_db2_sync", "db2", "sync", uses_db2_ddl=True, marks=(DB2_MARK, DB2_XDIST_MARK)
+        "db2-sync",
+        "migration_config_db2_sync",
+        "db2",
+        "sync",
+        uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
+        marks=(DB2_MARK, DB2_XDIST_MARK),
+    ),
+    MigrationCase(
+        "pydrda-sync",
+        "migration_config_pydrda_sync",
+        "pydrda",
+        "sync",
+        uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK),
+    ),
+    MigrationCase(
+        "adbc-gizmosql-duckdb-sync",
+        "migration_config_adbc_gizmosql_duckdb",
+        "adbc",
+        "sync",
+        marks=(ADBC_MARK, GIZMOSQL_XDIST_MARK),
+    ),
+    MigrationCase(
+        "teradata-sync",
+        "migration_config_teradata",
+        "teradata",
+        "sync",
+        uses_teradata_ddl=True,
+        marks=(TERADATA_MARK, TERADATA_XDIST_MARK),
+    ),
+    MigrationCase(
+        "sqlanywhere-sync",
+        "migration_config_sqlanywhere",
+        "sqlanywhere",
+        "sync",
+        supports_builtin_extension_reconcile=True,
+        reconcile_dropped_index_suffix="app_user",
+        reconcile_drop_table_schema="DBA",
+        reconcile_assert_empty_ledger=False,
+        reconcile_drop_index_uses_if_exists=True,
+        marks=(SQLANYWHERE_MARK, SQLANYWHERE_XDIST_MARK),
     ),
     MigrationCase(
         "spanner-sync",
@@ -203,7 +258,17 @@ ASYNC_MIGRATION_CASES = (
         "db2",
         "async",
         uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
         marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio),
+    ),
+    MigrationCase(
+        "pydrda-async",
+        "migration_config_pydrda_async",
+        "pydrda",
+        "async",
+        uses_db2_ddl=True,
+        supports_builtin_extension_reconcile=True,
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio),
     ),
     MigrationCase(
         "spanner-async",

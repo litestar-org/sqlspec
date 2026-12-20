@@ -10,20 +10,26 @@ if TYPE_CHECKING:
 _FAMILY_ADAPTERS = {
     "bigquery": frozenset({"bigquery"}),
     "cockroach": frozenset({"cockroach_asyncpg", "cockroach_psycopg"}),
+    "databricks": frozenset({"databricks"}),
     "db2": frozenset({"db2"}),
     "duckdb": frozenset({"duckdb"}),
     "mssql": frozenset({"arrow_odbc", "mssql_python", "pymssql"}),
     "mysql": frozenset({"aiomysql", "asyncmy", "mysqlconnector", "pymysql"}),
     "oracle": frozenset({"oracledb"}),
-    "postgres": frozenset({"asyncpg", "psqlpy", "psycopg"}),
+    "postgres": frozenset({"asyncpg", "pg8000", "psqlpy", "psycopg"}),
+    "pydrda": frozenset({"pydrda"}),
     "snowflake": frozenset({"snowflake"}),
     "spanner": frozenset({"spanner"}),
     "sqlanywhere": frozenset({"sqlanywhere"}),
     "sqlite": frozenset({"aiosqlite", "sqlite"}),
+    "sybase": frozenset({"sybase"}),
     "teradata": frozenset({"teradata"}),
 }
-_SHARED_TEST_FAMILIES = frozenset((*_FAMILY_ADAPTERS, "gizmosql", "snowflake"))
-_FAMILY_XDIST_GROUPS = {family: "cockroachdb" if family == "cockroach" else family for family in _SHARED_TEST_FAMILIES}
+_SHARED_TEST_FAMILIES = frozenset((*_FAMILY_ADAPTERS, "adbc", "gizmosql", "snowflake"))
+_FAMILY_XDIST_GROUPS = {
+    family: "cockroachdb" if family == "cockroach" else "db2" if family == "pydrda" else family
+    for family in _SHARED_TEST_FAMILIES
+}
 _PRESERVED_CONTAINER_XDIST_GROUPS: frozenset[str] = frozenset({
     "alloydb",
     "gizmosql_sqlite",
@@ -51,10 +57,23 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 resolved_groups.append((item, target_group))
             continue
         family = item.path.parent.name
+        is_shared_template = getattr(getattr(item, "obj", None), "__module__", "").startswith(
+            "tests.integration.adapters._shared."
+        )
+        if not is_shared_template:
+            retained.append(item)
+            if target_group is not None:
+                resolved_groups.append((item, target_group))
+            continue
         callspec = getattr(item, "callspec", None)
         values = () if callspec is None else callspec.params.values()
         case_families = {case_family for value in values if (case_family := _case_family(value)) is not None}
-        if family in case_families or (not case_families and family == "sqlite"):
+        keep = (
+            any(_is_embedded_adbc_case(value) for value in values)
+            if family == "adbc"
+            else (family in case_families or (not case_families and family == "sqlite"))
+        )
+        if keep:
             retained.append(item)
             if target_group is not None:
                 resolved_groups.append((item, target_group))
@@ -88,6 +107,11 @@ def _xdist_group_name(mark: pytest.Mark) -> str | None:
     if (name := mark.kwargs.get("name")) is not None:
         return str(name)
     return None
+
+
+def _is_embedded_adbc_case(value: object) -> bool:
+    case = getattr(value, "case", value)
+    return getattr(case, "adapter", None) == "adbc" and _case_family(value) in {"sqlite", "duckdb"}
 
 
 def _case_family(value: object) -> str | None:

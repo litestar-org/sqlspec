@@ -18,12 +18,13 @@ endif
 MYPY_WORKERS ?= 2
 UNIT_WORKERS ?= 4
 INTEGRATION_WORKERS ?= 2
-SHARD_EMBEDDED := tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/cli tests/integration/builder tests/integration/migrations tests/integration/adapters/test_collection_groups.py tests/integration/extensions/test_adbc_reconcile.py
+SHARD_EMBEDDED := tests/integration/adapters/sqlite tests/integration/adapters/duckdb tests/integration/adapters/adbc tests/integration/cli tests/integration/builder tests/integration/migrations tests/integration/adapters/test_collection_groups.py tests/integration/extensions/test_adbc_reconcile.py
 SHARD_POSTGRES_COCKROACH := tests/integration/adapters/postgres tests/integration/adapters/cockroach tests/integration/extensions tests/integration/observability tests/integration/migrations/test_migration_lock_postgres.py tests/integration/migrations/test_schema_extraction_omissions_postgres.py tests/integration/migrations/test_tracking_table_guard_postgres.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py
 SHARD_MYSQL_MARIADB := tests/integration/adapters/mysql
 SHARD_ORACLE := tests/integration/adapters/oracle tests/integration/extensions/test_adbc_reconcile.py tests/integration/migrations/test_lease_lock_backends.py tests/integration/adapters/test_tenant_commit_semantics.py
 SHARD_MSSQL_DB2 := tests/integration/adapters/mssql tests/integration/adapters/db2 tests/integration/adapters/pydrda tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py
 SHARD_CLOUD_ADBC_STORAGE := tests/integration/adapters/bigquery tests/integration/adapters/spanner tests/integration/adapters/gizmosql tests/integration/storage tests/integration/adapters/snowflake tests/integration/adapters/duckdb/duckdb/test_native_storage.py tests/integration/extensions/test_adbc_reconcile.py tests/integration/adapters/test_tenant_commit_semantics.py
+SHARD_LOCAL_ENTERPRISE := tests/integration/adapters/databricks tests/integration/adapters/sqlanywhere tests/integration/adapters/sybase tests/integration/adapters/teradata
 
 # -----------------------------------------------------------------------------
 # Display Formatting and Colors
@@ -235,6 +236,12 @@ test-integration-cloud-adbc-storage:                ## Run BigQuery, Spanner, Gi
 	@echo "${INFO} Running cloud-adbc-storage integration shard... 🧪"
 	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup --run-bigquery-tests --run-spanner-tests --only-backends=bigquery,spanner,gizmosql,snowflake $(SHARD_CLOUD_ADBC_STORAGE)
 	@echo "${OK} cloud-adbc-storage integration shard complete ✨"
+
+.PHONY: test-integration-local-enterprise
+test-integration-local-enterprise:                  ## Run Databricks, SQL Anywhere, Sybase, and Teradata shard
+	@echo "${INFO} Running local-enterprise integration shard... 🧪"
+	@uv run pytest -n $(INTEGRATION_WORKERS) --dist=loadgroup $(SHARD_LOCAL_ENTERPRISE)
+	@echo "${OK} local-enterprise integration shard complete ✨"
 
 .PHONY: test-all
 test-all: test				                         ## Run all tests

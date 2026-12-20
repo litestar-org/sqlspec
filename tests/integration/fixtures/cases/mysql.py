@@ -488,11 +488,11 @@ def adk_store_aiomysql(mysql_service: MySQLService) -> "Callable[..., Any]":
     pytest.importorskip("aiomysql")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AiomysqlConfig(
             connection_config=_mysql_connection_config(mysql_service, database_key="db"),
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, AiomysqlADKStore(config)
 
@@ -505,10 +505,11 @@ def adk_store_asyncmy(mysql_service: MySQLService) -> "Callable[..., Any]":
     pytest.importorskip("asyncmy")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AsyncmyConfig(
-            connection_config=_mysql_connection_config(mysql_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_mysql_connection_config(mysql_service),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, AsyncmyADKStore(config)
 
@@ -521,13 +522,14 @@ def adk_store_mysqlconnector_async(mysql_service: MySQLService) -> "Callable[...
     pytest.importorskip("mysql.connector")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         connection_config = _mysql_connection_config(mysql_service)
         connection_config["use_pure"] = True
         connection_config["pool_size"] = 10
         config = MysqlConnectorAsyncConfig(
-            connection_config=connection_config, extension_config=_adk_extension_config(suffix)
+            connection_config=connection_config,
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, MysqlConnectorAsyncADKStore(config)
 
@@ -540,13 +542,14 @@ def adk_store_mysqlconnector_sync(mysql_service: MySQLService) -> "Callable[...,
     pytest.importorskip("mysql.connector")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         connection_config = _mysql_connection_config(mysql_service)
         connection_config["use_pure"] = True
         connection_config["pool_size"] = 10
         config = MysqlConnectorSyncConfig(
-            connection_config=connection_config, extension_config=_adk_extension_config(suffix)
+            connection_config=connection_config,
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, MysqlConnectorSyncADKStore(config)
 
@@ -559,10 +562,11 @@ def adk_store_pymysql(mysql_service: MySQLService) -> "Callable[..., Any]":
     pytest.importorskip("pymysql")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PyMysqlConfig(
-            connection_config=_mysql_connection_config(mysql_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_mysql_connection_config(mysql_service),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PyMysqlADKStore(config)
 

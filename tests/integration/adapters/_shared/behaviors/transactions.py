@@ -111,6 +111,13 @@ def assert_sync_transaction_semantics_contract(driver: object, case: DriverCase)
         sync_driver.rollback()
         assert sync_driver.select_value(table.select_count_sql) == 0
         sync_driver.commit()
+
+        owned_stack = StatementStack().push_execute(table.insert_qmark_sql, ("transaction-owned-stack", 50, None))
+        owned_results = sync_driver.execute_stack(owned_stack)
+        assert len(owned_results) == 1
+        assert owned_results[0].error is None
+        assert sync_driver.select_value(table.select_count_sql) == 1
+        sync_driver.commit()
     finally:
         with contextlib.suppress(Exception):
             sync_driver.rollback()
@@ -150,6 +157,13 @@ async def assert_async_transaction_semantics_contract(driver: object, case: Driv
         assert stack_results[0].error is None
         await async_driver.rollback()
         assert await async_driver.select_value(table.select_count_sql) == 0
+        await async_driver.commit()
+
+        owned_stack = StatementStack().push_execute(table.insert_qmark_sql, ("transaction-owned-stack", 50, None))
+        owned_results = await async_driver.execute_stack(owned_stack)
+        assert len(owned_results) == 1
+        assert owned_results[0].error is None
+        assert await async_driver.select_value(table.select_count_sql) == 1
         await async_driver.commit()
     finally:
         with contextlib.suppress(Exception):

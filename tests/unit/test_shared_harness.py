@@ -1,6 +1,8 @@
 """Unit tests verifying the shared integration contract harness, metadata invariants, and suite wiring."""
 
+import re
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -8,7 +10,7 @@ from _pytest.mark.structures import ParameterSet
 
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.utils.tenant import TenantContext
-from tests.integration.adapters._shared import behaviors, install_shared_tests
+from tests.integration.adapters._shared import CONTRACT_OWNED_REMOVED_TEST_PATHS, behaviors, install_shared_tests
 from tests.integration.adapters._shared._adk_cases import AdkStoreCase, adk_store_params_with
 from tests.integration.adapters._shared._cases import (
     ACTIVE_DRIVER_CASES,
@@ -74,6 +76,7 @@ DEFAULT_SCHEMA_MIGRATION_CASE_IDS = {
     "pymssql-sync",
 }
 MIGRATION_LIFECYCLE_CASE_IDS = {
+    "adbc-gizmosql-duckdb-sync",
     "adbc-postgres-sync",
     "adbc-sqlite-sync",
     "aiomysql-async",
@@ -90,17 +93,27 @@ MIGRATION_LIFECYCLE_CASE_IDS = {
     "psqlpy-async",
     "psycopg-async",
     "psycopg-sync",
+    "pydrda-async",
+    "pydrda-sync",
     "pymssql-sync",
     "pymysql-sync",
     "spanner-async",
     "spanner-sync",
+    "sqlanywhere-sync",
     "sqlite-sync",
+    "teradata-sync",
 }
 MERGE_CASE_IDS = {"asyncpg-async", "oracledb-async", "oracledb-sync", "psqlpy-async", "psycopg-async", "psycopg-sync"}
 MERGE_BULK_CASE_IDS = {"asyncpg-async", "oracledb-async", "psqlpy-async", "psycopg-async", "psycopg-sync"}
 VECTOR_CASE_IDS = {"adbc-duckdb-sync", "duckdb-sync", "oracledb-async", "oracledb-sync"}
 STORAGE_BRIDGE_DECIMAL_CASE_IDS = {"aiomysql-async", "asyncmy-async"}
-UNSUPPORTED_EXCEPTION_TRANSLATION_CASE_IDS = {"adbc-sqlite-sync", "arrow-odbc-sync", "bigquery-sync"}
+UNSUPPORTED_EXCEPTION_TRANSLATION_CASE_IDS = {
+    "adbc-gizmosql-duckdb-sync",
+    "adbc-sqlite-sync",
+    "arrow-odbc-sync",
+    "bigquery-sync",
+    "databricks-sync",
+}
 ORACLE_NATIVE_STATEMENT_STACK_CASE_IDS = {"oracledb-async"}
 POSTGRES_EXTENSION_CASE_IDS = {
     "adbc-paradedb-sync",
@@ -128,7 +141,11 @@ def _parameter_style_cases(params: tuple[ParameterSet, ...]) -> tuple[ParameterS
 
 def test_active_driver_cases_do_not_use_string_deviations() -> None:
     """Active cases use typed capability metadata instead of broad string deviations."""
-    cases_with_deviations = {case.id: case.deviations for case in ACTIVE_DRIVER_CASES if case.deviations}
+    cases_with_deviations = {
+        case.id: case.deviations
+        for case in ACTIVE_DRIVER_CASES
+        if case.integration_status == "active" and case.deviations
+    }
     assert cases_with_deviations == {}
 
 
@@ -363,6 +380,63 @@ async def test_tenant_context_isolation_helpers_scope_and_restore() -> None:
         return [TenantContext.get_tenant_id()]
 
     await assert_async_tenant_context_isolation_contract(_read_async, "tenant-a", "tenant-b")
+
+
+def _adapter_family_directories() -> set[str]:
+    repo_root = Path(__file__).resolve().parents[2]
+    adapters_root = repo_root / "tests" / "integration" / "adapters"
+    return {
+        entry.name
+        for entry in adapters_root.iterdir()
+        if entry.is_dir() and not entry.name.startswith("_") and entry.name != "__pycache__"
+    }
+
+
+def test_every_adapter_family_has_shared_suite_registered() -> None:
+    """Every adapter family under tests/integration/adapters/ has a registered test_shared.py."""
+    from tests.integration.adapters.conftest import _SHARED_TEST_FAMILIES
+    from tests.integration.conftest import _BACKEND_FIXTURE_MODULES
+
+    repo_root = Path(__file__).resolve().parents[2]
+    adapters_root = repo_root / "tests" / "integration" / "adapters"
+    families = _adapter_family_directories()
+
+    assert families
+    for family in sorted(families):
+        shared_suite = adapters_root / family / "test_shared.py"
+        assert shared_suite.is_file(), f"Missing shared suite for adapter family: {family}"
+        source = shared_suite.read_text(encoding="utf-8")
+        assert f'install_shared_tests(globals(), "{family}")' in source, (
+            f"{shared_suite} must call install_shared_tests(globals(), {family!r})"
+        )
+        assert family in _SHARED_TEST_FAMILIES, f"{family} missing from adapters/conftest.py _SHARED_TEST_FAMILIES"
+        assert family in _BACKEND_FIXTURE_MODULES, (
+            f"{family} missing from integration/conftest.py _BACKEND_FIXTURE_MODULES"
+        )
+
+
+def test_makefile_shards_cover_all_adapter_families() -> None:
+    """Makefile SHARD_* definitions cover every adapter family directory under tests/integration/adapters/."""
+    repo_root = Path(__file__).resolve().parents[2]
+    makefile_text = (repo_root / "Makefile").read_text(encoding="utf-8")
+    covered: set[str] = set()
+    for line in makefile_text.splitlines():
+        if not line.startswith("SHARD_"):
+            continue
+        for match in re.finditer(r"tests/integration/adapters/([a-z0-9_]+)(?:\s|$)", line):
+            covered.add(match.group(1))
+
+    missing = sorted(_adapter_family_directories() - covered)
+    assert missing == [], f"Adapter families omitted from Makefile SHARD_* definitions: {missing}"
+
+
+def test_contract_owned_removed_test_paths_do_not_exist() -> None:
+    """Retired contract-owned duplicate test paths are tracked cleanly and stay absent on disk."""
+    repo_root = Path(__file__).resolve().parents[2]
+    assert CONTRACT_OWNED_REMOVED_TEST_PATHS
+    assert tuple(sorted(set(CONTRACT_OWNED_REMOVED_TEST_PATHS))) == CONTRACT_OWNED_REMOVED_TEST_PATHS
+    resurrected = [rel for rel in CONTRACT_OWNED_REMOVED_TEST_PATHS if (repo_root / rel).exists()]
+    assert resurrected == [], f"Retired duplicate test paths still exist on disk: {resurrected}"
 
 
 __all__ = ()

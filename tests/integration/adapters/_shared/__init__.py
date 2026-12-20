@@ -36,4 +36,35 @@ def install_shared_tests(namespace: dict[str, Any], family: str) -> None:
             namespace[name] = value
 
 
-__all__ = ("install_shared_tests",)
+CONTRACT_OWNED_REMOVED_TEST_PATHS: tuple[str, ...] = (
+    "tests/integration/adapters/db2/test_reconcile.py",
+    "tests/integration/adapters/db2/test_table_fixtures.py",
+    "tests/integration/adapters/duckdb/duckdb/extensions/litestar/test_store.py",
+    "tests/integration/adapters/duckdb/duckdb/test_pool_robustness.py",
+    "tests/integration/adapters/gizmosql/adbc/test_arrow.py",
+    "tests/integration/adapters/gizmosql/adbc/test_driver.py",
+    "tests/integration/adapters/mssql/test_table_fixtures.py",
+    "tests/integration/adapters/mysql/mysqlconnector/test_driver_sync.py",
+    "tests/integration/adapters/mysql/pymysql/test_driver.py",
+    "tests/integration/adapters/oracle/test_table_fixtures.py",
+    "tests/integration/adapters/postgres/adbc/extensions/litestar/test_store.py",
+    "tests/integration/adapters/postgres/asyncpg/test_migrations.py",
+    "tests/integration/adapters/postgres/psqlpy/extensions/adk/test_owner_id_column.py",
+    "tests/integration/adapters/postgres/psqlpy/test_parameter_variants.py",
+    "tests/integration/adapters/postgres/psycopg/extensions/adk/test_owner_id_column.py",
+    "tests/integration/adapters/postgres/psycopg/extensions/litestar/test_store_sync.py",
+    "tests/integration/adapters/pydrda/test_reconcile.py",
+    "tests/integration/adapters/sqlanywhere/test_reconcile.py",
+    "tests/integration/adapters/sqlite/adbc/extensions/adk/test_owner_id_column.py",
+    "tests/integration/adapters/sqlite/adbc/test_session.py",
+    "tests/integration/adapters/sqlite/aiosqlite/extensions/adk/test_store.py",
+    "tests/integration/adapters/sqlite/aiosqlite/test_driver.py",
+    "tests/integration/adapters/sqlite/aiosqlite/test_pool_robustness.py",
+    "tests/integration/adapters/sqlite/sqlite/extensions/litestar/test_store.py",
+    "tests/integration/adapters/sqlite/sqlite/test_driver_features.py",
+    "tests/integration/adapters/sqlite/sqlite/test_load_from_records.py",
+    "tests/integration/adapters/sqlite/sqlite/test_migrations.py",
+    "tests/integration/adapters/sqlite/test_exceptions.py",
+)
+
+__all__ = ("CONTRACT_OWNED_REMOVED_TEST_PATHS", "install_shared_tests")

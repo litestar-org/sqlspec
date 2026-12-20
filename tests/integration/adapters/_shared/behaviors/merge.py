@@ -1,11 +1,16 @@
-"""MERGE builder runtime and bulk-MERGE contract behaviors."""
+"""MERGE builder runtime, bulk-MERGE, and table-fixture MERGE contract behaviors."""
 
+import contextlib
 from decimal import Decimal
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from sqlspec import SQLResult, sql
+from sqlspec.exceptions import UniqueViolationError
+from sqlspec.utils.fixtures import load_table_fixtures_sync
+from sqlspec.utils.serializers import to_json
 from tests.integration.adapters._shared._cases import DriverCase
 from tests.integration.adapters._shared.behaviors._helpers import (
     AsyncContractDriver,
@@ -460,9 +465,109 @@ async def assert_async_merge_bulk_contract(driver: object, case: DriverCase) -> 
         await _drop_merge_table_async(async_driver, case, table)
 
 
+def _table_fixtures_merge_ddl(case: DriverCase, table: str) -> "tuple[str, str, str, bool]":
+    if case.dialect == "oracle":
+        create_sql = (
+            f'CREATE TABLE "{table}" ('
+            '"id" NUMBER(10) PRIMARY KEY, '
+            '"scope_id" NUMBER(10) NOT NULL, '
+            '"rule_key" VARCHAR2(64) NOT NULL, '
+            '"enabled" NUMBER(1) NOT NULL, '
+            '"created_at" VARCHAR2(32) NOT NULL, '
+            'CONSTRAINT uq_fix_multi_scope_rule UNIQUE ("scope_id", "rule_key"))'
+        )
+        select_sql = f'SELECT "id", "scope_id", "rule_key", "enabled", "created_at" FROM "{table}" ORDER BY "id"'
+        drop_sql = f'DROP TABLE "{table}"'
+        return create_sql, select_sql, drop_sql, False
+    if case.dialect == "db2":
+        create_sql = (
+            f'CREATE TABLE "{table}" ('
+            '"id" INTEGER NOT NULL PRIMARY KEY, '
+            '"scope_id" INTEGER NOT NULL, '
+            '"rule_key" VARCHAR(64) NOT NULL, '
+            '"enabled" SMALLINT NOT NULL, '
+            '"created_at" VARCHAR(32) NOT NULL, '
+            'CONSTRAINT uq_fix_multi_scope_rule UNIQUE ("scope_id", "rule_key"))'
+        )
+        select_sql = f'SELECT "id", "scope_id", "rule_key", "enabled", "created_at" FROM "{table}" ORDER BY "id"'
+        drop_sql = f'DROP TABLE "{table}"'
+        return create_sql, select_sql, drop_sql, False
+    create_sql = (
+        f"CREATE TABLE [{table}] ("
+        "id INT IDENTITY(1,1) PRIMARY KEY, "
+        "scope_id INT NOT NULL, "
+        "rule_key NVARCHAR(64) NOT NULL, "
+        "enabled BIT NOT NULL, "
+        "created_at NVARCHAR(32) NOT NULL, "
+        "CONSTRAINT uq_fix_multi_scope_rule UNIQUE (scope_id, rule_key))"
+    )
+    select_sql = f"SELECT id, scope_id, rule_key, enabled, created_at FROM [{table}] ORDER BY id"
+    drop_sql = f"DROP TABLE IF EXISTS [{table}]"
+    return create_sql, select_sql, drop_sql, True
+
+
+def assert_sync_table_fixtures_merge_contract(driver: object, case: DriverCase, tmp_path: Path) -> None:
+    """Assert sync table-fixture MERGE handles single-key and multi-key conflict keys cleanly."""
+    if not case.supports_table_fixtures_merge:
+        pytest.skip(f"{case.id} does not opt into table-fixture MERGE contracts")
+    sync_driver = cast("Any", driver)
+    table = "FIXTURE_MULTI_RULES" if case.dialect in {"db2", "oracle"} else "fixture_multi_rules"
+    create_sql, select_sql, drop_sql, uses_bool = _table_fixtures_merge_ddl(case, table)
+    on_val: Any = True if uses_bool else 1
+    off_val: Any = False if uses_bool else 0
+
+    with contextlib.suppress(Exception):
+        sync_driver.execute(drop_sql)
+        sync_driver.commit()
+    sync_driver.execute(create_sql)
+    sync_driver.commit()
+    conflict_spec = {table: (("id",), ("scope_id", "rule_key"))}
+    try:
+        (tmp_path / f"{table}.json").write_text(
+            to_json([
+                {"id": 1, "scope_id": 10, "rule_key": "alpha", "enabled": on_val, "created_at": "2026-01-01"},
+                {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": on_val, "created_at": "2026-01-02"},
+            ]),
+            encoding="utf-8",
+        )
+        load_table_fixtures_sync(sync_driver, tmp_path, conflict_keys={table: "id"})
+
+        (tmp_path / f"{table}.json").write_text(
+            to_json([
+                {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": off_val, "created_at": "2099-01-01"},
+                {"id": 99, "scope_id": 10, "rule_key": "beta", "enabled": off_val, "created_at": "2099-01-02"},
+                {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": on_val, "created_at": "2026-01-03"},
+            ]),
+            encoding="utf-8",
+        )
+        load_table_fixtures_sync(
+            sync_driver, tmp_path, conflict_keys=conflict_spec, exclude_update_columns=["created_at"]
+        )
+
+        rows = sync_driver.select(select_sql)
+        assert rows == [
+            {"id": 1, "scope_id": 10, "rule_key": "alpha_renamed", "enabled": off_val, "created_at": "2026-01-01"},
+            {"id": 2, "scope_id": 10, "rule_key": "beta", "enabled": off_val, "created_at": "2026-01-02"},
+            {"id": 3, "scope_id": 10, "rule_key": "gamma", "enabled": on_val, "created_at": "2026-01-03"},
+        ]
+
+        if case.dialect == "oracle":
+            (tmp_path / f"{table}.json").write_text(
+                to_json([{"id": 1, "scope_id": 10, "rule_key": "beta", "enabled": on_val, "created_at": "2026-01-05"}]),
+                encoding="utf-8",
+            )
+            with pytest.raises(UniqueViolationError):
+                load_table_fixtures_sync(sync_driver, tmp_path, conflict_keys=conflict_spec)
+    finally:
+        with contextlib.suppress(Exception):
+            sync_driver.execute(drop_sql)
+            sync_driver.commit()
+
+
 __all__ = (
     "assert_async_merge_bulk_contract",
     "assert_async_merge_contract",
     "assert_sync_merge_bulk_contract",
     "assert_sync_merge_contract",
+    "assert_sync_table_fixtures_merge_contract",
 )

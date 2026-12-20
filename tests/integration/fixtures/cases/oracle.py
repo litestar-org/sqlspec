@@ -215,10 +215,11 @@ def adk_store_oracle_async(oracle_26ai_service: OracleService) -> "Callable[...,
     pytest.importorskip("oracledb")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = OracleAsyncConfig(
-            connection_config=_oracle_pool_params(oracle_26ai_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_oracle_pool_params(oracle_26ai_service),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, OracleAsyncADKStore(config)
 
@@ -231,10 +232,11 @@ def adk_store_oracle_sync(oracle_26ai_service: OracleService) -> "Callable[..., 
     pytest.importorskip("oracledb")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = OracleSyncConfig(
-            connection_config=_oracle_pool_params(oracle_26ai_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_oracle_pool_params(oracle_26ai_service),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, OracleSyncADKStore(config)
 

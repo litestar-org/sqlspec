@@ -800,7 +800,7 @@ def test_pytest_collect_only_succeeds_without_plugin_registration_errors() -> No
             "-p",
             "no:cacheprovider",
             "tests/unit/test_import_time.py",
-            "tests/integration/adapters/sqlite/test_exceptions.py",
+            "tests/integration/adapters/sqlite/test_shared.py",
         ],
         capture_output=True,
         text=True,

@@ -48,6 +48,7 @@ _FIXTURE_DRIVER_REQUIREMENTS: dict[str, tuple[tuple[str, ...], ...]] = {
     "bigquery": (("google.cloud.bigquery",),),
     "cloud_storage": ((),),
     "cockroach": (("asyncpg",), ("psycopg", "psycopg_pool")),
+    "databricks": ((),),
     "db2": (("ibm_db",),),
     "duckdb": (("duckdb",),),
     "mssql": (("arrow_odbc", "pyarrow"), ("mssql_python",), ("pymssql",)),
@@ -66,9 +67,11 @@ _FIXTURE_DRIVER_REQUIREMENTS: dict[str, tuple[tuple[str, ...], ...]] = {
     "sqlanywhere": (("sqlanydb",),),
     "sqlite": ((),),
     "sybase": (("pymssql",),),
+    "teradata": ((),),
 }
 
 _BACKEND_DOCKER_PLUGINS: dict[str, tuple[str, ...]] = {
+    "adbc": (),
     "bigquery": ("pytest_databases.docker.bigquery", "pytest_databases.docker.rustfs"),
     "cockroach": ("pytest_databases.docker.cockroachdb", "pytest_databases.docker.rustfs"),
     "databricks": (),
@@ -89,9 +92,10 @@ _BACKEND_DOCKER_PLUGINS: dict[str, tuple[str, ...]] = {
 }
 
 _BACKEND_FIXTURE_MODULES: dict[str, tuple[str, ...]] = {
+    "adbc": ("adbc",),
     "bigquery": ("bigquery", "adbc"),
     "cockroach": ("cockroach",),
-    "databricks": (),
+    "databricks": ("databricks",),
     "db2": ("db2", "adbc", "pydrda"),
     "duckdb": ("duckdb", "adbc"),
     "gizmosql": ("adbc",),
@@ -105,7 +109,7 @@ _BACKEND_FIXTURE_MODULES: dict[str, tuple[str, ...]] = {
     "sqlanywhere": ("sqlanywhere",),
     "sqlite": ("sqlite", "adbc"),
     "sybase": ("sybase",),
-    "teradata": ("adbc",),
+    "teradata": ("teradata", "adbc"),
 }
 
 _ADBC_BACKENDS: frozenset[str] = frozenset({
@@ -370,6 +374,14 @@ def _resolve_integration_plugins(config: pytest.Config) -> tuple[tuple[str, ...]
             family = sub_parts[0]
             if family == "adbc":
                 extra_fixture_modules.add("adbc")
+                if len(sub_parts) > 1 and sub_parts[-1] == "test_shared.py":
+                    needs_adapter_cases = True
+                    continue
+                if len(sub_parts) == 1:
+                    needs_adapter_cases = True
+                    if not explicit_backends:
+                        active_backends.update(_ADBC_BACKENDS)
+                    continue
                 if len(sub_parts) > 1 and "teradata" in sub_parts[-1]:
                     if not explicit_backends or "teradata" in explicit_backends:
                         active_backends.add("teradata")

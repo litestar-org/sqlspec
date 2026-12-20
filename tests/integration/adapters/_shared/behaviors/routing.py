@@ -1,5 +1,9 @@
 """Connection pooling, connection hooks, connection instances, and connect-time settings behaviors."""
 
+import contextlib
+
+import pytest
+
 from tests.integration.adapters._shared._cases import DriverCase
 from tests.integration.adapters._shared.behaviors._helpers import (
     AsyncConfigFactory,
@@ -37,7 +41,7 @@ def _connection_probe_sql(case: DriverCase) -> str:
 
 
 def assert_sync_connection_hook_contract(make_config: SyncConfigFactory, case: DriverCase) -> None:
-    """Assert the on_connection_create driver-feature hook fires for sync pooled/direct connections."""
+    """Assert the on_connection_create driver-feature hook fires and propagates errors for sync connections."""
     hook_calls = 0
 
     def hook(connection: object, *_args: object) -> None:
@@ -52,9 +56,21 @@ def assert_sync_connection_hook_contract(make_config: SyncConfigFactory, case: D
     finally:
         config.close_pool()
 
+    def failing_hook(connection: object, *_args: object) -> None:
+        msg = "hook boom"
+        raise RuntimeError(msg)
+
+    failing_config = make_config(driver_features={"on_connection_create": failing_hook})
+    try:
+        with pytest.raises(RuntimeError, match="hook boom"), failing_config.provide_session() as session:
+            session.execute(_connection_probe_sql(case))
+    finally:
+        with contextlib.suppress(Exception):
+            failing_config.close_pool()
+
 
 async def assert_async_connection_hook_contract(make_config: AsyncConfigFactory, case: DriverCase) -> None:
-    """Assert the on_connection_create driver-feature hook fires for async pooled/direct connections."""
+    """Assert the on_connection_create driver-feature hook fires and propagates errors for async connections."""
     hook_calls = 0
 
     async def hook(connection: object, *_args: object) -> None:
@@ -68,6 +84,19 @@ async def assert_async_connection_hook_contract(make_config: AsyncConfigFactory,
         assert hook_calls >= 1, f"{case.adapter} on_connection_create hook should fire at least once"
     finally:
         await config.close_pool()
+
+    async def failing_hook(connection: object, *_args: object) -> None:
+        msg = "hook boom"
+        raise RuntimeError(msg)
+
+    failing_config = make_config(driver_features={"on_connection_create": failing_hook})
+    try:
+        with pytest.raises(RuntimeError, match="hook boom"):
+            async with failing_config.provide_session() as session:
+                await session.execute(_connection_probe_sql(case))
+    finally:
+        with contextlib.suppress(Exception):
+            await failing_config.close_pool()
 
 
 def assert_sync_pooling_contract(make_config: SyncConfigFactory, case: DriverCase) -> None:

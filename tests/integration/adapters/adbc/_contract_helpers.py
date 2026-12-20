@@ -15,7 +15,7 @@ from tests.integration.adapters._shared.behaviors._helpers import (
     register_sync_extra_assertion,
 )
 from tests.integration.adapters._shared.behaviors.arrow import ARROW_SPECIFICS_SCOPE
-from tests.integration.adapters._shared.behaviors.types import PARAM_CODECS_SCOPE
+from tests.integration.adapters._shared.behaviors.types import DRIVER_FEATURES_SCOPE, PARAM_CODECS_SCOPE
 
 
 def _adbc_postgres_param_codecs(driver: object, case: DriverCase) -> None:
@@ -270,6 +270,23 @@ def _adbc_select_to_arrow_error(driver: object, case: DriverCase) -> None:
         sync_driver.select_to_arrow(f"SELECT * FROM {missing_table}")
 
 
+def _adbc_sqlite_begin(driver: object, case: DriverCase) -> None:
+    """Fold ADBC SQLite dialect detection and explicit begin() coverage on an implicit transaction."""
+    sync_driver = cast("SyncContractDriver", driver)
+    table = _pc_table(case, "begin_smoke")
+    assert getattr(driver, "_dialect_name", None) == "sqlite"
+    _sync_drop_table(sync_driver, table)
+    sync_driver.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, body TEXT)")
+    try:
+        sync_driver.begin()
+        sync_driver.execute(f"INSERT INTO {table} (body) VALUES (?)", ("hello",))
+        sync_driver.commit()
+        row = sync_driver.select_one(f"SELECT body FROM {table}")
+        assert row["body"] == "hello"
+    finally:
+        _sync_drop_table(sync_driver, table)
+
+
 _REGISTERED = False
 
 
@@ -285,6 +302,7 @@ def register_contract_helpers() -> None:
     register_sync_extra_assertion(
         "arrow_specifics:adbc_select_to_arrow_error", ARROW_SPECIFICS_SCOPE, _adbc_select_to_arrow_error
     )
+    register_sync_extra_assertion("driver_features:adbc_sqlite_begin", DRIVER_FEATURES_SCOPE, _adbc_sqlite_begin)
 
 
 __all__ = ("register_contract_helpers",)

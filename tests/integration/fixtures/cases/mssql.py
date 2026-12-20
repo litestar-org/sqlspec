@@ -208,11 +208,11 @@ def adk_store_arrow_odbc_mssql(mssql_service: MSSQLService) -> "Callable[..., An
     pytest.importorskip("pyarrow")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = ArrowOdbcConfig(
             connection_config=_arrow_odbc_connection_config(mssql_service),
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
             driver_features={"dbms_name": "Microsoft SQL Server"},
         )
         return config, ArrowOdbcADKStore(config)
@@ -226,11 +226,11 @@ def adk_store_mssql_python(mssql_service: MSSQLService) -> "Callable[..., Any]":
     pytest.importorskip("mssql_python")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = MssqlPythonConfig(
             connection_config=_mssql_python_connection_config(mssql_service),
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, MssqlPythonADKStore(config)
 
@@ -243,10 +243,11 @@ def adk_store_pymssql(mssql_service: MSSQLService) -> "Callable[..., Any]":
     pytest.importorskip("pymssql")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PymssqlConfig(
-            connection_config=_mssql_connection_config(mssql_service), extension_config=_adk_extension_config(suffix)
+            connection_config=_mssql_connection_config(mssql_service),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PymssqlADKStore(config)
 

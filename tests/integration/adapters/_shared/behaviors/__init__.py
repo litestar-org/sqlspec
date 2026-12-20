@@ -120,6 +120,7 @@ from tests.integration.adapters._shared.behaviors.merge import (
     assert_async_merge_contract,
     assert_sync_merge_bulk_contract,
     assert_sync_merge_contract,
+    assert_sync_table_fixtures_merge_contract,
 )
 from tests.integration.adapters._shared.behaviors.routing import (
     assert_async_connect_time_settings_contract,
@@ -374,6 +375,7 @@ __all__ = (
     "assert_sync_storage_bridge_rustfs_contract",
     "assert_sync_streaming_contract",
     "assert_sync_streaming_unsupported_contract",
+    "assert_sync_table_fixtures_merge_contract",
     "assert_sync_tenant_context_isolation_contract",
     "assert_sync_transaction_semantics_contract",
     "assert_sync_uuid_feature_contract",

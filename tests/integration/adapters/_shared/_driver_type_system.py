@@ -48,8 +48,10 @@ DRIVER_FEATURE_TYPED_DICTS: dict[str, tuple[str, str]] = {
     "pymysql": ("sqlspec.adapters.pymysql.config", "PyMysqlDriverFeatures"),
     "snowflake": ("sqlspec.adapters.snowflake.config", "SnowflakeDriverFeatures"),
     "spanner": ("sqlspec.adapters.spanner.config", "SpannerDriverFeatures"),
+    "sqlanywhere": ("sqlspec.adapters.sqlanywhere.config", "SqlanywhereDriverFeatures"),
     "sqlite": ("sqlspec.adapters.sqlite.config", "SqliteDriverFeatures"),
     "sybase": ("sqlspec.adapters.sybase.config", "SybaseDriverFeatures"),
+    "teradata": ("sqlspec.adapters.teradata.config", "TeradataDriverFeatures"),
 }
 
 _MIGRATED_DRIVER_FEATURE_ADAPTERS = (
@@ -76,8 +78,10 @@ _MIGRATED_DRIVER_FEATURE_ADAPTERS = (
     "pymysql",
     "snowflake",
     "spanner",
+    "sqlanywhere",
     "sqlite",
     "sybase",
+    "teradata",
 )
 
 DRIVER_FEATURE_CONSUMED_KEYS: dict[str, tuple[str, ...]] = dict.fromkeys(DRIVER_FEATURE_TYPED_DICTS, ())
@@ -481,6 +485,7 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
         "pragmas",
         "extensions",
     ),
+    "sqlanywhere": ("json_serializer", "json_deserializer", "on_connection_create", "enable_events", "events_backend"),
     "sybase": (
         "json_serializer",
         "json_deserializer",
@@ -488,6 +493,18 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
         "enable_events",
         "events_backend",
         "enable_lowercase_column_names",
+    ),
+    "teradata": (
+        "json_serializer",
+        "json_deserializer",
+        "on_connection_create",
+        "arraysize",
+        "enable_lowercase_column_names",
+        "enable_fastexport",
+        "enable_fastload",
+        "query_band",
+        "enable_events",
+        "events_backend",
     ),
 })
 

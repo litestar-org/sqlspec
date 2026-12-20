@@ -16,6 +16,8 @@ from tests.integration.adapters._shared._cases import (
     MYSQL_XDIST_MARK,
     ORACLE_XDIST_MARK,
     POSTGRES_XDIST_MARK,
+    PYDRDA_MARK,
+    PYDRDA_XDIST_MARK,
     SQLITE_XDIST_MARK,
 )
 
@@ -28,6 +30,7 @@ class StoreCase:
     fixture_name: str
     adapter: str
     marks: tuple[Mark | MarkDecorator, ...] = ()
+    supports_concurrent_writes: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,13 +79,28 @@ STORE_CASES = (
         marks=(MYSQL_XDIST_MARK, pytest.mark.anyio),
     ),
     StoreCase("pymysql", "contract_pymysql_store", "pymysql", marks=(MYSQL_XDIST_MARK, pytest.mark.anyio)),
-    StoreCase("adbc", "contract_adbc_store", "adbc", marks=(ADBC_MARK, POSTGRES_XDIST_MARK, pytest.mark.anyio)),
+    StoreCase(
+        "adbc",
+        "contract_adbc_store",
+        "adbc",
+        marks=(ADBC_MARK, POSTGRES_XDIST_MARK, pytest.mark.anyio),
+        supports_concurrent_writes=True,
+    ),
     StoreCase(
         "oracledb-async", "contract_oracle_async_store", "oracledb", marks=(ORACLE_XDIST_MARK, pytest.mark.anyio)
     ),
     StoreCase("oracledb-sync", "contract_oracle_sync_store", "oracledb", marks=(ORACLE_XDIST_MARK, pytest.mark.anyio)),
     StoreCase("db2-sync", "contract_db2_sync_store", "db2", marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)),
     StoreCase("db2-async", "contract_db2_async_store", "db2", marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)),
+    StoreCase(
+        "pydrda-sync", "contract_pydrda_sync_store", "pydrda", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio)
+    ),
+    StoreCase(
+        "pydrda-async",
+        "contract_pydrda_async_store",
+        "pydrda",
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio),
+    ),
 )
 
 STORE_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for case in STORE_CASES)

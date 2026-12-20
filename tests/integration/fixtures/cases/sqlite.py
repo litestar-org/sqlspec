@@ -233,11 +233,11 @@ def adk_store_sqlite(tmp_path: Path) -> "Callable[..., Any]":
     """Build a fresh SQLite ADK store with isolated tables per call."""
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = SqliteConfig(
             connection_config={"database": str(tmp_path / f"adk_{suffix}.db")},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, SqliteADKStore(config)
 
@@ -250,11 +250,11 @@ def adk_store_aiosqlite(tmp_path: Path) -> "Callable[..., Any]":
     pytest.importorskip("aiosqlite")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AiosqliteConfig(
             connection_config={"database": str(tmp_path / f"adk_{suffix}.db")},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, AiosqliteADKStore(config)
 
@@ -268,11 +268,11 @@ def adk_store_adbc_sqlite(tmp_path: Path) -> "Callable[..., Any]":
     pytest.importorskip("pyarrow")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AdbcConfig(
             connection_config={"driver_name": "sqlite", "uri": f"file:{tmp_path / f'adk_{suffix}.db'}"},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         _ensure_adbc_store_driver_available(config)
         return config, AdbcADKStore(config)

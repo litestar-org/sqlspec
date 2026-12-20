@@ -158,9 +158,10 @@ def adk_store_db2_sync(db2_connection_config: "dict[str, Any]") -> "Callable[...
     pytest.importorskip("ibm_db")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         config = Db2SyncConfig(
-            connection_config=dict(db2_connection_config), extension_config=_adk_extension_config(uuid4().hex[:8])
+            connection_config=dict(db2_connection_config),
+            extension_config=_adk_extension_config(uuid4().hex[:8], owner_id_column=owner_id_column),
         )
         return config, Db2SyncADKStore(config)
 
@@ -173,9 +174,10 @@ def adk_store_db2_async(db2_connection_config: "dict[str, Any]") -> "Callable[..
     pytest.importorskip("ibm_db")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         config = Db2AsyncConfig(
-            connection_config=dict(db2_connection_config), extension_config=_adk_extension_config(uuid4().hex[:8])
+            connection_config=dict(db2_connection_config),
+            extension_config=_adk_extension_config(uuid4().hex[:8], owner_id_column=owner_id_column),
         )
         return config, Db2AsyncADKStore(config)
 
@@ -217,10 +219,16 @@ def migration_config_db2_sync(db2_connection_config: "dict[str, Any]") -> "Calla
     """Build Db2 sync configs for migration contract tests."""
     pytest.importorskip("ibm_db")
 
-    def make(*, script_location: str, version_table_name: str, suffix: str) -> "Db2SyncConfig":
+    def make(
+        *, script_location: str, version_table_name: str, suffix: str, extension_config: "dict[str, Any] | None" = None
+    ) -> "Db2SyncConfig":
+        extra: dict[str, Any] = {}
+        if extension_config is not None:
+            extra["extension_config"] = extension_config
         return Db2SyncConfig(
             connection_config=dict(db2_connection_config),
             migration_config={"script_location": script_location, "version_table_name": version_table_name},
+            **extra,
         )
 
     return make
@@ -231,10 +239,16 @@ def migration_config_db2_async(db2_connection_config: "dict[str, Any]") -> "Call
     """Build Db2 async configs for migration contract tests."""
     pytest.importorskip("ibm_db")
 
-    def make(*, script_location: str, version_table_name: str, suffix: str) -> "Db2AsyncConfig":
+    def make(
+        *, script_location: str, version_table_name: str, suffix: str, extension_config: "dict[str, Any] | None" = None
+    ) -> "Db2AsyncConfig":
+        extra: dict[str, Any] = {}
+        if extension_config is not None:
+            extra["extension_config"] = extension_config
         return Db2AsyncConfig(
             connection_config=dict(db2_connection_config),
             migration_config={"script_location": script_location, "version_table_name": version_table_name},
+            **extra,
         )
 
     return make

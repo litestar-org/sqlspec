@@ -10,10 +10,13 @@ from tests.integration.adapters._shared._migration_cases import (
     sync_migration_params_with,
 )
 from tests.integration.adapters._shared.migration_behaviors import (
+    assert_async_builtin_extension_reconcile_contract,
     assert_async_extension_reconciliation_contract,
+    assert_async_migration_config_helpers_contract,
     assert_async_migration_current_contract,
     assert_async_migration_default_schema_contract,
     assert_async_migration_error_handling_contract,
+    assert_async_migration_failed_constraint_restores_schema_contract,
     assert_async_migration_full_workflow_contract,
     assert_async_migration_missing_schema_contract,
     assert_async_migration_multi_schema_contract,
@@ -21,7 +24,9 @@ from tests.integration.adapters._shared.migration_behaviors import (
     assert_async_migration_multiple_contract,
     assert_async_migration_non_transactional_default_schema_contract,
     assert_async_migration_version_table_schema_contract,
+    assert_sync_builtin_extension_reconcile_contract,
     assert_sync_extension_reconciliation_contract,
+    assert_sync_migration_config_helpers_contract,
     assert_sync_migration_current_contract,
     assert_sync_migration_default_schema_contract,
     assert_sync_migration_error_handling_contract,
@@ -200,5 +205,51 @@ async def test_async_extension_reconciliation_contract(
 ) -> None:
     """Async migrations execute opt-in extension reconcilers on head upgrades and isolate the ledger."""
     await assert_async_extension_reconciliation_contract(
+        async_migration_case.make_config, async_migration_case.case, tmp_path
+    )
+
+
+def test_sync_migration_config_helpers_contract(sync_migration_case: MigrationCaseContext, tmp_path: Path) -> None:
+    """Sync DatabaseConfig migration helper methods cover init, up, down, current, create, stamp, and fix dry-run."""
+    assert_sync_migration_config_helpers_contract(sync_migration_case.make_config, sync_migration_case.case, tmp_path)
+
+
+async def test_async_migration_config_helpers_contract(
+    async_migration_case: MigrationCaseContext, tmp_path: Path
+) -> None:
+    """Async DatabaseConfig migration helper methods cover init, up, down, current, create, stamp, and fix dry-run."""
+    await assert_async_migration_config_helpers_contract(
+        async_migration_case.make_config, async_migration_case.case, tmp_path
+    )
+
+
+@pytest.mark.parametrize("async_migration_case", async_migration_params_with("supports_default_schema"), indirect=True)
+async def test_async_migration_failed_constraint_restores_schema_contract(
+    async_migration_case: MigrationCaseContext, tmp_path: Path
+) -> None:
+    """Failed transactional migrations surface constraint errors and restore default session schema."""
+    await assert_async_migration_failed_constraint_restores_schema_contract(
+        async_migration_case.make_config, async_migration_case.case, tmp_path
+    )
+
+
+@pytest.mark.parametrize(
+    "sync_migration_case", sync_migration_params_with("supports_builtin_extension_reconcile"), indirect=True
+)
+def test_sync_builtin_extension_reconcile_contract(sync_migration_case: MigrationCaseContext, tmp_path: Path) -> None:
+    """Sync built-in extension reconcile converges tables and repairs dropped companion indexes idempotently."""
+    assert_sync_builtin_extension_reconcile_contract(
+        sync_migration_case.make_config, sync_migration_case.case, tmp_path
+    )
+
+
+@pytest.mark.parametrize(
+    "async_migration_case", async_migration_params_with("supports_builtin_extension_reconcile"), indirect=True
+)
+async def test_async_builtin_extension_reconcile_contract(
+    async_migration_case: MigrationCaseContext, tmp_path: Path
+) -> None:
+    """Async built-in extension reconcile converges tables and repairs dropped companion indexes idempotently."""
+    await assert_async_builtin_extension_reconcile_contract(
         async_migration_case.make_config, async_migration_case.case, tmp_path
     )

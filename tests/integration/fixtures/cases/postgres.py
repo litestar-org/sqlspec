@@ -770,11 +770,11 @@ def adk_store_asyncpg(postgres_service: PostgresService) -> "Callable[..., Any]"
     pytest.importorskip("asyncpg")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AsyncpgConfig(
             connection_config=_postgres_connection_config(postgres_service),
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, AsyncpgADKStore(config)
 
@@ -787,10 +787,11 @@ def adk_store_psqlpy(postgres_service: PostgresService) -> "Callable[..., Any]":
     pytest.importorskip("psqlpy")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PsqlpyConfig(
-            connection_config={"dsn": _psqlpy_dsn(postgres_service)}, extension_config=_adk_extension_config(suffix)
+            connection_config={"dsn": _psqlpy_dsn(postgres_service)},
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PsqlpyADKStore(config)
 
@@ -804,11 +805,11 @@ def adk_store_psycopg_async(postgres_service: PostgresService) -> "Callable[...,
     pytest.importorskip("psycopg_pool")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PsycopgAsyncConfig(
             connection_config={"conninfo": _postgres_conninfo(postgres_service), "autocommit": True},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PsycopgAsyncADKStore(config)
 
@@ -822,11 +823,11 @@ def adk_store_psycopg_sync(postgres_service: PostgresService) -> "Callable[..., 
     pytest.importorskip("psycopg_pool")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = PsycopgSyncConfig(
             connection_config={"conninfo": _postgres_conninfo(postgres_service), "autocommit": True},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, PsycopgSyncADKStore(config)
 
@@ -839,12 +840,13 @@ def adk_store_cockroach_asyncpg(cockroachdb_service: CockroachDBService) -> "Cal
     pytest.importorskip("asyncpg")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         connection_config = _cockroach_asyncpg_connection_config(cockroachdb_service)
         connection_config.update({"min_size": 1, "max_size": 5})
         config = CockroachAsyncpgConfig(
-            connection_config=connection_config, extension_config=_adk_extension_config(suffix)
+            connection_config=connection_config,
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, CockroachAsyncpgADKStore(config)
 
@@ -858,11 +860,11 @@ def adk_store_cockroach_psycopg_async(cockroachdb_service: CockroachDBService) -
     pytest.importorskip("psycopg_pool")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = CockroachPsycopgAsyncConfig(
             connection_config={"conninfo": _cockroach_conninfo(cockroachdb_service)},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, CockroachPsycopgAsyncADKStore(config)
 
@@ -876,11 +878,11 @@ def adk_store_cockroach_psycopg_sync(cockroachdb_service: CockroachDBService) ->
     pytest.importorskip("psycopg_pool")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = CockroachPsycopgSyncConfig(
             connection_config={"conninfo": _cockroach_conninfo(cockroachdb_service)},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, CockroachPsycopgSyncADKStore(config)
 
@@ -894,11 +896,11 @@ def adk_store_adbc_postgres(postgres_service: PostgresService) -> "Callable[...,
     pytest.importorskip("pyarrow")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AdbcConfig(
             connection_config={"driver_name": "postgresql", "uri": _adbc_postgres_uri(postgres_service)},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         _ensure_adbc_store_driver_available(config)
         return config, AdbcADKStore(config)

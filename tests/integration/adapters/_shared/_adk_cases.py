@@ -17,6 +17,8 @@ from tests.integration.adapters._shared._cases import (
     MYSQL_XDIST_MARK,
     ORACLE_XDIST_MARK,
     POSTGRES_XDIST_MARK,
+    PYDRDA_MARK,
+    PYDRDA_XDIST_MARK,
     SQLITE_XDIST_MARK,
 )
 
@@ -115,6 +117,12 @@ ADK_STORE_CASES = (
     AdkStoreCase("pymssql", "adk_store_pymssql", "pymssql", marks=(MSSQL_MARK, MSSQL_XDIST_MARK, pytest.mark.anyio)),
     AdkStoreCase("db2-sync", "adk_store_db2_sync", "db2", marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)),
     AdkStoreCase("db2-async", "adk_store_db2_async", "db2", marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)),
+    AdkStoreCase(
+        "pydrda-sync", "adk_store_pydrda_sync", "pydrda", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio)
+    ),
+    AdkStoreCase(
+        "pydrda-async", "adk_store_pydrda_async", "pydrda", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio)
+    ),
 )
 
 ADK_STORE_PARAMS = tuple(pytest.param(case, id=case.id, marks=case.marks) for case in ADK_STORE_CASES)

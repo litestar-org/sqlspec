@@ -144,16 +144,17 @@ _STORE_TABLE = "litestar_contract_sessions"
 _STORE_EXTENSION_CONFIG: dict[str, Any] = {"litestar": {"session_table": _STORE_TABLE}}
 
 
-def _adk_extension_config(suffix: str) -> dict[str, Any]:
-    return {
-        "adk": {
-            "session_table": f"adk_s_{suffix}",
-            "events_table": f"adk_e_{suffix}",
-            "app_state_table": f"adk_app_{suffix}",
-            "user_state_table": f"adk_user_{suffix}",
-            "metadata_table": f"adk_meta_{suffix}",
-        }
+def _adk_extension_config(suffix: str, *, owner_id_column: str | None = None) -> dict[str, Any]:
+    adk_config: dict[str, Any] = {
+        "session_table": f"adk_s_{suffix}",
+        "events_table": f"adk_e_{suffix}",
+        "app_state_table": f"adk_app_{suffix}",
+        "user_state_table": f"adk_user_{suffix}",
+        "metadata_table": f"adk_meta_{suffix}",
     }
+    if owner_id_column is not None:
+        adk_config["owner_id_column"] = owner_id_column
+    return {"adk": adk_config}
 
 
 def _ensure_adbc_store_driver_available(config: "AdbcConfig") -> None:

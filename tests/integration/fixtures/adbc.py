@@ -8,7 +8,6 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import pytest
-from pytest_databases.docker.snowflake import SnowflakeService
 
 from sqlspec.adapters.adbc import AdbcConfig, AdbcDriver
 from sqlspec.core import StatementConfig
@@ -17,6 +16,7 @@ if TYPE_CHECKING:
     from pytest_databases.docker.db2 import Db2Service
     from pytest_databases.docker.gizmosql import GizmoSQLService
     from pytest_databases.docker.oracle import OracleService
+    from pytest_databases.docker.snowflake import SnowflakeService
 
 __all__ = (
     "adbc_db2_config",
@@ -298,7 +298,7 @@ def adbc_db2_session(adbc_db2_config: AdbcConfig) -> Generator[AdbcDriver, None,
 
 
 @pytest.fixture(scope="session")
-def adbc_snowflake_config(snowflake_service: SnowflakeService) -> Generator[AdbcConfig, None, None]:
+def adbc_snowflake_config(snowflake_service: "SnowflakeService") -> Generator[AdbcConfig, None, None]:
     """Provide an ADBC configuration connected to Embucket Snowflake emulator via adbc-driver-snowflake."""
     pytest.importorskip("adbc_driver_snowflake")
     config = AdbcConfig(

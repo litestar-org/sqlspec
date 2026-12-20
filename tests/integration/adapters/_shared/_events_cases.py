@@ -16,6 +16,8 @@ from tests.integration.adapters._shared._cases import (
     MYSQL_XDIST_MARK,
     ORACLE_XDIST_MARK,
     POSTGRES_XDIST_MARK,
+    PYDRDA_MARK,
+    PYDRDA_XDIST_MARK,
     SQLITE_XDIST_MARK,
 )
 
@@ -91,6 +93,7 @@ SYNC_EVENTS_CASES = (
         force_poll_queue=True,
     ),
     EventsCase("db2-sync", "events_config_db2_sync", "db2", "sync", marks=(DB2_MARK, DB2_XDIST_MARK)),
+    EventsCase("pydrda-sync", "events_config_pydrda_sync", "pydrda", "sync", marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK)),
 )
 
 ASYNC_EVENTS_CASES = (
@@ -136,6 +139,13 @@ ASYNC_EVENTS_CASES = (
     ),
     EventsCase(
         "db2-async", "events_config_db2_async", "db2", "async", marks=(DB2_MARK, DB2_XDIST_MARK, pytest.mark.anyio)
+    ),
+    EventsCase(
+        "pydrda-async",
+        "events_config_pydrda_async",
+        "pydrda",
+        "async",
+        marks=(PYDRDA_MARK, PYDRDA_XDIST_MARK, pytest.mark.anyio),
     ),
 )
 

@@ -21,6 +21,7 @@ from tests.integration.adapters._shared.behaviors._helpers import (
 )
 from tests.integration.adapters._shared.behaviors.arrow import ARROW_SPECIFICS_SCOPE
 from tests.integration.adapters._shared.behaviors.streaming import _STREAMING_SCOPE
+from tests.integration.adapters._shared.behaviors.types import DRIVER_FEATURES_SCOPE
 
 
 def _assert_sqlite_stream_arraysize(driver: object, case: DriverCase) -> None:
@@ -157,6 +158,41 @@ async def _aiosqlite_connect_time_settings_async(make_config: AsyncConfigFactory
     _assert_sqlite_pragma_profiles(*profiles)
 
 
+async def _aiosqlite_attach_and_extensions(driver: object, case: DriverCase) -> None:
+    """Fold aiosqlite PRAGMA, sqlite_version, JSON extension, and ATTACH DATABASE behavior."""
+    from sqlspec import SQLResult
+    from sqlspec.core import StatementConfig
+
+    async_driver = cast("AsyncContractDriver", driver)
+    pragma_result = await async_driver.execute("PRAGMA user_version")
+    assert isinstance(pragma_result, SQLResult)
+    assert pragma_result.data is not None
+
+    sqlite_result = await async_driver.execute("SELECT sqlite_version() AS version")
+    assert sqlite_result.get_data()[0]["version"] is not None
+
+    try:
+        json_result = await async_driver.execute("SELECT json('{}') AS json_test")
+        assert json_result.data is not None
+    except Exception:
+        pass
+
+    non_strict_config = StatementConfig(enable_parsing=False, enable_validation=False)
+    await async_driver.execute("ATTACH DATABASE ':memory:' AS temp_db", statement_config=non_strict_config)
+    try:
+        await async_driver.execute(
+            "CREATE TABLE temp_db.temp_table (id INTEGER, name TEXT)", statement_config=non_strict_config
+        )
+        await async_driver.execute(
+            "INSERT INTO temp_db.temp_table VALUES (1, 'temp')", statement_config=non_strict_config
+        )
+        temp_result = await async_driver.execute("SELECT * FROM temp_db.temp_table")
+        assert temp_result.get_data() == [{"id": 1, "name": "temp"}]
+    finally:
+        await async_driver.commit()
+        await async_driver.execute("DETACH DATABASE temp_db", statement_config=non_strict_config)
+
+
 _REGISTERED = False
 
 
@@ -171,6 +207,9 @@ def register_contract_helpers() -> None:
     register_sync_extra_assertion("streaming_native:sqlite", _STREAMING_SCOPE, _assert_sqlite_stream_arraysize)
     register_async_extra_assertion("streaming_native:aiosqlite", _STREAMING_SCOPE, _assert_aiosqlite_stream_arraysize)
     register_async_extra_assertion("arrow_specifics:sqlite", ARROW_SPECIFICS_SCOPE, _sqlite_arrow_specifics)
+    register_async_extra_assertion(
+        "driver_features:aiosqlite_attach", DRIVER_FEATURES_SCOPE, _aiosqlite_attach_and_extensions
+    )
 
 
 __all__ = ("register_contract_helpers",)

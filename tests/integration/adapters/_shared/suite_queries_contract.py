@@ -1,5 +1,7 @@
 """Shared parameter, query, pagination, EXPLAIN, MERGE, and vector contracts."""
 
+from pathlib import Path
+
 import pytest
 
 from tests.integration.adapters._shared._cases import (
@@ -37,6 +39,7 @@ from tests.integration.adapters._shared.behaviors.merge import (
     assert_async_merge_contract,
     assert_sync_merge_bulk_contract,
     assert_sync_merge_contract,
+    assert_sync_table_fixtures_merge_contract,
 )
 from tests.integration.adapters._shared.behaviors.types import (
     assert_async_param_codecs_contract,
@@ -224,6 +227,16 @@ async def test_async_merge_bulk_contract(async_capability_driver_case: DriverCas
     await assert_async_merge_bulk_contract(async_capability_driver_case.driver, async_capability_driver_case.case)
 
 
+@pytest.mark.parametrize(
+    "sync_capability_driver_case", sync_driver_params_with("supports_table_fixtures_merge"), indirect=True
+)
+def test_sync_table_fixtures_merge_contract(sync_capability_driver_case: DriverCaseContext, tmp_path: Path) -> None:
+    """Sync MERGE-capable dialects upsert single-key and multi-key table fixtures while preserving primary keys."""
+    assert_sync_table_fixtures_merge_contract(
+        sync_capability_driver_case.driver, sync_capability_driver_case.case, tmp_path
+    )
+
+
 @pytest.mark.parametrize("sync_capability_driver_case", sync_driver_params_with("supports_vector"), indirect=True)
 def test_sync_vector_contract(sync_capability_driver_case: DriverCaseContext) -> None:
     """Sync vector-capable drivers execute vector distance and similarity builders."""
@@ -262,5 +275,6 @@ __all__ = (
     "test_sync_parameter_style_execute_contract",
     "test_sync_parameter_style_execute_many_contract",
     "test_sync_set_operation_pagination_contract",
+    "test_sync_table_fixtures_merge_contract",
     "test_sync_vector_contract",
 )

@@ -145,11 +145,11 @@ def adk_store_duckdb(tmp_path: Path) -> "Callable[..., Any]":
     pytest.importorskip("duckdb")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = DuckDBConfig(
             connection_config={"database": str(tmp_path / f"adk_{suffix}.duckdb")},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         return config, DuckDBADKStore(config)
 
@@ -163,11 +163,11 @@ def adk_store_adbc_duckdb(tmp_path: Path) -> "Callable[..., Any]":
     pytest.importorskip("pyarrow")
     pytest.importorskip("google.adk")
 
-    def make() -> "tuple[Any, Any]":
+    def make(*, owner_id_column: str | None = None) -> "tuple[Any, Any]":
         suffix = uuid4().hex[:8]
         config = AdbcConfig(
             connection_config={"driver_name": "duckdb", "path": str(tmp_path / f"adk_{suffix}.duckdb")},
-            extension_config=_adk_extension_config(suffix),
+            extension_config=_adk_extension_config(suffix, owner_id_column=owner_id_column),
         )
         _ensure_adbc_store_driver_available(config)
         return config, AdbcADKStore(config)
