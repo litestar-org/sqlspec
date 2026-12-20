@@ -69,6 +69,11 @@ from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import is_statement_filter, supports_where
 from sqlspec.utils.uuids import uuid4
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -2164,7 +2169,7 @@ class StatementConfig:
         self._fingerprint_cache: str | None = None
         self._hash_cache: int | None = None
         self._is_frozen = False
-        self._cached_pipeline: Any | None = None
+        self._cached_pipeline: pipeline._StatementPipeline | None = None
         self._cached_pipeline_epoch: int = 0
         self._cached_processor: SQLProcessor | None = None
         self._dialect_variants: dict[str, StatementConfig] | None = None
@@ -2370,6 +2375,7 @@ class StatementConfig:
         return any(_is_uncacheable_callable(transformer) for transformer in statement_transformers)
 
 
+_DEFAULT_CONFIG_LOCK: Final = _Lock()
 _DEFAULT_CONFIG: "StatementConfig | None" = None
 _DIALECT_VARIANT_CACHE_MAX_SIZE: Final[int] = 32
 
@@ -2381,10 +2387,15 @@ def get_default_config() -> StatementConfig:
         Cached StatementConfig singleton with default settings.
     """
     global _DEFAULT_CONFIG
-    if _DEFAULT_CONFIG is None:
-        _DEFAULT_CONFIG = StatementConfig()
-        _DEFAULT_CONFIG.freeze()
-    return _DEFAULT_CONFIG
+    config = _DEFAULT_CONFIG
+    if config is None:
+        with _DEFAULT_CONFIG_LOCK:
+            config = _DEFAULT_CONFIG
+            if config is None:
+                config = StatementConfig()
+                config.freeze()
+                _DEFAULT_CONFIG = config
+    return config
 
 
 def get_default_parameter_config() -> ParameterStyleConfig:

@@ -14,7 +14,7 @@ from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, final, overload
 from urllib.parse import urlparse
 
 from mypy_extensions import mypyc_attr
@@ -31,9 +31,12 @@ from sqlspec.storage._arrow_payload import (
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
     join_shielded,
+    make_arrow_buffer_reader,
+    read_parquet_buffer,
+    read_parquet_table,
     validate_arrow_write_options,
 )
-from sqlspec.storage._arrow_stream import iter_parquet_row_groups, validate_parquet_stream_options
+from sqlspec.storage._arrow_stream import iter_parquet_row_groups, open_parquet_file, validate_parquet_stream_options
 from sqlspec.storage._paths import (
     check_local_delete_target,
     ensure_path_within_root,
@@ -509,10 +512,10 @@ class ObStoreBackend:
         resolved_path = self._resolve_path(path)
         if getattr(self, "_is_local_store", False):
             target: Callable[[], ArrowTable] = partial(
-                pq.read_table, str(Path(self._local_store_root) / resolved_path), **kwargs
+                read_parquet_table, str(Path(self._local_store_root) / resolved_path), pq_module=pq, **kwargs
             )
         else:
-            target = partial(_read_obstore_arrow_table, self.store, resolved_path, import_pyarrow(), pq, kwargs)
+            target = partial(_read_obstore_arrow_table, self.store, resolved_path, pq, kwargs)
         result = execute_sync_storage_operation(
             target, backend=self.backend_type, operation="read_arrow", path=resolved_path
         )
@@ -742,7 +745,10 @@ class ObStoreBackend:
             )
             with _ObStoreFileProxy(reader) as stream:
                 parquet_file = execute_sync_storage_operation(
-                    partial(pq.ParquetFile, stream), backend=self.backend_type, operation="stream_arrow", path=obj_path
+                    partial(open_parquet_file, stream, pq_module=pq),
+                    backend=self.backend_type,
+                    operation="stream_arrow",
+                    path=obj_path,
                 )
                 yield from iter_parquet_row_groups(
                     parquet_file, batch_size=batch_size, arrow_schema=arrow_schema, **kwargs
@@ -1008,14 +1014,14 @@ class ObStoreBackend:
             source: Any = str(Path(self._local_store_root) / resolved_path)
         else:
             source = await execute_async_storage_operation(
-                partial(_read_obstore_arrow_source_async, self.store, resolved_path, import_pyarrow()),
+                partial(_read_obstore_arrow_source_async, self.store, resolved_path),
                 backend=self.backend_type,
                 operation="read_arrow",
                 path=resolved_path,
             )
 
         result = await execute_async_storage_operation(
-            partial(async_(pq.read_table), source, **kwargs),
+            partial(async_(read_parquet_table), source, pq_module=pq, **kwargs),
             backend=self.backend_type,
             operation="read_arrow",
             path=resolved_path,
@@ -1029,7 +1035,7 @@ class ObStoreBackend:
             mode="async",
             path=resolved_path,
         )
-        return cast("ArrowTable", result)
+        return result
 
     async def write_arrow_async(
         self, path: "str | Path", table: "ArrowTable", *, overwrite: bool = True, **kwargs: Any
@@ -1425,18 +1431,16 @@ async def _read_obstore_bytes_async(store: Any, resolved_path: str) -> bytes:
     return cast("bytes", bytes_obj.to_bytes())
 
 
-def _read_obstore_arrow_table(
-    store: Any, resolved_path: str, pa: Any, pq: Any, options: "dict[str, Any]"
-) -> "ArrowTable":
+def _read_obstore_arrow_table(store: Any, resolved_path: str, pq: Any, options: "dict[str, Any]") -> "ArrowTable":
     """Read an Arrow table via obstore using a zero-copy buffer reader."""
     result = store.get(resolved_path)
-    return cast("ArrowTable", pq.read_table(pa.BufferReader(result.bytes()), **options))
+    return read_parquet_buffer(result.bytes(), pq_module=pq, **options)
 
 
-async def _read_obstore_arrow_source_async(store: Any, resolved_path: str, pa: Any) -> Any:
+async def _read_obstore_arrow_source_async(store: Any, resolved_path: str) -> Any:
     """Read an obstore object into a zero-copy Arrow buffer reader asynchronously."""
     result = await store.get_async(resolved_path)
-    return pa.BufferReader(await result.bytes_async())
+    return make_arrow_buffer_reader(await result.bytes_async())
 
 
 def _open_obstore_reader(obs: Any, store: Any, obj_path: str, read_buffer_bytes: int | None) -> Any:
@@ -1544,6 +1548,7 @@ def _resolve_obstore_writer_options(kwargs: "dict[str, Any]") -> "dict[str, Any]
     return opts
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _ObstoreWriteStream:
     """Commit or abort one obstore multipart writer around a caller's write block."""
@@ -1606,6 +1611,7 @@ class _ObstoreWriteStream:
                 entered_writer.__exit__(exc_type, exc, traceback)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncObstoreWriteStream:
     """Commit or abort one obstore async writer with shielded completion."""
@@ -1682,6 +1688,7 @@ def _obstore_stage_key(destination: str) -> str:
     return f"{_STAGE_PREFIX}{uuid4().hex}"
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _ObstoreStagedCreateStream:
     """Stage a create-only obstore stream to a temporary key and publish via conditional copy."""
@@ -1740,6 +1747,7 @@ async def _delete_obstore_stage_async(store: Any, stage: str) -> None:
         return
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncObstoreStagedCreateStream:
     """Asynchronously stage a create-only obstore stream and publish via shielded conditional copy."""
@@ -1799,6 +1807,7 @@ class _AsyncObstoreStagedCreateStream:
             )
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _ObstoreSink:
     """Adapt an obstore WritableFile to WritableBytesSink and pyarrow.PythonFile."""
@@ -1850,6 +1859,7 @@ class _ObstoreSink:
         self._closed = True
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncObstoreSink:
     """Adapt an obstore AsyncWritableFile to AsyncWritableBytesSink with storage error translation."""

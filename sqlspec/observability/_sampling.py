@@ -8,7 +8,9 @@ visibility into errors and slow queries.
 
 import secrets
 import zlib
-from typing import ClassVar, Final
+from typing import ClassVar, Final, final
+
+from mypy_extensions import mypyc_attr
 
 try:
     from librt.random import random as _random_float
@@ -20,6 +22,8 @@ __all__ = ("SamplingConfig",)
 _PROCESS_SALT: Final[bytes] = secrets.token_bytes(16)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SamplingConfig:
     """Configuration for log and metric sampling.
 

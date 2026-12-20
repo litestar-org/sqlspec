@@ -2,7 +2,9 @@
 
 import inspect
 from collections.abc import Callable, Iterable
-from typing import Any, Literal
+from typing import Any, Literal, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.utils.logging import get_logger
 
@@ -40,6 +42,8 @@ EVENT_ATTRS: tuple[LifecycleEvent, ...] = (
 )
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class LifecycleDispatcher:
     """Dispatches lifecycle hooks with guard flags and diagnostics counters."""
 

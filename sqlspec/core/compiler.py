@@ -361,9 +361,9 @@ class OperationProfile:
     __slots__ = OPERATION_PROFILE_SLOTS
 
     def __init__(self, returns_rows: bool = False, modifies_rows: bool = False, is_read_only: bool = False) -> None:
-        self.returns_rows = returns_rows
-        self.modifies_rows = modifies_rows
-        self.is_read_only = is_read_only
+        self.returns_rows: Final[bool] = returns_rows
+        self.modifies_rows: Final[bool] = modifies_rows
+        self.is_read_only: Final[bool] = is_read_only
 
     def __repr__(self) -> str:
         return (
@@ -411,7 +411,7 @@ class CompiledSQL:
         "supports_many",
     )
 
-    operation_type: "OperationType"
+    operation_type: "Final[OperationType]"
 
     def __init__(
         self,
@@ -442,17 +442,21 @@ class CompiledSQL:
             input_named_parameters: Original input named parameter order
             applied_wrap_types: Whether type wrapping was applied
         """
-        self.compiled_sql = compiled_sql
-        self.execution_parameters = execution_parameters
+        self.compiled_sql: Final[str] = compiled_sql
+        self.execution_parameters: Final[Any] = execution_parameters
         self.operation_type = operation_type
-        self.expression = expression
-        self.parameter_style = parameter_style
-        self.supports_many = supports_many
-        self.parameter_casts = parameter_casts or _EMPTY_PARAMETER_CASTS
-        self.parameter_profile = parameter_profile if parameter_profile is not None else _EMPTY_PARAMETER_PROFILE
-        self.operation_profile = operation_profile if operation_profile is not None else _EMPTY_OPERATION_PROFILE
-        self.input_named_parameters = input_named_parameters
-        self.applied_wrap_types = applied_wrap_types
+        self.expression: Final[exp.Expr | None] = expression
+        self.parameter_style: Final[str | None] = parameter_style
+        self.supports_many: Final[bool] = supports_many
+        self.parameter_casts: Final[dict[int, str]] = parameter_casts or _EMPTY_PARAMETER_CASTS
+        self.parameter_profile: Final[ParameterProfile] = (
+            parameter_profile if parameter_profile is not None else _EMPTY_PARAMETER_PROFILE
+        )
+        self.operation_profile: Final[OperationProfile] = (
+            operation_profile if operation_profile is not None else _EMPTY_OPERATION_PROFILE
+        )
+        self.input_named_parameters: Final[tuple[str, ...]] = input_named_parameters
+        self.applied_wrap_types: Final[bool] = applied_wrap_types
         self._hash: int | None = None
 
     def __hash__(self) -> int:
@@ -629,24 +633,23 @@ class SQLProcessor:
             validator_cache_size: Maximum cached parameter metadata entries
             cache_enabled: Toggle compiled SQL caching (parse/parameter caches remain size-driven)
         """
-        self._config = config
+        self._config: Final[StatementConfig] = config
         parameter_config = config.parameter_config
-        self._parameter_config = parameter_config
-        self._enable_parameter_type_wrapping = config.enable_parameter_type_wrapping
-        self._cache: OrderedDict[Any, CompiledSQL] = OrderedDict()
-        self._max_cache_size = max(max_cache_size, 0)
+        self._parameter_config: Final = parameter_config
+        self._enable_parameter_type_wrapping: Final[bool] = config.enable_parameter_type_wrapping
+        self._cache: Final[OrderedDict[Any, CompiledSQL]] = OrderedDict()
+        self._max_cache_size: Final[int] = max(max_cache_size, 0)
         compiled_cache_active = cache_enabled and config.enable_caching and self._max_cache_size > 0
-        self._cache_enabled = compiled_cache_active
+        self._cache_enabled: Final[bool] = compiled_cache_active
         parse_cache_max_size = self._max_cache_size if parse_cache_size is None else parse_cache_size
-        self._parse_cache_max_size = max(parse_cache_max_size, 0)
-        if not config.enable_caching:
-            self._parse_cache_max_size = 0
-        parameter_cache = parameter_cache_size if parameter_cache_size is not None else self._parse_cache_max_size
+        resolved_parse_cache_max_size = 0 if not config.enable_caching else max(parse_cache_max_size, 0)
+        self._parse_cache_max_size: Final[int] = resolved_parse_cache_max_size
+        parameter_cache = parameter_cache_size if parameter_cache_size is not None else resolved_parse_cache_max_size
         validator_cache = validator_cache_size if validator_cache_size is not None else parameter_cache
         if not config.enable_caching:
             parameter_cache = 0
             validator_cache = 0
-        self._parameter_processor = ParameterProcessor(
+        self._parameter_processor: Final[ParameterProcessor] = ParameterProcessor(
             converter=config.parameter_converter,
             validator=config.parameter_validator,
             cache_max_size=parameter_cache,
@@ -654,21 +657,23 @@ class SQLProcessor:
         )
         self._cache_hits = 0
         self._cache_misses = 0
-        self._parse_cache: OrderedDict[Any, tuple[exp.Expr | None, OperationType, OperationProfile]] = OrderedDict()
+        self._parse_cache: Final[OrderedDict[Any, tuple[exp.Expr | None, OperationType, OperationProfile]]] = (
+            OrderedDict()
+        )
         self._parse_cache_hits = 0
         self._parse_cache_misses = 0
         self._last_mru: tuple[tuple[Any, ...], CompiledSQL] | None = None
 
-        self._dialect_str = str(config.dialect) if config.dialect else None
-        self._input_style = parameter_config.default_parameter_style.value
+        self._dialect_str: Final[str | None] = str(config.dialect) if config.dialect else None
+        self._input_style: Final[str] = parameter_config.default_parameter_style.value
         default_execution_style = parameter_config.default_execution_parameter_style
-        self._exec_style = default_execution_style.value if default_execution_style else self._input_style
-        self._has_dynamic_commenter: bool = bool(
+        self._exec_style: Final[str] = default_execution_style.value if default_execution_style else self._input_style
+        self._has_dynamic_commenter: Final[bool] = bool(
             config.enable_sqlcommenter
             and (config.sqlcommenter_enable_context or config.sqlcommenter_enable_traceparent)
         )
         statement_transformers = config.statement_transformers
-        self._cacheable_transformers: tuple[Any, ...] = (
+        self._cacheable_transformers: Final[tuple[Any, ...]] = (
             statement_transformers[:-1]
             if statement_transformers and self._has_dynamic_commenter
             else statement_transformers

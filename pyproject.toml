@@ -251,6 +251,7 @@ exclude = [
   "sqlspec/dialects/spanner/_spangres.py",  # interpreted: Dialect subclass needs sqlglot's metaclass
   "sqlspec/driver/_wire_arrow.py",          # PyArrow/NumPy PG COPY framing boundary stays interpreted
   "sqlspec/storage/_arrow_payload.py",      # PyArrow conversion boundary stays interpreted
+  "sqlspec/storage/_arrow_stream.py",       # Direct PyArrow batch streaming boundary stays interpreted
   "sqlspec/extensions/events/_store.py",    # Adapter-local event stores subclass this base
   "sqlspec/extensions/adk/converters.py",   # Optional ADK Pydantic model reconstruction stays interpreted
   "sqlspec/adapters/**/data_dictionary.py", # Cross-module inheritance causes mypyc segfaults
@@ -284,7 +285,6 @@ include = [
   "sqlspec/storage/_paths.py",                     # Pure storage path handling
   "sqlspec/storage/_staging_sql.py",               # Pure staged/checkpoint SQL and worker budget helpers
   "sqlspec/storage/_ingest.py",                    # Compiled staged and multi-shard storage ingestion orchestration
-  "sqlspec/storage/_arrow_stream.py",              # Pure Parquet streaming validation and row-group iteration
   "sqlspec/storage/pipeline.py",                   # Storage bridge orchestration with Arrow boundary split out
   "sqlspec/storage/backends/base.py",              # Storage backend runtime base classes
   "sqlspec/storage/backends/fsspec.py",            # fsspec backend import surface

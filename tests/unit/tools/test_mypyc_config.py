@@ -1,5 +1,6 @@
 """Unit tests for MyPyC packaging, custom build hook, and bumpversion configuration."""
 
+import ast
 import os
 import tomllib
 from pathlib import Path
@@ -10,10 +11,11 @@ from hatchling.builders.sdist import SdistBuilder
 from hatchling.builders.wheel import WheelBuilder
 from hatchling.plugin.manager import PluginManager
 from tools.hatch_build import CustomBuildHook, patch_mypyc_misc_ops
-from tools.scripts.mypyc_inventory import classify_module, load_mypyc_patterns, validate_inventory
+from tools.scripts.mypyc_inventory import classify_module, list_sqlspec_modules, load_mypyc_patterns, validate_inventory
 
 __all__ = (
     "test_bumpversion_tracks_static_metadata",
+    "test_compiled_drivers_and_storage_avoid_record_batch_reader_from_batches",
     "test_compiled_wheel_metadata_emits_unconditional_librt",
     "test_custom_build_hook_installs_and_cleans_up_mypyc_shim",
     "test_custom_build_hook_noop_without_wheel_and_mypyc",
@@ -148,6 +150,8 @@ def test_mypyc_mypy_args_and_options() -> None:
         ("sqlspec/utils/schema/__init__.py", "interpreted"),
         ("sqlspec/driver/_wire.py", "compiled"),
         ("sqlspec/driver/_wire_arrow.py", "interpreted"),
+        ("sqlspec/storage/_arrow_payload.py", "interpreted"),
+        ("sqlspec/storage/_arrow_stream.py", "interpreted"),
         ("sqlspec/extensions/_web_common.py", "compiled"),
         ("sqlspec/extensions/_filter_providers.py", "compiled"),
         ("sqlspec/core/config_runtime.py", "compiled"),
@@ -234,3 +238,29 @@ def test_custom_build_hook_installs_and_cleans_up_mypyc_shim(monkeypatch: pytest
     hook.finalize("standard", build_data, str(tmp_path / "dist.whl"))
     assert os.environ["PYTHONPATH"] == "/existing/path"
     assert not shim_dir.exists()
+
+
+def test_compiled_drivers_and_storage_avoid_record_batch_reader_from_batches() -> None:
+    """Compiled adapter drivers and storage modules must delegate RecordBatchReader.from_batches to interpreted helpers."""
+    include_patterns, exclude_patterns = load_mypyc_patterns(_REPO_ROOT)
+    violations: list[str] = []
+
+    for module_path in list_sqlspec_modules(_REPO_ROOT):
+        if classify_module(module_path, include_patterns, exclude_patterns) != "compiled":
+            continue
+        if not (module_path.endswith("/driver.py") or module_path.startswith("sqlspec/storage/")):
+            continue
+        tree = ast.parse((_REPO_ROOT / module_path).read_text(encoding="utf-8"))
+        violations.extend(
+            f"{module_path}:{node.lineno}"
+            for node in ast.walk(tree)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "from_batches"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "RecordBatchReader"
+            )
+        )
+
+    assert violations == []

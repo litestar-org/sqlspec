@@ -14,7 +14,7 @@ statements inside compiled ``__anext__`` methods.
 """
 
 import builtins
-from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, Self, TypeVar, cast, final, overload
 
 from mypy_extensions import mypyc_attr
 
@@ -116,6 +116,7 @@ def rows_to_dicts(rows: "list[Any]", column_names: "list[str]") -> "list[dict[st
     return [dict(zip(column_names, row, strict=False)) for row in rows]
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class SyncRowStream(Generic[RowT]):
     """Bounded-memory iterator backed by a chunk source."""
@@ -213,6 +214,7 @@ class SyncRowStream(Generic[RowT]):
             logger.debug("SyncRowStream source close failed: %s", exc)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class AsyncRowStream(Generic[RowT]):
     """Async bounded-memory iterator backed by an async chunk source."""
@@ -323,6 +325,7 @@ class AsyncRowStream(Generic[RowT]):
             logger.debug("AsyncRowStream source close failed: %s", exc)
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class EagerSyncRowSource:
     """Chunk source over pre-materialized rows (eager fallback; not bounded-memory)."""
@@ -346,6 +349,7 @@ class EagerSyncRowSource:
         self._rows = []
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class EagerAsyncRowSource:
     """Async chunk source over pre-materialized rows (eager fallback; not bounded-memory)."""
@@ -369,6 +373,7 @@ class EagerAsyncRowSource:
         self._rows = []
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LazyEagerSyncRowSource:
     """Sync eager fallback source that materializes via the driver on first fetch."""
@@ -395,6 +400,7 @@ class _LazyEagerSyncRowSource:
         self._rows = []
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _LazyEagerAsyncRowSource:
     """Async eager fallback source that materializes via the driver on first fetch."""

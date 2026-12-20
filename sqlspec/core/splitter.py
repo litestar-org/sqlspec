@@ -202,7 +202,7 @@ CompiledTokenPattern: TypeAlias = Pattern[str] | TokenHandler
 SpecialTerminatorHandler: TypeAlias = Callable[[list[Token], int], bool]
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class DialectConfig:
     """Abstract base class for SQL dialect configurations."""
 
@@ -322,6 +322,7 @@ class DialectConfig:
         return []
 
 
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _EagerDialectConfig(DialectConfig):
     """Private eager base for built-in dialect configurations."""
 
@@ -385,8 +386,12 @@ class _EagerDialectConfig(DialectConfig):
         return dict(self._SPECIAL_TERMINATORS)
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class OracleDialectConfig(_EagerDialectConfig):
     """Configuration for Oracle PL/SQL dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "oracle"
     _BLOCK_STARTERS = ("BEGIN", "DECLARE", "CASE")
@@ -514,8 +519,12 @@ class OracleDialectConfig(_EagerDialectConfig):
         return True
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class TSQLDialectConfig(_EagerDialectConfig):
     """Configuration for T-SQL (SQL Server) dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "tsql"
     _BLOCK_STARTERS = ("BEGIN", "TRY")
@@ -531,8 +540,12 @@ class TSQLDialectConfig(_EagerDialectConfig):
         return [(TokenType.QUOTED_IDENTIFIER, _BRACKET_IDENTIFIER_PATTERN)]
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class PostgreSQLDialectConfig(_EagerDialectConfig):
     """Configuration for PostgreSQL dialect with dollar-quoted strings."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "postgresql"
     _BLOCK_STARTERS = ("CASE", "BEGIN ATOMIC")
@@ -552,8 +565,11 @@ class PostgreSQLDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class GenericDialectConfig(_EagerDialectConfig):
     """Generic SQL dialect configuration for standard SQL."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "generic"
     _BLOCK_STARTERS = ("BEGIN", "DECLARE", "CASE")
@@ -569,8 +585,11 @@ class GenericDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class MySQLDialectConfig(_EagerDialectConfig):
     """Configuration for MySQL dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "mysql"
     _BLOCK_STARTERS = ("BEGIN", "DECLARE", "CASE")
@@ -598,16 +617,22 @@ class MySQLDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SQLiteDialectConfig(_EagerDialectConfig):
     """Configuration for SQLite dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "sqlite"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class DuckDBDialectConfig(_EagerDialectConfig):
     """Configuration for DuckDB dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "duckdb"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
@@ -625,14 +650,18 @@ class DuckDBDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class BigQueryDialectConfig(_EagerDialectConfig):
     """Configuration for BigQuery dialect."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "bigquery"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class DatabricksDialectConfig(_EagerDialectConfig):
     """Configuration for Databricks SQL and SQL Scripting blocks."""
 
@@ -654,14 +683,18 @@ class DatabricksDialectConfig(_EagerDialectConfig):
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class Db2DialectConfig(_EagerDialectConfig):
     """Configuration for IBM Db2 LUW scripts."""
+
+    __slots__ = ()
 
     _DIALECT_NAME = "db2"
     _BLOCK_STARTERS = ("BEGIN", "CASE")
 
 
 @final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SnowflakeDialectConfig(_EagerDialectConfig):
     """Configuration for Snowflake SQL and Snowflake Scripting blocks."""
 
@@ -1088,7 +1121,7 @@ def _build_ascii_masks(chars: str) -> "tuple[int, int]":
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False)
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _DialectScanFlags:
     """Precomputed lexical scan flags and trigger masks for built-in dialects."""
 

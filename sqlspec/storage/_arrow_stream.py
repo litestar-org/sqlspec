@@ -4,14 +4,19 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from sqlspec.exceptions import StorageCapabilityError
-from sqlspec.storage._utils import import_pyarrow, import_pyarrow_csv, import_pyarrow_json
+from sqlspec.storage._utils import import_pyarrow, import_pyarrow_csv, import_pyarrow_json, import_pyarrow_parquet
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
     from sqlspec.typing import ArrowRecordBatch
 
-__all__ = ("iter_parquet_row_groups", "iter_streamed_arrow_batches", "validate_parquet_stream_options")
+__all__ = (
+    "iter_parquet_row_groups",
+    "iter_streamed_arrow_batches",
+    "open_parquet_file",
+    "validate_parquet_stream_options",
+)
 
 _NON_PARQUET_SUFFIXES = frozenset({".arrow", ".csv", ".feather", ".ipc", ".json", ".jsonl", ".ndjson"})
 
@@ -43,6 +48,12 @@ def validate_parquet_stream_options(pattern: str, file_format: str, batch_size: 
     if suffix in _NON_PARQUET_SUFFIXES:
         msg = f"Arrow batch streaming supports only Parquet files; pattern {pattern!r} selects {suffix} files"
         raise StorageCapabilityError(msg, capability="arrow_batch_streaming", remediation=_STREAM_REMEDIATION)
+
+
+def open_parquet_file(source: Any, *, pq_module: Any = None) -> Any:
+    """Open a ``pyarrow.parquet.ParquetFile`` over a path or seekable binary stream."""
+    pq = pq_module if pq_module is not None else import_pyarrow_parquet()
+    return pq.ParquetFile(source)
 
 
 def iter_parquet_row_groups(

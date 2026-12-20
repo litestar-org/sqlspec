@@ -3504,6 +3504,7 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         )
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _SyncDriverTransaction(Generic[_SyncDriverT]):
     """Context manager that commits on success and rolls back on error.

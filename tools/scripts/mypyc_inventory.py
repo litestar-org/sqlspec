@@ -123,6 +123,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "hard_block",
         "reason": "Direct PyArrow encode/decode boundary remains interpreted.",
     },
+    "sqlspec/storage/_arrow_stream.py": {
+        "classification": "hard_block",
+        "reason": "Direct PyArrow batch streaming and Parquet/CSV/JSONL/IPC boundary stays interpreted.",
+    },
     "sqlspec/storage/registry.py": {
         "classification": "compile_now",
         "reason": "Pure routing/cache logic with backend selection only.",
@@ -786,6 +790,7 @@ PRESERVED_EXCLUSIONS: frozenset[str] = frozenset({
     "sqlspec/driver/_wire_arrow.py",
     "sqlspec/utils/arrow_helpers.py",
     "sqlspec/storage/_arrow_payload.py",
+    "sqlspec/storage/_arrow_stream.py",
     "sqlspec/adapters/**/data_dictionary.py",
     "sqlspec/data_dictionary/dialects/**/dictionary.py",
     "sqlspec/migrations/commands.py",

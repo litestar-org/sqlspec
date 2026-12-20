@@ -88,9 +88,9 @@ class BuiltQuery:
     __slots__ = ("dialect", "parameters", "sql")
 
     def __init__(self, sql: str, parameters: dict[str, Any] | None = None, dialect: DialectType | None = None) -> None:
-        self.sql = sql
-        self.parameters = parameters if parameters is not None else {}
-        self.dialect = dialect
+        self.sql: Final[str] = sql
+        self.parameters: Final[dict[str, Any]] = parameters if parameters is not None else {}
+        self.dialect: Final[DialectType | None] = dialect
 
     def __repr__(self) -> str:
         parameter_keys = sorted(self.parameters.keys())
@@ -1768,11 +1768,11 @@ class _BuilderCacheEntry:
         built_sql: str | None = None,
         has_postprocessing: bool = False,
     ) -> None:
-        self.expression = expression
-        self.dialect = dialect
+        self.expression: Final[exp.Expr] = expression
+        self.dialect: Final[DialectType | None] = dialect
         self.rendered_sql = rendered_sql
         self.built_sql = built_sql
-        self.has_postprocessing = has_postprocessing
+        self.has_postprocessing: Final[bool] = has_postprocessing
 
 
 @final

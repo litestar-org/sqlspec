@@ -173,6 +173,8 @@ class SQLFragment:
         )
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class NamedStatement:
     """Represents a parsed SQL statement with metadata.
 
@@ -227,6 +229,8 @@ class NamedStatement:
         )
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SQLFile:
     """Represents a loaded SQL file with metadata.
 
@@ -254,6 +258,8 @@ class SQLFile:
         self.checksum = hashlib.sha256(self.content.encode()).hexdigest()
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class SQLFileCacheEntry:
     """Cached SQL file with parsed statements and fragments.
 

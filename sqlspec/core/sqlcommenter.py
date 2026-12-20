@@ -64,12 +64,16 @@ class SQLCommenterAttributes(TypedDict, total=False):
     """W3C Trace Context ``tracestate`` vendor state string."""
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class SQLCommenterContext:
     """Request-scoped storage for sqlcommenter attributes via contextvars.
 
     Framework middlewares set attributes per-request, and the sqlcommenter
     statement transformer reads them at compile time.
     """
+
+    __slots__ = ()
 
     _var: ClassVar[ContextVar[dict[str, str] | None]] = _sqlcommenter_ctx
 

@@ -88,7 +88,7 @@ class SchemaConverterRegistry:
     __slots__ = ("_cache", "_foreign_key_metadata_type", "_lock")
 
     def __init__(self) -> None:
-        self._lock = _Lock()
+        self._lock: Final = _Lock()
         self._cache: dict[Any, Callable[[Any, Any], Any] | None] = {}
         self._foreign_key_metadata_type: type[ForeignKeyMetadata] | None = None
 
@@ -171,8 +171,8 @@ class TupleHydrator:
     __slots__ = ("_kind_cache", "_lock", "_registry")
 
     def __init__(self, registry: SchemaConverterRegistry) -> None:
-        self._registry = registry
-        self._lock = _Lock()
+        self._registry: Final[SchemaConverterRegistry] = registry
+        self._lock: Final = _Lock()
         self._kind_cache: dict[Any, _HydratorDispatch | None] = {}
 
     def reset_cache(self) -> None:

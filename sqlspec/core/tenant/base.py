@@ -3,7 +3,9 @@
 import re
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
 
@@ -25,14 +27,16 @@ __all__ = (
 _SESSION_SETTING_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class TenantLeaseState:
     """Capture the payload and a read-only baseline for one acquisition."""
 
     __slots__ = ("baseline", "payload")
 
     def __init__(self, payload: "TenantContextPayload", baseline: Mapping[str, str | None] | None = None) -> None:
-        self.payload = payload
-        self.baseline: Mapping[str, str | None] = MappingProxyType(dict(baseline or {}))
+        self.payload: Final[TenantContextPayload] = payload
+        self.baseline: Final[Mapping[str, str | None]] = MappingProxyType(dict(baseline or {}))
 
 
 class SyncTenantStrategy(Protocol):

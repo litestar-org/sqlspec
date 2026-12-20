@@ -3637,6 +3637,7 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
         )
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _AsyncDriverTransaction(Generic[_AsyncDriverT]):
     """Context manager that commits on success and rolls back on error.

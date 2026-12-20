@@ -1,7 +1,9 @@
 """Configuration objects for the observability suite."""
 
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, final
+
+from mypy_extensions import mypyc_attr
 
 from sqlspec.observability._dispatcher import LifecycleHook
 
@@ -29,6 +31,8 @@ class StatementObserver(Protocol):
         ...
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class RedactionConfig:
     """Controls SQL and parameter redaction before observers run."""
 
@@ -70,6 +74,8 @@ class RedactionConfig:
         )
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class TelemetryConfig:
     """Span emission and tracer provider settings."""
 
@@ -111,6 +117,8 @@ class TelemetryConfig:
         )
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class LoggingConfig:
     """Controls log output format and verbosity."""
 
@@ -171,6 +179,8 @@ class LoggingConfig:
         )
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
 class ObservabilityConfig:
     """Aggregates lifecycle hooks, observers, and telemetry toggles."""
 

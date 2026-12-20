@@ -3,6 +3,8 @@
 import copy
 import importlib
 import pickle
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -24,7 +26,7 @@ from sqlspec.core.compiler import SQLProcessor
 from sqlspec.core.parameters import ParameterConverter, ParameterStyle, ParameterStyleConfig, ParameterValidator
 from sqlspec.core.parameters._transformers import build_literal_inlining_transform, build_null_pruning_transform
 from sqlspec.core.parameters._types import _TupleAdapter
-from sqlspec.core.statement import StatementConfig
+from sqlspec.core.statement import StatementConfig, get_default_config
 from sqlspec.core.type_converter import (
     build_json_list_converter,
     build_json_tuple_converter,
@@ -415,7 +417,7 @@ def test_all_adapters_share_pipeline_for_repeated_config_creation(
     """Every adapter produces value-equal configs that resolve to a single _StatementPipeline."""
     try:
         core_mod = importlib.import_module(f"sqlspec.adapters.{adapter_name}.core")
-    except (ImportError, MissingDependencyError) as exc:
+    except (ImportError, MissingDependencyError, OSError) as exc:
         pytest.skip(f"{adapter_name} driver unavailable: {exc}")
 
     base_config = getattr(core_mod, "default_statement_config", None)
@@ -514,3 +516,30 @@ def test_compiled_cache_disabled_zeroes_pipeline_caches() -> None:
     assert entry["parse_max_size"] == 0
     assert entry["hits"] == 0
     assert entry["misses"] == 0
+
+
+@requires_patchable_internals
+def test_get_default_config_freezes_before_publish_under_concurrency() -> None:
+    """Concurrent get_default_config() callers always observe the same frozen singleton."""
+    import sqlspec.core.statement as statement_module
+
+    original = statement_module._DEFAULT_CONFIG
+    worker_count = 16
+    barrier = threading.Barrier(worker_count)
+
+    def _fetch() -> tuple[StatementConfig, bool]:
+        barrier.wait()
+        cfg = get_default_config()
+        return cfg, cfg._is_frozen
+
+    try:
+        statement_module._DEFAULT_CONFIG = None
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            results = list(pool.map(lambda _: _fetch(), range(worker_count)))
+    finally:
+        statement_module._DEFAULT_CONFIG = original
+
+    configs = [cfg for cfg, _ in results]
+    frozen_flags = [is_frozen for _, is_frozen in results]
+    assert all(frozen_flags)
+    assert all(cfg is configs[0] for cfg in configs)

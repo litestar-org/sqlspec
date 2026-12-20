@@ -46,9 +46,8 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError, with_cause
-from sqlspec.storage._utils import import_pyarrow
 from sqlspec.typing import PYARROW_INSTALLED, ArrowReturnFormat, StatementParameters
-from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close
+from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close, arrow_table_from_positional_rows
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.text import quote_identifier
@@ -1016,8 +1015,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         ):
             return None
         try:
-            pa = import_pyarrow()
-            arrow_table = pa.Table.from_arrays([pa.array(col) for col in zip(*rows, strict=True)], names=column_names)
+            arrow_table = arrow_table_from_positional_rows(rows, column_names)
         except Exception:
             return None
 

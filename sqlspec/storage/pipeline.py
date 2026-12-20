@@ -15,13 +15,13 @@ from sqlspec.exceptions import ImproperConfigurationError, StorageCapabilityErro
 from sqlspec.storage._arrow_payload import (
     StorageFormat,
     decode_arrow_payload,
+    encode_arrow_source_to_bytes,
     encode_arrow_to_async_sink,
     encode_arrow_to_sink,
     join_shielded,
 )
 from sqlspec.storage._arrow_stream import iter_streamed_arrow_batches
 from sqlspec.storage._paths import FILE_PROTOCOL, FILE_SCHEME_PREFIX, parse_file_uri_path
-from sqlspec.storage._utils import import_pyarrow
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator
 from sqlspec.storage.errors import raise_storage_error
 from sqlspec.storage.registry import _CLOUD_OBJECT_STORE_SCHEMES, StorageRegistry, storage_registry
@@ -34,6 +34,11 @@ from sqlspec.utils.type_guards import (
     supports_direct_stream_write,
 )
 from sqlspec.utils.uuids import uuid4
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -188,6 +193,10 @@ class StorageBridgeJob(NamedTuple):
     telemetry: StorageTelemetry
 
 
+_STORAGE_METRICS_LOCK: Final = _Lock()
+_STORAGE_EVENTS_LOCK: Final = _Lock()
+
+
 @final
 @mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class _StorageBridgeMetrics:
@@ -197,13 +206,16 @@ class _StorageBridgeMetrics:
         self.bytes_written = 0
 
     def record_bytes(self, count: int) -> None:
-        self.bytes_written += max(count, 0)
+        with _STORAGE_METRICS_LOCK:
+            self.bytes_written += max(count, 0)
 
     def snapshot(self) -> "dict[str, int]":
-        return {"storage_bridge.bytes_written": self.bytes_written}
+        with _STORAGE_METRICS_LOCK:
+            return {"storage_bridge.bytes_written": self.bytes_written}
 
     def reset(self) -> None:
-        self.bytes_written = 0
+        with _STORAGE_METRICS_LOCK:
+            self.bytes_written = 0
 
 
 _METRICS = _StorageBridgeMetrics()
@@ -228,19 +240,22 @@ def reset_storage_bridge_metrics() -> None:
 def record_storage_diagnostic_event(telemetry: StorageTelemetry) -> None:
     """Record telemetry for inclusion in diagnostics snapshots."""
 
-    _RECENT_STORAGE_EVENTS.appendleft(cast("StorageTelemetry", dict(telemetry)))
+    with _STORAGE_EVENTS_LOCK:
+        _RECENT_STORAGE_EVENTS.appendleft(cast("StorageTelemetry", dict(telemetry)))
 
 
 def get_recent_storage_events() -> "list[StorageTelemetry]":
     """Return recent storage telemetry events (most recent first)."""
 
-    return [cast("StorageTelemetry", dict(entry)) for entry in _RECENT_STORAGE_EVENTS]
+    with _STORAGE_EVENTS_LOCK:
+        return [cast("StorageTelemetry", dict(entry)) for entry in _RECENT_STORAGE_EVENTS]
 
 
 def reset_storage_bridge_events() -> None:
     """Clear recorded storage telemetry events."""
 
-    _RECENT_STORAGE_EVENTS.clear()
+    with _STORAGE_EVENTS_LOCK:
+        _RECENT_STORAGE_EVENTS.clear()
 
 
 def create_storage_bridge_job(status: str, telemetry: StorageTelemetry) -> StorageBridgeJob:
@@ -417,12 +432,13 @@ async def close_async_arrow_result_resources(
 class _StoragePipelineBase:
     """Shared registry and backend-resolution state for storage pipelines."""
 
-    __slots__ = ("_csv_write_options", "_resolved_backend_cache", "_storage_options", "registry")
+    __slots__ = ("_cache_lock", "_csv_write_options", "_resolved_backend_cache", "_storage_options", "registry")
 
     def __init__(
         self, *, registry: StorageRegistry | None = None, storage_options: "dict[str, Any] | None" = None
     ) -> None:
         self.registry = storage_registry if registry is None else registry
+        self._cache_lock: Final = _Lock()
         self._resolved_backend_cache: dict[str, tuple[ObjectStoreProtocol, str, str]] = {}
         raw_options = _EMPTY_STORAGE_OPTIONS if storage_options is None else storage_options
         self._csv_write_options = cast("dict[str, Any] | None", raw_options.get("write_options"))
@@ -430,7 +446,8 @@ class _StoragePipelineBase:
 
     def clear_cache(self) -> None:
         """Clear cached storage backend resolutions for this pipeline instance."""
-        self._resolved_backend_cache.clear()
+        with self._cache_lock:
+            self._resolved_backend_cache.clear()
 
     def resolve_destination(
         self, destination: StorageDestination, storage_options: "dict[str, Any] | None" = None
@@ -473,11 +490,13 @@ class _StoragePipelineBase:
         cache_key = self._backend_cache_key(destination, backend_options)
         if cache_key is None:
             return self._resolve_storage_backend(destination, backend_options)
-        cached = self._resolved_backend_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._resolved_backend_cache.get(cache_key)
         if cached is not None:
             return cached
         resolved = self._resolve_storage_backend(destination, backend_options)
-        self._resolved_backend_cache[cache_key] = resolved
+        with self._cache_lock:
+            self._resolved_backend_cache[cache_key] = resolved
         return resolved
 
     def _resolve_backend_options(self, storage_options: "dict[str, Any] | None") -> "dict[str, Any]":
@@ -615,11 +634,7 @@ class _StoragePipelineBase:
         compression: str | None = None,
         write_options: "dict[str, Any] | None" = None,
     ) -> "tuple[bytes, int]":
-        buffer = import_pyarrow().BufferOutputStream()
-        _bytes_written, rows_written = encode_arrow_to_sink(
-            source, buffer, format_hint=format_choice, compression=compression, write_options=write_options
-        )
-        return buffer.getvalue().to_pybytes(), rows_written
+        return encode_arrow_source_to_bytes(source, format_choice, compression=compression, write_options=write_options)
 
     @staticmethod
     def _write_backend_sync(

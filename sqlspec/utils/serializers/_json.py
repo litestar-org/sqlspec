@@ -114,8 +114,10 @@ class JSONTypeEncoder:
     _cache_miss: ClassVar[object] = object()
 
     def __init__(self, type_encoders: "Mapping[type, Callable[[Any], Any]]") -> None:
-        self._lazy: _LazyTypeEncoders | None = type_encoders if isinstance(type_encoders, _LazyTypeEncoders) else None
-        self._type_encoders: Mapping[type, Callable[[Any], Any]] = type_encoders
+        self._lazy: Final[_LazyTypeEncoders | None] = (
+            type_encoders if isinstance(type_encoders, _LazyTypeEncoders) else None
+        )
+        self._type_encoders: Final[Mapping[type, Callable[[Any], Any]]] = type_encoders
 
     def resolve_encoder(self, value_type: type[Any]) -> "Callable[[Any], Any] | None":
         """Resolve an explicit or MRO-inherited encoder without eager optional imports."""

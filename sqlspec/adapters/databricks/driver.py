@@ -53,10 +53,16 @@ from sqlspec.exceptions import (
     SQLSpecError,
     TransactionError,
 )
+from sqlspec.storage._arrow_payload import write_arrow_table_to_parquet
 from sqlspec.storage._staging_sql import build_create_table_from_arrow_schema
-from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
 from sqlspec.typing import ArrowReturnFormat, import_optional
-from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close
+from sqlspec.utils.arrow_helpers import (
+    arrow_reader_with_deferred_close,
+    arrow_table_from_pylist,
+    arrow_table_nested_column_names,
+    build_record_batch_reader,
+    concat_arrow_tables,
+)
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.serializers._json import to_json
@@ -123,11 +129,10 @@ def materialize_arrow_table_from_batches(cursor: Any, driver_features: Mapping[s
             return _normalize_arrow_table(table, driver_features)
         return _normalize_arrow_table(table, driver_features)
 
-    pa = import_pyarrow()
     tables = list(_iter_arrow_tables(cursor, driver_features, chunk_size=DEFAULT_ARROW_FETCH_SIZE))
     if not tables:
         return build_empty_arrow_table_from_description(cursor.description, driver_features)
-    return tables[0] if len(tables) == 1 else pa.concat_tables(tables, promote_options="default")
+    return concat_arrow_tables(tables, promote_options="default")
 
 
 def build_arrow_reader_from_cursor(
@@ -156,7 +161,7 @@ def build_arrow_reader_from_cursor(
     Raises:
         ValueError: If ``batch_size`` is provided and not positive.
     """
-    pa = import_pyarrow()
+    ensure_pyarrow()
     closed = False
 
     def close_once() -> None:
@@ -190,7 +195,7 @@ def build_arrow_reader_from_cursor(
         finally:
             close_once()
 
-    reader = pa.RecordBatchReader.from_batches(first.schema, batches())
+    reader = build_record_batch_reader(first.schema, batches())
     return arrow_reader_with_deferred_close(reader, close_once)
 
 
@@ -1030,8 +1035,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
             if overwrite:
                 self.execute(f"DELETE FROM {formatted}")
             if arrow_table.num_rows > 0 and arrow_table.num_columns > 0:
-                pa = import_pyarrow()
-                nested = {field.name for field in arrow_table.schema if pa.types.is_nested(field.type)}
+                nested = arrow_table_nested_column_names(arrow_table)
                 serializer = self.driver_features.get("json_serializer", to_json)
                 column_names = list(arrow_table.column_names)
                 columns_sql = ", ".join(quote_backtick_identifier(name) for name in column_names)
@@ -1076,7 +1080,6 @@ class DatabricksDriver(SyncDriverAdapterBase):
         return self._storage_job(payload, telemetry)
 
     def _load_volume_parquet_stage(self, table: str, arrow_table: Any, *, volume_path: str, overwrite: bool) -> None:
-        pq = import_pyarrow_parquet()
         remote_path = build_volume_stage_path(volume_path)
         allowed_paths = _connection_staging_allowed_paths(self.connection)
         allowed_dir = _resolve_writable_staging_dir(allowed_paths)
@@ -1087,13 +1090,13 @@ class DatabricksDriver(SyncDriverAdapterBase):
                 if allowed_dir is not None:
                     with TemporaryDirectory(dir=allowed_dir, prefix="sqlspec_dbx_") as directory:
                         local_file = Path(directory) / "part_0.parquet"
-                        pq.write_table(arrow_table, local_file)
+                        write_arrow_table_to_parquet(arrow_table, local_file)
                         if is_local_path_allowed(local_file, allowed_paths):
                             cursor.execute(build_put_volume_sql(str(local_file), remote_path))
                             uploaded_local = True
                 if not uploaded_local:
                     buffer = io.BytesIO()
-                    pq.write_table(arrow_table, buffer)
+                    write_arrow_table_to_parquet(arrow_table, buffer)
                     buffer.seek(0)
                     cursor.execute(build_put_volume_sql("__input_stream__", remote_path), input_stream=buffer)
                 if overwrite:
@@ -1261,7 +1264,6 @@ def _normalize_arrow_table(table: Any, features: Mapping[str, Any]) -> Any:
 
 
 def _rows_to_arrow_table(cursor: Any, features: Mapping[str, Any]) -> Any:
-    pa = import_pyarrow()
     enable_lowercase = bool(features.get("enable_lowercase_column_names", True))
     raw_names = [descriptor_column_name(column) for column in cursor.description or ()]
     names = normalize_column_names(raw_names, enable_lowercase_column_names=enable_lowercase)
@@ -1283,7 +1285,7 @@ def _rows_to_arrow_table(cursor: Any, features: Mapping[str, Any]) -> Any:
                 dictionaries.append(dict(zip(row_keys, row.values(), strict=True)))
         else:
             dictionaries.append(dict(zip(names, row, strict=False)))
-    return pa.Table.from_pylist(dictionaries)
+    return arrow_table_from_pylist(dictionaries)
 
 
 def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any], *, chunk_size: int | None = None) -> Iterator[Any]:

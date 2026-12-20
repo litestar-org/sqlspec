@@ -11,7 +11,7 @@ import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
-from typing import Any, final
+from typing import Any, Final, final
 from uuid import UUID
 
 from mypy_extensions import mypyc_attr
@@ -74,15 +74,15 @@ _CURSOR_TAG_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,15}")
 
 
 @final
-@mypyc_attr(allow_interpreted_subclasses=False)
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class DecodedCursor:
     """Decoded sort keys and traversal direction."""
 
     __slots__ = ("backward", "values")
 
     def __init__(self, values: tuple[Any, ...], backward: bool) -> None:
-        self.values = values
-        self.backward = backward
+        self.values: Final[tuple[Any, ...]] = values
+        self.backward: Final[bool] = backward
 
 
 _ENCODERS: dict[type, tuple[str, Callable[[Any], str]]] = {

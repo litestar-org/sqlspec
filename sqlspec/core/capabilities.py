@@ -1,22 +1,26 @@
 """Type coercion and serialization capabilities."""
 
-from typing import Any, Literal
+from typing import Any, Final, Literal, final
 
 from mypy_extensions import mypyc_attr
 
 __all__ = ("TypeCoercionCapabilities",)
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+_CAPABILITY_SLOTS: Final[tuple[str, ...]] = (
+    "datetime_binding",
+    "json_columns_decoded",
+    "timestamp_precision",
+    "uuid_binding",
+)
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class TypeCoercionCapabilities:
     """Type coercion capabilities supported by a database adapter."""
 
-    __slots__ = ("datetime_binding", "json_columns_decoded", "timestamp_precision", "uuid_binding")
-
-    datetime_binding: Literal["native", "iso_text", "naive_utc"]
-    timestamp_precision: Literal["microsecond", "millisecond", "second"]
-    json_columns_decoded: bool
-    uuid_binding: Literal["native", "text"]
+    __slots__ = _CAPABILITY_SLOTS
 
     def __init__(
         self,
@@ -25,12 +29,18 @@ class TypeCoercionCapabilities:
         json_columns_decoded: bool,
         uuid_binding: Literal["native", "text"],
     ) -> None:
-        super().__setattr__("datetime_binding", datetime_binding)
-        super().__setattr__("timestamp_precision", timestamp_precision)
-        super().__setattr__("json_columns_decoded", json_columns_decoded)
-        super().__setattr__("uuid_binding", uuid_binding)
+        self.datetime_binding: Final[Literal["native", "iso_text", "naive_utc"]] = datetime_binding
+        self.timestamp_precision: Final[Literal["microsecond", "millisecond", "second"]] = timestamp_precision
+        self.json_columns_decoded: Final[bool] = json_columns_decoded
+        self.uuid_binding: Final[Literal["native", "text"]] = uuid_binding
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if name in _CAPABILITY_SLOTS:
+            try:
+                super().__getattribute__(name)
+            except AttributeError:
+                super().__setattr__(name, value)
+                return
         msg = f"{type(self).__name__} is immutable"
         raise AttributeError(msg)
 

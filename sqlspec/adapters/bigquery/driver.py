@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -63,7 +63,8 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, StorageOperationFailedError
-from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
+from sqlspec.storage._arrow_payload import write_arrow_table_to_parquet
+from sqlspec.utils.arrow_helpers import build_arrow_schema_from_tokens, build_record_batch_reader, is_arrow_schema
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.serializers._json import to_json
 from sqlspec.utils.text import split_qualified_identifier
@@ -802,9 +803,8 @@ class BigQueryDriver(SyncDriverAdapterBase):
             self._attach_partition_telemetry(telemetry_payload, partitioner)
             return self._storage_job(telemetry_payload)
 
-        pq = import_pyarrow_parquet()
         buffer = io.BytesIO()
-        pq.write_table(arrow_table, buffer)
+        write_arrow_table_to_parquet(arrow_table, buffer)
         buffer.seek(0)
         job_config = build_load_job_config("parquet", overwrite)
         exc_handler = self.handle_database_exceptions()
@@ -1087,47 +1087,46 @@ def _resolve_storage_write_table_path(table: str, default_project: str) -> tuple
 register_driver_profile("bigquery", driver_profile)
 
 
+_BIGQUERY_SCHEMA_TOKENS: Final[dict[str, str]] = {
+    "INTEGER": "int64",
+    "INT64": "int64",
+    "FLOAT": "float64",
+    "FLOAT64": "float64",
+    "BOOLEAN": "bool",
+    "BOOL": "bool",
+    "STRING": "string",
+    "BYTES": "binary",
+    "DATE": "date",
+    "DATETIME": "timestamp",
+    "TIMESTAMP": "timestamptz",
+    "NUMERIC": "decimal(38,9)",
+    "BIGNUMERIC": "decimal(76,38)",
+}
+
+
 def _bigquery_arrow_reader_from_iterable(
     batches: "Iterable[ArrowRecordBatch]", schema: Any = None
 ) -> "ArrowRecordBatchReader":
     ensure_pyarrow()
-    pa = import_pyarrow()
     iterator = iter(batches)
     try:
         first_batch = next(iterator)
     except StopIteration:
-        if isinstance(schema, pa.Schema):
+        if is_arrow_schema(schema):
             empty_schema = schema
         elif isinstance(schema, (list, tuple)):
-            type_map = {
-                "INTEGER": pa.int64(),
-                "INT64": pa.int64(),
-                "FLOAT": pa.float64(),
-                "FLOAT64": pa.float64(),
-                "BOOLEAN": pa.bool_(),
-                "BOOL": pa.bool_(),
-                "STRING": pa.string(),
-                "BYTES": pa.binary(),
-                "DATE": pa.date32(),
-                "DATETIME": pa.timestamp("us"),
-                "TIMESTAMP": pa.timestamp("us", tz="UTC"),
-                "NUMERIC": pa.decimal128(38, 9),
-                "BIGNUMERIC": pa.decimal256(76, 38),
-            }
             fields = [
-                pa.field(
+                (
                     getattr(field, "name", str(field)),
-                    type_map.get(str(getattr(field, "field_type", "")).upper(), pa.null()),
+                    _BIGQUERY_SCHEMA_TOKENS.get(str(getattr(field, "field_type", "")).upper(), "null"),
                 )
                 for field in schema
             ]
-            empty_schema = pa.schema(fields)
+            empty_schema = build_arrow_schema_from_tokens(fields)
         else:
-            empty_schema = pa.schema([])
-        return cast("ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(empty_schema, ()))
-    return cast(
-        "ArrowRecordBatchReader", pa.RecordBatchReader.from_batches(first_batch.schema, chain((first_batch,), iterator))
-    )
+            empty_schema = None
+        return build_record_batch_reader(empty_schema, ())
+    return build_record_batch_reader(first_batch.schema, chain((first_batch,), iterator))
 
 
 def _records_to_json_rows(

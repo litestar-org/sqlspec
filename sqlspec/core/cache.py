@@ -116,8 +116,8 @@ class CacheKey:
         Args:
             key_data: Tuple of hashable values for the cache key
         """
-        self._key_data = key_data
-        self._hash = hash(key_data)
+        self._key_data: Final[tuple[Any, ...]] = key_data
+        self._hash: Final[int] = hash(key_data)
 
     def __hash__(self) -> int:
         """Return cached hash value."""
@@ -227,12 +227,12 @@ class LRUCache:
             ttl_seconds: Time-to-live in seconds (None for no expiration)
             namespace: Optional namespace identifier for logging context
         """
-        self._cache: OrderedDict[Any, tuple[Any, float]] = OrderedDict()
-        self._lock = _Lock()
-        self._max_size = max_size
-        self._ttl = ttl_seconds
-        self._stats = CacheStats()
-        self._namespace = namespace
+        self._cache: Final[OrderedDict[Any, tuple[Any, float]]] = OrderedDict()
+        self._lock: Final = _Lock()
+        self._max_size: Final[int] = max_size
+        self._ttl: Final[int | None] = ttl_seconds
+        self._stats: Final[CacheStats] = CacheStats()
+        self._namespace: Final[str | None] = namespace
 
     def __len__(self) -> int:
         """Get current cache size."""
@@ -542,9 +542,20 @@ def get_cache_statistics() -> "dict[str, CacheStats]":
 _global_cache_config: "CacheConfig | None" = None
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
+@final
+@mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class CacheConfig:
     """Global cache configuration for SQLSpec."""
+
+    __slots__ = (
+        "compiled_cache_enabled",
+        "fragment_cache_enabled",
+        "fragment_cache_size",
+        "optimized_cache_enabled",
+        "optimized_cache_size",
+        "sql_cache_enabled",
+        "sql_cache_size",
+    )
 
     def __init__(
         self,
@@ -568,13 +579,13 @@ class CacheConfig:
             fragment_cache_size: Maximum expression/parameter/file cache entries.
             optimized_cache_size: Maximum optimized cache entries.
         """
-        self.compiled_cache_enabled = compiled_cache_enabled
-        self.sql_cache_enabled = sql_cache_enabled
-        self.fragment_cache_enabled = fragment_cache_enabled
-        self.optimized_cache_enabled = optimized_cache_enabled
-        self.sql_cache_size = sql_cache_size
-        self.fragment_cache_size = fragment_cache_size
-        self.optimized_cache_size = optimized_cache_size
+        self.compiled_cache_enabled: Final[bool] = compiled_cache_enabled
+        self.sql_cache_enabled: Final[bool] = sql_cache_enabled
+        self.fragment_cache_enabled: Final[bool] = fragment_cache_enabled
+        self.optimized_cache_enabled: Final[bool] = optimized_cache_enabled
+        self.sql_cache_size: Final[int] = sql_cache_size
+        self.fragment_cache_size: Final[int] = fragment_cache_size
+        self.optimized_cache_size: Final[int] = optimized_cache_size
 
 
 def get_cache_config() -> CacheConfig:
@@ -742,6 +753,7 @@ def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> st
     return f"{namespace}:{dialect or 'default'}:{key}"
 
 
+@final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class NamespacedCache:
     """Single cache with namespace isolation.
@@ -768,13 +780,13 @@ class NamespacedCache:
             ttl_seconds: Time-to-live in seconds (None for no expiration).
         """
         cfg = config or get_cache_config()
-        self._config = cfg
+        self._config: Final[CacheConfig] = cfg
         statement_cache = LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="statement")
         builder_cache = LRUCache(cfg.sql_cache_size, ttl_seconds, namespace="builder")
         expression_cache = LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="expression")
         file_cache = LRUCache(cfg.fragment_cache_size, ttl_seconds, namespace="file")
         optimized_cache = LRUCache(cfg.optimized_cache_size, ttl_seconds, namespace="optimized")
-        self._caches: dict[str, LRUCache] = {
+        self._caches: Final[dict[str, LRUCache]] = {
             "statement": statement_cache,
             "builder": builder_cache,
             "expression": expression_cache,
@@ -782,13 +794,15 @@ class NamespacedCache:
             "optimized": optimized_cache,
         }
         compiled_ok = bool(cfg.compiled_cache_enabled)
-        self._statement_cache: LRUCache | None = statement_cache if (compiled_ok and cfg.sql_cache_enabled) else None
-        self._builder_cache: LRUCache | None = builder_cache if (compiled_ok and cfg.sql_cache_enabled) else None
-        self._expression_cache: LRUCache | None = (
+        self._statement_cache: Final[LRUCache | None] = (
+            statement_cache if (compiled_ok and cfg.sql_cache_enabled) else None
+        )
+        self._builder_cache: Final[LRUCache | None] = builder_cache if (compiled_ok and cfg.sql_cache_enabled) else None
+        self._expression_cache: Final[LRUCache | None] = (
             expression_cache if (compiled_ok and cfg.fragment_cache_enabled) else None
         )
-        self._file_cache: LRUCache | None = file_cache if (compiled_ok and cfg.fragment_cache_enabled) else None
-        self._optimized_cache: LRUCache | None = (
+        self._file_cache: Final[LRUCache | None] = file_cache if (compiled_ok and cfg.fragment_cache_enabled) else None
+        self._optimized_cache: Final[LRUCache | None] = (
             optimized_cache if (compiled_ok and cfg.optimized_cache_enabled) else None
         )
 
@@ -1179,18 +1193,18 @@ def reset_pipeline_registry() -> None:
 class CachedQuery:
     """Cached query metadata for fast-path execution."""
 
-    compiled_sql: str
-    parameter_profile: "ParameterProfile"
-    input_named_parameters: "tuple[str, ...]"
-    applied_wrap_types: bool
-    parameter_casts: "dict[int, str]"
-    operation_type: "OperationType"
-    operation_profile: "OperationProfile"
-    param_count: int
-    processed_state: "ProcessedState"
-    needs_style_remap: bool
-    positional_passthrough: bool
-    simple_wire_fast_path: bool
+    compiled_sql: Final[str]
+    parameter_profile: "Final[ParameterProfile]"
+    input_named_parameters: "Final[tuple[str, ...]]"
+    applied_wrap_types: Final[bool]
+    parameter_casts: "Final[dict[int, str]]"
+    operation_type: "Final[OperationType]"
+    operation_profile: "Final[OperationProfile]"
+    param_count: Final[int]
+    processed_state: "Final[ProcessedState]"
+    needs_style_remap: Final[bool]
+    positional_passthrough: Final[bool]
+    simple_wire_fast_path: Final[bool]
     _sql_hash: "str | None"
 
     __slots__ = (
@@ -1240,19 +1254,20 @@ class CachedQuery:
         )
         self.needs_style_remap = remap_needed
         if positional_passthrough is not None:
-            self.positional_passthrough = positional_passthrough
+            resolved_positional_passthrough = positional_passthrough
         elif applied_wrap_types or remap_needed:
-            self.positional_passthrough = False
+            resolved_positional_passthrough = False
         elif not input_named_parameters or (
             bool(parameter_profile.styles)
             and _POSITIONAL_NUMBERED_STYLES.issuperset(parameter_profile.styles)
             and len(input_named_parameters) == param_count
             and input_named_parameters == tuple(str(i) for i in range(1, param_count + 1))
         ):
-            self.positional_passthrough = True
+            resolved_positional_passthrough = True
         else:
-            self.positional_passthrough = False
-        self.simple_wire_fast_path = simple_wire_fast_path and self.positional_passthrough
+            resolved_positional_passthrough = False
+        self.positional_passthrough = resolved_positional_passthrough
+        self.simple_wire_fast_path = simple_wire_fast_path and resolved_positional_passthrough
         self._sql_hash = None
 
 
@@ -1264,9 +1279,9 @@ class QueryCache:
     __slots__ = ("_cache", "_evictions", "_hits", "_last_item", "_lock", "_max_size", "_misses")
 
     def __init__(self, max_size: int = STMT_CACHE_MAX_SIZE) -> None:
-        self._cache: OrderedDict[str, CachedQuery] = OrderedDict()
-        self._lock = _Lock()
-        self._max_size = max_size
+        self._cache: Final[OrderedDict[str, CachedQuery]] = OrderedDict()
+        self._lock: Final = _Lock()
+        self._max_size: Final[int] = max_size
         self._hits = 0
         self._misses = 0
         self._evictions = 0
