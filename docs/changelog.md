@@ -28,6 +28,7 @@ important operational fixes.
 
 * Fixed `ParameterProcessor` and `ParameterValidator` pickling and deepcopy via `__reduce__`, preserved `SQLCommenter` wire SQL on cache hits, unlocked Oracle raw-select and prevented Oracle double execution, unlocked ADBC and Psqlpy `execute_many` cache-hit executors, rebound `ProcessedState` reset sentinels, and aligned flat batch schema hydration and defaulted renamed JSON fields.
 * Fixed sync pool nested-discard and exception-safety cleanup, `FILE://` storage pipeline cache checks, `asyncpg` metadata copy-on-write mutation, and optional native driver `OSError` guards during test collection.
+* Reordered includes in temporary MyPyC copies of `librt_random_api.c`, `librt_random_api.h`, and `librt_threading_api.h` in `tools/hatch_build.py` so `Python.h` precedes standard C headers. This change fixes `_POSIX_C_SOURCE` redefinition failures on Linux Python 3.15 wheel builds and on newer glibc hosts building Python 3.11 through 3.14.
 
 ### v0.77.0 - ADK deprecation, module relocations, mypy 2.5.0, and CI canary funnel
 
